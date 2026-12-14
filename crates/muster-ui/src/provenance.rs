@@ -202,6 +202,45 @@ pub struct LaneFacts {
     pub events: usize,
 }
 
+/// What of a task was read: of what wasn't, none being shown says nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    /// Its notes, in full or by the poll.
+    pub notes: bool,
+    /// Its links: without them, whether it has an audit isn't known.
+    pub links: bool,
+    /// When the notes shown are a busy poll's, or there are none for that: what to say
+    /// ([`Model::busy_notes`]).
+    pub notes_busy: Option<String>,
+}
+
+impl Reading {
+    /// What was read of task `id`, `full` being its full read.
+    fn of(m: &Model<'_>, id: &TaskId, full: Option<&TaskDetail>) -> Self {
+        let s = m.snapshot;
+        Self {
+            notes: full.is_some()
+                || s.details
+                    .iter()
+                    .any(|d| d.task.id == *id && d.notes.is_some()),
+            links: full.is_some() || focus::links_of(s, id).is_some(),
+            notes_busy: full.is_none().then(|| m.busy_notes(id, false)).flatten(),
+        }
+    }
+
+    /// Takes "not yet" off each rung whose evidence wasn't read, and names them.
+    fn mask(&self, rungs: &mut [Rung; 7]) -> Vec<&'static str> {
+        let mut unread = Vec::new();
+        for (i, read) in [(1, self.notes), (2, self.notes), (4, self.links)] {
+            if !read && rungs[i] == Rung::Todo {
+                rungs[i] = Rung::Unrecorded;
+                unread.push(RUNGS[i]);
+            }
+        }
+        unread
+    }
+}
+
 /// Task detail, worked out once per frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provenance {
@@ -232,6 +271,10 @@ pub struct Provenance {
     pub criteria: Vec<Criterion>,
     /// Its notes in commit order.
     pub notes: Vec<NoteView>,
+    /// What of it was read.
+    pub read: Reading,
+    /// The names of the rungs that wait on a read, neither reached nor missing.
+    pub unread_rungs: Vec<&'static str>,
     /// The provenance chain, oldest first.
     pub steps: Vec<Step>,
     /// Its edges.
@@ -281,19 +324,22 @@ impl Provenance {
             .map(|a| audit_of(m, a, &notes, &holders, closed_at))
             .collect();
         let done = task.outcome == Some(Growing::Known(Outcome::Done));
+        let read = Reading::of(m, id, full);
         let before_audits = done
+            && read.links
             && audits.is_empty()
             && closed_at.is_some_and(|closed| {
                 let named = pr.map(|(_, at)| at);
                 focus::before_audit_tasks(named, closed, focus::audits_began(&s.tasks))
             });
         let missed_audit = done
+            && read.links
             && audits.is_empty()
             && !before_audits
             && pr.is_some()
             && focus::role(&task) == Role::Worker
             && task.kind.known() != Some(&TaskKind::Epic);
-        let rungs = rungs(
+        let mut rungs = rungs(
             &task,
             display,
             &claims,
@@ -302,6 +348,7 @@ impl Provenance {
             audits.last(),
             before_audits,
         );
+        let unread_rungs = read.mask(&mut rungs);
         let links = links(m, &task, read_links);
         let end = closed_at.unwrap_or(m.now);
         let held = claims
@@ -331,6 +378,8 @@ impl Provenance {
             before_audits,
             criteria,
             notes,
+            read,
+            unread_rungs,
             steps,
             links,
             claims,
@@ -360,6 +409,7 @@ impl Provenance {
             .iter()
             .filter(|r| **r == Rung::Unrecorded)
             .count()
+            - self.unread_rungs.len()
     }
 
     /// The names of the rungs not recorded: `CI, merge`, and the audit's for a close
@@ -368,7 +418,7 @@ impl Provenance {
         RUNGS
             .iter()
             .zip(self.rungs)
-            .filter(|(_, r)| *r == Rung::Unrecorded)
+            .filter(|(name, r)| *r == Rung::Unrecorded && !self.unread_rungs.contains(name))
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(", ")
@@ -381,13 +431,18 @@ impl Provenance {
 
     /// The evidence count's line: how many rungs each source stands for.
     pub fn counts(&self) -> String {
-        format!(
+        let mut counts = format!(
             "{} Muster saw · {} an agent's word · {} not recorded ({})",
             self.evidence(),
             self.said(),
             self.unrecorded(),
             self.unrecorded_names()
-        )
+        );
+        if !self.unread_rungs.is_empty() {
+            counts.push_str(" · not read yet: ");
+            counts.push_str(&self.unread_rungs.join(", "));
+        }
+        counts
     }
 
     /// The agent holding the task, or the last one that did.

@@ -22,20 +22,20 @@
  NOTES 5· newest first ───────────────────────────── │TRACK RECORD claude · opus 5.5 · worker role · last 30 days ───────────────
  17:39  progress  Plan:                              │14                6                 0                 4/5
  16:30  finding   Stamps can arrive 0.6 s late (P0.… │tasks held        closed done       released          closes audited
- 15:23  progress  Yes: 5 s per recipient.            │1                 2                 2h00m             0
- 15:22  question  Batch window 5 s per recipient?    │missed audit · f… lease expiries    median claim      taken back
- 15:02  progress  Read ADR 0004 and 0006; starting … │audits are linked audit tasks; a missed audit counts as a fail · 1 from be…
-                                                     │
- PEEK last lines of its Rex pane ─────────────────── │STEER later: v1 shows the command, not the button ─────────────────────────
- not available yet · a read-only rex capture is DES… │[message]    $ rex-agent tell r4-notifier "…"
+ 15:23  progress  Yes: 5 s per recipient.            │                                    7 not read
+ 15:22  question  Batch window 5 s per recipient?    │1                 2                 2h00m             0
+ 15:02  progress  Read ADR 0004 and 0006; starting … │missed audit · f… lease expiries    median claim      taken back
+                                                     │                  7 not read        7 not read        7 not read
+ PEEK last lines of its Rex pane ─────────────────── │audits are linked audit tasks; a missed audit counts as a fail · 1 from be…
+ not available yet · a read-only rex capture is DES… │
+                                                     │STEER later: v1 shows the command, not the button ─────────────────────────
+                                                     │[message]    $ rex-agent tell r4-notifier "…"
                                                      │[its task]   $ muster show mus-88 --notes
                                                      │[take back]  $ muster block mus-88 --force … && muster unblock mus-88
                                                      │[release]    $ rex-agent close r4-notifier
                                                      │
                                                      │ITS INBOX holder notices ──────────────────────────────────────────────────
                                                      │0 unread (muster_inbox_unread)  not available yet · its notices: DESIGN.md…
-                                                     │
-                                                     │
                                                      │
                                                      │
                                                      │

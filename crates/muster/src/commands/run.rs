@@ -98,6 +98,12 @@ const MAX_REPORT: usize = 512 * 1024;
 /// Linux caps at 128 KiB; the whole of a longer one is added as the report note.
 const MAX_REASON_ARGUMENT: usize = 64 * 1024;
 
+/// How many times the installed `muster` itself asks for a history `musterd` answers busy:
+/// its client sends a busy read twice more. This run's own client doesn't (`muster run` reads
+/// again by itself), so each busy answer from the installed one counts for that many reads,
+/// and a history that stays busy takes about as long either way (GitHub #516).
+const INSTALLED_READS: u32 = 3;
+
 /// How many times the task's history is read while `musterd` answers busy, [`BUSY_PAUSE`]
 /// apart: its pages wait a second for a turn (GitHub #464), so about ten seconds in all.
 const HISTORY_TRIES: u32 = 5;
@@ -417,15 +423,18 @@ enum Ender {
 
 /// Reads the task's history to say who ended the claim, through the installed `muster` once
 /// the server refuses this CLI. A busy answer, from either, is no answer: it is read again
-/// [`BUSY_PAUSE`] later, up to [`HISTORY_TRIES`] times. Any other failure counts as
+/// [`BUSY_PAUSE`] later, up to [`HISTORY_TRIES`] times ([`INSTALLED_READS`] counted for
+/// each of the installed one's). Any other failure counts as
 /// [`Ender::Other`], a lost lease.
 fn who_ended(ctx: &Context, handover: &Handover, claimed: &ClaimResponse) -> Ender {
     let mut tries = HISTORY_TRIES;
     // Every page: the last `closed` or `blocked` event is in the newest.
     let detail = loop {
+        let mut reads = 1;
         let read = handover.request(
             || Ok(ctx.client.task_detail(&claimed.task, false, true)?),
             |installed| {
+                reads = INSTALLED_READS;
                 let id = claimed.task.to_string();
                 let shown = installed.muster(ctx, claimed, &["show", &id, "--events"], "")?;
                 serde_json::from_slice::<TaskDetail>(&shown)
@@ -435,7 +444,7 @@ fn who_ended(ctx: &Context, handover: &Handover, claimed: &ClaimResponse) -> End
         match read {
             Ok(detail) => break detail,
             Err(e) if e.exit_code() == ExitCode::Busy => {
-                tries -= 1;
+                tries = tries.saturating_sub(reads);
                 if tries == 0 {
                     return Ender::Unknown;
                 }

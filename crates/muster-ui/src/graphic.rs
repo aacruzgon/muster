@@ -100,6 +100,9 @@ pub enum Graphic {
         claimed: Option<f64>,
         /// Since when no note has come, in minutes ago, when that is long: a tinted span.
         quiet_from: Option<f64>,
+        /// Since when nothing written has been read, in minutes ago, when that is some
+        /// time ago: neither notes nor silence is known there.
+        unread_from: Option<f64>,
     },
     /// A line over time, oldest first, with its normal band and target.
     Spark {
@@ -169,6 +172,8 @@ pub enum SpanKind {
     Warn,
     /// A check at fail: a red bar.
     Fail,
+    /// Part of a held claim whose notes weren't read: a hollow bar, shaded in text.
+    Unread,
 }
 
 pub use crate::debrief::LaneMark;
@@ -220,7 +225,15 @@ pub fn draw(
             notes,
             claimed,
             quiet_from,
-        } => timeline(ctx, theme, area, *span, notes, *claimed, *quiet_from, s),
+            unread_from,
+        } => {
+            let ago = TimelineAgo {
+                claimed: *claimed,
+                quiet_from: *quiet_from,
+                unread_from: *unread_from,
+            };
+            timeline(ctx, theme, area, *span, notes, ago, s);
+        }
         Graphic::Spark {
             values,
             top,
@@ -283,6 +296,14 @@ fn lane(
                 let bar = RoundedRect::new(x0, mid - h / 2.0, x1, mid + h / 2.0, h / 2.0);
                 fill(ctx, theme, Ink::Panel2, &bar);
                 outline(ctx, theme, Ink::Line2, &bar, Stroke::new(1.0 * s));
+            }
+            // Over a held bar: hollow and dashed, the claim known and what was
+            // written on it not.
+            SpanKind::Unread => {
+                let bar = RoundedRect::new(x0, mid - h / 2.0, x1, mid + h / 2.0, h / 2.0);
+                fill(ctx, theme, Ink::Pane, &bar);
+                let dashed = Stroke::new(1.2 * s).with_dashes(0.0, [3.0 * s, 3.0 * s]);
+                outline(ctx, theme, Ink::Warn, &bar, dashed);
             }
             SpanKind::Warn | SpanKind::Fail => {
                 let ink = if *kind == SpanKind::Fail {
@@ -542,20 +563,28 @@ fn line(ctx: &mut RenderContext, theme: Theme, ink: Ink, from: Point, to: Point,
     ctx.stroke_path(&path);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a timeline's fields, drawn in one place"
-)]
+/// A timeline's times, each in minutes ago.
+#[derive(Clone, Copy)]
+struct TimelineAgo {
+    claimed: Option<f64>,
+    quiet_from: Option<f64>,
+    unread_from: Option<f64>,
+}
+
 fn timeline(
     ctx: &mut RenderContext,
     theme: Theme,
     area: Rect,
     span: f64,
     notes: &[f64],
-    claimed: Option<f64>,
-    quiet_from: Option<f64>,
+    ago: TimelineAgo,
     scale: f64,
 ) {
+    let TimelineAgo {
+        claimed,
+        quiet_from,
+        unread_from,
+    } = ago;
     let mid = area.center().y;
     let x_of = |ago: f64| area.x1 - area.width() * (ago / span).clamp(0.0, 1.0);
     if let Some(q) = quiet_from {
@@ -568,13 +597,33 @@ fn timeline(
             area.y1 - 4.0 * scale,
         ));
     }
+    // Where what was read ends: past it, the line is dashed on a gray ground.
+    let seen = unread_from.map_or(area.x1, x_of);
+    if unread_from.is_some() {
+        ctx.set_paint(color(theme.rgb(Ink::Panel2)));
+        ctx.fill_rect(&Rect::new(
+            seen,
+            area.y0 + 4.0 * scale,
+            area.x1,
+            area.y1 - 4.0 * scale,
+        ));
+        let dashed = Stroke::new(1.5 * scale).with_dashes(0.0, [3.0 * scale, 3.0 * scale]);
+        line(
+            ctx,
+            theme,
+            Ink::Fg3,
+            Point::new(seen, mid),
+            Point::new(area.x1, mid),
+            dashed,
+        );
+    }
     let start = claimed.map_or(area.x0, x_of);
     line(
         ctx,
         theme,
         Ink::Line,
         Point::new(area.x0, mid),
-        Point::new(area.x1, mid),
+        Point::new(seen, mid),
         Stroke::new(1.2 * scale),
     );
     if claimed.is_some() {
@@ -584,7 +633,7 @@ fn timeline(
             theme,
             Ink::Line2,
             Point::new(start, mid),
-            Point::new(area.x1, mid),
+            Point::new(seen.max(start), mid),
             Stroke::new(2.4 * scale),
         );
         line(
@@ -892,6 +941,7 @@ impl Graphic {
                 notes,
                 claimed,
                 quiet_from,
+                unread_from,
             } => {
                 let cell_of = |ago: f64| {
                     let from_end = share_of(ago / span, w.saturating_sub(1));
@@ -901,6 +951,11 @@ impl Graphic {
                 if let Some(q) = quiet_from {
                     for c in out.iter_mut().skip(cell_of(*q)) {
                         *c = ('·', Ink::Warn);
+                    }
+                }
+                if let Some(u) = unread_from {
+                    for c in out.iter_mut().skip(cell_of(*u)) {
+                        *c = ('░', Ink::Fg3);
                     }
                 }
                 if let Some(c) = claimed.filter(|c| *c <= *span) {
@@ -973,6 +1028,7 @@ impl Graphic {
                     let (ch, ink) = match kind {
                         SpanKind::Held => ('─', Ink::Fg3),
                         SpanKind::Lapsed => ('┄', Ink::Fg3),
+                        SpanKind::Unread => ('░', Ink::Fg3),
                         SpanKind::Warn => ('━', Ink::Warn),
                         SpanKind::Fail => ('━', Ink::Alarm),
                     };

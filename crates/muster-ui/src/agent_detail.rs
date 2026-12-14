@@ -107,6 +107,10 @@ pub struct Record {
     /// Closes done whose work went up before audit tasks began, with none linked: no
     /// audit recorded, not counted either way.
     pub before_audits: usize,
+    /// Closes done whose links were read, due an audit or not.
+    pub judged: usize,
+    /// Closes done whose links weren't read: whether they had an audit isn't known.
+    pub unjudged: usize,
     /// The median claim, over the claims read in full that ended.
     pub median_claim: Option<SignedDuration>,
     /// How many tasks of the record were read in full (events and notes).
@@ -141,6 +145,14 @@ pub struct AgentDetail {
     pub plan: Option<Plan>,
     /// Its task's notes, newest first.
     pub notes: Vec<NoteView>,
+    /// Whether its task's notes were read, in full or by the poll: without them, no
+    /// note, plan or silence is known.
+    pub notes_read: bool,
+    /// When the notes shown are a busy poll's, or there are none for that: what to say
+    /// ([`Model::busy_notes`]).
+    pub notes_busy: Option<String>,
+    /// Up to when the notes were read; none when they never were.
+    pub seen_until: Option<Timestamp>,
     /// Supervision, when it holds a claim.
     pub touch: Option<Touch>,
     /// Its track record.
@@ -172,6 +184,20 @@ impl AgentDetail {
             |d| d.notes.clone().unwrap_or_default(),
         );
         let events = full.and_then(|d| d.events.clone()).unwrap_or_default();
+        let id = task.as_ref().map(|t| &t.id);
+        let notes_read = full.is_some()
+            || id.is_some_and(|id| {
+                s.details
+                    .iter()
+                    .any(|d| d.task.id == *id && d.notes.is_some())
+            });
+        let notes_busy = id
+            .filter(|_| full.is_none())
+            .and_then(|id| m.busy_notes(id, false));
+        let seen_until = match id.and_then(|id| s.busy_notes.get(id)) {
+            Some(read_at) if full.is_none() => *read_at,
+            _ => notes_read.then_some(m.now),
+        };
         let record_tasks = focus::record(s, agent, m.now);
         let group = |a: &AgentId| {
             a == agent
@@ -198,6 +224,9 @@ impl AgentDetail {
                 .unwrap_or_default(),
             plan: plan(&notes, agent),
             notes: newest_first,
+            notes_read,
+            notes_busy,
+            seen_until,
             more_claims: claims.len().saturating_sub(1),
             touch,
             record,
@@ -458,8 +487,10 @@ fn audits(
     began: Option<Timestamp>,
 ) {
     let Some(links) = focus::links_of(s, &t.id) else {
+        r.unjudged += 1;
         return;
     };
+    r.judged += 1;
     if let Some(newest) = focus::linked_audits(&s.tasks, &t.id, links).last() {
         r.due += 1;
         r.audited += 1;

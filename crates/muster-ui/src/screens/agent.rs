@@ -17,7 +17,7 @@ use ratatui_core::layout::Rect;
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
 use super::{NARROW_BELOW, Screen, keys_and_address, not_yet, section, tab_row};
 use crate::agent_detail::{AgentDetail, HEARTBEAT, Record, Touch};
-use crate::canvas::{Canvas, Pen, Target};
+use crate::canvas::{Canvas, Pen, Target, width};
 use crate::focus::Role;
 use crate::graphic::{Graphic, Tone};
 use crate::markdown;
@@ -223,7 +223,12 @@ fn intent(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16
     row = plan(m, c, d, x, row, w, bottom);
     row += 1;
     let peek_rows = 4;
-    let n = d.notes.len().to_string();
+    // No count of notes that weren't read.
+    let n = if d.notes_read {
+        d.notes.len().to_string()
+    } else {
+        String::new()
+    };
     section(
         c,
         x,
@@ -236,8 +241,14 @@ fn intent(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16
         ],
     );
     row += 1;
-    if d.notes.is_empty() {
-        c.text_in(x, row, "none read", w, Pen::new(Ink::Fg3));
+    if let Some(said) = &d.notes_busy {
+        // Above the notes, so it is read before them.
+        for line in markdown::wrap_plain(said, w, 2) {
+            c.text_in(x, row, &line, w, Pen::new(Ink::Warn));
+            row += 1;
+        }
+    } else if d.notes.is_empty() {
+        c.text_in(x, row, no_notes(d), w, Pen::new(Ink::Fg3));
         row += 1;
     }
     for note in &d.notes {
@@ -308,11 +319,7 @@ fn plan(
     );
     let mut row = y + 1;
     let Some(p) = &d.plan else {
-        for line in markdown::wrap_plain(
-            "none posted: none of its notes has a task list (- [ ] a step)",
-            w,
-            2,
-        ) {
+        for line in markdown::wrap_plain(no_plan(d), w, 2) {
             c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
             row += 1;
         }
@@ -427,12 +434,22 @@ fn heartbeat(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: 
         .map(|n| ago(n.created_at))
         .filter(|a| *a <= span)
         .collect();
+    // A silence is only as long as the notes were read.
     let quiet_from = d
         .notes
         .first()
-        .map(|n| ago(n.created_at))
-        .or(claimed)
-        .filter(|a| *a >= crate::model::QUIET_AFTER.as_secs_f64() / 60.0);
+        .map(|n| n.created_at)
+        .or_else(|| t.claim.as_ref().map(|cl| cl.claimed_at))
+        .filter(|at| {
+            d.seen_until
+                .is_some_and(|until| until.duration_since(*at) >= crate::model::QUIET_AFTER)
+        })
+        .map(ago);
+    // Past what was read, nothing is drawn as silence.
+    let unread_from = match d.seen_until {
+        None => Some(claimed.unwrap_or(span).min(span)),
+        Some(until) => (until < m.now).then(|| ago(until).min(span)),
+    };
     c.text(x, y + 1, "notes", Pen::new(Ink::Fg2));
     c.mark(
         Rect::new(x + label, y + 1, w.saturating_sub(label), 2),
@@ -441,11 +458,20 @@ fn heartbeat(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: 
             notes,
             claimed,
             quiet_from,
+            unread_from,
         },
     );
     let hours = format!("−{}", short(HEARTBEAT));
-    c.text(x + label, y + 3, &hours, Pen::new(Ink::Fg3));
+    let at = c.text(x + label, y + 3, &hours, Pen::new(Ink::Fg3));
     right(c, x + label, x + w, y + 3, "now", Pen::new(Ink::Fg3));
+    if unread_from.is_some() {
+        let words = d.seen_until.map_or_else(
+            || "░ notes not read".to_owned(),
+            |until| format!("░ notes not read since {}", m.clock(until)),
+        );
+        let room = (x + w).saturating_sub(at + 6);
+        c.text_in(at + 2, y + 3, &words, room, Pen::new(Ink::Warn));
+    }
     c.text(x, y + 4, "lease", Pen::new(Ink::Fg2));
     not_yet(
         c,
@@ -524,6 +550,10 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         not_yet(c, x, y + 1, w, "it holds no claim");
         return y + 2;
     };
+    if !d.full {
+        c.text_in(x, y + 1, UNSUPERVISED_UNREAD, w, Pen::new(Ink::Fg3));
+        return y + 2;
+    }
     let tolerance = t.tolerance.map(|(d, _)| d);
     bullet(
         c,
@@ -542,6 +572,10 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         &orchestrator_words(m, t),
     );
     let mut row = y + 5;
+    if let Some(said) = runs_unread(t, &d.record) {
+        c.text_in(x, row, &said, w, Pen::new(Ink::Warn));
+        row += 1;
+    }
     for line in markdown::wrap_plain(WHO, w, 2) {
         c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
         row += 1;
@@ -560,8 +594,40 @@ fn orchestrator_words(m: &Model<'_>, t: &Touch) -> String {
     }
 }
 
+/// Why there are no bullets before the task is read in full: who touched it isn't known.
+const UNSUPERVISED_UNREAD: &str = "its events aren't read yet";
+
+/// What stands for no notes: none, or that they weren't read.
+const fn no_notes(d: &AgentDetail) -> &'static str {
+    if d.notes_read {
+        "none read"
+    } else {
+        "notes not read yet"
+    }
+}
+
+/// What stands for no plan: none among the notes, or that they weren't read.
+fn no_plan(d: &AgentDetail) -> &'static str {
+    if d.notes_read {
+        "none posted: none of its notes has a task list (- [ ] a step)"
+    } else if d.notes_busy.is_some() {
+        "plan not read (server busy)"
+    } else {
+        "plan not read yet"
+    }
+}
+
 /// What the two bullets measure.
 const WHO: &str = "you = an agent named human · orchestrator = a non-holder with no launcher";
+
+/// Why too few runs for a tolerance may not be too few: tasks of the record not read.
+fn runs_unread(t: &Touch, r: &Record) -> Option<String> {
+    let unread = r.tasks.saturating_sub(r.read);
+    (t.tolerance.is_none() && unread > 0).then(|| {
+        let tasks = if unread == 1 { "task" } else { "tasks" };
+        format!("tolerance: {unread} {tasks} not read, their runs not counted")
+    })
+}
 
 /// The tolerance in words.
 fn tolerance_words(t: &Touch) -> String {
@@ -581,21 +647,69 @@ fn tolerance_words(t: &Touch) -> String {
     }
 }
 
-/// The record's figures, in two rows of four: each a number and what it counts.
-fn figures(r: &Record, role: Role) -> [(String, &'static str, Ink); 8] {
+/// One of the record's figures: a number, what it counts, and how many tasks it leaves
+/// out because what it counts from wasn't read.
+struct Figure {
+    value: String,
+    what: &'static str,
+    ink: Ink,
+    unread: usize,
+}
+
+impl Figure {
+    /// What stands beside a number that leaves tasks out.
+    fn not_read(&self) -> Option<String> {
+        (self.unread > 0).then(|| format!("{} not read", self.unread))
+    }
+}
+
+/// What stands for a number when nothing it counts from was read.
+const NO_NUMBER: &str = "–";
+
+/// The record's figures, in two rows of four.
+fn figures(r: &Record, role: Role) -> [Figure; 8] {
+    // What the task list says of every task.
+    let listed = |v: usize, what| Figure {
+        value: v.to_string(),
+        what,
+        ink: Ink::Fg,
+        unread: 0,
+    };
+    // What only the events of the tasks read in full say.
+    let unread = r.tasks.saturating_sub(r.read);
+    let events = |value: String, what| Figure {
+        value: if unread > 0 && r.read == 0 {
+            NO_NUMBER.to_owned()
+        } else {
+            value
+        },
+        what,
+        ink: Ink::Fg,
+        unread,
+    };
+    // What the audits of the closes judged say.
+    let audits = |value: String, what, ink| {
+        let none = r.unjudged > 0 && r.judged == 0;
+        Figure {
+            value: if none { NO_NUMBER.to_owned() } else { value },
+            what,
+            ink: if none { Ink::Fg } else { ink },
+            unread: r.unjudged,
+        }
+    };
     let n = |v: usize| v.to_string();
-    let median = r.median_claim.map_or_else(|| "–".to_owned(), short);
+    let median = r.median_claim.map_or_else(|| NO_NUMBER.to_owned(), short);
     match role {
         Role::Worker => [
-            (n(r.tasks), "tasks held", Ink::Fg),
-            (n(r.done), "closed done", Ink::Fg),
-            (n(r.released), "released", Ink::Fg),
-            (
+            listed(r.tasks, "tasks held"),
+            listed(r.done, "closed done"),
+            events(n(r.released), "released"),
+            audits(
                 format!("{}/{}", r.audited, r.due),
                 "closes audited",
                 Ink::Fg,
             ),
-            (
+            audits(
                 n(r.missed),
                 if r.missed == 1 {
                     "missed audit · fail"
@@ -604,19 +718,19 @@ fn figures(r: &Record, role: Role) -> [(String, &'static str, Ink); 8] {
                 },
                 if r.missed > 0 { Ink::Alarm } else { Ink::Fg },
             ),
-            (n(r.expired), "lease expiries", Ink::Fg),
-            (median, "median claim", Ink::Fg),
-            (n(r.taken_back), "taken back", Ink::Fg),
+            events(n(r.expired), "lease expiries"),
+            events(median, "median claim"),
+            events(n(r.taken_back), "taken back"),
         ],
         Role::Auditor => [
-            (n(r.tasks), "audits held", Ink::Fg),
-            (n(r.done), "closed done", Ink::Fg),
-            (n(r.released), "released", Ink::Fg),
-            (n(r.other), "closed otherwise", Ink::Fg),
-            (n(r.open), "open", Ink::Fg),
-            (n(r.expired), "lease expiries", Ink::Fg),
-            (median, "median claim", Ink::Fg),
-            (n(r.taken_back), "taken back", Ink::Fg),
+            listed(r.tasks, "audits held"),
+            listed(r.done, "closed done"),
+            events(n(r.released), "released"),
+            listed(r.other, "closed otherwise"),
+            listed(r.open, "open"),
+            events(n(r.expired), "lease expiries"),
+            events(median, "median claim"),
+            events(n(r.taken_back), "taken back"),
         ],
     }
 }
@@ -630,16 +744,38 @@ fn record(c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) -> u16 {
     let after = format!("{make} · {} role · last 30 days", d.role.name());
     section(c, x, y, w, "TRACK RECORD", &[(&after, Pen::new(Ink::Fg3))]);
     let col = w / 4;
-    for (i, (value, what, ink)) in figures(&d.record, d.role).into_iter().enumerate() {
+    let room = col.saturating_sub(1);
+    let figures = figures(&d.record, d.role);
+    // What a number leaves out stands beside it where each fits, else on a row of its
+    // own under its label.
+    let beside = figures.iter().all(|f| {
+        f.not_read()
+            .is_none_or(|n| width(&f.value) + width(" · ") + width(&n) <= usize::from(room))
+    });
+    let tall = if beside { 2 } else { 3 };
+    for (i, f) in figures.iter().enumerate() {
         let i = u16::try_from(i).unwrap_or(0);
         let cx = x + col * (i % 4);
-        let cy = y + 1 + (i / 4) * 2;
-        c.text_in(cx, cy, &value, col.saturating_sub(1), Pen::bold(ink));
-        c.text_in(cx, cy + 1, what, col.saturating_sub(1), Pen::new(Ink::Fg2));
+        let cy = y + 1 + (i / 4) * tall;
+        let end = c.text_in(cx, cy, &f.value, room, Pen::bold(f.ink));
+        c.text_in(cx, cy + 1, f.what, room, Pen::new(Ink::Fg2));
+        let Some(n) = f.not_read() else { continue };
+        let pen = Pen::new(Ink::Warn);
+        if beside {
+            c.text_in(
+                end,
+                cy,
+                &format!(" · {n}"),
+                (cx + room).saturating_sub(end),
+                pen,
+            );
+        } else {
+            c.text_in(cx, cy + 2, &n, room, pen);
+        }
     }
     let foot = record_foot(&d.record);
-    c.text_in(x, y + 5, &foot, w, Pen::new(Ink::Fg3));
-    y + 6
+    c.text_in(x, y + 1 + 2 * tall, &foot, w, Pen::new(Ink::Fg3));
+    y + 2 + 2 * tall
 }
 
 /// The record's foot: how audits are counted, and how much was read.
@@ -769,6 +905,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
                 Pen::new(Ink::Warn),
             );
         }
+        None if !d.notes_read => l.text(no_plan(d), Pen::new(Ink::Fg3)),
         None => l.text("none posted", Pen::new(Ink::Fg3)),
     }
     narrow_rest(m, &mut l, d);
@@ -781,6 +918,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
 fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     l.title("SUPERVISION", "without you");
     match &d.touch {
+        Some(_) if !d.full => l.text(UNSUPERVISED_UNREAD, Pen::new(Ink::Fg3)),
         Some(t) => {
             l.text(
                 format!(
@@ -798,6 +936,9 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
                 ),
                 Pen::new(Ink::Fg2),
             );
+            if let Some(said) = runs_unread(t, &d.record) {
+                l.text(said, Pen::new(Ink::Warn));
+            }
             l.text(WHO, Pen::new(Ink::Fg3));
         }
         None => l.text("it holds no claim", Pen::new(Ink::Fg3)),
@@ -810,14 +951,23 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
         "TRACK RECORD",
         &format!("{make} · {} · 30 days", d.role.name()),
     );
-    for (value, what, ink) in figures(&d.record, d.role) {
-        l.add(&[
-            (format!("{value} "), Pen::bold(ink)),
-            (what.to_owned(), Pen::new(Ink::Fg2)),
-        ]);
+    for f in figures(&d.record, d.role) {
+        let mut runs = vec![
+            (format!("{} ", f.value), Pen::bold(f.ink)),
+            (f.what.to_owned(), Pen::new(Ink::Fg2)),
+        ];
+        if let Some(n) = f.not_read() {
+            runs.push((format!(" · {n}"), Pen::new(Ink::Warn)));
+        }
+        l.add(&runs);
     }
     l.text(record_foot(&d.record), Pen::new(Ink::Fg3));
     l.title("NOTES", "newest first");
+    if let Some(said) = &d.notes_busy {
+        l.text(said.clone(), Pen::new(Ink::Warn));
+    } else if d.notes.is_empty() {
+        l.text(no_notes(d), Pen::new(Ink::Fg3));
+    }
     for n in &d.notes {
         l.add(&[
             (format!("{} ", m.clock(n.created_at)), Pen::new(Ink::Fg3)),
@@ -829,9 +979,15 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     if let Some(t) = d.task.as_ref().and_then(|t| t.claim.as_ref()) {
         l.text(
             format!(
-                "claimed {} · {} notes",
+                "claimed {} · {}",
                 m.clock(t.claimed_at),
-                d.notes.len()
+                match d.seen_until {
+                    Some(until) if until < m.now => {
+                        format!("{} notes up to {}", d.notes.len(), m.clock(until))
+                    }
+                    _ if d.notes_read => format!("{} notes", d.notes.len()),
+                    _ => "notes not read".to_owned(),
+                }
             ),
             Pen::new(Ink::Fg2),
         );
