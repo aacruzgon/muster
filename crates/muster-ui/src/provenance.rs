@@ -224,8 +224,9 @@ pub struct Provenance {
     /// It is work that closed done naming its pull request, after audit tasks began, and
     /// no audit task links to it: a missed audit.
     pub missed_audit: bool,
-    /// It closed done before audit tasks began ([`focus::audits_began`]) and none links
-    /// to it: no audit recorded, which is neither a pass nor a miss.
+    /// It closed done, none links to it, and its work went up before audit tasks began
+    /// ([`focus::before_audit_tasks`]): no audit recorded, which is neither a pass nor a
+    /// miss.
     pub before_audits: bool,
     /// The acceptance criteria.
     pub criteria: Vec<Criterion>,
@@ -282,7 +283,10 @@ impl Provenance {
         let done = task.outcome == Some(Growing::Known(Outcome::Done));
         let before_audits = done
             && audits.is_empty()
-            && closed_at.is_some_and(|c| focus::audits_began(&s.tasks).is_none_or(|b| c < b));
+            && closed_at.is_some_and(|closed| {
+                let named = pr.map(|(_, at)| at);
+                focus::before_audit_tasks(named, closed, focus::audits_began(&s.tasks))
+            });
         let missed_audit = done
             && audits.is_empty()
             && !before_audits

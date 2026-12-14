@@ -22,9 +22,9 @@
 //!   role, over 30 days ([`crate::focus::record`]): closed done, released, expired, taken
 //!   back, and for work, the audits its closes were due. A close is audited when an audit
 //!   task links to it ([`focus::linked_audits`]); one that names its pull request in its
-//!   holders' notes after audit tasks began, with none linked, is a **missed audit**,
-//!   counted as a failure; one from before audit tasks began has no audit recorded and
-//!   counts neither way.
+//!   holders' notes, with none linked, is a **missed audit**, counted as a failure; one
+//!   whose work went up before audit tasks began ([`focus::before_audit_tasks`]) has no
+//!   audit recorded and counts neither way.
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ActorView, AgentView, Growing, HistoryView, NoteView, TaskView};
@@ -104,8 +104,8 @@ pub struct Record {
     pub passed: usize,
     /// The ones no audit task links to: missed, a failure.
     pub missed: usize,
-    /// Closes done before audit tasks began, with none linked: no audit recorded, not
-    /// counted either way.
+    /// Closes done whose work went up before audit tasks began, with none linked: no
+    /// audit recorded, not counted either way.
     pub before_audits: usize,
     /// The median claim, over the claims read in full that ended.
     pub median_claim: Option<SignedDuration>,
@@ -446,8 +446,8 @@ fn stretches(
 }
 
 /// A close done by work: audited when an audit task links to it, its newest audit's
-/// outcome counting; with none linked, no audit recorded when it closed before audit
-/// tasks began, else missed when its holders' notes name its pull request. Its links
+/// outcome counting; with none linked, no audit recorded when its work went up before
+/// audit tasks began, else missed when its holders' notes name its pull request. Its links
 /// unread, nothing is known.
 fn audits(
     r: &mut Record,
@@ -473,12 +473,14 @@ fn audits(
         .rev()
         .find(|e| e.verb == Growing::Known(EventVerb::Closed))
         .map_or(t.updated_at, |e| e.at);
-    if began.is_none_or(|b| closed < b) {
+    let holders = crate::provenance::holders(t, events);
+    let pr = focus::worker_pr(t.report.as_deref(), notes, &holders);
+    let named = pr.and_then(|(_, at)| at);
+    if focus::before_audit_tasks(named, closed, began) {
         r.before_audits += 1;
         return;
     }
-    let holders = crate::provenance::holders(t, events);
-    if focus::worker_pr(t.report.as_deref(), notes, &holders).is_some() {
+    if pr.is_some() {
         r.due += 1;
         r.missed += 1;
     }

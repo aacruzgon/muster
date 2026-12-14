@@ -41,7 +41,7 @@
  2h00m median claim
  0 taken back
  audits are linked audit tasks; a missed audit counts
- as a fail · 1 closed before audit tasks began: no
+ as a fail · 1 from before audit tasks began: no
  audit recorded, not counted · 7 of 14 read in full
 
  NOTES  newest first

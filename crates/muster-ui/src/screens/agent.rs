@@ -646,7 +646,7 @@ fn record(c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) -> u16 {
 fn record_foot(r: &Record) -> String {
     let before = if r.before_audits > 0 {
         format!(
-            " · {} closed before audit tasks began: no audit recorded, not counted",
+            " · {} from before audit tasks began: no audit recorded, not counted",
             r.before_audits
         )
     } else {

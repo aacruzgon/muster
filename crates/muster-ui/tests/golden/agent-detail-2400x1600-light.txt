@@ -24,7 +24,7 @@
  16:30  finding   Stamps can arrive 0.6 s late (P0.4 agrees).        │tasks held               closed done              released                 closes audited
  15:23  progress  Yes: 5 s per recipient.                            │1                        2                        2h00m                    0
  15:22  question  Batch window 5 s per recipient?                    │missed audit · fail      lease expiries           median claim             taken back
- 15:02  progress  Read ADR 0004 and 0006; starting the reader.       │audits are linked audit tasks; a missed audit counts as a fail · 1 closed before audit tasks began:…
+ 15:02  progress  Read ADR 0004 and 0006; starting the reader.       │audits are linked audit tasks; a missed audit counts as a fail · 1 from before audit tasks began: n…
                                                                      │
  PEEK last lines of its Rex pane ─────────────────────────────────── │STEER later: v1 shows the command, not the button ──────────────────────────────────────────────────
  not available yet · a read-only rex capture is DESIGN.md §11, ques… │[message]    $ rex-agent tell r4-notifier "…"

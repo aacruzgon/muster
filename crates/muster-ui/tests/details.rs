@@ -467,7 +467,7 @@ fn the_track_record_counts_a_missed_audit_as_a_fail() {
     assert_eq!(r.read, 7);
     let page = text(&s, Focus::Agent("mac:r4-notifier".parse().unwrap()), 60);
     assert!(page.contains("1 missed audit · fail"), "{page}");
-    assert!(page.contains("1 closed before audit tasks began"), "{page}");
+    assert!(page.contains("1 from before audit tasks began"), "{page}");
 }
 
 #[test]
@@ -583,12 +583,12 @@ fn live_cases_take_their_audits_from_links() {
             false
         )
     );
-    // muster-25: PR #471; its newest audit (round 3, muster-259) is still claimed. A
-    // finding naming PR #504 isn't its pull request.
-    let (pr, audits, rung, ..) = live("muster-25");
+    // muster-25: PR #471; its newest audit (round 3, muster-259) counts. A finding
+    // naming PR #504 isn't its pull request.
+    let (pr, audits, rung, missed, _, stale) = live("muster-25");
     assert_eq!(pr, Some(471));
     assert_eq!(audits, ["muster-247", "muster-253", "muster-259"]);
-    assert_eq!(rung, Rung::Current);
+    assert_eq!((rung, missed, stale), (Rung::Done, false, false));
     // muster-115: the re-audit muster-129, not the first audit muster-123, counts.
     let (pr, audits, rung, missed, ..) = live("muster-115");
     assert_eq!(
@@ -614,16 +614,70 @@ fn live_cases_mentioning_a_pr_are_neither_audited_nor_missed() {
 }
 
 #[test]
-fn live_cases_before_audit_tasks_and_a_real_miss() {
+fn live_cases_up_for_audit_before_audit_tasks_began_are_not_missed() {
     // muster-48 closed on 11 December, before the first audit task (muster-78): no
     // audit recorded, gray; its PR is #199, not the "#2" its last report ends with.
     let (pr, audits, rung, missed, before, _) = live("muster-48");
     assert_eq!(pr, Some(199));
     assert!(audits.is_empty() && !missed && before);
     assert_eq!(rung, Rung::Unrecorded);
-    // muster-71 closed after audit tasks began; its worker's PR #232 was "ready for
-    // audit" and no audit task links to it: a missed audit.
-    let (pr, audits, _, missed, before, _) = live("muster-71");
-    assert_eq!(pr, Some(232));
-    assert!(audits.is_empty() && missed && !before);
+    // muster-71 and muster-72 closed after muster-78 was created, but their pull
+    // requests went up, and were audited, before it was: not missed.
+    for (task, number) in [("muster-71", 232), ("muster-72", 235)] {
+        let (pr, audits, rung, missed, before, _) = live(task);
+        assert_eq!(pr, Some(number), "{task}");
+        assert!(audits.is_empty() && !missed && before, "{task}");
+        assert_eq!(rung, Rung::Unrecorded, "{task}");
+    }
+}
+
+#[test]
+fn a_tie_between_pull_requests_goes_to_the_first_named() {
+    // muster-168's holder names its own PR #386 and the #375 it builds on twice each,
+    // and its report ends with #375; its one linked audit is `Audit PR #386`.
+    let (pr, audits, ..) = live("muster-168");
+    assert_eq!(pr, Some(386));
+    assert_eq!(audits, ["muster-177"]);
+}
+
+#[test]
+fn work_that_went_up_before_audit_tasks_began_is_not_a_miss_wherever_it_is_drawn() {
+    let mut s = fixture("agent-detail");
+    let missed = agent(&s, "mac:r4-notifier").record;
+    assert_eq!((missed.due, missed.missed, missed.before_audits), (5, 1, 1));
+    // The first audit task created after the missed task's holder named its PR, but
+    // before that task closed: the track record and the task's screen both turn gray.
+    let task = s
+        .dossiers
+        .as_ref()
+        .unwrap()
+        .details
+        .iter()
+        .find(|d| {
+            let p = provenance(&s, &d.task.id.to_string());
+            p.missed_audit
+        })
+        .map(|d| d.task.id.to_string())
+        .expect("the missed one");
+    let p = provenance(&s, &task);
+    let named = p.pr.expect("it names its PR").1;
+    let closed = p.task.updated_at;
+    assert!(named < closed, "{named} {closed}");
+    let between = named + SignedDuration::from_secs(1);
+    let audits: Vec<String> = s
+        .tasks
+        .iter()
+        .filter(|t| focus::role(t) == Role::Auditor)
+        .map(|t| t.id.to_string())
+        .collect();
+    for a in &audits {
+        let mut t = task_json(&s, a);
+        let created: Timestamp = t["created_at"].as_str().unwrap().parse().unwrap();
+        t["created_at"] = serde_json::json!(created.max(between).to_string());
+        put_task(&mut s, t);
+    }
+    let p = provenance(&s, &task);
+    assert!(p.before_audits && !p.missed_audit);
+    let r = agent(&s, "mac:r4-notifier").record;
+    assert_eq!((r.due, r.missed, r.before_audits), (4, 0, 2));
 }

@@ -406,7 +406,7 @@ fn staleness(p: &Provenance) -> (String, Ink) {
             ),
         },
         (None, _) if p.before_audits => (
-            "no audit recorded: it closed before audit tasks began".to_owned(),
+            "no audit recorded: from before audit tasks began".to_owned(),
             Ink::Fg3,
         ),
         (None, Some((n, _))) if p.missed_audit => (

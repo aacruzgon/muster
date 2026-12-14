@@ -103,15 +103,27 @@ pub fn linked_audits<'a>(
     out
 }
 
-/// When audit tasks began: the creation of the first audit task in the list. A task closed
-/// before then was closed before audits were Muster tasks, so it has no audit recorded,
-/// and that is not a missed audit.
+/// When audit tasks began: the creation of the first audit task in the list
+/// ([`before_audit_tasks`]).
 pub fn audits_began(tasks: &[TaskView]) -> Option<Timestamp> {
     tasks
         .iter()
         .filter(|t| role(t) == Role::Auditor)
         .map(|t| t.created_at)
         .min()
+}
+
+/// Whether work went up before audit tasks began (`began`), so that its audit, if it had
+/// one, was no Muster task: no audit recorded, and not a missed one. Work goes up when a
+/// holder first names its pull request (`named`, [`worker_pr`]), else when it closed: a
+/// pull request audited just before the first audit task can close just after it. With no
+/// audit task at all, all work is from before.
+pub fn before_audit_tasks(
+    named: Option<Timestamp>,
+    closed: Timestamp,
+    began: Option<Timestamp>,
+) -> bool {
+    began.is_none_or(|b| named.unwrap_or(closed) < b)
 }
 
 /// Task `id`'s links as read: its full read's, else the poll's; none when neither read it.
@@ -126,8 +138,9 @@ pub fn links_of<'a>(snapshot: &'a Snapshot, id: &TaskId) -> Option<&'a [LinkView
 
 /// The pull request a task's holders say is theirs, and when one of them first named it:
 /// of the pull requests named in its holders' progress and report notes, the one named
-/// most, the newest on a tie; else the one its report names most. A finding, or another
-/// agent's note, often names another task's pull request, so neither counts.
+/// most, the first named on a tie (a worker names its own before one it builds on); else
+/// the one its report names most. A finding, or another agent's note, often names another
+/// task's pull request, so neither counts.
 pub fn worker_pr(
     report: Option<&str>,
     notes: &[NoteView],
@@ -137,31 +150,26 @@ pub fn worker_pr(
         holders.contains(&n.author)
             && matches!(n.kind.known(), Some(NoteKind::Progress | NoteKind::Report))
     };
-    // Each number with how often it is named and where it was last named.
-    let mut tally: Vec<(u64, usize, usize)> = Vec::new();
-    let mut count = |n: u64, at: usize| match tally.iter_mut().find(|(m, _, _)| *m == n) {
-        Some(t) => {
-            t.1 += 1;
-            t.2 = at;
-        }
-        None => tally.push((n, 1, at)),
-    };
-    let mut at = 0;
-    for n in notes.iter().filter(theirs) {
-        for pr in crate::model::prs_named(&n.body) {
-            at += 1;
-            count(pr, at);
+    let mut named: Vec<u64> = notes
+        .iter()
+        .filter(theirs)
+        .flat_map(|n| crate::model::prs_named(&n.body))
+        .collect();
+    if named.is_empty() {
+        named = report.map(crate::model::prs_named).unwrap_or_default();
+    }
+    // Each number with how often it is named, in the order first named.
+    let mut tally: Vec<(u64, usize)> = Vec::new();
+    for n in named {
+        match tally.iter_mut().find(|(m, _)| *m == n) {
+            Some(t) => t.1 += 1,
+            None => tally.push((n, 1)),
         }
     }
-    if at == 0 {
-        for pr in report.map(crate::model::prs_named).unwrap_or_default() {
-            at += 1;
-            count(pr, at);
-        }
-    }
-    let (pr, _, _) = tally
+    // `min_by_key` keeps the first of equals: on a tie, the first named.
+    let (pr, _) = tally
         .into_iter()
-        .max_by_key(|(_, times, last)| (*times, *last))?;
+        .min_by_key(|(_, times)| std::cmp::Reverse(*times))?;
     let first = notes
         .iter()
         .filter(theirs)

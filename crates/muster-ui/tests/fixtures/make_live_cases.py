@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Builds live-cases.json: real tasks from this deployment's own Muster project, read with
-GET requests only, on which round 1 of the task detail (05) matched audits wrongly
-(PR #502's audit, muster-258). Each case is read in full; the tasks they link are in the
-list, and their audits are read in full for their events (notes dropped). Every task's
-brief is cut short: the rules here don't read it.
+GET requests only, on which the task detail (05) once matched audits or pull requests
+wrongly (PR #502's audits, muster-258 and muster-264). Each case is read in full; the tasks
+they link are in the list, and their audits are read in full for their events (notes
+dropped). Every task's brief is cut short: the rules here don't read it.
 
 Usage, from a directory to fill (never against anything but a read):
 
@@ -20,7 +20,7 @@ import os
 import sys
 
 CASES = ["muster-223", "muster-25", "muster-211", "muster-107", "muster-115", "muster-220",
-         "muster-48", "muster-71"]
+         "muster-48", "muster-71", "muster-72", "muster-168"]
 # The first audit task: when audit tasks began.
 FIRST_AUDIT = "muster-78"
 
