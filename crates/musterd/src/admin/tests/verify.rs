@@ -1385,3 +1385,87 @@ async fn a_torn_claim_takeover_or_release_is_a_finding() {
         "{error}"
     );
 }
+
+/// A database with every state the store makes, exported and imported into an empty one
+/// through the export's encoder and the import's decoder: the copy holds the same projects,
+/// tasks (but for their claims and the database's clocks), links and notes, and passes
+/// `verify` (docs/procedures.md, "Export, import and restore").
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
+    let Some((source_server, source_rig)) = migrated().await else {
+        return;
+    };
+    let source = store(&source_rig, &source_server).await;
+    everything(&source).await;
+    every_change_of_state(&source, &"uwb".parse().unwrap()).await;
+    let page = core::num::NonZeroU32::new(1000).unwrap();
+    let mut pages = source.export(page);
+    let mut file = Vec::new();
+    while let Some(next) = pages.next().await {
+        file.extend_from_slice(&crate::routes::export_lines(&next.unwrap()).unwrap());
+    }
+    let before = source.export(page).collect().await.unwrap();
+
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let copy = store(&rig, &server).await;
+    let (lines, _) = crate::routes::decode_import(&file).unwrap();
+    let report = fresh(
+        copy.import(&by("mac:orch"), &lines, &answered)
+            .await
+            .unwrap(),
+    );
+    assert!(report.skipped_links.is_empty(), "{report:?}");
+    assert_eq!(usize::try_from(report.links).unwrap(), before.links.len());
+
+    let after = copy.export(page).collect().await.unwrap();
+    let held = before
+        .tasks
+        .iter()
+        .filter(|t| t.status() == muster_core::Status::InProgress)
+        .count();
+    assert!(held > 0, "the file has a held task to import as open");
+    let carried = |tasks: &[muster_core::Task]| -> Vec<serde_json::Value> {
+        tasks
+            .iter()
+            .map(|task| {
+                let mut view = serde_json::to_value(muster_api::TaskView::from(task)).unwrap();
+                let fields = view.as_object_mut().unwrap();
+                for key in ["claim", "last_claim", "created_at", "updated_at"] {
+                    fields.remove(key);
+                }
+                if fields["status"] == "in_progress" {
+                    fields["status"] = "open".into();
+                }
+                view
+            })
+            .collect()
+    };
+    assert_eq!(carried(&after.tasks), carried(&before.tasks));
+    assert!(
+        after
+            .tasks
+            .iter()
+            .all(|t| t.claim().is_none() && t.last_claim().is_none())
+    );
+    let projects = |projects: &[muster_core::Project]| -> Vec<muster_core::Project> {
+        projects
+            .iter()
+            .map(|p| muster_core::Project {
+                created_at: Timestamp::UNIX_EPOCH,
+                ..p.clone()
+            })
+            .collect()
+    };
+    assert_eq!(projects(&after.projects), projects(&before.projects));
+    assert_eq!(after.links, before.links);
+    assert_eq!(after.notes, before.notes);
+
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
+}
