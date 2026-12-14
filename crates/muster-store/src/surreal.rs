@@ -56,6 +56,7 @@ use surrealdb::opt::auth;
 use surrealdb::types::{AuthError, Datetime, NotAllowedError, QueryError, SurrealValue, Value};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::feed::{ChangeRow, FeedPaging};
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
@@ -110,7 +111,17 @@ pub struct ConnectOptions {
     /// [`TransactionTimedOut`] as its source. Migrations aren't bounded by it: an index build
     /// may take longer.
     pub transaction_timeout: Duration,
+    /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
+    /// own limit on one WebSocket message. A reply past it fails every call in flight on the
+    /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
+    /// with the data are sized to stay far under it (the change feed's pages come to an
+    /// eighth of it). Tests set it low to reach it with a few tasks. An embedded engine has
+    /// no messages and ignores it.
+    pub max_reply: usize,
 }
+
+/// The SDK's limit on one WebSocket message, 64 MiB: [`ConnectOptions::max_reply`]'s default.
+pub const MAX_REPLY: usize = 64 << 20;
 
 impl ConnectOptions {
     /// Options for `endpoint`, namespace and database, signing in with `credentials`, with
@@ -129,7 +140,13 @@ impl ConnectOptions {
             session: SessionPolicy::default(),
             retry: RetryPolicy::default(),
             transaction_timeout: TRANSACTION_TIMEOUT,
+            max_reply: MAX_REPLY,
         }
+    }
+
+    /// The bytes a change-feed page should come to: an eighth of [`Self::max_reply`].
+    pub(crate) fn feed_budget(&self) -> u64 {
+        u64::try_from(self.max_reply / 8).unwrap_or(u64::MAX)
     }
 }
 
@@ -1004,6 +1021,9 @@ pub struct Connection {
     db: Surreal<Any>,
     /// Whether the session expires: false only for an embedded engine without sign-in.
     expires: bool,
+    /// The bytes a page of the clock guard's read should come to
+    /// ([`ConnectOptions::feed_budget`]).
+    feed_budget: u64,
 }
 
 impl Connection {
@@ -1046,7 +1066,9 @@ impl Connection {
                 Some(token)
             }
         };
-        let db = any::connect(options.endpoint.as_str()).await?;
+        let websocket = surrealdb::opt::WebsocketConfig::new().max_message_size(options.max_reply);
+        let config = surrealdb::opt::Config::new().websocket(websocket)?;
+        let db = any::connect((options.endpoint.as_str(), config)).await?;
         let expires = token.is_some();
         if let Some(token) = token {
             db.authenticate(token.access).await?;
@@ -1054,7 +1076,11 @@ impl Connection {
         db.use_ns(options.namespace.as_str())
             .use_db(options.database.as_str())
             .await?;
-        Ok(Self { db, expires })
+        Ok(Self {
+            db,
+            expires,
+            feed_budget: options.feed_budget(),
+        })
     }
 
     /// Begins a transaction on a clone of this session. A refused token is
@@ -1164,7 +1190,9 @@ pub struct ClockReading {
     /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004), unless
     /// [`ClockReading::lag_is_lower_bound`].
     pub stamp: Option<Versionstamp>,
-    /// Whether the read stopped paging (at 32 pages of 1,000 change sets for each table) before the end of the feed, so
+    /// Whether the read stopped paging (at 32 pages for each table, growing twofold from one
+    /// change set to 1,000: about 23,000 change sets of small commits) before the end of the
+    /// feed, so
     /// `stamp` is the newest it reached, not the newest there is, and the lag is at least
     /// what [`ClockCheck::Behind`] says. The verdict is exact either way: one stamp at or
     /// after the clock is enough to be behind.
@@ -1190,13 +1218,9 @@ pub struct SurrealStore {
     shared: Arc<Shared>,
 }
 
-/// One change set's stamp, as `SHOW CHANGES` returns it; its changes are S6's to read.
-#[derive(Debug, SurrealValue)]
-struct StampRow {
-    versionstamp: u64,
-}
-
-/// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap.
+/// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap. A
+/// page asks for fewer when the change sets are large, and the first pages fewer as they grow
+/// from one, at most twofold a page ([`FeedPaging`]).
 const STAMP_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 
 /// The most pages the clock guard reads of one table's feed. A page costs about 11 ms over a
@@ -1245,6 +1269,7 @@ async fn newest_stamp_at_or_after(
 ) -> Result<NewestStamp, Fail> {
     // An instant before the epoch is behind every stamp: read from the start of the feed.
     let start = Versionstamp::at(at).unwrap_or(Versionstamp::ZERO);
+    let budget = conn.feed_budget;
     conn.once(Access::ReadOnly, deadline, |tx| async move {
         let result = async {
             let mut newest: Option<Versionstamp> = None;
@@ -1253,11 +1278,14 @@ async fn newest_stamp_at_or_after(
             for table in FeedTable::ALL {
                 let mut since = start;
                 let mut pages = 0_u32;
+                // `SHOW CHANGES` returns the whole change sets, `task`'s with every task its
+                // commit wrote: a page asks for as many as fit the budget (GitHub #459).
+                let sizes = FeedPaging::new();
                 loop {
-                    let mut res = tx
-                        .run(Stmt::show_changes(table, since, paging.page))
-                        .await?;
-                    let rows: Vec<StampRow> = res.take(0)?;
+                    let size = sizes.size(budget, paging.page);
+                    let mut res = tx.run(Stmt::show_changes(table, since, size)).await?;
+                    let rows: Vec<ChangeRow> = res.take(0)?;
+                    sizes.read_pages(&[&rows]);
                     pages += 1;
                     read += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:
@@ -1269,7 +1297,7 @@ async fn newest_stamp_at_or_after(
                     if let Some(v) = page {
                         newest = Some(newest.map_or(v, |n| n.max(v)));
                     }
-                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= paging.page.get());
+                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= size.get());
                     match page {
                         Some(v) if full && v.get() < u64::MAX => {
                             if pages >= paging.max_pages {
@@ -1517,6 +1545,11 @@ impl SurrealStore {
     /// statement to bound itself on the server too (the search's `TIMEOUT $bound`).
     pub(crate) fn transaction_timeout(&self) -> Duration {
         self.shared.options.transaction_timeout
+    }
+
+    /// The bytes a page of the change feed should come to ([`ConnectOptions::feed_budget`]).
+    pub(crate) fn feed_budget(&self) -> u64 {
+        self.shared.options.feed_budget()
     }
 
     /// A new call's deadline.
@@ -1857,6 +1890,13 @@ impl Store for SurrealStore {
         crate::telemetry::observe("ready", read::ready(self, query, now, Some(bytes))).await
     }
 
+    async fn ready_revisions(
+        &self,
+        now: Timestamp,
+    ) -> StoreResult<Vec<(TaskId, muster_core::Revision)>> {
+        crate::telemetry::observe("ready_revisions", read::ready_revisions(self, now)).await
+    }
+
     async fn task(&self, id: &TaskId) -> StoreResult<Task> {
         crate::telemetry::observe("task", read::task(self, id)).await
     }
@@ -2117,7 +2157,21 @@ impl Store for SurrealStore {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
-        crate::telemetry::observe("changes_since", feed::changes_since(self, since, limit)).await
+        let paging = FeedPaging::new();
+        self.changes_since_paged(since, limit, &paging).await
+    }
+
+    async fn changes_since_paged(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+        paging: &FeedPaging,
+    ) -> StoreResult<Vec<ChangeSet>> {
+        crate::telemetry::observe(
+            "changes_since",
+            feed::changes_since(self, since, limit, paging),
+        )
+        .await
     }
 
     async fn deferrals_ended(
@@ -3109,7 +3163,7 @@ pub(crate) mod tests {
                 ))
                 .await
                 .unwrap();
-            let rows: Vec<StampRow> = res.take(0).unwrap();
+            let rows: Vec<ChangeRow> = res.take(0).unwrap();
             let all = rows.len();
             assert_eq!(all, 1000, "more change sets than one page holds");
             let found = newest_stamp_at_or_after(
@@ -3148,7 +3202,9 @@ pub(crate) mod tests {
             let store = mem_store().await;
             let before = Timestamp::now();
             tokio::time::sleep(Duration::from_millis(5)).await;
-            // 2,100 commits: three pages of 1,000 in `event`, and `task` has none.
+            // 2,100 commits in `event`, and `task` has none. The pages grow twofold from one
+            // change set to 512, 1,023 in ten pages, and the rest ask for 1,000 each, these
+            // being small: twelve pages.
             let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
                           verb = 'expired', at = time::now();";
             let raw = raw(&store);
@@ -3161,14 +3217,14 @@ pub(crate) mod tests {
                 page: STAMP_PAGE,
                 max_pages,
             };
-            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(3))
+            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(12))
                 .await
                 .unwrap();
-            assert!(all.complete, "three pages reach the end");
-            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(2))
+            assert!(all.complete, "twelve pages reach the end");
+            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(11))
                 .await
                 .unwrap();
-            assert!(!capped.complete, "two pages stop short");
+            assert!(!capped.complete, "eleven pages stop short");
             let (all, capped) = (all.stamp.unwrap(), capped.stamp.unwrap());
             assert!(capped < all, "{capped:?} is short of {all:?}");
             // Either way the verdict is behind, and the capped lag is the shorter.
@@ -3191,6 +3247,39 @@ pub(crate) mod tests {
                     pages: 2
                 }
             );
+        });
+    }
+
+    /// The guard's pages are as long as fit the feed's budget, an eighth of
+    /// [`ConnectOptions::max_reply`], at the size of the largest change set the last page
+    /// held: `SHOW CHANGES` returns change sets whole, and a page of 1,000 commits of large
+    /// tasks was a reply past the SDK's limit, which failed `open` (GitHub #459). Twelve
+    /// commits of 20 KB each, with a budget of 64 KiB, take several pages of `event`.
+    #[test]
+    fn the_clock_guard_pages_by_the_size_of_the_change_sets() {
+        run(|| async {
+            let mut options = mem_options();
+            options.max_reply = 512 << 10;
+            let store = migrated(options).await;
+            let before = Timestamp::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
+                          verb = 'expired', at = time::now(), \
+                          after = { text: string::repeat('m', 20000) };";
+            let raw = raw(&store);
+            raw.run_text(&create.repeat(12)).await.unwrap();
+            let found = newest_stamp_at_or_after(
+                &raw,
+                before,
+                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                CLOCK_PAGING,
+            )
+            .await
+            .unwrap();
+            assert!(found.complete && found.stamp.is_some(), "{found:?}");
+            // One page of `task`, and more than one of `event`: one change set, then as many
+            // of 20 KB as fit 64 KiB.
+            assert!(found.pages >= 5, "{found:?}");
         });
     }
 

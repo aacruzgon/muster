@@ -26,6 +26,13 @@
 //! still sent (GitHub #259). It never reads before where it started: the overlap before the
 //! cursor, or the clock.
 //!
+//! **Its reads of the feed** go through the feed's store ([`AppState::feed_store`]), the
+//! notifier's connection in `musterd serve`, not the requests', and each stream sizes its own
+//! pages by the change sets it read ([`Store::changes_since_paged`]): a reply past the SDK's
+//! limit resets the connection it came on and fails every call in flight there (GitHub #459).
+//! A read cut short by a page that failed goes on from its last change set at once
+//! ([`crate::feed::Follower::sort_read`]).
+//!
 //! **A stop ends it.** When `musterd` stops ([`AppState::stop`]), the stream ends, so the
 //! graceful drain doesn't wait on a stream that never would (GitHub #216); a client
 //! reconnects with its `Last-Event-ID` once `musterd` is back.
@@ -43,7 +50,7 @@ use axum::routing::get;
 use futures_util::stream::{self, Stream, StreamExt as _};
 use muster_api::{HistoryView, StreamItem};
 use muster_core::{ExitCode, Versionstamp};
-use muster_store::Store;
+use muster_store::{FeedPaging, Store};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -93,6 +100,8 @@ struct Follow<S> {
     state: AppState<S>,
     /// Its place in the change feed.
     feed: Follower,
+    /// How many change sets its pages of the feed ask for: its own, sized by what it read.
+    paging: FeedPaging,
     resume: Option<Cursor>,
     ready: VecDeque<Event>,
     started: bool,
@@ -110,6 +119,7 @@ impl<S: Store + 'static> Follow<S> {
         Self {
             state,
             feed: Follower::new(first, seen),
+            paging: FeedPaging::new(),
             resume,
             ready: VecDeque::new(),
             started: false,
@@ -120,8 +130,12 @@ impl<S: Store + 'static> Follow<S> {
     /// from the overlap before the newest stamp sent ([`Follower::since`]).
     async fn read(&mut self) -> Result<(), muster_store::StoreError> {
         let since = self.feed.since();
-        let page = self.state.store().changes_since(since, PAGE).await?;
-        let Page { fresh, end } = self.feed.sort(page);
+        let page = self
+            .state
+            .feed_store()
+            .changes_since_paged(since, PAGE, &self.paging)
+            .await?;
+        let Page { fresh, end } = self.feed.sort_read(page, self.paging.cut_short());
         for set in fresh {
             self.feed.delivered(set.versionstamp);
             for (index, entry) in set.entries.iter().enumerate() {

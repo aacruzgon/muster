@@ -160,11 +160,11 @@ While `musterd` connects to SurrealDB and checks the schema, socket requests (`e
 | --- | --- | --- |
 | `musterd admin migrate` | Holds the admin lock while taking an export and applying the missing schema migrations in order ([Operations](operations.md#install-and-update)) | direct, with `musterd` stopped, as `muster_admin` |
 | `musterd admin verify --manifest M` | Counts match the manifest; every field has its type and enum value, and every required or defaulted field is set, which an import doesn't check; every edge points at a task; no task is in progress without a claim; every task's `rev`, `status` and `claim_epoch` agree with its events, so a torn export fails ([Backup](backup-and-recovery.md#what-catches-a-torn-export)). Verification also requires an empty `event_archive` table ([Event retention](backup-and-recovery.md#event-retention)). | direct, as `muster_admin` |
-| `musterd admin expire-all [--direct]` | Ends every claim, live leases included, as expired, in one transaction (`muster_core::decide_expire_all`), so a worker still alive revives its claim by renewing ([Concurrency](concurrency.md#leases)). In direct mode it holds the admin lock for the operation. | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
+| `musterd admin expire-all [--direct]` | Ends every claim, live leases included, as expired, one task at a time, each in a transaction of its own (`muster_core::decide_expire_all`), so a worker still alive revives its claim by renewing ([Concurrency](concurrency.md#leases)). A failure part way leaves the claims ended before it ended: run it again to end the rest. In direct mode it holds the admin lock for the operation. | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Starts a throwaway in-memory SurrealDB, imports a plaintext export into it with the `surreal import` CLI as its root, and runs `verify`; an import that exits non-zero fails the test ([Backup](backup-and-recovery.md#how-an-export-is-made)) | a throwaway `surreal start memory` |
 | `musterd admin define-users` | Defines the namespace and the `STRICT` database if they don't exist, then the `musterd`, `muster_admin` and `muster_backup` users from their password files, each with `DURATION FOR TOKEN 1h, FOR SESSION NONE` written out ([Security](security.md#surrealdb-credentials)): at setup and after every restore | direct, as root |
 | `musterd admin token rotate MACHINE` | Issues a new machine token and writes its hash to `~/.local/state/musterd/machine-tokens.toml` (the unit's state directory; `~/.config/muster` is read-only to `musterd`); the old one stops working at once | socket |
-| `musterd admin archive-events select\|delete [--direct]` | The event archive's two steps ([Backup](backup-and-recovery.md#event-retention)): `select --out FILE [--limit N]` writes the oldest events older than 365 days by `musterd`'s clock, never a task's newest or its newest record of its status, as JSON Lines (mode `0600`), at most `N` (1000) or what fits in one reply, and prints `{"cutoff", "count", "has_more"}`; `delete --ids-file FILE` deletes the event ids in a JSON array by one cut-off from `musterd`'s clock and prints `{"deleted"}`, refusing the whole request (exit 1) if one is younger, or is a task's newest or its newest record of its status. `delete` stops with exit 9 on an archive marker left committed, or on `musterd`'s clock ahead of SurrealDB's or a minute or more behind it | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
+| `musterd admin archive-events select\|delete [--direct]` | The event archive's two steps ([Backup](backup-and-recovery.md#event-retention)): `select --out FILE [--limit N]` writes the oldest events older than 365 days by `musterd`'s clock, never a task's newest or its newest record of its status, as JSON Lines (mode `0600`), at most `N` (default 1000; a larger `N` is capped at 1000) and no more than fit the reply budget, and prints `{"cutoff", "count", "has_more"}`; `delete --ids-file FILE` deletes the event ids in a JSON array by one cut-off from `musterd`'s clock and prints `{"deleted"}`, refusing the whole request (exit 1) if one is younger, or is a task's newest or its newest record of its status. `delete` stops with exit 9 on an archive marker left committed, or on `musterd`'s clock ahead of SurrealDB's or a minute or more behind it; `select` stops with exit 9 on an event too large for one reply, naming it | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 
 `--root-password-file FILE` reads root's password from `FILE` instead of `/etc/muster/root.pass` (a leading `~/` is the home directory): a single-user install keeps it in its own mode-700 configuration directory and runs `define-users` without sudo ([macOS quick start](quickstart-macos.md)). On this deployment, at setup and after every restore, run `sudo /home/acruzgon/.local/bin/musterd --config /home/acruzgon/.config/muster/musterd.toml admin define-users`. It needs sudo to read root's mode `0600` `/etc/muster/root.pass`, and the binary's full path, since sudo's `secure_path` leaves out `~/.local/bin`. The explicit config path keeps sudo's root home from selecting `/root/.config/muster/musterd.toml`, and locates the three database users' password files beside the intended config. `define-users` defines the database user named `musterd`; keep `database_user = "musterd"` when using it.
 
@@ -185,7 +185,7 @@ Admin commands print text; `token rotate` prints only the new token on stdout. T
 | 5 | Busy, including a clock behind the change feed; writes are refused until it catches up |
 | 6 | `musterd` or SurrealDB unreachable, `musterd` still starting, or SurrealDB sign-in refused |
 | 7 | Older-schema manifest: skipped, not verified; the binary has no checks for that schema |
-| 9 | Verification found invalid data; `archive-events delete` found an archive marker left committed, or `musterd`'s clock out of bounds against SurrealDB's ([Backup](backup-and-recovery.md#event-retention)); a reply couldn't be read, an internal error or an output failure |
+| 9 | Verification found invalid data; `archive-events delete` found an archive marker left committed, or `musterd`'s clock out of bounds against SurrealDB's, and `archive-events select` found an event too large for one reply ([Backup](backup-and-recovery.md#event-retention)); a reply couldn't be read, an internal error or an output failure |
 
 Builds and deploys run from the Mac with `cargo xtask deploy` ([Operations](operations.md#install-and-update)).
 
@@ -205,6 +205,25 @@ Every command takes `--json` and prints one JSON document on stdout; errors go t
 | 7 | Version mismatch between CLI and server | Update the CLI |
 | 8 | Not authorized: a missing or wrong machine token, a peer the server's peer check refuses (in `tailscale` mode, a node that isn't allowed: [Security](security.md#peer-check-modes)), or an agent whose machine isn't the token's | Report; don't work around it |
 | 9 | Internal error: an invariant is broken on the server (it found a record that doesn't add up), or a local I/O failure the CLI can't recover from (reading standard input, writing standard output, finding the working directory). A bug or a broken environment, not the caller's fault; not retryable | Report it; don't change the command |
+
+### Exit codes and sysexits.h
+
+POSIX says little more than that 0 is success and non-zero is failure, and shells use 126, 127 and above 128 themselves. BSD's `sysexits.h` (64 to 78) is the nearest convention, but it isn't a standard. Muster keeps its own 0 to 9: they are the contract agents parse (golden files in `tests/golden/errors/`), and some have no `sysexits.h` equivalent. The table is for reference only. Neither `muster` nor `musterd admin` has an exit code from 64 to 78 (`muster run` [passes on its command's status](#muster-run), whatever it is). The server does in one case: `musterd` exits 78 (`EX_CONFIG`) when a schema or a sign-in [stops it from starting](operations.md#services-on-the-pc).
+
+| Muster | Meaning | Nearest `sysexits.h` | Note |
+| --- | --- | --- | --- |
+| 0 | Done | `EX_OK` (0) | |
+| 1 | Bad input or refused rule | `EX_USAGE` (64), `EX_DATAERR` (65) | 64 for a command line that doesn't parse, 65 for input a rule refuses |
+| 2 | Not found | `EX_NOINPUT` (66) | Loose: 66 is about an input file. "No ready task" has none |
+| 3 | Already claimed | none | |
+| 4 | Lease lost | none | |
+| 5 | Busy | `EX_TEMPFAIL` (75) | |
+| 6 | Server or database unavailable | `EX_UNAVAILABLE` (69) | |
+| 7 | Version mismatch | `EX_PROTOCOL` (76) | The nearest for a CLI and server that don't match |
+| 8 | Not authorized | `EX_NOPERM` (77) | |
+| 9 | Internal error | `EX_SOFTWARE` (70), `EX_IOERR` (74) | 74 for the CLI's local I/O failures |
+
+The admin commands use the same meanings, with the details in [their table](#administration); this table doesn't map each detail. The API side does follow standards (HTTP status codes, RFC 9457 problem details and `Retry-After`): see [The HTTP API](#the-http-api).
 
 ## The HTTP API
 

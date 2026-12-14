@@ -128,6 +128,11 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// gives a clock in step time to pass a commit stamped in its own millisecond. Writes
 /// still require a clock reading strictly past the stamp's millisecond.
 ///
+/// It reads through the feed's store ([`AppState::feed_store`]), with paging of its own
+/// ([`Store::changes_since_paged`]), as each reader of the feed does (GitHub #459). A read
+/// cut short ([`muster_store::FeedPaging::cut_short`]) is not the feed's end: the guard reads
+/// on past it as past a full page.
+///
 /// It reads at most `GUARD_PAGES` pages of `GUARD_PAGE` change sets; past them the lag is a lower bound
 /// ([`GuardReading::lag_is_lower_bound`]), which the log line that shows the lag carries.
 ///
@@ -173,8 +178,13 @@ pub(crate) async fn read_clock<S: Store>(
     // Whether the read reached the end of the feed; not when it stopped at the page cap.
     let mut complete = false;
     for _ in 0..GUARD_PAGES {
-        let page = state.store().changes_since(since, GUARD_PAGE).await?;
-        let full = u32::try_from(page.len()).is_ok_and(|n| n >= GUARD_PAGE.get());
+        let page = state
+            .feed_store()
+            .changes_since_paged(since, GUARD_PAGE, state.guard_paging())
+            .await?;
+        // A read cut short ended before the feed did, as a full page does.
+        let full = state.guard_paging().cut_short()
+            || u32::try_from(page.len()).is_ok_and(|n| n >= GUARD_PAGE.get());
         let Some(last) = page.iter().map(|set| set.versionstamp).max() else {
             complete = true;
             break;

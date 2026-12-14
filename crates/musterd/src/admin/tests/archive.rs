@@ -445,3 +445,78 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
         assert_eq!(err.exit_code(), ExitCode::BadInput);
     }
 }
+
+/// One event longer than the reply's batch budget still crosses the socket, on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_the_socket_a_large_event_goes_alone() {
+    const BODY: usize = 17 << 20;
+    let rig = Rig::new("127.0.0.1:1");
+    let fixed_now: Timestamp = "2026-12-09T02:00:00Z".parse().unwrap();
+    let old = fixed_now
+        .checked_sub(SignedDuration::from_hours(400 * 24))
+        .unwrap();
+    let store = Arc::new(MemStore::new(MemClock::new(fixed_now)));
+
+    let p = project(store.as_ref(), "uwb").await;
+    let tid = match store
+        .create_task(&ctx(1, old), new_task(&p, "one large edit"), &rsp)
+        .await
+        .unwrap()
+    {
+        muster_store::Written::Fresh(t) => t.id,
+        muster_store::Written::Replayed(_) => panic!("replayed"),
+    };
+    let patch = TaskPatch {
+        body: Some("x".repeat(BODY)),
+        ..TaskPatch::default()
+    };
+    let _ = store
+        .edit_task(&ctx(2, old), &tid, patch, EditGuard::RespectClaim, &rsp)
+        .await
+        .unwrap();
+    let close = CloseRequest {
+        task: tid,
+        credential: Credential::Force,
+        outcome: Outcome::Wontfix,
+        report: None,
+    };
+    let _ = store.close(&ctx(3, old), close, &rsp).await.unwrap();
+
+    let state =
+        AppState::new(Arc::clone(&store), rig.loaded()).with_clock(Arc::new(move || fixed_now));
+    let served = rig.serve(state, Arc::new(MachineTokens::default())).await;
+    let out_jsonl = rig.dir.path().join("large.jsonl");
+    let ids_file = rig.dir.path().join("ids.json");
+
+    // The creation alone, then the edit alone.
+    for has_more in [true, false] {
+        let select_out = rig
+            .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+                out: out_jsonl.clone(),
+                limit: NonZeroU32::new(1000).unwrap(),
+                direct: false,
+            }))
+            .await
+            .ok();
+        let summary: Value = serde_json::from_str(select_out.trim()).unwrap();
+        assert_eq!(summary["count"], 1);
+        assert_eq!(summary["has_more"], has_more);
+
+        let line = fs::read_to_string(&out_jsonl).unwrap();
+        let event: HistoryEntry = serde_json::from_str(line.trim_end()).unwrap();
+        fs::write(&ids_file, serde_json::to_vec(&[&event.id]).unwrap()).unwrap();
+        if !has_more {
+            let body = &event.after.as_ref().unwrap()["body"];
+            assert_eq!(body.as_str().unwrap().len(), BODY);
+        }
+        let _ = rig
+            .run(Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+                ids_file: ids_file.clone(),
+                direct: false,
+            }))
+            .await
+            .ok();
+    }
+
+    served.stop().await;
+}

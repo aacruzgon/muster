@@ -194,6 +194,7 @@ fn a_matching_schema_opens_and_musterd_serves_readyz() {
                 .unwrap();
             let serving = tokio::spawn(serve_with_admin_socket(
                 Arc::clone(&store),
+                Arc::clone(&store),
                 config,
                 whois(),
                 tokens(),
