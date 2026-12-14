@@ -445,3 +445,193 @@ fn text_over_1_mib_reads_as_0009s_function_would_have_without_the_limit() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// The audit of PR #431: what lies across every cut, against 0009's regexes over the whole text
+// ---------------------------------------------------------------------------------------------
+
+/// 0009's function without the limit: its two regexes, read from the migration, run over the
+/// whole text by the `regex` crate, the engine SurrealDB 4.0.1 runs them with.
+fn unlimited_regexes(text: &str) -> String {
+    static REGEXES: std::sync::LazyLock<[regex::Regex; 2]> = std::sync::LazyLock::new(|| {
+        let old = MIGRATIONS[8].text();
+        let pattern = |from: &str| {
+            let at = old.find(from).unwrap() + 1;
+            let len = old[at..].find("/,").unwrap();
+            regex::Regex::new(&old[at..at + len]).unwrap()
+        };
+        [pattern("/[^"), pattern("/(?i)")]
+    });
+    let [punctuation, stopwords] = &*REGEXES;
+    let spaced = punctuation.replace_all(text, regex::NoExpand(" "));
+    stopwords
+        .replace_all(&spaced, regex::NoExpand(" "))
+        .into_owned()
+}
+
+/// What the audit lays across the cuts between pieces, a cut at one of its characters: punctuation of one, three and four bytes, graphemes of several characters (a ZWJ
+/// sequence, a flag, a letter and its combining mark, Hangul jamo), letters and digits of three
+/// and four bytes, and stopwords beside `²`, `½`, `ſ` and combining marks.
+const ACROSS: [&str; 24] = [
+    "!!!???",
+    "\u{2014}\u{2014}\u{2014}",
+    "\u{1f600}\u{1f600}",
+    "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+    "\u{1f1fa}\u{1f1f8}",
+    "e\u{301}e\u{301}",
+    "\u{1100}\u{1161}\u{11a8}",
+    "\u{4e2d}\u{6587}\u{4e2d}",
+    "\u{1d400}\u{1d401}\u{1d402}",
+    "\u{1d7ce}\u{1d7cf}",
+    " the ",
+    " The\u{b2} ",
+    "\u{b2}the\u{b2}",
+    " \u{bd}a ",
+    " \u{17f}uch ",
+    " theme ",
+    " x_the_y ",
+    "isn't",
+    " AND, ",
+    "relay",
+    " ",
+    "  ",
+    " a\u{301} ",
+    "\u{a0}in\u{2028}",
+];
+
+/// A text of `bytes` bytes or a few more, at random from `seed`, with [`ACROSS`] on each cut
+/// between 0010's pieces, at one of its characters at random (`at` counts the cuts over every
+/// call).
+/// `sparse` texts are mostly runs of punctuation, with some longer than a piece, so that 0009's
+/// function reads them although they are over 1 MiB; the others are words with spaces.
+fn across_cuts(seed: u64, bytes: usize, sparse: bool, at: &mut usize) -> String {
+    const PUNCTUATION: [char; 6] = ['!', '.', '\u{2014}', '\u{1f600}', ' ', '\u{301}'];
+    const PAD: [char; 5] = [' ', 'x', '!', '\u{2014}', '\u{b2}'];
+    let mut random = fastrand::Rng::with_seed(seed);
+    let mut out = String::new();
+    let mut chars = 0;
+    let mut cut = PIECE;
+    while out.len() < bytes {
+        while cut <= chars {
+            cut += PIECE;
+        }
+        if chars + 64 >= cut {
+            let pattern = ACROSS[*at % ACROSS.len()];
+            let before = random.usize(..=pattern.chars().count());
+            *at += 1;
+            let pad = PAD[random.usize(..PAD.len())];
+            while chars < cut - before {
+                out.push(pad);
+                chars += 1;
+            }
+            out.push_str(pattern);
+            chars += pattern.chars().count();
+            continue;
+        }
+        let token = TOKENS[random.usize(..TOKENS.len())];
+        out.push_str(token);
+        chars += token.chars().count();
+        if sparse {
+            let (run, ch) = if random.u16(..400) == 0 {
+                (random.usize(PIECE..3 * PIECE), '.')
+            } else {
+                (
+                    random.usize(20..80),
+                    PUNCTUATION[random.usize(..PUNCTUATION.len())],
+                )
+            };
+            for _ in 0..run {
+                out.push(ch);
+            }
+            chars += run;
+        } else {
+            let sep = match random.u8(..10) {
+                0 => "",
+                1 => ", ",
+                _ => " ",
+            };
+            out.push_str(sep);
+            chars += sep.chars().count();
+        }
+    }
+    out
+}
+
+/// The audit's check of 0010's claim, byte for byte: a text 0009's function read, over 1 MiB or
+/// not, 0010's reads as 0009's did; a longer one as 0009's regexes read it over the whole text,
+/// with a stopword, a run of punctuation, a grapheme or a character of up to four bytes across
+/// every cut; up to 4 MiB, of characters of four bytes too; and at the edge of 1 MiB, where
+/// 0009's limit falls.
+#[test]
+fn every_cut_reads_as_0009s_regexes_read_the_whole_text() {
+    run(|| async {
+        let db = functions().await;
+        let at = &mut 0;
+        // Over 1 MiB, mostly punctuation: 0009's function read them.
+        for (seed, bytes) in [(21, LIMIT + 1), (22, 2 * LIMIT), (23, 4 * LIMIT - 1)] {
+            let text = across_cuts(seed, bytes, true, at);
+            assert!(text.len() > LIMIT);
+            let old = call(&db, "words_0009", &text).await.unwrap();
+            assert!(old == unlimited_regexes(&text), "seed {seed}");
+            assert!(
+                call(&db, "search_words", &text).await.unwrap() == old,
+                "seed {seed}"
+            );
+        }
+        // Words and spaces, which 0009's function refused over 1 MiB.
+        for (seed, bytes) in [
+            (31, 600_000),
+            (32, LIMIT + 1),
+            (33, 2 * LIMIT + 7),
+            (34, 3 * LIMIT),
+            (35, 4 * LIMIT - 1),
+            (36, 4 * LIMIT - 1),
+        ] {
+            let text = across_cuts(seed, bytes, false, at);
+            assert!(
+                call(&db, "search_words", &text).await.unwrap() == unlimited_regexes(&text),
+                "seed {seed}, {} bytes",
+                text.len()
+            );
+        }
+        assert!(*at > 3 * ACROSS.len(), "{at} cuts");
+        // 4 MiB of characters of four bytes: letters and spaces, letters alone (the stretches
+        // two pieces of 512 KiB, which is the limit itself), and symbols alone.
+        let mut letters = "\u{1d400}\u{1d401}\u{1d402} ".repeat(4 * LIMIT / 13);
+        letters.push_str("\u{1d400}\u{1d401}");
+        let solid = "\u{1d400}".repeat(LIMIT);
+        let emoji = "\u{1f600}".repeat(LIMIT);
+        for text in [&letters, &solid, &emoji] {
+            assert!(text.len() > 4 * LIMIT - 13, "{}", text.len());
+            assert!(
+                call(&db, "search_words", text).await.unwrap() == unlimited_regexes(text),
+                "{:?}",
+                text.get(..8)
+            );
+        }
+        // 4 MiB less a byte of one letter: thirty-two pieces with no space.
+        let a = "a".repeat(4 * LIMIT - 1);
+        assert!(
+            call(&db, "search_words", &a).await.unwrap() == a,
+            "no space"
+        );
+        // At the limit: punctuation leaving exactly 1 MiB, which 0009's read, and a byte more,
+        // which it refused.
+        let words = "relay the in a outage ".repeat(LIMIT / 22 + 1);
+        for spaced in [LIMIT, LIMIT + 1] {
+            let text = format!("{}{}", &words[..spaced - 1], "\u{2014}".repeat(100_000));
+            assert!(text.len() > LIMIT && !text[..spaced - 1].ends_with(' '));
+            let new = call(&db, "search_words", &text).await.unwrap();
+            assert!(new == unlimited_regexes(&text), "{spaced}");
+            let old = call(&db, "words_0009", &text).await;
+            if spaced == LIMIT {
+                assert!(old.unwrap() == new, "0009 at {spaced}");
+            } else {
+                assert!(
+                    old.unwrap_err()
+                        .contains("Output must not exceed 1048576 bytes")
+                );
+            }
+        }
+    });
+}
