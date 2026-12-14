@@ -134,7 +134,7 @@ async fn import_rejects_an_existing_empty_project_and_bad_lines_without_partial_
             problem.detail().contains(&format!("line {line}:")),
             "{problem:?}"
         );
-        assert!(app.store.projects().await.unwrap().is_empty());
+        assert_eq!(app.store.projects().await.unwrap(), []);
     }
 }
 
@@ -174,7 +174,7 @@ async fn import_caps_the_decompressed_file() {
         .bytes(compressed)
         .header("content-encoding", "zstd");
     app.send(req).await.expect(StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(app.store.projects().await.unwrap().is_empty());
+    assert_eq!(app.store.projects().await.unwrap(), []);
 }
 
 #[tokio::test]

@@ -3644,5 +3644,5 @@ async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
     let quiet = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
         .await
         .unwrap();
-    assert!(quiet.is_empty());
+    assert_eq!(quiet.len(), 0);
 }

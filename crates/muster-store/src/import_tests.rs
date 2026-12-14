@@ -110,7 +110,7 @@ fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export(
             "{error:?}"
         );
         assert!(error.to_string().contains("cycle"));
-        assert!(store.projects().await.unwrap().is_empty());
+        assert_eq!(store.projects().await.unwrap(), []);
         source.links.pop();
         let written = store.import(&request, &source, &respond).await.unwrap();
         assert!(matches!(written, Written::Fresh(Imported { links: 1, .. })));
@@ -180,7 +180,7 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
             panic!()
         };
         assert_eq!(second.links, 1);
-        assert!(second.skipped_links.is_empty());
+        assert_eq!(second.skipped_links, []);
         for id in ["a-1", "b-1"] {
             let id = id.parse().unwrap();
             assert_eq!(store.task(&id).await.unwrap().rev.get(), 5);
@@ -247,7 +247,7 @@ fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
         };
         assert_eq!(gate.arrived(), 2, "first transaction retried");
         assert_eq!(second.links, 1);
-        assert!(second.skipped_links.is_empty());
+        assert_eq!(second.skipped_links, []);
         assert_eq!(
             direct.links(edge.from(), NonZeroU32::MIN).await.unwrap(),
             [edge]
