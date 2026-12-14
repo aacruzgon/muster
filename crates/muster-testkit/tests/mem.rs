@@ -3583,6 +3583,57 @@ async fn a_push_is_owed_until_it_is_settled() {
     assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
 }
 
+/// The case of `muster-store`'s test of the same name: each recipient's count and latest
+/// time, within an inclusive window, whatever order the notices were given up in.
+#[tokio::test]
+async fn push_backlog_counts_each_recipient_and_takes_the_latest_time_within_the_window() {
+    let fx = Fx::new().await;
+    let rex: PushTarget = "rex".parse().unwrap();
+    for who in ["mac:w1", "mac:w2"] {
+        let _ = fresh(
+            fx.store
+                .set_push(&fx.ctx(who), Some(rex.clone()), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+    let since = t0() + SignedDuration::from_hours(1);
+    let at = |seconds| since + SignedDuration::from_secs(seconds);
+    // mac:w1's latest is neither its first nor its last notice.
+    for (who, source, seconds) in [
+        ("mac:w1", "a", -1),
+        ("mac:w1", "b", 10),
+        ("mac:w1", "c", 0),
+        ("mac:w2", "d", 20),
+    ] {
+        let written = fx
+            .store
+            .write_notices(vec![notice(who, NoticeKind::Closed, "pj-1", source)])
+            .await
+            .unwrap();
+        fx.store
+            .settle_pushes(
+                &agent(who),
+                &[written[0].number],
+                PushSettled::GaveUp(at(seconds)),
+            )
+            .await
+            .unwrap();
+    }
+    let mut backlog = fx.store.push_backlog(since).await.unwrap();
+    assert_eq!(backlog.gave_up_count(), 3);
+    backlog.gave_up.sort_by(|a, b| a.agent.cmp(&b.agent));
+    let group = |who, count, latest| muster_store::GivenUpPushes {
+        agent: agent(who),
+        count,
+        latest,
+    };
+    assert_eq!(
+        backlog.gave_up,
+        [group("mac:w1", 2, at(10)), group("mac:w2", 1, at(20))]
+    );
+}
+
 #[tokio::test]
 async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen() {
     let fx = Fx::new().await;
