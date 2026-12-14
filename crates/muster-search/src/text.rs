@@ -6,9 +6,10 @@ use muster_core::TaskId;
 /// The most note text the index holds for one task, in bytes: its notes in the order they were
 /// written, the oldest first, up to this much. Notes have no bound in number and may each be
 /// 4 MiB, and the index replaces a task's document whole, so every write to a task reads its
-/// notes again; this bounds what that read and the indexing of it hold in `musterd`'s memory
-/// (docs/search-index.md, "Notes").
-pub const NOTES_BYTES: usize = 4 << 20;
+/// notes again. Indexing a document takes about 5 MiB of memory a MiB of prose, and up to
+/// 19 MiB a MiB where every word is new (docs/search-index.md, "Notes"), so with a body of
+/// 4 MiB, the most a task's document takes is about 100 MiB, inside `musterd`'s `368M`.
+pub const NOTES_BYTES: usize = 1 << 20;
 
 /// A task's text, for its document in the index.
 #[derive(Debug, Clone, PartialEq, Eq)]

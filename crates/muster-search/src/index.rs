@@ -37,8 +37,9 @@ pub const FORMAT: u32 = 1;
 pub const WRITER_HEAP: usize = 20_000_000;
 
 /// The same while the index is built from nothing ([`Builder`]), when fewer, larger segments
-/// make the build quicker and leave less to merge.
-pub const BUILD_HEAP: usize = 64_000_000;
+/// leave less to merge. At N4 a build with 32 MB peaked at 66 MiB and one with 64 MB at 103 MiB,
+/// in the same time and to the same index (docs/search-index.md, "Measured").
+pub const BUILD_HEAP: usize = 32_000_000;
 
 /// The file that names the current generation.
 const CURRENT: &str = "CURRENT";

@@ -65,26 +65,47 @@ pub fn search_words(text: &str) -> String {
 /// The terms the `words` analyzer makes of `text`, in order, a repeated term each time: what
 /// `search::analyze('words', text)` returns, but for terms over [`MAX_TERM_BYTES`].
 pub fn terms(text: &str) -> Vec<String> {
+    let mut tokens = Tokens::new(text);
     let mut out = Vec::new();
-    each_term(text, |term| out.push(term));
+    while let Some(token) = tokens.next_token() {
+        out.push(term(token));
+    }
     out
 }
 
-/// Calls `f` with each term of `text`, in order.
-fn each_term(text: &str, mut f: impl FnMut(String)) {
-    let words = search_words(text);
-    for piece in words.split(' ').filter(|p| !p.is_empty()) {
-        let mut start = 0;
-        let mut letters = None;
-        for (at, c) in piece.char_indices() {
-            let letter = c.is_alphabetic();
-            if letters.is_some_and(|l| l != letter) {
-                f(term(&piece[start..at]));
-                start = at;
-            }
-            letters = Some(letter);
+/// The tokens of a text, one at a time, as the `blank` and `class` tokenizers cut what
+/// `fn::search_words` leaves of it: runs of letters or of digits, between spaces. One at a
+/// time, since a text of 4 MiB whose letters and digits alternate is two million of them.
+#[derive(Debug)]
+struct Tokens {
+    /// The text as `fn::search_words` leaves it: letters, digits and spaces.
+    words: String,
+    /// Where the next token's search starts.
+    at: usize,
+}
+
+impl Tokens {
+    fn new(text: &str) -> Self {
+        Self {
+            words: search_words(text),
+            at: 0,
         }
-        f(term(&piece[start..]));
+    }
+
+    /// The next token, if any.
+    fn next_token(&mut self) -> Option<&str> {
+        let rest = &self.words[self.at..];
+        let start = self.at + (rest.len() - rest.trim_start_matches(' ').len());
+        let mut chars = self.words[start..].char_indices();
+        let (_, first) = chars.next()?;
+        // Every character left is a letter, a digit or a space: a token ends at a space or
+        // where letters give way to digits or digits to letters.
+        let letter = first.is_alphabetic();
+        let end = chars
+            .find(|&(_, c)| c == ' ' || c.is_alphabetic() != letter)
+            .map_or(self.words.len(), |(at, _)| start + at);
+        self.at = end;
+        Some(&self.words[start..end])
     }
 }
 
@@ -130,41 +151,30 @@ impl Tokenizer for Words {
     type TokenStream<'a> = Terms;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Terms {
-        let mut tokens = Vec::new();
-        each_term(text, |term| {
-            let position = tokens.len();
-            tokens.push(Token {
-                // No positions or offsets are indexed: only the terms and their frequencies.
-                offset_from: 0,
-                offset_to: 0,
-                position,
-                text: term,
-                position_length: 1,
-            });
-        });
         Terms {
-            tokens: tokens.into_iter(),
+            tokens: Tokens::new(text),
             current: Token::default(),
         }
     }
 }
 
-/// The terms of one text, as tantivy reads them.
+/// The terms of one text, as tantivy reads them, made one at a time.
 #[derive(Debug)]
 pub(crate) struct Terms {
-    tokens: std::vec::IntoIter<Token>,
+    tokens: Tokens,
     current: Token,
 }
 
 impl TokenStream for Terms {
     fn advance(&mut self) -> bool {
-        match self.tokens.next() {
-            Some(token) => {
-                self.current = token;
-                true
-            }
-            None => false,
-        }
+        let Some(token) = self.tokens.next_token() else {
+            return false;
+        };
+        // No offsets are indexed, nor positions: only the terms and their frequencies. A
+        // token starts at `usize::MAX`, tantivy's way to make the first position 0.
+        self.current.position = self.current.position.wrapping_add(1);
+        self.current.text = term(token);
+        true
     }
 
     fn token(&self) -> &Token {
