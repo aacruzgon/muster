@@ -15,6 +15,8 @@ use crate::error::CliError;
 
 #[derive(Debug, thiserror::Error)]
 enum ImportFailure {
+    #[error("import creates all projects named in the file. Leave out --project")]
+    ExplicitProject,
     #[error("couldn't read {0}")]
     Read(PathBuf, #[source] std::io::Error),
     #[error("the file is over {MAX_IMPORT_BYTES} bytes")]
@@ -26,7 +28,8 @@ enum ImportFailure {
 /// Imports a JSONL file and reports the counts and every omitted link.
 ///
 /// # Errors
-/// Reading the file failed, the import was refused, or the request failed.
+/// An explicit `--project` is bad input (exit 1). Reading the file or sending the
+/// request can also fail, and the server can refuse the file.
 pub fn run(ctx: &Context, args: &ImportArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
 }
@@ -36,6 +39,12 @@ pub(super) fn execute(
     args: &ImportArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
+    if ctx.project.is_some() {
+        return Err(CliError::command(
+            ExitCode::BadInput,
+            ImportFailure::ExplicitProject,
+        ));
+    }
     if args.from == ImportFormat::Beads {
         return Err(CliError::NotBuilt {
             command: "import --from beads",
@@ -105,7 +114,57 @@ fn recovery(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::shared::testing::Rig;
+    use crate::commands::shared::testing::{Env, Rig};
+
+    #[test]
+    fn explicit_project_refuses_import_before_contacting_the_server() {
+        let rig = Rig::behind_proxy();
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        for args in [
+            &["--project", "uwb", "import", "tasks.jsonl"][..],
+            &["--json", "--project=uwb", "import", "tasks.jsonl"],
+            &["import", "--project", "uwb", "tasks.jsonl"],
+            &["--json", "import", "--project=uwb", "tasks.jsonl"],
+            &["import", "tasks.jsonl", "--project", "uwb"],
+            &["--json", "import", "tasks.jsonl", "--project=uwb"],
+            &["import", "missing.jsonl", "--project=web"],
+            &["import", "tasks.jsonl", "--from", "beads", "--project=web"],
+        ] {
+            let run = rig.run(args);
+            assert_eq!(run.code(), ExitCode::BadInput, "{args:?}");
+            let problem = run.problem();
+            assert!(problem.detail().contains("--project"));
+            assert!(problem.detail().contains("projects named in the file"));
+            assert!(run.stdout.is_empty());
+        }
+        assert_eq!(rig.proxy().connections(), 0);
+    }
+
+    #[test]
+    fn import_ignores_the_environment_and_repo_mapping() {
+        let source = Rig::new();
+        source.add_project("uwb");
+        let id = source.create("uwb", "from the file");
+        let file = source.run(&["export"]);
+        for mapped in [false, true] {
+            let dest = Rig::new();
+            dest.add_project("web");
+            let mut env = Env::default();
+            if mapped {
+                dest.init_repo(None);
+                dest.run(&["project", "map", "web", "--path"]).out();
+            } else {
+                env.project = Some("web".to_owned());
+            }
+            std::fs::write(dest.work().join("tasks.jsonl"), file.out()).unwrap();
+            dest.run_in(&["import", "tasks.jsonl"], "", &env).out();
+            assert_eq!(dest.task(&id).title.as_str(), "from the file");
+        }
+    }
 
     #[test]
     fn import_a_compressed_export_then_refuse_the_whole_file_on_repeat() {

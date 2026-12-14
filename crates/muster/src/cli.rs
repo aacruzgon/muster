@@ -139,6 +139,9 @@ pub enum Command {
     #[command(subcommand)]
     Host(HostCommand),
     /// Create projects from one Muster JSONL export (up to 16 MiB and 10,000 tasks).
+    #[command(defer(|cmd| cmd.mut_arg("project", |arg| {
+        arg.help("Refused because the file names the projects")
+    })))]
     Import(ImportArgs),
     /// Export the whole database as JSONL. Per-project export (--project) isn't built yet.
     // Wait until clap has copied the global flag onto this subcommand.
@@ -828,6 +831,18 @@ mod tests {
     #[test]
     fn the_command_surface_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn import_help_explains_why_project_is_refused() {
+        let help = Cli::try_parse_from(["muster", "import", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("--project <PROJECT> Refused because the file names the projects"),
+            "{text}"
+        );
     }
 
     #[test]
