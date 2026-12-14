@@ -9,6 +9,9 @@ mod response;
 mod schema;
 mod view;
 
+/// Maximum size of one uncompressed Muster import file, in bytes.
+pub const MAX_IMPORT_BYTES: usize = 16 << 20;
+
 pub use body::{
     BlockBody, ClaimBody, CloseBody, CreateProjectBody, CreateTaskBody, DeferBody, EditTaskBody,
     ImportFormat, LinkBody, MapRepoBody, MarkReadBody, NextClaimBody, NoteBody, PushBody,

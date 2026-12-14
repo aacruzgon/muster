@@ -15,7 +15,8 @@
 //! nothing (a renewal that extends a lease, a claim by the task's own holder, the bumps above)
 //! change neither. So a task's `status` is its newest such event's `after.status`, and its
 //! `claim_epoch` is the epoch that event names, when it names one: `after.claim.epoch` when the
-//! task was claimed or revived, `before.claim.epoch` when a held claim ended. An event that
+//! task was claimed or revived, `before.claim.epoch` when a held claim ended, or
+//! `after.claim_epoch` on import. An event that
 //! names none (a creation, an unblock, a reopen, a close or block of an unheld task) left the
 //! epoch where the event before it did, so only the status is compared. This holds for every
 //! task, claimed or linked or not, so it catches the tear the revision check can't: a task
@@ -64,7 +65,8 @@ fn query() -> String {
          SELECT VALUE out FROM parent_of; \
          SELECT id, rev, claim_epoch, status FROM task ORDER BY id; \
          SELECT task, task_rev, task_seq, verb, after.status AS status, \
-         after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch FROM event \
+         after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch, \
+         after.claim_epoch AS imported_epoch FROM event \
          WHERE task != NONE AND verb IN [{verbs}];"
     )
 }
@@ -165,7 +167,9 @@ impl StatusEvent {
             place: (number("task_rev")?, number("task_seq")?),
             verb: row.get("verb")?.as_str()?.to_owned(),
             status: row.get("status").and_then(Value::as_str).map(str::to_owned),
-            epoch: number("after_epoch").or_else(|| number("before_epoch")),
+            epoch: number("after_epoch")
+                .or_else(|| number("before_epoch"))
+                .or_else(|| number("imported_epoch")),
         })
     }
 }
@@ -413,6 +417,18 @@ mod tests {
         // One with no event at all is already `NoEvent`.
         lost.has_events = false;
         assert_eq!(lost.gap(), None);
+    }
+
+    #[test]
+    fn an_imported_epoch_is_checked_without_a_claim() {
+        let row = json!({"task_rev": 7, "task_seq": 0, "verb": "created",
+                         "status": "open", "imported_epoch": 4});
+        let created = StatusEvent::of(&row).unwrap();
+        assert_eq!(state("open", 4, Some(&created)).gap(), None);
+        assert_eq!(
+            state("open", 3, Some(&created)).gap(),
+            Some(HistoryGap::State)
+        );
     }
 
     #[test]

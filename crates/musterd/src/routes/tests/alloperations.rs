@@ -140,9 +140,7 @@ async fn every_operation_records_the_agent_that_called_it() {
 async fn every_write_in_the_table_needs_an_idempotency_key_and_no_read_does() {
     let app = App::new();
     app.project().await;
-    // `POST /v1/import` isn't built: its body is NDJSON, not a JSON document, so it will take
-    // its key in its own extractor (Phase 4), and answers "not built" until then.
-    for op in served_here().filter(|op| op.id != "importTasks") {
+    for op in served_here() {
         let mut req = Req::new(op.method, &concrete(op));
         if op.method != Method::Get {
             req = req.raw("{}");

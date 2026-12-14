@@ -27,6 +27,7 @@ mod alloperations;
 mod compression;
 mod errors;
 mod idempotency;
+mod import;
 mod reads;
 mod validation;
 mod writes;

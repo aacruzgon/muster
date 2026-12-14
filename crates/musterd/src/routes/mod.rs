@@ -47,6 +47,7 @@ use crate::error::ApiError;
 mod agents;
 mod claims;
 mod export;
+mod import;
 mod later;
 mod links;
 mod machines;
@@ -117,7 +118,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "listAgents" => bind(op.method, agents::list::<S>),
         "reportMachine" => bind(op.method, machines::report::<S>),
         "listMachines" => bind(op.method, machines::list::<S>),
-        "importTasks" => bind(op.method, later::import),
+        "importTasks" => bind(op.method, import::import::<S>),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),
         _ => bind(op.method, unrouted),

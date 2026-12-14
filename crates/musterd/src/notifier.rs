@@ -1593,6 +1593,10 @@ async fn changeset_notices<'a, S: Store>(
 ) -> StoreResult<Vec<(NewNotice, Option<&'a HistoryEntry>)>> {
     let mut out = Vec::new();
     for entry in &set.entries {
+        // Imported history is visible on the feed but never goes to an inbox.
+        if entry.after.as_ref().is_some_and(|a| a["imported"] == true) {
+            continue;
+        }
         let Some(task) = entry.task.as_ref().map(|t| &t.id) else {
             continue;
         };
