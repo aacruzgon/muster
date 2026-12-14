@@ -467,6 +467,7 @@ fn change(m: &Model<'_>, c: &mut Canvas, ch: &Change, x: u16, y: u16, w: u16, na
     let ink = match ch.rank {
         Rank::NeedsYou => Ink::You,
         Rank::WentWrong if ch.why == "recovered" || ch.why == "handled" => Ink::Fg2,
+        Rank::WentWrong if ch.alarm => Ink::Alarm,
         Rank::WentWrong if ch.subject == "health" => Ink::Warn,
         Rank::WentWrong => Ink::Alarm,
         Rank::Done | Rank::New => Ink::Fg2,

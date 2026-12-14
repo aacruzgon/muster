@@ -217,3 +217,53 @@ fn the_inbox_text_twin_says_what_reached_you_and_why() {
     // The inbox reads nothing as read: the read position is shown as it was.
     assert!(!page.contains("read to #2011"));
 }
+
+/// A check at fail is an alarm in the debrief as in the inbox: a red ●, never the
+/// ochre ▲ of a warning (DESIGN.md, P3: red for alarm, ochre for warn).
+#[test]
+fn a_health_fail_ranks_as_an_alarm_not_a_warning() {
+    use muster_ui::theme::Ink;
+
+    let s = fixture("since-you-left");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let theme = Theme::new(Mode::Light);
+    for (screen, cols) in [(Screen::Debrief, 171), (Screen::DebriefText, 54)] {
+        let mut canvas = Canvas::new(cols, 57, theme, Pixels::TextOnly);
+        screens::draw(screen, &model, &mut canvas);
+        let frame = canvas.finish();
+        let area = frame.cells.area;
+        let mark = |needle: &str| {
+            // The mark is the first cell of the line that says it, or of the line above
+            // in the narrow form, where what happened is on its own line.
+            let line = |row: u16| -> String {
+                (0..area.width)
+                    .map(|col| frame.cells[(col, row)].symbol())
+                    .collect()
+            };
+            let row = (0..area.height)
+                .find(|&r| line(r).contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} on {screen:?}"));
+            let row = if line(row).contains("health") {
+                row
+            } else {
+                row - 1
+            };
+            let col = (0..area.width)
+                .find(|&c| frame.cells[(c, row)].symbol() != " ")
+                .expect("a mark");
+            let cell = &frame.cells[(col, row)];
+            (cell.symbol().to_owned(), cell.fg)
+        };
+        assert_eq!(
+            mark("push failures fail"),
+            ("●".to_owned(), theme.cell(Ink::Alarm)),
+            "{screen:?}"
+        );
+        // A warning still not ok stays ochre.
+        assert_eq!(
+            mark("notifier cursor warn: cursor 48 s behind"),
+            ("▲".to_owned(), theme.cell(Ink::Warn)),
+            "{screen:?}"
+        );
+    }
+}

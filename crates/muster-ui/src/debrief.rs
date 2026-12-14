@@ -121,13 +121,17 @@ pub struct Change {
     /// An unread notice of yours concerns it: the indigo dot, which clears when your
     /// read position passes it.
     pub unread: bool,
+    /// A check at fail: an alarm, drawn red with a ●, where a warning is an ochre ▲.
+    pub alarm: bool,
 }
 
 impl Change {
-    /// Its mark: ◆ needs you, ✕ expired, ▲ a check, ✓ closed, + new.
+    /// Its mark: ◆ needs you, ✕ expired, ● a check at fail, ▲ one at warn, ✓ closed,
+    /// + new.
     pub fn glyph(&self) -> char {
         match self.rank {
             Rank::NeedsYou => '◆',
+            Rank::WentWrong if self.subject == "health" && self.alarm => '●',
             Rank::WentWrong if self.subject == "health" => '▲',
             Rank::WentWrong => '✕',
             Rank::Done => '✓',
@@ -472,6 +476,7 @@ fn ranked(
             what,
             why: why.to_owned(),
             unread: unread.contains(&t.task),
+            alarm: false,
         };
         for (i, e) in after.iter().enumerate() {
             match e.verb.known() {
@@ -533,6 +538,7 @@ fn ranked(
             what: format!("created: {}", names.join(", ")),
             why: "check scope".to_owned(),
             unread: created.iter().any(|(_, id)| unread.contains(id)),
+            alarm: false,
         });
     }
     out
@@ -601,6 +607,7 @@ fn health(
             }
             .to_owned(),
             unread: true,
+            alarm: h.level == CheckLevel::Fail,
         });
     }
     spans.extend(open.into_values().map(|(from, level)| (from, None, level)));

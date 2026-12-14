@@ -27,7 +27,7 @@
  WHAT CHANGED, RANKED FOR YOU 15 of 97 · needs you > went wrong > done > new │ THEN → NOW 13:05 vs 17:42 ────────────────────────
  ◆ 17:16 mus-61     now blocked on you: read_password: strip … needs you  •  │ open                               143 → 118   -25
  ◆ 16:38 uwb-142    now blocked on you: Need measured heights… needs you  •  │ claimed                              5 → 7      +2
- ▲ 17:31 health     push failures fail: webhook:phone 3 of 4 bat… not ok  •  │ blocked                              0 → 0      +0
+ ● 17:31 health     push failures fail: webhook:phone 3 of 4 bat… not ok  •  │ blocked                              0 → 0      +0
  ▲ 16:23 health     notifier cursor warn: cursor 48 s behind      not ok  •  │ on you                               0 → 2      +2
  ▲ 16:15 health     notifier cursor warn: cursor 48 s behind;… recovered  •  │ closed                             359 → 383   +24
  ✕ 15:40 mus-88     lease expired → re-run 18m later             handled     │ agents                               4 → 7      +3
