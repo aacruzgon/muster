@@ -20,7 +20,7 @@ fn admin_parse_error_exits_with_bad_input() {
         "{stderr}"
     );
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.as_slice(), b"");
 }
 
 #[test]
@@ -39,6 +39,6 @@ fn help_and_version_exit_successfully() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{args:?}: {output:?}");
         assert!(stdout.contains(expected), "{args:?}: {stdout}");
-        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr.as_slice(), b"", "{args:?}: {output:?}");
     }
 }
