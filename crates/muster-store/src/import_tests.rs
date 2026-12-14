@@ -1,15 +1,16 @@
 //! Round trips through a migrated 4.0.1 server as the database editor.
 
 use core::num::{NonZeroU32, NonZeroU64};
+use core::time::Duration;
 
 use jiff::Timestamp;
-use muster_core::{ProjectName, TaskNumber};
+use muster_core::{ProjectName, TaskNumber, Versionstamp};
 use muster_testkit::surreal::{ScratchServer, Storage};
 
 use super::*;
 use crate::surreal::tests::{as_user, ctx, mem_store};
 use crate::test_runtime::run;
-use crate::{Connection, Store, StoredResponse, SurrealStore, Written, migrate};
+use crate::{ConnectOptions, Connection, Store, StoredResponse, SurrealStore, Written, migrate};
 
 fn file(key: &str, count: u32) -> ImportFile {
     let now = Timestamp::now();
@@ -378,5 +379,76 @@ fn import_writes_the_links_between_its_own_tasks_in_pages() {
         let events = store.events(&root).await.unwrap();
         assert_eq!(events.len(), 600, "its creation and one for each child");
         assert_eq!(store.task(&root).await.unwrap().rev.get(), 4);
+    });
+}
+
+/// An import is one commit that the change feed can't split: its tasks, whole, are one change
+/// set of `task`'s feed, and its events one of `event`'s. A reply past the SDK's limit would
+/// stop every reader of the feed at that commit, so the largest file must read back.
+#[test]
+fn import_at_its_limits_reads_back_from_the_feed() {
+    const TASKS: u32 = 10_000;
+    const NOTES: u32 = 20_000;
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let options = as_user(&server, server.musterd().unwrap());
+        let store = SurrealStore::open(options.clone()).await.unwrap();
+
+        // musterd's limits: 10,000 tasks, 30,000 history entries and 16 MiB a file.
+        let mut big = file("big", TASKS);
+        for (_, task) in &mut big.tasks {
+            task.body = "t".repeat(800);
+        }
+        let now = Timestamp::now();
+        for i in 0..NOTES {
+            big.notes.push((
+                usize::try_from(TASKS + i + 2).unwrap(),
+                Note {
+                    task: format!("big-{}", i % TASKS + 1).parse().unwrap(),
+                    author: "mac:another".parse().unwrap(),
+                    kind: muster_core::NoteKind::Finding,
+                    body: "n".repeat(135),
+                    created_at: now,
+                },
+            ));
+        }
+        let text: usize = big
+            .tasks
+            .iter()
+            .map(|(_, t)| serde_json::to_vec(t).unwrap().len())
+            .chain(
+                big.notes
+                    .iter()
+                    .map(|(_, n)| serde_json::to_vec(n).unwrap().len()),
+            )
+            .sum();
+        assert!((15 << 20..16 << 20).contains(&text), "{text} bytes");
+        let _ = store
+            .import(&ctx("mac:x", "big", 1, now), &big, &respond)
+            .await
+            .unwrap();
+
+        // Half the SDK's limit, so this leaves room. The long deadline keeps a slow test
+        // machine from deciding what a size should.
+        let reader = SurrealStore::open(ConnectOptions {
+            max_reply: 32 << 20,
+            transaction_timeout: Duration::from_secs(60),
+            ..options
+        })
+        .await
+        .unwrap();
+        let paging = crate::FeedPaging::new();
+        let changes = reader
+            .changes_since_paged(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap(), &paging)
+            .await
+            .unwrap();
+        let sizes: Vec<usize> = changes.iter().map(|c| c.entries.len()).collect();
+        assert_eq!(sizes.iter().max(), Some(&30_000), "{sizes:?}");
     });
 }
