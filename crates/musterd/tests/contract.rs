@@ -56,14 +56,8 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 2] = [
-    (
-        "graphTask",
-        503,
-        "stub in routes/later.rs (roadmap Phase 4)",
-    ),
-    ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
-];
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 1] =
+    [("listEvents", 503, "stub in routes/later.rs (roadmap R4)")];
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in
 /// `components.responses.Problem` and `docs/cli-and-api.md`.
@@ -2538,6 +2532,17 @@ async fn exercise_unimplemented_error_paths(
     )
     .await;
 
+    let graph = Req::get(format!("/v1/tasks/{main_id}/graph"));
+    srv.check(
+        "graphTask",
+        graph.clone().no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check("graphTask", graph, StatusCode::OK, Some(rec))
+        .await;
+
     let import = Req::post("/v1/import")
         .key(srv.fresh_key())
         .header("content-type", "application/x-ndjson");
@@ -2563,21 +2568,12 @@ async fn exercise_unimplemented_error_paths(
     )
     .await;
 
-    // 25–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
-    // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
-    // `#[ignore = "not built yet (roadmap …)"]` tests below.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 2] = [
-        (
-            "graphTask",
-            Req::get(format!("/v1/tasks/{main_id}/graph")),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "listEvents",
-            Req::get("/v1/events"),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-    ];
+    // The remaining stubs still validate authentication and their Problem responses.
+    let unimplemented_reqs: [(&str, Req, StatusCode); 1] = [(
+        "listEvents",
+        Req::get("/v1/events"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )];
     for (op_id, req, current_status) in unimplemented_reqs {
         srv.check(
             op_id,
@@ -3857,9 +3853,7 @@ async fn set_and_clear_push_return_200_push_view_and_204() {
     .await;
 }
 
-// The Phase 4 graph task turns this case on when it builds the endpoint.
 #[tokio::test]
-#[ignore = "not built yet (roadmap Phase 4)"]
 async fn graph_task_returns_200_graph() {
     let srv = LiveServer::start().await;
     srv.check(

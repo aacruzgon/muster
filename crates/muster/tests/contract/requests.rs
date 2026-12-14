@@ -375,17 +375,11 @@ const MORE: &[(&str, Case)] = &[
     }),
 ];
 
-/// The operations whose CLI commands are still stubs (docs/roadmap.md: `graph`
-/// Phase 4's, `watch`, `inbox`, `push` and the stream R4's), and
+/// The operations whose CLI commands are still stubs (docs/roadmap.md: `watch`, `inbox`,
+/// `push` and the stream, R4's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
-const NOT_SENT_YET: &[&str] = &[
-    "graphTask",
-    "listEvents",
-    "streamEvents",
-    "unsubscribe",
-    "clearPush",
-];
+const NOT_SENT_YET: &[&str] = &["listEvents", "streamEvents", "unsubscribe", "clearPush"];
 
 #[test]
 fn every_request_the_cli_sends_is_valid_against_the_document() {

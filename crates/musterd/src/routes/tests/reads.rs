@@ -200,6 +200,96 @@ async fn a_punctuation_word_among_real_words_is_dropped_by_the_search() {
 }
 
 #[tokio::test]
+async fn graph_defaults_to_three_hops_and_checks_depth_and_root() {
+    let app = App::new();
+    app.project().await;
+    for title in ["first", "second", "third", "fourth", "fifth"] {
+        app.task(title).await;
+    }
+    for n in 1..=4 {
+        app.post(
+            &format!("/tasks/uwb-{n}/links"),
+            &json!({"kind":"blocks", "to":format!("uwb-{}", n+1)}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let path = "/tasks/uwb-1/graph";
+    let graph = app.get(path).await.json();
+    assert_eq!(graph["root"], "uwb-1");
+    assert_eq!(graph["links"].as_array().unwrap().len(), 3);
+    assert!(graph.get("truncated").is_none());
+    let short = app.get(&format!("{path}?depth=1")).await.json();
+    assert_eq!(
+        short["links"],
+        json!([{"from":"uwb-1","kind":"blocks","to":"uwb-2"}])
+    );
+    for query in [
+        "depth=0",
+        "depth=-1",
+        "depth=1&depth=2",
+        "depth=4294967296",
+        "hops=2",
+    ] {
+        app.get(&format!("{path}?{query}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+    app.get("/tasks/uwb-99/graph")
+        .await
+        .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn graph_names_each_task_and_says_when_it_left_links_out() {
+    let app = App::new();
+    app.project().await;
+    let root = app.task("root").await;
+    let blocker = app.task("blocker").await;
+    app.post(
+        &format!("/tasks/{blocker}/links"),
+        &json!({"kind":"blocks", "to":"uwb-1"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    app.post(&format!("/tasks/{blocker}/claim"), &json!({"lease": "10m"}))
+        .await
+        .expect(StatusCode::OK);
+    app.post(
+        &format!("/tasks/{root}/block"),
+        &json!({"on": "person", "reason": "asked"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let graph = app.get("/tasks/uwb-1/graph").await.json();
+    assert_eq!(
+        graph["tasks"],
+        json!([
+            {"id":"uwb-1", "title":"root", "kind":"task", "status":"blocked",
+             "blocked_on":"person"},
+            {"id":"uwb-2", "title":"blocker", "kind":"task", "status":"in_progress",
+             "claimed_by": graph["tasks"][1]["claimed_by"]},
+        ])
+    );
+    assert!(graph["tasks"][1]["claimed_by"].is_string(), "{graph}");
+
+    // 510 more blockers make 512 tasks, the limit; the next one is left out.
+    for n in 3..=513 {
+        app.post(
+            "/tasks",
+            &json!({"project": "uwb", "title": format!("blocker {n}"), "blocks": ["uwb-1"]}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+        if n >= 512 {
+            let graph = app.get("/tasks/uwb-1/graph").await.json();
+            assert_eq!(graph["links"].as_array().unwrap().len(), 511, "{n}");
+            assert_eq!(graph.get("truncated"), (n == 513).then_some(&json!(true)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn show_gives_the_task_and_its_links_and_notes_and_events_only_when_asked() {
     let app = App::new();
     app.project().await;

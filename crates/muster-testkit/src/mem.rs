@@ -1452,6 +1452,45 @@ impl Store for MemStore {
         Ok(st.links_around(id, depth))
     }
 
+    async fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> StoreResult<muster_store::DependencyGraph> {
+        let st = self.lock();
+        if !st.tasks.contains_key(id) {
+            return Err(not_found_task(id));
+        }
+        let mut walk = muster_store::GraphWalk::new(id);
+        for _ in 0..depth.get() {
+            for link in &st.links {
+                walk.visit(link);
+            }
+            if !walk.advance() {
+                break;
+            }
+        }
+        let walked = walk.finish();
+        let tasks = walked
+            .tasks
+            .iter()
+            .filter_map(|id| st.tasks.get(id))
+            .map(|task| muster_store::DependencyTask {
+                id: task.id.clone(),
+                title: task.title.clone(),
+                kind: task.kind,
+                status: task.status(),
+                claimed_by: task.claim().map(|c| c.agent.clone()),
+                blocked_on: task.state().blocked().map(|b| b.on),
+            })
+            .collect();
+        Ok(muster_store::DependencyGraph {
+            tasks,
+            links: walked.links,
+            truncated: walked.truncated,
+        })
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         let st = self.lock();
         if !st.tasks.contains_key(id) {
