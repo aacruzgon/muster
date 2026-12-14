@@ -7,6 +7,7 @@ mod claim;
 mod commit;
 mod export;
 mod feed;
+mod graph;
 mod lifecycle;
 mod machine;
 mod meta;
@@ -23,6 +24,7 @@ mod write;
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 
+pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, Password, RetryPolicy,
     SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
@@ -1143,6 +1145,16 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         depth: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<Link>>> + Send;
+    /// What blocks a task and what it blocks, in one snapshot: follow only `blocks` and
+    /// `parent_of`, breadth first, for `depth` hops, up from the task (the links that arrive)
+    /// and down from it (the links that leave), never turning round ([`GraphWalk`]). Each
+    /// hop's links are taken by kind, from and to until the next would exceed 512 tasks
+    /// (root included) or 2048 links. An unknown root is [`Missing::Task`].
+    fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<DependencyGraph>> + Send;
     /// A task's notes, in commit order: each note has its `note_added` event's place in
     /// the task's history (`task_rev`, `task_seq`), and notes are read
     /// `ORDER BY task_rev, task_seq, id`, so the order holds when the clock stands still or

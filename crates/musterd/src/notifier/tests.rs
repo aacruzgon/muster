@@ -149,6 +149,14 @@ impl Store for Hooked {
     async fn links(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<Vec<Link>> {
         self.inner.links(id, depth).await
     }
+    async fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> StoreResult<muster_store::DependencyGraph> {
+        self.inner.graph(id, depth).await
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         self.inner.notes(id).await
     }
