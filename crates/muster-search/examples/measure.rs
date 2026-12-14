@@ -83,7 +83,7 @@ fn build(root: &Path, text: &Path) {
             && let Some(task) = tasks.get_mut(&n[1].as_u64().expect("number"))
         {
             notes += 1;
-            if !task.add_note(n[2].as_str().unwrap_or("")) {
+            if !task.add_older_note(n[2].as_str().unwrap_or("")) {
                 cut += 1;
             }
         }
@@ -206,8 +206,8 @@ fn write(root: &Path, args: &[String]) {
             format!("the rewritten task {k} in a radio"),
             "the relay outage in a watchdog the radio anchor in a sync",
         );
-        text.add_note("the first note in a buffer");
-        text.add_note(&format!("note {k} about the parser"));
+        text.add_older_note(&format!("note {k} about the parser"));
+        text.add_older_note("the first note in a buffer");
         index.replace([&text]).expect("replace");
         let c = Instant::now();
         index.commit(Some("measure")).expect("commit");

@@ -120,6 +120,8 @@ pub(super) async fn release<S: Store + 'static>(
         .store()
         .release(&ctx, &id, &body.token, note, &respond)
         .await?;
+    // Each write that may add a note hands its task to the search index once committed.
+    state.search().changed(&id);
     Ok(reply(written, &respond))
 }
 
@@ -134,13 +136,14 @@ pub(super) async fn close<S: Store + 'static>(
         .credential()
         .map_err(|e| ApiError::new(ExitCode::BadInput, e.to_string()))?;
     let request = CloseRequest {
-        task: id,
+        task: id.clone(),
         credential,
         outcome: body.outcome,
         report: body.report,
     };
     let respond = stored(StatusCode::OK, task_view);
     let written = state.store().close(&ctx, request, &respond).await?;
+    state.search().changed(&id);
     Ok(reply(written, &respond))
 }
 
@@ -155,13 +158,14 @@ pub(super) async fn block<S: Store + 'static>(
         .credential()
         .map_err(|e| ApiError::new(ExitCode::BadInput, e.to_string()))?;
     let request = BlockRequest {
-        task: id,
+        task: id.clone(),
         credential,
         on: body.on,
         reason: body.reason,
     };
     let respond = stored(StatusCode::OK, task_view);
     let written = state.store().block(&ctx, request, &respond).await?;
+    state.search().changed(&id);
     Ok(reply(written, &respond))
 }
 
@@ -186,6 +190,7 @@ pub(super) async fn reopen<S: Store + 'static>(
 ) -> ApiResult<Response> {
     let respond = stored(StatusCode::OK, task_view);
     let written = state.store().reopen(&ctx, &id, body.why, &respond).await?;
+    state.search().changed(&id);
     Ok(reply(written, &respond))
 }
 
@@ -213,5 +218,6 @@ pub(super) async fn add_note<S: Store + 'static>(
         .store()
         .add_note(&ctx, &id, body.kind, body.body, &respond)
         .await?;
+    state.search().changed(&id);
     Ok(reply(written, &respond))
 }

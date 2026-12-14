@@ -16,6 +16,7 @@ test-env = []
 muster-core.workspace = true
 muster-store.workspace = true
 muster-api.workspace = true
+muster-search.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true

@@ -19,7 +19,7 @@ fn id(s: &str) -> TaskId {
 fn text(task: &str, title: &str, body: &str, notes: &[&str]) -> TaskText {
     let mut t = TaskText::new(id(task), title, body);
     for n in notes {
-        assert!(t.add_note(n));
+        assert!(t.add_older_note(n));
     }
     t
 }
@@ -323,8 +323,8 @@ fn notes_are_one_field_and_the_cap_bounds_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut long = TaskText::new(id("lt01-9"), "t", "b");
     let filler = "filler ".repeat(crate::NOTES_BYTES / 7);
-    assert!(long.add_note(&filler) || long.notes_cut());
-    assert!(!long.add_note("zebra"));
+    assert!(long.add_older_note(&filler) || long.notes_cut());
+    assert!(!long.add_older_note("zebra"));
     let index = build(
         dir.path(),
         &[long, text("lt01-8", "t", "b", &["relay", "outage"])],
