@@ -158,7 +158,7 @@ async fn check<S: Store + 'static>(store: S, wait: Wait) {
         state.store().push_backlog(t0()).await.unwrap(),
         PushBacklog {
             pending: pending + 1,
-            gave_up: 0
+            gave_up: vec![]
         }
     );
     clock.advance(SignedDuration::from_secs(1)).unwrap();
@@ -167,7 +167,11 @@ async fn check<S: Store + 'static>(store: S, wait: Wait) {
         state.store().push_backlog(t0()).await.unwrap(),
         PushBacklog {
             pending,
-            gave_up: 1
+            gave_up: vec![muster_store::GivenUpPushes {
+                agent: agent("mac:w1"),
+                count: 1,
+                latest: t0(),
+            }]
         }
     );
     check_remaining(&state, &left, wait).await;
@@ -280,7 +284,7 @@ async fn between_a_running_push_and_its_held_batch() {
         fx.owed().await,
         [("mac:w1".to_owned(), 2, 1), ("mac:w1".to_owned(), 3, 1)]
     );
-    assert_eq!(fx.mem.push_backlog(t0()).await.unwrap().gave_up, 1);
+    assert_eq!(fx.mem.push_backlog(t0()).await.unwrap().gave_up_count(), 1);
 }
 
 /// An old notice on the second page still expires when the first page fails.
@@ -309,7 +313,7 @@ async fn past_a_failed_page() {
         .collect();
     want.push(("mac:w1".to_owned(), second[1].number.get(), 0));
     assert_eq!(fx.all_owed().await, want);
-    assert_eq!(fx.mem.push_backlog(t0()).await.unwrap().gave_up, 1);
+    assert_eq!(fx.mem.push_backlog(t0()).await.unwrap().gave_up_count(), 1);
     let reads = || fx.store.owed_reads.lock().unwrap().len();
     assert_eq!(reads(), 2);
     sweep(&mut notifier).await;

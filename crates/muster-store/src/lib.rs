@@ -320,12 +320,31 @@ pub enum PushSettled {
 }
 
 /// The pushes owed and given up, as `muster doctor` reports them ([`Store::push_backlog`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct PushBacklog {
     /// Notices whose push is still owed.
     pub pending: u64,
-    /// Notices whose push was given up since the instant asked about.
-    pub gave_up: u64,
+    /// Pushes given up at or after the cutoff, grouped by recipient.
+    pub gave_up: Vec<GivenUpPushes>,
+}
+
+impl PushBacklog {
+    /// How many pushes were given up across all recipients.
+    #[must_use]
+    pub fn gave_up_count(&self) -> u64 {
+        self.gave_up.iter().map(|group| group.count).sum()
+    }
+}
+
+/// One recipient's pushes given up in the window of [`Store::push_backlog`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GivenUpPushes {
+    /// The recipient of the notices.
+    pub agent: AgentId,
+    /// How many of their pushes were given up.
+    pub count: u64,
+    /// When the notifier last gave up a push for this recipient.
+    pub latest: Timestamp,
 }
 
 /// The most unread notices [`Store::unread_inboxes`] counts in one inbox, so one that is
@@ -1453,7 +1472,8 @@ pub trait Store: Send + Sync {
         numbers: &[NoticeNumber],
         settled: PushSettled,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// How many notices' pushes are owed, and how many were given up at or after `since`.
+    /// How many notices' pushes are owed, and the count and latest time per recipient
+    /// of pushes given up at or after `since`.
     fn push_backlog(
         &self,
         since: Timestamp,

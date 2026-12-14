@@ -3559,7 +3559,11 @@ async fn a_push_is_owed_until_it_is_settled() {
         backlog,
         PushBacklog {
             pending: 1,
-            gave_up: 1
+            gave_up: vec![muster_store::GivenUpPushes {
+                agent: agent("mac:w1"),
+                count: 1,
+                latest: gave_up,
+            }]
         }
     );
     let later = fx
@@ -3571,7 +3575,7 @@ async fn a_push_is_owed_until_it_is_settled() {
         later,
         PushBacklog {
             pending: 1,
-            gave_up: 0
+            gave_up: vec![]
         }
     );
     // Every notice stays in its inbox whatever its push did.
