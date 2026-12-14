@@ -388,7 +388,17 @@ fn each_operation_takes_its_query_parameters() {
             "searchTasks",
             vec![("limit", false), ("project", false), ("q", true)],
         ),
-        ("showTask", vec![("events", false), ("notes", false)]),
+        (
+            "showTask",
+            vec![
+                ("events", false),
+                ("events_after", false),
+                ("events_limit", false),
+                ("notes", false),
+                ("notes_after", false),
+                ("notes_limit", false),
+            ],
+        ),
         ("graphTask", vec![("depth", false)]),
         ("listEvents", vec![("after", false), ("limit", false)]),
         ("importTasks", vec![("from", false)]),
