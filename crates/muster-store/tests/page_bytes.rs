@@ -254,7 +254,13 @@ fn ready_hands_out_whole_tasks_and_cuts_by_size() {
                     let want = stored.iter().find(|t| t.id == task.id).unwrap();
                     assert_eq!(task, want);
                 }
-                for budget in [1_u64, 500, 1000, 3000, 100_000] {
+                // Fixed budgets, and each running total of the list's sizes exactly, where
+                // the list must end with the task that reaches it.
+                let totals = all.iter().scan(0, |sum, t| {
+                    *sum += t.text_len();
+                    Some(*sum)
+                });
+                for budget in [1_u64, 500, 1000, 3000, 100_000].into_iter().chain(totals) {
                     let got = store
                         .ready_within(&query, now, bytes(budget))
                         .await
@@ -265,5 +271,218 @@ fn ready_hands_out_whole_tasks_and_cuts_by_size() {
                 }
             }
         }
+    });
+}
+
+/// Text in every class of character the size must count as `Task::text_len` does: combining
+/// marks (one character each, not one per grapheme), 4-byte characters and ZWJ sequences,
+/// zero-width and byte-order marks, quotes and backslashes, line breaks; empty strings, empty
+/// and absent fields, labels in a set; and a list of criteria over 1 MiB, past the generation
+/// limit some SurrealQL string functions have. Then 60 tasks of random text from those classes
+/// in every state, with a fixed seed. The store's size is each task's `text_len`, as written
+/// and as read back.
+#[test]
+fn the_stores_size_is_text_len_for_every_class_of_character() {
+    const POOL: &[&str] = &[
+        "a",
+        "Z",
+        "0",
+        " ",
+        "e\u{301}",
+        "a\u{308}\u{304}",
+        "ñ",
+        "ß",
+        "Ω",
+        "✓",
+        "日本",
+        "🛰",
+        "𝄞",
+        "👨\u{200d}👩\u{200d}👧",
+        "🇪🇸",
+        "\u{200b}",
+        "\u{feff}",
+        "'",
+        "\"",
+        "\\",
+        "`",
+        "\n",
+        "\r\n",
+        "\t",
+        "{",
+        "}",
+        "$",
+        "⟨",
+        "\u{10ffff}",
+    ];
+    // xorshift64, fixed seed: the same tasks on every run.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let text = |next: &mut dyn FnMut() -> u64, most: u64| -> String {
+        let n = next() % (most + 1);
+        (0..n)
+            .map(|_| POOL[usize::try_from(next() % POOL.len() as u64).unwrap()])
+            .collect()
+    };
+    let mut tasks = Vec::new();
+    let mut marks = parts(
+        "uwb-1",
+        "e\u{301}a\u{308}\u{304} 👨\u{200d}👩\u{200d}👧 🇪🇸 \u{feff}",
+    );
+    marks.labels = ["\u{301}x", "'q\"", "\\b"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    marks.acceptance = vec![String::new(), "𝄞\r\n".to_owned()];
+    marks.files = vec![String::new()];
+    tasks.push(marks);
+    // Nothing but a title: no body, labels, criteria or file hints.
+    tasks.push(parts("uwb-2", ""));
+    let long = parts("uwb-3", "");
+    tasks.push(long);
+    for n in 4..64 {
+        let mut p = parts(&format!("uwb-{n}"), &text(&mut next, 200));
+        let title = text(&mut next, 40);
+        if !title.trim().is_empty() {
+            p.title = Title::new(title).unwrap();
+        }
+        p.labels = (0..next() % 4).map(|_| text(&mut next, 8)).collect();
+        p.acceptance = (0..next() % 4).map(|_| text(&mut next, 30)).collect();
+        p.files = (0..next() % 3).map(|_| text(&mut next, 20)).collect();
+        p.state = match next() % 4 {
+            0 => TaskState::Blocked(Blocked {
+                reason: text(&mut next, 50),
+                on: BlockedOn::Person,
+                since: at(),
+            }),
+            1 => TaskState::Closed(Closure {
+                outcome: Outcome::Done,
+                report: Some(text(&mut next, 80)),
+            }),
+            2 => TaskState::Closed(Closure {
+                outcome: Outcome::Wontfix,
+                report: None,
+            }),
+            _ => TaskState::Open,
+        };
+        tasks.push(p);
+    }
+    run(move || async move {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        let mut ids = Vec::new();
+        let mut want = Vec::new();
+        for p in tasks {
+            let task = put(&server, &Task::new(p).unwrap()).await;
+            ids.push(task.id.clone());
+            want.push(task.text_len());
+        }
+        // Criteria of 1.1 million characters, 2.5 MB: made in the database, since a request
+        // that large is refused.
+        server
+            .sql(
+                "UPDATE task:['uwb', 3] SET acceptance = [string::repeat('ü', 400000), \
+                string::repeat('ü', 400000), string::repeat('✓', 300000)];",
+            )
+            .await
+            .unwrap();
+        want[2] = store.task(&ids[2]).await.unwrap().text_len();
+        assert!(want[2] > 1_100_000, "{}", want[2]);
+        assert_eq!(store.text_lens(&ids).await.unwrap(), want);
+        for (id, len) in ids.iter().zip(&want) {
+            assert_eq!(store.task(id).await.unwrap().text_len(), *len, "{id}");
+        }
+        // The page queries project the same size: a budget of each task's own size, one task
+        // a page, so every page's `more` turns on it.
+        let mut after = None;
+        for (id, len) in ids.iter().zip(&want) {
+            let filter = TaskFilter {
+                after: after.clone(),
+                ..TaskFilter::default()
+            };
+            let page = store.task_page(&filter, bytes(*len)).await.unwrap();
+            assert_eq!(page.tasks.first().map(|t| &t.id), Some(id));
+            // The first task reaches the budget exactly, so the page ends with it.
+            assert_eq!(page.tasks.len(), 1, "{id}");
+            after = Some(id.clone());
+        }
+    });
+}
+
+/// Paging `list` of open tasks while tasks change between pages: one is created past the
+/// cursor, one already sent and one not yet sent are closed (tasks are never deleted), and one
+/// not yet sent grows. The ids sent still rise,
+/// none is sent twice, and every task that was there throughout is sent: `next` resumes
+/// exactly after the last task sent.
+#[test]
+fn pages_resume_after_the_last_task_sent_while_tasks_change() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        for n in 1..=12 {
+            put(
+                &server,
+                &Task::new(parts(&format!("uwb-{n}"), &"s".repeat(300))).unwrap(),
+            )
+            .await;
+        }
+        let mut sent: Vec<TaskId> = Vec::new();
+        let mut after = None;
+        for round in 0.. {
+            let filter = TaskFilter {
+                project: Some(key("uwb")),
+                statuses: BTreeSet::from([Status::Open]),
+                after: after.clone(),
+                limit: NonZeroU32::new(5),
+                ..TaskFilter::default()
+            };
+            let page = store.task_page(&filter, bytes(700)).await.unwrap();
+            assert!(page.tasks.len() <= 5);
+            sent.extend(page.tasks.iter().map(|t| t.id.clone()));
+            if !page.more {
+                break;
+            }
+            after = page.tasks.last().map(|t| t.id.clone());
+            match round {
+                0 => {
+                    for n in [1, 6] {
+                        server
+                            .sql(&format!(
+                                "UPDATE task:['uwb', {n}] SET status = 'closed', outcome = 'done';"
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                    put(&server, &Task::new(parts("uwb-13", "new")).unwrap()).await;
+                }
+                1 => {
+                    server
+                        .sql("UPDATE task:['uwb', 9] SET body = string::repeat('g', 5000);")
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        let want: Vec<TaskId> = [2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
+            .iter()
+            .map(|n| tid(&format!("uwb-{n}")))
+            .collect();
+        // uwb-1 was sent before it was closed, uwb-6 closed before it was reached.
+        let kept: Vec<TaskId> = sent
+            .iter()
+            .filter(|id| **id != tid("uwb-1"))
+            .cloned()
+            .collect();
+        assert_eq!(kept, want, "{sent:?}");
+        assert!(sent.windows(2).all(|w| w[0] < w[1]), "{sent:?}");
     });
 }
