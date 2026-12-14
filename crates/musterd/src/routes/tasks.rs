@@ -40,12 +40,14 @@ pub(crate) const PAGE_BYTES: NonZeroU64 = NonZeroU64::new(4 << 20).unwrap();
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
 /// double what `musterd` needs.
 const ACROSS_AT_ONCE: usize = 1;
-/// How long a search across every project waits for its turn before it is answered busy. With
-/// the store's 2 s for the search itself that is 2.4 s, which leaves 100 ms of the 2.5 s the CLI
+/// How many pages of tasks or task histories can be read and encoded at once, in total.
+pub(super) const PAGES_AT_ONCE: usize = 4;
+/// How long a search across every project or a page waits for a turn before answering busy. With
+/// the store's 2 s for the read itself that is 2.4 s, which leaves 100 ms of the 2.5 s the CLI
 /// gives an attempt for the network and the answer. After a longer wait, an answer can come once
 /// the CLI has stopped listening. The margin needs the store's timeout at 2.1 s or less: revisit
 /// this wait if that timeout ever becomes configurable.
-const ACROSS_WAIT: Duration = Duration::from_millis(400);
+const READ_WAIT: Duration = Duration::from_millis(400);
 /// How many of a search's hits have their task read at once. One at a time, 500 hits' reads
 /// took about 0.5 s at 100,000 tasks and 0.5 to 2 s at N4; 8 at a time, 0.1 to 0.2 s
 /// (GitHub #402).
@@ -56,7 +58,7 @@ const HIT_READS_AT_ONCE: usize = 8;
 /// Such a search holds what the store has sent of every project's hits until it answers or its
 /// deadline drops it, which at N4's scale is over 100 MiB each: 8 at once took `musterd` to
 /// 580 MiB (docs/operations.md, "SurrealDB at N4's scale"). So at most
-/// [`ACROSS_AT_ONCE`] runs, and another waits for a turn up to [`ACROSS_WAIT`], then is answered
+/// [`ACROSS_AT_ONCE`] runs, and another waits for a turn up to [`READ_WAIT`], then is answered
 /// busy (503, exit 5, with `Retry-After`). A search in one project is never held here: it costs
 /// `musterd` little.
 #[derive(Debug)]
@@ -67,7 +69,7 @@ pub(crate) struct SearchGate {
 
 impl Default for SearchGate {
     fn default() -> Self {
-        Self::new(ACROSS_AT_ONCE, ACROSS_WAIT)
+        Self::new(ACROSS_AT_ONCE, READ_WAIT)
     }
 }
 
@@ -91,14 +93,49 @@ impl SearchGate {
     /// A turn for a search across every project, held until the permit is dropped; busy if none
     /// comes free within the wait.
     pub(crate) async fn across(&self) -> ApiResult<SemaphorePermit<'_>> {
-        match tokio::time::timeout(self.wait, self.across.acquire()).await {
-            Ok(Ok(turn)) => Ok(turn),
-            // The semaphore is never closed, so only the wait can run out.
-            Ok(Err(_)) | Err(_) => Err(ApiError::new(
-                ExitCode::Busy,
-                "too many searches across every project at once: try again, or name a project",
-            )),
-        }
+        turn(
+            &self.across,
+            self.wait,
+            "too many searches across every project at once: try again, or name a project",
+        )
+        .await
+    }
+}
+
+/// One pool for `list` and `show` with notes or events. At 32 clients these pages can take
+/// `musterd` to its 368M limit even with the 4 MiB cut (GitHub #464). The store measures a
+/// page inside the snapshot that reads it, so the route treats any such page as potentially
+/// large, even with a limit of one. A plain `show` reads no page and takes no turn.
+#[derive(Debug)]
+pub(crate) struct PageGate(Semaphore);
+
+impl Default for PageGate {
+    fn default() -> Self {
+        Self(Semaphore::new(PAGES_AT_ONCE))
+    }
+}
+
+impl PageGate {
+    /// Take a turn before the store read and keep it through JSON serialization.
+    pub(super) async fn page(&self) -> ApiResult<SemaphorePermit<'_>> {
+        turn(
+            &self.0,
+            READ_WAIT,
+            "too many task lists or histories at once: try again",
+        )
+        .await
+    }
+}
+
+async fn turn<'a>(
+    gate: &'a Semaphore,
+    wait: Duration,
+    busy: &'static str,
+) -> ApiResult<SemaphorePermit<'a>> {
+    match tokio::time::timeout(wait, gate.acquire()).await {
+        Ok(Ok(turn)) => Ok(turn),
+        // The semaphore is never closed, so only the wait can run out.
+        Ok(Err(_)) | Err(_) => Err(ApiError::new(ExitCode::Busy, busy)),
     }
 }
 
@@ -225,6 +262,7 @@ pub(super) async fn list<S: Store + 'static>(
         after: params.after,
         limit: Some(page),
     };
+    let _turn = state.pages().page().await?;
     let page = state.store().task_page(&filter, PAGE_BYTES).await?;
     let next = page
         .more
@@ -373,6 +411,11 @@ pub(super) async fn show<S: Store + 'static>(
             params.events_after.as_deref(),
         )?,
         bytes: PAGE_BYTES,
+    };
+    let _turn = if params.notes || params.events {
+        Some(state.pages().page().await?)
+    } else {
+        None
     };
     // One read, one snapshot: the task, its edges, notes and events can't disagree.
     let detail = state.store().show(&id, &request).await?;

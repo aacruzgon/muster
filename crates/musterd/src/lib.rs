@@ -605,6 +605,7 @@ pub struct AppState<S> {
     notices: Arc<notifier::Hub>,
     reports: Arc<routes::Reports>,
     searches: Arc<routes::SearchGate>,
+    pages: Arc<routes::PageGate>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -620,6 +621,7 @@ impl<S> Clone for AppState<S> {
             notices: Arc::clone(&self.notices),
             reports: Arc::clone(&self.reports),
             searches: Arc::clone(&self.searches),
+            pages: Arc::clone(&self.pages),
             stopping: Arc::clone(&self.stopping),
         }
     }
@@ -647,6 +649,7 @@ impl<S> AppState<S> {
             notices: Arc::new(notifier::Hub::new()),
             reports: Arc::default(),
             searches: Arc::default(),
+            pages: Arc::default(),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
@@ -695,6 +698,11 @@ impl<S> AppState<S> {
     /// The cap on searches across every project at once ([`routes::SearchGate`]).
     pub(crate) fn searches(&self) -> &routes::SearchGate {
         &self.searches
+    }
+
+    /// The shared cap on task lists and task histories.
+    pub(crate) fn pages(&self) -> &routes::PageGate {
+        &self.pages
     }
 
     /// The shared vitals.
