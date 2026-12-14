@@ -6,6 +6,7 @@ use muster_core::ExitCode;
 use serde_json::{Value, json};
 
 use super::{App, t0};
+use crate::routes::tasks::PAGES_AT_ONCE;
 
 fn ids(list: &Value) -> Vec<&str> {
     list["tasks"]
@@ -72,6 +73,54 @@ async fn list_filters_by_status_label_and_holder() {
     app.get("/tasks?project=nope")
         .await
         .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn lists_and_histories_share_a_cap_but_plain_show_and_search_stay_free() {
+    let app = App::new();
+    app.project().await;
+    app.task("antenna").await;
+    // Occupy every turn on the same state the router clones for each request.
+    let mut running = Vec::new();
+    for _ in 0..PAGES_AT_ONCE {
+        running.push(app.state.pages().page().await.unwrap());
+    }
+    let (list, notes, events, both) = tokio::join!(
+        app.get("/tasks?limit=1&after=uwb-1"),
+        app.get("/tasks/uwb-1?notes=true&notes_limit=1"),
+        app.get("/tasks/uwb-1?events=true&events_after=1.0"),
+        app.get("/tasks/uwb-1?notes=true&events=true"),
+    );
+    for busy in [list, notes, events, both] {
+        busy.expect_problem(ExitCode::Busy);
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers["retry-after"], "1");
+    }
+    app.get("/tasks/uwb-1").await.expect(StatusCode::OK);
+    app.get("/search?q=antenna").await.expect(StatusCode::OK);
+    // Validation still precedes the wait.
+    for path in [
+        "/tasks?limit=501",
+        "/tasks/uwb-1?notes=true&notes_limit=501",
+    ] {
+        app.get(path).await.expect_problem(ExitCode::BadInput);
+    }
+
+    // A queued list waits past a search's 400 ms and gets the next turn. With only that
+    // turn free, both routes must give it back on success and on a store error.
+    let mut waiting = std::pin::pin!(app.get("/tasks?project=nope"));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(600), &mut waiting).await;
+    assert!(early.is_err(), "answered before a turn came free");
+    drop(running.pop().unwrap());
+    waiting.await.expect_problem(ExitCode::NotFound);
+    app.get("/tasks/uwb-2?notes=true")
+        .await
+        .expect_problem(ExitCode::NotFound);
+    app.get("/tasks/uwb-1?notes=true&events=true")
+        .await
+        .expect(StatusCode::OK);
+    app.get("/tasks").await.expect(StatusCode::OK);
+    drop(app.state.pages().page().await.unwrap());
 }
 
 #[tokio::test]
@@ -196,6 +245,96 @@ async fn a_punctuation_word_among_real_words_is_dropped_by_the_search() {
     for path in ["/search?q=antenna%20%3F%21", "/search?q=%3F%21%20antenna"] {
         let found = app.get(path).await;
         assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn graph_defaults_to_three_hops_and_checks_depth_and_root() {
+    let app = App::new();
+    app.project().await;
+    for title in ["first", "second", "third", "fourth", "fifth"] {
+        app.task(title).await;
+    }
+    for n in 1..=4 {
+        app.post(
+            &format!("/tasks/uwb-{n}/links"),
+            &json!({"kind":"blocks", "to":format!("uwb-{}", n+1)}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let path = "/tasks/uwb-1/graph";
+    let graph = app.get(path).await.json();
+    assert_eq!(graph["root"], "uwb-1");
+    assert_eq!(graph["links"].as_array().unwrap().len(), 3);
+    assert!(graph.get("truncated").is_none());
+    let short = app.get(&format!("{path}?depth=1")).await.json();
+    assert_eq!(
+        short["links"],
+        json!([{"from":"uwb-1","kind":"blocks","to":"uwb-2"}])
+    );
+    for query in [
+        "depth=0",
+        "depth=-1",
+        "depth=1&depth=2",
+        "depth=4294967296",
+        "hops=2",
+    ] {
+        app.get(&format!("{path}?{query}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+    app.get("/tasks/uwb-99/graph")
+        .await
+        .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn graph_names_each_task_and_says_when_it_left_links_out() {
+    let app = App::new();
+    app.project().await;
+    let root = app.task("root").await;
+    let blocker = app.task("blocker").await;
+    app.post(
+        &format!("/tasks/{blocker}/links"),
+        &json!({"kind":"blocks", "to":"uwb-1"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    app.post(&format!("/tasks/{blocker}/claim"), &json!({"lease": "10m"}))
+        .await
+        .expect(StatusCode::OK);
+    app.post(
+        &format!("/tasks/{root}/block"),
+        &json!({"on": "person", "reason": "asked"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let graph = app.get("/tasks/uwb-1/graph").await.json();
+    assert_eq!(
+        graph["tasks"],
+        json!([
+            {"id":"uwb-1", "title":"root", "kind":"task", "status":"blocked",
+             "blocked_on":"person"},
+            {"id":"uwb-2", "title":"blocker", "kind":"task", "status":"in_progress",
+             "claimed_by": graph["tasks"][1]["claimed_by"]},
+        ])
+    );
+    assert!(graph["tasks"][1]["claimed_by"].is_string(), "{graph}");
+
+    // 510 more blockers make 512 tasks, the limit; the next one is left out.
+    for n in 3..=513 {
+        app.post(
+            "/tasks",
+            &json!({"project": "uwb", "title": format!("blocker {n}"), "blocks": ["uwb-1"]}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+        if n >= 512 {
+            let graph = app.get("/tasks/uwb-1/graph").await.json();
+            assert_eq!(graph["links"].as_array().unwrap().len(), 511, "{n}");
+            assert_eq!(graph.get("truncated"), (n == 513).then_some(&json!(true)));
+        }
     }
 }
 

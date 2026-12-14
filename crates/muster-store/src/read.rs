@@ -32,9 +32,9 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    Actor, AgentId, EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition,
+    Actor, AgentId, BlockedOn, EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition,
     InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness, ReadinessFacts,
-    Revision, Status, SystemActor, Task, TaskId, TaskNumber, TaskRecord, assess,
+    Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
@@ -47,6 +47,8 @@ use crate::{
 
 const ID: Param = Param::new("id");
 const IDS: Param = Param::new("ids");
+const UP: Param = Param::new("up");
+const DOWN: Param = Param::new("down");
 const PROJECT: Param = Param::new("project");
 const PROJECT_KEY: Param = Param::new("project_key");
 const FROM_NUMBER: Param = Param::new("from_number");
@@ -80,6 +82,7 @@ macro_rules! text_len {
         + string::len(blocked.reason ?? '') + string::len(report ?? '')"
     };
 }
+pub(crate) use text_len;
 
 // The queries. A task's id is projected to its key, `['uwb', 17]`, as `key`; the other fields
 // come as stored (`SELECT *`).
@@ -282,6 +285,21 @@ const DUPLICATES_AT: &str = "\
     ORDER BY id; \
     SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $ids<-duplicates \
     ORDER BY id";
+// One hop of `graph`: the links that arrive at a task of `$up` and those that leave one of
+// `$down`. Each statement is ordered as `GraphWalk` orders links before it is limited.
+const GRAPH_HOP: &str = "\
+    SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $up<-blocks \
+    ORDER BY from_key, to_key, id LIMIT $page; \
+    SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $down->blocks \
+    ORDER BY from_key, to_key, id LIMIT $page; \
+    SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $up<-parent_of \
+    ORDER BY from_key, to_key, id LIMIT $page; \
+    SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $down->parent_of \
+    ORDER BY from_key, to_key, id LIMIT $page";
+// What `graph` says of each task, without its large fields.
+const GRAPH_TASKS: &str = "SELECT record::id(id) AS key, title, kind, status, \
+    claim.agent AS claimed_by, blocked.on AS blocked_on FROM $ids";
+
 const SCHEMA_VERSION: &str = "SELECT VALUE record::id(id) FROM schema_migration \
     ORDER BY id DESC LIMIT 1";
 
@@ -867,6 +885,91 @@ async fn links_in(tx: &Tx, id: &TaskId, depth: NonZeroU32) -> Result<Vec<Link>, 
             Link::new(kind, from, to).map_err(|_| Fail::from(BadRecord::Key("link")))
         })
         .collect()
+}
+
+/// [`crate::Store::graph`]: only dependency links, with bounded results even for one hop.
+pub(crate) async fn graph(
+    store: &SurrealStore,
+    id: &TaskId,
+    depth: NonZeroU32,
+) -> StoreResult<crate::DependencyGraph> {
+    store
+        .read(|tx| async move {
+            let result = graph_in(&tx, id, depth).await;
+            (tx, result)
+        })
+        .await
+}
+
+async fn graph_in(tx: &Tx, id: &TaskId, depth: NonZeroU32) -> Result<crate::DependencyGraph, Fail> {
+    known_task(tx, id).await?;
+    let mut walk = crate::GraphWalk::new(id);
+    for _ in 0..depth.get() {
+        let up: Vec<_> = walk.up().iter().map(task_record).collect();
+        let down: Vec<_> = walk.down().iter().map(task_record).collect();
+        let mut res = tx
+            .run(
+                Stmt::new(GRAPH_HOP)
+                    .bind(UP, up)
+                    .bind(DOWN, down)
+                    .bind(PAGE, crate::graph::HOP_ROWS),
+            )
+            .await?;
+        for (index, kind) in [
+            LinkKind::Blocks,
+            LinkKind::Blocks,
+            LinkKind::ParentOf,
+            LinkKind::ParentOf,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for row in rows(&mut res, index)? {
+                let edge: EdgeRow = decode(row)?;
+                let link = Link::new(kind, task_id(edge.from_key)?, task_id(edge.to_key)?)
+                    .map_err(|_| BadRecord::Key("link"))?;
+                walk.visit(&link);
+            }
+        }
+        if !walk.advance() {
+            break;
+        }
+    }
+    let walked = walk.finish();
+    let ids: Vec<RecordId> = walked.tasks.iter().map(task_record).collect();
+    let mut res = tx.run(Stmt::new(GRAPH_TASKS).bind(IDS, ids)).await?;
+    let tasks = rows(&mut res, 0)?
+        .into_iter()
+        .map(|row| {
+            let row: GraphTaskRow = decode(row)?;
+            Ok(crate::DependencyTask {
+                id: task_id(row.key)?,
+                title: row.title,
+                kind: row.kind,
+                status: row.status,
+                claimed_by: row.claimed_by,
+                blocked_on: row.blocked_on,
+            })
+        })
+        .collect::<Result<_, Fail>>()?;
+    Ok(crate::DependencyGraph {
+        tasks,
+        links: walked.links,
+        truncated: walked.truncated,
+    })
+}
+
+/// A row of [`GRAPH_TASKS`].
+#[derive(Debug, Deserialize)]
+struct GraphTaskRow {
+    key: (String, u32),
+    title: Title,
+    kind: TaskKind,
+    status: Status,
+    #[serde(default)]
+    claimed_by: Option<AgentId>,
+    #[serde(default)]
+    blocked_on: Option<BlockedOn>,
 }
 
 #[derive(Debug, Deserialize)]

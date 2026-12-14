@@ -1884,6 +1884,10 @@ impl Store for SurrealStore {
         crate::telemetry::observe("links", read::links(self, id, depth)).await
     }
 
+    async fn graph(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<crate::DependencyGraph> {
+        crate::telemetry::observe("graph", read::graph(self, id, depth)).await
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         crate::telemetry::observe("notes", read::notes(self, id)).await
     }
@@ -1896,8 +1900,8 @@ impl Store for SurrealStore {
         crate::telemetry::observe("show", read::show(self, id, request)).await
     }
 
-    fn export(&self, page: NonZeroU32) -> ExportPages {
-        export::export(self, page)
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+        export::export(self, page, bytes)
     }
 
     async fn archivable_events(

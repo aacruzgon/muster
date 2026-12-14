@@ -235,6 +235,43 @@ fn a_command_that_closed_its_own_task_still_exits_0() {
 }
 
 #[test]
+fn a_history_the_newer_muster_finds_busy_is_asked_again_and_is_exit_5() {
+    let deploy = Deploy::new();
+    for (command, code) in [("close", ExitCode::LeaseLost), ("show", ExitCode::Busy)] {
+        let problem = Problem::new(code, "refused").unwrap();
+        std::fs::write(
+            deploy.path(&format!("refusals/{command}")),
+            serde_json::to_string(&problem).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            deploy.path(&format!("refusals/{command}.code")),
+            code.code().to_string(),
+        )
+        .unwrap();
+    }
+
+    let out = deploy.run(&["--close-on-success"], "echo 'kept' > \"$MUSTER_REPORT\"");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{said}");
+    assert!(said.contains("muster show uwb-1 --events"), "{said}");
+    let kept = said
+        .lines()
+        .find_map(|l| l.split_once("the report wasn't recorded; it is in "))
+        .map_or_else(|| panic!("{said}"), |(_, path)| PathBuf::from(path));
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept\n");
+    std::fs::remove_dir_all(kept.parent().unwrap()).unwrap();
+
+    let calls = deploy.calls();
+    assert_parses(&calls);
+    assert_eq!(
+        commands(&calls),
+        ["close", "show", "show", "show", "show", "show"],
+        "{said}"
+    );
+}
+
+#[test]
 fn a_release_goes_through_and_a_newer_muster_that_fails_keeps_the_report() {
     let deploy = Deploy::new();
     let busy = Problem::new(ExitCode::Busy, "busy").unwrap();

@@ -7,7 +7,9 @@
 //!
 //! The answer streams (GitHub #392): the store reads the export a page of [`EXPORT_PAGE`]
 //! records at a time ([`Store::export`]), and each page is written to the answer before the
-//! next is read, so `musterd` holds a few pages, never the database. The first page, the
+//! next is read, so `musterd` holds a few pages, never the database. A page of tasks or notes
+//! is cut at [`PAGE_BYTES`] of text too (GitHub #444), so large records don't make large
+//! pages. The first page, the
 //! projects, is read before the answer starts, so a store that can't be read is a problem
 //! (503, exit 6) as for any other read. A page that fails later can no longer change the
 //! status: the answer is cut off without its last chunk, which the client reads as a broken
@@ -25,6 +27,7 @@ use muster_api::{ExportLine, LinkView, NoteView, ProjectView, TaskView};
 use muster_store::{ExportPage, ExportPages, Store, StoreError};
 
 use super::support::{Query, Seen};
+use super::tasks::PAGE_BYTES;
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
@@ -102,7 +105,7 @@ pub(super) async fn export<S: Store>(
     query: Query,
 ) -> ApiResult<Response> {
     query.finish()?;
-    let mut pages = state.store().export(EXPORT_PAGE);
+    let mut pages = state.store().export(EXPORT_PAGE, PAGE_BYTES);
     let first = pages
         .next()
         .await

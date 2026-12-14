@@ -7,7 +7,9 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes three snapshot
   lease is ending (wireframe 01);
 - all-clear.json: the same day with nothing blocked on a person (02);
 - cannot-vouch.json: the all-clear whose last read failed 41 s after the last good one
-  (02's inset).
+  (02's inset);
+- since-you-left.json: needs-you after 4 h 37 m away, with the notices you haven't read
+  and the events of each task changed since your last look (03 and 07).
 
 Each also holds the agents list (`GET /v1/agents`): the orchestrator, seen a minute ago,
 and the workers, each holding its claim, so no worker is idle.
@@ -338,6 +340,139 @@ def task_view(needs):
     return snap
 
 
+# Since you left (wireframes 03 and 07): you last read notice #1870 at 13:05:08, 4 h 37 m
+# before now. Closed work is claimed by these agents in turn.
+LAST_LOOK = ago(hours=4, minutes=37)
+CLOSERS = ["mac:k11-contract", "debian:pr66-audit", "debian:k13-problems", "mac:o3-health"]
+
+
+def since_you_left(needs):
+    snap = json.loads(json.dumps(needs))
+    tasks = {t["id"]: t for t in snap["tasks"]}
+    serial = iter(range(1, 10_000))
+    history = {}
+
+    def event(tid, actor, verb, at, before=None, after=None):
+        e = {"id": f"e{next(serial):05d}", "task": tid, "actor": actor, "verb": verb, "at": ts(at)}
+        if before is not None:
+            e["before"] = before
+        if after is not None:
+            e["after"] = after
+        history.setdefault(tid, []).append(e)
+
+    def agent(a):
+        return {"agent": a}
+
+    reaper = {"system": "reaper"}
+    claimed = {"status": "in_progress"}
+    # The closes while you were away, each claimed 40 minutes before by one of CLOSERS.
+    closed = [t for t in snap["tasks"] if t["status"] == "closed"
+              and LAST_LOOK < datetime.strptime(t["updated_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)]
+    for i, t in enumerate(sorted(closed, key=lambda t: t["updated_at"])):
+        done = datetime.strptime(t["updated_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        who = CLOSERS[i % len(CLOSERS)]
+        event(t["id"], agent(who), "claimed", done - timedelta(minutes=40), {"status": "open"}, claimed)
+        event(t["id"], agent(who), "note_added", done - timedelta(minutes=18))
+        event(t["id"], agent("mac:alancruz-ad"), "closed", done, claimed, {"status": "closed"})
+        if i % 3 == 0:
+            t["report"] = f"Merged as PR #{60 + i}; CI green, audit clean."
+    # The claims held now: each claimed, and its notes; mus-88's lease lapsed while the
+    # Mac's lid was closed, and its holder revived it.
+    for tid, _title, who, since, _left, notes in CLAIMS:
+        start = ago(minutes=since)
+        if tid == "gfs-208":
+            # Claimed first by another agent, whose lease expired: re-run later.
+            event(tid, agent("mac:o3-health"), "claimed", LAST_LOOK + timedelta(minutes=20),
+                  {"status": "open"}, claimed)
+            event(tid, reaper, "expired", LAST_LOOK + timedelta(minutes=75), claimed, {"status": "open"})
+        event(tid, agent(who), "claimed", start, {"status": "open"}, claimed)
+        if tid == "mus-88":
+            event(tid, reaper, "expired", start + timedelta(minutes=39), claimed, {"status": "open"})
+            event(tid, agent(who), "revived", start + timedelta(minutes=57), {"status": "open"}, claimed)
+        for m, _k, _b in notes:
+            event(tid, agent(who), "note_added", ago(minutes=m))
+    # The two that now wait on you: claimed, then blocked on a person.
+    for tid, _title, who, since, _question, _holds in ON_YOU:
+        start = ago(minutes=since + 50) if tid == "mus-61" else ago(minutes=300)
+        event(tid, agent(who), "claimed", max(start, ago(minutes=300)), {"status": "open"}, claimed)
+        event(tid, agent(who), "note_added", ago(minutes=since + 12))
+        event(tid, agent(who), "blocked", ago(minutes=since), claimed,
+              {"status": "blocked", "blocked": {"on": "person", "since": ts(ago(minutes=since))}})
+    # Three tasks created by agents while you were away.
+    for i, tid in enumerate(["mus-120", "mus-121", "uwb-200"]):
+        at = LAST_LOOK + timedelta(minutes=57 + i * 3)
+        t = tasks[tid]
+        t["created_at"] = ts(at)
+        t["updated_at"] = ts(at)
+        event(tid, agent("mac:alancruz-ad"), "created", at, None, {"status": "open"})
+    for tid in history:
+        last = max(e["at"] for e in history[tid])
+        if tid in tasks and tasks[tid]["updated_at"] < last:
+            tasks[tid]["updated_at"] = last
+    snap["history"] = {"answered": {
+        "since": ts(LAST_LOOK),
+        "tasks": [{"task": tid, "rev": 3 + len(ev), "events": ev}
+                  for tid, ev in sorted(history.items(), key=lambda kv: max(e["at"] for e in kv[1]), reverse=True)],
+        "not_read": 0,
+    }}
+    for t in snap["tasks"]:
+        if t["id"] in history:
+            t["rev"] = 3 + len(history[t["id"]])
+    for d in snap["details"]:
+        d["task"] = tasks[d["task"]["id"]]
+
+    # Your inbox: the notices after your read position, #1870.
+    numbers = iter(range(1871, 100_000, 7))
+    notices = []
+
+    def notice(kind, at, summary, task=None, health=None):
+        n = {"agent": "mac:human", "number": next(numbers), "kind": kind, "created_at": ts(at), "summary": summary}
+        if task:
+            n["task"] = task
+        if health:
+            n["health"] = health
+        notices.append(n)
+
+    def check(name, level, was, detail):
+        return {"check": name, "level": level, "was": was, "detail": detail}
+
+    notice("expired", LAST_LOOK + timedelta(minutes=75), "gfs-208: the lease expired", "gfs-208")
+    notice("health", LAST_LOOK + timedelta(minutes=125), "health notifier_lag: warn (was ok): p95 22 s",
+           health=check("notifier_lag", "warn", "ok", "p95 22 s (120 notices)"))
+    notice("health", LAST_LOOK + timedelta(minutes=139), "health notifier_lag: ok (was warn): p95 9 s",
+           health=check("notifier_lag", "ok", "warn", "p95 9 s (131 notices)"))
+    # A flood: an epic closed and twelve tasks became ready within six minutes.
+    for i in range(12):
+        tid = f"gfs-{301 + i}"
+        notice("ready", LAST_LOOK + timedelta(minutes=170, seconds=30 * i), f"{tid}: ready", tid)
+    # Chatter: notifier_cursor warn, ok, warn within eight minutes.
+    for i, (level, was) in enumerate([("warn", "ok"), ("ok", "warn"), ("warn", "ok")]):
+        notice("health", LAST_LOOK + timedelta(minutes=190 + 4 * i), f"health notifier_cursor: {level} (was {was})",
+               health=check("notifier_cursor", level, was, "cursor 48 s behind"))
+    for tid, _title, _who, since, _question, _holds in reversed(ON_YOU):
+        notice("blocked", ago(minutes=since), f"{tid}: blocked on a person", tid)
+    notice("health", ago(minutes=11), "health push_failures: fail (was ok)",
+           health=check("push_failures", "fail", "ok", "webhook:phone 3 of 4 batches failed"))
+    snap["you"]["inbox"] = {"answered": {"notices": notices, "read": 1870, "more": False}}
+    snap["you"]["last_read"] = {"agent": "mac:human", "number": 1870, "kind": "closed", "task": "mus-60",
+                                "created_at": ts(LAST_LOOK), "summary": "mus-60: closed"}
+    snap["metrics"] += "\n".join([
+        "# TYPE muster_notices_total counter",
+        'muster_notices_total{kind="ready"} 512',
+        'muster_notices_total{kind="closed"} 388',
+        'muster_notices_total{kind="lease_expiring"} 141',
+        'muster_notices_total{kind="note_added"} 203',
+        'muster_notices_total{kind="health"} 24',
+        "# TYPE muster_inbox_unread gauge",
+        'muster_inbox_unread{agent="mac:human"} 21',
+        'muster_inbox_unread{agent="mac:uwb-fw-ota"} 2',
+        'muster_inbox_unread{agent="debian:codex-c4-run"} 1',
+        'muster_inbox_unread{agent="mac:alancruz-ad"} 0',
+        'muster_inbox_unread{agent="mac:r4-notifier"} 0',
+    ]) + "\n"
+    return snap
+
+
 def main():
     needs = world(on_you=True)
     clear = world(on_you=False)
@@ -345,7 +480,7 @@ def main():
     stale["answered_at"] = ts(ago(seconds=41))
     stale["failure"] = "musterd unreachable: connection refused"
     for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale),
-                       ("task-view", task_view(needs))]:
+                       ("task-view", task_view(needs)), ("since-you-left", since_you_left(needs))]:
         with open(f"{name}.json", "w") as f:
             json.dump(snap, f, separators=(",", ":"))
             f.write("\n")

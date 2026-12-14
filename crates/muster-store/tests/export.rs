@@ -8,19 +8,19 @@ mod runtime;
 #[path = "support/seed.rs"]
 mod seed;
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    BlockedOn, Credential, ExitCode, IdempotencyKey, Lease, Link, LinkKind, NoteKind, Outcome,
-    Priority, Project, ProjectKey, ProjectName, RepoMatch, Task, TaskId, TaskKind, TaskRecord,
-    Title,
+    BlockedOn, Credential, ExitCode, IdempotencyKey, Lease, Link, LinkKind, Note, NoteKind,
+    Outcome, Priority, Project, ProjectKey, ProjectName, RepoMatch, Task, TaskId, TaskKind,
+    TaskRecord, Title,
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
-    ExportSnapshot, NewTask, RequestHash, Store, StoreError, StoredResponse, SurrealStore,
-    WriteContext, Written, migrate,
+    ExportPage, ExportSnapshot, NewTask, RequestHash, Store, StoreError, StoredResponse,
+    SurrealStore, WriteContext, Written, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::Storage;
@@ -36,7 +36,7 @@ fn page(n: u32) -> NonZeroU32 {
 }
 
 async fn export<S: Store>(store: &S, n: u32) -> Result<ExportSnapshot, StoreError> {
-    store.export(page(n)).collect().await
+    store.export(page(n), NonZeroU64::MAX).collect().await
 }
 
 fn key(s: &str) -> ProjectKey {
@@ -488,5 +488,160 @@ fn export_against_a_seeded_scratch_server() {
         assert_eq!(got.tasks.len(), 13);
         assert_eq!(got.links.len(), 5);
         assert_eq!(got.notes.len(), 5);
+    });
+}
+
+/// The budget the cut's test reads with, in characters.
+const BYTES: u64 = 100;
+
+/// Tasks and notes of uneven sizes: small ones, ones about half of [`BYTES`], one far past
+/// it, non-ASCII text (sizes count characters) and several large notes on one task.
+async fn seed_large<S: Store>(store: &S) {
+    let mut clock = SeedClock::new();
+    seed_projects(store, &mut clock).await;
+    for (n, body) in [0, 60, 60, 500, 0, 0, 0, 45, 45, 45, 45, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let c = clock.next("mac:orch");
+        let task = NewTask {
+            project: key("aaa"),
+            title: Title::new("t").unwrap(),
+            body: "é".repeat(body),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::from([format!("l{n}")]),
+            acceptance: vec!["ok".to_owned()],
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        fresh(store.create_task(&c, task, &rsp).await.unwrap());
+    }
+    for (task, len) in [
+        ("aaa-1", 70),
+        ("aaa-2", 70),
+        ("aaa-2", 70),
+        ("aaa-2", 70),
+        ("aaa-2", 3),
+        ("aaa-2", 300),
+        ("aaa-3", 1),
+        ("aaa-3", 1),
+        ("aaa-4", 99),
+    ] {
+        let c = clock.next("mac:w1");
+        let body = "ü".repeat(len);
+        fresh(
+            store
+                .add_note(&c, &tid(task), NoteKind::Progress, body, &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+}
+
+/// The sizes of each page's tasks or notes, in page order.
+async fn page_sizes<S: Store>(store: &S, n: u32) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let mut pages = store.export(page(n), NonZeroU64::new(BYTES).unwrap());
+    let (mut tasks, mut notes) = (Vec::new(), Vec::new());
+    while let Some(next) = pages.next().await {
+        match next.unwrap() {
+            ExportPage::Tasks(t) => tasks.push(t.iter().map(Task::text_len).collect()),
+            ExportPage::Notes(n) => notes.push(n.iter().map(Note::text_len).collect()),
+            ExportPage::Projects(_) | ExportPage::Links(_) => {}
+        }
+    }
+    (tasks, notes)
+}
+
+/// Each page holds at most `page` records and ends with the record that takes its text to the
+/// budget or past it; the records and their order are the uncut export's.
+async fn pages_are_cut_by_their_text<S: Store>(store: &S) -> Vec<(Vec<Vec<u64>>, Vec<Vec<u64>>)> {
+    seed_large(store).await;
+    let whole = export(store, 1000).await.unwrap();
+    let mut shapes = Vec::new();
+    for n in PAGES {
+        let cut = store
+            .export(page(n), NonZeroU64::new(BYTES).unwrap())
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(cut, whole, "page {n}");
+        let (tasks, notes) = page_sizes(store, n).await;
+        for sizes in tasks.iter().chain(&notes) {
+            assert!(sizes.len() <= n as usize, "page {n}: {sizes:?}");
+            let before_last: u64 = sizes[..sizes.len() - 1].iter().sum();
+            assert!(before_last < BYTES, "page {n}: {sizes:?}");
+        }
+        // With room for every record in one page's count, only the text ends a page.
+        if n == 1000 {
+            for kind in [&tasks, &notes] {
+                assert!(kind.len() > 2, "{kind:?}");
+                for sizes in &kind[..kind.len() - 1] {
+                    assert!(sizes.iter().sum::<u64>() >= BYTES, "{kind:?}");
+                }
+            }
+        }
+        shapes.push((tasks, notes));
+    }
+    shapes
+}
+
+#[test]
+fn a_page_of_large_records_is_cut_by_their_text() {
+    run(|| async {
+        let mem = MemStore::new(MemClock::new("2026-12-01T10:00:00Z".parse().unwrap()));
+        let want = pages_are_cut_by_their_text(&mem).await;
+        let store = embedded_store("mem://").await;
+        assert_eq!(pages_are_cut_by_their_text(&store).await, want);
+        let Some((_server, store)) = seed::env_on(Storage::SurrealKv).await else {
+            return;
+        };
+        assert_eq!(pages_are_cut_by_their_text(&store).await, want);
+    });
+}
+
+/// One statement sizes 100 records at most: a page of more small ones is still one page,
+/// and the note cursor goes on inside one task's notes between those statements.
+#[test]
+fn a_page_of_small_records_spans_the_size_reads() {
+    run(|| async {
+        let store = embedded_store("mem://").await;
+        let mut clock = SeedClock::new();
+        seed_projects(&store, &mut clock).await;
+        seed_tasks(&store, &mut clock).await;
+        for n in 0..230 {
+            clock.seq = 0;
+            let mut c = clock.next("mac:w1");
+            c.idempotency = IdempotencyKey::new(format!("small-{n}")).unwrap();
+            let task = if n < 150 { "aaa-1" } else { "aaa-2" };
+            fresh(
+                store
+                    .add_note(&c, &tid(task), NoteKind::Progress, format!("n{n}"), &rsp)
+                    .await
+                    .unwrap(),
+            );
+        }
+        for (size, want) in [
+            (1000, vec![230]),
+            (101, vec![101, 101, 28]),
+            (7, {
+                let mut runs = vec![7; 32];
+                runs.push(6);
+                runs
+            }),
+        ] {
+            let mut pages = store.export(page(size), NonZeroU64::MAX);
+            let (mut runs, mut bodies) = (Vec::new(), Vec::new());
+            while let Some(next) = pages.next().await {
+                if let ExportPage::Notes(notes) = next.unwrap() {
+                    runs.push(notes.len());
+                    bodies.extend(notes.into_iter().map(|n| n.body));
+                }
+            }
+            assert_eq!(runs, want, "page {size}");
+            let all: Vec<String> = (0..230).map(|n| format!("n{n}")).collect();
+            assert_eq!(bodies, all, "page {size}");
+        }
     });
 }

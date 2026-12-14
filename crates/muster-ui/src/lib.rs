@@ -13,9 +13,11 @@
 //! read as you (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the
 //! server doesn't record you ([`snapshot::ForYou`]).
 
+pub mod attention;
 pub mod canvas;
 pub mod cli;
 pub mod config;
+pub mod debrief;
 pub mod graphic;
 pub mod live;
 pub mod markdown;
@@ -44,7 +46,7 @@ use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, St
 use crate::graphic::CellSize;
 use crate::model::Model;
 use crate::screens::Screen;
-use crate::snapshot::{ForYou, Snapshot};
+use crate::snapshot::{ForYou, History, Snapshot};
 use crate::theme::{Mode, Style, Theme};
 
 /// What to draw a PNG of.
@@ -74,7 +76,7 @@ pub struct Render {
 /// When the image is too large to draw, or the encoder fails.
 pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::RasterError> {
     let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
-    let pixels = if r.screen == Screen::Narrow || r.cols < 60 {
+    let pixels = if r.screen.is_text() || r.cols < 60 {
         Pixels::TextOnly
     } else {
         Pixels::Drawn
@@ -139,6 +141,7 @@ fn read_once() -> anyhow::Result<Snapshot> {
     let now = Timestamp::now();
     let mut snapshot = Snapshot::fetch(&client, now).context("reading the server")?;
     snapshot.you = Some(ForYou::fetch(&you, now));
+    snapshot.history = Some(History::answer(&client, &snapshot, None));
     Ok(snapshot)
 }
 
@@ -162,6 +165,8 @@ const fn screen(arg: ScreenArg) -> Screen {
         ScreenArg::Overview => Screen::Overview,
         ScreenArg::Health => Screen::Health,
         ScreenArg::Narrow => Screen::Narrow,
+        ScreenArg::Inbox => Screen::Inbox,
+        ScreenArg::Debrief => Screen::Debrief,
     }
 }
 
@@ -232,10 +237,14 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         .filter(|d| *d >= Duration::from_secs(1))
         .context("--every is at least 1s")?;
     let source = if let Some(path) = &cli.snapshot {
-        live::Source::File(read_snapshot(path)?)
+        live::Source::File(Box::new(read_snapshot(path)?))
     } else {
         let (client, you) = clients()?;
-        live::Source::Server { client, you, every }
+        live::Source::Server {
+            client: Box::new(client),
+            you: Box::new(you),
+            every,
+        }
     };
     let (style, config, warning) = style(cli.style);
     let options = live::Options {

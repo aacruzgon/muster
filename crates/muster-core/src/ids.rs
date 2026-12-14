@@ -161,7 +161,10 @@ string_id!(
         if s.len() > 64 {
             return Err(IdError::TooLong { max: 64 });
         }
-        match s.chars().find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit())) {
+        match s
+            .chars()
+            .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        {
             Some(found) => Err(IdError::BadCharacter { found }),
             None => Ok(()),
         }

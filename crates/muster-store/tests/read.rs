@@ -25,7 +25,7 @@ use muster_core::{
     Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskState, Title, assess,
 };
 use muster_store::{
-    Missing, ReadyQuery, SchemaVersion, ShowRequest, Store, StoreError, TaskFilter,
+    DependencyTask, Missing, ReadyQuery, SchemaVersion, ShowRequest, Store, StoreError, TaskFilter,
 };
 use muster_testkit::surreal::Storage;
 use runtime::run;
@@ -1898,6 +1898,219 @@ fn ready_agrees_with_the_cores_readiness_over_random_graphs() {
 // ---------------------------------------------------------------------------------------------
 // links, notes, events, status
 // ---------------------------------------------------------------------------------------------
+
+#[test]
+fn graph_walks_both_ways_only_through_dependencies_and_stops_at_cycles() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        project(&server, "other").await;
+        for id in [
+            "uwb-1", "uwb-2", "uwb-3", "uwb-4", "uwb-5", "uwb-6", "other-1",
+        ] {
+            put(&server, &task_of(parts(id))).await;
+        }
+        let root = tid("uwb-1");
+        let empty = store.graph(&root, limit(3)).await.unwrap();
+        assert!(empty.links.is_empty() && !empty.truncated);
+        let edges = [
+            link(LinkKind::Blocks, "other-1", "uwb-1"),
+            link(LinkKind::Blocks, "uwb-1", "uwb-2"),
+            // A cycle across kinds. Neither a repeated task nor a second path loses an edge.
+            link(LinkKind::Blocks, "uwb-2", "uwb-3"),
+            link(LinkKind::ParentOf, "uwb-3", "uwb-1"),
+            link(LinkKind::RelatesTo, "uwb-1", "uwb-4"),
+            link(LinkKind::Duplicates, "uwb-1", "uwb-5"),
+            link(LinkKind::Blocks, "uwb-4", "uwb-5"),
+            // Another blocker of uwb-2. It blocks the root only the long way round the cycle:
+            // uwb-6, uwb-2, uwb-3, then uwb-3's child, so three hops up.
+            link(LinkKind::Blocks, "uwb-6", "uwb-2"),
+        ];
+        for edge in &edges {
+            relate(
+                &server,
+                edge.kind(),
+                &edge.from().to_string(),
+                &edge.to().to_string(),
+            )
+            .await;
+        }
+        let one = store.graph(&root, limit(1)).await.unwrap();
+        assert_eq!(
+            one.links,
+            [edges[0].clone(), edges[1].clone(), edges[3].clone()]
+        );
+        assert!(!one.truncated);
+        let ids: Vec<_> = one.tasks.iter().map(|t| t.id.to_string()).collect();
+        assert_eq!(ids, ["other-1", "uwb-1", "uwb-2", "uwb-3"]);
+        let two = store.graph(&root, limit(2)).await.unwrap();
+        assert_eq!(two.links, edges[..4]);
+        assert!(!two.truncated);
+        for depth in [3, u32::MAX] {
+            let all = store.graph(&root, limit(depth)).await.unwrap();
+            assert_eq!(all.links, [0, 1, 2, 7, 3].map(|i: usize| edges[i].clone()));
+            assert!(!all.truncated);
+        }
+        let err = store.graph(&tid("uwb-99"), limit(1)).await.unwrap_err();
+        assert!(matches!(err, StoreError::NotFound(Missing::Task(_))));
+    });
+}
+
+#[test]
+fn graph_says_what_each_task_is_without_its_body() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        let mut held = claimed(parts("uwb-1"), "mac:w-1", now());
+        held.kind = TaskKind::Epic;
+        let mut waiting = parts("uwb-2");
+        waiting.body = "long".repeat(1000);
+        waiting.state = TaskState::Blocked(Blocked {
+            reason: "asked".to_owned(),
+            on: BlockedOn::Person,
+            since: now(),
+        });
+        put(&server, &task_of(held)).await;
+        put(&server, &task_of(waiting)).await;
+        relate(&server, LinkKind::Blocks, "uwb-1", "uwb-2").await;
+        let graph = store.graph(&tid("uwb-2"), limit(1)).await.unwrap();
+        assert_eq!(
+            graph.tasks,
+            [
+                DependencyTask {
+                    id: tid("uwb-1"),
+                    title: Title::new("task uwb-1").unwrap(),
+                    kind: TaskKind::Epic,
+                    status: Status::InProgress,
+                    claimed_by: Some("mac:w-1".parse().unwrap()),
+                    blocked_on: None,
+                },
+                DependencyTask {
+                    id: tid("uwb-2"),
+                    title: Title::new("task uwb-2").unwrap(),
+                    kind: TaskKind::Task,
+                    status: Status::Blocked,
+                    claimed_by: None,
+                    blocked_on: Some(BlockedOn::Person),
+                },
+            ]
+        );
+    });
+}
+
+#[test]
+fn graph_flags_the_first_omitted_task_or_link() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "big").await;
+        let wide_seed = "
+            FOR $n IN 1..514 {
+                CREATE type::record('task', ['big', $n]) SET project = project:big, title = 'task';
+            };
+            FOR $n IN 2..513 {
+                RELATE task:['big', 1]->blocks->(type::record('task', ['big', $n]));
+            };
+        ";
+        server.sql(wide_seed).await.unwrap();
+        let root = tid("big-1");
+        let exact = store.graph(&root, limit(1)).await.unwrap();
+        assert_eq!(exact.links.len(), 511);
+        assert!(!exact.truncated);
+        relate(&server, LinkKind::Blocks, "big-1", "big-513").await;
+        let wide = store.graph(&root, limit(1)).await.unwrap();
+        assert_eq!(wide.links, exact.links);
+        assert!(wide.truncated);
+
+        // A separate dense neighbourhood at depth two: the second hop alone has more
+        // than 2048 edges leaving its frontier. Their endpoints still fit comfortably.
+        project(&server, "dense").await;
+        let dense_seed = "
+            FOR $n IN 2..100 {
+                CREATE type::record('task', ['dense', $n]) SET project = project:dense, title = 'task';
+            };
+            FOR $n IN 3..68 {
+                RELATE task:['dense', 2]->blocks->(type::record('task', ['dense', $n]));
+                LET $from = type::record('task', ['dense', $n]);
+                FOR $m IN 68..100 {
+                    RELATE $from->blocks->(type::record('task', ['dense', $m]));
+                };
+            };
+        ";
+        server.sql(dense_seed).await.unwrap();
+        let dense = store.graph(&tid("dense-2"), limit(2)).await.unwrap();
+        assert_eq!(dense.links.len(), 2048);
+        assert!(dense.truncated);
+        assert_eq!(
+            dense.links.last().unwrap(),
+            &link(LinkKind::Blocks, "dense-64", "dense-98")
+        );
+    });
+}
+
+/// A hop's statements are limited to 2049 rows, so each must be ordered before it is cut:
+/// otherwise the walk keeps whichever links the database gave first. Each case here is one
+/// task's links, which the database gives in no id order: the blocks that arrive, the blocks
+/// that leave and the children. A task has one parent, so that statement is never cut.
+#[test]
+fn graph_keeps_the_first_links_by_id_when_a_statement_is_cut() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "a1").await;
+        project(&server, "epic").await;
+        let seed = "
+            CREATE type::record('project', 'a-b') SET name = 'a-b', next_number = 1000;
+            FOR $n IN 1..1101 {
+                CREATE type::record('task', ['a-b', $n]) SET project = type::record('project', 'a-b'), title = 'task';
+                CREATE type::record('task', ['a1', $n]) SET project = project:a1, title = 'task';
+            };
+            FOR $n IN 1..2102 {
+                CREATE type::record('task', ['epic', $n]) SET project = project:epic, title = 'task';
+            };
+            LET $root = type::record('task', ['epic', 1]);
+            LET $blocked = type::record('task', ['epic', 2]);
+            FOR $n IN 1..1101 {
+                RELATE (type::record('task', ['a-b', $n]))->blocks->$blocked;
+                RELATE (type::record('task', ['a1', $n]))->blocks->$blocked;
+            };
+            FOR $n IN 3..2102 {
+                RELATE $root->parent_of->(type::record('task', ['epic', $n]));
+                RELATE (type::record('task', ['a1', 1]))->blocks->(type::record('task', ['epic', $n]));
+            };
+        ";
+        server.sql(seed).await.unwrap();
+
+        // `-` sorts before `1`, so every kept blocker is in `a-b`, in number order.
+        let up = store.graph(&tid("epic-2"), limit(1)).await.unwrap();
+        let first: Vec<_> = (1..=511)
+            .map(|n| link(LinkKind::Blocks, &format!("a-b-{n}"), "epic-2"))
+            .collect();
+        assert_eq!(up.links, first);
+        assert!(up.truncated);
+
+        let down = store.graph(&tid("epic-1"), limit(1)).await.unwrap();
+        let first: Vec<_> = (3..=513)
+            .map(|n| link(LinkKind::ParentOf, "epic-1", &format!("epic-{n}")))
+            .collect();
+        assert_eq!(down.links, first);
+        assert!(down.truncated);
+
+        // `epic-2` sorts first of what `a1-1` blocks.
+        let blocked = store.graph(&tid("a1-1"), limit(1)).await.unwrap();
+        let first: Vec<_> = (2..=512)
+            .map(|n| link(LinkKind::Blocks, "a1-1", &format!("epic-{n}")))
+            .collect();
+        assert_eq!(blocked.links, first);
+        assert!(blocked.truncated);
+    });
+}
 
 #[test]
 fn links_reach_depth_hops_around_a_task_in_both_directions() {
