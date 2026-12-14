@@ -68,7 +68,7 @@ class BusyHistoryTest(launch.Base):
         self.shows = [BUSY]
         # Busy, so tried again at the next hook or timer: not exit 4, which ends the keeper.
         self.assertEqual(self.ra.muster_renew(self.d, "keeper"), 5)
-        self.assertGreater(self.asked, 1)
+        self.assertEqual(self.asked, 3)
         self.assertNotIn("ended", self.claim())
         self.assertEqual(self.pushed, [])
         self.assertEqual(self.ra.lost_notice(self.d), "")
@@ -76,6 +76,21 @@ class BusyHistoryTest(launch.Base):
         self.shows = [history("pc:other")]
         self.assertEqual(self.ra.muster_renew(self.d, "keeper"), 4)
         self.assertEqual(self.claim()["ended"]["how"], "lost")
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_a_resume_with_a_busy_history_is_asked_again(self):
+        # `close` released the claim; `resume` renews all the same, and can't tell who ended it.
+        self.ra.update_claim(self.d, ended={"how": "released", "at": 1})
+        self.shows = [BUSY]
+        self.assertEqual(self.ra.muster_renew(self.d, "resume", even_ended=True), 5)
+        self.assertEqual(self.ra.lost_notice(self.d), "")
+        self.assertEqual(self.pushed, [])
+        # The worker's next prompt asks again, and hears that another agent has the task.
+        self.asked = 0
+        self.shows = [history("pc:other")]
+        self.assertEqual(self.ra.muster_renew(self.d, "prompt"), 4)
+        self.assertEqual(self.asked, 1)
+        self.assertIn("Stop working on it", self.ra.lost_notice(self.d))
         self.assertEqual(len(self.pushed), 1)
 
     def test_giving_back_with_a_busy_history_says_it_is_unknown(self):

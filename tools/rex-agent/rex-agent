@@ -1799,14 +1799,16 @@ def muster_renew(d, why, even_ended=False):
     there is no claim to renew. Exit 4 ends the claim (claim_lost), unless the history that says
     who ended it stays busy, which counts as 5; 5, 6 and the rest are tried
     again at the next hook or the keeper's next turn, as `muster run` does. EVEN_ENDED (resume)
-    asks the server even when rex-agent gave the claim back, so the answer comes from Muster."""
+    asks the server even when rex-agent gave the claim back, so the answer comes from Muster;
+    if it can't say who ended the claim, the worker's later hooks ask again."""
     claim = live_claim(d)
     if not claim:
         claim = read_json(os.path.join(d, "muster.json")) or {}
         ended = claim.get("ended") or {}
         # A worker given back as dead whose own hook runs is alive after all: ask Muster, whose
         # exit 4 (a released token is dead) tells it and the orchestrator, as for any lost claim.
-        if not (even_ended or (ended.get("dead") and why != "keeper")) \
+        again = ended.get("dead") or ended.get("unsure")
+        if not (even_ended or (again and why != "keeper")) \
                 or not claim.get("token") or ended.get("how") == "lost":
             return None
     p = muster_as(claim, ["--json", "renew", claim["task"], "--lease",
@@ -1822,6 +1824,8 @@ def muster_renew(d, why, even_ended=False):
             claim_log(d, "%s: renewed (%s), the lapsed claim revived" % (claim["task"], why))
     elif p.returncode == 4:
         if not claim_lost(d, claim, p, "renewing it (%s) got exit 4" % why):
+            if claim.get("ended"):  # asked past its end (resume): the next hook asks again
+                update_claim(d, ended=dict(claim["ended"], unsure=True))
             return 5
     else:
         claim_log(d, "%s: renew (%s) failed: %s (exit %d)" % (claim["task"], why,
