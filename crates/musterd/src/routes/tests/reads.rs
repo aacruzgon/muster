@@ -106,10 +106,11 @@ async fn lists_and_histories_share_a_cap_but_plain_show_and_search_stay_free() {
         app.get(path).await.expect_problem(ExitCode::BadInput);
     }
 
-    // A queued list gets the next turn. With only that turn free, both routes must
-    // return it on success and store error.
+    // A queued list waits past a search's 400 ms and gets the next turn. With only that
+    // turn free, both routes must give it back on success and on a store error.
     let mut waiting = std::pin::pin!(app.get("/tasks?project=nope"));
-    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let early = tokio::time::timeout(std::time::Duration::from_millis(600), &mut waiting).await;
+    assert!(early.is_err(), "answered before a turn came free");
     drop(running.pop().unwrap());
     waiting.await.expect_problem(ExitCode::NotFound);
     app.get("/tasks/uwb-2?notes=true")

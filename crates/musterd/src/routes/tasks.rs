@@ -40,14 +40,21 @@ pub(crate) const PAGE_BYTES: NonZeroU64 = NonZeroU64::new(4 << 20).unwrap();
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
 /// double what `musterd` needs.
 const ACROSS_AT_ONCE: usize = 1;
-/// How many pages of tasks or task histories can be read and encoded at once, in total.
-pub(super) const PAGES_AT_ONCE: usize = 4;
-/// How long a search across every project or a page waits for a turn before answering busy. With
-/// the store's 2 s for the read itself that is 2.4 s, which leaves 100 ms of the 2.5 s the CLI
+/// How long a search across every project waits for its turn before it is answered busy. With
+/// the store's 2 s for the search itself that is 2.4 s, which leaves 100 ms of the 2.5 s the CLI
 /// gives an attempt for the network and the answer. After a longer wait, an answer can come once
 /// the CLI has stopped listening. The margin needs the store's timeout at 2.1 s or less: revisit
 /// this wait if that timeout ever becomes configurable.
-const READ_WAIT: Duration = Duration::from_millis(400);
+const ACROSS_WAIT: Duration = Duration::from_millis(400);
+/// How many pages of tasks and of task histories `musterd` reads and encodes at once, in all.
+/// With notes near the 4 MiB body cap, 4 peaked at 302 MiB of the 368M limit, and 6 or 8
+/// reached it (docs/operations.md, "SurrealDB at N4's scale").
+pub(super) const PAGES_AT_ONCE: usize = 4;
+/// How long such a page waits for its turn before it is answered busy. Longer than a search's:
+/// a page is usually read in far less than the store's 2 s, the CLI doesn't send a busy read
+/// again, and at 400 ms 10 to 23 of 32 `muster` reads started at once were busy. It leaves
+/// 1.5 s of the CLI's 2.5 s attempt; a read that takes longer is sent again by the CLI.
+const PAGE_WAIT: Duration = Duration::from_secs(1);
 /// How many of a search's hits have their task read at once. One at a time, 500 hits' reads
 /// took about 0.5 s at 100,000 tasks and 0.5 to 2 s at N4; 8 at a time, 0.1 to 0.2 s
 /// (GitHub #402).
@@ -58,7 +65,7 @@ const HIT_READS_AT_ONCE: usize = 8;
 /// Such a search holds what the store has sent of every project's hits until it answers or its
 /// deadline drops it, which at N4's scale is over 100 MiB each: 8 at once took `musterd` to
 /// 580 MiB (docs/operations.md, "SurrealDB at N4's scale"). So at most
-/// [`ACROSS_AT_ONCE`] runs, and another waits for a turn up to [`READ_WAIT`], then is answered
+/// [`ACROSS_AT_ONCE`] runs, and another waits for a turn up to [`ACROSS_WAIT`], then is answered
 /// busy (503, exit 5, with `Retry-After`). A search in one project is never held here: it costs
 /// `musterd` little.
 #[derive(Debug)]
@@ -69,7 +76,7 @@ pub(crate) struct SearchGate {
 
 impl Default for SearchGate {
     fn default() -> Self {
-        Self::new(ACROSS_AT_ONCE, READ_WAIT)
+        Self::new(ACROSS_AT_ONCE, ACROSS_WAIT)
     }
 }
 
@@ -120,7 +127,7 @@ impl PageGate {
     pub(super) async fn page(&self) -> ApiResult<SemaphorePermit<'_>> {
         turn(
             &self.0,
-            READ_WAIT,
+            PAGE_WAIT,
             "too many task lists or histories at once: try again",
         )
         .await
