@@ -212,16 +212,16 @@ fn total(sizes: &[u64]) -> u64 {
 
 /// The sizes of the records sized and not yet sent, in order: the next pages'.
 #[derive(Debug)]
-struct Sized {
+struct Sizes {
     limits: Limits,
     sizes: Vec<u64>,
     /// How many records the next statement may size.
     batch: u32,
-    /// Whether the last record has been sized.
+    /// Whether the last record has been sizes.
     ended: bool,
 }
 
-impl Sized {
+impl Sizes {
     fn new(limits: Limits) -> Self {
         Self {
             limits,
@@ -287,17 +287,17 @@ fn number_of((project, number): (String, u32)) -> (String, i64) {
 async fn send_tasks(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let mut after = (String::new(), 0_i64);
     let mut sized_to = after.clone();
-    let mut sized = Sized::new(limits);
+    let mut sizes = Sizes::new(limits);
     loop {
-        while let Some(batch) = sized.wants() {
+        while let Some(batch) = sizes.wants() {
             let stmt = after_task(TASK_SIZES, &sized_to, batch);
             let rows = size_rows(tx, bound, stmt).await?;
-            sized.add(rows.iter().map(|row| row.size), batch);
+            sizes.add(rows.iter().map(|row| row.size), batch);
             if let Some(last) = rows.into_iter().next_back() {
                 sized_to = number_of(last.key);
             }
         }
-        let Some(run) = sized.next_page() else {
+        let Some(run) = sizes.next_page() else {
             return Ok(true);
         };
         let rows = page_rows(tx, bound, after_task(TASK_PAGE, &after, run)).await?;
@@ -356,19 +356,19 @@ fn exported_note(row: serde_json::Value) -> Result<Note, Fail> {
 async fn send_notes(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let mut cursor = Cursor::start();
     let mut sized_to = Cursor::start();
-    let mut sized = Sized::new(limits);
+    let mut sizes = Sizes::new(limits);
     loop {
-        while let Some(batch) = sized.wants() {
+        while let Some(batch) = sizes.wants() {
             let stmt = sized_to.bind(Stmt::new(NOTE_SIZES), batch);
             let rows = size_rows(tx, bound, stmt).await?;
-            sized.add(rows.iter().map(|row| row.size), batch);
+            sizes.add(rows.iter().map(|row| row.size), batch);
             let tasks = rows
                 .into_iter()
                 .map(|row| task_id(row.key))
                 .collect::<Result<Vec<TaskId>, _>>()?;
             sized_to.after(&tasks.iter().collect::<Vec<_>>());
         }
-        let Some(run) = sized.next_page() else {
+        let Some(run) = sizes.next_page() else {
             return Ok(true);
         };
         let notes = page_rows(tx, bound, cursor.bind(Stmt::new(NOTE_PAGE), run))

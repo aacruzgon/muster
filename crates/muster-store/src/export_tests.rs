@@ -107,6 +107,56 @@ async fn rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
     conn.run(stmt).await.unwrap().take(0).unwrap()
 }
 
+/// Tasks: a paged range scan from the last task sent, across projects, for the sizes as for
+/// the pages.
+async fn task_pages_are_range_scans(conn: &Raw) {
+    for (sql, (project, number)) in [TASK_PAGE, TASK_SIZES]
+        .into_iter()
+        .flat_map(|sql| [("", 0_i64), ("a", 17), ("b", 40)].map(|after| (sql, after)))
+    {
+        let stmt = Stmt::new(sql)
+            .bind(AFTER_PROJECT, project.to_owned())
+            .bind(AFTER_NUMBER, number)
+            .bind(PAGE, 7_i64);
+        let plan = conn.explain(stmt).await;
+        let range = format!("[record_id: task:['{project}', {number}]>..]");
+        assert_eq!(
+            operators(&plan),
+            ["SelectProject", "Limit", "RecordIdScan"],
+            "{plan}"
+        );
+        assert!(plan.contains(&range), "{range}\n{plan}");
+    }
+    let want: Vec<Json> = rows(
+        &conn,
+        Stmt::new("SELECT VALUE record::id(id) FROM task ORDER BY id"),
+    )
+    .await;
+    for size in [1_i64, 7, 40, 1000] {
+        let (mut got, mut after) = (Vec::new(), (String::new(), 0_i64));
+        loop {
+            let stmt = Stmt::new(TASK_PAGE)
+                .bind(AFTER_PROJECT, after.0.clone())
+                .bind(AFTER_NUMBER, after.1)
+                .bind(PAGE, size);
+            let keys: Vec<(String, i64)> = rows(&conn, stmt)
+                .await
+                .iter()
+                .map(|row| serde_json::from_value(row["key"].clone()).unwrap())
+                .collect();
+            let full = i64::try_from(keys.len()).unwrap() == size;
+            if let Some(last) = keys.last() {
+                after = last.clone();
+            }
+            got.extend(keys.into_iter().map(|k| serde_json::json!([k.0, k.1])));
+            if !full {
+                break;
+            }
+        }
+        assert_eq!(got, want, "tasks, page {size}");
+    }
+}
+
 #[test]
 fn export_pages_are_ordered_index_and_range_scans() {
     run(|| async {
@@ -123,52 +173,7 @@ fn export_pages_are_ordered_index_and_range_scans() {
             .unwrap();
         let conn = raw_conn(&editor);
 
-        // Tasks: a paged range scan from the last task sent, across projects.
-        for (sql, (project, number)) in [TASK_PAGE, TASK_SIZES]
-            .into_iter()
-            .flat_map(|sql| [("", 0_i64), ("a", 17), ("b", 40)].map(|after| (sql, after)))
-        {
-            let stmt = Stmt::new(sql)
-                .bind(AFTER_PROJECT, project.to_owned())
-                .bind(AFTER_NUMBER, number)
-                .bind(PAGE, 7_i64);
-            let plan = conn.explain(stmt).await;
-            let range = format!("[record_id: task:['{project}', {number}]>..]");
-            assert_eq!(
-                operators(&plan),
-                ["SelectProject", "Limit", "RecordIdScan"],
-                "{plan}"
-            );
-            assert!(plan.contains(&range), "{range}\n{plan}");
-        }
-        let want: Vec<Json> = rows(
-            &conn,
-            Stmt::new("SELECT VALUE record::id(id) FROM task ORDER BY id"),
-        )
-        .await;
-        for size in [1_i64, 7, 40, 1000] {
-            let (mut got, mut after) = (Vec::new(), (String::new(), 0_i64));
-            loop {
-                let stmt = Stmt::new(TASK_PAGE)
-                    .bind(AFTER_PROJECT, after.0.clone())
-                    .bind(AFTER_NUMBER, after.1)
-                    .bind(PAGE, size);
-                let keys: Vec<(String, i64)> = rows(&conn, stmt)
-                    .await
-                    .iter()
-                    .map(|row| serde_json::from_value(row["key"].clone()).unwrap())
-                    .collect();
-                let full = i64::try_from(keys.len()).unwrap() == size;
-                if let Some(last) = keys.last() {
-                    after = last.clone();
-                }
-                got.extend(keys.into_iter().map(|k| serde_json::json!([k.0, k.1])));
-                if !full {
-                    break;
-                }
-            }
-            assert_eq!(got, want, "tasks, page {size}");
-        }
+        task_pages_are_range_scans(&conn).await;
 
         // Edges and notes: an ordered index scan from the last task sent, with its rows
         // already sent skipped.
@@ -478,28 +483,28 @@ fn a_size_read_takes_more_records_after_small_ones() {
         page: page(1000),
         bytes: NonZeroU64::new(10_000).unwrap(),
     };
-    let mut sized = Sized::new(limits);
-    let ask = |sized: &Sized| sized.wants().map(NonZeroU32::get);
-    let add = |sized: &mut Sized, records: u32, size: u64| {
-        let asked = sized.wants().unwrap();
-        sized.add((0..records).map(|_| size), asked);
+    let mut sizes = Sizes::new(limits);
+    let ask = |sizes: &Sizes| sizes.wants().map(NonZeroU32::get);
+    let add = |sizes: &mut Sizes, records: u32, size: u64| {
+        let asked = sizes.wants().unwrap();
+        sizes.add((0..records).map(|_| size), asked);
     };
-    assert_eq!(ask(&sized), Some(SIZE_LARGE));
-    add(&mut sized, 100, 1);
-    assert_eq!(ask(&sized), Some(SIZE_SMALL));
-    add(&mut sized, 500, 1);
+    assert_eq!(ask(&sizes), Some(SIZE_LARGE));
+    add(&mut sizes, 100, 1);
+    assert_eq!(ask(&sizes), Some(SIZE_SMALL));
+    add(&mut sizes, 500, 1);
     // 600 held: the page has room for 400.
-    assert_eq!(ask(&sized), Some(400));
-    add(&mut sized, 400, 1);
-    assert_eq!(ask(&sized), None, "a page's count");
-    assert_eq!(sized.next_page().map(NonZeroU32::get), Some(1000));
+    assert_eq!(ask(&sizes), Some(400));
+    add(&mut sizes, 400, 1);
+    assert_eq!(ask(&sizes), None, "a page's count");
+    assert_eq!(sizes.next_page().map(NonZeroU32::get), Some(1000));
 
-    add(&mut sized, 500, 100);
-    assert_eq!(ask(&sized), None, "a page's text");
-    assert_eq!(sized.next_page().map(NonZeroU32::get), Some(100));
+    add(&mut sizes, 500, 100);
+    assert_eq!(ask(&sizes), None, "a page's text");
+    assert_eq!(sizes.next_page().map(NonZeroU32::get), Some(100));
     // The last read held five pages of text: the next one is small again.
-    while sized.next_page().is_some() {}
-    assert_eq!(ask(&sized), Some(SIZE_LARGE));
-    add(&mut sized, 99, 1);
-    assert_eq!(ask(&sized), None, "the last record");
+    while sizes.next_page().is_some() {}
+    assert_eq!(ask(&sizes), Some(SIZE_LARGE));
+    add(&mut sizes, 99, 1);
+    assert_eq!(ask(&sizes), None, "the last record");
 }
