@@ -3331,6 +3331,7 @@ dependencies = [
  "muster-core",
  "muster-testkit",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "surrealdb",

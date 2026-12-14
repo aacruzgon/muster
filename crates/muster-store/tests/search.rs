@@ -29,8 +29,8 @@ use muster_core::{
 use muster_store::migrate::{self, MigrateOptions};
 use muster_store::schema::MIGRATIONS;
 use muster_store::{
-    ConnectOptions, Connection, Missing, NewTask, SchemaVersion, SearchHit, Store, StoreError,
-    SurrealStore,
+    ConnectOptions, Connection, EditGuard, Missing, NewTask, SchemaVersion, SearchHit, Store,
+    StoreError, SurrealStore, TaskPatch,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{ScratchServer, Storage};
@@ -757,6 +757,88 @@ fn plain_words_find_what_the_in_memory_store_finds() {
     });
 }
 
+/// About `bytes` bytes of plain text with stopwords and punctuation, `word` in its middle and at
+/// its end.
+fn long_text(bytes: usize, word: &str) -> String {
+    const LINE: &str = "The relay fails in the reaper, and the outage is over. ";
+    let half = LINE.repeat(bytes / 2 / LINE.len());
+    format!("{half}{word} {half}{word}.")
+}
+
+/// Bodies and notes over 1 MiB, up to the request limit of 4 MiB: two tasks created with them,
+/// a third edited to one, a note on two of them. Their ids.
+async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
+    const MIB: usize = 1 << 20;
+    let one = task(store, key, "one", &long_text(MIB + MIB / 2, "zebra")).await;
+    let two = task(store, key, "two", &long_text(4 * MIB - 1024, "yak")).await;
+    let three = task(store, key, "three", "short").await;
+    let patch = TaskPatch {
+        body: Some(long_text(MIB + MIB / 2, "walrus")),
+        ..TaskPatch::default()
+    };
+    let _ = fresh(
+        store
+            .edit_task(&ctx(), &three, patch, EditGuard::RespectClaim, &response)
+            .await
+            .unwrap(),
+    );
+    for (id, text) in [
+        (&three, long_text(MIB + MIB / 2, "otter")),
+        (&one, long_text(4 * MIB - 1024, "lynx")),
+    ] {
+        let _ = fresh(
+            store
+                .add_note(&ctx(), id, NoteKind::Progress, text, &response)
+                .await
+                .unwrap(),
+        );
+    }
+    [one, two, three]
+}
+
+/// A body or a note over 1 MiB is stored and found, on SurrealDB 4.0.1 as in `MemStore`, up to
+/// the request limit of 4 MiB (GitHub #429): 0009's analyzer function refused text over 1 MiB,
+/// so the write failed as unavailable (exit 6) until 0010.
+#[test]
+fn bodies_and_notes_over_1_mib_are_stored_and_found() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let mem = MemStore::new(MemClock::new(Timestamp::now()));
+        let key = project(&store, "uwb").await;
+        project(&mem, "uwb").await;
+        let ids = write_long_text(&store, &key).await;
+        assert_eq!(write_long_text(&mem, &key).await, ids);
+        let [one, two, three] = ids;
+        let both = |id: &TaskId| hit(id, &[Body, Notes]);
+        for (text, want) in [
+            ("zebra", vec![hit(&one, &[Body])]),
+            ("yak", vec![hit(&two, &[Body])]),
+            ("walrus", vec![hit(&three, &[Body])]),
+            ("otter", vec![hit(&three, &[Notes])]),
+            ("lynx", vec![hit(&one, &[Notes])]),
+            ("the reaper zebra lynx", vec![both(&one)]),
+            (
+                "relay outage",
+                vec![both(&one), hit(&two, &[Body]), both(&three)],
+            ),
+        ] {
+            let want = by_task(&want);
+            assert_eq!(
+                by_task(&search(&store, Some(&key), text).await),
+                want,
+                "{text}"
+            );
+            assert_eq!(
+                by_task(&search(&mem, Some(&key), text).await),
+                want,
+                "{text}"
+            );
+        }
+    });
+}
+
 /// The `relay`, `outage` and `relay` scores of tasks 1 and 2's title, body and note, as root
 /// reads them through the three full-text indexes.
 async fn scores_by_task(server: &ScratchServer) -> [BTreeMap<i64, f64>; 3] {
@@ -834,10 +916,15 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
         assert_eq!(report.before, Some(SchemaVersion(8)));
         assert_eq!(report.applied, [SchemaVersion(9)]);
 
-        for (field, scores) in scores_by_task(&server).await.iter().enumerate() {
+        let after_0009 = scores_by_task(&server).await;
+        for (field, scores) in after_0009.iter().enumerate() {
             assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
             assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
         }
+        // 0010 redefines the function only, and the indexes read as they did.
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.applied, [SchemaVersion(10)]);
+        assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.
         let store = store_on(&server).await;
         let key: ProjectKey = "p".parse().unwrap();

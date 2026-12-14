@@ -128,6 +128,11 @@ pub const MIGRATIONS: &[Migration] = &[
         "0009_stopwords",
         include_str!("../../../schema/migrations/0009_stopwords.surql"),
     ),
+    Migration::new(
+        SchemaVersion(10),
+        "0010_search_long_text",
+        include_str!("../../../schema/migrations/0010_search_long_text.surql"),
+    ),
 ];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
@@ -443,7 +448,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(9));
+        assert_eq!(latest(), SchemaVersion(10));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the
@@ -511,6 +516,40 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    /// `0010_search_long_text` redefines `fn::search_words` with 0009's two regexes, each
+    /// wherever it uses it, so it drops the same punctuation and the same stopwords, and it
+    /// touches no index: one request, which defines the function and nothing else.
+    #[test]
+    fn the_long_text_function_keeps_0009s_regexes_and_builds_nothing() {
+        let regexes = |text: &str, from: &str| -> Vec<String> {
+            text.match_indices(from)
+                .map(|(at, _)| {
+                    let rest = &text[at..];
+                    rest[..=rest[1..].find('/').unwrap() + 1].to_owned()
+                })
+                .collect()
+        };
+        let old = MIGRATIONS[8].text();
+        let new = MIGRATIONS[9].text();
+        assert_eq!(MIGRATIONS[9].name(), "0010_search_long_text");
+        let punctuation = regexes(old, "/[^");
+        let stopwords = regexes(old, "/(?i)");
+        assert_eq!(punctuation.len(), 1);
+        assert_eq!(stopwords.len(), 1);
+        assert_eq!(regexes(new, "/[^"), [punctuation[0].as_str(); 2]);
+        assert_eq!(regexes(new, "/(?i)"), [stopwords[0].as_str(); 3]);
+        let requests = MIGRATIONS[9].requests();
+        assert_eq!(requests.len(), 1);
+        let statements: Vec<&str> = requests[0]
+            .lines()
+            .filter(|l| !l.starts_with([' ', '-', '}']) && !l.is_empty())
+            .collect();
+        assert_eq!(
+            statements,
+            ["DEFINE FUNCTION OVERWRITE fn::search_words($text: string) -> string {"]
+        );
     }
 
     #[test]

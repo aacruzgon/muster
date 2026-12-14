@@ -32,5 +32,6 @@ muster-testkit = { workspace = true, features = ["embedded"] }
 # `test-util`: a paused clock stands for a machine asleep (`surreal.rs`, `suspend`).
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "test-util"] }
 proptest.workspace = true
+regex.workspace = true
 insta.workspace = true
 tempfile.workspace = true
