@@ -16,8 +16,12 @@
 //!   connects within them has until the 5 s deadline for its answer. A write carries
 //!   one idempotency key, made when the write starts and sent again with every retry,
 //!   so a request the server did see is never applied twice. An answer from the server,
-//!   a problem included, ends the loop: `musterd` retries its own conflicts, and "busy"
-//!   (exit 5) is the caller's to repeat.
+//!   a problem included, ends the loop: `musterd` retries its own conflicts.
+//! - **A busy read is sent again.** `musterd` answers busy (exit 5) to a task list or
+//!   history that waited too long for a turn, so a `GET` answered busy is sent again, up to
+//!   twice, a second apart, each time as a request of its own with its own deadline. One
+//!   busy page then doesn't fail a command that reads several. A busy write is the caller's
+//!   to repeat.
 //! - **zstd both ways** (docs/cli-and-api.md, "Compression"). Every request asks for a zstd
 //!   answer, and a body over 1 KiB is sent compressed, unless it carries a claim token: no
 //!   compressed length may depend on a token. A server that answers 415 gets the request
@@ -91,6 +95,11 @@ pub struct Policy {
     pub unreachable: Duration,
     /// The pause between attempts, jittered by half either way.
     pub backoff: Duration,
+    /// How many more times a read the server answers busy (exit 5) is sent. A write is
+    /// never sent again for a busy answer.
+    pub busy_retries: u32,
+    /// The pause before a busy read is sent again: the busy answer's `Retry-After`.
+    pub busy_pause: Duration,
 }
 
 impl Default for Policy {
@@ -101,6 +110,8 @@ impl Default for Policy {
             deadline: Duration::from_secs(5),
             unreachable: Duration::from_secs(3),
             backoff: Duration::from_millis(100),
+            busy_retries: 2,
+            busy_pause: Duration::from_secs(1),
         }
     }
 }
@@ -220,6 +231,15 @@ impl Client {
     #[must_use]
     pub const fn with_reads(mut self, reads: Reads) -> Self {
         self.reads = reads;
+        self
+    }
+
+    /// This client, sending a read the server answers busy again `retries` times instead of
+    /// the policy's. `muster run` asks for none: it counts its own repeats of the one read
+    /// it can't do without.
+    #[must_use]
+    pub const fn with_busy_retries(mut self, retries: u32) -> Self {
+        self.policy.busy_retries = retries;
         self
     }
 
@@ -488,7 +508,19 @@ impl Client {
             body,
             key,
         };
-        interpret(&self.exchange(&request)?)
+        let mut retries = match method {
+            Method::Get => self.policy.busy_retries,
+            _ => 0,
+        };
+        loop {
+            match interpret(&self.exchange(&request)?) {
+                Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
+                    retries -= 1;
+                    std::thread::sleep(self.policy.busy_pause);
+                }
+                answer => return answer,
+            }
+        }
     }
 
     fn origin(&self) -> &str {
@@ -1465,6 +1497,8 @@ mod tests {
             deadline: Duration::from_millis(900),
             unreachable: Duration::from_millis(900),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         }
     }
 
@@ -1484,6 +1518,8 @@ mod tests {
             deadline: Duration::from_secs(10),
             unreachable: Duration::from_secs(10),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         }
     }
 
@@ -2235,6 +2271,8 @@ mod tests {
             deadline: Duration::from_millis(2500),
             unreachable: Duration::from_secs(2),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -2306,6 +2344,8 @@ mod tests {
             deadline: Duration::from_secs(4),
             unreachable: Duration::from_millis(600),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         };
         let start = Instant::now();
         let e = call(addr, policy);
@@ -2520,6 +2560,8 @@ mod tests {
             deadline: Duration::from_secs(1),
             unreachable: Duration::from_secs(1),
             backoff: Duration::from_millis(4),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         };
         let ends: Vec<ClientError> = std::thread::scope(|s| {
             let runs: Vec<_> = (0..30)
@@ -2575,23 +2617,48 @@ mod tests {
         }
     }
 
+    /// The answer to a request that waited too long for a turn.
+    fn answered_busy() -> Act {
+        Act::Answer {
+            status: 503,
+            headers: vec![
+                ("Content-Type", "application/problem+json".into()),
+                ("Retry-After", "1".into()),
+            ],
+            body: serde_json::to_string(&Problem::new(ExitCode::Busy, "busy").unwrap()).unwrap(),
+        }
+    }
+
     #[test]
-    fn busy_with_retry_after_is_the_callers_to_repeat_not_retried_here() {
-        // docs/concurrency.md: `musterd` has already retried its conflict; the CLI
-        // retries only a transport error or a timeout, and exit 5 tells the agent to
-        // try again after a second.
-        let busy = serde_json::to_string(&Problem::new(ExitCode::Busy, "busy").unwrap()).unwrap();
+    fn a_busy_read_is_sent_again_twice_at_most() {
+        let server = TestServer::start(vec![answered_busy(), answered_busy(), ok("{}")]);
+        let _: serde_json::Value = client(&server).read("/tasks", &[]).unwrap();
+        assert_eq!(server.seen().len(), 3);
+
         let server = TestServer::start(vec![
-            Act::Answer {
-                status: 503,
-                headers: vec![
-                    ("Content-Type", "application/problem+json".into()),
-                    ("Retry-After", "1".into()),
-                ],
-                body: busy,
-            },
+            answered_busy(),
+            answered_busy(),
+            answered_busy(),
             ok("{}"),
         ]);
+        let e = client(&server)
+            .read::<serde_json::Value>("/tasks", &[])
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
+        assert_eq!(server.seen().len(), 3);
+
+        let server = TestServer::start(vec![answered_busy(), ok("{}")]);
+        let c = client(&server).with_busy_retries(0);
+        let e = c.read::<serde_json::Value>("/tasks", &[]).unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_busy_write_is_the_callers_to_repeat_not_retried_here() {
+        // docs/concurrency.md: `musterd` has already retried its conflict, and exit 5
+        // tells the agent to try again after a second.
+        let server = TestServer::start(vec![answered_busy(), ok("{}")]);
         let start = Instant::now();
         let e = client(&server)
             .write::<_, serde_json::Value>(

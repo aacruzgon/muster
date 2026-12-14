@@ -1151,11 +1151,33 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
     );
 }
 
-/// A strip's last rows, at most `most`: its newest note's first sentence, with its
+/// A strip's last rows, at most `most`: [`note_rows`], under or after what says they are
+/// from an earlier poll when this one didn't read them. Returns the rows used.
+fn notes(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
+    let Some(&read_at) = m.snapshot.busy_notes.get(&s.task) else {
+        return note_rows(m, c, s, x, row, w, most);
+    };
+    let short = read_at.is_some() && most < 2;
+    let said = m.busy_notes(&s.task, short).unwrap_or_default();
+    let warn = Pen::new(Ink::Warn);
+    if short {
+        // No row to spare: the newest note follows on the same one.
+        let said = format!("{} · ", said.trim_start_matches("notes "));
+        let at = c.text_in(x, row, &said, w, warn);
+        return note_rows(m, c, s, at, row, (x + w).saturating_sub(at), 1);
+    }
+    c.text_in(x, row, &said, w, warn);
+    if read_at.is_none() {
+        return 1;
+    }
+    1 + note_rows(m, c, s, x, row + 1, w, most - 1)
+}
+
+/// The notes of a strip, in at most `most` rows: its newest note's first sentence, with its
 /// age and kind, in the agent's words with the Markdown markers removed, wrapped
 /// onto the rows it may take; then older notes, a row each, newest first. Returns
 /// the rows used.
-fn notes(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
+fn note_rows(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
     if s.notes.is_empty() {
         c.text(x, row, "no note since the claim", Pen::new(Ink::Fg3));
         return 1;

@@ -1068,12 +1068,15 @@ impl View {
         else {
             return;
         };
-        let newest = self
-            .snapshot
-            .details
-            .iter()
-            .find(|d| d.task.id == *id)
-            .and_then(|d| d.notes.as_ref())
+        // Only notes this poll read move the position: not an earlier poll's, which may
+        // not be all there is, nor those of a task whose notes weren't read at all.
+        let detail = self.snapshot.details.iter().find(|d| d.task.id == *id);
+        let Some(detail) = detail.filter(|_| !self.snapshot.busy_notes.contains_key(id)) else {
+            return;
+        };
+        let newest = detail
+            .notes
+            .as_ref()
             .and_then(|notes| notes.iter().map(|n| n.created_at).max());
         if let Some(why) = self.reads.mark(&claim.agent, newest.unwrap_or(now), now) {
             self.note = Some((
@@ -1248,7 +1251,7 @@ fn spawn_reads(
     let (ask_tx, ask_rx) = mpsc::channel();
     thread::spawn(move || {
         reads(
-            |now| Snapshot::fetch(&client, now),
+            |now, previous| Snapshot::fetch(&client, now, previous),
             |now| ForYou::fetch(&you, now),
             |snapshot, previous| History::answer(&client, snapshot, previous),
             every,
@@ -1331,11 +1334,12 @@ fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
 /// target and inbox are read as you (`you`) with every good read: `you` reads passively
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
-/// [`ForYou::fetch`]); then `history` reads, as the viewer, the events of the tasks changed
+/// [`ForYou::fetch`]); `fetch` is given the last good snapshot, whose notes and links it
+/// keeps for a task that stays busy. Then `history` reads, as the viewer, the events of the tasks changed
 /// since your last look, keeping those of the last read answered whose revision hasn't
 /// moved ([`History::answer`]); a failed history read leaves that one as the cache.
 fn reads(
-    mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
+    mut fetch: impl FnMut(Timestamp, &Snapshot) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
     mut history: impl FnMut(&Snapshot, Option<&History>) -> Answer<History>,
     every: Duration,
@@ -1348,7 +1352,7 @@ fn reads(
     let mut kept: Option<History> = None;
     loop {
         let now = Timestamp::now();
-        let mut next = match fetch(now) {
+        let mut next = match fetch(now, &last) {
             Ok(s) => s,
             Err(e) => {
                 let mut stale = last.clone().failed(now, e.to_string());
@@ -1682,6 +1686,29 @@ mod tests {
             crate::config::style(&path).expect("kept"),
             Some(Style::Vivid)
         );
+    }
+
+    /// Opening a task whose notes this poll didn't read, as they stayed busy, moves no read
+    /// position: neither with none to show nor with an earlier poll's (GitHub #495).
+    #[test]
+    fn opening_a_task_whose_notes_werent_read_marks_nothing() {
+        let id: muster_core::TaskId = "mus-88".parse().expect("an id");
+        let agent: muster_core::AgentId = "mac:r4-notifier".parse().expect("an agent");
+        for held in [false, true] {
+            let mut view = still(None, None);
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+                    .expect("the fixture");
+            if held {
+                v["busy_notes"] = serde_json::json!({ "mus-88": "2026-12-08T17:41:08Z" });
+            } else {
+                let details = v["details"].as_array_mut().expect("details");
+                details.retain(|d| d["task"]["id"] != "mus-88");
+            }
+            view.snapshot = serde_json::from_value(v).expect("a snapshot");
+            view.read_task(&id, view.snapshot.taken_at);
+            assert_eq!(view.reads.reads.get(&agent), None, "held: {held}");
+        }
     }
 
     #[test]
@@ -2099,7 +2126,7 @@ mod tests {
             let (polls, yours) = (Arc::clone(&polls), Arc::clone(&yours));
             thread::spawn(move || {
                 super::reads(
-                    |now| {
+                    |now, _| {
                         // The first read fails: nothing is read as you with it.
                         if polls.fetch_add(1, Ordering::SeqCst) == 0 {
                             Err(muster::client::ClientError::Status(503))
@@ -2163,6 +2190,7 @@ mod tests {
             since: jiff::Timestamp::UNIX_EPOCH,
             tasks: Vec::new(),
             not_read: 7,
+            read_at: None,
         };
         let given: Arc<Mutex<Vec<Option<History>>>> = Arc::default();
         let (tx, rx) = mpsc::channel();
@@ -2171,7 +2199,7 @@ mod tests {
             let (given, good) = (Arc::clone(&given), good.clone());
             thread::spawn(move || {
                 super::reads(
-                    |now| Ok(Snapshot::empty(now)),
+                    |now, _| Ok(Snapshot::empty(now)),
                     |now| super::ForYou {
                         agent: "mac:human".parse().expect("an agent"),
                         at: now,

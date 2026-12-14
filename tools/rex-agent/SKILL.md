@@ -401,7 +401,9 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   pid file names no running `lease-keep NAME` (logged in `events.log`).
 - **Exit 4 on a renewal** ends the claim in `muster.json` (`"ended"`); unless the worker closed
   or blocked the task itself, the orchestrator is told and the worker's next prompt carries a
-  line telling it to stop.
+  line telling it to stop. A task history that stays busy (exit 5, read three times) leaves who
+  ended the claim unknown: nothing is recorded or told, and the next renewal asks again
+  (GitHub #495).
 - **`rex-agent close NAME`** stops the keeper and releases the task with the last report as a
   `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
   report instead, `--blocked REASON` blocks it on a person. To close the task yourself, do it
@@ -410,7 +412,8 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   with a `progress` note once Rex answers and neither its pane nor a tab named after it runs
   anything but a shell (so a worker Rex is restoring keeps it). `revive` releases only what it
   can't bring back; `resume` (Rex's restore or `revive`) renews with the stored token, and on
-  exit 4 the resumed Claude or Codex worker gets "stop" as its first prompt.
+  exit 4 the resumed Claude or Codex worker gets "stop" as its first prompt (if the history stays
+  busy then, its later hooks ask again).
 - **A claim that fails starts nothing,** and spawn exits with muster's code: 3 another agent
   holds the task, 2 no such task or nothing ready, 6 the server didn't answer (tried 3 times
   under the same name, so a claim that did commit comes back as `already_yours`; `--next`

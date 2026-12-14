@@ -299,10 +299,17 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
             |n| format!("working {held} · note {}", m.ago(n.created_at)),
         ),
     };
-    let second_ink = if matches!(s.attention, Attention::None | Attention::Waiting) {
-        Ink::Fg2
-    } else {
-        ink
+    // Notes from an earlier poll, or none read: said first, so it is never cut.
+    let busy = m.busy_notes(&s.task, true);
+    let second_ink = match s.attention {
+        _ if busy.is_some() => Ink::Warn,
+        Attention::None | Attention::Waiting => Ink::Fg2,
+        _ => ink,
+    };
+    let second = match busy {
+        Some(said) if second.is_empty() => said,
+        Some(said) => format!("{said} · {second}"),
+        None => second,
     };
     c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
     c.hot(Rect::new(x, y, room, 2), Target::Agent(s.agent.clone()));

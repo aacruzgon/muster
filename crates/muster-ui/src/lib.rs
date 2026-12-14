@@ -158,7 +158,8 @@ fn clients() -> anyhow::Result<(Client, Client)> {
 fn read_once(focus: Option<&Focus>) -> anyhow::Result<Snapshot> {
     let (client, you) = clients()?;
     let now = Timestamp::now();
-    let mut snapshot = Snapshot::fetch(&client, now).context("reading the server")?;
+    let mut snapshot =
+        Snapshot::fetch(&client, now, &Snapshot::empty(now)).context("reading the server")?;
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
     if let Some(focus) = focus {

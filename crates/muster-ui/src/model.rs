@@ -569,6 +569,21 @@ impl<'a> Model<'a> {
             .to_string()
     }
 
+    /// What a screen says of task `id`'s notes when this poll didn't read them, as they
+    /// stayed busy: when the ones shown were read, or that there are none. The `short`
+    /// form is for a line that says more.
+    pub fn busy_notes(&self, id: &TaskId, short: bool) -> Option<String> {
+        let what = self.snapshot.busy_notes.get(id)?.map_or_else(
+            || "notes not read".to_owned(),
+            |at| format!("notes as of {}", self.clock(at)),
+        );
+        Some(if short {
+            format!("{what}, server busy")
+        } else {
+            format!("{what} (the server was busy)")
+        })
+    }
+
     /// How long ago `at` was, short: `26m`, `1h04m`.
     pub fn ago(&self, at: Timestamp) -> String {
         short(self.now.duration_since(at))
