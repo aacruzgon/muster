@@ -128,7 +128,7 @@ async fn task_pages_are_range_scans(conn: &Raw) {
         assert!(plan.contains(&range), "{range}\n{plan}");
     }
     let want: Vec<Json> = rows(
-        &conn,
+        conn,
         Stmt::new("SELECT VALUE record::id(id) FROM task ORDER BY id"),
     )
     .await;
@@ -139,7 +139,7 @@ async fn task_pages_are_range_scans(conn: &Raw) {
                 .bind(AFTER_PROJECT, after.0.clone())
                 .bind(AFTER_NUMBER, after.1)
                 .bind(PAGE, size);
-            let keys: Vec<(String, i64)> = rows(&conn, stmt)
+            let keys: Vec<(String, i64)> = rows(conn, stmt)
                 .await
                 .iter()
                 .map(|row| serde_json::from_value(row["key"].clone()).unwrap())
