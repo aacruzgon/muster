@@ -751,6 +751,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         (
             "Graph",
             v(&Graph {
+                truncated: true,
                 root: "uwb-17".parse().unwrap(),
                 links: vec![link.clone()],
             }),

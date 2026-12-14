@@ -293,6 +293,9 @@ pub struct Graph {
     pub root: TaskId,
     /// The `blocks` and `parent_of` edges within the depth asked for.
     pub links: Vec<LinkView>,
+    /// True when the walk omitted edges to stay within 512 tasks (root included) or 2048 links.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// `GET /v1/events`.
