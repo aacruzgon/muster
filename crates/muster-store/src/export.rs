@@ -217,7 +217,7 @@ struct Sizes {
     held: Vec<u64>,
     /// How many records the next statement may size.
     batch: u32,
-    /// Whether the last record has been sizes.
+    /// Whether the last record has been sized.
     ended: bool,
 }
 
