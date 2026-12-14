@@ -267,3 +267,48 @@ fn a_health_fail_ranks_as_an_alarm_not_a_warning() {
         );
     }
 }
+
+/// Chatter is 3 level changes within 10 minutes, wherever they fall: a later change of the
+/// same check, an hour after, doesn't free the three that chattered, and is its own item.
+/// Two changes 10 minutes apart and a third 10 minutes after that are not chatter.
+#[test]
+fn chatter_is_three_changes_within_any_10_minutes() {
+    let with = |extra: &[(u64, &str, &str, &str)]| {
+        let mut s = fixture("since-you-left");
+        let notices = &mut s.you.as_mut().unwrap().inbox;
+        let Answer::Answered(page) = notices else {
+            panic!("an inbox")
+        };
+        for (number, at, level, was) in extra {
+            page.notices.push(
+                serde_json::from_value(serde_json::json!({
+                    "agent": "mac:human", "number": number, "kind": "health",
+                    "created_at": at,
+                    "summary": format!("health notifier_cursor: {level} (was {was})"),
+                    "health": {"check": "notifier_cursor", "level": level, "was": was,
+                               "detail": "cursor 48 s behind"},
+                }))
+                .unwrap(),
+            );
+        }
+        attention(&s)
+    };
+    let a = with(&[(2012, "2026-12-08T17:41:08Z", "ok", "warn")]);
+    assert_eq!(a.chatter, [("notifier cursor".to_owned(), 3)]);
+    let held = a.items.iter().find(|i| i.kind == "chatter").unwrap();
+    assert_eq!(held.number, 1990, "the three that chattered");
+    let later = a.items.iter().find(|i| i.number == 2012).unwrap();
+    assert_eq!(later.kind, "health", "the later change is its own item");
+    // Spread out, the same check doesn't chatter: no 10 minutes hold three changes.
+    let mut s = fixture("since-you-left");
+    let Answer::Answered(page) = &mut s.you.as_mut().unwrap().inbox else {
+        panic!("an inbox")
+    };
+    for n in &mut page.notices {
+        if n.number.get() == 1990 {
+            n.created_at = "2026-12-08T16:30:08Z".parse().unwrap();
+        }
+    }
+    page.notices.sort_by_key(|n| n.created_at);
+    assert!(attention(&s).chatter.is_empty());
+}

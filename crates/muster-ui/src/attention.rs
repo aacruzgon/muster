@@ -507,9 +507,10 @@ struct Folding {
     chatter: Vec<(String, usize)>,
 }
 
-/// Holds each chattering check as one item.
+/// Holds each chattering check as one item: each run of its notices in which
+/// [`CHATTER_AT`] or more fall within [`FLOOD_WINDOW`] of the run's first, as floods are
+/// found, so a later change of the same check neither frees the run nor joins it.
 fn chatter(f: &mut Folding, notices: &[&NoticeView]) {
-    // Chatter: one check changing level CHATTER_AT times or more within the window.
     let mut by_check: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, n) in notices.iter().enumerate() {
         if let Some(h) = &n.health {
@@ -517,55 +518,63 @@ fn chatter(f: &mut Folding, notices: &[&NoticeView]) {
         }
     }
     for (name, idx) in by_check {
-        let (Some(&first), Some(&last)) = (idx.first(), idx.last()) else {
-            continue;
-        };
-        let span = notices[last]
-            .created_at
-            .duration_since(notices[first].created_at);
-        if idx.len() >= CHATTER_AT && span <= FLOOD_WINDOW {
-            let worst = idx
+        let mut k = 0;
+        while k < idx.len() {
+            let from = notices[idx[k]].created_at;
+            let run: Vec<usize> = idx[k..]
                 .iter()
-                .filter_map(|&i| notices[i].health.as_ref().map(|h| h.level))
-                .max_by_key(|l| match l {
-                    CheckLevel::Fail => 2,
-                    CheckLevel::Warn => 1,
-                    CheckLevel::Ok => 0,
-                })
-                .unwrap_or(CheckLevel::Warn);
-            let levels: Vec<&str> = idx
-                .iter()
-                .filter_map(|&i| notices[i].health.as_ref())
-                .map(|h| match h.level {
-                    CheckLevel::Ok => "ok",
-                    CheckLevel::Warn => "warn",
-                    CheckLevel::Fail => "fail",
-                })
+                .copied()
+                .take_while(|&i| notices[i].created_at.duration_since(from) <= FLOOD_WINDOW)
                 .collect();
-            for &i in &idx {
-                f.taken[i] = true;
+            if run.len() >= CHATTER_AT {
+                k += run.len();
+                held(f, notices, &name, &run);
+            } else {
+                k += 1;
             }
-            f.out.push(Item {
-                number: notices[last].number.get(),
-                at: notices[last].created_at,
-                kind: "chatter".to_owned(),
-                glyph: if worst == CheckLevel::Fail {
-                    '●'
-                } else {
-                    '▲'
-                },
-                summary: format!("{name} {} · {}×", levels.join("→"), idx.len()),
-                task: None,
-                tier: if worst == CheckLevel::Fail {
-                    Tier::Interrupt
-                } else {
-                    Tier::Queue
-                },
-                why: "held as one".to_owned(),
-            });
-            f.chatter.push((name, idx.len()));
         }
     }
+}
+
+/// One check's chattering run, `run`, held as one item.
+fn held(f: &mut Folding, notices: &[&NoticeView], name: &str, run: &[usize]) {
+    let last = run[run.len() - 1];
+    let worst = run
+        .iter()
+        .filter_map(|&i| notices[i].health.as_ref().map(|h| h.level))
+        .max_by_key(|l| match l {
+            CheckLevel::Fail => 2,
+            CheckLevel::Warn => 1,
+            CheckLevel::Ok => 0,
+        })
+        .unwrap_or(CheckLevel::Warn);
+    let levels: Vec<&str> = run
+        .iter()
+        .filter_map(|&i| notices[i].health.as_ref())
+        .map(|h| level_word(h.level))
+        .collect();
+    for &i in run {
+        f.taken[i] = true;
+    }
+    f.out.push(Item {
+        number: notices[last].number.get(),
+        at: notices[last].created_at,
+        kind: "chatter".to_owned(),
+        glyph: if worst == CheckLevel::Fail {
+            '●'
+        } else {
+            '▲'
+        },
+        summary: format!("{name} {} · {}×", levels.join("→"), run.len()),
+        task: None,
+        tier: if worst == CheckLevel::Fail {
+            Tier::Interrupt
+        } else {
+            Tier::Queue
+        },
+        why: "held as one".to_owned(),
+    });
+    f.chatter.push((name.to_owned(), run.len()));
 }
 
 /// Folds each flood of the notices left into one group.
