@@ -9,6 +9,13 @@
 //! database: at N4's scale (500,000 tasks) the whole export was refused by the 2-second
 //! deadline and would have held the database in `musterd`'s memory.
 //!
+//! A page of tasks or notes is cut by its records' text as well as by their count (GitHub
+//! #444), so that large records cost a page of about `bytes`, not `page` of them: the sizes
+//! of the next `page` records are read first, then the records themselves, whole, in runs
+//! that each end with the record that takes it to `bytes` or past it ([`within_bytes`]).
+//! Every record is sized once and read whole once. Edges hold two ids, and the projects are
+//! one page, so neither is cut.
+//!
 //! Every page is read in key order without a sort, so a page costs the same at the end of a
 //! table as at its start (docs/data-model.md, "A range scan has no order"):
 //!
@@ -28,7 +35,7 @@
 //! broken data.
 
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
 use jiff::Timestamp;
@@ -37,9 +44,9 @@ use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
 use crate::meta::projects_in;
-use crate::read::{BadRecord, stored_task, task_id};
+use crate::read::{BadRecord, stored_task, task_id, text_len};
 use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx};
-use crate::{ExportPage, ExportPages, ExportSender};
+use crate::{ExportPage, ExportPages, ExportSender, within_bytes};
 
 const AFTER_PROJECT: Param = Param::new("after_project");
 const AFTER_NUMBER: Param = Param::new("after_number");
@@ -51,6 +58,12 @@ const PAGE: Param = Param::new("page");
 /// task's key, since no project key is empty.
 pub(crate) const TASK_PAGE: &str = "SELECT *, record::id(id) AS key \
     FROM task:[$after_project, $after_number]>.. LIMIT $page";
+/// The sizes of [`TASK_PAGE`]'s tasks, in its order.
+pub(crate) const TASK_SIZES: &str = concat!(
+    "SELECT ",
+    text_len!(),
+    " AS size FROM task:[$after_project, $after_number]>.. LIMIT $page"
+);
 pub(crate) const BLOCKS_PAGE: &str = "SELECT record::id(in) AS from_key, \
     record::id(out) AS to_key FROM blocks WHERE in >= $from_task \
     ORDER BY in, out LIMIT $page START $skip";
@@ -64,6 +77,9 @@ pub(crate) const DUPLICATES_PAGE: &str = "SELECT record::id(in) AS from_key, \
     record::id(out) AS to_key FROM duplicates WHERE in >= $from_task \
     ORDER BY in, out LIMIT $page START $skip";
 pub(crate) const NOTE_PAGE: &str = "SELECT *, record::id(task) AS task_key FROM note \
+    WHERE task >= $from_task ORDER BY task, task_rev, task_seq LIMIT $page START $skip";
+/// The sizes of [`NOTE_PAGE`]'s notes ([`Note::text_len`]), in its order.
+pub(crate) const NOTE_SIZES: &str = "SELECT string::len(body) AS size FROM note \
     WHERE task >= $from_task ORDER BY task, task_rev, task_seq LIMIT $page START $skip";
 
 /// Each link table's page, in the order the export sends them: [`LinkKind`]'s.
@@ -155,30 +171,73 @@ fn more(got: usize, page: NonZeroU32) -> bool {
     u32::try_from(got).is_ok_and(|got| got >= page.get())
 }
 
+/// A row of [`TASK_SIZES`] or [`NOTE_SIZES`].
+#[derive(Debug, Deserialize)]
+struct SizeRow {
+    size: u64,
+}
+
+/// The sizes `stmt` reads, within `bound`.
+async fn sizes(tx: &Tx, bound: Duration, stmt: Stmt) -> Result<Vec<u64>, Fail> {
+    page_rows(tx, bound, stmt)
+        .await?
+        .into_iter()
+        .map(|row| Ok(decode::<SizeRow>(row)?.size))
+        .collect()
+}
+
+/// How many of the records with these sizes, not empty, the next page holds: at least one.
+fn run_of(sizes: &[u64], bytes: NonZeroU64) -> NonZeroU32 {
+    u32::try_from(within_bytes(sizes.iter().copied(), bytes))
+        .ok()
+        .and_then(NonZeroU32::new)
+        .unwrap_or(NonZeroU32::MIN)
+}
+
+/// How much one page of tasks or notes holds.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Records.
+    page: NonZeroU32,
+    /// Characters of text, reached by the page's last record.
+    bytes: NonZeroU64,
+}
+
 /// What a step of the export ends in: `Ok(false)` when the reader has gone, so the export
 /// stops.
 type Sent = Result<bool, Fail>;
 
-async fn send_tasks(tx: &Tx, bound: Duration, page: NonZeroU32, out: &ExportSender) -> Sent {
+/// [`TASK_PAGE`] or [`TASK_SIZES`], after the task `after`.
+fn after_task(sql: &'static str, after: &(String, i64), limit: NonZeroU32) -> Stmt {
+    Stmt::new(sql)
+        .bind(AFTER_PROJECT, after.0.clone())
+        .bind(AFTER_NUMBER, after.1)
+        .bind(PAGE, i64::from(limit.get()))
+}
+
+async fn send_tasks(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let mut after = (String::new(), 0_i64);
     loop {
-        let stmt = Stmt::new(TASK_PAGE)
-            .bind(AFTER_PROJECT, after.0.clone())
-            .bind(AFTER_NUMBER, after.1)
-            .bind(PAGE, i64::from(page.get()));
-        let rows = page_rows(tx, bound, stmt).await?;
-        let got = rows.len();
-        let tasks = rows
-            .into_iter()
-            .map(|row| stored_task(row).map_err(Fail::from))
-            .collect::<Result<Vec<Task>, Fail>>()?;
-        if let Some(last) = tasks.last() {
+        let stmt = after_task(TASK_SIZES, &after, limits.page);
+        let sized = sizes(tx, bound, stmt).await?;
+        let mut left = sized.as_slice();
+        while !left.is_empty() {
+            let run = run_of(left, limits.bytes);
+            let rows = page_rows(tx, bound, after_task(TASK_PAGE, &after, run)).await?;
+            let tasks = rows
+                .into_iter()
+                .map(|row| stored_task(row).map_err(Fail::from))
+                .collect::<Result<Vec<Task>, Fail>>()?;
+            left = left.get(tasks.len()..).unwrap_or_default();
+            let Some(last) = tasks.last() else {
+                break;
+            };
             after = (last.id.project.to_string(), i64::from(last.id.number.get()));
             if !out.send(Ok(ExportPage::Tasks(tasks))).await {
                 return Ok(false);
             }
         }
-        if !more(got, page) {
+        if !more(sized.len(), limits.page) {
             return Ok(true);
         }
     }
@@ -211,43 +270,56 @@ async fn send_links(tx: &Tx, bound: Duration, page: NonZeroU32, out: &ExportSend
     Ok(true)
 }
 
-async fn send_notes(tx: &Tx, bound: Duration, page: NonZeroU32, out: &ExportSender) -> Sent {
+/// A [`NOTE_PAGE`] row.
+fn exported_note(row: serde_json::Value) -> Result<Note, Fail> {
+    let n: ExportNoteRow = decode(row)?;
+    Ok(Note {
+        task: task_id(n.task_key)?,
+        author: n.author,
+        kind: n.kind,
+        body: n.body,
+        created_at: n.created_at,
+    })
+}
+
+async fn send_notes(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let mut cursor = Cursor::start();
     loop {
-        let rows = page_rows(tx, bound, cursor.bind(Stmt::new(NOTE_PAGE), page)).await?;
-        let got = rows.len();
-        let notes = rows
-            .into_iter()
-            .map(|row| {
-                let n: ExportNoteRow = decode(row)?;
-                Ok(Note {
-                    task: task_id(n.task_key)?,
-                    author: n.author,
-                    kind: n.kind,
-                    body: n.body,
-                    created_at: n.created_at,
-                })
-            })
-            .collect::<Result<Vec<Note>, Fail>>()?;
-        cursor.after(&notes.iter().map(|n| &n.task).collect::<Vec<_>>());
-        if !notes.is_empty() && !out.send(Ok(ExportPage::Notes(notes))).await {
-            return Ok(false);
+        let stmt = cursor.bind(Stmt::new(NOTE_SIZES), limits.page);
+        let sized = sizes(tx, bound, stmt).await?;
+        let mut left = sized.as_slice();
+        while !left.is_empty() {
+            let run = run_of(left, limits.bytes);
+            let stmt = cursor.bind(Stmt::new(NOTE_PAGE), run);
+            let notes = page_rows(tx, bound, stmt)
+                .await?
+                .into_iter()
+                .map(exported_note)
+                .collect::<Result<Vec<Note>, Fail>>()?;
+            left = left.get(notes.len()..).unwrap_or_default();
+            if notes.is_empty() {
+                break;
+            }
+            cursor.after(&notes.iter().map(|n| &n.task).collect::<Vec<_>>());
+            if !out.send(Ok(ExportPage::Notes(notes))).await {
+                return Ok(false);
+            }
         }
-        if !more(got, page) {
+        if !more(sized.len(), limits.page) {
             return Ok(true);
         }
     }
 }
 
 /// Every page of the export, in order, sent to `out` as each is read.
-async fn send_all(tx: &Tx, bound: Duration, page: NonZeroU32, out: &ExportSender) -> Sent {
+async fn send_all(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let projects = tx.within(bound, projects_in(tx)).await?;
     if !out.send(Ok(ExportPage::Projects(projects))).await {
         return Ok(false);
     }
-    Ok(send_tasks(tx, bound, page, out).await?
-        && send_links(tx, bound, page, out).await?
-        && send_notes(tx, bound, page, out).await?)
+    Ok(send_tasks(tx, bound, limits, out).await?
+        && send_links(tx, bound, limits.page, out).await?
+        && send_notes(tx, bound, limits, out).await?)
 }
 
 /// Reads the export into `out`, ending in an error page if it fails. `whole` bounds the
@@ -255,16 +327,18 @@ async fn send_all(tx: &Tx, bound: Duration, page: NonZeroU32, out: &ExportSender
 pub(crate) fn read_into(
     store: &SurrealStore,
     page: NonZeroU32,
+    bytes: NonZeroU64,
     whole: Duration,
     out: ExportSender,
 ) -> impl Future<Output = ()> + Send + 'static {
     let store = store.clone();
+    let limits = Limits { page, bytes };
     async move {
         let sent = store
             .read_snapshot(whole, |tx, bound| {
                 let out = out.clone();
                 async move {
-                    let result = send_all(&tx, bound, page, &out).await;
+                    let result = send_all(&tx, bound, limits, &out).await;
                     (tx, result)
                 }
             })
@@ -277,9 +351,9 @@ pub(crate) fn read_into(
 }
 
 /// [`crate::Store::export`]: the export's pages, read on a task of their own.
-pub(crate) fn export(store: &SurrealStore, page: NonZeroU32) -> ExportPages {
+pub(crate) fn export(store: &SurrealStore, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
     let (out, pages) = ExportPages::channel();
-    tokio::spawn(read_into(store, page, EXPORT_TIMEOUT, out));
+    tokio::spawn(read_into(store, page, bytes, EXPORT_TIMEOUT, out));
     pages
 }
 
@@ -288,10 +362,11 @@ pub(crate) fn export(store: &SurrealStore, page: NonZeroU32) -> ExportPages {
 pub(crate) async fn export_within(
     store: &SurrealStore,
     page: NonZeroU32,
+    bytes: NonZeroU64,
     whole: Duration,
 ) -> crate::StoreResult<crate::ExportSnapshot> {
     let (out, pages) = ExportPages::channel();
-    tokio::spawn(read_into(store, page, whole, out));
+    tokio::spawn(read_into(store, page, bytes, whole, out));
     pages.collect().await
 }
 

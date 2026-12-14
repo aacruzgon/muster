@@ -1,7 +1,7 @@
 //! The export's pages (GitHub #392): their plans, their order across pages, their bound and
 //! an early stop.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -83,6 +83,9 @@ fn page(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).unwrap()
 }
 
+/// A text budget no page reaches.
+const ALL: NonZeroU64 = NonZeroU64::MAX;
+
 /// The operators of a plan, top down, as `EXPLAIN` prints them.
 fn operators(plan: &str) -> Vec<&str> {
     plan.lines()
@@ -121,8 +124,11 @@ fn export_pages_are_ordered_index_and_range_scans() {
         let conn = raw_conn(&editor);
 
         // Tasks: a paged range scan from the last task sent, across projects.
-        for (project, number) in [("", 0_i64), ("a", 17), ("b", 40)] {
-            let stmt = Stmt::new(TASK_PAGE)
+        for (sql, (project, number)) in [TASK_PAGE, TASK_SIZES]
+            .into_iter()
+            .flat_map(|sql| [("", 0_i64), ("a", 17), ("b", 40)].map(|after| (sql, after)))
+        {
+            let stmt = Stmt::new(sql)
                 .bind(AFTER_PROJECT, project.to_owned())
                 .bind(AFTER_NUMBER, number)
                 .bind(PAGE, 7_i64);
@@ -166,7 +172,11 @@ fn export_pages_are_ordered_index_and_range_scans() {
 
         // Edges and notes: an ordered index scan from the last task sent, with its rows
         // already sent skipped.
-        for (sql, index, reference) in INDEX_PAGES {
+        for (sql, index) in INDEX_PAGES
+            .map(|(sql, index, _)| (sql, index))
+            .into_iter()
+            .chain([(NOTE_SIZES, "note_task")])
+        {
             let mut cursor = Cursor::start();
             cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
             cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
@@ -182,7 +192,8 @@ fn export_pages_are_ordered_index_and_range_scans() {
             ] {
                 assert!(plan.contains(&part), "{part}\n{plan}");
             }
-
+        }
+        for (sql, index, reference) in INDEX_PAGES {
             let want = pairs(&rows(&conn, Stmt::new(reference)).await, "t", "o");
             let (task, other) = if sql == NOTE_PAGE {
                 ("task_key", "task_rev")
@@ -213,8 +224,12 @@ fn export_pages_are_ordered_index_and_range_scans() {
 /// (GitHub #421).
 #[test]
 fn export_index_pages_name_their_order() {
-    for (sql, _, _) in INDEX_PAGES {
-        let order = if sql == NOTE_PAGE {
+    for sql in INDEX_PAGES
+        .map(|(sql, _, _)| sql)
+        .into_iter()
+        .chain([NOTE_SIZES])
+    {
+        let order = if sql == NOTE_PAGE || sql == NOTE_SIZES {
             " ORDER BY task, task_rev, task_seq LIMIT "
         } else {
             " ORDER BY in, out LIMIT "
@@ -281,13 +296,13 @@ fn uwb(n: u32) -> TaskId {
 /// `begin`, read before the writes, page after page.
 async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     seed_five(store).await;
-    let before = export_within(store, page(1000), Duration::from_mins(1))
+    let before = export_within(store, page(1000), ALL, Duration::from_mins(1))
         .await
         .unwrap();
     assert_eq!(before.tasks.len(), 5);
 
     let (out, mut pages) = ExportPages::channel();
-    let reading = tokio::spawn(read_into(store, page(1), Duration::from_mins(1), out));
+    let reading = tokio::spawn(read_into(store, page(1), ALL, Duration::from_mins(1), out));
     let mut got = Vec::new();
     for _ in 0..2 {
         got.push(pages.next().await.unwrap().unwrap());
@@ -375,7 +390,7 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     );
 
     // A new export sees them all.
-    let after = export_within(store, page(1), Duration::from_mins(1))
+    let after = export_within(store, page(1), ALL, Duration::from_mins(1))
         .await
         .unwrap();
     assert_eq!(after.tasks.len(), 6);
@@ -413,7 +428,7 @@ fn an_export_held_past_its_bound_ends_unavailable() {
     run(|| async {
         let store = five_tasks().await;
         assert_eq!(
-            export_within(&store, page(1), Duration::from_mins(1))
+            export_within(&store, page(1), ALL, Duration::from_mins(1))
                 .await
                 .unwrap()
                 .tasks
@@ -423,7 +438,13 @@ fn an_export_held_past_its_bound_ends_unavailable() {
 
         // A reader that doesn't read holds the export at its third page, past its bound.
         let (out, pages) = ExportPages::channel();
-        let reading = tokio::spawn(read_into(&store, page(1), Duration::from_millis(300), out));
+        let reading = tokio::spawn(read_into(
+            &store,
+            page(1),
+            ALL,
+            Duration::from_millis(300),
+            out,
+        ));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let err = pages.collect().await.unwrap_err();
         assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
@@ -436,7 +457,7 @@ fn a_dropped_export_stops_reading() {
     run(|| async {
         let store = five_tasks().await;
         let (out, mut pages) = ExportPages::channel();
-        let reading = tokio::spawn(read_into(&store, page(1), Duration::from_mins(5), out));
+        let reading = tokio::spawn(read_into(&store, page(1), ALL, Duration::from_mins(5), out));
         assert!(matches!(
             pages.next().await,
             Some(Ok(ExportPage::Projects(_)))

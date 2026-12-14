@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -72,7 +72,7 @@ use muster_store::{
     Inbox, InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog, PushSettled,
     ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult,
     StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext,
-    Written, event_archive_cutoff,
+    Written, event_archive_cutoff, within_bytes,
 };
 use serde_json::{Map, Value, json};
 
@@ -1305,6 +1305,28 @@ impl<'a> Anchors<'a> {
     clippy::unused_async_trait_impl,
     reason = "MemStore does no I/O: every method finishes at once, but the trait's methods are async (rust-style rule 15)"
 )]
+/// An export's pages of `items`, as the SurrealDB store cuts them: runs of at most `page`
+/// items, each ending with the item that takes its text to `bytes` or past it.
+fn cut<T>(
+    items: &[T],
+    page: usize,
+    bytes: NonZeroU64,
+    len: fn(&T) -> u64,
+) -> impl Iterator<Item = &[T]> {
+    items.chunks(page).flat_map(move |batch| {
+        let mut left = batch;
+        core::iter::from_fn(move || {
+            if left.is_empty() {
+                return None;
+            }
+            let run = within_bytes(left.iter().map(len), bytes);
+            let (head, tail) = left.split_at(run);
+            left = tail;
+            Some(head)
+        })
+    })
+}
+
 impl Store for MemStore {
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
         let st = self.lock();
@@ -1424,7 +1446,7 @@ impl Store for MemStore {
         })
     }
 
-    fn export(&self, page: NonZeroU32) -> ExportPages {
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
         // One lock: every project, task, edge and note in one snapshot, cut into pages as
         // the SurrealDB store's are. A bad record ends the export, as there.
         let st = self.lock();
@@ -1438,8 +1460,7 @@ impl Store for MemStore {
                 Ok(task) => tasks.push(task.clone()),
                 Err(e) => {
                     pages.extend(
-                        tasks
-                            .chunks(size)
+                        cut(&tasks, size, bytes, Task::text_len)
                             .map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
                     );
                     pages.push(Err(e));
@@ -1448,9 +1469,7 @@ impl Store for MemStore {
             }
         }
         pages.extend(
-            tasks
-                .chunks(size)
-                .map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
+            cut(&tasks, size, bytes, Task::text_len).map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
         );
         let mut links = st.links.clone();
         links.sort_by(|a, b| (a.kind(), a.from(), a.to()).cmp(&(b.kind(), b.from(), b.to())));
@@ -1462,9 +1481,7 @@ impl Store for MemStore {
             .sort_by(|a, b| (&a.note.task, a.place, a.seq).cmp(&(&b.note.task, b.place, b.seq)));
         let notes: Vec<Note> = stored_notes.into_iter().map(|n| n.note.clone()).collect();
         pages.extend(
-            notes
-                .chunks(size)
-                .map(|c| Ok(ExportPage::Notes(c.to_vec()))),
+            cut(&notes, size, bytes, Note::text_len).map(|c| Ok(ExportPage::Notes(c.to_vec()))),
         );
         ExportPages::ready(pages)
     }

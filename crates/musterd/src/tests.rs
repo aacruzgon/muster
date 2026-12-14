@@ -112,7 +112,11 @@ impl Store for StatusOnly {
     async fn show(&self, _: &TaskId) -> StoreResult<TaskSnapshot> {
         self.other()
     }
-    fn export(&self, _: std::num::NonZeroU32) -> muster_store::ExportPages {
+    fn export(
+        &self,
+        _: std::num::NonZeroU32,
+        _: std::num::NonZeroU64,
+    ) -> muster_store::ExportPages {
         let StatusIs::Exports { breaks } = self.status else {
             return muster_store::ExportPages::ready(vec![self.other()]);
         };

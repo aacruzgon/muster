@@ -73,6 +73,7 @@ macro_rules! text_len {
         + string::len(blocked.reason ?? '') + string::len(report ?? '')"
     };
 }
+pub(crate) use text_len;
 
 // The queries. A task's id is projected to its key, `['uwb', 17]`, as `key`; the other fields
 // come as stored (`SELECT *`).
