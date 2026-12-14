@@ -660,6 +660,7 @@ struct Tx<'a> {
     stamp_base: Timestamp,
     bumped: BTreeSet<TaskId>,
     seqs: BTreeMap<TaskId, u16>,
+    importing: bool,
     wrote_task: bool,
     entries: Vec<HistoryEntry>,
 }
@@ -680,6 +681,7 @@ impl<'a> Tx<'a> {
             stamp_base,
             bumped: BTreeSet::new(),
             seqs: BTreeMap::new(),
+            importing: false,
             wrote_task: false,
             entries: Vec::new(),
         }
@@ -769,6 +771,12 @@ impl<'a> Tx<'a> {
         self.st.next_event = number
             .checked_add(1)
             .ok_or(Internal::Exhausted("event ids"))?;
+        let mut after = after;
+        if self.importing
+            && let Some(fields) = &mut after
+        {
+            fields["imported"] = true.into();
+        }
         let entry = HistoryEntry {
             id: EventId::new(format!("e{number:016x}")).map_err(Internal::from)?,
             task: Some(EventTask {
@@ -1553,6 +1561,69 @@ impl Store for MemStore {
         let before = st.events.len();
         st.events.retain(|e| !targets.contains(&e.entry.id));
         u64::try_from(before - st.events.len()).map_err(|_| Internal::Exhausted("a count").into())
+    }
+
+    async fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &muster_store::ImportFile,
+        respond: Respond<'_, muster_store::Imported>,
+    ) -> StoreResult<Written<muster_store::Imported>> {
+        use muster_store::ImportError;
+        self.write(ctx, respond, |tx| {
+            let outside = file
+                .external()
+                .into_iter()
+                .filter(|id| tx.st.tasks.contains_key(*id))
+                .cloned()
+                .collect();
+            let existing: Vec<_> = tx.st.projects.values().cloned().collect();
+            let mut plan = file.plan(&existing, &outside)?;
+            tx.importing = true;
+            for (_, p) in &file.projects {
+                tx.st.projects.insert(
+                    p.key.clone(),
+                    Project {
+                        created_at: tx.now,
+                        ..p.clone()
+                    },
+                );
+            }
+            for (line, task) in &file.tasks {
+                let mut t = task.clone();
+                t.created_at = tx.now;
+                t.updated_at = tx.now;
+                if plan.bump.contains(&t.id) {
+                    t.rev = t
+                        .rev
+                        .next()
+                        .ok_or_else(|| ImportError::Exhausted(t.id.clone()).at(*line))?;
+                }
+                tx.insert_new(t);
+                tx.event(
+                    &task.id,
+                    EventVerb::Created,
+                    None,
+                    Some(json!({
+                        "status": task.status(), "claim_epoch": task.claim_epoch()
+                    })),
+                )?;
+            }
+            for (_, note) in &file.notes {
+                record_note(tx, note)?;
+            }
+            for (line, link) in plan.links {
+                match tx.add_link(link.clone()) {
+                    Ok(()) => plan.result.links += 1,
+                    Err(StoreError::LinkExists) => (),
+                    Err(e @ (StoreError::Cycle | StoreError::SecondParent)) => {
+                        return Err(ImportError::Graph(Box::new(e)).at(line));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(plan.result)
+        })
     }
 
     async fn create_task(
@@ -2522,11 +2593,16 @@ fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> Sto
         body,
         created_at: tx.now,
     };
+    record_note(tx, &note)?;
+    Ok(note)
+}
+
+fn record_note(tx: &mut Tx<'_>, note: &Note) -> StoreResult<()> {
     tx.event(
-        task,
+        &note.task,
         EventVerb::NoteAdded,
         None,
-        Some(json!({"kind": kind, "author": note.author})),
+        Some(json!({"kind": note.kind, "author": note.author})),
     )?;
     // The note takes its `note_added` event's place, so notes read back in commit order
     // whatever the clock did (docs/data-model.md).
@@ -2542,5 +2618,5 @@ fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> Sto
         place,
         seq,
     });
-    Ok(note)
+    Ok(())
 }

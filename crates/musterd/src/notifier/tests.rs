@@ -171,6 +171,14 @@ impl Store for Hooked {
     async fn delete_archived_events(&self, now: Timestamp, ids: &[EventId]) -> StoreResult<u64> {
         self.inner.delete_archived_events(now, ids).await
     }
+    async fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &muster_store::ImportFile,
+        respond: Respond<'_, muster_store::Imported>,
+    ) -> StoreResult<Written<muster_store::Imported>> {
+        self.inner.import(ctx, file, respond).await
+    }
     async fn create_task(
         &self,
         ctx: &WriteContext,
@@ -3612,4 +3620,29 @@ async fn the_lag_is_measured_from_the_commits_versionstamp() {
     assert_eq!((lag.within_ms(30_000), lag.within_ms(60_000)), (0, 1));
     let waiting = fx.state.metrics().commits().behind(fx.clock.now());
     assert_eq!(waiting, Duration::ZERO);
+}
+
+#[tokio::test]
+async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:reader", None, &[NoticeKind::Ready]).await;
+    let task = fx.task().await;
+    let now = fx.clock.now();
+    let subscriptions = fx.mem.subscriptions(now).await.unwrap();
+    let mut sets = fx
+        .mem
+        .changes_since(Versionstamp::ZERO, NonZeroU32::MIN)
+        .await
+        .unwrap();
+    let set = sets.first_mut().unwrap();
+    assert_eq!(set.entries[0].task.as_ref().unwrap().id, task);
+    let normal = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
+        .await
+        .unwrap();
+    assert_eq!(normal.len(), 1);
+    set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
+    let quiet = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
+        .await
+        .unwrap();
+    assert!(quiet.is_empty());
 }

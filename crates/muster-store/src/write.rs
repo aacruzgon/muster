@@ -293,7 +293,7 @@ async fn edit(
 /// task gets one parent, and a `blocks` or `parent_of` edge closes no cycle. Then it bumps
 /// `counter:graph` and both ends' `rev`, relates them, and writes a `linked` event about each
 /// end, `from`'s first.
-async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
+pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
     let edge = Edge::of(link.kind())?;
     let (from, to) = (task_record(link.from()), task_record(link.to()));
     exists(tx, link.from()).await?;
@@ -496,7 +496,8 @@ fn link_json(link: &Link) -> Json {
 
 /// What one commit has done so far: which tasks it bumped, to which `rev`, and how many events
 /// it recorded about each, so every event gets its place (`task_rev`, `task_seq`).
-struct Commit<'c> {
+pub(crate) struct Commit<'c> {
+    imported: bool,
     ctx: &'c WriteContext,
     at: Datetime,
     /// Each task this commit wrote, with its `rev` afterwards.
@@ -509,9 +510,25 @@ impl<'c> Commit<'c> {
     fn new(ctx: &'c WriteContext) -> Result<Self, Fail> {
         Ok(Self {
             ctx,
+            imported: false,
             at: to_datetime(ctx.now)?,
             revs: BTreeMap::new(),
             seqs: BTreeMap::new(),
+        })
+    }
+
+    /// Continue the imported tasks' histories with any linked events.
+    pub(crate) fn imported(
+        ctx: &'c WriteContext,
+        revs: BTreeMap<TaskId, u32>,
+        seqs: BTreeMap<TaskId, u16>,
+    ) -> Result<Self, Fail> {
+        Ok(Self {
+            ctx,
+            at: to_datetime(ctx.now)?,
+            revs,
+            seqs,
+            imported: true,
         })
     }
 
@@ -546,6 +563,12 @@ impl<'c> Commit<'c> {
         before: Option<Json>,
         after: Option<Json>,
     ) -> Result<(), Fail> {
+        let mut after = after;
+        if self.imported
+            && let Some(fields) = &mut after
+        {
+            fields["imported"] = true.into();
+        }
         let rev = self.touch(tx, id).await?;
         let next = self.seqs.entry(id.clone()).or_insert(0);
         let seq = *next;
@@ -600,7 +623,7 @@ fn not_found(id: &TaskId) -> Fail {
 }
 
 /// Refuses a task that doesn't exist.
-async fn exists(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
+pub(crate) async fn exists(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
     let mut res = tx
         .run(Stmt::new("SELECT VALUE id FROM ONLY $task").bind(TASK, task_record(id)))
         .await?;
