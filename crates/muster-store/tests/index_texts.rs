@@ -116,6 +116,13 @@ async fn pages<S: Store>(store: &S, project: &ProjectKey, bytes: u64) -> Vec<Vec
             break;
         };
         assert!(page.len() <= usize::try_from(INDEX_PAGE.get()).unwrap());
+        // Every task past `after`, in number order, so no page holds a task twice and the
+        // walk ends (the audit of #478: a page that held `after` again never ended).
+        assert!(
+            page.windows(2).all(|w| w[0].task.number < w[1].task.number)
+                && after.is_none_or(|a| page[0].task.number > a),
+            "{project}, {bytes}: after {after:?}"
+        );
         // Within the budget, but for the task that reaches it, counted in characters, which
         // SurrealDB counts and which are never more than the bytes `MemStore` counts.
         let before_last: u64 = page[..page.len() - 1].iter().map(chars).sum();
