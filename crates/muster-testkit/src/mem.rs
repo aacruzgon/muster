@@ -1301,10 +1301,6 @@ impl<'a> Anchors<'a> {
     }
 }
 
-#[expect(
-    clippy::unused_async_trait_impl,
-    reason = "MemStore does no I/O: every method finishes at once, but the trait's methods are async (rust-style rule 15)"
-)]
 /// An export's pages of `items`, as the SurrealDB store cuts them: runs of at most `page`
 /// items, each ending with the item that takes its text to `bytes` or past it.
 fn cut<T>(
@@ -1324,6 +1320,10 @@ fn cut<T>(
     })
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "MemStore does no I/O: every method finishes at once, but the trait's methods are async (rust-style rule 15)"
+)]
 impl Store for MemStore {
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
         let st = self.lock();
