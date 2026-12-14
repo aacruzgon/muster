@@ -23,7 +23,9 @@
 //!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route; with
 //!   them [`inbox`], the inbox's long poll, and [`push`], the push adapters;
 //! - `compression`, D7: its two layers in [`router`];
-//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier.
+//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier;
+//! - [`search_index`], the search index's keeper (GitHub #455), which [`serve_with_store`]
+//!   runs beside the notifier, and which the routes hand their writes to.
 //!
 //! # The request path
 //!
@@ -49,6 +51,7 @@ pub mod notifier;
 pub mod push;
 pub mod reaper;
 pub mod routes;
+pub mod search_index;
 pub mod stream;
 
 use std::future::Future;
@@ -605,6 +608,7 @@ pub struct AppState<S> {
     notices: Arc<notifier::Hub>,
     reports: Arc<routes::Reports>,
     searches: Arc<routes::SearchGate>,
+    search: Arc<search_index::Indexer>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -620,6 +624,7 @@ impl<S> Clone for AppState<S> {
             notices: Arc::clone(&self.notices),
             reports: Arc::clone(&self.reports),
             searches: Arc::clone(&self.searches),
+            search: Arc::clone(&self.search),
             stopping: Arc::clone(&self.stopping),
         }
     }
@@ -647,6 +652,7 @@ impl<S> AppState<S> {
             notices: Arc::new(notifier::Hub::new()),
             reports: Arc::default(),
             searches: Arc::default(),
+            search: Arc::default(),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
@@ -690,6 +696,12 @@ impl<S> AppState<S> {
     /// When each machine last had a load sample kept.
     pub(crate) fn reports(&self) -> &routes::Reports {
         &self.reports
+    }
+
+    /// The search index's keeper, which the routes hand their writes to and a search asks for
+    /// the index ([`search_index::Indexer`]).
+    pub fn search(&self) -> &Arc<search_index::Indexer> {
+        &self.search
     }
 
     /// The cap on searches across every project at once ([`routes::SearchGate`]).
@@ -854,6 +866,7 @@ where
     let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
     let notifier = Box::pin(metrics.observe_store(notifier::run(state.clone())));
     let health = Box::pin(metrics.observe_store(health::run(state.clone())));
+    let search = Box::pin(metrics.observe_store(search_index::run(state.clone())));
     let admin = Box::pin(metrics.observe_store(admin));
     let api = Box::pin(serve_api(state, auth, shutdown_signal()));
     tokio::select! {
@@ -864,6 +877,7 @@ where
         ended = cleanup => return Err(stopped("the cleanup", ended)),
         ended = notifier => return Err(stopped("the notifier", ended)),
         ended = health => return Err(stopped("the health timer", ended)),
+        ended = search => return Err(stopped("the search index's keeper", ended)),
     }
     tracing::info!("stopped");
     Ok(())

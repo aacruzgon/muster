@@ -1,0 +1,335 @@
+//! The search index's keeper over `MemStore` (docs/search-index.md): a start with no index
+//! builds one, a write handed over is seen by the next search at once without moving the
+//! recorded position, the feed brings a write no route handed over and moves it, a restart
+//! after a crash between a database commit and the index's reads that write again, an index
+//! whose position the feed no longer holds is built again, and with no `search_index` there is
+//! no index.
+
+use core::num::NonZeroU32;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{IdempotencyKey, NoteKind, Priority, SearchText, TaskId, TaskKind, Title};
+use muster_search::{Builder, SearchIndex, TaskText};
+use muster_store::{NewTask, RequestHash, Store, StoredResponse, WriteContext, Written};
+use muster_testkit::mem::{MemClock, MemStore};
+use tokio::task::JoinHandle;
+
+use super::{IndexState, NotReady, run};
+use crate::AppState;
+use crate::config::Config;
+
+/// How long a test waits for what the keeper does on its own.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+fn config(index: Option<&Path>) -> Config {
+    let line = index.map_or(String::new(), |p| {
+        format!("search_index = \"{}\"\n", p.display())
+    });
+    Config::parse(
+        &format!(
+            r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro"]
+machine_tokens = "/tmp/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+{line}"#
+        ),
+        Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap()
+}
+
+fn rsp<T: std::fmt::Debug>(t: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "text/plain".into(),
+        body: format!("{t:?}").into_bytes(),
+    }
+}
+
+fn fresh<T>(w: Written<T>) -> T {
+    match w {
+        Written::Fresh(v) => v,
+        Written::Replayed(_) => panic!("replayed"),
+    }
+}
+
+/// A store and its clock, the index's directory, and the keeper running over them.
+struct Fx {
+    mem: Arc<MemStore>,
+    clock: MemClock,
+    dir: tempfile::TempDir,
+    keys: u64,
+    state: AppState<MemStore>,
+    running: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.abort();
+        }
+    }
+}
+
+impl Fx {
+    async fn new() -> Self {
+        let clock = MemClock::new(Timestamp::now());
+        let mem = Arc::new(MemStore::new(clock.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let state = Self::state_over(&mem, &clock, Some(&dir.path().join("search")));
+        let mut fx = Self {
+            mem,
+            clock,
+            dir,
+            keys: 0,
+            state,
+            running: None,
+        };
+        let ctx = fx.ctx();
+        let _ = fx
+            .mem
+            .create_project(&ctx, "uwb".parse().unwrap(), "uwb".parse().unwrap(), &rsp)
+            .await
+            .unwrap();
+        fx
+    }
+
+    fn state_over(
+        mem: &Arc<MemStore>,
+        clock: &MemClock,
+        index: Option<&Path>,
+    ) -> AppState<MemStore> {
+        let now = clock.clone();
+        AppState::new(Arc::clone(mem), config(index)).with_clock(Arc::new(move || now.now()))
+    }
+
+    fn root(&self) -> std::path::PathBuf {
+        self.dir.path().join("search")
+    }
+
+    fn ctx(&mut self) -> WriteContext {
+        self.keys += 1;
+        // Each write a millisecond on, so its stamp is past the last.
+        self.clock.advance(SignedDuration::from_millis(1)).unwrap();
+        WriteContext {
+            agent: "mac:w1".parse().unwrap(),
+            idempotency: IdempotencyKey::new(format!("k{}", self.keys)).unwrap(),
+            request_hash: RequestHash([7; 32]),
+            now: self.clock.now(),
+        }
+    }
+
+    /// A task, written to the store only: no route handed it over.
+    async fn task(&mut self, title: &str, body: &str) -> TaskId {
+        let new = NewTask {
+            project: "uwb".parse().unwrap(),
+            title: Title::new(title).unwrap(),
+            body: body.to_owned(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let ctx = self.ctx();
+        fresh(self.mem.create_task(&ctx, new, &rsp).await.unwrap()).id
+    }
+
+    async fn note(&mut self, id: &TaskId, body: &str) {
+        let ctx = self.ctx();
+        let _ = fresh(
+            self.mem
+                .add_note(&ctx, id, NoteKind::Progress, body.to_owned(), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+
+    /// Starts a keeper over the store, with a handle of its own, as a new `musterd` would.
+    fn start(&mut self) {
+        self.start_polling(super::POLL);
+    }
+
+    /// The same, reading the feed every `poll`.
+    fn start_polling(&mut self, poll: Duration) {
+        if let Some(old) = self.running.take() {
+            old.abort();
+        }
+        self.state = Self::state_over(&self.mem, &self.clock, Some(&self.root()));
+        self.state.search().set_poll(poll);
+        self.running = Some(tokio::spawn(run(self.state.clone())));
+    }
+
+    /// Stops the keeper at once, as a crash would.
+    async fn crash(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.abort();
+            let _ = running.await;
+        }
+        // The searches' handles let the index's files go too.
+        self.state = Self::state_over(&self.mem, &self.clock, Some(&self.root()));
+    }
+
+    async fn ready(&self) -> Arc<SearchIndex> {
+        tokio::time::timeout(PATIENCE, self.state.search().wait_ready())
+            .await
+            .expect("the index is ready in time")
+            .unwrap()
+    }
+
+    /// The index with every write handed over applied.
+    async fn fresh_index(&self) -> Arc<SearchIndex> {
+        self.state.search().fresh().await.unwrap()
+    }
+}
+
+fn found(index: &SearchIndex, text: &str) -> Vec<String> {
+    index
+        .search(None, &SearchText::new(text).unwrap(), NonZeroU32::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.task.to_string())
+        .collect()
+}
+
+/// Waits until a search of the index for `text` finds `want`, reading the keeper's index again
+/// each time, as the feed brings what it brings.
+async fn until_found(fx: &Fx, text: &str, want: &[&str]) {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let index = fx.fresh_index().await;
+            if found(&index, text) == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{text:?} never found {want:?}"));
+}
+
+#[tokio::test]
+async fn a_start_with_no_index_builds_one_and_a_write_handed_over_is_seen_at_once() {
+    let mut fx = Fx::new().await;
+    let relay = fx.task("Relay restart", "after the outage").await;
+    fx.note(&relay, "the watchdog fired").await;
+    let _ = fx.task("Radio check", "").await;
+    // The feed isn't read in this test: what a search sees comes from the routes' writes.
+    fx.start_polling(Duration::from_secs(3600));
+    let index = fx.ready().await;
+    assert_eq!(found(&index, "relay outage"), ["uwb-1"]);
+    assert_eq!(found(&index, "watchdog"), ["uwb-1"]);
+    let built = index.position().unwrap();
+
+    // A write a route hands over: the next search sees it, with no wait for the feed, and the
+    // commit made for it keeps the position the feed gave.
+    let id = fx.task("Zebra crossing", "").await;
+    fx.state.search().changed(&id);
+    let index = fx.fresh_index().await;
+    assert_eq!(found(&index, "zebra"), ["uwb-3"]);
+    assert_eq!(index.position().unwrap(), built);
+    fx.note(&relay, "a yak in the server room").await;
+    fx.state.search().changed(&relay);
+    assert_eq!(found(&*fx.fresh_index().await, "yak"), ["uwb-1"]);
+    assert_eq!(fx.fresh_index().await.position().unwrap(), built);
+}
+
+#[tokio::test]
+async fn the_feed_brings_a_write_no_route_handed_over_and_moves_the_position() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start();
+    let before = fx.ready().await.position().unwrap();
+    let id = fx.task("Walrus", "").await;
+    fx.note(&id, "an otter too").await;
+    until_found(&fx, "walrus otter", &["uwb-2"]).await;
+    // Read from the feed, so the position moves past the write.
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            if fx.fresh_index().await.position().unwrap() != before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the position moves");
+}
+
+#[tokio::test]
+async fn a_restart_reads_again_a_write_a_crash_left_out_of_the_index() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start();
+    let index = fx.ready().await;
+    let generation = index.index_dir().unwrap();
+    drop(index);
+    // The database commits; the process dies before the index does anything with it.
+    fx.crash().await;
+    let _ = fx.task("Lynx", "").await;
+    fx.start();
+    let index = fx.ready().await;
+    assert_eq!(
+        index.index_dir().unwrap(),
+        generation,
+        "opened, not built again"
+    );
+    drop(index);
+    until_found(&fx, "lynx", &["uwb-2"]).await;
+
+    // A write handed over and committed to the index before a crash stays too.
+    let id = fx.task("Ocelot", "").await;
+    fx.state.search().changed(&id);
+    assert_eq!(found(&*fx.fresh_index().await, "ocelot"), ["uwb-3"]);
+    fx.crash().await;
+    fx.start();
+    let index = fx.ready().await;
+    assert_eq!(found(&index, "ocelot"), ["uwb-3"]);
+}
+
+#[tokio::test]
+async fn an_index_whose_position_the_feed_no_longer_holds_is_built_again() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    // An index of tasks the database doesn't have, at a position long out of the feed.
+    {
+        let mut b = Builder::start(&fx.root()).unwrap();
+        b.add(&TaskText::new("uwb-7".parse().unwrap(), "zebra", ""))
+            .unwrap();
+        let old =
+            muster_core::Versionstamp::at(Timestamp::now() - SignedDuration::from_hours(31 * 24))
+                .unwrap();
+        let _ = b.finish(Some(&old.get().to_string())).unwrap();
+    }
+    fx.start();
+    let index = fx.ready().await;
+    assert_eq!(found(&index, "zebra"), Vec::<String>::new());
+    assert_eq!(found(&index, "relay"), ["uwb-1"]);
+}
+
+#[tokio::test]
+async fn with_no_search_index_there_is_none() {
+    let fx = Fx::new().await;
+    let state = Fx::state_over(&fx.mem, &fx.clock, None);
+    let running = tokio::spawn(run(state.clone()));
+    tokio::time::timeout(PATIENCE, async {
+        while !matches!(state.search().state(), IndexState::Off) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.search().fresh().await.unwrap_err(), NotReady::Off);
+    // It never ends, as no background task of `musterd` may.
+    assert!(!running.is_finished());
+    running.abort();
+}

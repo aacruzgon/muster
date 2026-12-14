@@ -3588,6 +3588,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "muster-api",
  "muster-core",
+ "muster-search",
  "muster-store",
  "muster-testkit",
  "musterd",

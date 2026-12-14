@@ -14,7 +14,7 @@ use muster_api::{
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
     EditGuard, HistoryRequest, NewTask, ReadyQuery, SearchHit, ShowRequest, Store, StoreError,
-    StoreResult, TaskFilter, TaskPatch, TransactionTimedOut,
+    StoreResult, TaskFilter, TaskPatch, TransactionTimedOut, Written,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
@@ -421,6 +421,10 @@ pub(super) async fn create<S: Store + 'static>(
     };
     let respond = stored(StatusCode::CREATED, task_view);
     let written = state.store().create_task(&ctx, new, &respond).await?;
+    // The search index reads the task again once the database has committed it.
+    if let Written::Fresh(task) = &written {
+        state.search().changed(&task.id);
+    }
     Ok(reply(written, &respond))
 }
 
@@ -450,6 +454,7 @@ pub(super) async fn edit<S: Store + 'static>(
         .store()
         .edit_task(&ctx, &id, patch, guard, &respond)
         .await?;
+    state.search().changed(&id);
     Ok(reply(written, &respond))
 }
 
