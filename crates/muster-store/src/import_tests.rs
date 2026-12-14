@@ -191,3 +191,66 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
         }
     });
 }
+
+#[test]
+fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
+    use core::time::Duration;
+    use muster_testkit::proxy::{FaultProxy, Request};
+
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let direct = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_rpc("commit"))
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        let held = SurrealStore::open(options).await.unwrap();
+        let mut a = file("a", 1);
+        let mut b = file("b", 1);
+        let edge = link(LinkKind::Blocks, "a-1", "b-1");
+        a.links.push((3, edge.clone()));
+        b.links.push((3, edge.clone()));
+        let now = Timestamp::now();
+        let in_flight = tokio::spawn(async move {
+            held.import(&ctx("mac:x", "a", 1, now), &a, &respond)
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gate.arrived() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first file reached commit");
+        let Written::Fresh(first) = direct
+            .import(&ctx("mac:x", "b", 2, now), &b, &respond)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(first.skipped_links.as_slice(), std::slice::from_ref(&edge));
+        assert_eq!(gate.forwarded(), 0);
+        gate.release(4);
+        let Written::Fresh(second) = in_flight.await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(gate.arrived(), 2, "first transaction retried");
+        assert_eq!(second.links, 1);
+        assert!(second.skipped_links.is_empty());
+        assert_eq!(
+            direct.links(edge.from(), NonZeroU32::MIN).await.unwrap(),
+            [edge]
+        );
+    });
+}

@@ -213,6 +213,11 @@ pub(crate) async fn apply(
         }
     }
     let mut plan = file.plan(&projects_in(tx).await?, &outside)?;
+    // Two files with a crossing link can each see the other project missing.
+    // Even an omitted edge must contend on the graph, so one retries and adds it.
+    if !plan.result.skipped_links.is_empty() {
+        write::bump_graph(tx).await?;
+    }
     create_projects(tx, file).await?;
     let mut history = History::default();
     history.tasks(tx, ctx, file, &plan.bump).await?;

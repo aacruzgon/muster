@@ -383,7 +383,7 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
 
 /// Bumps `counter:graph`, which every link change writes, so any two conflict and run one at
 /// a time (docs/concurrency.md, "Write skew"). Its first bump creates it.
-async fn bump_graph(tx: &Tx) -> Result<(), Fail> {
+pub(crate) async fn bump_graph(tx: &Tx) -> Result<(), Fail> {
     tx.run(Stmt::new("UPSERT counter:graph SET n += 1 RETURN NONE"))
         .await?;
     Ok(())

@@ -1579,6 +1579,9 @@ impl Store for MemStore {
                 .collect();
             let existing: Vec<_> = tx.st.projects.values().cloned().collect();
             let mut plan = file.plan(&existing, &outside)?;
+            if !plan.result.skipped_links.is_empty() {
+                tx.bump_graph()?;
+            }
             tx.importing = true;
             for (_, p) in &file.projects {
                 tx.st.projects.insert(
