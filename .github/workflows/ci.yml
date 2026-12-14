@@ -28,7 +28,8 @@
 # doctests run at once). It was 4 while the slice was 20 GiB and other projects' CI was busy;
 # raised on 2026-12-08, with the slice at 32 GiB and each runner at 14 GiB, once that CI had
 # finished (HOST-CI-BUDGET.md, "Muster's numbers"). line-tables-only debug info shrinks the
-# objects and the linkers' memory, while test backtraces still show file and line.
+# objects and the linkers' memory, while test backtraces still show file and line in the
+# workspace's crates; dependencies are built without debug info (Cargo.toml, #460).
 #
 # Every curl download retries (--retry 5 --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
 # The PC's network link drops now and then, and shortly after a drop the PC has no DNS server for

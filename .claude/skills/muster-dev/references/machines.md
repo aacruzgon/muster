@@ -13,9 +13,16 @@ An Apple-silicon MacBook with 18 GiB of memory.
   orchestrator merges and deploys from it); worker worktrees in
   `/Volumes/P7/worktrees/muster/<name>` on branch `agent/<name>`; each worker's share folder,
   for logs, data and bundles, `/Volumes/P7/worktrees/.agent-share/<name>/`.
-- **Builds** under `/Volumes/P7` go through a compiler cache. A Muster worktree's `target/`
-  reaches 90 to 100 GB; the orchestrator deletes a finished worktree's `target/` once its branch
-  is merged, never a running worker's.
+- **Builds** under `/Volumes/P7` go through a compiler cache, kache. The test builds of
+  `muster-store` and `musterd` make a `target/` of about 15 GB; it grows with every change of
+  toolchain, dependencies or profile, since cargo never removes what it superseded. So a new
+  worktree isn't seeded with a sibling's `target/` ([`.config/wt.toml`](../../../../.config/wt.toml)),
+  and the orchestrator deletes a finished worktree's `target/` once its branch is merged, never a
+  running worker's.
+- **`du` overstates** what a `target/` takes: kache restores files as APFS clones, and `du` counts
+  a clone in full in every worktree that has it. `df` says what is free.
+- **The toolchain** is the one `rust-toolchain.toml` pins only through rustup's `cargo`
+  (`~/.cargo/bin`). Homebrew's comes first on `PATH` when its `rust` formula is installed.
 - **Limits:** at most two heavy builds at once, through `mac-cargo-lock`
   ([checks](pull-requests.md#checks)).
 - **The CLI** talks to the PC's `musterd` (`~/.config/muster/config.toml`, machine `mac`).

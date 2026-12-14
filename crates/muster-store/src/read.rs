@@ -7,9 +7,11 @@
 //! events together. Every query that returns tasks, links or notes says `ORDER BY id`
 //! (docs/data-model.md, "A range scan has no order"), led by the keys that order the answer
 //! where the trait asks for another (`ready`'s priority and age, a note's or an event's place
-//! in its task's history). The one exception is a project's page of `tasks`
+//! in its task's history). There are two exceptions: a project's page of `tasks`
 //! ([`TASKS_IN_PROJECT`]), a paged read of the project's record range whose order the plan
-//! gives (docs/testing.md, "A project's page is read in key order").
+//! gives (docs/testing.md, "A project's page is read in key order"), and a page of `show`'s
+//! notes ([`NOTES_SIZED`], [`NOTES_IN_PAGE`]), whose order by place in the task's history is
+//! already total.
 //!
 //! Rows come back as JSON, through `serde_json::Value`'s own [`SurrealValue`] impl, with each
 //! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`). A task row goes
@@ -216,7 +218,9 @@ const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $i
 // Both queries run in one transaction, so they see the same entries. Each bound on `task_rev`
 // is written apart from its `OR`, so 4.0.1 reads the index's range from the cursor (and to the
 // page's last entry), and not every entry of the task through a filter, for every page again
-// (`history_page_tests`).
+// (`history_page_tests`). The notes' two don't end their order in `id`: `note_task` is
+// `UNIQUE` on `(task, task_rev, task_seq)`, so `id` never breaks a tie, and with it 4.0.1
+// sorts every note from the cursor for each page instead of reading the index in order.
 /// Whether a row comes after the cursor in its task's history.
 macro_rules! after_cursor {
     () => {
@@ -236,12 +240,12 @@ macro_rules! in_page {
 const NOTES_SIZED: &str = concat!(
     "SELECT id, task_rev, task_seq, string::len(body) AS size FROM note WHERE task = $id AND ",
     after_cursor!(),
-    " ORDER BY task_rev, task_seq, id LIMIT $page"
+    " ORDER BY task_rev, task_seq LIMIT $page"
 );
 const NOTES_IN_PAGE: &str = concat!(
     "SELECT * FROM note WHERE task = $id AND ",
     in_page!(),
-    " ORDER BY task_rev, task_seq, id"
+    " ORDER BY task_rev, task_seq"
 );
 /// [`HistoryEntry::text_len`] of an event row: `encoding::json::encode` writes the compact
 /// JSON that `text_len` counts.
