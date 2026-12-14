@@ -162,3 +162,58 @@ impl GraphWalk {
 
 /// Each direction of each kind can contribute at most this many rows to one hop.
 pub(crate) const HOP_ROWS: usize = MAX_LINKS + 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u32) -> TaskId {
+        format!("uwb-{n}").parse().unwrap()
+    }
+
+    fn blocks(from: u32, to: u32) -> Link {
+        Link::new(LinkKind::Blocks, id(from), id(to)).unwrap()
+    }
+
+    /// Walks two hops down from `uwb-1`, offering every link each hop, as `MemStore` does.
+    fn two_hops(links: &[Link]) -> Walked {
+        let mut walk = GraphWalk::new(&id(1));
+        for _ in 0..2 {
+            links.iter().for_each(|link| walk.visit(link));
+            if !walk.advance() {
+                break;
+            }
+        }
+        walk.finish()
+    }
+
+    #[test]
+    fn exactly_the_link_limit_is_whole_and_one_more_is_truncated() {
+        // 40 links leave the root; then 2008 leave the 40 tasks they reach.
+        let mut links: Vec<_> = (2..42).map(|n| blocks(1, n)).collect();
+        links.extend(
+            (2..42)
+                .flat_map(|from| (100..151).map(move |to| blocks(from, to)))
+                .take(MAX_LINKS - 40),
+        );
+        let whole = two_hops(&links);
+        assert_eq!(whole.links.len(), MAX_LINKS);
+        assert!(!whole.truncated);
+
+        links.push(blocks(41, 200));
+        let cut = two_hops(&links);
+        assert_eq!(cut.links, whole.links);
+        assert!(cut.truncated);
+    }
+
+    #[test]
+    fn a_link_between_two_tasks_already_in_fits_a_full_task_list() {
+        // The root and 511 tasks, then a link among them on the second hop.
+        let mut links: Vec<_> = (2..=512).map(|n| blocks(1, n)).collect();
+        links.push(blocks(2, 3));
+        let walked = two_hops(&links);
+        assert_eq!(walked.tasks.len(), MAX_TASKS);
+        assert_eq!(walked.links.len(), 512);
+        assert!(!walked.truncated);
+    }
+}

@@ -2024,6 +2024,55 @@ fn graph_flags_the_first_omitted_task_or_link() {
     });
 }
 
+/// A hop's statements are limited to 2049 rows, so each must be ordered before it is cut:
+/// otherwise the walk keeps whichever links the database gave first. The dense case above
+/// cuts the blocks that leave a task; these cut the blocks that arrive and the children.
+#[test]
+fn graph_keeps_the_first_links_by_id_when_a_statement_is_cut() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "a1").await;
+        project(&server, "epic").await;
+        let seed = "
+            CREATE type::record('project', 'a-b') SET name = 'a-b', next_number = 1000;
+            FOR $n IN 1..1101 {
+                CREATE type::record('task', ['a-b', $n]) SET project = type::record('project', 'a-b'), title = 'task';
+                CREATE type::record('task', ['a1', $n]) SET project = project:a1, title = 'task';
+            };
+            FOR $n IN 1..2102 {
+                CREATE type::record('task', ['epic', $n]) SET project = project:epic, title = 'task';
+            };
+            LET $root = type::record('task', ['epic', 1]);
+            LET $blocked = type::record('task', ['epic', 2]);
+            FOR $n IN 1..1101 {
+                RELATE (type::record('task', ['a-b', $n]))->blocks->$blocked;
+                RELATE (type::record('task', ['a1', $n]))->blocks->$blocked;
+            };
+            FOR $n IN 3..2102 {
+                RELATE $root->parent_of->(type::record('task', ['epic', $n]));
+            };
+        ";
+        server.sql(seed).await.unwrap();
+
+        // `-` sorts before `1`, so every kept blocker is in `a-b`, in number order.
+        let up = store.graph(&tid("epic-2"), limit(1)).await.unwrap();
+        let first: Vec<_> = (1..=511)
+            .map(|n| link(LinkKind::Blocks, &format!("a-b-{n}"), "epic-2"))
+            .collect();
+        assert_eq!(up.links, first);
+        assert!(up.truncated);
+
+        let down = store.graph(&tid("epic-1"), limit(1)).await.unwrap();
+        let first: Vec<_> = (3..=513)
+            .map(|n| link(LinkKind::ParentOf, "epic-1", &format!("epic-{n}")))
+            .collect();
+        assert_eq!(down.links, first);
+        assert!(down.truncated);
+    });
+}
+
 #[test]
 fn links_reach_depth_hops_around_a_task_in_both_directions() {
     run(|| async {
