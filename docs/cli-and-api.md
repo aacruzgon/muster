@@ -208,7 +208,7 @@ Every command takes `--json` and prints one JSON document on stdout; errors go t
 
 ### Exit codes and sysexits.h
 
-POSIX says little more than that 0 is success and non-zero is failure, and shells use 126, 127 and above 128 themselves. BSD's `sysexits.h` (64 to 78) is the nearest convention, but it isn't a standard. Muster keeps its own 0 to 9: they are the contract agents parse (golden files in `tests/golden/errors/`), and some have no `sysexits.h` equivalent. The table is for reference only. Neither `muster` nor `musterd admin` has an exit code from 64 to 78 (`muster run` [passes on its command's status](#muster-run), whatever it is). The server does in one case: `musterd` exits 78 (`EX_CONFIG`) when a schema or a sign-in [stops it from starting](operations.md#services-on-the-pc).
+POSIX specifies 0 for success and non-zero for failure, and requires the shell to report 126 for a command it finds but cannot execute, 127 for a command it cannot find, and a status greater than 128 for a command terminated by a signal. BSD's `sysexits.h` (64 to 78) is the nearest convention, but it isn't a standard. Muster keeps its own 0 to 9: they are the contract agents parse (golden files in `tests/golden/errors/`), and some have no `sysexits.h` equivalent. The table is for reference only. Neither `muster` nor `musterd admin` has an exit code from 64 to 78 (`muster run` [passes on its command's status](#muster-run), whatever it is). The server does in one case: `musterd` exits 78 (`EX_CONFIG`) when a schema or a sign-in [stops it from starting](operations.md#services-on-the-pc).
 
 | Muster | Meaning | Nearest `sysexits.h` | Note |
 | --- | --- | --- | --- |
