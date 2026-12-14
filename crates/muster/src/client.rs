@@ -61,10 +61,11 @@ const COMPRESS_OVER: usize = 1024;
 const ZSTD: &str = "zstd";
 
 /// The largest answer once decompressed: what ureq reads of one at most. For a streamed
-/// answer, the largest line. The largest answer `musterd` means to send is a task with a page
-/// of its notes and one of its events, each of which ends with the entry that takes it to
-/// 4 MiB or past it, so under 8 MiB of text, and twice that for an event that holds a body
-/// before and after an edit.
+/// answer, the largest line. The largest answer this CLI asks `musterd` for is a task with one
+/// page of its notes or of its events ([`Client::task_detail`]). A page ends with the entry
+/// that takes it to 4 Mi characters or past it, so it holds up to 16 MiB in four-byte text,
+/// and its last entry is a note of at most one request body (4 MiB) or an event that holds a
+/// body before and after an edit (8 MiB).
 const MAX_ANSWER: u64 = 32 * 1024 * 1024;
 
 /// How long a streamed answer's body may take once its headers have arrived: the server's
@@ -279,14 +280,19 @@ impl Client {
         events: bool,
     ) -> Result<TaskDetail, ClientError> {
         let path = format!("/tasks/{id}");
-        let mut query = Vec::new();
-        if events {
-            query.push(("events", "true"));
+        // One list an answer, so it holds one page and stays under `MAX_ANSWER`: the server
+        // cuts a page by characters, and text of three or four bytes each is that much larger.
+        let first: &[_] = match (notes, events) {
+            (true, _) => &[("notes", "true")],
+            (false, true) => &[("events", "true")],
+            (false, false) => &[],
+        };
+        let mut detail: TaskDetail = self.read(&path, first)?;
+        if notes && events {
+            let page: TaskDetail = self.read(&path, &[("events", "true")])?;
+            detail.events = page.events;
+            detail.events_next = page.events_next;
         }
-        if notes {
-            query.push(("notes", "true"));
-        }
-        let mut detail: TaskDetail = self.read(&path, &query)?;
         while let Some(after) = detail.notes_next.take() {
             let query = [("notes", "true"), ("notes_after", after.as_str())];
             let page: TaskDetail = self.read(&path, &query)?;

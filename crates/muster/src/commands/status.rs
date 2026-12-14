@@ -38,7 +38,7 @@ mod tests {
         let rig = Rig::new();
         let s: ServerStatus = rig.run(&["--json", "status"]).json();
         assert_eq!(s.api_version, 1);
-        assert_eq!(s.min_cli_version, "0.1.0");
+        assert_eq!(s.min_cli_version, "0.2.0");
         let out = rig.run(&["status"]);
         let out = out.out();
         assert!(out.contains("API v1"), "{out}");

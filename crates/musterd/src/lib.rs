@@ -88,8 +88,10 @@ use crate::config::{BindAddressError, Config, check_bind_address};
 use crate::error::{ApiError, ApiResult};
 
 /// The oldest `muster` CLI this server supports, sent as `Muster-Min-CLI-Version` on every
-/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API").
-pub const MIN_CLI_VERSION: &str = "0.1.0";
+/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API"). 0.2.0 is the first
+/// that follows `show`'s cursors: an older one would take the first page of a task's notes or
+/// events for all of them (GitHub #463).
+pub const MIN_CLI_VERSION: &str = "0.2.0";
 
 /// How long `/readyz` waits for the database before it fails (docs/operations.md).
 pub const READYZ_TIMEOUT: Duration = Duration::from_millis(500);
