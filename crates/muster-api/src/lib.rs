@@ -22,11 +22,11 @@ pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     AgentList, AgentsParams, CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport,
-    EventPage, EventsParams, ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage,
-    InboxParams, InboxPosition, ListParams, MAX_HISTORY, MAX_TASKS, NoticeBatch, ProjectList,
-    PushView, ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus,
-    ShowParams, StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded, TaskList,
-    UnsubscribeParams, check_task_limit,
+    EventPage, EventsParams, ExportLine, Graph, GraphParams, GraphTask, ImportParams, ImportReport,
+    InboxPage, InboxParams, InboxPosition, ListParams, MAX_HISTORY, MAX_TASKS, NoticeBatch,
+    ProjectList, PushView, ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults,
+    ServerStatus, ShowParams, StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded,
+    TaskList, UnsubscribeParams, check_task_limit,
 };
 pub use view::{
     ActorView, AgentView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView,
@@ -126,6 +126,7 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     SearchHitView,
     TaskDetail,
     Graph,
+    GraphTask,
     EventPage,
     StreamItem,
     ClaimResponse,
