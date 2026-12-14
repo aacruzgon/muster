@@ -18,9 +18,10 @@ use crate::error::{ApiError, ApiResult};
 const MAX_TASKS: usize = 10_000;
 /// An import is one commit, which the notifier and the search keeper each read back from the
 /// change feed as one change set and hold. At 59,800 events `musterd` (`MemoryMax=368M`) peaked
-/// at 961 to 1,404 MiB with swap and their reads timed out; at 30,000 it peaked at 312 MiB with
-/// no timeouts. A task and a note write one event each, a link two. The cap goes back up once
-/// #497 lands and is measured.
+/// at 961 to 1,404 MiB with swap and their reads timed out. At 30,000 no read timed out, but
+/// `musterd` peaked at 312 MiB and, in the same run, at 553 MiB after a restart: above the
+/// limit, so in swap. A task and a note write one event each, a link two. The cap goes back up
+/// once #497 lands and is measured.
 const MAX_EVENTS: usize = 30_000;
 
 pub(super) async fn import<S: Store + 'static>(
