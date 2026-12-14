@@ -30,7 +30,8 @@ const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
 /// How much task text (`Task::text_len`, in characters) one page of `list`, `ready` or
 /// `search` holds: the page ends with the task that takes it to 4 MiB or past it, so it is
-/// shorter than its limit when its tasks are large, and holds one task however large.
+/// shorter than its limit when its tasks are large, and holds one task however large. A page
+/// of `show`'s notes, and one of its events, is cut the same way by its own text.
 /// Counted by count alone, 8 clients reading pages of 25 tasks with 1 MiB bodies took
 /// `musterd` to its 368M limit (GitHub #393).
 pub(crate) const PAGE_BYTES: NonZeroU64 = NonZeroU64::new(4 << 20).unwrap();
