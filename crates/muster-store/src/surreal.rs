@@ -36,7 +36,7 @@ pub mod migrate;
 
 use core::fmt;
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,9 +59,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
-    ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
-    TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed, lifecycle,
-    machine, meta, notice, read, request, write,
+    ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPage,
+    TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed,
+    lifecycle, machine, meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1843,7 +1843,16 @@ impl Store for SurrealStore {
     }
 
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
-        crate::telemetry::observe("ready", read::ready(self, query, now)).await
+        crate::telemetry::observe("ready", read::ready(self, query, now, None)).await
+    }
+
+    async fn ready_within(
+        &self,
+        query: &ReadyQuery,
+        now: Timestamp,
+        bytes: NonZeroU64,
+    ) -> StoreResult<Vec<Task>> {
+        crate::telemetry::observe("ready", read::ready(self, query, now, Some(bytes))).await
     }
 
     async fn task(&self, id: &TaskId) -> StoreResult<Task> {
@@ -1852,6 +1861,14 @@ impl Store for SurrealStore {
 
     async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         crate::telemetry::observe("tasks", read::tasks(self, filter)).await
+    }
+
+    async fn task_page(&self, filter: &TaskFilter, bytes: NonZeroU64) -> StoreResult<TaskPage> {
+        crate::telemetry::observe("tasks", read::task_page(self, filter, bytes)).await
+    }
+
+    async fn text_lens(&self, ids: &[TaskId]) -> StoreResult<Vec<u64>> {
+        crate::telemetry::observe("text_lens", read::text_lens(self, ids)).await
     }
 
     async fn search(

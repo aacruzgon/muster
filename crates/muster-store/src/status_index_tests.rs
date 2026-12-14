@@ -85,24 +85,32 @@ const CLOSE_OLD_TASKS: &str = "
     };
 ";
 
-const READY_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const READY_WITH_IN: &str = concat!(
+    "SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 const CANDIDATES_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 // The everywhere queries before GitHub #102: every live task of every project, sorted.
-const READY_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const READY_EVERYWHERE_WITH_IN: &str = concat!(
+    "SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 const CANDIDATES_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status IN ['open', 'in_progress'] \
@@ -180,7 +188,9 @@ fn candidate_page(
 }
 
 /// What `tasks` reads across projects: every status in one query, then one query per status.
-fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
+/// The cases of the `tasks` queries across projects, in the projection `rows`: both read the
+/// same rows by the same plan.
+fn everywhere_cases(labels: &[String], all: usize, rows: Rows) -> Vec<Case> {
     let bind = |stmt: Stmt| {
         stmt.bind(LABELS, labels.to_vec())
             .bind(CLAIMED_BY, Option::<String>::None)
@@ -189,7 +199,7 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
     };
     let mut cases = vec![Case {
         name: "tasks everywhere",
-        stmt: bind(everywhere_stmts(&[]).remove(0)),
+        stmt: bind(everywhere_stmts(&[], rows).remove(0)),
         rows: all * 2,
         index_accesses: &[],
     }];
@@ -218,7 +228,7 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
             .count();
         cases.push(Case {
             name: "tasks everywhere with a status",
-            stmt: bind(everywhere_stmts(&[status.to_owned()]).remove(0)),
+            stmt: bind(everywhere_stmts(&[status.to_owned()], rows).remove(0)),
             rows: per_project * 2,
             index_accesses: access,
         });
@@ -226,7 +236,7 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
         // has at least three tasks of each status left, with `x` or without it.
         cases.push(Case {
             name: "tasks everywhere with a status, a cursor and a limit",
-            stmt: everywhere_stmts(&[status.to_owned()])
+            stmt: everywhere_stmts(&[status.to_owned()], rows)
                 .remove(0)
                 .bind(LABELS, labels.to_vec())
                 .bind(CLAIMED_BY, Option::<String>::None)
@@ -281,17 +291,21 @@ fn cases() -> Vec<Case> {
             ),
         ] {
             // A record range, no index: `tasks_in_project_is_a_paged_range_scan` checks its plan.
-            cases.push(Case {
-                name: "tasks in project",
-                stmt: in_project_stmt(&key("first"), 0, &statuses)
-                    .bind(LABELS, labels.clone())
-                    .bind(CLAIMED_BY, Option::<String>::None)
-                    .bind(PAGE, i64::from(u32::MAX)),
-                rows: count,
-                index_accesses: &[],
-            });
+            for rows in [Rows::Whole, Rows::Sized] {
+                cases.push(Case {
+                    name: "tasks in project",
+                    stmt: in_project_stmt(&key("first"), 0, &statuses, rows)
+                        .bind(LABELS, labels.clone())
+                        .bind(CLAIMED_BY, Option::<String>::None)
+                        .bind(PAGE, i64::from(u32::MAX)),
+                    rows: count,
+                    index_accesses: &[],
+                });
+            }
         }
-        cases.extend(everywhere_cases(&labels, all));
+        for rows in [Rows::Whole, Rows::Sized] {
+            cases.extend(everywhere_cases(&labels, all, rows));
+        }
     }
     cases.extend([
         Case {
@@ -829,13 +843,16 @@ fn tasks_in_project_is_a_paged_range_scan() {
                 for labels in [&[][..], &["x"]] {
                     let labels: Vec<String> = labels.iter().map(ToString::to_string).collect();
                     for claimed_by in [None, Some("mac:worker")] {
-                        for page in [3_i64, i64::from(u32::MAX)] {
-                            let stmt = in_project_stmt(&project, from, &statuses)
+                        for (page, rows) in [3_i64, i64::from(u32::MAX)]
+                            .into_iter()
+                            .flat_map(|page| [(page, Rows::Whole), (page, Rows::Sized)])
+                        {
+                            let stmt = in_project_stmt(&project, from, &statuses, rows)
                                 .bind(LABELS, labels.clone())
                                 .bind(CLAIMED_BY, claimed_by.map(ToOwned::to_owned))
                                 .bind(PAGE, page);
                             let context = format!(
-                                "from {from}, {statuses:?}, {labels:?}, {claimed_by:?}, {page}"
+                                "from {from}, {statuses:?}, {labels:?}, {claimed_by:?}, {page}, {rows:?}"
                             );
                             let plan = conn.explain(stmt.clone()).await;
                             paged_range_scan(&plan, &range)
@@ -894,4 +911,21 @@ fn tasks_in_project_is_a_paged_range_scan() {
             );
         }
     });
+}
+
+/// Each `SIZED_` query is its whole-row twin but for the projection, so `task_page` chooses its
+/// page from the rows `tasks` would read (GitHub #393).
+#[test]
+fn sized_queries_are_twins() {
+    let whole = "SELECT *, record::id(id) AS key ";
+    let sized = concat!("SELECT record::id(id) AS key, ", text_len!(), " AS size ");
+    for (rows, sizes) in [
+        (TASKS_IN_PROJECT, SIZED_IN_PROJECT),
+        (TASKS_EVERYWHERE, SIZED_EVERYWHERE),
+        (TASKS_EVERYWHERE_WITH_STATUS, SIZED_EVERYWHERE_WITH_STATUS),
+        (TASKS_BY_ID, SIZED_BY_ID),
+    ] {
+        let rest = rows.strip_prefix(whole).expect(rows);
+        assert_eq!(sizes.strip_prefix(sized), Some(rest), "{sizes}");
+    }
 }

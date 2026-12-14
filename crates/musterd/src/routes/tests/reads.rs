@@ -889,3 +889,34 @@ async fn a_report_with_a_figure_that_cant_be_one_or_an_unknown_field_is_refused(
     let list = app.get("/machines").await.json();
     assert_eq!(list["machines"], json!([]));
 }
+
+/// Pages are cut by their tasks' text as well as by a count (GitHub #393): four tasks of
+/// 1.5 MiB make a page of three (the third takes it past 4 MiB), with `next`, then one; `ready`
+/// and `search` list the same three of their limit of 20.
+#[tokio::test]
+async fn large_tasks_make_shorter_pages() {
+    let app = App::new();
+    app.project().await;
+    let body = "relay ".repeat(1536 * 1024 / 6);
+    for n in 1..=4 {
+        app.post(
+            "/tasks",
+            &json!({"project": "uwb", "title": format!("big {n}"), "body": body}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let first = app.get("/tasks").await.json();
+    assert_eq!(ids(&first), ["uwb-1", "uwb-2", "uwb-3"]);
+    assert_eq!(first["next"], "uwb-3");
+    let rest = app.get("/tasks?after=uwb-3").await.json();
+    assert_eq!(ids(&rest), ["uwb-4"]);
+    assert_eq!(rest.get("next"), None);
+    // A limit under the cut is still the limit, with `next`.
+    let two = app.get("/tasks?limit=2").await.json();
+    assert_eq!(ids(&two), ["uwb-1", "uwb-2"]);
+    assert_eq!(two["next"], "uwb-2");
+    assert_eq!(ids(&app.get("/ready").await.json()).len(), 3);
+    let hits = app.get("/search?q=relay&project=uwb").await.json();
+    assert_eq!(hits["hits"].as_array().unwrap().len(), 3);
+}

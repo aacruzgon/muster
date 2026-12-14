@@ -25,7 +25,7 @@
 //! (statuses other than `open` and `in_progress`, epics, tasks missing a label, tasks deferred
 //! past `now`).
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
@@ -40,12 +40,8 @@ use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     DatabaseStatus, Missing, ReadyQuery, SchemaVersion, StoreError, StoreResult, TaskFilter,
-    TaskSnapshot,
+    TaskPage, TaskSnapshot,
 };
-
-#[cfg(test)]
-#[path = "status_index_tests.rs"]
-mod status_index_tests;
 
 const ID: Param = Param::new("id");
 const IDS: Param = Param::new("ids");
@@ -67,6 +63,17 @@ const NOW: Param = Param::new("now");
 /// fills the limit, so a project with plenty ready reads one page.
 const READY_PAGE: i64 = 200;
 
+/// [`Task::text_len`] of a task row, in SurrealQL: `string::len` counts characters, as
+/// `text_len` does. `labels` is a set, which `array::join` takes only as an array. A macro, so
+/// that `concat!` splices it into the queries' literals.
+macro_rules! text_len {
+    () => {
+        "string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
+        + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
+        + string::len(blocked.reason ?? '') + string::len(report ?? '')"
+    };
+}
+
 // The queries. A task's id is projected to its key, `['uwb', 17]`, as `key`; the other fields
 // come as stored (`SELECT *`).
 const TASK: &str = "SELECT *, record::id(id) AS key FROM $id";
@@ -85,14 +92,36 @@ const EXISTS: &str = "SELECT VALUE id FROM $id";
 // filter sets no limit. `tasks` still sorts the rows it gets by id.
 // `tasks_in_project_is_a_paged_range_scan` (`status_index_tests.rs`) fails if the plan gains a
 // `Sort` or loses the range or the `Limit`.
+//
+// Each of the three `tasks` queries has a twin, `SIZED_`, with the same `FROM`, `WHERE`,
+// order and `LIMIT` and only the key and the task's size projected, which `task_page` reads
+// first to choose its page before it reads the page's rows whole (`TASKS_BY_ID`), so a page
+// of large tasks is never read past its byte budget (GitHub #393). `sized_queries_are_twins`
+// keeps each the same query as its twin but for the projection.
 const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key \
     FROM task:[$project_key, $from_number]>..[$project_key, ..] \
     WHERE (array::len($statuses) = 0 OR status IN $statuses) \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
     LIMIT $page";
+const SIZED_IN_PROJECT: &str = concat!(
+    "SELECT record::id(id) AS key, ",
+    text_len!(),
+    " AS size \
+    FROM task:[$project_key, $from_number]>..[$project_key, ..] \
+    WHERE (array::len($statuses) = 0 OR status IN $statuses) \
+    AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
+    LIMIT $page"
+);
 const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
     AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
+const SIZED_EVERYWHERE: &str = concat!(
+    "SELECT record::id(id) AS key, ",
+    text_len!(),
+    " AS size FROM task \
+    WHERE labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page"
+);
 // One status of `TASKS_EVERYWHERE`. SurrealDB 4.0.1 seeks `task_status_first` only for a plain
 // `status = $status` conjunct, never for the OR-with-parameter `array::len($statuses) = 0 OR
 // status IN $statuses`, which is a table scan (GitHub #237), so `tasks` runs this once per
@@ -101,19 +130,42 @@ const TASKS_EVERYWHERE_WITH_STATUS: &str = "SELECT *, record::id(id) AS key FROM
     WHERE status = $status \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
     AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
+const SIZED_EVERYWHERE_WITH_STATUS: &str = concat!(
+    "SELECT record::id(id) AS key, ",
+    text_len!(),
+    " AS size FROM task \
+    WHERE status = $status \
+    AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page"
+);
+// The tasks of `$ids`, in that order; an id with no record gives no row.
+const TASKS_BY_ID: &str = "SELECT *, record::id(id) AS key FROM $ids";
+// The sizes of the tasks of `$ids`, in that order.
+const SIZED_BY_ID: &str = concat!(
+    "SELECT record::id(id) AS key, ",
+    text_len!(),
+    " AS size FROM $ids"
+);
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
 // carries only tasks it could hand out.
 // `<-blocks<-task` is the tasks that block it, `<-parent_of<-task` its parent.
+// A candidate comes without its large fields (`OMIT`), with its size in their place, and only
+// the tasks `ready` lists are read whole (`TASKS_BY_ID`): a page of 200 candidates with large
+// bodies cost `musterd` 200 bodies (GitHub #393).
 // SurrealDB 4.0.1 seeks both columns of `task_status` only with grouped equality pairs
 // (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
-const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
+const READY_IN_PROJECT: &str = concat!(
+    "SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 // Across every project, each live status is read on its own, the first `$upto` of it in
 // `ready`'s order, and the two are merged and cut to the page. `task_status_first` holds a
 // status's tasks by priority, then `created_at`, then id (migration 0008), so SurrealDB 4.0.1
@@ -131,15 +183,23 @@ const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
 // The graph fields are the outer `SELECT`'s, which 4.0.1 projects above its `LIMIT`, so they are
 // read for the page's rows only. Inside the status pages they were read for every one of the
 // `$upto` rows of each status, so a page further in cost more (GitHub #345).
-const READY_EVERYWHERE: &str = "SELECT *, id<-blocks<-task.status AS blocker_statuses, \
-    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
+const READY_EVERYWHERE: &str = concat!(
+    "SELECT *, id<-blocks<-task.status AS blocker_statuses, \
+    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size \
+    OMIT body, report, acceptance, files \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
+    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size \
+    OMIT body, report, acceptance, files \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $upto) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 // A note's place is its `note_added` event's, so notes come back in commit order.
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
 const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $id \
@@ -310,16 +370,17 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
     Task::try_from(record).map_err(BadTask::Invariant)
 }
 
-/// A task and what `ready` needs to judge it.
+/// A task and what `ready` needs to judge it. The task comes without its large fields
+/// ([`READY_IN_PROJECT`]'s `OMIT`), so it is never handed out: `size` is what they held.
 struct Candidate {
     task: Task,
+    size: u64,
     blocker_statuses: Vec<Status>,
     parent_defer_until: Option<Timestamp>,
 }
 
-/// A row of `ready`'s query: a task row with `blocker_statuses` (the statuses of the tasks
-/// that block it) and `parent_defer` (its parent's deferral; at most one parent, so at most
-/// one entry) beside its fields.
+/// Splits a candidate row into the task and the facts read beside it. The fields the query
+/// leaves out are put back empty, for the decode; the task is read whole if it is listed.
 fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
     let serde_json::Value::Object(mut fields) = row else {
         return Err(BadRecord::NotObject.into());
@@ -333,91 +394,116 @@ fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
         serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
     let parent_defer: Vec<Option<Timestamp>> =
         serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
+    let size: u64 = serde_json::from_value(fields.remove("size").unwrap_or_default())
+        .map_err(BadRecord::Fields)?;
+    fields.insert("body".to_owned(), serde_json::Value::String(String::new()));
+    for omitted in ["acceptance", "files"] {
+        fields.insert(omitted.to_owned(), serde_json::Value::Array(Vec::new()));
+    }
     Ok(Candidate {
         task: stored_task(serde_json::Value::Object(fields))?,
+        size,
         blocker_statuses,
         parent_defer_until: parent_defer.into_iter().flatten().next(),
     })
 }
 
-/// [`crate::Store::ready`]: the tasks `muster_core::assess` calls ready at `now`, by priority,
-/// then age, then id, at most `limit`. Candidates are read a page at a time, in that order,
-/// until the limit is full, all inside one snapshot.
+/// [`crate::Store::ready`] and [`crate::Store::ready_within`]: the tasks `muster_core::assess`
+/// calls ready at `now`, by priority, then age, then id, at most `limit`, and with `bytes`
+/// cut by their text as well ([`crate::within_bytes`]). Candidates are read a page at a time,
+/// in that order and without their large fields, until the list is full; then the listed
+/// tasks are read whole. All of it is one snapshot.
 pub(crate) async fn ready(
     store: &SurrealStore,
     query: &ReadyQuery,
     now: Timestamp,
+    bytes: Option<NonZeroU64>,
 ) -> StoreResult<Vec<Task>> {
     let labels: Vec<String> = query.labels.iter().cloned().collect();
     let labels = &labels;
     let project = query.project.as_ref();
     let limit = usize::try_from(query.limit.get()).unwrap_or(usize::MAX);
+    let bytes = bytes.map_or(u64::MAX, NonZeroU64::get);
     store
         .read(|tx| async move {
             let result = async {
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let at = to_datetime(now)?;
-                let mut found = Vec::new();
-                let mut start = 0_i64;
-                loop {
-                    let stmt = match project {
-                        Some(project) => {
-                            Stmt::new(READY_IN_PROJECT).bind(PROJECT, project_record(project))
-                        }
-                        None => Stmt::new(READY_EVERYWHERE).bind(UPTO, start + READY_PAGE),
-                    }
-                    .bind(LABELS, labels.clone())
-                    .bind(NOW, at)
-                    .bind(PAGE, READY_PAGE)
-                    .bind(START, start);
-                    let mut res = tx.run(stmt).await?;
-                    let page = rows(&mut res, 0)?;
-                    let full = i64::try_from(page.len()).is_ok_and(|n| n >= READY_PAGE);
-                    for row in page {
-                        let key = row["key"].to_string();
-                        // A record that breaks an invariant, or doesn't decode, is never
-                        // handed out (`NotReady::Inconsistent`): it is logged, and the rest
-                        // of the list stands, so one bad record can't hide all the work.
-                        let c = match candidate(row) {
-                            Ok(c) => c,
-                            Err(BadTask::Invariant(violation)) => {
-                                tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
-                                continue;
-                            }
-                            Err(BadTask::Decode(bad)) => {
-                                let error: &dyn core::error::Error = &bad;
-                                tracing::error!(%key, error, "a task record doesn't decode; not ready");
-                                continue;
-                            }
-                        };
-                        let facts = ReadinessFacts {
-                            status: c.task.status(),
-                            kind: c.task.kind,
-                            claim: c.task.claim(),
-                            blocker_statuses: &c.blocker_statuses,
-                            defer_until: c.task.defer_until,
-                            parent_defer_until: c.parent_defer_until,
-                            now,
-                        };
-                        if matches!(assess(&facts), Readiness::Ready(_)) {
-                            found.push(c.task);
-                            if found.len() >= limit {
-                                return Ok(found);
-                            }
-                        }
-                    }
-                    if !full {
-                        return Ok(found);
-                    }
-                    start += READY_PAGE;
-                }
+                let found = ready_ids(&tx, project, labels, now, limit, bytes).await?;
+                tasks_by_id(&tx, &found).await
             }
             .await;
             (tx, result)
         })
         .await
+}
+
+/// The ids of the tasks `ready` lists, in its order: candidates are judged until `limit` are
+/// ready or their sizes reach `bytes`.
+async fn ready_ids(
+    tx: &Tx,
+    project: Option<&ProjectKey>,
+    labels: &[String],
+    now: Timestamp,
+    limit: usize,
+    bytes: u64,
+) -> Result<Vec<TaskId>, Fail> {
+    let at = to_datetime(now)?;
+    let mut found = Vec::new();
+    let mut total = 0_u64;
+    let mut start = 0_i64;
+    loop {
+        let stmt = match project {
+            Some(project) => Stmt::new(READY_IN_PROJECT).bind(PROJECT, project_record(project)),
+            None => Stmt::new(READY_EVERYWHERE).bind(UPTO, start + READY_PAGE),
+        }
+        .bind(LABELS, labels.to_vec())
+        .bind(NOW, at)
+        .bind(PAGE, READY_PAGE)
+        .bind(START, start);
+        let mut res = tx.run(stmt).await?;
+        let page = rows(&mut res, 0)?;
+        let full = i64::try_from(page.len()).is_ok_and(|n| n >= READY_PAGE);
+        for row in page {
+            let key = row["key"].to_string();
+            // A record that breaks an invariant, or doesn't decode, is never
+            // handed out (`NotReady::Inconsistent`): it is logged, and the rest
+            // of the list stands, so one bad record can't hide all the work.
+            let c = match candidate(row) {
+                Ok(c) => c,
+                Err(BadTask::Invariant(violation)) => {
+                    tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
+                    continue;
+                }
+                Err(BadTask::Decode(bad)) => {
+                    let error: &dyn core::error::Error = &bad;
+                    tracing::error!(%key, error, "a task record doesn't decode; not ready");
+                    continue;
+                }
+            };
+            let facts = ReadinessFacts {
+                status: c.task.status(),
+                kind: c.task.kind,
+                claim: c.task.claim(),
+                blocker_statuses: &c.blocker_statuses,
+                defer_until: c.task.defer_until,
+                parent_defer_until: c.parent_defer_until,
+                now,
+            };
+            if matches!(assess(&facts), Readiness::Ready(_)) {
+                found.push(c.task.id);
+                total = total.saturating_add(c.size);
+                if found.len() >= limit || total >= bytes {
+                    return Ok(found);
+                }
+            }
+        }
+        if !full {
+            return Ok(found);
+        }
+        start += READY_PAGE;
+    }
 }
 
 /// [`crate::Store::task`].
@@ -438,16 +524,94 @@ pub(crate) async fn task(store: &SurrealStore, id: &TaskId) -> StoreResult<Task>
         .await
 }
 
+/// The tasks of `ids`, read whole, in that order. They were found in the same snapshot, so
+/// one missing is [`Missing::Task`] as for [`task`].
+async fn tasks_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Task>, Fail> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records: Vec<RecordId> = ids.iter().map(task_record).collect();
+    let mut res = tx.run(Stmt::new(TASKS_BY_ID).bind(IDS, records)).await?;
+    let mut read = std::collections::BTreeMap::new();
+    for row in rows(&mut res, 0)? {
+        let task = stored_task(row).map_err(Fail::from)?;
+        read.insert(task.id.clone(), task);
+    }
+    ids.iter()
+        .map(|id| {
+            read.remove(id)
+                .ok_or_else(|| not_found(Missing::Task(id.clone())))
+        })
+        .collect()
+}
+
+/// A task row's key and its size ([`SIZED_IN_PROJECT`] and the other `SIZED_` queries).
+#[derive(Debug, Deserialize)]
+struct SizedRow {
+    key: (String, u32),
+    size: u64,
+}
+
+impl SizedRow {
+    fn id(self) -> Result<(TaskId, u64), Fail> {
+        Ok((task_id(self.key)?, self.size))
+    }
+}
+
+/// [`crate::Store::text_lens`]: one query of the tasks' sizes, in the order of `ids`.
+pub(crate) async fn text_lens(store: &SurrealStore, ids: &[TaskId]) -> StoreResult<Vec<u64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records: Vec<RecordId> = ids.iter().map(task_record).collect();
+    let records = &records;
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(SIZED_BY_ID).bind(IDS, records.clone()))
+                    .await?;
+                let mut sizes = std::collections::BTreeMap::new();
+                for row in rows(&mut res, 0)? {
+                    let (id, size) = decode::<SizedRow>(row)?.id()?;
+                    sizes.insert(id, size);
+                }
+                ids.iter()
+                    .map(|id| {
+                        sizes
+                            .get(id)
+                            .copied()
+                            .ok_or_else(|| not_found(Missing::Task(id.clone())))
+                    })
+                    .collect()
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// Which projection a page's queries read: whole rows, or keys and sizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    Whole,
+    Sized,
+}
+
 /// The queries that read tasks across projects: one per status given (each seeks
 /// `task_status_first`), or the one that reads every status. The index test explains exactly
 /// these, so `tasks` cannot go back to the table scan unseen.
-fn everywhere_stmts(statuses: &[String]) -> Vec<Stmt> {
+fn everywhere_stmts(statuses: &[String], rows: Rows) -> Vec<Stmt> {
+    let (all, one) = match rows {
+        Rows::Whole => (TASKS_EVERYWHERE, TASKS_EVERYWHERE_WITH_STATUS),
+        Rows::Sized => (SIZED_EVERYWHERE, SIZED_EVERYWHERE_WITH_STATUS),
+    };
     if statuses.is_empty() {
-        return vec![Stmt::new(TASKS_EVERYWHERE)];
+        return vec![Stmt::new(all)];
     }
     statuses
         .iter()
-        .map(|status| Stmt::new(TASKS_EVERYWHERE_WITH_STATUS).bind(STATUS, status.clone()))
+        .map(|status| Stmt::new(one).bind(STATUS, status.clone()))
         .collect()
 }
 
@@ -465,63 +629,112 @@ fn range_start(project: &ProjectKey, cursor: Option<&TaskId>) -> Option<i64> {
 
 /// The page of `project` after number `from` ([`TASKS_IN_PROJECT`]), with the statuses bound;
 /// the labels, the claimer and the page size are bound by the caller.
-fn in_project_stmt(project: &ProjectKey, from: i64, statuses: &[String]) -> Stmt {
-    Stmt::new(TASKS_IN_PROJECT)
+fn in_project_stmt(project: &ProjectKey, from: i64, statuses: &[String], rows: Rows) -> Stmt {
+    let sql = match rows {
+        Rows::Whole => TASKS_IN_PROJECT,
+        Rows::Sized => SIZED_IN_PROJECT,
+    };
+    Stmt::new(sql)
         .bind(PROJECT_KEY, project.as_str().to_owned())
         .bind(FROM_NUMBER, from)
         .bind(STATUSES, statuses.to_vec())
 }
 
-/// [`crate::Store::tasks`]: the tasks a filter keeps, in id order.
-pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
+/// The rows a filter keeps, `rows` of them, at most `page` in id order: every query
+/// [`page_stmts`] gives, merged by id. (A task has one status, so no id repeats.)
+async fn page_rows(
+    tx: &Tx,
+    filter: &TaskFilter,
+    rows_of: Rows,
+    page: i64,
+) -> Result<Vec<serde_json::Value>, Fail> {
     let statuses: Vec<String> = filter.statuses.iter().map(ToString::to_string).collect();
     let labels: Vec<String> = filter.labels.iter().cloned().collect();
     let claimed_by: Option<String> = filter.claimed_by.as_ref().map(ToString::to_string);
-    let (statuses, labels, claimed_by) = (&statuses, &labels, &claimed_by);
     let after: Option<RecordId> = filter.after.as_ref().map(task_record);
-    let after = &after;
+    let stmts: Vec<Stmt> = match filter.project.as_ref() {
+        Some(project) => {
+            known_project(tx, project).await?;
+            range_start(project, filter.after.as_ref())
+                .map(|from| in_project_stmt(project, from, &statuses, rows_of))
+                .into_iter()
+                .collect()
+        }
+        None => everywhere_stmts(&statuses, rows_of)
+            .into_iter()
+            .map(|stmt| stmt.bind(AFTER, after.clone()))
+            .collect(),
+    };
+    let mut found = Vec::new();
+    for stmt in stmts {
+        let mut res = tx
+            .run(
+                stmt.bind(LABELS, labels.clone())
+                    .bind(CLAIMED_BY, claimed_by.clone())
+                    .bind(PAGE, page),
+            )
+            .await?;
+        found.extend(rows(&mut res, 0)?);
+    }
+    Ok(found)
+}
+
+/// [`crate::Store::tasks`]: the tasks a filter keeps, in id order.
+pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
     let page = filter
         .limit
         .map_or(i64::from(u32::MAX), |n| i64::from(n.get()));
     let keep = filter.limit.map_or(usize::MAX, |n| {
         usize::try_from(n.get()).unwrap_or(usize::MAX)
     });
-    let project = filter.project.as_ref();
-    let cursor = filter.after.as_ref();
     store
         .read(|tx| async move {
             let result = async {
-                let stmts: Vec<Stmt> = match project {
-                    Some(project) => {
-                        known_project(&tx, project).await?;
-                        range_start(project, cursor)
-                            .map(|from| in_project_stmt(project, from, statuses))
-                            .into_iter()
-                            .collect()
-                    }
-                    None => everywhere_stmts(statuses)
-                        .into_iter()
-                        .map(|stmt| stmt.bind(AFTER, after.clone()))
-                        .collect(),
-                };
                 let mut tasks = Vec::new();
-                for stmt in stmts {
-                    let mut res = tx
-                        .run(
-                            stmt.bind(LABELS, labels.clone())
-                                .bind(CLAIMED_BY, claimed_by.clone())
-                                .bind(PAGE, page),
-                        )
-                        .await?;
-                    for row in rows(&mut res, 0)? {
-                        tasks.push(stored_task(row).map_err(Fail::from)?);
-                    }
+                for row in page_rows(&tx, filter, Rows::Whole, page).await? {
+                    tasks.push(stored_task(row).map_err(Fail::from)?);
                 }
                 // One status per query comes back in id order each, a page at most; merge
                 // them and keep the first page. (A task has one status, so no id repeats.)
                 tasks.sort_by(|a, b| a.id.cmp(&b.id));
                 tasks.truncate(keep);
                 Ok(tasks)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::task_page`]: the keys and sizes of the filter's first `limit + 1` tasks,
+/// then the page they make ([`crate::within_bytes`]) read whole, in one snapshot.
+pub(crate) async fn task_page(
+    store: &SurrealStore,
+    filter: &TaskFilter,
+    bytes: NonZeroU64,
+) -> StoreResult<TaskPage> {
+    let keep = filter.limit.map_or(usize::MAX, |n| {
+        usize::try_from(n.get()).unwrap_or(usize::MAX)
+    });
+    // One more than the page, to know whether another follows.
+    let page = filter
+        .limit
+        .map_or(i64::from(u32::MAX), |n| i64::from(n.get()) + 1);
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut sized = Vec::new();
+                for row in page_rows(&tx, filter, Rows::Sized, page).await? {
+                    sized.push(decode::<SizedRow>(row)?.id()?);
+                }
+                sized.sort_by(|a, b| a.0.cmp(&b.0));
+                let fit = crate::within_bytes(sized.iter().map(|(_, size)| *size), bytes).min(keep);
+                let more = sized.len() > fit;
+                let ids: Vec<TaskId> = sized.into_iter().take(fit).map(|(id, _)| id).collect();
+                Ok(TaskPage {
+                    tasks: tasks_by_id(&tx, &ids).await?,
+                    more,
+                })
             }
             .await;
             (tx, result)
@@ -758,3 +971,8 @@ pub(crate) async fn status(store: &SurrealStore) -> StoreResult<DatabaseStatus> 
         })
         .await
 }
+
+// After the queries' macros, which the tests use too.
+#[cfg(test)]
+#[path = "status_index_tests.rs"]
+mod status_index_tests;

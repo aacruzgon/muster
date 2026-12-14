@@ -557,6 +557,27 @@ impl Task {
     pub const fn claim_epoch(&self) -> ClaimEpoch {
         self.claim_epoch
     }
+
+    /// How much text it holds, in characters: its title, body, labels, acceptance criteria,
+    /// file hints, blocked reason and closing report, the fields a write can make as large as
+    /// its request. A page of tasks is cut by the sum of these as well as by a count (GitHub
+    /// #393). The store counts the same with SurrealQL's `string::len`, which counts
+    /// characters too.
+    pub fn text_len(&self) -> u64 {
+        let chars = |s: &str| s.chars().count() as u64;
+        let all = |v: &mut dyn Iterator<Item = &String>| v.map(|s| chars(s)).sum::<u64>();
+        chars(self.title.as_str())
+            + chars(&self.body)
+            + all(&mut self.labels.iter())
+            + all(&mut self.acceptance.iter())
+            + all(&mut self.files.iter())
+            + self.state.blocked().map_or(0, |b| chars(&b.reason))
+            + self
+                .state
+                .closure()
+                .and_then(|c| c.report.as_deref())
+                .map_or(0, chars)
+    }
 }
 
 /// The flat record of docs/data-model.md, as stored and as JSON: a [`Task`] before its
@@ -705,6 +726,41 @@ impl From<Task> for TaskRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_len_counts_the_characters_of_every_text_field() {
+        let t0: Timestamp = "2026-11-24T00:00:00Z".parse().unwrap();
+        let parts = |state| TaskParts {
+            id: "uwb-1".parse().unwrap(),
+            title: Title::new("ñame").unwrap(),
+            body: "✓ ok".to_owned(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            state,
+            labels: ["ab".to_owned()].into(),
+            acceptance: vec!["c".to_owned(), "de".to_owned()],
+            files: vec!["f".to_owned()],
+            last_claim: None,
+            claim_epoch: ClaimEpoch::NEVER,
+            defer_until: None,
+            rev: Revision::FIRST,
+            created_at: t0,
+            updated_at: t0,
+        };
+        // 4 + 4 + 2 + 3 + 1: characters, so `ñ` and `✓` count one each.
+        assert_eq!(Task::new(parts(TaskState::Open)).unwrap().text_len(), 14);
+        let blocked = TaskState::Blocked(Blocked {
+            reason: "why".to_owned(),
+            on: BlockedOn::Person,
+            since: t0,
+        });
+        assert_eq!(Task::new(parts(blocked)).unwrap().text_len(), 17);
+        let closed = TaskState::Closed(Closure {
+            outcome: Outcome::Done,
+            report: Some("done".to_owned()),
+        });
+        assert_eq!(Task::new(parts(closed)).unwrap().text_len(), 18);
+    }
 
     #[test]
     fn priority_accepts_0_to_4_only() {
