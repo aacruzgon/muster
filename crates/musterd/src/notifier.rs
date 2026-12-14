@@ -85,7 +85,7 @@ use muster_core::{
     Task, TaskId, Versionstamp, assess, deferral_source, event_notices, event_source,
     ready_notices, revision_source, snapshot_blocked_on, snapshot_holder,
 };
-use muster_store::{ChangeSet, Owing, PendingPush, PushSettled, Store, StoreResult};
+use muster_store::{ChangeSet, FeedPaging, Owing, PendingPush, PushSettled, Store, StoreResult};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskRun, JoinSet};
 
@@ -443,6 +443,8 @@ struct Notifier<S> {
     cursor_path: PathBuf,
     /// Its place in the change feed: from the overlap before the cursor, or the clock.
     feed: Follower,
+    /// How many change sets its pages of the feed ask for: its own, sized by what it read.
+    paging: FeedPaging,
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
     batch: PushBatch<Outgoing>,
@@ -503,6 +505,7 @@ impl<S: Store + 'static> Notifier<S> {
             pusher,
             cursor_path,
             feed: Follower::new(first, seen),
+            paging: FeedPaging::new(),
             deferrals_since,
             batch: PushBatch::new(window),
             overflow: BTreeMap::new(),
@@ -602,7 +605,7 @@ impl<S: Store + 'static> Notifier<S> {
     }
 
     async fn scan(&mut self, millis: u64, at: Timestamp) -> StoreResult<()> {
-        let store = self.state.notifier_store();
+        let store = self.state.feed_store();
         store
             .raise_notice_counter(NoticeNumber::new(millis))
             .await?;
@@ -639,16 +642,15 @@ impl<S: Store + 'static> Notifier<S> {
         let since = self.feed.since();
         let page = self
             .state
-            .notifier_store()
-            .changes_since(since, PAGE)
+            .feed_store()
+            .changes_since_paged(since, PAGE, &self.paging)
             .await?;
         let Page { fresh, end } = self.feed.sort(page);
         if !fresh.is_empty() {
-            let subscriptions = self.state.notifier_store().subscriptions(now).await?;
+            let subscriptions = self.state.feed_store().subscriptions(now).await?;
             for set in &fresh {
                 let notices =
-                    changeset_notices(self.state.notifier_store(), set, &subscriptions, now)
-                        .await?;
+                    changeset_notices(self.state.feed_store(), set, &subscriptions, now).await?;
                 self.deliver(notices, Some(set.versionstamp)).await?;
                 self.feed.delivered(set.versionstamp);
             }
@@ -663,15 +665,15 @@ impl<S: Store + 'static> Notifier<S> {
         }
         let ended = self
             .state
-            .notifier_store()
+            .feed_store()
             .deferrals_ended(self.deferrals_since, now)
             .await?;
         if !ended.is_empty() {
-            let subscriptions = self.state.notifier_store().subscriptions(now).await?;
+            let subscriptions = self.state.feed_store().subscriptions(now).await?;
             let mut notices = Vec::new();
             for id in ended {
                 let Some((task, parent_defer)) =
-                    ready_task(self.state.notifier_store(), &id, now).await?
+                    ready_task(self.state.feed_store(), &id, now).await?
                 else {
                     continue;
                 };
@@ -717,7 +719,7 @@ impl<S: Store + 'static> Notifier<S> {
         for chunk in new.chunks(WRITE_BATCH) {
             let written = self
                 .state
-                .notifier_store()
+                .feed_store()
                 .write_notices(chunk.to_vec())
                 .await?;
             if written.is_empty() {
@@ -1129,7 +1131,7 @@ fn key(notice: &NewNotice) -> NoticeKey {
 async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
     let mut failed = 0;
     let below = loop {
-        match state.notifier_store().notice_counter().await {
+        match state.feed_store().notice_counter().await {
             Ok(next) => break next,
             Err(error) => {
                 if !read_failed(&state, &mut failed, &error) {
@@ -1140,7 +1142,7 @@ async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
         }
     };
     loop {
-        match state.notifier_store().owing_recipients().await {
+        match state.feed_store().owing_recipients().await {
             Ok(owing) => {
                 state
                     .notices()
@@ -1181,7 +1183,7 @@ fn read_failed<S: Store>(
 /// A provider's pause holds off retries without counting a try. Either a pause or a
 /// target read failure still lets the sweep give up old notices.
 async fn retry_ready<S: Store>(state: &AppState<S>, pusher: &Pusher, agent: &AgentId) -> bool {
-    match state.notifier_store().push_target(agent).await {
+    match state.feed_store().push_target(agent).await {
         Ok(Some(target)) => {
             if let Some(until) = pusher.paused_until(&target, tokio::time::Instant::now()) {
                 pusher.hold_off(agent, until);
@@ -1234,8 +1236,7 @@ async fn retry_recipient<S: Store + 'static>(
         after = last;
         let now = state.now();
         let most_tries = retry.as_deref().map(RetrySchedule::tries);
-        let (items, tries, given_up) =
-            owed_items(state.notifier_store(), mine, now, most_tries).await;
+        let (items, tries, given_up) = owed_items(state.feed_store(), mine, now, most_tries).await;
         if !given_up.is_empty() {
             tracing::warn!(
                 %agent,
@@ -1308,7 +1309,7 @@ async fn push_one<S: Store + 'static>(
     } else {
         Attempt::Repeat
     };
-    let target = match state.notifier_store().push_target(&agent).await {
+    let target = match state.feed_store().push_target(&agent).await {
         Ok(Some(target)) => target,
         Ok(None) => {
             settle(&state, &agent, &numbers, PushSettled::Done).await;
@@ -1406,7 +1407,7 @@ async fn read_back<S: Store + 'static>(
         let tries = mine.iter().map(|owed| owed.tries).max().unwrap_or(0);
         let mut items = Vec::with_capacity(mine.len());
         for PendingPush { notice, .. } in mine {
-            let on = blocked_on(state.notifier_store(), &notice).await;
+            let on = blocked_on(state.feed_store(), &notice).await;
             items.push(Outgoing {
                 urgent: urgent(&notice, on),
                 notice,
@@ -1446,11 +1447,7 @@ async fn read_owed<S: Store>(
 ) -> Option<Vec<PendingPush>> {
     let mut tried = 0;
     loop {
-        match state
-            .notifier_store()
-            .pending_pushes(agent, after, limit)
-            .await
-        {
+        match state.feed_store().pending_pushes(agent, after, limit).await {
             Ok(page) => return Some(page),
             Err(error) => {
                 state
@@ -1478,7 +1475,7 @@ async fn settle<S: Store>(
     settled: PushSettled,
 ) {
     if let Err(error) = state
-        .notifier_store()
+        .feed_store()
         .settle_pushes(agent, numbers, settled)
         .await
     {
