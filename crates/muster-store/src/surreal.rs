@@ -1190,7 +1190,9 @@ pub struct ClockReading {
     /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004), unless
     /// [`ClockReading::lag_is_lower_bound`].
     pub stamp: Option<Versionstamp>,
-    /// Whether the read stopped paging (at 32 pages of 1,000 change sets for each table) before the end of the feed, so
+    /// Whether the read stopped paging (at 32 pages for each table, growing twofold from one
+    /// change set to 1,000: about 23,000 change sets of small commits) before the end of the
+    /// feed, so
     /// `stamp` is the newest it reached, not the newest there is, and the lag is at least
     /// what [`ClockCheck::Behind`] says. The verdict is exact either way: one stamp at or
     /// after the clock is enough to be behind.
@@ -1217,7 +1219,8 @@ pub struct SurrealStore {
 }
 
 /// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap. A
-/// page asks for fewer when the change sets are large ([`FeedPaging`]).
+/// page asks for fewer when the change sets are large, and the first pages fewer as they grow
+/// from one, at most twofold a page ([`FeedPaging`]).
 const STAMP_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 
 /// The most pages the clock guard reads of one table's feed. A page costs about 11 ms over a
@@ -3177,8 +3180,9 @@ pub(crate) mod tests {
             let store = mem_store().await;
             let before = Timestamp::now();
             tokio::time::sleep(Duration::from_millis(5)).await;
-            // 2,100 commits in `event`, and `task` has none. The first page asks for a few
-            // change sets, and the rest for 1,000 each, these being small: four pages.
+            // 2,100 commits in `event`, and `task` has none. The pages grow twofold from one
+            // change set to 512, 1,023 in ten pages, and the rest ask for 1,000 each, these
+            // being small: twelve pages.
             let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
                           verb = 'expired', at = time::now();";
             let raw = raw(&store);
@@ -3191,14 +3195,14 @@ pub(crate) mod tests {
                 page: STAMP_PAGE,
                 max_pages,
             };
-            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(4))
+            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(12))
                 .await
                 .unwrap();
-            assert!(all.complete, "four pages reach the end");
-            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(3))
+            assert!(all.complete, "twelve pages reach the end");
+            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(11))
                 .await
                 .unwrap();
-            assert!(!capped.complete, "three pages stop short");
+            assert!(!capped.complete, "eleven pages stop short");
             let (all, capped) = (all.stamp.unwrap(), capped.stamp.unwrap());
             assert!(capped < all, "{capped:?} is short of {all:?}");
             // Either way the verdict is behind, and the capped lag is the shorter.
