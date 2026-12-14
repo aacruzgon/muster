@@ -139,7 +139,7 @@ mod tests {
             let problem = run.problem();
             assert!(problem.detail().contains("--project"));
             assert!(problem.detail().contains("projects named in the file"));
-            assert!(run.stdout.is_empty());
+            assert_eq!(run.stdout, "");
         }
         assert_eq!(rig.proxy().connections(), 0);
     }
