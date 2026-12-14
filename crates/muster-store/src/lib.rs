@@ -567,7 +567,7 @@ pub struct ArchivableEvents {
     /// event (its highest `(task_rev, task_seq)`) nor its newest that records its status
     /// ([`muster_core::EventVerb::records_status`]), whatever their age.
     pub events: Vec<HistoryEntry>,
-    /// Whether more such events are left past the limit.
+    /// Whether more eligible events remain after this batch.
     pub has_more: bool,
 }
 
@@ -1284,7 +1284,8 @@ pub trait Store: Send + Sync {
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
     /// leaving out every task's newest event (its highest `(task_rev, task_seq)`) and its
     /// newest that records its status ([`muster_core::EventVerb::records_status`]), whatever
-    /// their age. One read-only snapshot; it changes nothing.
+    /// their age. The SurrealDB store can return fewer events to bound its reply size.
+    /// The selection reads one snapshot.
     fn archivable_events(
         &self,
         now: Timestamp,

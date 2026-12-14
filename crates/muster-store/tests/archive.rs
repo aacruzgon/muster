@@ -26,6 +26,7 @@ use muster_store::{
     WriteContext, Written, event_archive_cutoff, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
+use muster_testkit::proxy::FaultProxy;
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
 use serde_json::json;
@@ -508,6 +509,67 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             password: Password::new(login.password.clone()),
         },
     )
+}
+
+/// Use a 12 MiB cap on the observed WebSocket traffic, well below the SDK's 64 MiB cap.
+/// Ten events with two 900 kB snapshots each would exceed it in one reply.
+#[test]
+fn the_archive_reads_only_the_oldest_events_that_fit_the_reply() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        let store = SurrealStore::open(options).await.unwrap();
+
+        let mut seed = "LET $snapshot = { body: string::repeat('x', 900000) };".to_owned();
+        for n in 0..10 {
+            write!(
+                seed,
+                "CREATE event:e{n} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+                 at = d'2020-01-01T00:00:00Z', before = $snapshot, after = $snapshot RETURN NONE;"
+            )
+            .unwrap();
+        }
+        server.sql(&seed).await.unwrap();
+
+        let now = Timestamp::now();
+        let connections = proxy.connections();
+        let received = proxy.bytes_from_server();
+        let page = store.archivable_events(now, limit(1000)).await.unwrap();
+        let received = proxy.bytes_from_server() - received;
+        assert!(received < 12 << 20, "received {received} bytes");
+        assert!(page.has_more);
+        assert!(!page.events.is_empty());
+        let count = page.events.len();
+        for (n, event) in page.events.iter().enumerate() {
+            assert_eq!(event.id.as_str(), format!("e{n}"));
+            for snapshot in [&event.before, &event.after] {
+                assert_eq!(
+                    snapshot.as_ref().unwrap()["body"].as_str().unwrap().len(),
+                    900_000
+                );
+            }
+        }
+
+        assert_eq!(
+            store
+                .delete_archived_events(now, &ids(&page.events))
+                .await
+                .unwrap(),
+            u64::try_from(count).unwrap()
+        );
+        let next = store.archivable_events(now, limit(1)).await.unwrap();
+        assert_eq!(next.events[0].id.as_str(), format!("e{count}"));
+        assert_eq!(next.has_more, count + 1 < 10);
+        assert_eq!(proxy.connections(), connections);
+    });
 }
 
 fn refused(result: Result<Vec<serde_json::Value>, SurrealError>) {
