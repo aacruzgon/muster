@@ -394,28 +394,36 @@ const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 /// then wait for the next sweep; the pushes still owed are in the detail.
 fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u64) -> CheckResult {
     let (level, detail) = match result {
-        Ok(Ok(backlog)) if unread > 0 => (
-            CheckLevel::Warn,
-            format!(
-                "the owed pushes couldn't be read ({unread} failed reads); \
-                 {} owed wait for the next sweep; {} given up in the last 24 h",
-                pushes(backlog.pending),
-                pushes(backlog.gave_up)
-            ),
-        ),
-        Ok(Ok(backlog)) if backlog.gave_up == 0 => (
+        Ok(Ok(mut backlog)) if unread > 0 => {
+            let reads = if unread == 1 { "read" } else { "reads" };
+            let wait = if backlog.pending == 1 {
+                "waits"
+            } else {
+                "wait"
+            };
+            (
+                CheckLevel::Warn,
+                format!(
+                    "the owed pushes couldn't be read ({unread} failed {reads}); \
+                     {} owed {wait} for the next sweep; {}",
+                    pushes(backlog.pending),
+                    given_up_detail(&mut backlog)
+                ),
+            )
+        }
+        Ok(Ok(backlog)) if backlog.gave_up.is_empty() => (
             CheckLevel::Ok,
             format!(
                 "{} owed; none given up in the last 24 h",
                 pushes(backlog.pending)
             ),
         ),
-        Ok(Ok(backlog)) => (
+        Ok(Ok(mut backlog)) => (
             CheckLevel::Warn,
             format!(
-                "{} given up in the last 24 h, after 5 tries or a day; their notices are in \
-                 the inbox; {} owed",
-                pushes(backlog.gave_up),
+                "{}. By default the notifier gives up after 5 tries or a day. \
+                 Notices stay in the inbox. {} owed",
+                given_up_detail(&mut backlog),
                 pushes(backlog.pending)
             ),
         ),
@@ -426,6 +434,32 @@ fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u6
         Err(_) => (CheckLevel::Fail, no_answer("read the owed pushes")),
     };
     check(DoctorCheck::PendingPushes, level, detail)
+}
+
+fn given_up_detail(backlog: &mut muster_store::PushBacklog) -> String {
+    let total = pushes(backlog.gave_up_count());
+    let Some(latest) = backlog.gave_up.iter().map(|group| group.latest).max() else {
+        return format!("{total} given up in the last 24 h");
+    };
+    backlog
+        .gave_up
+        .sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.agent.cmp(&b.agent)));
+    let (shown, rest) = backlog.gave_up.split_at(backlog.gave_up.len().min(3));
+    let mut recipients = shown
+        .iter()
+        .map(|group| format!("{} ({})", group.agent, group.count))
+        .collect::<Vec<_>>();
+    if !rest.is_empty() {
+        let n = rest.len();
+        let noun = if n == 1 { "recipient" } else { "recipients" };
+        let missed = pushes(rest.iter().map(|group| group.count).sum());
+        recipients.push(format!("and {n} more {noun} ({missed})"));
+    }
+    format!(
+        "{total} given up in the last 24 h, the latest at {} UTC; most for {}",
+        latest.strftime("%Y-%m-%d %H:%M"),
+        recipients.join(", ")
+    )
 }
 
 fn pushes(n: u64) -> String {

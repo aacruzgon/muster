@@ -65,6 +65,8 @@ fn no_task_response_carries_a_claim_token() {
         links: Vec::new(),
         notes: None,
         events: None,
+        notes_next: None,
+        events_next: None,
     })
     .unwrap();
     let line = serde_json::to_string(&ExportLine::Task(Box::new(view.clone()))).unwrap();
@@ -741,6 +743,8 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 links: vec![link.clone()],
                 notes: Some(vec![note.clone()]),
                 events: Some(vec![by_agent.clone(), by_reaper.clone()]),
+                notes_next: Some("12.0".into()),
+                events_next: Some("12.1".into()),
             }),
             reread::<TaskDetail>,
         ),

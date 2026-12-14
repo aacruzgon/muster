@@ -19,8 +19,8 @@ use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportPages, Inbox, InboxQuery,
     NewNote, NewTask, Owing, PushBacklog, PushSettled, ReadyQuery, Renewed, RequestHash, Respond,
-    SearchHit, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
-    WriteContext, Written,
+    SearchHit, ShowRequest, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch,
+    TaskSnapshot, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
@@ -155,8 +155,8 @@ impl Store for Hooked {
     async fn events(&self, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
         self.inner.events(id).await
     }
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
-        self.inner.show(id).await
+    async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
+        self.inner.show(id, request).await
     }
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
         self.inner.export(page, bytes)
@@ -2670,7 +2670,11 @@ async fn a_failed_push_is_tried_again_at_each_start_and_given_up_after_five() {
         backlog,
         PushBacklog {
             pending: 0,
-            gave_up: 2
+            gave_up: vec![muster_store::GivenUpPushes {
+                agent: agent("mac:w1"),
+                count: 2,
+                latest: fx.clock.now(),
+            }]
         }
     );
     // Both stay in the inbox.
@@ -2962,7 +2966,7 @@ async fn a_push_through_an_outage_of_most_of_a_day_still_goes() {
         backlog,
         PushBacklog {
             pending: 0,
-            gave_up: 0
+            gave_up: vec![]
         },
         "delivered, not given up"
     );
@@ -3530,10 +3534,8 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
         fx.owed().await,
         [("mac:w1".to_owned(), owed.number.get(), 0)]
     );
-    assert_eq!(
-        fx.mem.push_backlog(fx.clock.now()).await.unwrap().gave_up,
-        1
-    );
+    let backlog = fx.mem.push_backlog(fx.clock.now()).await.unwrap();
+    assert_eq!(backlog.gave_up_count(), 1);
     assert!(!pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(29)));
     assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));
 }

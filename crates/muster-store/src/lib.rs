@@ -37,7 +37,7 @@ use jiff::{SignedDuration, Timestamp};
 pub use muster_core::EditGuard;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
-    EditRefusal, EventId, ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey,
+    EditRefusal, EventId, ExitCode, HistoryEntry, HistoryPosition, HolderRefusal, IdempotencyKey,
     InvariantViolation, Lease, LeaseLost, Link, MachineReading, MachineSample, NewNotice, NotReady,
     Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey,
     ProjectName, PushTarget, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
@@ -320,12 +320,31 @@ pub enum PushSettled {
 }
 
 /// The pushes owed and given up, as `muster doctor` reports them ([`Store::push_backlog`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct PushBacklog {
     /// Notices whose push is still owed.
     pub pending: u64,
-    /// Notices whose push was given up since the instant asked about.
-    pub gave_up: u64,
+    /// Pushes given up at or after the cutoff, grouped by recipient.
+    pub gave_up: Vec<GivenUpPushes>,
+}
+
+impl PushBacklog {
+    /// How many pushes were given up across all recipients.
+    #[must_use]
+    pub fn gave_up_count(&self) -> u64 {
+        self.gave_up.iter().map(|group| group.count).sum()
+    }
+}
+
+/// One recipient's pushes given up in the window of [`Store::push_backlog`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GivenUpPushes {
+    /// The recipient of the notices.
+    pub agent: AgentId,
+    /// How many of their pushes were given up.
+    pub count: u64,
+    /// When the notifier last gave up a push for this recipient.
+    pub latest: Timestamp,
 }
 
 /// The most unread notices [`Store::unread_inboxes`] counts in one inbox, so one that is
@@ -419,6 +438,63 @@ pub fn within_bytes(sizes: impl IntoIterator<Item = u64>, bytes: NonZeroU64) -> 
         .count()
 }
 
+/// One list of a task's history, its notes or its events, as [`Store::show`] is asked for
+/// it: a page of at most `limit` of the entries after `after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryRequest {
+    /// The page starts after this position; at the first entry when absent.
+    pub after: Option<HistoryPosition>,
+    /// At most this many.
+    pub limit: NonZeroU32,
+}
+
+impl HistoryRequest {
+    /// Every entry, as far as a count goes.
+    pub const ALL: Self = Self {
+        after: None,
+        limit: NonZeroU32::MAX,
+    };
+}
+
+/// What [`Store::show`] reads with a task and its edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowRequest {
+    /// The page of notes; none are read when absent.
+    pub notes: Option<HistoryRequest>,
+    /// The page of events; none are read when absent.
+    pub events: Option<HistoryRequest>,
+    /// Each of the two pages is cut by its own text as well ([`history_cut`]).
+    pub bytes: NonZeroU64,
+}
+
+impl ShowRequest {
+    /// Every note and event.
+    pub const WHOLE: Self = Self {
+        notes: Some(HistoryRequest::ALL),
+        events: Some(HistoryRequest::ALL),
+        bytes: NonZeroU64::MAX,
+    };
+}
+
+/// How a page of history is cut, for every store. `entries` are each entry's position and
+/// text ([`Note::text_len`], [`HistoryEntry::text_len`]), in commit order, from the first
+/// after the request's cursor, and at least one past `limit` when there are that many. The
+/// page keeps the first of them, at most `limit` and cut by their text ([`within_bytes`]);
+/// answered are how many, and the position the next page starts after when more follow.
+pub fn history_cut(
+    entries: &[(HistoryPosition, u64)],
+    limit: NonZeroU32,
+    bytes: NonZeroU64,
+) -> (usize, Option<HistoryPosition>) {
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+    let keep = within_bytes(entries.iter().map(|(_, size)| *size), bytes).min(limit);
+    let next = (entries.len() > keep)
+        .then(|| entries.get(..keep).and_then(<[_]>::last))
+        .flatten()
+        .map(|(position, _)| *position);
+    (keep, next)
+}
+
 /// One task with everything `muster show` prints, read in one snapshot ([`Store::show`]);
 /// `musterd` answers it as `muster_api::TaskDetail`.
 #[derive(Debug, Clone, PartialEq)]
@@ -427,10 +503,14 @@ pub struct TaskSnapshot {
     pub task: Task,
     /// Its edges, both directions, one hop out, in the order [`Store::links`] gives.
     pub links: Vec<Link>,
-    /// Its notes, in commit order, as [`Store::notes`] gives them.
+    /// The page of its notes asked for, in commit order, as [`Store::notes`] gives them.
     pub notes: Vec<Note>,
-    /// Its events, in commit order, as [`Store::events`] gives them.
+    /// Where the next page of notes starts, when more follow this one.
+    pub notes_next: Option<HistoryPosition>,
+    /// The page of its events asked for, in commit order, as [`Store::events`] gives them.
     pub events: Vec<HistoryEntry>,
+    /// Where the next page of events starts, when more follow this one.
+    pub events_next: Option<HistoryPosition>,
 }
 
 /// How long a notice stays in its inbox: 30 days (docs/notices.md, "The inbox"), after
@@ -1073,12 +1153,19 @@ pub trait Store: Send + Sync {
     /// then by their place in the commit (`ORDER BY task_rev, task_seq`, through the
     /// `event_task` index; [`muster_core::HistoryPosition`]).
     fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<HistoryEntry>>> + Send;
-    /// A task with its edges one hop out, its notes and its events, read in **one
-    /// read-only transaction**, so they are one snapshot: [`Store::task`],
-    /// [`Store::links`] at depth 1, [`Store::notes`] and [`Store::events`] as one read. A
-    /// task that doesn't exist is [`Missing::Task`]; a bad record is reported as by
-    /// [`Store::task`].
-    fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
+    /// A task with its edges one hop out, and the pages of its notes and events that
+    /// `request` asks for, read in **one read-only transaction**, so they are one snapshot:
+    /// [`Store::task`], [`Store::links`] at depth 1, and of [`Store::notes`] and
+    /// [`Store::events`] those after the request's cursor, cut at its limit and by their
+    /// text ([`history_cut`]). So a page holds an entry whenever one is left, however large,
+    /// and a list not asked for is empty and not read. The SurrealDB store reads the
+    /// entries' sizes first and then only the page's whole (GitHub #443). A task that
+    /// doesn't exist is [`Missing::Task`]; a bad record is reported as by [`Store::task`].
+    fn show(
+        &self,
+        id: &TaskId,
+        request: &ShowRequest,
+    ) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
     /// Every project, task, edge and note in the store, read in **one read-only
     /// transaction**, so they are one consistent snapshot for `GET /v1/export` and
     /// `muster export` (roadmap B1), and handed out in pages of at most `page` records as
@@ -1543,7 +1630,8 @@ pub trait Store: Send + Sync {
         numbers: &[NoticeNumber],
         settled: PushSettled,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// How many notices' pushes are owed, and how many were given up at or after `since`.
+    /// How many notices' pushes are owed, and the count and latest time per recipient
+    /// of pushes given up at or after `since`.
     fn push_backlog(
         &self,
         since: Timestamp,

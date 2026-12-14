@@ -39,8 +39,8 @@ use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
-    DatabaseStatus, Missing, ReadyQuery, SchemaVersion, StoreError, StoreResult, TaskFilter,
-    TaskPage, TaskSnapshot,
+    DatabaseStatus, HistoryRequest, Missing, ReadyQuery, SchemaVersion, ShowRequest, StoreError,
+    StoreResult, TaskFilter, TaskPage, TaskSnapshot, history_cut,
 };
 
 const ID: Param = Param::new("id");
@@ -58,6 +58,11 @@ const START: Param = Param::new("start");
 /// How far into each live status an everywhere page reads: `$start + $page`.
 const UPTO: Param = Param::new("upto");
 const NOW: Param = Param::new("now");
+/// A history page's cursor, and the place of its last entry.
+const REV: Param = Param::new("rev");
+const SEQ: Param = Param::new("seq");
+const TO_REV: Param = Param::new("to_rev");
+const TO_SEQ: Param = Param::new("to_seq");
 
 /// How many candidates one query of `ready` fetches: the loop stops at the first page that
 /// fills the limit, so a project with plenty ready reads one page.
@@ -205,6 +210,54 @@ const READY_EVERYWHERE: &str = concat!(
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
 const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $id \
     ORDER BY task_rev, task_seq";
+// A page of a task's notes or events (GitHub #443): first each entry's place and size, from
+// the cursor `($rev, $seq)`, which `(0, 0)` puts before everything, since a task's first
+// revision is 1; then the entries up to the last the page keeps, `($to_rev, $to_seq)`, whole.
+// Both queries run in one transaction, so they see the same entries. Each bound on `task_rev`
+// is written apart from its `OR`, so 4.0.1 reads the index's range from the cursor (and to the
+// page's last entry), and not every entry of the task through a filter, for every page again
+// (`history_page_tests`).
+/// Whether a row comes after the cursor in its task's history.
+macro_rules! after_cursor {
+    () => {
+        "task_rev >= $rev AND (task_rev > $rev OR task_seq > $seq)"
+    };
+}
+/// [`after_cursor`], up to and with the page's last entry.
+macro_rules! in_page {
+    () => {
+        concat!(
+            after_cursor!(),
+            " AND task_rev <= $to_rev AND (task_rev < $to_rev OR task_seq <= $to_seq)"
+        )
+    };
+}
+/// [`Note::text_len`](muster_core::Note::text_len) of a note row.
+const NOTES_SIZED: &str = concat!(
+    "SELECT id, task_rev, task_seq, string::len(body) AS size FROM note WHERE task = $id AND ",
+    after_cursor!(),
+    " ORDER BY task_rev, task_seq, id LIMIT $page"
+);
+const NOTES_IN_PAGE: &str = concat!(
+    "SELECT * FROM note WHERE task = $id AND ",
+    in_page!(),
+    " ORDER BY task_rev, task_seq, id"
+);
+/// [`HistoryEntry::text_len`] of an event row: `encoding::json::encode` writes the compact
+/// JSON that `text_len` counts.
+const EVENTS_SIZED: &str = concat!(
+    "SELECT task_rev, task_seq, \
+    (IF before = NONE THEN 0 ELSE string::len(encoding::json::encode(before)) END) \
+    + (IF after = NONE THEN 0 ELSE string::len(encoding::json::encode(after)) END) AS size \
+    FROM event WHERE task = $id AND ",
+    after_cursor!(),
+    " ORDER BY task_rev, task_seq LIMIT $page"
+);
+const EVENTS_IN_PAGE: &str = concat!(
+    "SELECT *, record::id(id) AS key FROM event WHERE task = $id AND ",
+    in_page!(),
+    " ORDER BY task_rev, task_seq"
+);
 // One hop of `links`: every edge of each kind that leaves a task of `$ids` (`->`) or arrives at
 // one (`<-`), `in` being the edge's `from` and `out` its `to` (docs/data-model.md). Graph
 // traversal, so a hop reads the edges of those tasks and not the whole table.
@@ -839,8 +892,11 @@ pub(crate) async fn notes(store: &SurrealStore, id: &TaskId) -> StoreResult<Vec<
 /// is its `note_added` event's, so the order is the commit order whatever the clock did.
 async fn notes_in(tx: &Tx, id: &TaskId) -> Result<Vec<Note>, Fail> {
     let mut res = tx.run(Stmt::new(NOTES).bind(ID, task_record(id))).await?;
-    rows(&mut res, 0)?
-        .into_iter()
+    notes_from(id, rows(&mut res, 0)?)
+}
+
+fn notes_from(id: &TaskId, rows: Vec<serde_json::Value>) -> Result<Vec<Note>, Fail> {
+    rows.into_iter()
         .map(|row| {
             let n: NoteRow = decode(row)?;
             Ok(Note {
@@ -894,8 +950,11 @@ pub(crate) async fn events(store: &SurrealStore, id: &TaskId) -> StoreResult<Vec
 /// `event_task` index.
 async fn events_in(tx: &Tx, id: &TaskId) -> Result<Vec<HistoryEntry>, Fail> {
     let mut res = tx.run(Stmt::new(EVENTS).bind(ID, task_record(id))).await?;
-    rows(&mut res, 0)?
-        .into_iter()
+    events_from(id, rows(&mut res, 0)?)
+}
+
+fn events_from(id: &TaskId, rows: Vec<serde_json::Value>) -> Result<Vec<HistoryEntry>, Fail> {
+    rows.into_iter()
         .map(|row| {
             let e: EventRow = decode(row)?;
             // The schema's rule: a place exactly when there is a task, and these rows were
@@ -919,10 +978,66 @@ async fn events_in(tx: &Tx, id: &TaskId) -> Result<Vec<HistoryEntry>, Fail> {
         .collect()
 }
 
-/// [`crate::Store::show`]: the task, its edges one hop out, its notes and its events, in one
-/// read-only transaction, so they are one snapshot: a write between them can't make the
-/// notes or events disagree with the task's `rev`.
-pub(crate) async fn show(store: &SurrealStore, id: &TaskId) -> StoreResult<TaskSnapshot> {
+/// An entry's place and size ([`NOTES_SIZED`], [`EVENTS_SIZED`]).
+#[derive(Debug, Deserialize)]
+struct SizedPlace {
+    task_rev: Revision,
+    task_seq: u16,
+    size: u64,
+}
+
+/// The rows of one page of a task's history: `sized` for the places and sizes after the
+/// cursor, then `in_page` for the rows [`history_cut`] keeps, and where the next starts.
+async fn history_rows(
+    tx: &Tx,
+    id: &TaskId,
+    page: HistoryRequest,
+    bytes: NonZeroU64,
+    sized: &'static str,
+    in_page: &'static str,
+) -> Result<(Vec<serde_json::Value>, Option<HistoryPosition>), Fail> {
+    let (rev, seq) = page.after.map_or((0, 0), |at| (at.task_rev.get(), at.seq));
+    let bound = |sql: &'static str| {
+        Stmt::new(sql)
+            .bind(ID, task_record(id))
+            .bind(REV, i64::from(rev))
+            .bind(SEQ, i64::from(seq))
+    };
+    // One past the limit, so that a full page knows whether another follows. 4.0.1 takes a
+    // `LIMIT` of at most `u32::MAX`, more entries than a task can have.
+    let one_more = i64::from(page.limit.get().saturating_add(1));
+    let mut res = tx.run(bound(sized).bind(PAGE, one_more)).await?;
+    let entries = rows(&mut res, 0)?
+        .into_iter()
+        .map(|row| {
+            let e: SizedPlace = decode(row)?;
+            let position = HistoryPosition {
+                task_rev: e.task_rev,
+                seq: e.task_seq,
+            };
+            Ok((position, e.size))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let (keep, next) = history_cut(&entries, page.limit, bytes);
+    let Some((last, _)) = entries.get(..keep).and_then(<[_]>::last) else {
+        return Ok((Vec::new(), next));
+    };
+    let stmt = bound(in_page)
+        .bind(TO_REV, i64::from(last.task_rev.get()))
+        .bind(TO_SEQ, i64::from(last.seq));
+    let mut res = tx.run(stmt).await?;
+    Ok((rows(&mut res, 0)?, next))
+}
+
+/// [`crate::Store::show`]: the task, its edges one hop out, and the pages of its notes and
+/// events that `request` asks for, in one read-only transaction, so they are one snapshot: a
+/// write between them can't make the notes or events disagree with the task's `rev`.
+pub(crate) async fn show(
+    store: &SurrealStore,
+    id: &TaskId,
+    request: &ShowRequest,
+) -> StoreResult<TaskSnapshot> {
+    let request = *request;
     store
         .read(|tx| async move {
             let result = async {
@@ -932,11 +1047,32 @@ pub(crate) async fn show(store: &SurrealStore, id: &TaskId) -> StoreResult<TaskS
                     .next()
                     .ok_or_else(|| not_found(Missing::Task(id.clone())))?;
                 let task = stored_task(row)?;
+                let links = links_in(&tx, id, NonZeroU32::MIN).await?;
+                let bytes = request.bytes;
+                let (notes, notes_next) = match request.notes {
+                    Some(page) => {
+                        let (rows, next) =
+                            history_rows(&tx, id, page, bytes, NOTES_SIZED, NOTES_IN_PAGE).await?;
+                        (notes_from(id, rows)?, next)
+                    }
+                    None => (Vec::new(), None),
+                };
+                let (events, events_next) = match request.events {
+                    Some(page) => {
+                        let (rows, next) =
+                            history_rows(&tx, id, page, bytes, EVENTS_SIZED, EVENTS_IN_PAGE)
+                                .await?;
+                        (events_from(id, rows)?, next)
+                    }
+                    None => (Vec::new(), None),
+                };
                 Ok(TaskSnapshot {
                     task,
-                    links: links_in(&tx, id, NonZeroU32::MIN).await?,
-                    notes: notes_in(&tx, id).await?,
-                    events: events_in(&tx, id).await?,
+                    links,
+                    notes,
+                    notes_next,
+                    events,
+                    events_next,
                 })
             }
             .await;
@@ -977,3 +1113,7 @@ pub(crate) async fn status(store: &SurrealStore) -> StoreResult<DatabaseStatus> 
 #[cfg(test)]
 #[path = "status_index_tests.rs"]
 mod status_index_tests;
+
+#[cfg(test)]
+#[path = "history_page_tests.rs"]
+mod history_page_tests;

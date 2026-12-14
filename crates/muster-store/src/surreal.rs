@@ -59,9 +59,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
-    ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPage,
-    TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed,
-    lifecycle, machine, meta, notice, read, request, write,
+    ReadyQuery, Renewed, Respond, SearchHit, ShowRequest, Store, StoreError, StoreResult,
+    TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive,
+    claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1892,8 +1892,8 @@ impl Store for SurrealStore {
         crate::telemetry::observe("events", read::events(self, id)).await
     }
 
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
-        crate::telemetry::observe("show", read::show(self, id)).await
+    async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
+        crate::telemetry::observe("show", read::show(self, id, request)).await
     }
 
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {

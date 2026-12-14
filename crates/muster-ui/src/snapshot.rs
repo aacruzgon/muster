@@ -207,8 +207,7 @@ impl Snapshot {
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();
         for task in tasks.tasks.iter().filter(|t| watched(t)) {
-            let path = format!("/tasks/{}", task.id);
-            details.push(client.read::<TaskDetail>(&path, &[("notes", "true")])?);
+            details.push(client.task_detail(&task.id, true, false)?);
         }
         let metrics = client.read_metrics().ok();
         let agents = Answer::of(client.read("/agents", &[]));

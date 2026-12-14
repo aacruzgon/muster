@@ -13,8 +13,8 @@ use muster_core::{
     Priority, ProjectKey, Status, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    Missing, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoredResponse, TaskFilter,
-    TaskPatch, WriteContext, Written,
+    Missing, NewTask, ReadyQuery, RequestHash, ShowRequest, Store, StoreError, StoredResponse,
+    TaskFilter, TaskPatch, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use serde_json::{Value, json};
@@ -156,7 +156,7 @@ async fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do()
     fx.link(LinkKind::Blocks, "pj-4", "pj-2").await;
     fx.note("pj-1", "found it", t0()).await;
     let one = id("pj-1");
-    let detail = fx.store.show(&one).await.unwrap();
+    let detail = fx.store.show(&one, &ShowRequest::WHOLE).await.unwrap();
     assert_eq!(detail.task, fx.store.task(&one).await.unwrap());
     assert_eq!(
         detail.links,
@@ -187,7 +187,11 @@ async fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do()
         .position;
     assert_eq!(last.task_rev, detail.task.rev);
 
-    let e = fx.store.show(&id("pj-9")).await.unwrap_err();
+    let e = fx
+        .store
+        .show(&id("pj-9"), &ShowRequest::WHOLE)
+        .await
+        .unwrap_err();
     assert!(
         matches!(&e, StoreError::NotFound(Missing::Task(t)) if t.to_string() == "pj-9"),
         "{e:?}"
@@ -214,7 +218,14 @@ async fn notes_come_back_in_commit_order_whatever_the_clock_did() {
     assert_eq!(bodies, ["a", "b", "c", "d"]);
     let times: Vec<Timestamp> = notes.iter().map(|n| n.created_at).collect();
     assert!(!times.is_sorted(), "the clock stepped back: {times:?}");
-    assert_eq!(fx.store.show(&id("pj-1")).await.unwrap().notes, notes);
+    assert_eq!(
+        fx.store
+            .show(&id("pj-1"), &ShowRequest::WHOLE)
+            .await
+            .unwrap()
+            .notes,
+        notes
+    );
     // Each `note_added` event has its own place, so each note does.
     let places: Vec<_> = fx
         .store
@@ -251,7 +262,11 @@ async fn a_record_that_breaks_an_invariant_is_exit_9_from_a_read_and_a_write() {
 
     let reads = [
         fx.store.task(&bad.id).await.map(drop).unwrap_err(),
-        fx.store.show(&bad.id).await.map(drop).unwrap_err(),
+        fx.store
+            .show(&bad.id, &ShowRequest::WHOLE)
+            .await
+            .map(drop)
+            .unwrap_err(),
         fx.store
             .tasks(&TaskFilter::default())
             .await
@@ -316,7 +331,11 @@ async fn a_row_that_doesnt_decode_is_skipped_by_ready_and_refused_by_task() {
     };
     for e in [
         fx.store.task(&bad.id).await.map(drop).unwrap_err(),
-        fx.store.show(&bad.id).await.map(drop).unwrap_err(),
+        fx.store
+            .show(&bad.id, &ShowRequest::WHOLE)
+            .await
+            .map(drop)
+            .unwrap_err(),
         fx.store
             .tasks(&TaskFilter::default())
             .await

@@ -36,10 +36,11 @@ pub struct Note {
 }
 
 impl Note {
-    /// How much text the note carries, in characters, as [`crate::Task::text_len`] counts a
-    /// task's: its body. An export's page of notes is cut by it (GitHub #444).
+    /// How much text it holds, in characters, as [`crate::Task::text_len`] counts a task's: its
+    /// body. A page of a task's notes (GitHub #443) and an export's page of notes (GitHub #444)
+    /// are cut by it as well as by a count.
     #[must_use]
     pub fn text_len(&self) -> u64 {
-        u64::try_from(self.body.chars().count()).unwrap_or(u64::MAX)
+        self.body.chars().count() as u64
     }
 }

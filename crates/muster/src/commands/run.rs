@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use jiff::SignedDuration;
 use muster_api::{
     ActorView, BlockBody, ClaimBody, ClaimResponse, CloseBody, NextClaimBody, NoteBody, NoteView,
-    ReleaseBody, RenewBody, RenewResponse, TaskDetail, TaskView,
+    ReleaseBody, RenewBody, RenewResponse, TaskView,
 };
 use muster_core::{BlockedOn, ClaimToken, EventVerb, ExitCode, Lease, NoteKind, Outcome, TaskId};
 use nix::sys::signal::{SigSet, Signal, kill};
@@ -351,9 +351,8 @@ fn left_as_it_is(task: &TaskId, ended: Ended, program: &str) -> Done {
 /// epoch. `--force` by another agent, a release and an expiry aren't, and neither is a
 /// history that can't be read: the lease then counts as lost.
 fn finished_by_command(ctx: &Context, claimed: &ClaimResponse) -> bool {
-    let path = shared::task_path(&claimed.task, "");
-    let query = [("events", "true".to_owned())];
-    let Ok(detail) = shared::get::<TaskDetail>(ctx, &path, &query) else {
+    // Every page: the last `closed` or `blocked` event is in the newest.
+    let Ok(detail) = ctx.client.task_detail(&claimed.task, false, true) else {
         return false;
     };
     let me = ActorView::Agent(ctx.agent().clone());
