@@ -1173,22 +1173,8 @@ fn the_index_finds_what_the_store_finds() {
                     note(&server, &id, &sentence(words, &INDEX_VOCABULARY)).await;
                 }
             }
-            let snapshot = store
-                .export(NonZeroU32::new(5).unwrap())
-                .collect()
-                .await
-                .unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let mut build = muster_search::Builder::start(dir.path()).unwrap();
-            for t in &snapshot.tasks {
-                let mut text =
-                    muster_search::TaskText::new(t.id.clone(), t.title.as_str(), t.body.clone());
-                for n in snapshot.notes.iter().filter(|n| n.task == t.id) {
-                    assert!(text.add_note(&n.body));
-                }
-                build.add(&text).unwrap();
-            }
-            let index = build.finish(None).unwrap();
+            let index = index_of(&store, dir.path()).await;
 
             for query in &queries {
                 let text = sentence(query, &INDEX_VOCABULARY);
@@ -1214,20 +1200,25 @@ fn the_index_finds_what_the_store_finds() {
     });
 }
 
-/// The index of every task in `store`, built from its export, as the test above builds it.
+/// The index of every task in `store`, built as `musterd` builds it: each project's pages of
+/// text (`Store::index_texts`), a small budget so that a project takes several.
 async fn index_of(store: &SurrealStore, dir: &std::path::Path) -> muster_search::SearchIndex {
-    let snapshot = store
-        .export(NonZeroU32::new(5).unwrap())
-        .collect()
-        .await
-        .unwrap();
     let mut build = muster_search::Builder::start(dir).unwrap();
-    for t in &snapshot.tasks {
-        let mut text = muster_search::TaskText::new(t.id.clone(), t.title.as_str(), t.body.clone());
-        for n in snapshot.notes.iter().filter(|n| n.task == t.id) {
-            assert!(text.add_note(&n.body));
+    for project in store.projects().await.unwrap() {
+        let mut after = None;
+        loop {
+            let page = store
+                .index_texts(&project.key, after, core::num::NonZeroU64::new(64).unwrap())
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.task.number);
+            for text in &page {
+                build.add(text).unwrap();
+            }
         }
-        build.add(&text).unwrap();
     }
     build.finish(None).unwrap()
 }
