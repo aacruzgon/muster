@@ -690,3 +690,53 @@ fn a_notes_size_in_surrealql_is_its_text_len() {
         assert_eq!(got, want);
     });
 }
+
+/// At `musterd`'s budget of 4 MiB, a record of 4 MiB ends its page, with the records before
+/// it, and the next page starts after it; a page never comes out empty (GitHub #444).
+#[test]
+fn a_record_of_the_whole_budget_ends_its_page() {
+    run(|| async {
+        let store = mem_store().await;
+        seed_five(&store).await;
+        let budget = NonZeroU64::new(4 << 20).unwrap();
+        // Written as they are stored: a write through the store this large passes the
+        // call's deadline in a debug build.
+        let big = Param::new("big");
+        let _ = crate::surreal::tests::raw(&store)
+            .run(
+                Stmt::new(
+                    "UPDATE task:['uwb', 3] SET body = $big;
+                    FOR $at IN [[1, 'a'], [2, $big], [3, 'b'], [4, 'c']] {
+                        CREATE note SET task = task:['uwb', 1], author = 'mac:w',
+                            kind = 'progress', body = $at[1],
+                            created_at = d'2026-12-13T00:00:00Z', task_rev = $at[0],
+                            task_seq = 0;
+                    };",
+                )
+                .bind(big, "x".repeat(4 << 20)),
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let (out, mut pages) = ExportPages::channel();
+        let reading = tokio::spawn(read_into(
+            &store,
+            page(1000),
+            budget,
+            Duration::from_mins(1),
+            out,
+        ));
+        let (mut tasks, mut notes): (Vec<Vec<u32>>, Vec<Vec<u64>>) = (Vec::new(), Vec::new());
+        while let Some(next) = pages.next().await {
+            match next.unwrap() {
+                ExportPage::Tasks(t) => tasks.push(t.iter().map(|t| t.id.number.get()).collect()),
+                ExportPage::Notes(n) => notes.push(n.iter().map(Note::text_len).collect()),
+                ExportPage::Projects(_) | ExportPage::Links(_) => {}
+            }
+        }
+        reading.await.unwrap();
+        assert_eq!(tasks, [vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(notes, [vec![1, 4 << 20], vec![1, 1]]);
+    });
+}
