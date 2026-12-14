@@ -302,8 +302,8 @@ fn lane(
             SpanKind::Unread => {
                 let bar = RoundedRect::new(x0, mid - h / 2.0, x1, mid + h / 2.0, h / 2.0);
                 fill(ctx, theme, Ink::Pane, &bar);
-                let dashed = Stroke::new(1.0 * s).with_dashes(0.0, [3.0 * s, 3.0 * s]);
-                outline(ctx, theme, Ink::Line2, &bar, dashed);
+                let dashed = Stroke::new(1.2 * s).with_dashes(0.0, [3.0 * s, 3.0 * s]);
+                outline(ctx, theme, Ink::Warn, &bar, dashed);
             }
             SpanKind::Warn | SpanKind::Fail => {
                 let ink = if *kind == SpanKind::Fail {
