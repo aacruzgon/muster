@@ -1138,8 +1138,8 @@ fn spawn_reads(
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
 /// [`ForYou::fetch`]); then `history` reads, as the viewer, the events of the tasks changed
-/// since your last look, keeping those of the last read whose revision hasn't moved
-/// ([`History::answer`]).
+/// since your last look, keeping those of the last read answered whose revision hasn't
+/// moved ([`History::answer`]); a failed history read leaves that one as the cache.
 fn reads(
     mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
@@ -1149,6 +1149,9 @@ fn reads(
     ask: &Receiver<()>,
 ) {
     let mut last = Snapshot::empty(Timestamp::now());
+    // The last history answered: a failed one (one busy task read is enough) is no cache,
+    // and dropping this would read every changed task again on the next poll.
+    let mut kept: Option<History> = None;
     loop {
         let now = Timestamp::now();
         let mut next = match fetch(now) {
@@ -1161,11 +1164,11 @@ fn reads(
         };
         if next.failure.is_none() {
             next.you = Some(fetch_you(now));
-            let previous = match &last.history {
-                Some(Answer::Answered(h)) => Some(h),
-                _ => None,
-            };
-            next.history = Some(history(&next, previous));
+            let answer = history(&next, kept.as_ref());
+            if let Answer::Answered(h) = &answer {
+                kept = Some(h.clone());
+            }
+            next.history = Some(answer);
             last = next.clone();
             last.samples.clear();
         }
@@ -1945,6 +1948,74 @@ mod tests {
         drop(ask_tx);
         drop(rx);
         reader.join().expect("the reader ends");
+    }
+
+    /// A history read that fails (one busy task read, under the server's read gate, #472)
+    /// keeps what the last good one read: the next poll reads again only the tasks whose
+    /// revision moved, not every changed task.
+    #[test]
+    fn a_failed_history_read_keeps_the_last_good_one_for_the_next() {
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        use crate::snapshot::{Answer, History};
+
+        let good = History {
+            since: jiff::Timestamp::UNIX_EPOCH,
+            tasks: Vec::new(),
+            not_read: 7,
+        };
+        let given: Arc<Mutex<Vec<Option<History>>>> = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel();
+        let reader = {
+            let (given, good) = (Arc::clone(&given), good.clone());
+            thread::spawn(move || {
+                super::reads(
+                    |now| Ok(Snapshot::empty(now)),
+                    |now| super::ForYou {
+                        agent: "mac:human".parse().expect("an agent"),
+                        at: now,
+                        push: Answer::TooOld,
+                        inbox: Answer::TooOld,
+                        last_read: None,
+                    },
+                    |_, previous| {
+                        let mut given = given.lock().expect("not poisoned");
+                        given.push(previous.cloned());
+                        // Good, then busy, then good again.
+                        if given.len() == 2 {
+                            Answer::Failed("busy".to_owned())
+                        } else {
+                            Answer::Answered(good.clone())
+                        }
+                    },
+                    Duration::from_secs(600),
+                    &tx,
+                    &ask_rx,
+                );
+            })
+        };
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("a snapshot")
+        };
+        next();
+        for _ in 0..2 {
+            ask_tx.send(()).expect("the reader is there");
+            next();
+        }
+        drop(ask_tx);
+        drop(rx);
+        reader.join().expect("the reader ends");
+        let given = given.lock().expect("not poisoned");
+        assert_eq!(
+            *given,
+            vec![None, Some(good.clone()), Some(good)],
+            "the busy read's poll is not the cache"
+        );
     }
 
     #[test]
