@@ -1896,8 +1896,8 @@ impl Store for SurrealStore {
         crate::telemetry::observe("show", read::show(self, id, request)).await
     }
 
-    fn export(&self, page: NonZeroU32) -> ExportPages {
-        export::export(self, page)
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+        export::export(self, page, bytes)
     }
 
     async fn archivable_events(

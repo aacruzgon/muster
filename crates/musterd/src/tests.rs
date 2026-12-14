@@ -48,6 +48,8 @@ enum StatusIs {
 struct StatusOnly {
     status: StatusIs,
     other_calls: AtomicUsize,
+    /// The page size and text budget the last export asked for.
+    export_asked: std::sync::Mutex<Option<(u32, u64)>>,
 }
 
 impl StatusOnly {
@@ -55,6 +57,7 @@ impl StatusOnly {
         Self {
             status,
             other_calls: AtomicUsize::new(0),
+            export_asked: std::sync::Mutex::new(None),
         }
     }
 
@@ -112,7 +115,15 @@ impl Store for StatusOnly {
     async fn show(&self, _: &TaskId, _: &ShowRequest) -> StoreResult<TaskSnapshot> {
         self.other()
     }
-    fn export(&self, _: std::num::NonZeroU32) -> muster_store::ExportPages {
+    fn export(
+        &self,
+        page: std::num::NonZeroU32,
+        bytes: std::num::NonZeroU64,
+    ) -> muster_store::ExportPages {
+        *self
+            .export_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((page.get(), bytes.get()));
         let StatusIs::Exports { breaks } = self.status else {
             return muster_store::ExportPages::ready(vec![self.other()]);
         };
@@ -1681,8 +1692,9 @@ async fn an_export_whose_store_cant_be_read_is_a_problem_before_it_starts() {
 }
 
 /// `GET /v1/export` over a real socket, served by [`serve`], asking for zstd as `muster
-/// export` does: the answer's head and its raw chunked body, read until the server closes.
-async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>) {
+/// export` does: the answer's head and its raw chunked body, read until the server closes,
+/// and the page size and text budget `musterd` asked the store's export for.
+async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>, Option<(u32, u64)>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let listener = bind_listener(loopback(0), Retry::Never, FAST)
@@ -1699,10 +1711,8 @@ async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>) {
         own,
         Arc::new(tokens()),
     ));
-    let state = AppState::new(
-        Arc::new(StatusOnly::new(StatusIs::Exports { breaks })),
-        config(),
-    );
+    let store = Arc::new(StatusOnly::new(StatusIs::Exports { breaks }));
+    let state = AppState::new(Arc::clone(&store), config());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(serve(listener, state, auth, async move {
         let _ = stopped.await;
@@ -1729,7 +1739,11 @@ async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>) {
     let head = String::from_utf8(raw[..split].to_vec())
         .unwrap()
         .to_lowercase();
-    (head, raw[split + 4..].to_vec())
+    let asked = *store
+        .export_asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (head, raw[split + 4..].to_vec(), asked)
 }
 
 /// The data of a chunked body, and whether it ended with its last chunk.
@@ -1755,7 +1769,10 @@ fn dechunk(mut body: &[u8]) -> (Vec<u8>, bool) {
 #[tokio::test]
 async fn a_compressed_export_whose_page_fails_never_ends_on_the_wire() {
     // The control: a whole export ends with its last chunk, and its zstd frame is whole.
-    let (head, body) = export_on_the_wire(false).await;
+    let (head, body, asked) = export_on_the_wire(false).await;
+    // Pages of at most 1,000 records, and of tasks or notes at most 4 MiB of text (GitHub
+    // #444).
+    assert_eq!(asked, Some((1000, 4 << 20)));
     assert!(head.starts_with("http/1.1 200"), "{head}");
     assert!(head.contains("content-encoding: zstd"), "{head}");
     assert!(head.contains("transfer-encoding: chunked"), "{head}");
@@ -1765,7 +1782,7 @@ async fn a_compressed_export_whose_page_fails_never_ends_on_the_wire() {
     assert_eq!(text.lines().count(), 40);
 
     // A page that fails after the first was sent: the answer has begun, and must break.
-    let (head, body) = export_on_the_wire(true).await;
+    let (head, body, _) = export_on_the_wire(true).await;
     assert!(head.starts_with("http/1.1 200"), "{head}");
     assert!(head.contains("content-encoding: zstd"), "{head}");
     let (data, ended) = dechunk(&body);

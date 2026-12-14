@@ -1,7 +1,7 @@
 //! The export's pages (GitHub #392): their plans, their order across pages, their bound and
 //! an early stop.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -14,7 +14,7 @@ use super::*;
 use crate::surreal::Connection;
 use crate::surreal::tests::{Raw, as_user, ctx, mem_store, raw_conn};
 use crate::test_runtime::run;
-use crate::{NewTask, Store, StoreError, StoredResponse, migrate};
+use crate::{NewTask, Store, StoreError, StoredResponse, TaskPatch, migrate};
 
 /// Three projects of 40 tasks; some tasks with two or three edges of a kind, some with three
 /// notes, so a small page ends inside one task's rows.
@@ -83,6 +83,9 @@ fn page(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).unwrap()
 }
 
+/// A text budget no page reaches.
+const ALL: NonZeroU64 = NonZeroU64::MAX;
+
 /// The operators of a plan, top down, as `EXPLAIN` prints them.
 fn operators(plan: &str) -> Vec<&str> {
     plan.lines()
@@ -104,6 +107,56 @@ async fn rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
     conn.run(stmt).await.unwrap().take(0).unwrap()
 }
 
+/// Tasks: a paged range scan from the last task sent, across projects, for the sizes as for
+/// the pages.
+async fn task_pages_are_range_scans(conn: &Raw) {
+    for (sql, (project, number)) in [TASK_PAGE, TASK_SIZES]
+        .into_iter()
+        .flat_map(|sql| [("", 0_i64), ("a", 17), ("b", 40)].map(|after| (sql, after)))
+    {
+        let stmt = Stmt::new(sql)
+            .bind(AFTER_PROJECT, project.to_owned())
+            .bind(AFTER_NUMBER, number)
+            .bind(PAGE, 7_i64);
+        let plan = conn.explain(stmt).await;
+        let range = format!("[record_id: task:['{project}', {number}]>..]");
+        assert_eq!(
+            operators(&plan),
+            ["SelectProject", "Limit", "RecordIdScan"],
+            "{plan}"
+        );
+        assert!(plan.contains(&range), "{range}\n{plan}");
+    }
+    let want: Vec<Json> = rows(
+        conn,
+        Stmt::new("SELECT VALUE record::id(id) FROM task ORDER BY id"),
+    )
+    .await;
+    for size in [1_i64, 7, 40, 1000] {
+        let (mut got, mut after) = (Vec::new(), (String::new(), 0_i64));
+        loop {
+            let stmt = Stmt::new(TASK_PAGE)
+                .bind(AFTER_PROJECT, after.0.clone())
+                .bind(AFTER_NUMBER, after.1)
+                .bind(PAGE, size);
+            let keys: Vec<(String, i64)> = rows(conn, stmt)
+                .await
+                .iter()
+                .map(|row| serde_json::from_value(row["key"].clone()).unwrap())
+                .collect();
+            let full = i64::try_from(keys.len()).unwrap() == size;
+            if let Some(last) = keys.last() {
+                after = last.clone();
+            }
+            got.extend(keys.into_iter().map(|k| serde_json::json!([k.0, k.1])));
+            if !full {
+                break;
+            }
+        }
+        assert_eq!(got, want, "tasks, page {size}");
+    }
+}
+
 #[test]
 fn export_pages_are_ordered_index_and_range_scans() {
     run(|| async {
@@ -120,53 +173,15 @@ fn export_pages_are_ordered_index_and_range_scans() {
             .unwrap();
         let conn = raw_conn(&editor);
 
-        // Tasks: a paged range scan from the last task sent, across projects.
-        for (project, number) in [("", 0_i64), ("a", 17), ("b", 40)] {
-            let stmt = Stmt::new(TASK_PAGE)
-                .bind(AFTER_PROJECT, project.to_owned())
-                .bind(AFTER_NUMBER, number)
-                .bind(PAGE, 7_i64);
-            let plan = conn.explain(stmt).await;
-            let range = format!("[record_id: task:['{project}', {number}]>..]");
-            assert_eq!(
-                operators(&plan),
-                ["SelectProject", "Limit", "RecordIdScan"],
-                "{plan}"
-            );
-            assert!(plan.contains(&range), "{range}\n{plan}");
-        }
-        let want: Vec<Json> = rows(
-            &conn,
-            Stmt::new("SELECT VALUE record::id(id) FROM task ORDER BY id"),
-        )
-        .await;
-        for size in [1_i64, 7, 40, 1000] {
-            let (mut got, mut after) = (Vec::new(), (String::new(), 0_i64));
-            loop {
-                let stmt = Stmt::new(TASK_PAGE)
-                    .bind(AFTER_PROJECT, after.0.clone())
-                    .bind(AFTER_NUMBER, after.1)
-                    .bind(PAGE, size);
-                let keys: Vec<(String, i64)> = rows(&conn, stmt)
-                    .await
-                    .iter()
-                    .map(|row| serde_json::from_value(row["key"].clone()).unwrap())
-                    .collect();
-                let full = i64::try_from(keys.len()).unwrap() == size;
-                if let Some(last) = keys.last() {
-                    after = last.clone();
-                }
-                got.extend(keys.into_iter().map(|k| serde_json::json!([k.0, k.1])));
-                if !full {
-                    break;
-                }
-            }
-            assert_eq!(got, want, "tasks, page {size}");
-        }
+        task_pages_are_range_scans(&conn).await;
 
         // Edges and notes: an ordered index scan from the last task sent, with its rows
         // already sent skipped.
-        for (sql, index, reference) in INDEX_PAGES {
+        for (sql, index) in INDEX_PAGES
+            .map(|(sql, index, _)| (sql, index))
+            .into_iter()
+            .chain([(NOTE_SIZES, "note_task")])
+        {
             let mut cursor = Cursor::start();
             cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
             cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
@@ -182,7 +197,8 @@ fn export_pages_are_ordered_index_and_range_scans() {
             ] {
                 assert!(plan.contains(&part), "{part}\n{plan}");
             }
-
+        }
+        for (sql, index, reference) in INDEX_PAGES {
             let want = pairs(&rows(&conn, Stmt::new(reference)).await, "t", "o");
             let (task, other) = if sql == NOTE_PAGE {
                 ("task_key", "task_rev")
@@ -213,8 +229,12 @@ fn export_pages_are_ordered_index_and_range_scans() {
 /// (GitHub #421).
 #[test]
 fn export_index_pages_name_their_order() {
-    for (sql, _, _) in INDEX_PAGES {
-        let order = if sql == NOTE_PAGE {
+    for sql in INDEX_PAGES
+        .map(|(sql, _, _)| sql)
+        .into_iter()
+        .chain([NOTE_SIZES])
+    {
+        let order = if sql == NOTE_PAGE || sql == NOTE_SIZES {
             " ORDER BY task, task_rev, task_seq LIMIT "
         } else {
             " ORDER BY in, out LIMIT "
@@ -281,13 +301,13 @@ fn uwb(n: u32) -> TaskId {
 /// `begin`, read before the writes, page after page.
 async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     seed_five(store).await;
-    let before = export_within(store, page(1000), Duration::from_mins(1))
+    let before = export_within(store, page(1000), ALL, Duration::from_mins(1))
         .await
         .unwrap();
     assert_eq!(before.tasks.len(), 5);
 
     let (out, mut pages) = ExportPages::channel();
-    let reading = tokio::spawn(read_into(store, page(1), Duration::from_mins(1), out));
+    let reading = tokio::spawn(read_into(store, page(1), ALL, Duration::from_mins(1), out));
     let mut got = Vec::new();
     for _ in 0..2 {
         got.push(pages.next().await.unwrap().unwrap());
@@ -375,13 +395,125 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     );
 
     // A new export sees them all.
-    let after = export_within(store, page(1), Duration::from_mins(1))
+    let after = export_within(store, page(1), ALL, Duration::from_mins(1))
         .await
         .unwrap();
     assert_eq!(after.tasks.len(), 6);
     assert!(after.tasks[4].claim().is_some());
     assert_eq!(after.links.len(), 1);
     assert_eq!(after.notes.len(), 1);
+}
+
+/// Writes made after records were sized and before their pages are read (GitHub #444): with
+/// a budget of one character every page holds one record, and the sizes run ahead of the
+/// pages, since one statement sizes many. A task that grows and a note added among notes
+/// already sized change neither the pages nor their records: the sizes and the records are
+/// read in the export's one snapshot.
+async fn writes_between_sizes_and_pages_are_invisible(store: &SurrealStore) {
+    seed_five(store).await;
+    let now: Timestamp = "2026-12-13T10:00:30Z".parse().unwrap();
+    for (n, task) in [1, 1, 2, 2, 3, 3, 4, 4, 5, 5].into_iter().enumerate() {
+        let key = format!("note-{n}");
+        let _ = store
+            .add_note(
+                &ctx("mac:orch", &key, 10 + u8::try_from(n).unwrap(), now),
+                &uwb(task),
+                muster_core::NoteKind::Progress,
+                format!("note {n}"),
+                &rsp,
+            )
+            .await
+            .unwrap();
+    }
+    let before = export_within(store, page(1000), ALL, Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!((before.tasks.len(), before.notes.len()), (5, 10));
+
+    let (out, mut pages) = ExportPages::channel();
+    let one = NonZeroU64::MIN;
+    let reading = tokio::spawn(read_into(
+        store,
+        page(1000),
+        one,
+        Duration::from_mins(1),
+        out,
+    ));
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(pages.next().await.unwrap().unwrap());
+    }
+    assert!(matches!(got[1], ExportPage::Tasks(ref t) if t[0].id == uwb(1)));
+
+    // Every task is sized; the channel holds two pages, so the fifth task's is read later.
+    let now: Timestamp = "2026-12-13T10:01:00Z".parse().unwrap();
+    let grown = TaskPatch {
+        body: Some("grown ".repeat(1000)),
+        ..TaskPatch::default()
+    };
+    let _ = store
+        .edit_task(
+            &ctx("mac:orch", "during-1", 40, now),
+            &uwb(5),
+            grown,
+            muster_core::EditGuard::Force,
+            &rsp,
+        )
+        .await
+        .unwrap();
+    loop {
+        let next = pages.next().await.unwrap().unwrap();
+        let notes = matches!(next, ExportPage::Notes(_));
+        got.push(next);
+        if notes {
+            break;
+        }
+    }
+    // Every note is sized; the fourth task's third note would come before the fifth task's.
+    let _ = store
+        .add_note(
+            &ctx("mac:orch", "during-2", 41, now),
+            &uwb(4),
+            muster_core::NoteKind::Progress,
+            "written during the export".to_owned(),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    while let Some(page) = pages.next().await {
+        got.push(page.unwrap());
+    }
+    reading.await.unwrap();
+    for page in &got {
+        match page {
+            ExportPage::Tasks(t) => assert_eq!(t.len(), 1, "{page:?}"),
+            ExportPage::Notes(n) => assert_eq!(n.len(), 1, "{page:?}"),
+            ExportPage::Projects(_) | ExportPage::Links(_) => {}
+        }
+    }
+    let during = ExportPages::ready(got.into_iter().map(Ok).collect())
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        during, before,
+        "an export sees no write made after its begin"
+    );
+
+    // A new export sees both.
+    let after = export_within(store, page(1000), one, Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!(after.tasks[4].body.len(), 6000);
+    assert_eq!(after.notes.len(), 11);
+    assert_eq!(after.notes[8].body, "written during the export");
+}
+
+#[test]
+fn writes_between_sizes_and_pages_are_invisible_on_mem() {
+    run(|| async {
+        writes_between_sizes_and_pages_are_invisible(&mem_store().await).await;
+    });
 }
 
 #[test]
@@ -409,11 +541,28 @@ fn writes_between_pages_are_invisible_on_a_server() {
 }
 
 #[test]
+fn writes_between_sizes_and_pages_are_invisible_on_a_server() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        writes_between_sizes_and_pages_are_invisible(&store).await;
+    });
+}
+
+#[test]
 fn an_export_held_past_its_bound_ends_unavailable() {
     run(|| async {
         let store = five_tasks().await;
         assert_eq!(
-            export_within(&store, page(1), Duration::from_mins(1))
+            export_within(&store, page(1), ALL, Duration::from_mins(1))
                 .await
                 .unwrap()
                 .tasks
@@ -423,7 +572,13 @@ fn an_export_held_past_its_bound_ends_unavailable() {
 
         // A reader that doesn't read holds the export at its third page, past its bound.
         let (out, pages) = ExportPages::channel();
-        let reading = tokio::spawn(read_into(&store, page(1), Duration::from_millis(300), out));
+        let reading = tokio::spawn(read_into(
+            &store,
+            page(1),
+            ALL,
+            Duration::from_millis(300),
+            out,
+        ));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let err = pages.collect().await.unwrap_err();
         assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
@@ -436,7 +591,7 @@ fn a_dropped_export_stops_reading() {
     run(|| async {
         let store = five_tasks().await;
         let (out, mut pages) = ExportPages::channel();
-        let reading = tokio::spawn(read_into(&store, page(1), Duration::from_mins(5), out));
+        let reading = tokio::spawn(read_into(&store, page(1), ALL, Duration::from_mins(5), out));
         assert!(matches!(
             pages.next().await,
             Some(Ok(ExportPage::Projects(_)))
@@ -446,5 +601,142 @@ fn a_dropped_export_stops_reading() {
             .await
             .expect("the export stops once its reader has gone")
             .unwrap();
+    });
+}
+
+/// A statement sizes few records at first and after large ones, more after small ones, and
+/// never more than the page has room for; none once the page is full or the records end.
+#[test]
+fn a_size_read_takes_more_records_after_small_ones() {
+    let limits = Limits {
+        page: page(1000),
+        bytes: NonZeroU64::new(10_000).unwrap(),
+    };
+    let mut sizes = Sizes::new(limits);
+    let ask = |sizes: &Sizes| sizes.wants().map(NonZeroU32::get);
+    let add = |sizes: &mut Sizes, records: u32, size: u64| {
+        let asked = sizes.wants().unwrap();
+        sizes.add((0..records).map(|_| size), asked);
+    };
+    assert_eq!(ask(&sizes), Some(SIZE_LARGE));
+    add(&mut sizes, 100, 1);
+    assert_eq!(ask(&sizes), Some(SIZE_SMALL));
+    add(&mut sizes, 500, 1);
+    // 600 held: the page has room for 400.
+    assert_eq!(ask(&sizes), Some(400));
+    add(&mut sizes, 400, 1);
+    assert_eq!(ask(&sizes), None, "a page's count");
+    assert_eq!(sizes.next_page().map(NonZeroU32::get), Some(1000));
+
+    add(&mut sizes, 500, 100);
+    assert_eq!(ask(&sizes), None, "a page's text");
+    assert_eq!(sizes.next_page().map(NonZeroU32::get), Some(100));
+    // The last read held five pages of text: the next one is small again.
+    while sizes.next_page().is_some() {}
+    assert_eq!(ask(&sizes), Some(SIZE_LARGE));
+    add(&mut sizes, 99, 1);
+    assert_eq!(ask(&sizes), None, "the last record");
+}
+
+/// A note's size as [`NOTE_SIZES`] reads it is [`Note::text_len`]: characters, not UTF-8 bytes
+/// or UTF-16 units, for two-, three- and four-byte characters and combining marks alike
+/// (GitHub #444). A page cut by one and checked by the other would be cut wrongly.
+#[test]
+fn a_notes_size_in_surrealql_is_its_text_len() {
+    run(|| async {
+        let store = mem_store().await;
+        seed_five(&store).await;
+        let bodies = [
+            String::new(),
+            "plain".to_owned(),
+            "é ü ñ ß".to_owned(),
+            "✓ → 日本語".to_owned(),
+            "😀🎉 𝄞".to_owned(),
+            "e\u{301}a\u{308}".to_owned(),
+            "ü".repeat(5000),
+        ];
+        let now: Timestamp = "2026-12-13T10:00:30Z".parse().unwrap();
+        for (n, body) in bodies.iter().enumerate() {
+            let _ = store
+                .add_note(
+                    &ctx(
+                        "mac:orch",
+                        &format!("note-{n}"),
+                        10 + u8::try_from(n).unwrap(),
+                        now,
+                    ),
+                    &uwb(1),
+                    muster_core::NoteKind::Progress,
+                    body.clone(),
+                    &rsp,
+                )
+                .await
+                .unwrap();
+        }
+        let notes = export_within(&store, page(1000), ALL, Duration::from_mins(1))
+            .await
+            .unwrap()
+            .notes;
+        let want: Vec<u64> = notes.iter().map(Note::text_len).collect();
+        assert_eq!(want, [0, 5, 7, 7, 4, 4, 5000]);
+        let got: Vec<u64> = rows(
+            &crate::surreal::tests::raw(&store),
+            Cursor::start().bind(Stmt::new(NOTE_SIZES), page(1000)),
+        )
+        .await
+        .into_iter()
+        .map(|row| serde_json::from_value(row["size"].clone()).unwrap())
+        .collect();
+        assert_eq!(got, want);
+    });
+}
+
+/// At `musterd`'s budget of 4 MiB, a record of 4 MiB ends its page, with the records before
+/// it, and the next page starts after it; a page never comes out empty (GitHub #444).
+#[test]
+fn a_record_of_the_whole_budget_ends_its_page() {
+    run(|| async {
+        let store = mem_store().await;
+        seed_five(&store).await;
+        let budget = NonZeroU64::new(4 << 20).unwrap();
+        // Written as they are stored: a write through the store this large passes the
+        // call's deadline in a debug build.
+        let big = Param::new("big");
+        let _ = crate::surreal::tests::raw(&store)
+            .run(
+                Stmt::new(
+                    "UPDATE task:['uwb', 3] SET body = $big;
+                    FOR $at IN [[1, 'a'], [2, $big], [3, 'b'], [4, 'c']] {
+                        CREATE note SET task = task:['uwb', 1], author = 'mac:w',
+                            kind = 'progress', body = $at[1],
+                            created_at = d'2026-12-13T00:00:00Z', task_rev = $at[0],
+                            task_seq = 0;
+                    };",
+                )
+                .bind(big, "x".repeat(4 << 20)),
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let (out, mut pages) = ExportPages::channel();
+        let reading = tokio::spawn(read_into(
+            &store,
+            page(1000),
+            budget,
+            Duration::from_mins(1),
+            out,
+        ));
+        let (mut tasks, mut notes): (Vec<Vec<u32>>, Vec<Vec<u64>>) = (Vec::new(), Vec::new());
+        while let Some(next) = pages.next().await {
+            match next.unwrap() {
+                ExportPage::Tasks(t) => tasks.push(t.iter().map(|t| t.id.number.get()).collect()),
+                ExportPage::Notes(n) => notes.push(n.iter().map(Note::text_len).collect()),
+                ExportPage::Projects(_) | ExportPage::Links(_) => {}
+            }
+        }
+        reading.await.unwrap();
+        assert_eq!(tasks, [vec![1, 2, 3], vec![4, 5]]);
+        assert_eq!(notes, [vec![1, 4 << 20], vec![1, 1]]);
     });
 }
