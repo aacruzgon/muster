@@ -29,7 +29,13 @@
 //! main thread signals it, and only before it has reaped it, so a signal never goes to a pid
 //! that another process has taken since.
 //!
+//! A deploy that raises the server's oldest supported CLI while a run is going leaves this
+//! process refused: it then makes its requests through the newly installed `muster`
+//! (`handover`).
+//!
 //! Standard output is the command's: everything here goes to stderr.
+
+mod handover;
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
@@ -45,9 +51,9 @@ use std::time::{Duration, Instant};
 use jiff::SignedDuration;
 use muster_api::{
     ActorView, BlockBody, ClaimBody, ClaimResponse, CloseBody, NextClaimBody, NoteBody, NoteView,
-    ReleaseBody, RenewBody, RenewResponse, TaskView,
+    ReleaseBody, RenewBody, RenewResponse, TaskDetail, TaskView,
 };
-use muster_core::{BlockedOn, ClaimToken, EventVerb, ExitCode, Lease, NoteKind, Outcome, TaskId};
+use muster_core::{BlockedOn, EventVerb, ExitCode, Lease, NoteKind, Outcome, TaskId};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::{Pid, getsid};
 use signal_hook::consts::{
@@ -58,6 +64,7 @@ use signal_hook::iterator::SignalsInfo;
 use signal_hook::iterator::exfiltrator::WithOrigin;
 use signal_hook::low_level::siginfo::Cause;
 
+use self::handover::Handover;
 use super::Context;
 use super::shared;
 use crate::cli::RunArgs;
@@ -86,6 +93,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// The most of a report file that is recorded. A request may be 4 MiB, and JSON can write
 /// one byte as six.
 const MAX_REPORT: usize = 512 * 1024;
+
+/// The most of a block's reason that goes to the installed `muster` as an argument, which
+/// Linux caps at 128 KiB; the whole of a longer one is added as the report note.
+const MAX_REASON_ARGUMENT: usize = 64 * 1024;
 
 /// How many times the task's history is read while `musterd` answers busy, [`BUSY_PAUSE`]
 /// apart: its pages wait a second for a turn (GitHub #464), so about ten seconds in all.
@@ -239,6 +250,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
     });
     // Before the claim, so a temporary directory that can't be written costs no claim.
     let mut report = ReportDir::create(&run_id)?;
+    let handover = Handover::new(&run_id);
     // And so is this: from here a Ctrl-C is a message, not the end of this process.
     let (events, inbox) = mpsc::channel();
     let _catcher = Catcher::start(&events)?;
@@ -263,7 +275,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
     if let Some(signal) = interrupted(&inbox) {
         let note =
             format!("muster run was interrupted by signal {signal} before `{program}` started");
-        give_back(&ctx, &claimed, note);
+        give_back(&ctx, &handover, &claimed, note);
         return Ok(Done {
             status: Ended::Killed(signal).status(),
             signal: Some(signal),
@@ -274,6 +286,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
         Err(e) => {
             give_back(
                 &ctx,
+                &handover,
                 &claimed,
                 format!("muster run couldn't start `{program}`: {e}{}", cause_of(&e)),
             );
@@ -281,7 +294,9 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
         }
     };
     forward_early(&child, &inbox);
-    let (status, claim) = supervise(&ctx, &claimed, lease, &mut child, &events, &inbox)?;
+    let (status, claim) = supervise(
+        &ctx, &handover, &claimed, lease, &mut child, &events, &inbox,
+    )?;
     let ended = Ended::from(status);
     match claim {
         Claim::Held => {}
@@ -298,7 +313,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
         args.block_on,
         read_report(&report.file()),
     );
-    match record.write(&ctx, &claimed.task, claimed.token.clone()) {
+    match record.write(&ctx, &handover, &claimed) {
         Ok(did) => {
             say(format_args!(
                 "{did} {} ({})",
@@ -307,25 +322,40 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
             ));
             Ok(Done::of(ended))
         }
-        // The command may have closed or blocked its task since the last renewal.
-        Err(e) if e.exit_code() == ExitCode::LeaseLost => match who_ended(&ctx, &claimed) {
-            Ender::Command => Ok(left_as_it_is(&claimed.task, ended, &program)),
-            Ender::Other => {
-                report.keep_if_written();
-                Err(e)
-            }
-            Ender::Unknown => {
-                report.keep_if_written();
-                let task = claimed.task.clone();
-                Err(CliError::command(
-                    ExitCode::Busy,
-                    RunError::HistoryBusy { task, program },
-                ))
-            }
-        },
-        Err(e) => {
+        Err(e) => unrecorded(&ctx, &handover, &claimed, &mut report, ended, program, e),
+    }
+}
+
+/// How to end when the write that records the exit failed with `e`. A command that had closed
+/// or blocked its task itself, since the last renewal, ends the run as it ended. Otherwise the
+/// report is kept, and a history too busy to say which it was is exit 5, not a lost lease.
+fn unrecorded(
+    ctx: &Context,
+    handover: &Handover,
+    claimed: &ClaimResponse,
+    report: &mut ReportDir,
+    ended: Ended,
+    program: String,
+    e: CliError,
+) -> Result<Done, CliError> {
+    let who = if e.exit_code() == ExitCode::LeaseLost {
+        who_ended(ctx, handover, claimed)
+    } else {
+        Ender::Other
+    };
+    match who {
+        Ender::Command => Ok(left_as_it_is(&claimed.task, ended, &program)),
+        Ender::Other => {
             report.keep_if_written();
             Err(e)
+        }
+        Ender::Unknown => {
+            report.keep_if_written();
+            let task = claimed.task.clone();
+            Err(CliError::command(
+                ExitCode::Busy,
+                RunError::HistoryBusy { task, program },
+            ))
         }
     }
 }
@@ -385,14 +415,24 @@ enum Ender {
     Unknown,
 }
 
-/// Reads the task's history to say who ended the claim. A busy answer is no answer: it is
-/// read again [`BUSY_PAUSE`] later, up to [`HISTORY_TRIES`] times. Any other failure counts
-/// as [`Ender::Other`], a lost lease.
-fn who_ended(ctx: &Context, claimed: &ClaimResponse) -> Ender {
+/// Reads the task's history to say who ended the claim, through the installed `muster` once
+/// the server refuses this CLI. A busy answer, from either, is no answer: it is read again
+/// [`BUSY_PAUSE`] later, up to [`HISTORY_TRIES`] times. Any other failure counts as
+/// [`Ender::Other`], a lost lease.
+fn who_ended(ctx: &Context, handover: &Handover, claimed: &ClaimResponse) -> Ender {
     let mut tries = HISTORY_TRIES;
     // Every page: the last `closed` or `blocked` event is in the newest.
     let detail = loop {
-        match ctx.client.task_detail(&claimed.task, false, true) {
+        let read = handover.request(
+            || Ok(ctx.client.task_detail(&claimed.task, false, true)?),
+            |installed| {
+                let id = claimed.task.to_string();
+                let shown = installed.muster(ctx, claimed, &["show", &id, "--events"], "")?;
+                serde_json::from_slice::<TaskDetail>(&shown)
+                    .map_err(|e| CliError::command(ExitCode::Internal, e))
+            },
+        );
+        match read {
             Ok(detail) => break detail,
             Err(e) if e.exit_code() == ExitCode::Busy => {
                 tries -= 1;
@@ -486,12 +526,12 @@ fn cause_of(e: &RunError) -> String {
 
 /// Releases a claim whose command never ran, with `note` saying why. A release that fails is
 /// printed: the lease then runs out as usual.
-fn give_back(ctx: &Context, claimed: &ClaimResponse, note: String) {
+fn give_back(ctx: &Context, handover: &Handover, claimed: &ClaimResponse, note: String) {
     let record = Record::Release {
         note: Some(note),
         kind: NoteKind::Progress,
     };
-    match record.write(ctx, &claimed.task, claimed.token.clone()) {
+    match record.write(ctx, handover, claimed) {
         Ok(did) => say(format_args!("{did} {}", claimed.task)),
         Err(e) => crate::print_problem(&e.problem(), ctx.output),
     }
@@ -590,6 +630,7 @@ enum Claim {
 /// status, and what became of the claim.
 fn supervise(
     ctx: &Context,
+    handover: &Handover,
     claimed: &ClaimResponse,
     lease: Lease,
     child: &mut Child,
@@ -598,7 +639,7 @@ fn supervise(
 ) -> Result<(ExitStatus, Claim), CliError> {
     let ended = thread::scope(|scope| {
         let (stop, stopped) = mpsc::channel::<()>();
-        scope.spawn(move || keep_renewing(ctx, claimed, lease, &stopped, events));
+        scope.spawn(move || keep_renewing(ctx, handover, claimed, lease, &stopped, events));
         let ended = watch(child, inbox);
         // The renewer leaves, after the request it may be in: none is in flight when the
         // exit is recorded.
@@ -612,6 +653,7 @@ fn supervise(
 /// over. A renewal that fails otherwise is tried again at the next turn.
 fn keep_renewing(
     ctx: &Context,
+    handover: &Handover,
     claimed: &ClaimResponse,
     lease: Lease,
     stopped: &Receiver<()>,
@@ -628,12 +670,21 @@ fn keep_renewing(
         stopped.recv_timeout(next.saturating_duration_since(Instant::now()))
     {
         next = Instant::now() + jittered(period, fastrand::f64());
-        let Err(e) = shared::post::<_, RenewResponse>(ctx, &path, &body) else {
+        let renewed = handover.request(
+            || shared::post::<_, RenewResponse>(ctx, &path, &body).map(drop),
+            |installed| {
+                let (id, lease) = (claimed.task.to_string(), String::from(lease));
+                installed
+                    .muster(ctx, claimed, &["renew", &id, "--lease", &lease], "")
+                    .map(drop)
+            },
+        );
+        let Err(e) = renewed else {
             continue;
         };
         match e.exit_code() {
             ExitCode::LeaseLost => {
-                let event = match who_ended(ctx, claimed) {
+                let event = match who_ended(ctx, handover, claimed) {
                     Ender::Command => Event::Finished,
                     Ender::Other => Event::Lost(e),
                     // No reason to stop the command: the next renewal looks again.
@@ -809,53 +860,97 @@ impl Record {
         }
     }
 
-    /// Writes it with the claim's token, and what it did.
+    /// Writes it with the claim's token, and what it did. Each request is one the installed
+    /// `muster` can make instead, should the server refuse this CLI.
     fn write(
         self,
         ctx: &Context,
-        task: &TaskId,
-        token: ClaimToken,
+        handover: &Handover,
+        claimed: &ClaimResponse,
     ) -> Result<&'static str, CliError> {
-        let path = |rest| shared::task_path(task, rest);
+        let path = |rest| shared::task_path(&claimed.task, rest);
+        let id = claimed.task.to_string();
+        let installed = |arguments: &[&str], input: &str, by: &Handover| {
+            by.muster(ctx, claimed, arguments, input).map(drop)
+        };
         match self {
             Self::Close { report } => {
                 let body = CloseBody {
-                    token: Some(token),
+                    token: Some(claimed.token.clone()),
                     force: false,
                     outcome: Outcome::Done,
-                    report: Some(report),
+                    report: Some(report.clone()),
                 };
-                shared::post::<_, TaskView>(ctx, &path("/close"), &body)?;
+                handover.request(
+                    || shared::post::<_, TaskView>(ctx, &path("/close"), &body).map(drop),
+                    |by| {
+                        let close = ["close", &id, "--outcome", "done", "--report", "-"];
+                        installed(&close, &report, by)
+                    },
+                )?;
                 Ok("closed")
             }
             Self::Release { note, kind } => {
                 let body = ReleaseBody {
-                    token,
-                    note,
+                    token: claimed.token.clone(),
+                    note: note.clone(),
                     note_kind: kind,
                 };
-                shared::post::<_, TaskView>(ctx, &path("/release"), &body)?;
+                handover.request(
+                    || shared::post::<_, TaskView>(ctx, &path("/release"), &body).map(drop),
+                    |by| {
+                        let mut release = vec!["release", &id];
+                        if note.is_some() {
+                            release.extend(["--note", "-", "--note-kind", kind_argument(kind)]);
+                        }
+                        installed(&release, note.as_deref().unwrap_or_default(), by)
+                    },
+                )?;
                 Ok("released")
             }
             Self::Block { reason, report } => {
                 let body = BlockBody {
-                    token: Some(token),
+                    token: Some(claimed.token.clone()),
                     force: false,
                     on: BlockedOn::Person,
-                    reason,
+                    reason: reason.clone(),
                 };
-                shared::post::<_, TaskView>(ctx, &path("/block"), &body)?;
+                let short = &reason[..reason.floor_char_boundary(MAX_REASON_ARGUMENT)];
+                let mut cut = false;
+                handover.request(
+                    || shared::post::<_, TaskView>(ctx, &path("/block"), &body).map(drop),
+                    |by| {
+                        cut = short.len() < reason.len();
+                        let why = format!("--reason={short}");
+                        installed(&["block", &id, "--on", "person", &why], "", by)
+                    },
+                )?;
                 // After the block, so nothing is written to a task that was taken.
-                if let Some(text) = report {
+                if let Some(text) = report.or_else(|| cut.then(|| reason.clone())) {
                     let note = NoteBody {
                         kind: NoteKind::Report,
-                        body: text,
+                        body: text.clone(),
                     };
-                    shared::post::<_, NoteView>(ctx, &path("/notes"), &note)?;
+                    handover.request(
+                        || shared::post::<_, NoteView>(ctx, &path("/notes"), &note).map(drop),
+                        |by| {
+                            let add = ["note", &id, "--kind", "report", "--body", "-"];
+                            installed(&add, &text, by)
+                        },
+                    )?;
                 }
                 Ok("blocked")
             }
         }
+    }
+}
+
+/// The `--note-kind` of the two kinds a run's release writes.
+fn kind_argument(kind: NoteKind) -> &'static str {
+    if kind == NoteKind::Report {
+        "report"
+    } else {
+        "progress"
     }
 }
 

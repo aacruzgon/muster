@@ -1,7 +1,7 @@
 # Muster CLI reference
 
-A summary of what an agent uses most, checked against `muster --help` (CLI 0.1.0) and the docs
-on 2026-12-10. [CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands) is the full reference;
+A summary of what an agent uses most, checked against `muster --help` (CLI 0.2.0) and the docs
+on 2026-12-14. [CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands) is the full reference;
 `muster <command> --help` is the installed CLI's own.
 
 ## Who you are, which project, which token
@@ -80,12 +80,12 @@ the server checks only the machine token, the claim token and `--force`.
 
 Nothing in Muster's guarantees depends on Rex ([Muster without Rex](https://github.com/aacruzgon/muster/blob/main/docs/without-rex.md)).
 
-- **`muster run`** (roadmap C4, not in the CLI yet) will do for one command what
+- **`muster run --task ID|--next -- COMMAND`** does for one command what
   `rex-agent spawn --task` does: claim, run the command with `MUSTER_AGENT`, `MUSTER_TASK`,
   `MUSTER_TOKEN`, `MUSTER_PROJECT` and a `MUSTER_REPORT` file, renew on a timer, and close
   (`--close-on-success`), block (`--block-on CODE`) or release when it exits
   ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#muster-run)).
-- **By hand, today:**
+- **By hand:**
 
   ```sh
   export MUSTER_AGENT=build-1

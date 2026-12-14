@@ -36,9 +36,9 @@ use std::io::{self, BufRead as _, BufReader, ErrorKind, Read};
 use std::time::Instant;
 
 use muster_api::{
-    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_PASSIVE,
-    HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY,
-    HEADER_MIN_CLI_VERSION, Method, Problem, TaskDetail,
+    API_VERSION, CliVersion, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER,
+    HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION,
+    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem, TaskDetail, cli_too_old,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, TaskId};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -1079,39 +1079,16 @@ fn check_versions(v: &Versions) -> Result<(), VersionError> {
     if api > API_VERSION {
         return Err(VersionError::ServerNewer { server: api });
     }
-    let min = SemVer::parse(min).ok_or(VersionError::Unreadable {
+    let min = CliVersion::parse(min).ok_or(VersionError::Unreadable {
         header: HEADER_MIN_CLI_VERSION,
     })?;
-    let ours = SemVer::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
+    let ours = CliVersion::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
     if min > ours {
         return Err(VersionError::CliTooOld {
             min: min.to_string(),
         });
     }
     Ok(())
-}
-
-/// `major.minor.patch`; a pre-release or build suffix is ignored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SemVer(u64, u64, u64);
-
-impl SemVer {
-    fn parse(s: &str) -> Option<Self> {
-        let core = s.trim().split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let version = Self(
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        );
-        parts.next().is_none().then_some(version)
-    }
-}
-
-impl core::fmt::Display for SemVer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
-    }
 }
 
 /// Why a request failed.
@@ -1198,7 +1175,7 @@ pub enum VersionError {
         server: u16,
     },
     /// The server no longer supports this CLI.
-    #[error("the server needs CLI {min} or newer, and this is {CLI_VERSION}")]
+    #[error("{}", cli_too_old(min, &CLI_VERSION))]
     CliTooOld {
         /// The oldest CLI the server supports.
         min: String,
@@ -2842,16 +2819,6 @@ mod tests {
         );
         assert_eq!(e.exit_code(), ExitCode::VersionMismatch);
         assert_eq!(server.seen().len(), 1);
-    }
-
-    #[test]
-    fn versions_compare_by_number_not_by_text() {
-        let v = |s| SemVer::parse(s).unwrap();
-        assert!(v("0.10.0") > v("0.9.0"));
-        assert_eq!(v("1.0.0-rc.1"), v("1.0.0"));
-        assert!(SemVer::parse("1.2").is_none());
-        assert!(SemVer::parse("1.2.3.4").is_none());
-        assert!(SemVer::parse("a.b.c").is_none());
     }
 
     #[test]
