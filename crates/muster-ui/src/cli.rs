@@ -77,9 +77,13 @@ pub struct RenderArgs {
     /// when absent.
     #[arg(long)]
     pub tz: Option<String>,
-    /// Draw this task as a click on its card or strip shows it, over the screen.
+    /// The task: with `task`, its detail (05); with another screen, the task as `b` in
+    /// its detail shows it, `muster show` with its Markdown set, over that screen.
     #[arg(long)]
     pub task: Option<String>,
+    /// The agent of `agent`'s detail (06), such as `mac:r4-notifier`.
+    #[arg(long)]
+    pub agent: Option<String>,
 }
 
 /// A screen by name.
@@ -95,6 +99,11 @@ pub enum ScreenArg {
     Inbox,
     /// The debrief, since you left (03); its text form below 100 columns.
     Debrief,
+    /// A task's detail, what backs its close (05), of `--task`; its text form below 100
+    /// columns.
+    Task,
+    /// An agent's detail (06), of `--agent`; its text form below 100 columns.
+    Agent,
 }
 
 /// A theme by name.

@@ -1,0 +1,999 @@
+//! Task detail (wireframe 05): what backs this close. The header states the verdict and
+//! the evidence ladder's count; then the brief, acceptance (claimed, never verified by
+//! what Muster records yet), the report and the notes; the provenance chain, each step
+//! marked by its source; the links, the claims, cost (later) and the source legend; the
+//! task's lane; and who was told. Its narrow form, below 100 columns and on `t`, keeps
+//! that reading order as text, and is the text twin of `@<task>`.
+
+#![expect(
+    clippy::many_single_char_names,
+    reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model, p the provenance"
+)]
+
+use jiff::Timestamp;
+use muster_core::{Status, TaskId};
+use ratatui_core::layout::Rect;
+
+use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
+use super::{NARROW_BELOW, Screen, keys_and_address, not_yet, section, share_cell, tab_row};
+use crate::canvas::{Canvas, Pen, Target, width};
+use crate::graphic::Graphic;
+use crate::markdown;
+use crate::model::{Display, Model, short};
+use crate::provenance::{Provenance, RUNGS, Source, Step, Story};
+use crate::theme::Ink;
+
+/// The keys of the wide form's key row.
+const KEYS: [(&str, &str); 6] = [
+    ("b", "brief"),
+    ("a", "its agent"),
+    ("t", "text form"),
+    ("esc", "back"),
+    ("r", "read now"),
+    ("q", "quit"),
+];
+
+/// The keys of the narrow form's.
+/// Every key keeps its place; a narrow pane drops the words.
+const NARROW_KEYS: [(&str, &str); 4] = [("esc", ""), ("j k", ""), ("b", ""), ("q", "")];
+
+/// Draws task `id` over `from`'s tab row: the wide form, or the narrow form below
+/// [`NARROW_BELOW`] columns or when `text` asks for it, scrolled by `scroll`. Returns the
+/// largest scroll that still shows the narrow form's last line (0 for the wide form).
+pub fn draw(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    from: Screen,
+    id: &TaskId,
+    text: bool,
+    scroll: u16,
+) -> u16 {
+    let address = format!("@{id}");
+    let Some(p) = Provenance::new(m, id) else {
+        tab_row(m, c, from);
+        crumbs(m, c, from, &id.to_string());
+        let room = c.width().saturating_sub(2);
+        c.text_in(
+            1,
+            3,
+            &format!("{id} isn't in the task list."),
+            room,
+            Pen::new(Ink::Fg),
+        );
+        c.text_in(
+            1,
+            4,
+            &format!("$ muster show {id} --notes"),
+            room,
+            Pen::new(Ink::Fg2),
+        );
+        keys_and_address(c, &[("esc", "back"), ("q", "quit")], &address);
+        return 0;
+    };
+    if text || c.width() < NARROW_BELOW {
+        return narrow(m, c, &p, scroll);
+    }
+    tab_row(m, c, from);
+    crumbs(m, c, from, &id.to_string());
+    let w = c.width().saturating_sub(2);
+    head(m, c, &p, 1, 3, w);
+    let bottom = c.height().saturating_sub(1);
+    // The lane's six rows, then who was told: its head, its notices and the line on
+    // what can't be read, each block after a blank row.
+    let lower = 10 + u16::try_from(p.told.len()).unwrap_or(0).min(4);
+    let top = 6;
+    let rows = bottom.saturating_sub(top + lower).max(8);
+    let left = w * 38 / 100;
+    let middle = w * 36 / 100;
+    let right_w = w.saturating_sub(left + middle + 4);
+    let xm = 1 + left + 2;
+    let xr = xm + middle + 2;
+    brief(m, c, &p, 1, top, left, rows);
+    c.vrule(xm - 1, top, rows, Ink::Line);
+    chain(m, c, &p, xm, top, middle, rows);
+    c.vrule(xr - 1, top, rows, Ink::Line);
+    facts(m, c, &p, xr, top, right_w, rows);
+    let y = top + rows + 1;
+    let y = lane(m, c, &p, 1, y, w);
+    told(m, c, &p, 1, y + 1, w, bottom.saturating_sub(y + 1));
+    keys_and_address(c, &KEYS, &address);
+    0
+}
+
+/// The task's status in words: `closed · done`, `claimed · mac:r4-notifier`.
+fn status_words(p: &Provenance) -> String {
+    let t = &p.task;
+    match p.display {
+        Display::Closed => {
+            let outcome = t
+                .outcome
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            format!("closed · {outcome}")
+        }
+        Display::Claimed => match &t.claim {
+            Some(c) => format!("claimed · {}", c.agent),
+            None => "claimed".to_owned(),
+        },
+        Display::OnYou => "blocked on you".to_owned(),
+        Display::Blocked => match t.blocked.as_ref().map(|b| b.on.to_string()) {
+            Some(on) => format!("blocked on {on}"),
+            None => "blocked".to_owned(),
+        },
+        other => other.name().to_owned(),
+    }
+}
+
+/// The verdict chip: `evidence: 4 of 7 rungs`.
+fn verdict(p: &Provenance) -> String {
+    format!("evidence: {} of 7 rungs", p.evidence())
+}
+
+/// The status glyph's ink.
+const fn glyph_ink(d: Display) -> Ink {
+    match d {
+        Display::OnYou => Ink::You,
+        Display::Closed => Ink::Fg2,
+        _ => Ink::Fg,
+    }
+}
+
+/// The title and the chips under it.
+fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
+    let t = &p.task;
+    let at = c.text(
+        x,
+        y,
+        &format!("{} ", p.display.glyph()),
+        Pen::bold(glyph_ink(p.display)),
+    );
+    let at = c.text(at, y, &t.id.to_string(), Pen::bold(Ink::Fg));
+    c.text_in(
+        at + 2,
+        y,
+        t.title.as_str(),
+        (x + w).saturating_sub(at + 2),
+        Pen::bold(Ink::Fg),
+    );
+    let mut items: Vec<(String, Pen)> = vec![
+        (status_words(p), Pen::new(Ink::Fg)),
+        (format!("p{}", t.priority.get()), Pen::new(Ink::Fg2)),
+    ];
+    let kind = t.kind.to_string();
+    if kind != "task" {
+        items.push((kind, Pen::new(Ink::Fg2)));
+    }
+    items.extend(
+        t.labels
+            .iter()
+            .take(3)
+            .map(|l| (l.clone(), Pen::new(Ink::Fg2))),
+    );
+    if let Some(parent) = p.links.iter().find(|l| l.kind == "parent") {
+        items.push((
+            format!("epic {} {}", parent.other, parent.title),
+            Pen::new(Ink::Fg2),
+        ));
+    }
+    let time = if p.display == Display::Closed {
+        t.updated_at
+    } else {
+        t.created_at
+    };
+    items.push((when(m, time), Pen::new(Ink::Fg2)));
+    items.push((verdict(p), Pen::bold(Ink::Pane).on(Ink::Fg)));
+    if p.missed_audit {
+        items.push((
+            "missed audit".to_owned(),
+            Pen::bold(Ink::Pane).on(Ink::Alarm),
+        ));
+    }
+    if p.before_audits {
+        items.push(("no audit recorded".to_owned(), Pen::new(Ink::Fg2)));
+    }
+    if p.audit().is_some_and(crate::provenance::Audit::stale) {
+        items.push((
+            "audit may be stale".to_owned(),
+            Pen::bold(Ink::Fg).on(Ink::WarnBg),
+        ));
+    }
+    chips(c, x + 2, y + 1, w.saturating_sub(2), &items);
+    if let Some(why) = &p.failure {
+        c.text_in(
+            x + 2,
+            y + 2,
+            &format!("▲ not all read in full: {why}"),
+            w,
+            Pen::new(Ink::Warn),
+        );
+    } else if let Story::Partial { since } = p.story {
+        let words = since.map_or_else(
+            || "its events aren't read yet: they are read when it opens".to_owned(),
+            |at| {
+                format!(
+                    "its events since {} only: the rest are read when it opens",
+                    m.clock(at)
+                )
+            },
+        );
+        c.text_in(x + 2, y + 2, &words, w, Pen::new(Ink::Fg3));
+    }
+}
+
+/// The left column: the brief, acceptance, the report and the notes.
+fn brief(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, rows: u16) {
+    let bottom = y + rows;
+    let t = &p.task;
+    section(
+        c,
+        x,
+        y,
+        w,
+        "BRIEF",
+        &[("b: the whole task", Pen::new(Ink::Fg3))],
+    );
+    let mut row = y + 1;
+    let body = markdown::flat(&t.body);
+    if body.is_empty() {
+        c.text_in(x, row, "no brief", w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    for line in markdown::wrap_plain(&body, w, 5) {
+        c.text_in(x, row, &line, w, Pen::new(Ink::Fg));
+        row += 1;
+    }
+    row += 1;
+    let n = p.criteria.len().to_string();
+    section(
+        c,
+        x,
+        row,
+        w,
+        "ACCEPTANCE",
+        &[
+            (&n, Pen::new(Ink::Fg2)),
+            ("· who says it is met", Pen::new(Ink::Fg3)),
+        ],
+    );
+    row += 1;
+    if p.criteria.is_empty() {
+        c.text_in(x, row, "none given", w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    for crit in &p.criteria {
+        if row >= bottom {
+            break;
+        }
+        let (mark, said, ink) = if crit.claimed {
+            ("◌", "claimed · report only", Ink::Warn)
+        } else {
+            ("○", "open", Ink::Fg3)
+        };
+        let tag = u16::try_from(width(said)).unwrap_or(0) + 2;
+        c.text(x, row, mark, Pen::new(ink));
+        c.text_in(
+            x + 2,
+            row,
+            &crit.text,
+            w.saturating_sub(tag + 2),
+            Pen::new(Ink::Fg),
+        );
+        right(c, x, x + w, row, said, Pen::new(ink));
+        row += 1;
+    }
+    for line in markdown::wrap_plain(
+        "claimed = the worker's report says so; verified = an audit, test or check outside \
+         the worker: not recorded per criterion until procedures",
+        w,
+        2,
+    ) {
+        if row < bottom {
+            c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
+            row += 1;
+        }
+    }
+    row += 1;
+    if row + 2 < bottom {
+        row = report(m, c, p, x, row, w, bottom);
+    }
+    if row + 2 < bottom {
+        notes(m, c, p, x, row + 1, w, bottom);
+    }
+}
+
+/// The report, quoted; returns the row after it.
+fn report(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    p: &Provenance,
+    x: u16,
+    y: u16,
+    w: u16,
+    bottom: u16,
+) -> u16 {
+    let t = &p.task;
+    let by = match (p.holder(), p.display == Display::Closed) {
+        (Some(h), true) => format!("{h} · {}", m.clock(t.updated_at)),
+        (Some(h), false) => h.to_string(),
+        (None, _) => String::new(),
+    };
+    section(c, x, y, w, "REPORT", &[(&by, Pen::new(Ink::Fg3))]);
+    let mut row = y + 1;
+    if let Some(text) = t
+        .report
+        .as_deref()
+        .map(markdown::flat)
+        .filter(|r| !r.is_empty())
+    {
+        let most = usize::from(bottom.saturating_sub(row).min(4));
+        for (i, line) in markdown::wrap_plain(&text, w.saturating_sub(1), most)
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if i == 0 { "“" } else { " " };
+            c.text_in(x, row, &format!("{lead}{line}"), w, Pen::new(Ink::Fg));
+            row += 1;
+        }
+    } else {
+        c.text_in(x, row, "no report yet", w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    row
+}
+
+/// The notes, newest first, as many as fit.
+fn notes(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, bottom: u16) {
+    let n = p.notes.len().to_string();
+    section(
+        c,
+        x,
+        y,
+        w,
+        "NOTES",
+        &[
+            (&n, Pen::new(Ink::Fg2)),
+            ("· newest first", Pen::new(Ink::Fg3)),
+        ],
+    );
+    if p.notes.is_empty() {
+        c.text_in(x, y + 1, "none read", w, Pen::new(Ink::Fg3));
+    }
+    for (note, row) in p.notes.iter().rev().zip(y + 1..bottom) {
+        let at = c.text(x, row, &m.clock(note.created_at), Pen::new(Ink::Fg3));
+        let kind = note.kind.to_string();
+        let ink = if kind == "question" {
+            Ink::You
+        } else {
+            Ink::Fg2
+        };
+        let at = c.text_in(at + 2, row, &format!("{kind:<9}"), 9, Pen::new(ink));
+        c.text_in(
+            at + 1,
+            row,
+            &markdown::first_sentence(&note.body),
+            (x + w).saturating_sub(at + 1),
+            Pen::new(Ink::Fg),
+        );
+    }
+}
+
+/// What the ladder's audit check says, and its ink.
+fn staleness(p: &Provenance) -> (String, Ink) {
+    let of = |a: &crate::provenance::Audit| {
+        if p.audits.len() > 1 {
+            format!("{} (newest of {} linked)", a.task, p.audits.len())
+        } else {
+            a.task.to_string()
+        }
+    };
+    match (p.audit(), p.pr) {
+        (Some(a), _) if a.stale() => (
+            format!(
+                "▲ audit {} passed, then {} note{} by its holders: it may not cover the merged head",
+                of(a),
+                a.after,
+                if a.after == 1 { "" } else { "s" }
+            ),
+            Ink::Warn,
+        ),
+        (Some(a), _) if a.passed() => (format!("audit {} closed done", of(a)), Ink::Fg2),
+        (Some(a), _) => match &a.outcome {
+            Some(o) => (format!("audit {} closed {o}", of(a)), Ink::Fg2),
+            None => (
+                format!("audit {} {}: not done yet", of(a), a.display.name()),
+                Ink::Fg2,
+            ),
+        },
+        (None, _) if p.before_audits => (
+            "no audit recorded: from before audit tasks began".to_owned(),
+            Ink::Fg3,
+        ),
+        (None, Some((n, _))) if p.missed_audit => (
+            format!("✕ missed audit: no audit task links to it (PR #{n})"),
+            Ink::Alarm,
+        ),
+        (None, Some((n, _))) => (format!("no audit linked yet (PR #{n})"), Ink::Fg3),
+        (None, None) => (
+            "no pull request named, no audit linked".to_owned(),
+            Ink::Fg3,
+        ),
+    }
+}
+
+/// The middle column: the ladder, its staleness check and the provenance chain.
+fn chain(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, rows: u16) {
+    section(
+        c,
+        x,
+        y,
+        w,
+        "PROVENANCE",
+        &[("how this is backed", Pen::new(Ink::Fg3))],
+    );
+    let pitch = (w / 7).min(7);
+    c.mark(
+        Rect::new(x, y + 1, pitch * 7 - 1, 1),
+        Graphic::Ladder { rungs: p.rungs },
+    );
+    for (i, name) in RUNGS.iter().enumerate() {
+        let at = x + pitch * u16::try_from(i).unwrap_or(0);
+        c.text_in(at, y + 2, name, pitch.saturating_sub(1), Pen::new(Ink::Fg3));
+    }
+    let (words, ink) = staleness(p);
+    c.text_in(x, y + 3, &words, w, Pen::new(ink));
+    c.text_in(x, y + 4, &p.counts(), w, Pen::new(Ink::Fg3));
+    let top = y + 6;
+    let bottom = y + rows;
+    let fit = usize::from(bottom.saturating_sub(top) / 2);
+    let (skip, cut) = if p.steps.len() > fit {
+        (p.steps.len() + 1 - fit, true)
+    } else {
+        (0, false)
+    };
+    let mut row = top;
+    if cut {
+        let words = format!("⋮ {skip} earlier steps · t: every step");
+        c.text_in(x + 2, row, &words, w.saturating_sub(2), Pen::new(Ink::Fg3));
+        row += 2;
+    }
+    if p.steps.is_empty() {
+        not_yet(c, x, row, w, "no events read");
+    }
+    for s in p.steps.iter().skip(skip) {
+        if row + 1 >= bottom.saturating_add(1) {
+            break;
+        }
+        step(m, c, s, x, row, w);
+        row += 2;
+    }
+}
+
+/// One step, on two rows: its mark, what and its detail; when, who, and its source.
+fn step(m: &Model<'_>, c: &mut Canvas, s: &Step, x: u16, y: u16, w: u16) {
+    c.text(
+        x + 1,
+        y,
+        &s.source.glyph().to_string(),
+        Pen::new(s.source.ink()),
+    );
+    let detail_w = u16::try_from(width(&s.detail)).unwrap_or(0).min(w / 3);
+    c.text_in(
+        x + 3,
+        y,
+        &s.what,
+        w.saturating_sub(detail_w + 5),
+        Pen::bold(s.ink),
+    );
+    right(c, x + 3, x + w, y, &s.detail, Pen::new(Ink::Fg3));
+    let who = if s.who.is_empty() {
+        m.clock(s.at)
+    } else {
+        format!("{} · {}", m.clock(s.at), s.who)
+    };
+    c.text_in(x + 3, y + 1, &who, w.saturating_sub(18), Pen::new(Ink::Fg2));
+    let ink = if s.source == Source::Said {
+        Ink::Warn
+    } else {
+        Ink::Fg3
+    };
+    right(c, x + 3, x + w, y + 1, s.source.short(), Pen::new(ink));
+}
+
+/// The right column: links, claims, cost (later) and the sources' legend.
+fn facts(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, rows: u16) {
+    let bottom = y + rows;
+    section(c, x, y, w, "LINKS", &[]);
+    let mut row = y + 1;
+    if p.links.is_empty() {
+        c.text_in(x, row, "none", w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    let shown = p.links.len().min(usize::from(rows / 4).max(1));
+    for l in p.links.iter().take(shown) {
+        let at = c.text_in(x, row, &format!("{:<11}", l.kind), 11, Pen::new(Ink::Fg3));
+        let glyph = l.display.map_or('?', Display::glyph);
+        let ink = l.display.map_or(Ink::Fg3, glyph_ink);
+        let at = c.text(at + 1, row, &glyph.to_string(), Pen::new(ink));
+        let at2 = c.text(at + 1, row, &l.other.to_string(), Pen::new(Ink::Fg));
+        c.text_in(
+            at2 + 1,
+            row,
+            &l.title,
+            (x + w).saturating_sub(at2 + 1),
+            Pen::new(Ink::Fg2),
+        );
+        c.hot(Rect::new(x, row, w, 1), Target::Task(l.other.clone()));
+        row += 1;
+    }
+    if p.links.len() > shown {
+        c.text_in(
+            x,
+            row,
+            &format!("+{} more · b", p.links.len() - shown),
+            w,
+            Pen::new(Ink::Fg3),
+        );
+        row += 1;
+    }
+    row += 1;
+    row = claims(m, c, p, x, row, w, bottom);
+    row += 1;
+    if row + 2 < bottom {
+        section(
+            c,
+            x,
+            row,
+            w,
+            "COST",
+            &[("later: budgets", Pen::new(Ink::Fg3))],
+        );
+        not_yet(c, x, row + 1, w, "with the roadmap's budgets");
+        row += 3;
+    }
+    if row + 3 < bottom {
+        section(c, x, row, w, "SOURCES", &[]);
+        row += 1;
+        for s in Source::ALL {
+            if row >= bottom {
+                break;
+            }
+            c.text(x, row, &s.glyph().to_string(), Pen::new(s.ink()));
+            c.text_in(
+                x + 2,
+                row,
+                s.words(),
+                w.saturating_sub(2),
+                Pen::new(Ink::Fg2),
+            );
+            row += 1;
+        }
+        for line in markdown::wrap_plain(
+            "musterd never calls GitHub; the UI makes no live lookup yet",
+            w,
+            2,
+        ) {
+            if row < bottom {
+                c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
+                row += 1;
+            }
+        }
+    }
+}
+
+/// The claims, each a row, and how long they were held; returns the row after them.
+fn claims(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    p: &Provenance,
+    x: u16,
+    y: u16,
+    w: u16,
+    bottom: u16,
+) -> u16 {
+    section(
+        c,
+        x,
+        y,
+        w,
+        "CLAIMS",
+        &[("epoch · agent · end", Pen::new(Ink::Fg3))],
+    );
+    let mut row = y + 1;
+    if p.claims.is_empty() {
+        c.text_in(x, row, "never claimed", w, Pen::new(Ink::Fg3));
+        return row + 1;
+    }
+    let most = usize::from(bottom.saturating_sub(row + 5).max(1));
+    let skip = p.claims.len().saturating_sub(most);
+    for cl in p.claims.iter().skip(skip) {
+        let span = match cl.to {
+            Some(to) => format!("{}–{}", m.clock(cl.from), m.clock(to)),
+            None => format!("{}–", m.clock(cl.from)),
+        };
+        let end_ink = match cl.end {
+            "expired" => Ink::Alarm,
+            "held" => Ink::Fg,
+            _ => Ink::Fg2,
+        };
+        let end = if cl.revived && cl.end == "held" {
+            "revived"
+        } else {
+            cl.end
+        };
+        let at = c.text(x, row, &format!("{:<3}", cl.epoch), Pen::new(Ink::Fg2));
+        let tail = u16::try_from(width(&span) + width(end) + 2).unwrap_or(0);
+        let agent_end = c.text_in(
+            at,
+            row,
+            &cl.agent.to_string(),
+            w.saturating_sub(tail + 3),
+            Pen::new(Ink::Fg),
+        );
+        c.hot(
+            Rect::new(at, row, agent_end.saturating_sub(at), 1),
+            Target::Agent(cl.agent.clone()),
+        );
+        right(
+            c,
+            agent_end,
+            x + w,
+            row,
+            &format!("{span} {end}"),
+            Pen::new(end_ink),
+        );
+        row += 1;
+    }
+    let held = format!("held {} · lapsed {}", short(p.held), short(p.lapsed));
+    c.text_in(x, row, &held, w, Pen::new(Ink::Fg3));
+    row + 1
+}
+
+/// The share of the lane's window `at` is at.
+fn lane_share(p: &Provenance, at: Timestamp) -> f64 {
+    let (Some(from), Some(to)) = (p.lane.from, p.lane.to) else {
+        return 0.0;
+    };
+    let span = to.duration_since(from).as_secs_f64();
+    if span <= 0.0 {
+        return 1.0;
+    }
+    (at.duration_since(from).as_secs_f64() / span).clamp(0.0, 1.0)
+}
+
+/// The lane's graphic.
+fn lane_graphic(p: &Provenance) -> Graphic {
+    Graphic::Lane {
+        spans: p
+            .lane
+            .spans
+            .iter()
+            .map(|(a, b, k)| (lane_share(p, *a), lane_share(p, *b), *k))
+            .collect(),
+        marks: p
+            .lane
+            .marks
+            .iter()
+            .map(|(at, mk, _)| (lane_share(p, *at), *mk))
+            .collect(),
+    }
+}
+
+/// The task's lane: labels over it, the lane, the time axis and its note; returns the
+/// row after them.
+fn lane(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) -> u16 {
+    let head = format!(
+        "{} events · rev {} · {}.lane",
+        p.lane.events,
+        p.task.rev.get(),
+        format_args!("@{}", p.task.id)
+    );
+    section(c, x, y, w, "LANE", &[(&head, Pen::new(Ink::Fg3))]);
+    let label = 6;
+    let lx = x + label;
+    let lw = w.saturating_sub(label + 1);
+    c.text(x, y + 3, "time", Pen::new(Ink::Fg3));
+    // Labels on two rows over the lane, each where its mark is, the lower row first.
+    let mut ends = [lx, lx];
+    for (at, _, name) in &p.lane.marks {
+        if name.is_empty() {
+            continue;
+        }
+        let cell = lx + u16::try_from(share_cell(lane_share(p, *at), usize::from(lw))).unwrap_or(0);
+        let nw = u16::try_from(width(name)).unwrap_or(0);
+        let start = cell
+            .saturating_sub(nw / 2)
+            .max(lx)
+            .min((lx + lw).saturating_sub(nw));
+        let ink = if name == "expired" {
+            Ink::Alarm
+        } else {
+            Ink::Fg3
+        };
+        for (row, i) in [(y + 2, 1), (y + 1, 0)] {
+            if start >= ends[i] && start + nw <= lx + lw {
+                c.text(start, row, name, Pen::new(ink));
+                ends[i] = start + nw + 1;
+                break;
+            }
+        }
+    }
+    c.mark(Rect::new(lx, y + 3, lw, 1), lane_graphic(p));
+    if let (Some(from), Some(to)) = (p.lane.from, p.lane.to) {
+        let span = to.duration_since(from);
+        for i in 0..5_i32 {
+            let at = from + span * i / 4;
+            let cell =
+                lx + u16::try_from(share_cell(f64::from(i) / 4.0, usize::from(lw))).unwrap_or(0);
+            let words = m.clock(at);
+            let ww = u16::try_from(width(&words)).unwrap_or(0);
+            let start = if i == 4 {
+                cell.saturating_sub(ww)
+            } else {
+                cell.saturating_sub(ww / 2).max(lx)
+            };
+            c.text(start, y + 4, &words, Pen::new(Ink::Fg3));
+        }
+    }
+    c.text_in(
+        lx,
+        y + 5,
+        "renewals are not events (they extend a live lease): the lane shows them only as the claim bar",
+        lw,
+        Pen::new(Ink::Fg3),
+    );
+    y + 6
+}
+
+/// Who was told: your notices about the task, and what can't be read.
+fn told(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, rows: u16) {
+    section(
+        c,
+        x,
+        y,
+        w,
+        "WHO WAS TOLD",
+        &[(
+            "notices this task caused · and whether they arrived",
+            Pen::new(Ink::Fg3),
+        )],
+    );
+    let mut row = y + 1;
+    let bottom = y + rows;
+    for n in p.told.iter().rev().take(4) {
+        if row >= bottom {
+            break;
+        }
+        let at = c.text(x, row, &m.clock(n.created_at), Pen::new(Ink::Fg3));
+        let at = c.text_in(
+            at + 2,
+            row,
+            &format!("{:<15}", n.kind.to_string()),
+            15,
+            Pen::new(Ink::Fg),
+        );
+        let at = c.text_in(at + 1, row, &n.agent.to_string(), 22, Pen::new(Ink::Fg));
+        c.text_in(
+            at + 2,
+            row,
+            &format!("#{} in your inbox · {}", n.number.get(), n.summary),
+            (x + w).saturating_sub(at + 2),
+            Pen::new(Ink::Fg2),
+        );
+        row += 1;
+    }
+    if p.told.is_empty() && row < bottom {
+        c.text_in(
+            x,
+            row,
+            "no notice of yours about it is unread",
+            w,
+            Pen::new(Ink::Fg3),
+        );
+        row += 1;
+    }
+    if row < bottom {
+        not_yet(
+            c,
+            x,
+            row,
+            w,
+            "other agents' notices and pushes: /v1/inbox answers only for its own agent (DESIGN.md §8, item 6)",
+        );
+    }
+}
+
+/// The narrow form: the same reading order, as text.
+fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
+    sheet::narrow_head(m, c, "Task");
+    let room = c.width().saturating_sub(2);
+    let mut l = Lines::new(room);
+    let t = &p.task;
+    l.add(&[
+        (
+            format!("{} ", p.display.glyph()),
+            Pen::bold(glyph_ink(p.display)),
+        ),
+        (t.id.to_string(), Pen::bold(Ink::Fg)),
+        (format!("  {}", t.title.as_str()), Pen::bold(Ink::Fg)),
+    ]);
+    l.add(&[
+        (status_words(p), Pen::new(Ink::Fg)),
+        (
+            format!(" · p{} · {}", t.priority.get(), when(m, t.updated_at)),
+            Pen::new(Ink::Fg2),
+        ),
+    ]);
+    let mut ladder = vec![("evidence ".to_owned(), Pen::new(Ink::Fg2))];
+    ladder.extend(text_runs(&Graphic::Ladder { rungs: p.rungs }, 7));
+    ladder.push((format!(" {} of 7 · ", p.evidence()), Pen::bold(Ink::Fg)));
+    let (words, ink) = staleness(p);
+    ladder.push((words, Pen::new(ink)));
+    l.add(&ladder);
+    l.text(format!("  {}", RUNGS.join(" · ")), Pen::new(Ink::Fg3));
+    // Three lines, so no glyph wraps away from its words at the narrow widths.
+    for legend in [
+        "  ■ Muster saw it · ◌ an agent says so · □ not yet",
+        "  ◑ on it now · ◇ waits on you · ▲ may be stale",
+        "  ╌ not recorded",
+    ] {
+        l.text(legend, Pen::new(Ink::Fg3));
+    }
+    l.text(p.counts(), Pen::new(Ink::Fg3));
+    if let Some(why) = &p.failure {
+        l.text(
+            format!("▲ not all read in full: {why}"),
+            Pen::new(Ink::Warn),
+        );
+    }
+    l.title("BRIEF", "b: the whole task");
+    let body = markdown::flat(&t.body);
+    if body.is_empty() {
+        l.text("no brief", Pen::new(Ink::Fg3));
+    } else {
+        l.text(body, Pen::new(Ink::Fg));
+    }
+    l.title("ACCEPTANCE", "who says it is met");
+    if p.criteria.is_empty() {
+        l.text("none given", Pen::new(Ink::Fg3));
+    }
+    for crit in &p.criteria {
+        let (mark, said, ink) = if crit.claimed {
+            ("◌ ", " · claimed, report only", Ink::Warn)
+        } else {
+            ("○ ", " · open", Ink::Fg3)
+        };
+        l.add(&[
+            (mark.to_owned(), Pen::new(ink)),
+            (crit.text.clone(), Pen::new(Ink::Fg)),
+            (said.to_owned(), Pen::new(ink)),
+        ]);
+    }
+    l.text(
+        "claimed = the worker's report says so; verified = an audit, test or check outside the worker: not recorded per criterion until procedures",
+        Pen::new(Ink::Fg3),
+    );
+    l.title("PROVENANCE", "● Muster saw it · ◌ an agent says so");
+    for s in &p.steps {
+        l.add(&[
+            (format!("{} ", m.clock(s.at)), Pen::new(Ink::Fg3)),
+            (format!("{} ", s.source.glyph()), Pen::new(s.source.ink())),
+            (s.what.clone(), Pen::new(s.ink)),
+            (
+                if s.who.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", s.who)
+                },
+                Pen::new(Ink::Fg2),
+            ),
+        ]);
+    }
+    narrow_rest(m, &mut l, p);
+    let most = sheet::scrolled(c, &l.lines, 2, scroll);
+    keys_and_address(c, &NARROW_KEYS, &format!("@{}", t.id));
+    most
+}
+
+/// The narrow form after the provenance: the report, the notes, links, claims, the
+/// lane, who was told and the sources.
+fn narrow_rest(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
+    l.title("REPORT", "");
+    match p
+        .task
+        .report
+        .as_deref()
+        .map(markdown::flat)
+        .filter(|r| !r.is_empty())
+    {
+        Some(r) => l.text(format!("“{r}”"), Pen::new(Ink::Fg)),
+        None => l.text("no report yet", Pen::new(Ink::Fg3)),
+    }
+    l.title("NOTES", "newest first");
+    for n in p.notes.iter().rev() {
+        l.add(&[
+            (format!("{} ", m.clock(n.created_at)), Pen::new(Ink::Fg3)),
+            (format!("{} ", n.kind), Pen::new(Ink::Fg2)),
+            (markdown::first_sentence(&n.body), Pen::new(Ink::Fg)),
+        ]);
+    }
+    l.title("LINKS", "");
+    for k in &p.links {
+        l.add(&[
+            (format!("{} ", k.kind), Pen::new(Ink::Fg3)),
+            (
+                format!("{} ", k.display.map_or('?', Display::glyph)),
+                Pen::new(Ink::Fg2),
+            ),
+            (format!("{} ", k.other), Pen::new(Ink::Fg)),
+            (k.title.clone(), Pen::new(Ink::Fg2)),
+        ]);
+    }
+    l.title(
+        "CLAIMS",
+        &format!("held {} · lapsed {}", short(p.held), short(p.lapsed)),
+    );
+    for cl in &p.claims {
+        let to = cl.to.map_or_else(String::new, |t| m.clock(t));
+        l.add(&[
+            (format!("{} {} ", cl.epoch, cl.agent), Pen::new(Ink::Fg)),
+            (
+                format!("{}–{to} {}", m.clock(cl.from), cl.end),
+                Pen::new(if cl.end == "expired" {
+                    Ink::Alarm
+                } else {
+                    Ink::Fg2
+                }),
+            ),
+        ]);
+    }
+    l.title("COST", "later: budgets");
+    l.text(
+        "not available yet: with the roadmap's budgets",
+        Pen::new(Ink::Fg3),
+    );
+    l.title("LANE", &format!("{} events", p.lane.events));
+    let mut lane = vec![];
+    lane.extend(text_runs(&lane_graphic(p), l.room.min(60)));
+    l.add(&lane);
+    if let (Some(from), Some(to)) = (p.lane.from, p.lane.to) {
+        l.text(
+            format!("{} → {}", m.clock(from), m.clock(to)),
+            Pen::new(Ink::Fg3),
+        );
+    }
+    l.title("WHO WAS TOLD", "your notices");
+    for n in &p.told {
+        l.text(
+            format!(
+                "{} {} #{} {}",
+                m.clock(n.created_at),
+                n.kind,
+                n.number.get(),
+                n.summary
+            ),
+            Pen::new(Ink::Fg2),
+        );
+    }
+    l.text(
+        "others' notices: not available yet (DESIGN.md §8, item 6)",
+        Pen::new(Ink::Fg3),
+    );
+    l.title("SOURCES", "");
+    for s in Source::ALL {
+        l.add(&[
+            (format!("{} ", s.glyph()), Pen::new(s.ink())),
+            (s.words().to_owned(), Pen::new(Ink::Fg2)),
+        ]);
+    }
+    l.text(
+        "musterd never calls GitHub; the UI makes no live lookup yet",
+        Pen::new(Ink::Fg3),
+    );
+    if p.task.status.known() == Some(&Status::Closed) && p.missed_audit {
+        l.text(
+            "✕ closed done, its pull request named, and no audit task links to it: a missed audit",
+            Pen::new(Ink::Alarm),
+        );
+    }
+}

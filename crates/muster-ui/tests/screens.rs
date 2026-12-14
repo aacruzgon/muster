@@ -190,7 +190,19 @@ fn tabs_keys_cards_and_strips_answer_a_click() {
             assert_eq!(text_at(&Target::Key('5')), "5 Health");
         }
         assert!(text_at(&Target::Key('q')).contains("quit"));
-        // Each card and each strip opens its task; the cards come first.
+        // Each card opens its task, and each strip its agent; the cards come first.
+        let agents: Vec<String> = f
+            .hot
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Target::Agent(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            agents.contains(&"mac:uwb-fw-ota".to_owned()),
+            "{cols}: {agents:?}"
+        );
         let tasks: Vec<String> = f
             .hot
             .iter()
@@ -200,7 +212,6 @@ fn tabs_keys_cards_and_strips_answer_a_click() {
             })
             .collect();
         assert_eq!(tasks[..2], ["uwb-142", "mus-61"], "{cols}");
-        assert!(tasks.contains(&"uwb-151".to_owned()), "{cols}: {tasks:?}");
         // A click in a card's body finds the card.
         let (card, _) = f
             .hot
@@ -1766,7 +1777,7 @@ fn every_agent_is_reached_by_scrolling_and_a_marker_answers_a_click() {
     let ids: Vec<String> = Model::new(&s, s.taken_at, TimeZone::UTC)
         .strips
         .iter()
-        .map(|s| s.task.to_string())
+        .map(|s| s.agent.to_string())
         .collect();
     for (cols, rows) in [(130, 50), (182, 50), (80, 40)] {
         let most = scrolled(&s, cols, rows, 0).0.agents.unwrap().most;
@@ -1774,7 +1785,7 @@ fn every_agent_is_reached_by_scrolling_and_a_marker_answers_a_click() {
         for from in 0..=most {
             let (f, _) = scrolled(&s, cols, rows, from);
             seen.extend(f.hot.iter().filter_map(|(area, t)| match t {
-                Target::Task(id) if f.agents.unwrap().area.contains(area.as_position()) => {
+                Target::Agent(id) if f.agents.unwrap().area.contains(area.as_position()) => {
                     Some(id.to_string())
                 }
                 _ => None,
@@ -1851,7 +1862,7 @@ fn the_agents_list_counts_exactly_what_it_hides_at_every_size() {
                                 .hot
                                 .iter()
                                 .filter_map(|(area, t)| match t {
-                                    Target::Task(id) if list.area.contains(area.as_position()) => {
+                                    Target::Agent(id) if list.area.contains(area.as_position()) => {
                                         Some(id.to_string())
                                     }
                                     _ => None,

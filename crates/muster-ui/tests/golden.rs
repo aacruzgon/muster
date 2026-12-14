@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
 use muster_ui::canvas::{Canvas, Pixels};
+use muster_ui::focus::Focus;
 use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
-use muster_ui::screens::{self, Screen};
+use muster_ui::screens::Screen;
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png};
@@ -74,12 +75,7 @@ fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
     };
     let theme = Theme::new(r.mode).styled(r.style);
     let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
-    match &r.task {
-        Some(id) => {
-            screens::detail::draw(&model, &mut canvas, r.screen, id, 0);
-        }
-        None => screens::draw(r.screen, &model, &mut canvas),
-    }
+    muster_ui::draw(r, &model, &mut canvas);
     let frame = canvas.finish();
     let mut out = String::new();
     for y in 0..frame.cells.area.height {
@@ -107,6 +103,7 @@ fn render(screen: Screen, size: (u16, u16), mode: Mode) -> Render {
         style: Style::Vivid,
         tz: TimeZone::UTC,
         task: None,
+        focus: None,
     }
 }
 
@@ -225,6 +222,7 @@ fn the_comparison_catches_a_changed_screen() {
         style: Style::Vivid,
         tz: TimeZone::UTC,
         task: None,
+        focus: None,
     };
     let got = render_png(&fixture("all-clear"), &r).unwrap();
     let want = std::fs::read(root().join("golden/overview-needs-you-2400x1600-light.png")).unwrap();
@@ -387,6 +385,97 @@ fn the_debrief_and_inbox_render_on_any_pane() {
         for screen in [Screen::Debrief, Screen::Inbox] {
             for size in [(1820, 300), (1400, 900), (700, 400), (300, 200)] {
                 render_png(&s, &render(screen, size, Mode::Dark)).unwrap();
+            }
+        }
+    }
+}
+
+/// A task's detail (05), wide: mus-74 closed with evidence, its lapse and revival, its
+/// audit and the tasks its close unblocked.
+#[test]
+fn task_detail_wide_light() {
+    let mut r = render(Screen::Overview, (2400, 1600), Mode::Light);
+    r.focus = Some(Focus::Task("mus-74".parse().unwrap()));
+    check_render("task-detail-2400x1600-light", "task-detail", &r);
+}
+
+/// The same at 130 columns, dark.
+#[test]
+fn task_detail_two_columns_dark() {
+    let mut r = render(Screen::Overview, (1820, 1400), Mode::Dark);
+    r.focus = Some(Focus::Task("mus-74".parse().unwrap()));
+    check_render("task-detail-1820x1400-dark", "task-detail", &r);
+}
+
+/// A task's detail in its narrow text form.
+#[test]
+fn task_detail_narrow_dark() {
+    let mut r = render(Screen::Overview, (760, 1600), Mode::Dark);
+    r.focus = Some(Focus::Task("mus-74".parse().unwrap()));
+    check_render("task-detail-narrow-760x1600-dark", "task-detail", &r);
+}
+
+/// An agent's detail (06), wide: mac:r4-notifier, its plan, heartbeat, supervision
+/// against the tolerance and its kind's record.
+#[test]
+fn agent_detail_wide_light() {
+    let mut r = render(Screen::Overview, (2400, 1600), Mode::Light);
+    r.focus = Some(Focus::Agent("mac:r4-notifier".parse().unwrap()));
+    check_render("agent-detail-2400x1600-light", "agent-detail", &r);
+}
+
+/// The same at 130 columns, dark.
+#[test]
+fn agent_detail_two_columns_dark() {
+    let mut r = render(Screen::Overview, (1820, 1400), Mode::Dark);
+    r.focus = Some(Focus::Agent("mac:r4-notifier".parse().unwrap()));
+    check_render("agent-detail-1820x1400-dark", "agent-detail", &r);
+}
+
+/// An agent's detail in its narrow text form.
+#[test]
+fn agent_detail_narrow_light() {
+    let mut r = render(Screen::Overview, (760, 1600), Mode::Light);
+    r.focus = Some(Focus::Agent("mac:r4-notifier".parse().unwrap()));
+    check_render("agent-detail-narrow-760x1600-light", "agent-detail", &r);
+}
+
+/// The detail screens on panes of every size, from snapshots with and without a full
+/// read, for every task and agent the fixtures hold: each draws without a panic.
+#[test]
+fn the_detail_screens_render_on_any_pane() {
+    for name in ["task-detail", "agent-detail", "needs-you", "cannot-vouch"] {
+        let s = fixture(name);
+        let mut focuses: Vec<Focus> = s
+            .tasks
+            .iter()
+            .take(400)
+            .map(|t| Focus::Task(t.id.clone()))
+            .collect();
+        if let Some(muster_ui::snapshot::Answer::Answered(list)) = &s.agents {
+            focuses.extend(list.agents.iter().map(|a| Focus::Agent(a.agent.clone())));
+        }
+        focuses.push(Focus::Task("zzz-1".parse().unwrap()));
+        for (i, focus) in focuses.into_iter().enumerate() {
+            let sizes: &[(u16, u16)] = if i % 25 == 0 {
+                &[
+                    (1820, 300),
+                    (2400, 1600),
+                    (1400, 900),
+                    (700, 400),
+                    (300, 200),
+                    (14, 28),
+                ]
+            } else {
+                &[(1820, 1400)]
+            };
+            for size in sizes {
+                let mut r = render(Screen::Overview, *size, Mode::Dark);
+                r.focus = Some(focus.clone());
+                let model = Model::new(&s, s.taken_at, r.tz.clone());
+                let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), Pixels::Drawn);
+                muster_ui::draw(&r, &model, &mut canvas);
+                let _ = canvas.finish();
             }
         }
     }
