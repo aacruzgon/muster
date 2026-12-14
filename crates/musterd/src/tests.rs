@@ -18,8 +18,8 @@ use muster_core::{
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
     EditGuard, ExpiredLease, NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion,
-    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot, WriteContext,
-    Written,
+    SearchHit, ShowRequest, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot,
+    WriteContext, Written,
 };
 use tower::ServiceExt;
 
@@ -109,7 +109,7 @@ impl Store for StatusOnly {
     async fn events(&self, _: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
         self.other()
     }
-    async fn show(&self, _: &TaskId) -> StoreResult<TaskSnapshot> {
+    async fn show(&self, _: &TaskId, _: &ShowRequest) -> StoreResult<TaskSnapshot> {
         self.other()
     }
     fn export(&self, _: std::num::NonZeroU32) -> muster_store::ExportPages {

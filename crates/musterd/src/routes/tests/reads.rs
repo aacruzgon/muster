@@ -920,3 +920,100 @@ async fn large_tasks_make_shorter_pages() {
     let hits = app.get("/search?q=relay&project=uwb").await.json();
     assert_eq!(hits["hits"].as_array().unwrap().len(), 3);
 }
+
+/// `show`'s notes and events come in pages (GitHub #443): each is cut at its own limit and at
+/// 4 MiB of its own text, and its `next` continues it until there is none.
+#[tokio::test]
+async fn show_pages_a_tasks_notes_and_events() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("noted").await;
+    let body = "relay ".repeat(1536 * 1024 / 6);
+    for n in 1..=4 {
+        app.post(
+            &format!("/tasks/{task}/notes"),
+            &json!({"kind": "progress", "body": format!("{n} {body}")}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let numbers = |page: &Value| -> Vec<String> {
+        page["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["body"].as_str().unwrap()[..1].to_owned())
+            .collect()
+    };
+    // Three notes of 1.5 MiB take a page past 4 MiB. The events, small, all fit in one.
+    let first = app
+        .get(&format!("/tasks/{task}?notes=true&events=true"))
+        .await
+        .json();
+    assert_eq!(numbers(&first), ["1", "2", "3"]);
+    assert_eq!(first["events"].as_array().unwrap().len(), 5);
+    assert_eq!(first.get("events_next"), None);
+    let next = first["notes_next"].as_str().unwrap();
+    let rest = app
+        .get(&format!("/tasks/{task}?notes=true&notes_after={next}"))
+        .await
+        .json();
+    assert_eq!(numbers(&rest), ["4"]);
+    assert_eq!(rest.get("notes_next"), None);
+    assert!(rest.get("events").is_none());
+
+    // Events by count, two a page, to the end.
+    let mut verbs = Vec::new();
+    let mut after = String::new();
+    for size in [2, 2, 1] {
+        let page = app
+            .get(&format!("/tasks/{task}?events=true&events_limit=2{after}"))
+            .await
+            .json();
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), size);
+        verbs.extend(
+            events
+                .iter()
+                .map(|e| e["verb"].as_str().unwrap().to_owned()),
+        );
+        match page.get("events_next") {
+            Some(next) => after = format!("&events_after={}", next.as_str().unwrap()),
+            None => assert_eq!(size, 1, "only the last page has no next"),
+        }
+    }
+    assert_eq!(
+        verbs,
+        [
+            "created",
+            "note_added",
+            "note_added",
+            "note_added",
+            "note_added"
+        ]
+    );
+    let one = app
+        .get(&format!("/tasks/{task}?notes=true&notes_limit=1"))
+        .await
+        .json();
+    assert_eq!(numbers(&one), ["1"]);
+    assert!(one["notes_next"].is_string());
+    app.get(&format!("/tasks/{task}?notes=true&notes_limit=500"))
+        .await
+        .expect(StatusCode::OK);
+
+    for bad in [
+        "notes=true&notes_limit=501",
+        "events=true&events_limit=501",
+        "notes=true&notes_limit=0",
+        "notes=true&notes_after=x",
+        "events=true&events_after=1",
+        "notes_limit=1",
+        "events_after=1.0",
+        "notes=true&events_limit=1",
+    ] {
+        app.get(&format!("/tasks/{task}?{bad}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+}

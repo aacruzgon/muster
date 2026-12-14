@@ -24,7 +24,9 @@ use muster_core::{
     Link, LinkKind, Note, NoteKind, Outcome, Priority, ProjectKey, Readiness, ReadinessFacts,
     Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskState, Title, assess,
 };
-use muster_store::{Missing, ReadyQuery, SchemaVersion, Store, StoreError, TaskFilter};
+use muster_store::{
+    Missing, ReadyQuery, SchemaVersion, ShowRequest, Store, StoreError, TaskFilter,
+};
 use muster_testkit::surreal::Storage;
 use runtime::run;
 use seed::{env, env_on, note, project, put, relate};
@@ -2149,7 +2151,14 @@ fn notes_come_back_in_commit_order_within_a_commit_and_whatever_the_clock_did() 
         }
         let want: Vec<Note> = wanted.iter().map(|(_, n, _)| n.clone()).collect();
         assert_eq!(store.notes(&tid("uwb-1")).await.unwrap(), want);
-        assert_eq!(store.show(&tid("uwb-1")).await.unwrap().notes, want);
+        assert_eq!(
+            store
+                .show(&tid("uwb-1"), &ShowRequest::WHOLE)
+                .await
+                .unwrap()
+                .notes,
+            want
+        );
         // The schema keeps two notes from one place, as it does for events.
         let e = server
             .sql(&format!(
@@ -2199,7 +2208,7 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
         )
         .await;
         let id = tid("uwb-1");
-        let detail = store.show(&id).await.unwrap();
+        let detail = store.show(&id, &ShowRequest::WHOLE).await.unwrap();
         assert_eq!(detail.task, store.task(&id).await.unwrap());
         assert_eq!(detail.links, store.links(&id, limit(1)).await.unwrap());
         assert_eq!(detail.links.len(), 2);
@@ -2207,7 +2216,10 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
         assert_eq!(detail.events, store.events(&id).await.unwrap());
         assert_eq!(detail.events.len(), 1);
 
-        let e = store.show(&tid("uwb-9")).await.unwrap_err();
+        let e = store
+            .show(&tid("uwb-9"), &ShowRequest::WHOLE)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&e, StoreError::NotFound(Missing::Task(t)) if t.to_string() == "uwb-9"),
             "{e:?}"
@@ -2219,7 +2231,10 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
             )
             .await
             .unwrap();
-        let e = store.show(&tid("uwb-5")).await.unwrap_err();
+        let e = store
+            .show(&tid("uwb-5"), &ShowRequest::WHOLE)
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 e,
@@ -2292,7 +2307,7 @@ fn show_is_one_snapshot_while_writes_land() {
         };
         let mut seen = BTreeSet::new();
         while !writer.is_finished() {
-            let d = store.show(&id).await.unwrap();
+            let d = store.show(&id, &ShowRequest::WHOLE).await.unwrap();
             let last = d.events.last().unwrap().task.as_ref().unwrap().position;
             assert_eq!(last.task_rev, d.task.rev, "events past the task's rev");
             assert_eq!(
@@ -2342,7 +2357,10 @@ fn a_row_that_doesnt_decode_is_skipped_by_ready_and_refused_by_task() {
         for bad in ["uwb-1", "uwb-2"] {
             for e in [
                 store.task(&tid(bad)).await.unwrap_err(),
-                store.show(&tid(bad)).await.unwrap_err(),
+                store
+                    .show(&tid(bad), &ShowRequest::WHOLE)
+                    .await
+                    .unwrap_err(),
             ] {
                 assert!(matches!(e, StoreError::Unavailable(_)), "{bad}: {e:?}");
                 assert_eq!(e.exit_code(), ExitCode::Unreachable);

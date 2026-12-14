@@ -34,3 +34,11 @@ pub struct Note {
     /// When it was written.
     pub created_at: Timestamp,
 }
+
+impl Note {
+    /// How much text it holds: the characters of its body, which a page of notes is cut by
+    /// as well as by a count (GitHub #443).
+    pub fn text_len(&self) -> u64 {
+        self.body.chars().count() as u64
+    }
+}

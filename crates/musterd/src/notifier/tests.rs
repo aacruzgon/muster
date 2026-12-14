@@ -19,8 +19,8 @@ use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportPages, Inbox, InboxQuery,
     NewNote, NewTask, Owing, PushBacklog, PushSettled, ReadyQuery, Renewed, RequestHash, Respond,
-    SearchHit, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
-    WriteContext, Written,
+    SearchHit, ShowRequest, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch,
+    TaskSnapshot, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
@@ -155,8 +155,8 @@ impl Store for Hooked {
     async fn events(&self, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
         self.inner.events(id).await
     }
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
-        self.inner.show(id).await
+    async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
+        self.inner.show(id, request).await
     }
     fn export(&self, page: NonZeroU32) -> ExportPages {
         self.inner.export(page)

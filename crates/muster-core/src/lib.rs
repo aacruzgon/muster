@@ -23,7 +23,9 @@ mod task;
 pub use agent::{Agent, AgentKind};
 pub use brief::{Brief, BriefNote};
 pub use error::{ExitCode, UnknownExitCode};
-pub use event::{Actor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor};
+pub use event::{
+    Actor, BadCursor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor,
+};
 pub use feed::{ClockCheck, Versionstamp, check_clock};
 pub use ids::{
     AgentId, ClaimEpoch, ClaimToken, EventId, IdError, IdempotencyKey, Machine, ProjectKey, TaskId,
