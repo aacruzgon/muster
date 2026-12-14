@@ -29,6 +29,7 @@ mod errors;
 mod idempotency;
 mod reads;
 mod validation;
+mod versions;
 mod writes;
 
 const OWNER: UserId = UserId(1001);

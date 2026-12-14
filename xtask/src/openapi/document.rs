@@ -462,7 +462,9 @@ fn add_request_headers(components: &mut Components) -> anyhow::Result<()> {
             HEADER_CLI_VERSION,
             Required::False,
             string(None),
-            "The `muster` CLI's version.",
+            "The `muster` CLI's version. One older than `Muster-Min-CLI-Version` is refused \
+             before anything is read or written (426, code 7). A client that isn't the CLI \
+             sends none.",
         ),
         (
             HEADER_AGENT_PASSIVE,
