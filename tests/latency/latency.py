@@ -40,7 +40,9 @@ import time
 import tomllib
 import urllib.parse
 
-CLI_VERSION = "0.1.0"
+# `musterd` refuses a CLI older than its `Muster-Min-CLI-Version`: keep this at the
+# workspace's version (Cargo.toml).
+CLI_VERSION = "0.2.0"
 BUSY, UNREACHABLE = 5, 6
 # The deployment's `musterd` port (docs/topology.md, "Addresses and ports"): `seed`,
 # `measure`, `contend`, `mixed` and `links` write, so they refuse it unless told otherwise.
