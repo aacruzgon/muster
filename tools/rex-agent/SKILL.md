@@ -412,8 +412,8 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   with a `progress` note once Rex answers and neither its pane nor a tab named after it runs
   anything but a shell (so a worker Rex is restoring keeps it). `revive` releases only what it
   can't bring back; `resume` (Rex's restore or `revive`) renews with the stored token, and on
-  exit 4 the resumed Claude or Codex worker gets "stop" as its first prompt (if the history stays
-  busy then, its later hooks ask again).
+  exit 4 the resumed Claude or Codex worker gets "stop" as its first prompt (if Muster gives no
+  answer then, busy or unreachable, its later hooks ask again).
 - **A claim that fails starts nothing,** and spawn exits with muster's code: 3 another agent
   holds the task, 2 no such task or nothing ready, 6 the server didn't answer (tried 3 times
   under the same name, so a claim that did commit comes back as `already_yours`; `--next`
