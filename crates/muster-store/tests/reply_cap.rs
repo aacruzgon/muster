@@ -438,6 +438,109 @@ fn each_reader_of_the_feed_sizes_its_own_pages() {
     });
 }
 
+/// Audit of PR #462 (round 2): a small commit right before a burst of large ones. A reader at
+/// it (fresh, or after a failed page) asks for one change set, reads the small commit, and the
+/// same call's next page asks for as many as fit the budget at the small commit's size: up to
+/// 102 change sets of 60 KiB tasks, a reply past the limit. The call fails and drops the small
+/// commit it had read, so the reader asks again from the same place, and fails the same way
+/// for as long as the commits stay in the feed (30 days), resetting the feed's connection
+/// at each try. Production's sizes: one small commit, then about 650 KiB a commit over the
+/// next 101.
+#[test]
+fn audit_a_small_commit_before_a_burst_of_large_ones_does_not_wedge_the_reader() {
+    run(|| async {
+        let Some((_server, store)) = env().await else {
+            return;
+        };
+        let _ = fresh(
+            store
+                .create_project(
+                    &at("mac:orch", t0()),
+                    "tiny".parse().unwrap(),
+                    ProjectName::new("tiny").unwrap(),
+                    &response,
+                )
+                .await
+                .unwrap(),
+        );
+        let tiny = NewTask {
+            project: "tiny".parse().unwrap(),
+            title: Title::new("tiny").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let _ = fresh(
+            store
+                .create_task(&at("mac:orch", t0()), tiny, &response)
+                .await
+                .unwrap(),
+        );
+        let _ = large_tasks(&store).await;
+        let hundred = NonZeroU32::new(100).unwrap();
+        let paging = FeedPaging::new();
+        let mut tries = Vec::new();
+        for _ in 0..5 {
+            let read = store
+                .changes_since_paged(Versionstamp::ZERO, hundred, &paging)
+                .await;
+            let ok = read.is_ok();
+            tries.push(read.map(|sets| sets.len()));
+            if ok {
+                break;
+            }
+        }
+        assert!(
+            tries.last().is_some_and(Result::is_ok),
+            "the reader never got past the small commit: {tries:?}"
+        );
+    });
+}
+
+/// Audit of PR #462 (round 2): `expire_all` ends every held claim in one write, so its commit
+/// is one change set of `task`'s feed holding every held task whole. Twenty held tasks of
+/// 60 KiB (production: twenty of about 3.3 MiB, or 64 of 1 MiB) make it past the limit, and no
+/// page, not even one of a single change set, can read past it: every reader of the feed stops
+/// there for as long as the commit stays in the feed (30 days).
+#[test]
+fn audit_one_expire_all_of_large_held_tasks_is_a_change_set_the_feed_can_read() {
+    run(|| async {
+        let Some((_server, store)) = env().await else {
+            return;
+        };
+        let ids = large_tasks(&store).await;
+        for id in &ids {
+            let _ = fresh(
+                store
+                    .claim(
+                        &at("mac:w-1", Timestamp::now()),
+                        claim_request(ClaimTarget::Task(id.clone())),
+                        &granted,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let before = store
+            .changes_since(Versionstamp::ZERO, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        let after = before.last().unwrap().versionstamp.next().unwrap();
+        let ended = store.expire_all(Timestamp::now()).await.unwrap();
+        assert_eq!(ended.len(), ids.len());
+        let read = store.changes_since(after, NonZeroU32::MIN).await;
+        assert!(
+            read.is_ok(),
+            "the expire-all commit can't be read: {read:?}"
+        );
+    });
+}
+
 /// A reader's first page holds one change set, so commits as large as an import's, which can't
 /// be split (about 16 MiB of a 64 MiB limit, a quarter), are read one at a time. Here each
 /// commit writes 2,500 events in one transaction, about 400 KiB, and three of them on a first
