@@ -16,7 +16,10 @@
 //! (the audit of #456). When it opens an index the keeper reads the feed again from [`OVERLAP`]
 //! before the recorded position, to its end, before the index serves a search, so every commit
 //! since is read again, a write the last `musterd` acknowledged and stopped before indexing
-//! among them; reading a task twice changes nothing.
+//! among them; reading a task twice changes nothing. A read of a task's text that fails then
+//! leaves the task pending, as when the index serves; a read of the feed that fails
+//! [`FEED_TRIES`] times in a row has the index built instead, which needs nothing from the feed
+//! before it began, so a feed that can't be read doesn't keep search down.
 //!
 //! **Busy, never stale.** A search sees every write `musterd` acknowledged before it, or is
 //! answered that it can't: the tasks handed over are the keeper's, not one index's, and are
@@ -78,8 +81,16 @@ pub const POLL: Duration = Duration::from_secs(1);
 /// every commit since.
 pub const FEED_KEPT: SignedDuration = SignedDuration::from_hours(29 * 24);
 
-/// How long the keeper waits before it tries a failed open, build or read of the feed again.
+/// How long the keeper waits before it tries a failed open or build again.
 pub const RETRY: Duration = Duration::from_secs(5);
+
+/// How many times in a row an opening reads the change feed before it builds the index instead:
+/// a build needs nothing from the feed before it began, so a feed that can't be read, such as one
+/// holding a change set past the SDK's reply limit, doesn't keep search down.
+const FEED_TRIES: u32 = 3;
+
+/// How long an opening waits before it reads the change feed again.
+const FEED_RETRY: Duration = Duration::from_secs(1);
 
 /// The most text a page of the build reads at once, in bytes.
 pub const BUILD_PAGE_BYTES: NonZeroU64 = NonZeroU64::new(8 << 20).expect("not zero");
@@ -477,13 +488,14 @@ impl<S: Store + 'static> Keeper<S> {
                     Some(mark) if mark.cursor() < now.saturating_sub(FEED_KEPT) => {
                         "its position is older than the change feed keeps".to_owned()
                     }
-                    Some(mark) => match self.state.feed_store().feed_start().await? {
-                        Some(start) if start > mark.cursor().saturating_sub(OVERLAP) => {
+                    Some(mark) => match self.feed_start().await {
+                        Err(why) => why,
+                        Ok(Some(start)) if start > mark.cursor().saturating_sub(OVERLAP) => {
                             "the database's change feed starts after its position: the \
                              database was restored or replaced"
                                 .to_owned()
                         }
-                        _ => {
+                        Ok(_) => {
                             tracing::info!(tasks = index.tasks(), "search index opened");
                             let mut current = Current::new(Arc::from(index), mark, true);
                             match self.catch_up(&mut current).await? {
@@ -499,6 +511,27 @@ impl<S: Store + 'static> Keeper<S> {
         };
         tracing::info!(why = %reason, "building the search index");
         self.build().await
+    }
+
+    /// Where the database's change feed starts, read up to [`FEED_TRIES`] times; if it can't be
+    /// read, or an import asks for a build meanwhile, why the index is built instead.
+    async fn feed_start(&mut self) -> Result<Option<Versionstamp>, String> {
+        let mut tries = 0;
+        loop {
+            match self.state.feed_store().feed_start().await {
+                Ok(start) => return Ok(start),
+                Err(e) => {
+                    tries += 1;
+                    tracing::warn!(error = %e, tries, "can't read where the change feed starts");
+                    if tries >= FEED_TRIES {
+                        return Err(format!("can't read where the change feed starts: {e}"));
+                    }
+                    if let Some(why) = self.wait(FEED_RETRY).await {
+                        return Err(why);
+                    }
+                }
+            }
+        }
     }
 
     /// Builds a new index from every project's pages of text, answering searches meanwhile.
@@ -638,12 +671,43 @@ impl<S: Store + 'static> Keeper<S> {
 
     /// Reads the feed to its end before an opened index serves: a write the last `musterd`
     /// acknowledged, and stopped before it committed to the index, comes back only through the
-    /// feed, and a search must see it. Any failure fails the open, which is tried again.
+    /// feed, and a search must see it. A failed read of the tasks' text leaves them pending, as
+    /// when the index serves: the first search reads them again, and is answered busy until it
+    /// can. A read of the feed that fails [`FEED_TRIES`] times in a row has the index built
+    /// instead, which needs nothing from the feed before it began. Only a failure of the index
+    /// itself fails the open.
     async fn catch_up(&mut self, current: &mut Current) -> anyhow::Result<Option<String>> {
+        let mut tries = 0;
         loop {
-            let read = read_feed(self.state.feed_store(), &mut current.feed, &self.paging).await?;
-            if let Some(why) = self.take_in(current, read).await? {
-                return Ok(Some(why));
+            let read = match read_feed(self.state.feed_store(), &mut current.feed, &self.paging)
+                .await
+            {
+                Ok(read) => {
+                    tries = 0;
+                    read
+                }
+                Err(e) => {
+                    tries += 1;
+                    tracing::warn!(error = %e, tries, "can't read the change feed to open the search index");
+                    if tries >= FEED_TRIES {
+                        return Ok(Some(format!("can't read the change feed to its end: {e}")));
+                    }
+                    current.back();
+                    if let Some(why) = self.wait(FEED_RETRY).await {
+                        return Ok(Some(why));
+                    }
+                    continue;
+                }
+            };
+            let changed = read.changed.clone();
+            match self.take_in(current, read).await {
+                Ok(Some(why)) => return Ok(Some(why)),
+                Ok(None) => {}
+                Err(Unapplied::Read(e)) => {
+                    tracing::warn!(error = %e, "can't read the tasks the change feed brought; they stay pending");
+                    self.pending.extend(changed);
+                }
+                Err(e @ Unapplied::Index(_)) => return Err(e.into()),
             }
             if current.feed.catching_up().is_none() {
                 return Ok(None);

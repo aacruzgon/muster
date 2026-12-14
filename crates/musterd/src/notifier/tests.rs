@@ -90,8 +90,13 @@ pub(crate) struct Hooked {
     /// How many of the next reads of tasks' text (`task_texts`) fail, as SurrealDB past its
     /// deadline would.
     pub(crate) failing_texts: Mutex<usize>,
-    /// When set, the next read of where the feed starts fails, once.
+    /// While set, every read of where the feed starts fails.
     pub(crate) failing_feed_start: std::sync::atomic::AtomicBool,
+    /// While set, every read of the feed fails, as one holding a change set past the SDK's
+    /// reply limit would (the re-audit of #504).
+    pub(crate) failing_feed: std::sync::atomic::AtomicBool,
+    /// When set, the next read of the projects fails, once: a build fails.
+    pub(crate) failing_build: std::sync::atomic::AtomicBool,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -138,6 +143,8 @@ impl Hooked {
             build_held: std::sync::atomic::AtomicBool::new(false),
             failing_texts: Mutex::new(0),
             failing_feed_start: std::sync::atomic::AtomicBool::new(false),
+            failing_feed: std::sync::atomic::AtomicBool::new(false),
+            failing_build: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -402,6 +409,11 @@ impl Store for Hooked {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+        if self.failing_feed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(muster_store::StoreError::Unavailable(
+                "the change feed can't be read".into(),
+            ));
+        }
         if self.feed_paused.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Vec::new());
         }
@@ -482,7 +494,7 @@ impl Store for Hooked {
     async fn feed_start(&self) -> StoreResult<Option<Versionstamp>> {
         if self
             .failing_feed_start
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(muster_store::StoreError::Busy);
         }
@@ -506,6 +518,12 @@ impl Store for Hooked {
         self.inner.status().await
     }
     async fn projects(&self) -> StoreResult<Vec<Project>> {
+        if self
+            .failing_build
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(muster_store::StoreError::Busy);
+        }
         self.inner.projects().await
     }
     async fn project(&self, key: &ProjectKey) -> StoreResult<Project> {

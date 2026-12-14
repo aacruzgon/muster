@@ -10,7 +10,7 @@ use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -605,8 +605,10 @@ async fn a_write_handed_over_while_a_failed_open_waits_is_seen_by_the_next_searc
     fx.start_polling(Duration::from_secs(3600));
     let generation = fx.ready().await.index_dir().unwrap();
     fx.crash().await;
+    // Where the feed starts can't be read, so the keeper builds, and the build fails.
     fx.store.feed_paused.store(true, Ordering::SeqCst);
     fx.store.failing_feed_start.store(true, Ordering::SeqCst);
+    fx.store.failing_build.store(true, Ordering::SeqCst);
     fx.start_polling(Duration::from_secs(3600));
     tokio::time::timeout(PATIENCE, async {
         while !matches!(fx.state.search().state(), IndexState::Failed(_)) {
@@ -615,6 +617,7 @@ async fn a_write_handed_over_while_a_failed_open_waits_is_seen_by_the_next_searc
     })
     .await
     .expect("the open fails");
+    fx.store.failing_feed_start.store(false, Ordering::SeqCst);
     let id = fx.task("Yak shaving", "").await;
     fx.state.search().changed(&id);
     assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
@@ -683,4 +686,103 @@ async fn the_keeper_reads_the_feed_through_the_feeds_store_with_paging_of_its_ow
         .clone();
     assert!(pagings.len() > 1, "{pagings:?}");
     assert!(pagings.iter().all(|&p| p == pagings[0]), "{pagings:?}");
+}
+
+/// Watches the keeper of `fx` from now on: whether it is ever `Failed`.
+fn watch_for_failure(fx: &Fx) -> (JoinHandle<()>, Arc<AtomicBool>) {
+    let failed = Arc::new(AtomicBool::new(false));
+    let (state, seen) = (fx.state.clone(), Arc::clone(&failed));
+    let watching = tokio::spawn(async move {
+        loop {
+            if matches!(state.search().state(), IndexState::Failed(_)) {
+                seen.store(true, Ordering::SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    (watching, failed)
+}
+
+/// A read of a task's text that fails while a start catches up from the feed leaves the task
+/// pending, as it does once the index serves: the index opens and serves, and the first search
+/// reads the task again. The open doesn't fail, for 5 s of answers that the index is
+/// unavailable (the re-audit of #504).
+#[tokio::test]
+async fn a_failed_text_read_during_the_start_s_catch_up_leaves_the_task_pending() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    // Acknowledged by the last `musterd`, which stopped before the index took it in.
+    let id = fx.task("Yak shaving", "").await;
+    *fx.store.failing_texts.lock().unwrap() = 1;
+    fx.start_polling(Duration::from_secs(3600));
+    let (watching, failed) = watch_for_failure(&fx);
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    watching.abort();
+    assert_eq!(
+        *fx.store.failing_texts.lock().unwrap(),
+        0,
+        "the read failed"
+    );
+    assert!(!failed.load(Ordering::SeqCst), "the open failed");
+}
+
+/// An opened index whose change feed can't be read to its end at the start, as one holding a
+/// change set past the SDK's reply limit, is built again rather than opened again every 5 s for
+/// as long as the read fails: the new index holds what the feed couldn't bring, and serves.
+#[tokio::test]
+async fn an_opened_index_whose_feed_can_t_be_read_is_built_again_and_serves() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let id = fx.task("Yak shaving", "").await;
+    fx.store.failing_feed.store(true, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    let (watching, failed) = watch_for_failure(&fx);
+    assert_ne!(fx.ready().await.index_dir().unwrap(), generation, "built");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    // A route's write is seen, the feed still failing.
+    let otter = fx.task("Otter", "").await;
+    fx.state.search().changed(&otter);
+    assert_eq!(
+        found(&*fx.fresh_index().await, "otter"),
+        [otter.to_string().as_str()]
+    );
+    watching.abort();
+    assert!(!failed.load(Ordering::SeqCst), "the open failed");
+}
+
+/// The same when where the feed starts can't be read: the index is built again and serves.
+#[tokio::test]
+async fn an_index_whose_feed_start_can_t_be_read_is_built_again_and_serves() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let id = fx.task("Yak shaving", "").await;
+    fx.store.failing_feed_start.store(true, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    let (watching, failed) = watch_for_failure(&fx);
+    assert_ne!(fx.ready().await.index_dir().unwrap(), generation, "built");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    watching.abort();
+    assert!(!failed.load(Ordering::SeqCst), "the open failed");
 }
