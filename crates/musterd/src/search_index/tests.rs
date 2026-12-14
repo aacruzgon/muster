@@ -3,12 +3,14 @@
 //! recorded position, the feed brings a write no route handed over and moves it, a restart
 //! after a crash between a database commit and the index's reads that write again, an index
 //! whose position the feed no longer holds is built again, and with no `search_index` there is
-//! no index.
+//! no index. The store is the notifier's `Hooked` over `MemStore`, so a test can hold the feed's
+//! reads back or make one fail.
 
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -21,6 +23,8 @@ use tokio::task::JoinHandle;
 use super::{IndexState, NotReady, run};
 use crate::AppState;
 use crate::config::Config;
+use crate::notifier::PAGE;
+use crate::notifier::tests::Hooked;
 
 /// How long a test waits for what the keeper does on its own.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -63,10 +67,12 @@ fn fresh<T>(w: Written<T>) -> T {
 /// A store and its clock, the index's directory, and the keeper running over them.
 struct Fx {
     mem: Arc<MemStore>,
+    /// The store the keeper reads, over `mem`.
+    store: Arc<Hooked>,
     clock: MemClock,
     dir: tempfile::TempDir,
     keys: u64,
-    state: AppState<MemStore>,
+    state: AppState<Hooked>,
     running: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -82,10 +88,12 @@ impl Fx {
     async fn new() -> Self {
         let clock = MemClock::new(Timestamp::now());
         let mem = Arc::new(MemStore::new(clock.clone()));
+        let store = Arc::new(Hooked::new(Arc::clone(&mem)));
         let dir = tempfile::tempdir().unwrap();
-        let state = Self::state_over(&mem, &clock, Some(&dir.path().join("search")));
+        let state = Self::state_over(&store, &clock, Some(&dir.path().join("search")));
         let mut fx = Self {
             mem,
+            store,
             clock,
             dir,
             keys: 0,
@@ -101,13 +109,9 @@ impl Fx {
         fx
     }
 
-    fn state_over(
-        mem: &Arc<MemStore>,
-        clock: &MemClock,
-        index: Option<&Path>,
-    ) -> AppState<MemStore> {
+    fn state_over(store: &Arc<Hooked>, clock: &MemClock, index: Option<&Path>) -> AppState<Hooked> {
         let now = clock.clone();
-        AppState::new(Arc::clone(mem), config(index)).with_clock(Arc::new(move || now.now()))
+        AppState::new(Arc::clone(store), config(index)).with_clock(Arc::new(move || now.now()))
     }
 
     fn root(&self) -> std::path::PathBuf {
@@ -164,7 +168,7 @@ impl Fx {
         if let Some(old) = self.running.take() {
             old.abort();
         }
-        self.state = Self::state_over(&self.mem, &self.clock, Some(&self.root()));
+        self.state = Self::state_over(&self.store, &self.clock, Some(&self.root()));
         self.state.search().set_poll(poll);
         self.running = Some(tokio::spawn(run(self.state.clone())));
     }
@@ -176,7 +180,7 @@ impl Fx {
             let _ = running.await;
         }
         // The searches' handles let the index's files go too.
-        self.state = Self::state_over(&self.mem, &self.clock, Some(&self.root()));
+        self.state = Self::state_over(&self.store, &self.clock, Some(&self.root()));
     }
 
     async fn ready(&self) -> Arc<SearchIndex> {
@@ -319,7 +323,7 @@ async fn an_index_whose_position_the_feed_no_longer_holds_is_built_again() {
 #[tokio::test]
 async fn with_no_search_index_there_is_none() {
     let fx = Fx::new().await;
-    let state = Fx::state_over(&fx.mem, &fx.clock, None);
+    let state = Fx::state_over(&fx.store, &fx.clock, None);
     let running = tokio::spawn(run(state.clone()));
     tokio::time::timeout(PATIENCE, async {
         while !matches!(state.search().state(), IndexState::Off) {
@@ -332,4 +336,51 @@ async fn with_no_search_index_there_is_none() {
     // It never ends, as no background task of `musterd` may.
     assert!(!running.is_finished());
     running.abort();
+}
+
+/// A read of the feed that fails after a page it delivered puts the follower back at the
+/// recorded position: the page is read again and applied. Left where the delivered page put
+/// it, the follower would go on past it, so the next commit would record a position past a
+/// task that was never read, and no start would read it again (the audit of #478).
+#[tokio::test]
+async fn a_read_of_the_feed_that_fails_part_way_is_read_again_from_the_recorded_position() {
+    let mut fx = Fx::new().await;
+    fx.start_polling(Duration::from_millis(100));
+    let built = fx.ready().await.position().unwrap();
+    // The commits wait for one read: a full page holding the first of them, then a read that
+    // fails.
+    fx.store.feed_paused.store(true, Ordering::SeqCst);
+    let first = fx.task("Narwhal", "").await;
+    for n in 0..PAGE.get() + 10 {
+        let _ = fx.task(&format!("Filler {n}"), "").await;
+    }
+    fx.store.fail_after_full.store(true, Ordering::SeqCst);
+    fx.store.feed_paused.store(false, Ordering::SeqCst);
+    until_found(&fx, "filler 105", &["uwb-107"]).await;
+    assert!(
+        !fx.store.fail_after_full.load(Ordering::SeqCst),
+        "a read failed after a full page"
+    );
+    until_found(&fx, "narwhal", &[first.to_string().as_str()]).await;
+    assert_ne!(fx.fresh_index().await.position().unwrap(), built);
+}
+
+/// A start reads the feed from the overlap before the recorded position, so a commit stamped
+/// before it that became visible only after it was recorded is read (ADR 0004).
+#[tokio::test]
+async fn a_start_reads_the_feed_from_the_overlap_before_the_recorded_position() {
+    let mut fx = Fx::new().await;
+    let at = fx.clock.now();
+    fx.clock.advance(SignedDuration::from_secs(10)).unwrap();
+    fx.start_polling(Duration::from_secs(3600));
+    let index = fx.ready().await;
+    let generation = index.index_dir().unwrap();
+    drop(index);
+    fx.crash().await;
+    // Stamped 2 s before the recorded position: inside the overlap.
+    fx.clock.set(at + SignedDuration::from_secs(8));
+    let id = fx.task("Lynx", "").await;
+    fx.start_polling(Duration::from_millis(100));
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    until_found(&fx, "lynx", &[id.to_string().as_str()]).await;
 }
