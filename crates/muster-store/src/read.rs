@@ -212,11 +212,14 @@ const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $i
 // A page of a task's notes or events (GitHub #443): first each entry's place and size, from
 // the cursor `($rev, $seq)`, which `(0, 0)` puts before everything, since a task's first
 // revision is 1; then the entries up to the last the page keeps, `($to_rev, $to_seq)`, whole.
-// Both queries run in one transaction, so they see the same entries.
+// Both queries run in one transaction, so they see the same entries. Each bound on `task_rev`
+// is written apart from its `OR`, so 4.0.1 reads the index's range from the cursor (and to the
+// page's last entry), and not every entry of the task through a filter, for every page again
+// (`history_page_tests`).
 /// Whether a row comes after the cursor in its task's history.
 macro_rules! after_cursor {
     () => {
-        "(task_rev > $rev OR (task_rev = $rev AND task_seq > $seq))"
+        "task_rev >= $rev AND (task_rev > $rev OR task_seq > $seq)"
     };
 }
 /// [`after_cursor`], up to and with the page's last entry.
@@ -224,7 +227,7 @@ macro_rules! in_page {
     () => {
         concat!(
             after_cursor!(),
-            " AND (task_rev < $to_rev OR (task_rev = $to_rev AND task_seq <= $to_seq))"
+            " AND task_rev <= $to_rev AND (task_rev < $to_rev OR task_seq <= $to_seq)"
         )
     };
 }
@@ -1109,3 +1112,7 @@ pub(crate) async fn status(store: &SurrealStore) -> StoreResult<DatabaseStatus> 
 #[cfg(test)]
 #[path = "status_index_tests.rs"]
 mod status_index_tests;
+
+#[cfg(test)]
+#[path = "history_page_tests.rs"]
+mod history_page_tests;
