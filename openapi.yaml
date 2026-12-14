@@ -3483,7 +3483,7 @@ components:
     Muster-CLI-Version:
       name: Muster-CLI-Version
       in: header
-      description: The `muster` CLI's version.
+      description: The `muster` CLI's version. One older than `Muster-Min-CLI-Version` is refused before anything is read or written (426, code 7). A client that isn't the CLI sends none.
       required: false
       schema:
         type: string

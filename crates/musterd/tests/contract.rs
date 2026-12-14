@@ -2898,7 +2898,7 @@ async fn auth_and_agent_header_errors_conform_to_problem_contract() {
             .header("muster-agent-kind", "claude")
             .header("muster-agent-model", "opus")
             .header("muster-agent-run", "run-1")
-            .header("muster-cli-version", "0.1.0"),
+            .header("muster-cli-version", musterd::MIN_CLI_VERSION),
         StatusCode::OK,
         None,
     )
