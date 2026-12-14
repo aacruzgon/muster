@@ -13,6 +13,7 @@
 //! - `requests` checks every request the cases send, and the export's lines, against
 //!   `muster-api`'s document.
 
+mod busy;
 mod cases;
 mod coverage;
 mod follow_ups;
