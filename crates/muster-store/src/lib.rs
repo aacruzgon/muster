@@ -25,10 +25,11 @@ mod write;
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 
+pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use surreal::{
-    ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, Password, RetryPolicy,
-    SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
+    ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
+    RetryPolicy, SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
     TransactionTimedOut, migrate,
 };
 
@@ -1122,6 +1123,33 @@ pub trait Store: Send + Sync {
             Ok(tasks)
         }
     }
+    /// The open tasks [`Store::ready`] lists at `now` in every project, each with its
+    /// revision, in id order: what the notifier's scan at a start with no cursor needs. The
+    /// SurrealDB store reads them without their large fields (body, report, acceptance,
+    /// files), so the reply grows with how many tasks are ready and not with their text:
+    /// hundreds of ready tasks with 1 MiB bodies, read whole, were a reply past the SDK's
+    /// 64 MiB limit, which reset the connection every request shared (GitHub #459).
+    fn ready_revisions(
+        &self,
+        now: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<(TaskId, muster_core::Revision)>>> + Send {
+        async move {
+            let query = ReadyQuery {
+                project: None,
+                labels: BTreeSet::new(),
+                limit: NonZeroU32::MAX,
+            };
+            let mut ready: Vec<_> = self
+                .ready(&query, now)
+                .await?
+                .into_iter()
+                .filter(|t| t.status() == Status::Open)
+                .map(|t| (t.id, t.rev))
+                .collect();
+            ready.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(ready)
+        }
+    }
     /// Each task's text ([`Task::text_len`]), in the order of `ids`, without handing out the
     /// tasks. A task that doesn't exist is [`Missing::Task`].
     fn text_lens(&self, ids: &[TaskId]) -> impl Future<Output = StoreResult<Vec<u64>>> + Send {
@@ -1485,28 +1513,28 @@ pub trait Store: Send + Sync {
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
     /// Ends every claim, live leases included (`musterd admin expire-all`, after a
-    /// restore: docs/backup-and-recovery.md, step 7), in **one transaction**. It reads
-    /// every `in_progress` task and decides each with
-    /// [`muster_core::decide_expire_all`]. For each task the decision ends, it writes
-    /// what the reaper's expiry writes: `status` back to `open`, the claim removed, the
-    /// `last_claim` the decision carries (the claim, as expired, so a holder still
-    /// alive revives it by renewing), `claim_epoch` unchanged, a bumped `rev`, and an
-    /// `expired` event naming the holder, at `now`, with
-    /// [`muster_core::SystemActor::Admin`] as its actor and `musterd` as its machine
-    /// (`updated_at` is the schema's `VALUE time::now()`, the database's clock, as for
-    /// every write: see "Whose clock" above). A task the decision keeps is not written.
+    /// restore: docs/backup-and-recovery.md, step 7), **one transaction per task**. It
+    /// reads which tasks are `in_progress`, then for each, in its own transaction, reads
+    /// the task again and decides with [`muster_core::decide_expire_all`]. For each task
+    /// the decision ends, it writes what the reaper's expiry writes: `status` back to
+    /// `open`, the claim removed, the `last_claim` the decision carries (the claim, as
+    /// expired, so a holder still alive revives it by renewing), `claim_epoch`
+    /// unchanged, a bumped `rev`, and an `expired` event naming the holder, at `now`,
+    /// with [`muster_core::SystemActor::Admin`] as its actor and `musterd` as its
+    /// machine (`updated_at` is the schema's `VALUE time::now()`, the database's clock,
+    /// as for every write: see "Whose clock" above). A task the decision keeps, such as
+    /// one released since the list was read, is not written.
     ///
-    /// All-or-nothing, unlike [`Store::expire_leases`]: its job is that no claim
-    /// survives, so either every claim the snapshot held ends or none does, and a
-    /// failure ([`StoreError::Busy`], [`StoreError::Unavailable`]) leaves every claim as
-    /// it was, safe to run again. The reaper's reason for a transaction per task, making
-    /// progress under live traffic every 30 seconds, doesn't apply: expire-all runs
-    /// rarely, usually with `musterd` stopped (`--direct`), and writes only the tasks
-    /// that hold a claim, one record and one event each, not the whole table. A
-    /// conflict with a concurrent write to one of those tasks retries the whole
-    /// transaction under the one retry policy. A claim its snapshot didn't see, made
-    /// while it ran on a task that was not `in_progress`, or after it, is a new claim,
-    /// and stays.
+    /// Each task's expiry is atomic, its record and its event together; the whole is not.
+    /// One transaction for every held task was one commit, a change set of `task`'s feed
+    /// holding each of those tasks whole, which past the SDK's 64 MiB limit on a reply
+    /// no reader of the feed could read (GitHub #459). A failure
+    /// ([`StoreError::Busy`], [`StoreError::Unavailable`]) ends the call at the task it
+    /// failed on: the claims ended before it stay ended, the rest are as they were, and
+    /// running it again ends those (a task nobody holds is kept). A claim made while it
+    /// runs, on a task it has passed or that was not `in_progress` when it read the list,
+    /// is a new claim, and stays; with `musterd` stopped (`--direct`), as after a
+    /// restore, there is none.
     ///
     /// Returns the claims it ended, in task id order (`ORDER BY id`); empty when nobody
     /// held a task.
@@ -1534,6 +1562,32 @@ pub trait Store: Send + Sync {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
+    /// [`Store::changes_since`] for a reader that keeps its own [`FeedPaging`] from one read
+    /// to the next: the notifier, each `GET /v1/stream`, the search index's keeper, the clock
+    /// guard. `SHOW CHANGES` returns whole change sets, as many as asked for, so each of its
+    /// pages asks for as many as fit a budget at the size of the largest the reader's last
+    /// page held, and at most twice as many as that page held (GitHub #459).
+    ///
+    /// A page that fails after the read has commits, perhaps because its reply passed the
+    /// SDK's limit, ends the read with those commits, as does a read that has used half its
+    /// time; [`FeedPaging::cut_short`] then says so. So fewer than `limit` commits is the
+    /// feed's end only when the read wasn't cut short: a reader goes on from the last commit
+    /// of a read cut short as after a full one. After a failed page the reader's pages ask
+    /// for one change set each until they are past where it failed, so its next read makes
+    /// progress.
+    ///
+    /// [`Store::changes_since`] reads with paging of its own, which starts small again on
+    /// every call. A store whose replies have no size limit ignores `paging`, as the default
+    /// does, and is never cut short.
+    fn changes_since_paged(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+        paging: &FeedPaging,
+    ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send {
+        let _ = paging;
+        self.changes_since(since, limit)
+    }
     /// Open tasks whose deferral, or whose parent's, ended in `(after, until]`: the
     /// notifier's "became ready" scan, since a deferral ending writes nothing.
     fn deferrals_ended(

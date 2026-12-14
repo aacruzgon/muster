@@ -82,8 +82,8 @@ pub enum Admin {
         #[arg(long)]
         manifest: PathBuf,
     },
-    /// Expire every claim (socket; `--direct` while `musterd` is stopped, as
-    /// `muster_admin`).
+    /// Expire every claim, a task at a time (socket; `--direct` while `musterd` is stopped,
+    /// as `muster_admin`). After a failure, run it again to end the rest.
     ExpireAll {
         /// Connect to SurrealDB directly; for a restore, while `musterd` is stopped.
         #[arg(long)]

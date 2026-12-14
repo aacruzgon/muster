@@ -1,6 +1,8 @@
-//! `musterd admin expire-all`: ends every claim, live leases included, as expired, in one
-//! transaction ([`muster_core::decide_expire_all`], [`Store::expire_all`]), so a worker still
-//! alive revives its claim by renewing (docs/backup-and-recovery.md, "Restore", step 7).
+//! `musterd admin expire-all`: ends every claim, live leases included, as expired, one task at
+//! a time, each in a transaction of its own ([`muster_core::decide_expire_all`],
+//! [`Store::expire_all`]), so a worker still alive revives its claim by renewing
+//! (docs/backup-and-recovery.md, "Restore", step 7). A failure part way leaves the claims it
+//! ended ended; running it again ends the rest.
 //!
 //! Over the admin socket, the running `musterd` does it, with its clock. With `--direct`,
 //! it holds the exclusive admin lock and runs as `muster_admin` with this process's clock,
