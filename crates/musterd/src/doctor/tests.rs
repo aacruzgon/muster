@@ -724,6 +724,26 @@ fn pending_pushes_use_the_singular_for_one_failed_read_and_one_owed_push() {
     );
 }
 
+#[test]
+fn pending_pushes_name_three_of_many_tied_recipients_by_agent_and_count_the_rest() {
+    let mut backlog = muster_store::PushBacklog {
+        pending: 0,
+        gave_up: (0..100)
+            .rev()
+            .map(|n| muster_store::GivenUpPushes {
+                agent: format!("mac:w{n:02}").parse().unwrap(),
+                count: 1,
+                latest: time(),
+            })
+            .collect(),
+    };
+    assert_eq!(
+        given_up_detail(&mut backlog),
+        "100 pushes given up in the last 24 h, the latest at 2026-12-09 00:00 UTC; \
+         most for mac:w00 (1), mac:w01 (1), mac:w02 (1), and 97 more recipients (97 pushes)"
+    );
+}
+
 fn hour_of(counts: Counts) -> Hour {
     Hour {
         counts,
