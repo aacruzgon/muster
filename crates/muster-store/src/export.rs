@@ -214,7 +214,7 @@ fn total(sizes: &[u64]) -> u64 {
 #[derive(Debug)]
 struct Sizes {
     limits: Limits,
-    sizes: Vec<u64>,
+    held: Vec<u64>,
     /// How many records the next statement may size.
     batch: u32,
     /// Whether the last record has been sizes.
@@ -225,7 +225,7 @@ impl Sizes {
     fn new(limits: Limits) -> Self {
         Self {
             limits,
-            sizes: Vec::new(),
+            held: Vec::new(),
             batch: SIZE_LARGE,
             ended: false,
         }
@@ -234,20 +234,20 @@ impl Sizes {
     /// How many records to size next, or `None` once the next page is known: it has all the
     /// records or all the text it may hold, or no record is left to size.
     fn wants(&self) -> Option<NonZeroU32> {
-        let held = u32::try_from(self.sizes.len()).unwrap_or(u32::MAX);
-        let text = total(&self.sizes);
+        let count = u32::try_from(self.held.len()).unwrap_or(u32::MAX);
+        let text = total(&self.held);
         if self.ended || text >= self.limits.bytes.get() {
             return None;
         }
-        NonZeroU32::new(self.limits.page.get().saturating_sub(held).min(self.batch))
+        NonZeroU32::new(self.limits.page.get().saturating_sub(count).min(self.batch))
     }
 
     /// The sizes of the records after the ones held, `asked` of them asked for.
     fn add(&mut self, sizes: impl ExactSizeIterator<Item = u64>, asked: NonZeroU32) {
         self.ended = !more(sizes.len(), asked);
-        let held = self.sizes.len();
-        self.sizes.extend(sizes);
-        let text = total(self.sizes.get(held..).unwrap_or_default());
+        let before = self.held.len();
+        self.held.extend(sizes);
+        let text = total(self.held.get(before..).unwrap_or_default());
         self.batch = if text < self.limits.bytes.get() {
             SIZE_SMALL
         } else {
@@ -258,11 +258,11 @@ impl Sizes {
     /// How many records the next page holds, which are then counted as sent; `None` when
     /// none is left.
     fn next_page(&mut self) -> Option<NonZeroU32> {
-        let run = within_bytes(self.sizes.iter().copied(), self.limits.bytes);
+        let run = within_bytes(self.held.iter().copied(), self.limits.bytes);
         let run = NonZeroU32::new(u32::try_from(run).unwrap_or(u32::MAX))?;
         let run = run.min(self.limits.page);
-        let held = usize::try_from(run.get()).unwrap_or(usize::MAX);
-        self.sizes.drain(..held.min(self.sizes.len()));
+        let taken = usize::try_from(run.get()).unwrap_or(usize::MAX);
+        self.held.drain(..taken.min(self.held.len()));
         Some(run)
     }
 }
