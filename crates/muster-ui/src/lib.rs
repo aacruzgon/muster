@@ -240,7 +240,11 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         live::Source::File(Box::new(read_snapshot(path)?))
     } else {
         let (client, you) = clients()?;
-        live::Source::Server { client, you, every }
+        live::Source::Server {
+            client: Box::new(client),
+            you: Box::new(you),
+            every,
+        }
     };
     let (style, config, warning) = style(cli.style);
     let options = live::Options {

@@ -46,10 +46,10 @@ pub enum Source {
     /// A running `musterd`, read every `every`.
     Server {
         /// The client, reading as the viewer (`<machine>:muster-ui`).
-        client: Client,
+        client: Box<Client>,
         /// The client reading as you (`<machine>:human`), passively: your push target
         /// and inbox, with every read.
-        you: Client,
+        you: Box<Client>,
         /// How often to read.
         every: Duration,
     },
@@ -326,7 +326,7 @@ impl View {
         let (snapshot, fresh, read_now) = match source {
             Source::File(s) => (*s, None, None),
             Source::Server { client, you, every } => {
-                let (rx, ask_tx) = spawn_reads(client, you, every);
+                let (rx, ask_tx) = spawn_reads(*client, *you, every);
                 (Snapshot::empty(now), Some(rx), Some(ask_tx))
             }
         };
