@@ -1,0 +1,687 @@
+//! The inbox and the attention model (wireframe 07): how what Muster recorded became
+//! what reached you. The funnel, your attention budget, the rule for each kind of notice,
+//! your inbox with each notice's tier and why, every inbox's unread count, and what is
+//! scheduled to come back. Read-only: nothing here marks a notice read (DESIGN.md,
+//! section 7), and shelving is not built yet.
+
+#![expect(
+    clippy::many_single_char_names,
+    reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
+)]
+
+use ratatui_core::layout::Rect;
+
+use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, wrap};
+use crate::attention::{
+    Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, RULES, Rule, Tier,
+};
+use crate::canvas::{Canvas, Pen, Target, width};
+use crate::graphic::{Graphic, Tone};
+use crate::model::{Model, Yours};
+use crate::theme::Ink;
+
+const KEYS: [(&str, &str); 6] = [
+    ("1", "overview"),
+    ("5", "health"),
+    ("6", "debrief"),
+    ("t", "text form"),
+    ("r", "read now"),
+    ("q", "quit"),
+];
+
+pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
+    tab_row(m, c, Screen::Inbox);
+    let a = match Attention::new(m) {
+        Yours::Known(a) => a,
+        other => {
+            unavailable(m, c, &other, 1, c.width().saturating_sub(2));
+            keys_and_address(c, &KEYS, Screen::Inbox.address());
+            return;
+        }
+    };
+    status_line(m, c, &a);
+    let w = c.width().saturating_sub(2);
+    let bottom = c.height().saturating_sub(2);
+    let left = w * 2 / 3;
+    let right_x = 3 + left;
+    let right_w = w.saturating_sub(left + 2);
+    let mut y = 3;
+    let top = funnel(m, c, &a, 1, y, left.saturating_sub(2));
+    let budget_end = budget(c, &a, right_x, y, right_w);
+    y = top.max(budget_end) + 1;
+    let inbox_least = 8;
+    let rules_room = bottom.saturating_sub(y + inbox_least);
+    let rules_end = rules(c, 1, y, left.saturating_sub(2), rules_room);
+    let every_end = every_inbox(m, c, &a, right_x, y, right_w, bottom);
+    c.vrule(1 + left, y, bottom.saturating_sub(y) + 1, Ink::Line);
+    let y2 = rules_end + 1;
+    inbox(
+        m,
+        c,
+        &a,
+        1,
+        y2,
+        left.saturating_sub(2),
+        bottom.saturating_sub(y2) + 1,
+    );
+    shelved(m, c, &a, right_x, every_end + 1, right_w, bottom);
+    keys_and_address(c, &KEYS, Screen::Inbox.address());
+}
+
+/// The narrow form: your inbox first, then the budget, the funnel, the rules and every
+/// inbox, as text.
+pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
+    let room = c.width().saturating_sub(2);
+    c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
+    let at = c.text(1, 0, "muster", Pen::bold(Ink::Fg));
+    let at = c.text(at + 1, 0, "4 Inbox", Pen::bold(Ink::Fg));
+    chip(m, c, at + 2, 0);
+    let keys = [("1", "overview"), ("6", "debrief"), ("q", "quit")];
+    let a = match Attention::new(m) {
+        Yours::Known(a) => a,
+        other => {
+            unavailable(m, c, &other, 1, room);
+            keys_and_address(c, &keys, Screen::Inbox.address());
+            return;
+        }
+    };
+    let bottom = c.height().saturating_sub(2);
+    c.text_in(1, 1, &budget_words(&a), room, Pen::new(Ink::Fg2));
+    let mut y = inbox(m, c, &a, 1, 3, room, bottom.saturating_sub(3) / 2) + 1;
+    if y + 2 < bottom {
+        section(
+            c,
+            1,
+            y,
+            room,
+            "FUNNEL",
+            &[("since your last look", Pen::new(Ink::Fg3))],
+        );
+        c.text_in(1, y + 1, &funnel_words(&a), room, Pen::new(Ink::Fg));
+        y += 3;
+    }
+    if y + 3 < bottom {
+        section(
+            c,
+            1,
+            y,
+            room,
+            "RULES",
+            &[("kind → tier", Pen::new(Ink::Fg3))],
+        );
+        y += 1;
+        for r in RULES.iter().filter(|r| !r.later) {
+            if y >= bottom {
+                break;
+            }
+            let at = c.text(1, y, &format!("{} ", r.glyph), Pen::new(glyph_ink(r)));
+            let tier = r.tier.name();
+            let tw = u16::try_from(width(tier)).unwrap_or(0);
+            c.text_in(
+                at,
+                y,
+                r.kind,
+                room.saturating_sub(tw + 3),
+                Pen::new(Ink::Fg),
+            );
+            c.text_right(1 + room, y, tier, tier_pen(r.tier));
+            y += 1;
+        }
+        y += 1;
+    }
+    if y + 2 < bottom {
+        every_inbox(m, c, &a, 1, y, room, bottom);
+    }
+    keys_and_address(c, &keys, Screen::Inbox.address());
+}
+
+fn unavailable(m: &Model<'_>, c: &mut Canvas, why: &Yours<Attention>, x: u16, room: u16) {
+    chip(m, c, x, 1);
+    section(c, x, 3, room, "YOUR INBOX", &[]);
+    match why {
+        Yours::TooOld => {
+            c.text_in(x, 4, TOO_OLD, room, Pen::new(Ink::Fg3));
+        }
+        Yours::Failed(why) => {
+            c.text_in(
+                x,
+                4,
+                &format!("▲ not read: {why}"),
+                room,
+                Pen::new(Ink::Warn),
+            );
+        }
+        Yours::NotRead | Yours::Known(_) => {
+            not_yet(c, x, 4, room, "your inbox is read with the next poll");
+        }
+    }
+}
+
+/// `interrupts this hour 1 of 4 · queued 2 · shelved 0`.
+fn budget_words(a: &Attention) -> String {
+    format!(
+        "interrupts this hour {} of {INTERRUPT_BUDGET} · queued {} · shelved 0",
+        a.interrupts_hour, a.queued
+    )
+}
+
+fn status_line(m: &Model<'_>, c: &mut Canvas, a: &Attention) {
+    let x = chip(m, c, 1, 1) + 3;
+    let x = c.text(x, 1, &budget_words(a), Pen::new(Ink::Fg2));
+    let push = a.push.as_deref().map_or_else(
+        || "push: none · notices wait in your inbox".to_owned(),
+        |p| format!("push: {p}"),
+    );
+    let x = c.text(x + 4, 1, &push, Pen::new(Ink::Fg3));
+    if let Some(silent) = &a.silent {
+        c.text(x + 4, 1, &format!("● {silent}"), Pen::bold(Ink::Alarm));
+    }
+}
+
+/// The funnel's stages: each figure, its name and what it means.
+fn stages(a: &Attention) -> [(Option<usize>, &'static str, &'static str, Ink); 4] {
+    [
+        (a.funnel.events, "events", "Muster recorded", Ink::Panel2),
+        (a.funnel.notices, "notices", "written to you", Ink::Line2),
+        (
+            Some(a.funnel.queued),
+            "queued",
+            "for your next look",
+            Ink::You,
+        ),
+        (
+            Some(a.funnel.interrupts),
+            "interrupts",
+            "pushed at once",
+            Ink::You,
+        ),
+    ]
+}
+
+/// `214 events → 9 notices → 2 queued → 1 interrupt`.
+fn funnel_words(a: &Attention) -> String {
+    stages(a)
+        .iter()
+        .map(|(n, name, _, _)| match n {
+            Some(n) => format!("{n} {name}"),
+            None => format!("? {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+/// The funnel from events to interrupts, since your last look; returns the row after.
+fn funnel(_m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16) -> u16 {
+    let written = a.written.map_or_else(
+        || "notices to every inbox: not available yet".to_owned(),
+        |n| format!("{n:.0} notices to every inbox since musterd started"),
+    );
+    section(
+        c,
+        x,
+        y,
+        w,
+        "SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION",
+        &[],
+    );
+    let stages = stages(a);
+    let marks: Vec<(f64, Ink)> = stages
+        .iter()
+        .map(|(n, _, _, ink)| {
+            (
+                n.map_or(0.0, |n| f64::from(u32::try_from(n).unwrap_or(u32::MAX))),
+                *ink,
+            )
+        })
+        .collect();
+    let h = 4;
+    c.mark(Rect::new(x, y + 1, w, h), Graphic::Funnel { stages: marks });
+    let pitch = w / 4;
+    let mut row = y + 1 + h;
+    if c.pixels() == crate::canvas::Pixels::TextOnly {
+        row = y + 2;
+    }
+    for (i, (n, name, what, _)) in stages.iter().enumerate() {
+        let sx = x + pitch * u16::try_from(i).unwrap_or(0);
+        let figure = n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+        let ink = if i >= 2 { Ink::You } else { Ink::Fg };
+        c.text_in(sx, row, &figure, pitch.saturating_sub(1), Pen::bold(ink));
+        c.text_in(
+            sx,
+            row + 1,
+            name,
+            pitch.saturating_sub(1),
+            Pen::new(Ink::Fg),
+        );
+        c.text_in(
+            sx,
+            row + 2,
+            what,
+            pitch.saturating_sub(1),
+            Pen::new(Ink::Fg3),
+        );
+    }
+    c.text_in(x, row + 3, &written, w, Pen::new(Ink::Fg3));
+    row + 4
+}
+
+/// Your attention budget: interrupts an hour, the mix, floods and chatter; returns the
+/// row after.
+fn budget(c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16) -> u16 {
+    section(
+        c,
+        x,
+        y,
+        w,
+        "YOUR ATTENTION BUDGET",
+        &[("default", Pen::new(Ink::Fg3))],
+    );
+    let label = 12;
+    let bar = w.saturating_sub(label + 1);
+    c.text_in(x, y + 1, "interrupts", label, Pen::new(Ink::Fg));
+    c.text_in(x, y + 2, "per hour", label, Pen::new(Ink::Fg3));
+    let used = f64::from(u32::try_from(a.interrupts_hour).unwrap_or(u32::MAX));
+    let budget = f64::from(u32::try_from(INTERRUPT_BUDGET).unwrap_or(4));
+    c.mark(
+        Rect::new(x + label, y + 1, bar, 1),
+        Graphic::Bullet {
+            value: used,
+            max: budget * 2.0,
+            marker: Some(budget),
+            tone: if a.interrupts_hour > INTERRUPT_BUDGET {
+                Tone::Alarm
+            } else {
+                Tone::You
+            },
+        },
+    );
+    c.text_in(
+        x + label,
+        y + 2,
+        &format!(
+            "{} used of {INTERRUPT_BUDGET} · ISA-18.2 manageable ≈ 6/h",
+            a.interrupts_hour
+        ),
+        bar,
+        Pen::new(Ink::Fg3),
+    );
+    let total: usize = a.mix.iter().sum();
+    c.text_in(x, y + 4, "mix, unread", label, Pen::new(Ink::Fg3));
+    for (i, (name, n)) in ["high", "medium", "low"].iter().zip(a.mix).enumerate() {
+        let row = y + 4 + u16::try_from(i).unwrap_or(0);
+        let share = if total == 0 {
+            0.0
+        } else {
+            f64::from(u32::try_from(n).unwrap_or(0)) / f64::from(u32::try_from(total).unwrap_or(1))
+        };
+        let figure = format!("{:>3.0}% {:>3}", share * 100.0, n);
+        let fw = u16::try_from(width(&figure)).unwrap_or(0);
+        let at = c.text_in(x + label, row, name, 7, Pen::new(Ink::Fg));
+        let at = at.max(x + label + 7);
+        let room = (x + w).saturating_sub(at + fw + 1);
+        if room >= 4 {
+            c.mark(
+                Rect::new(at, row, room, 1),
+                Graphic::Bullet {
+                    value: share * 100.0,
+                    max: 100.0,
+                    marker: Some(f64::from(MIX_TARGET[i])),
+                    tone: if i == 0 { Tone::You } else { Tone::Calm },
+                },
+            );
+        }
+        c.text_right(x + w, row, &figure, Pen::new(Ink::Fg2));
+    }
+    c.text_in(
+        x + label,
+        y + 7,
+        "bar = actual · tick = target (EEMUA 191: 5/15/80)",
+        bar,
+        Pen::new(Ink::Fg3),
+    );
+    c.text_in(x, y + 9, "floods", label, Pen::new(Ink::Fg));
+    let floods = match a.floods.as_slice() {
+        [] => format!("none · over {FLOOD_OVER} in 10 min is shown as one item"),
+        [f] => format!("1, grouped: {}", f.2),
+        many => format!("{}, each grouped as one item", many.len()),
+    };
+    c.text_in(x + label, y + 9, &floods, bar, Pen::new(Ink::Fg2));
+    c.text_in(x, y + 10, "chatter", label, Pen::new(Ink::Fg));
+    let chatter = match a.chatter.as_slice() {
+        [] => "none · a check changing 3× in 10 min is held as one".to_owned(),
+        list => list
+            .iter()
+            .map(|(name, n)| format!("{name} {n}× → held as one"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    c.text_in(x + label, y + 10, &chatter, bar, Pen::new(Ink::Fg2));
+    y + 11
+}
+
+const fn tier_pen(tier: Tier) -> Pen {
+    match tier {
+        Tier::Interrupt => Pen::bold(Ink::You),
+        Tier::Queue => Pen::new(Ink::You),
+        Tier::Ambient => Pen::new(Ink::Fg),
+        Tier::Record => Pen::new(Ink::Fg3),
+        Tier::Screen => Pen::new(Ink::Alarm),
+    }
+}
+
+const fn glyph_ink(r: &Rule) -> Ink {
+    match r.glyph {
+        '◆' => Ink::You,
+        '●' => Ink::Alarm,
+        '▲' => Ink::Warn,
+        _ => Ink::Fg3,
+    }
+}
+
+/// The rules table, in at most `room` rows from `y`; returns the row after it.
+fn rules(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
+    section(
+        c,
+        x,
+        y,
+        w,
+        "RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO",
+        &[(
+            "every item needs a response, or it is not sent",
+            Pen::new(Ink::Fg3),
+        )],
+    );
+    // Columns, as shares of the width: kind, first to, when, respond, shelve, tier.
+    let cols = [
+        0,
+        w * 22 / 100,
+        w * 36 / 100,
+        w * 63 / 100,
+        w * 81 / 100,
+        w * 89 / 100,
+    ];
+    let heads = [
+        "kind",
+        "first to",
+        "reaches you when",
+        "you respond",
+        "shelve",
+        "tier",
+    ];
+    for (cx, head) in cols.iter().zip(heads) {
+        c.text(x + cx, y + 1, head, Pen::new(Ink::Fg3));
+    }
+    let rows = usize::from(room.saturating_sub(4));
+    // Where rows must go, the later kinds go first.
+    let shown: Vec<&Rule> = RULES
+        .iter()
+        .filter(|r| !r.later || RULES.len() <= rows)
+        .take(rows)
+        .collect();
+    let mut row = y + 2;
+    for (i, r) in shown.iter().enumerate() {
+        if i % 2 == 0 {
+            c.panel(Rect::new(x, row, w, 1), Ink::Panel);
+        }
+        let fg = if r.later { Ink::Fg3 } else { Ink::Fg };
+        let width_of = |k: usize| {
+            cols.get(k + 1)
+                .map_or(w, |n| *n)
+                .saturating_sub(cols[k] + 1)
+        };
+        let at = c.text(x, row, &format!("{} ", r.glyph), Pen::new(glyph_ink(r)));
+        c.text_in(at, row, r.kind, width_of(0).saturating_sub(2), Pen::new(fg));
+        let first_ink = if r.later {
+            Ink::Fg3
+        } else if r.first_to == "orchestrator" {
+            Ink::Agent
+        } else {
+            Ink::Fg2
+        };
+        c.text_in(
+            x + cols[1],
+            row,
+            r.first_to,
+            width_of(1),
+            Pen::new(first_ink),
+        );
+        c.text_in(x + cols[2], row, r.when, width_of(2), Pen::new(fg));
+        c.text_in(x + cols[3], row, r.respond, width_of(3), Pen::new(fg));
+        c.text_in(x + cols[4], row, r.shelve, width_of(4), Pen::new(Ink::Fg3));
+        let pen = if r.later {
+            Pen::new(Ink::Fg3)
+        } else {
+            tier_pen(r.tier)
+        };
+        c.text_in(x + cols[5], row, r.tier.name(), width_of(5), pen);
+        row += 1;
+    }
+    c.spans(
+        x,
+        row,
+        &[
+            ("tiers: ", Pen::new(Ink::Fg3)),
+            ("INTERRUPT", Pen::bold(Ink::You)),
+            (" pushed now · ", Pen::new(Ink::Fg3)),
+            ("QUEUE", Pen::new(Ink::You)),
+            (" waits for your next look · ", Pen::new(Ink::Fg3)),
+            ("AMBIENT", Pen::new(Ink::Fg)),
+            (" strips and vitals · ", Pen::new(Ink::Fg3)),
+            ("RECORD", Pen::new(Ink::Fg3)),
+            (" debrief only", Pen::new(Ink::Fg3)),
+        ],
+    );
+    row + 1
+}
+
+/// Your inbox: each unread notice with its tier and why, newest first, in at most
+/// `rows` rows; returns the row after.
+fn inbox(m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16, rows: u16) -> u16 {
+    let read = a
+        .read
+        .map_or_else(String::new, |r| format!("· read to #{r}"));
+    let unread = format!(
+        "{}{} unread as {} items {read}",
+        a.unread,
+        if a.more { "+" } else { "" },
+        a.items.len()
+    );
+    section(c, x, y, w, "YOUR INBOX", &[(&unread, Pen::new(Ink::Fg3))]);
+    let last = y + rows;
+    let mut row = y + 1;
+    if a.items.is_empty() {
+        c.text_in(
+            x,
+            row,
+            "nothing unread: every notice to you was read, or none came",
+            w,
+            Pen::new(Ink::Fg3),
+        );
+        return row + 1;
+    }
+    let narrow = c.width() < super::NARROW_BELOW;
+    for item in &a.items {
+        let need = if narrow { 2 } else { 1 };
+        if row + need > last {
+            let rest = a
+                .items
+                .len()
+                .saturating_sub(usize::from(row - y - 1) / usize::from(need));
+            c.text_in(
+                x,
+                row.min(last.saturating_sub(1)),
+                &format!("+{rest} more"),
+                w,
+                Pen::new(Ink::Fg3),
+            );
+            break;
+        }
+        row = inbox_item(m, c, item, x, row, w, narrow);
+    }
+    row
+}
+
+fn inbox_item(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    it: &Item,
+    x: u16,
+    y: u16,
+    w: u16,
+    narrow: bool,
+) -> u16 {
+    let queued = matches!(it.tier, Tier::Queue | Tier::Interrupt);
+    if queued {
+        c.panel(Rect::new(x, y, w, if narrow { 2 } else { 1 }), Ink::YouBg);
+    }
+    let glyph_ink = match it.glyph {
+        '◆' => Ink::You,
+        '●' | '✕' => Ink::Alarm,
+        '▲' => Ink::Warn,
+        _ => Ink::Fg3,
+    };
+    let at = c.text(x, y, &it.glyph.to_string(), Pen::new(glyph_ink));
+    let at = c.text(at + 1, y, &format!("#{}", it.number), Pen::new(Ink::Fg3));
+    let at = c.text(at + 1, y, &m.clock(it.at), Pen::new(Ink::Fg3));
+    let kind_end = c.text_in(at + 1, y, &it.kind, 9, Pen::new(Ink::Fg));
+    if let Some(task) = &it.task {
+        c.hot(
+            Rect::new(x, y, w, if narrow { 2 } else { 1 }),
+            Target::Task(task.clone()),
+        );
+    }
+    let why = format!("{} · {}", it.tier.name().to_lowercase(), it.why);
+    let summary_pen = Pen::new(if queued { Ink::You } else { Ink::Fg });
+    if narrow {
+        c.text_right(x + w, y, &it.tier.name().to_lowercase(), tier_pen(it.tier));
+        c.text_in(x + 2, y + 1, &it.summary, w.saturating_sub(2), summary_pen);
+        return y + 2;
+    }
+    let sx = (at + 11).max(kind_end + 1);
+    let why_w = u16::try_from(width(&why)).unwrap_or(0).min(w / 3);
+    let why_x = (x + w).saturating_sub(why_w);
+    c.text_in(
+        sx,
+        y,
+        &it.summary,
+        why_x.saturating_sub(sx + 2),
+        summary_pen,
+    );
+    c.text_in(why_x, y, &why, why_w, Pen::new(Ink::Fg3));
+    y + 1
+}
+
+/// Every inbox's unread count, from `/metrics`; returns the row after.
+fn every_inbox(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    a: &Attention,
+    x: u16,
+    y: u16,
+    w: u16,
+    bottom: u16,
+) -> u16 {
+    section(
+        c,
+        x,
+        y,
+        w,
+        "EVERY INBOX",
+        &[("muster_inbox_unread", Pen::new(Ink::Fg3))],
+    );
+    let mut row = y + 1;
+    if a.inboxes.is_empty() {
+        let why = if m.snapshot.metrics.is_some() {
+            "no inbox holds an unread notice"
+        } else {
+            "/metrics wasn't read"
+        };
+        c.text_in(x, row, why, w, Pen::new(Ink::Fg3));
+        row += 1;
+    } else {
+        c.text(x, row, "agent", Pen::new(Ink::Fg3));
+        c.text_right(x + w, row, "unread", Pen::new(Ink::Fg3));
+        row += 1;
+        let you = m.you_read().map(ToString::to_string);
+        let most = usize::from(bottom.saturating_sub(row + 6).max(3));
+        for (agent, n) in a.inboxes.iter().take(most) {
+            let ink = if Some(agent) == you.as_ref() {
+                Ink::You
+            } else if *n >= 100.0 {
+                Ink::Warn
+            } else {
+                Ink::Fg
+            };
+            c.text_in(x, row, agent, w.saturating_sub(8), Pen::new(ink));
+            c.text_right(x + w, row, &format!("{n:.0}"), Pen::new(Ink::Fg2));
+            row += 1;
+        }
+        if a.inboxes.len() > most {
+            c.text_in(
+                x,
+                row,
+                &format!("+{} more", a.inboxes.len() - most),
+                w,
+                Pen::new(Ink::Fg3),
+            );
+            row += 1;
+        }
+    }
+    let note = "push target and last push per agent: not available yet · the API keeps them the agent's own (DESIGN.md §8, item 6)";
+    for line in wrap(note, w) {
+        if row >= bottom {
+            break;
+        }
+        c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    row
+}
+
+/// What is scheduled to come back, and shelving, which isn't built yet.
+fn shelved(m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16, bottom: u16) {
+    if y + 3 > bottom {
+        return;
+    }
+    section(c, x, y, w, "SHELVED AND SCHEDULED", &[]);
+    let mut row = y + 1;
+    for (id, at, title) in &a.scheduled {
+        if row + 2 >= bottom {
+            break;
+        }
+        let at_text = at
+            .to_zoned_datetime(m.tz.clone())
+            .strftime("%b %d %H:%M")
+            .to_string();
+        let x2 = c.text(x, row, "◷ ", Pen::new(Ink::Fg3));
+        let x2 = c.text(x2, row, &id.to_string(), Pen::new(Ink::Fg));
+        let end = c.text_right(
+            x + w,
+            row,
+            &format!("{at_text} deferral"),
+            Pen::new(Ink::Fg3),
+        );
+        c.text_in(
+            x2 + 1,
+            row,
+            title,
+            end.saturating_sub(x2 + 2),
+            Pen::new(Ink::Fg2),
+        );
+        c.hot(Rect::new(x, row, w, 1), Target::Task(id.clone()));
+        row += 1;
+    }
+    if a.scheduled.is_empty() {
+        c.text_in(x, row, "nothing deferred", w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    if row < bottom {
+        not_yet(
+            c,
+            x,
+            row,
+            w,
+            "shelving, which expires and records who did it",
+        );
+    }
+}

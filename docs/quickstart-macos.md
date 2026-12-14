@@ -42,7 +42,7 @@ The script refuses to touch a `~/.config/muster` it didn't write, so it can't ta
 ## 3. Check it
 
 ```sh
-muster status    # musterd 0.1.0 is up (API v1, schema 6, SurrealDB 4.0.1)
+muster status    # musterd 0.2.0 is up (API v1, schema 6, SurrealDB 4.0.1)
 muster doctor    # one line per check
 ```
 

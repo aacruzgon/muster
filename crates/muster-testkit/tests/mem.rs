@@ -861,6 +861,40 @@ async fn the_duplicates_edge_of_a_task_closed_as_duplicate_stays() {
 }
 
 #[tokio::test]
+async fn graph_follows_only_dependencies_in_both_directions() {
+    let fx = Fx::new().await;
+    fx.tasks(&["a", "b", "c", "d", "e", "f", "g"]).await;
+    let mut edges = Vec::new();
+    for (kind, from, to) in [
+        (LinkKind::Blocks, "pj-1", "pj-2"),
+        (LinkKind::Blocks, "pj-2", "pj-3"),
+        (LinkKind::ParentOf, "pj-4", "pj-2"),
+        // From its parent to what it blocks: neither up nor down from pj-2.
+        (LinkKind::Blocks, "pj-4", "pj-3"),
+        (LinkKind::RelatesTo, "pj-2", "pj-5"),
+        (LinkKind::Duplicates, "pj-2", "pj-6"),
+        (LinkKind::Blocks, "pj-5", "pj-6"),
+        // Another blocker of what pj-2 blocks: neither up nor down from pj-2.
+        (LinkKind::Blocks, "pj-7", "pj-3"),
+        // Two hops down.
+        (LinkKind::Blocks, "pj-3", "pj-5"),
+    ] {
+        edges.push(fx.link("mac:a", kind, from, to).await.unwrap());
+    }
+    let near = fx.store.graph(&id("pj-2"), one()).await.unwrap();
+    assert_eq!(near.links, edges[..3]);
+    assert!(!near.truncated);
+    let all = fx.store.graph(&id("pj-2"), NonZeroU32::MAX).await.unwrap();
+    // Down from pj-3 to pj-5 and on to pj-6; up stays at pj-1 and pj-4.
+    assert_eq!(all.links, [0, 1, 8, 6, 2].map(|i: usize| edges[i].clone()));
+    let titles: Vec<_> = all.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["a", "b", "c", "d", "e", "f"]);
+    assert!(!all.truncated);
+    let err = fx.store.graph(&id("pj-9"), one()).await.unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)));
+}
+
+#[tokio::test]
 async fn links_reads_the_neighbourhood_to_a_depth() {
     let fx = Fx::new().await;
     fx.tasks(&["a", "b", "c", "d"]).await;

@@ -2,7 +2,7 @@
 //! the lease warnings the reaper hands it, the inbox's long poll, the cursor, and the push
 //! of a batch. Real time drives its loop (a poll a second, a 200 ms batch window).
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -149,6 +149,14 @@ impl Store for Hooked {
     async fn links(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<Vec<Link>> {
         self.inner.links(id, depth).await
     }
+    async fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> StoreResult<muster_store::DependencyGraph> {
+        self.inner.graph(id, depth).await
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         self.inner.notes(id).await
     }
@@ -158,8 +166,8 @@ impl Store for Hooked {
     async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
         self.inner.show(id, request).await
     }
-    fn export(&self, page: NonZeroU32) -> ExportPages {
-        self.inner.export(page)
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+        self.inner.export(page, bytes)
     }
     async fn archivable_events(
         &self,

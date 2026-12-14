@@ -88,8 +88,10 @@ use crate::config::{BindAddressError, Config, check_bind_address};
 use crate::error::{ApiError, ApiResult};
 
 /// The oldest `muster` CLI this server supports, sent as `Muster-Min-CLI-Version` on every
-/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API").
-pub const MIN_CLI_VERSION: &str = "0.1.0";
+/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API"). 0.2.0 is the first
+/// that follows `show`'s cursors: an older one would take the first page of a task's notes or
+/// events for all of them (GitHub #463).
+pub const MIN_CLI_VERSION: &str = "0.2.0";
 
 /// How long `/readyz` waits for the database before it fails (docs/operations.md).
 pub const READYZ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -633,6 +635,7 @@ pub struct AppState<S> {
     notices: Arc<notifier::Hub>,
     reports: Arc<routes::Reports>,
     searches: Arc<routes::SearchGate>,
+    pages: Arc<routes::PageGate>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -649,6 +652,7 @@ impl<S> Clone for AppState<S> {
             notices: Arc::clone(&self.notices),
             reports: Arc::clone(&self.reports),
             searches: Arc::clone(&self.searches),
+            pages: Arc::clone(&self.pages),
             stopping: Arc::clone(&self.stopping),
         }
     }
@@ -677,6 +681,7 @@ impl<S> AppState<S> {
             notices: Arc::new(notifier::Hub::new()),
             reports: Arc::default(),
             searches: Arc::default(),
+            pages: Arc::default(),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
@@ -740,6 +745,11 @@ impl<S> AppState<S> {
     /// The cap on searches across every project at once ([`routes::SearchGate`]).
     pub(crate) fn searches(&self) -> &routes::SearchGate {
         &self.searches
+    }
+
+    /// The shared cap on task lists and task histories.
+    pub(crate) fn pages(&self) -> &routes::PageGate {
+        &self.pages
     }
 
     /// The shared vitals.

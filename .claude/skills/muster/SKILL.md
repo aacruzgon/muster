@@ -34,6 +34,7 @@ what to do and links to them.
 ## What exists today (2026-12-11)
 
 - **Built:** every command in `muster --help` except as below; `muster show ID --brief`;
+  `muster graph ID [--depth 3]` (what blocks a task and what it blocks, as a tree),
   `rex-agent spawn --task` and `--next`, with the lease renewed by the worker's hooks and a lease
   keeper, and `rex-agent close NAME [--done | --blocked REASON]`. The notifier (R4): notices are
   written into each agent's inbox (`muster inbox`), `muster watch` subscribes, and `muster push
@@ -42,7 +43,7 @@ what to do and links to them.
   prompt, the orchestrator subscribed at each spawn, and a task column in `rex-agent status`.
   Until it is installed, run `muster inbox` yourself.
 - **Not built yet.** `muster run` (C4) isn't in the CLI yet.
-  `muster graph` and `muster import` exit 6 until Phase 4. Check `muster --help` and the
+  `muster import` exits 6 until Phase 4. Check `muster --help` and the
   [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
   these; the docs describe them as designed.
 

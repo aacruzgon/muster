@@ -1,0 +1,8 @@
+# Worktrunk settings for this repository.
+
+# `rex-agent spawn -w` seeds a new worktree with `wt step copy-ignored`, a clone of a sibling's
+# git-ignored files. `target/` is left out: cargo never removes what it has superseded, so each
+# clone passed every earlier worktree's builds on to the next, over 150 GB of them by `du` (#460).
+# The compiler cache (kache) is what warms a new worktree's build.
+[step.copy-ignored]
+exclude = ["target/"]
