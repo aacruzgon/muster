@@ -217,7 +217,7 @@ fn work_by_its_holder_after_the_audit_makes_the_audit_stale_and_others_dont() {
     );
     // The text twin says so in words and marks the rung apart from one not reached.
     let page = text(&s, Focus::Task(id("mus-74")), 60);
-    assert!(page.contains("■■◌·▲·■"), "{page}");
+    assert!(page.contains("■■◌╌▲╌■"), "{page}");
     assert!(page.contains("may not cover the merged head"), "{page}");
 }
 

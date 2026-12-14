@@ -831,10 +831,14 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     ladder.push((words, Pen::new(ink)));
     l.add(&ladder);
     l.text(format!("  {}", RUNGS.join(" · ")), Pen::new(Ink::Fg3));
-    l.text(
-        "  ■ Muster saw it · ◌ an agent says so · ◑ on it now · ◇ waits on you · ▲ may be stale · □ not yet · · not recorded",
-        Pen::new(Ink::Fg3),
-    );
+    // Three lines, so no glyph wraps away from its words at the narrow widths.
+    for legend in [
+        "  ■ Muster saw it · ◌ an agent says so · □ not yet",
+        "  ◑ on it now · ◇ waits on you · ▲ may be stale",
+        "  ╌ not recorded",
+    ] {
+        l.text(legend, Pen::new(Ink::Fg3));
+    }
     l.text(p.counts(), Pen::new(Ink::Fg3));
     if let Some(why) = &p.failure {
         l.text(

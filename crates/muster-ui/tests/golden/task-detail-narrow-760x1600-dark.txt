@@ -2,11 +2,11 @@
                                     1–54 of 92 · j k
  ✓ mus-74  K11: the notices contract
  closed · done · p1 · 16:12 today
- evidence ■■◌·■·■ 4 of 7 · audit mus-80 closed done
+ evidence ■■◌╌■╌■ 4 of 7 · audit mus-80 closed done
    claim · work · PR · CI · audit · merge · close
-   ■ Muster saw it · ◌ an agent says so · ◑ on it now
-   · ◇ waits on you · ▲ may be stale · □ not yet · ·
-   not recorded
+   ■ Muster saw it · ◌ an agent says so · □ not yet
+   ◑ on it now · ◇ waits on you · ▲ may be stale
+   ╌ not recorded
  4 Muster saw · 1 an agent's word · 2 not recorded
  (CI, merge)
 
