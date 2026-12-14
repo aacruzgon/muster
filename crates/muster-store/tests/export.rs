@@ -600,3 +600,48 @@ fn a_page_of_large_records_is_cut_by_their_text() {
         assert_eq!(pages_are_cut_by_their_text(&store).await, want);
     });
 }
+
+/// One statement sizes 100 records at most: a page of more small ones is still one page,
+/// and the note cursor goes on inside one task's notes between those statements.
+#[test]
+fn a_page_of_small_records_spans_the_size_reads() {
+    run(|| async {
+        let store = embedded_store("mem://").await;
+        let mut clock = SeedClock::new();
+        seed_projects(&store, &mut clock).await;
+        seed_tasks(&store, &mut clock).await;
+        for n in 0..230 {
+            clock.seq = 0;
+            let mut c = clock.next("mac:w1");
+            c.idempotency = IdempotencyKey::new(format!("small-{n}")).unwrap();
+            let task = if n < 150 { "aaa-1" } else { "aaa-2" };
+            fresh(
+                store
+                    .add_note(&c, &tid(task), NoteKind::Progress, format!("n{n}"), &rsp)
+                    .await
+                    .unwrap(),
+            );
+        }
+        for (size, want) in [
+            (1000, vec![230]),
+            (101, vec![101, 101, 28]),
+            (7, {
+                let mut runs = vec![7; 32];
+                runs.push(6);
+                runs
+            }),
+        ] {
+            let mut pages = store.export(page(size), NonZeroU64::MAX);
+            let (mut runs, mut bodies) = (Vec::new(), Vec::new());
+            while let Some(next) = pages.next().await {
+                if let ExportPage::Notes(notes) = next.unwrap() {
+                    runs.push(notes.len());
+                    bodies.extend(notes.into_iter().map(|n| n.body));
+                }
+            }
+            assert_eq!(runs, want, "page {size}");
+            let all: Vec<String> = (0..230).map(|n| format!("n{n}")).collect();
+            assert_eq!(bodies, all, "page {size}");
+        }
+    });
+}

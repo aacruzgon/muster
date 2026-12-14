@@ -1308,22 +1308,19 @@ impl<'a> Anchors<'a> {
 /// An export's pages of `items`, as the SurrealDB store cuts them: runs of at most `page`
 /// items, each ending with the item that takes its text to `bytes` or past it.
 fn cut<T>(
-    items: &[T],
+    mut left: &[T],
     page: usize,
     bytes: NonZeroU64,
     len: fn(&T) -> u64,
 ) -> impl Iterator<Item = &[T]> {
-    items.chunks(page).flat_map(move |batch| {
-        let mut left = batch;
-        core::iter::from_fn(move || {
-            if left.is_empty() {
-                return None;
-            }
-            let run = within_bytes(left.iter().map(len), bytes);
-            let (head, tail) = left.split_at(run);
-            left = tail;
-            Some(head)
-        })
+    core::iter::from_fn(move || {
+        if left.is_empty() {
+            return None;
+        }
+        let run = within_bytes(left.iter().take(page).map(len), bytes);
+        let (head, tail) = left.split_at(run);
+        left = tail;
+        Some(head)
     })
 }
 

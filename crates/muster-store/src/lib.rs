@@ -1089,8 +1089,7 @@ pub trait Store: Send + Sync {
     /// A page of tasks or notes also ends with the record that takes its text
     /// ([`Task::text_len`], [`Note::text_len`]) to `bytes` or past it ([`within_bytes`]), so
     /// large records don't make large pages (GitHub #444). The SurrealDB store reads the
-    /// sizes of the next `page` records first, then the records in such runs, so a run also
-    /// ends where those `page` records do.
+    /// records' sizes first, then only the next page's records whole.
     ///
     /// Called from within a Tokio runtime: a store may read on a task of its own.
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages;

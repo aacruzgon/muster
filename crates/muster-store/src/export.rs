@@ -11,10 +11,11 @@
 //!
 //! A page of tasks or notes is cut by its records' text as well as by their count (GitHub
 //! #444), so that large records cost a page of about `bytes`, not `page` of them: the sizes
-//! of the next `page` records are read first, then the records themselves, whole, in runs
-//! that each end with the record that takes it to `bytes` or past it ([`within_bytes`]).
-//! Every record is sized once and read whole once. Edges hold two ids, and the projects are
-//! one page, so neither is cut.
+//! of the records to come are read first, then the records that make the next page, whole
+//! ([`within_bytes`]). Sizing a record reads it, so one statement sizes at most
+//! [`SIZE_BATCH`] records, and a page of small records takes several. Every record is sized
+//! once and read whole once. Edges hold two ids, and the projects are one page, so neither
+//! is cut.
 //!
 //! Every page is read in key order without a sort, so a page costs the same at the end of a
 //! table as at its start (docs/data-model.md, "A range scan has no order"):
@@ -58,9 +59,9 @@ const PAGE: Param = Param::new("page");
 /// task's key, since no project key is empty.
 pub(crate) const TASK_PAGE: &str = "SELECT *, record::id(id) AS key \
     FROM task:[$after_project, $after_number]>.. LIMIT $page";
-/// The sizes of [`TASK_PAGE`]'s tasks, in its order.
+/// The keys and sizes of [`TASK_PAGE`]'s tasks, in its order.
 pub(crate) const TASK_SIZES: &str = concat!(
-    "SELECT ",
+    "SELECT record::id(id) AS key, ",
     text_len!(),
     " AS size FROM task:[$after_project, $after_number]>.. LIMIT $page"
 );
@@ -78,8 +79,9 @@ pub(crate) const DUPLICATES_PAGE: &str = "SELECT record::id(in) AS from_key, \
     ORDER BY in, out LIMIT $page START $skip";
 pub(crate) const NOTE_PAGE: &str = "SELECT *, record::id(task) AS task_key FROM note \
     WHERE task >= $from_task ORDER BY task, task_rev, task_seq LIMIT $page START $skip";
-/// The sizes of [`NOTE_PAGE`]'s notes ([`Note::text_len`]), in its order.
-pub(crate) const NOTE_SIZES: &str = "SELECT string::len(body) AS size FROM note \
+/// The tasks and sizes ([`Note::text_len`]) of [`NOTE_PAGE`]'s notes, in its order.
+pub(crate) const NOTE_SIZES: &str = "SELECT record::id(task) AS key, \
+    string::len(body) AS size FROM note \
     WHERE task >= $from_task ORDER BY task, task_rev, task_seq LIMIT $page START $skip";
 
 /// Each link table's page, in the order the export sends them: [`LinkKind`]'s.
@@ -171,27 +173,24 @@ fn more(got: usize, page: NonZeroU32) -> bool {
     u32::try_from(got).is_ok_and(|got| got >= page.get())
 }
 
-/// A row of [`TASK_SIZES`] or [`NOTE_SIZES`].
+/// How many records one statement sizes at most. It reads each one whole to size it, so a
+/// statement of a page's 1,000 records of 1 MiB took 5.6 s on the PC, past the call deadline.
+const SIZE_BATCH: u32 = 100;
+
+/// A row of [`TASK_SIZES`] or [`NOTE_SIZES`]: the task it belongs to, and its size.
 #[derive(Debug, Deserialize)]
 struct SizeRow {
+    key: (String, u32),
     size: u64,
 }
 
-/// The sizes `stmt` reads, within `bound`.
-async fn sizes(tx: &Tx, bound: Duration, stmt: Stmt) -> Result<Vec<u64>, Fail> {
+/// The rows `stmt` sizes, within `bound`.
+async fn size_rows(tx: &Tx, bound: Duration, stmt: Stmt) -> Result<Vec<SizeRow>, Fail> {
     page_rows(tx, bound, stmt)
         .await?
         .into_iter()
-        .map(|row| Ok(decode::<SizeRow>(row)?.size))
+        .map(decode)
         .collect()
-}
-
-/// How many of the records with these sizes, not empty, the next page holds: at least one.
-fn run_of(sizes: &[u64], bytes: NonZeroU64) -> NonZeroU32 {
-    u32::try_from(within_bytes(sizes.iter().copied(), bytes))
-        .ok()
-        .and_then(NonZeroU32::new)
-        .unwrap_or(NonZeroU32::MIN)
 }
 
 /// How much one page of tasks or notes holds.
@@ -201,6 +200,53 @@ struct Limits {
     page: NonZeroU32,
     /// Characters of text, reached by the page's last record.
     bytes: NonZeroU64,
+}
+
+/// The sizes of the records sized and not yet sent, in order: the next pages'.
+#[derive(Debug)]
+struct Sized {
+    limits: Limits,
+    sizes: Vec<u64>,
+    /// Whether the last record has been sized.
+    ended: bool,
+}
+
+impl Sized {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            sizes: Vec::new(),
+            ended: false,
+        }
+    }
+
+    /// How many records to size next, or `None` once the next page is known: it has all the
+    /// records or all the text it may hold, or no record is left to size.
+    fn wants(&self) -> Option<NonZeroU32> {
+        let held = u32::try_from(self.sizes.len()).unwrap_or(u32::MAX);
+        let text = self.sizes.iter().fold(0, |a: u64, b| a.saturating_add(*b));
+        if self.ended || text >= self.limits.bytes.get() {
+            return None;
+        }
+        NonZeroU32::new(self.limits.page.get().saturating_sub(held).min(SIZE_BATCH))
+    }
+
+    /// The sizes of the records after the ones held, `asked` of them asked for.
+    fn add(&mut self, rows: &[SizeRow], asked: NonZeroU32) {
+        self.ended = !more(rows.len(), asked);
+        self.sizes.extend(rows.iter().map(|row| row.size));
+    }
+
+    /// How many records the next page holds, which are then counted as sent; `None` when
+    /// none is left.
+    fn next_page(&mut self) -> Option<NonZeroU32> {
+        let run = within_bytes(self.sizes.iter().copied(), self.limits.bytes);
+        let run = NonZeroU32::new(u32::try_from(run).unwrap_or(u32::MAX))?;
+        let run = run.min(self.limits.page);
+        let held = usize::try_from(run.get()).unwrap_or(usize::MAX);
+        self.sizes.drain(..held.min(self.sizes.len()));
+        Some(run)
+    }
 }
 
 /// What a step of the export ends in: `Ok(false)` when the reader has gone, so the export
@@ -215,30 +261,37 @@ fn after_task(sql: &'static str, after: &(String, i64), limit: NonZeroU32) -> St
         .bind(PAGE, i64::from(limit.get()))
 }
 
+/// The key of the task a range scan goes on after.
+fn number_of((project, number): (String, u32)) -> (String, i64) {
+    (project, i64::from(number))
+}
+
 async fn send_tasks(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let mut after = (String::new(), 0_i64);
+    let mut sized_to = after.clone();
+    let mut sized = Sized::new(limits);
     loop {
-        let stmt = after_task(TASK_SIZES, &after, limits.page);
-        let sized = sizes(tx, bound, stmt).await?;
-        let mut left = sized.as_slice();
-        while !left.is_empty() {
-            let run = run_of(left, limits.bytes);
-            let rows = page_rows(tx, bound, after_task(TASK_PAGE, &after, run)).await?;
-            let tasks = rows
-                .into_iter()
-                .map(|row| stored_task(row).map_err(Fail::from))
-                .collect::<Result<Vec<Task>, Fail>>()?;
-            left = left.get(tasks.len()..).unwrap_or_default();
-            let Some(last) = tasks.last() else {
-                break;
-            };
+        while let Some(batch) = sized.wants() {
+            let stmt = after_task(TASK_SIZES, &sized_to, batch);
+            let rows = size_rows(tx, bound, stmt).await?;
+            sized.add(&rows, batch);
+            if let Some(last) = rows.into_iter().next_back() {
+                sized_to = number_of(last.key);
+            }
+        }
+        let Some(run) = sized.next_page() else {
+            return Ok(true);
+        };
+        let rows = page_rows(tx, bound, after_task(TASK_PAGE, &after, run)).await?;
+        let tasks = rows
+            .into_iter()
+            .map(|row| stored_task(row).map_err(Fail::from))
+            .collect::<Result<Vec<Task>, Fail>>()?;
+        if let Some(last) = tasks.last() {
             after = (last.id.project.to_string(), i64::from(last.id.number.get()));
             if !out.send(Ok(ExportPage::Tasks(tasks))).await {
                 return Ok(false);
             }
-        }
-        if !more(sized.len(), limits.page) {
-            return Ok(true);
         }
     }
 }
@@ -284,29 +337,30 @@ fn exported_note(row: serde_json::Value) -> Result<Note, Fail> {
 
 async fn send_notes(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
     let mut cursor = Cursor::start();
+    let mut sized_to = Cursor::start();
+    let mut sized = Sized::new(limits);
     loop {
-        let stmt = cursor.bind(Stmt::new(NOTE_SIZES), limits.page);
-        let sized = sizes(tx, bound, stmt).await?;
-        let mut left = sized.as_slice();
-        while !left.is_empty() {
-            let run = run_of(left, limits.bytes);
-            let stmt = cursor.bind(Stmt::new(NOTE_PAGE), run);
-            let notes = page_rows(tx, bound, stmt)
-                .await?
+        while let Some(batch) = sized.wants() {
+            let stmt = sized_to.bind(Stmt::new(NOTE_SIZES), batch);
+            let rows = size_rows(tx, bound, stmt).await?;
+            sized.add(&rows, batch);
+            let tasks = rows
                 .into_iter()
-                .map(exported_note)
-                .collect::<Result<Vec<Note>, Fail>>()?;
-            left = left.get(notes.len()..).unwrap_or_default();
-            if notes.is_empty() {
-                break;
-            }
-            cursor.after(&notes.iter().map(|n| &n.task).collect::<Vec<_>>());
-            if !out.send(Ok(ExportPage::Notes(notes))).await {
-                return Ok(false);
-            }
+                .map(|row| task_id(row.key))
+                .collect::<Result<Vec<TaskId>, _>>()?;
+            sized_to.after(&tasks.iter().collect::<Vec<_>>());
         }
-        if !more(sized.len(), limits.page) {
+        let Some(run) = sized.next_page() else {
             return Ok(true);
+        };
+        let notes = page_rows(tx, bound, cursor.bind(Stmt::new(NOTE_PAGE), run))
+            .await?
+            .into_iter()
+            .map(exported_note)
+            .collect::<Result<Vec<Note>, Fail>>()?;
+        cursor.after(&notes.iter().map(|n| &n.task).collect::<Vec<_>>());
+        if !notes.is_empty() && !out.send(Ok(ExportPage::Notes(notes))).await {
+            return Ok(false);
         }
     }
 }
