@@ -304,7 +304,8 @@ pub struct HistoryView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub before: Option<serde_json::Value>,
-    /// The changed fields after.
+    /// The changed fields after. The reserved key `imported` is true on import events,
+    /// which issue no notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub after: Option<serde_json::Value>,

@@ -388,7 +388,7 @@ pub struct AgentList {
 }
 
 /// `POST /v1/import`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ImportReport {
     /// Tasks created.
     #[schema(schema_with = schema::count)]
@@ -399,12 +399,15 @@ pub struct ImportReport {
     /// Notes created.
     #[schema(schema_with = schema::count)]
     pub notes: u32,
+    /// Links left out because a task in another project hasn't been imported yet.
+    #[serde(default)]
+    pub skipped_links: Vec<LinkView>,
 }
 
 /// One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
 /// with a `record` field naming which. The view is open, as every view is, so a line from
 /// a newer Muster reads here with the fields this version doesn't know ignored, and a
-/// value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+/// value of a set that grew kept as [`Growing::Unknown`], which an import can't
 /// store and must refuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "record")]

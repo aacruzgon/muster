@@ -834,6 +834,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 tasks: 2,
                 links: 1,
                 notes: 1,
+                skipped_links: vec![link.clone()],
             }),
             reread::<ImportReport>,
         ),
