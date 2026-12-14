@@ -730,6 +730,69 @@ mod hit_tests {
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 
+    /// The read of the hits' sizes is inside the search's one deadline (GitHub #393): a size
+    /// read that doesn't end answers "search timed out" at the deadline, and reads no task.
+    #[tokio::test]
+    async fn the_size_read_shares_the_searchs_deadline() {
+        let metrics = Metrics::new();
+        let reads = AtomicUsize::new(0);
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            searched(
+                async { Ok((1..=3).map(hit).collect()) },
+                Duration::from_millis(100),
+                &metrics,
+                |_| std::future::pending::<StoreResult<Vec<u64>>>(),
+                |id| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(task(&id)) }
+                },
+            ),
+        )
+        .await
+        .expect("it ended at the deadline")
+        .unwrap_err();
+        assert_eq!(err, search_timeout());
+        assert_eq!(metrics.count(Counter::Deadline("search")), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// The hits are cut where their sizes reach [`PAGE_BYTES`], in the store's order, and only
+    /// the hits kept have their task read; a failed size read is the answer.
+    #[tokio::test]
+    async fn hits_end_with_the_one_that_reaches_the_page_bytes() {
+        let reads = AtomicUsize::new(0);
+        let third = PAGE_BYTES.get() / 3;
+        let views = searched(
+            async { Ok((1..=5).map(hit).collect()) },
+            Duration::from_secs(30),
+            &Metrics::new(),
+            |ids: Vec<TaskId>| async move {
+                assert_eq!(ids.len(), 5, "every hit's size, in one read");
+                Ok(vec![third, third, third, 2, 1])
+            },
+            |id| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(task(&id)) }
+            },
+        )
+        .await
+        .unwrap();
+        // 3 × ⌊B/3⌋ is under B, so the fourth hit is the one that reaches it.
+        assert_eq!(ids(&views), ["uwb-1", "uwb-2", "uwb-3", "uwb-4"]);
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        let err = searched(
+            async { Ok(vec![hit(1)]) },
+            Duration::from_secs(30),
+            &Metrics::new(),
+            |_| async { Err(StoreError::Unavailable("connection refused".into())) },
+            |id| async move { Ok(task(&id)) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.problem().detail(), "database unavailable");
+    }
+
     #[tokio::test]
     async fn a_failed_read_is_the_answer() {
         let err = hit_views((1..=3).map(hit).collect(), |id| async move {
