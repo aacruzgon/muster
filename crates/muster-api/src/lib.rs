@@ -7,6 +7,7 @@ mod operation;
 mod problem;
 mod response;
 mod schema;
+mod version;
 mod view;
 
 pub use body::{
@@ -28,6 +29,7 @@ pub use response::{
     ServerStatus, ShowParams, StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded,
     TaskList, UnsubscribeParams, check_task_limit,
 };
+pub use version::{CliVersion, cli_too_old};
 pub use view::{
     ActorView, AgentView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView,
     NoteView, NoticeView, ProjectView, RepoView, SubscriptionView, TaskShape, TaskView,
@@ -47,7 +49,8 @@ pub const HEADER_SCHEMA_VERSION: &str = "Muster-Schema-Version";
 /// Response header carrying the oldest CLI version the server supports; an older CLI
 /// exits 7.
 pub const HEADER_MIN_CLI_VERSION: &str = "Muster-Min-CLI-Version";
-/// Request header carrying the CLI's version.
+/// Request header carrying the CLI's version. `musterd` refuses one older than its
+/// `Muster-Min-CLI-Version` before it reads or writes anything (426, exit 7).
 pub const HEADER_CLI_VERSION: &str = "Muster-CLI-Version";
 /// Request header carrying a write's idempotency key: a Structured Field String, so
 /// its value is quoted (IETF draft -09).

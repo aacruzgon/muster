@@ -23,7 +23,9 @@
 //!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route; with
 //!   them [`inbox`], the inbox's long poll, and [`push`], the push adapters;
 //! - `compression`, D7: its two layers in [`router`];
-//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier.
+//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier;
+//! - [`search_index`], the search index's keeper (GitHub #455), which [`serve_with_store`]
+//!   runs beside the notifier, and which the routes hand their writes to.
 //!
 //! # The request path
 //!
@@ -31,8 +33,9 @@
 //! line per request, the version headers (`Muster-API-Version`, `Muster-Schema-Version`,
 //! `Muster-Min-CLI-Version`) on every response, the metrics, compression of the answer when
 //! the request asks, [`auth::authenticate`] (the peer check in Tailscale mode and the machine
-//! token off the health checks), and the refusal of a body in an encoding `musterd` doesn't
-//! take. Every error is `application/problem+json` ([`error::ApiError`]).
+//! token off the health checks), the refusal of a `muster` CLI older than [`MIN_CLI_VERSION`]
+//! before anything is read or written, and the refusal of a body in an encoding `musterd`
+//! doesn't take. Every error is `application/problem+json` ([`error::ApiError`]).
 
 pub mod admin;
 pub mod auth;
@@ -49,6 +52,7 @@ pub mod notifier;
 pub mod push;
 pub mod reaper;
 pub mod routes;
+pub mod search_index;
 pub mod stream;
 
 use std::future::Future;
@@ -64,12 +68,15 @@ use anyhow::Context;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
-use muster_api::{API_VERSION, HEADER_API_VERSION, HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION};
+use muster_api::{
+    API_VERSION, CliVersion, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_MIN_CLI_VERSION,
+    HEADER_SCHEMA_VERSION, cli_too_old,
+};
 use muster_core::ExitCode as Exit;
 use muster_store::migrate::WrongSchemaVersion;
 use muster_store::schema::SchemaDifference;
@@ -88,7 +95,8 @@ use crate::config::{BindAddressError, Config, check_bind_address};
 use crate::error::{ApiError, ApiResult};
 
 /// The oldest `muster` CLI this server supports, sent as `Muster-Min-CLI-Version` on every
-/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API"). 0.2.0 is the first
+/// response: a request from an older one is refused before it does anything, and the CLI
+/// exits 7 (docs/cli-and-api.md, "The HTTP API"). 0.2.0 is the first
 /// that follows `show`'s cursors: an older one would take the first page of a task's notes or
 /// events for all of them (GitHub #463).
 pub const MIN_CLI_VERSION: &str = "0.2.0";
@@ -608,6 +616,7 @@ pub struct AppState<S> {
     reports: Arc<routes::Reports>,
     searches: Arc<routes::SearchGate>,
     pages: Arc<routes::PageGate>,
+    search: Arc<search_index::Indexer>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -624,6 +633,7 @@ impl<S> Clone for AppState<S> {
             reports: Arc::clone(&self.reports),
             searches: Arc::clone(&self.searches),
             pages: Arc::clone(&self.pages),
+            search: Arc::clone(&self.search),
             stopping: Arc::clone(&self.stopping),
         }
     }
@@ -652,6 +662,7 @@ impl<S> AppState<S> {
             reports: Arc::default(),
             searches: Arc::default(),
             pages: Arc::default(),
+            search: Arc::default(),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
@@ -695,6 +706,12 @@ impl<S> AppState<S> {
     /// When each machine last had a load sample kept.
     pub(crate) fn reports(&self) -> &routes::Reports {
         &self.reports
+    }
+
+    /// The search index's keeper, which the routes hand their writes to and a search asks for
+    /// the index ([`search_index::Indexer`]).
+    pub fn search(&self) -> &Arc<search_index::Indexer> {
+        &self.search
     }
 
     /// The cap on searches across every project at once ([`routes::SearchGate`]).
@@ -756,6 +773,7 @@ where
         .method_not_allowed_fallback(method_not_allowed)
         // Inside authentication, so an unauthorized caller is told only that.
         .layer(middleware::from_fn(compression::refuse_unknown_codings))
+        .layer(middleware::from_fn(refuse_old_cli))
         .layer(middleware::from_fn_with_state(
             auth,
             auth::authenticate::<W>,
@@ -864,6 +882,7 @@ where
     let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
     let notifier = Box::pin(metrics.observe_store(notifier::run(state.clone())));
     let health = Box::pin(metrics.observe_store(health::run(state.clone())));
+    let search = Box::pin(metrics.observe_store(search_index::run(state.clone())));
     let admin = Box::pin(metrics.observe_store(admin));
     let api = Box::pin(serve_api(state, auth, shutdown_signal()));
     tokio::select! {
@@ -874,6 +893,7 @@ where
         ended = cleanup => return Err(stopped("the cleanup", ended)),
         ended = notifier => return Err(stopped("the notifier", ended)),
         ended = health => return Err(stopped("the health timer", ended)),
+        ended = search => return Err(stopped("the search index's keeper", ended)),
     }
     tracing::info!("stopped");
     Ok(())
@@ -1047,6 +1067,27 @@ async fn access_log(request: Request, next: Next) -> Response {
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// The most of a refused request's body that is read: a `/v1` body's own cap.
+const REFUSED_BODY: usize = 4 << 20;
+
+/// Refuses a `muster` CLI older than [`MIN_CLI_VERSION`] before anything is read or written
+/// (426, exit 7). The CLI checks the minimum itself only once it has the answer, which is
+/// too late for a claim or a create. Only a request whose `Muster-CLI-Version` is a version
+/// is judged: one without the header (curl, a script, a generated client) or with something
+/// else in it is served.
+async fn refuse_old_cli(request: Request, next: Next) -> Response {
+    let theirs = header_text(request.headers(), HEADER_CLI_VERSION).and_then(CliVersion::parse);
+    match (theirs, CliVersion::parse(MIN_CLI_VERSION)) {
+        (Some(theirs), Some(min)) if theirs < min => {
+            // Read before the answer: a client still sending a large body would otherwise
+            // see the connection close instead of the refusal.
+            let _ = axum::body::to_bytes(request.into_body(), REFUSED_BODY).await;
+            ApiError::new(Exit::VersionMismatch, cli_too_old(&min, &theirs)).into_response()
+        }
+        _ => next.run(request).await,
+    }
 }
 
 /// `Muster-API-Version`, `Muster-Schema-Version` (once the database has been read) and

@@ -26,7 +26,7 @@ use tantivy::{
 
 use crate::analyzer::{TOKENIZER, Words, query_words};
 use crate::collect::{NUMBER, PROJECT, Ranked};
-use crate::text::TaskText;
+use muster_core::TaskText;
 
 /// The version of the index's schema and analyzer. An index of another format is built again:
 /// a change to either, such as a new stopword, changes the terms the index must hold.

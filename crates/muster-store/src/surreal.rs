@@ -1871,6 +1871,23 @@ impl Store for SurrealStore {
         crate::telemetry::observe("text_lens", read::text_lens(self, ids)).await
     }
 
+    async fn task_texts(&self, ids: &[TaskId]) -> StoreResult<Vec<muster_core::TaskText>> {
+        crate::telemetry::observe("task_texts", crate::index_text::task_texts(self, ids)).await
+    }
+
+    async fn index_texts(
+        &self,
+        project: &ProjectKey,
+        after: Option<muster_core::TaskNumber>,
+        bytes: NonZeroU64,
+    ) -> StoreResult<Vec<muster_core::TaskText>> {
+        crate::telemetry::observe(
+            "index_texts",
+            crate::index_text::index_texts(self, project, after, bytes),
+        )
+        .await
+    }
+
     async fn search(
         &self,
         project: Option<&ProjectKey>,

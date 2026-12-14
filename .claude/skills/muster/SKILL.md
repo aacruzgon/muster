@@ -42,7 +42,7 @@ what to do and links to them.
 - **Coming with R5's `rex-agent`:** workers pushed to by Rex and reading their inbox at every
   prompt, the orchestrator subscribed at each spawn, and a task column in `rex-agent status`.
   Until it is installed, run `muster inbox` yourself.
-- **Not built yet.** `muster run` (C4) isn't in the CLI yet.
+- **Not built yet.**
   `muster import` exits 6 until Phase 4. Check `muster --help` and the
   [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
   these; the docs describe them as designed.
@@ -132,7 +132,7 @@ orchestrator without `MUSTER_AGENT` would pass as the user there.
    Text on standard input (`- < extra.md`) is appended under "From the orchestrator", for a
    one-off line that doesn't belong on the task. `rex-agent spawn --next --project P` takes
    the top ready task. Exit 3 from spawn: someone holds it; exit 2: no such task, or nothing ready.
-   Without Rex: `muster run --task ID --agent NAME -- COMMAND` once C4 lands, or claim by hand
+   Without Rex: `muster run --task ID --agent NAME -- COMMAND`, or claim by hand
    ([reference.md](reference.md#without-rex)).
 4. **Check the result:** read the worker's report and its pull request; have it audited if
    the project audits. **An audit is a task too** ([audit tasks](#audit-tasks)).
