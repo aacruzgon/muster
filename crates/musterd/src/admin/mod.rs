@@ -133,7 +133,7 @@ pub enum ArchiveEventsCommand {
         /// Where to write the events.
         #[arg(long)]
         out: PathBuf,
-        /// The most events to select; fewer if they don't fit in one socket reply.
+        /// The most events to select, capped at 1000; fewer if they don't fit in one reply.
         #[arg(long, default_value = "1000")]
         limit: NonZeroU32,
         /// Connect to SurrealDB directly while `musterd` is stopped.
