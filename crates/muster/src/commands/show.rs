@@ -205,12 +205,13 @@ mod tests {
     fn show_reads_every_page_of_the_notes_and_events() {
         let rig = rig_with_task();
         let large = "relay ".repeat(1536 * 1024 / 6);
-        // Six notes and three edits of 1.5 MiB: several pages of each, at 4 MiB a page.
-        for n in 1..=6 {
+        // Nine notes and five edits of 1.5 MiB: three pages of each, at 4 MiB a page, so a
+        // client that follows only the first cursor misses the last.
+        for n in 1..=9 {
             rig.run_in(&["note", "uwb-1"], &format!("{n} {large}"), &Env::default())
                 .out();
         }
-        for n in 1..=3 {
+        for n in 1..=5 {
             rig.run_in(
                 &["edit", "uwb-1", "--body", "-"],
                 &format!("{n} {large}"),
@@ -227,15 +228,15 @@ mod tests {
             .iter()
             .map(|n| n.body[..1].to_owned())
             .collect();
-        assert_eq!(notes, ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(notes, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
         let events = d.events.unwrap();
-        assert_eq!(events.len(), 10);
+        assert_eq!(events.len(), 15);
         assert_eq!(events.last().unwrap().verb, EventVerb::Edited);
         assert_eq!((d.notes_next, d.events_next), (None, None));
 
         let brief = rig.run(&["show", "uwb-1", "--brief"]);
         assert!(
-            brief.out().contains("The last 5 of its 6 notes"),
+            brief.out().contains("The last 5 of its 9 notes"),
             "{}",
             brief.out().chars().take(2000).collect::<String>()
         );
