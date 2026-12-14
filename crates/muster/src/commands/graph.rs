@@ -208,4 +208,32 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn graph_expands_a_shared_task_on_a_shortest_path() {
+        // p-4 is two hops down through p-2 and three through p-3 and p-5.
+        let link = |from, to| serde_json::json!({"kind":"blocks","from":from,"to":to});
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "root":"p-1", "tasks":[],
+            "links":[
+                link("p-1","p-2"), link("p-1","p-3"), link("p-2","p-4"),
+                link("p-3","p-5"), link("p-4","p-6"), link("p-5","p-4")
+            ]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        tree(&mut out, &graph).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "p-1\n",
+                "├─ blocks p-2\n",
+                "│  └─ blocks p-4\n",
+                "│     └─ blocks p-6\n",
+                "└─ blocks p-3\n",
+                "   └─ blocks p-5\n",
+                "      └─ blocks p-4 (reference)\n",
+            )
+        );
+    }
 }
