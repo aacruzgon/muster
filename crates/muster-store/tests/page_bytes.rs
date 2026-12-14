@@ -18,12 +18,13 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    Blocked, BlockedOn, Closure, HistoryPosition, IdempotencyKey, NoteKind, Outcome, Priority,
-    ProjectKey, Revision, Status, Task, TaskId, TaskKind, TaskState, Title,
+    Blocked, BlockedOn, Closure, HistoryEntry, HistoryPosition, IdempotencyKey, Note, NoteKind,
+    Outcome, Priority, ProjectKey, Revision, Status, Task, TaskId, TaskKind, TaskState, Title,
 };
 use muster_store::{
     EditGuard, HistoryRequest, Missing, ReadyQuery, RequestHash, ShowRequest, Store, StoreError,
-    StoredResponse, TaskFilter, TaskPage, TaskPatch, WriteContext, history_cut, within_bytes,
+    StoredResponse, SurrealStore, TaskFilter, TaskPage, TaskPatch, WriteContext, history_cut,
+    within_bytes,
 };
 use runtime::run;
 use seed::{env, project, put};
@@ -528,6 +529,42 @@ fn budgets(entries: &[(HistoryPosition, u64)]) -> BTreeSet<u64> {
         .collect()
 }
 
+/// One list of `id`'s history, its `notes` or its events, read page by page at `limit` and
+/// `budget` by following `next`: each page must be as many of `entries` as [`history_cut`]
+/// keeps of those left. Answers what the pages held together.
+async fn follow(
+    store: &SurrealStore,
+    id: &TaskId,
+    entries: &[(HistoryPosition, u64)],
+    notes: bool,
+    limit: NonZeroU32,
+    budget: NonZeroU64,
+) -> (Vec<Note>, Vec<HistoryEntry>) {
+    let (mut after, mut start) = (None, 0);
+    let mut got = (Vec::new(), Vec::new());
+    loop {
+        let page = Some(HistoryRequest { after, limit });
+        let request = ShowRequest {
+            notes: page.filter(|_| notes),
+            events: page.filter(|_| !notes),
+            bytes: budget,
+        };
+        let shown = store.show(id, &request).await.unwrap();
+        let (keep, next) = history_cut(&entries[start..], limit, budget);
+        let at = format!("notes {notes}: limit {limit} budget {budget} from {start}");
+        assert_eq!(shown.notes.len() + shown.events.len(), keep, "{at}");
+        let want = if notes { (next, None) } else { (None, next) };
+        assert_eq!((shown.notes_next, shown.events_next), want, "{at}");
+        got.0.extend(shown.notes);
+        got.1.extend(shown.events);
+        start += keep;
+        after = next;
+        if after.is_none() {
+            return got;
+        }
+    }
+}
+
 /// A task's notes and events, in text of every sort, one of them over 1 MiB: at every budget
 /// on or beside the end of an entry, the page the store cuts by its SurrealQL sizes is the cut
 /// of the entries' own `text_len` ([`history_cut`]), its entries are whole, and following
@@ -584,57 +621,21 @@ fn history_pages_are_the_cut_of_the_whole_history() {
             .iter()
             .filter(|e| e.verb == muster_core::EventVerb::NoteAdded)
             .map(|e| e.task.as_ref().unwrap().position)
-            .zip(whole.notes.iter().map(muster_core::Note::text_len))
+            .zip(whole.notes.iter().map(Note::text_len))
             .collect();
         assert_eq!((notes.len(), events.len()), (5, 10));
 
         for limit in [2, 500] {
             let limit = NonZeroU32::new(limit).unwrap();
             for budget in budgets(&notes) {
-                let mut after = None;
-                let mut start = 0;
-                loop {
-                    let request = ShowRequest {
-                        notes: Some(HistoryRequest { after, limit }),
-                        events: None,
-                        bytes: bytes(budget),
-                    };
-                    let got = store.show(&id, &request).await.unwrap();
-                    let (keep, next) = history_cut(&notes[start..], limit, bytes(budget));
-                    let at = format!("notes: limit {limit} budget {budget} from {start}");
-                    assert_eq!(got.notes, whole.notes[start..start + keep], "{at}");
-                    assert_eq!((got.notes_next, got.events_next), (next, None), "{at}");
-                    assert!(got.events.is_empty(), "{at}");
-                    start += keep;
-                    after = next;
-                    if after.is_none() {
-                        break;
-                    }
-                }
-                assert_eq!(start, notes.len(), "budget {budget}");
+                let (got, rest) = follow(&store, &id, &notes, true, limit, bytes(budget)).await;
+                assert_eq!(got, whole.notes, "limit {limit} budget {budget}");
+                assert!(rest.is_empty(), "events not asked for: {rest:?}");
             }
             for budget in budgets(&events) {
-                let mut after = None;
-                let mut start = 0;
-                loop {
-                    let request = ShowRequest {
-                        notes: None,
-                        events: Some(HistoryRequest { after, limit }),
-                        bytes: bytes(budget),
-                    };
-                    let got = store.show(&id, &request).await.unwrap();
-                    let (keep, next) = history_cut(&events[start..], limit, bytes(budget));
-                    let at = format!("events: limit {limit} budget {budget} from {start}");
-                    assert_eq!(got.events, whole.events[start..start + keep], "{at}");
-                    assert_eq!((got.notes_next, got.events_next), (None, next), "{at}");
-                    assert!(got.notes.is_empty(), "{at}");
-                    start += keep;
-                    after = next;
-                    if after.is_none() {
-                        break;
-                    }
-                }
-                assert_eq!(start, events.len(), "budget {budget}");
+                let (rest, got) = follow(&store, &id, &events, false, limit, bytes(budget)).await;
+                assert_eq!(got, whole.events, "limit {limit} budget {budget}");
+                assert!(rest.is_empty(), "notes not asked for: {rest:?}");
             }
         }
 

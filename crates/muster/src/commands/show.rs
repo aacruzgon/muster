@@ -237,7 +237,7 @@ mod tests {
         assert!(
             brief.out().contains("The last 5 of its 6 notes"),
             "{}",
-            &brief.out()[..2000]
+            brief.out().chars().take(2000).collect::<String>()
         );
     }
 
