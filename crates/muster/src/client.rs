@@ -12,7 +12,8 @@
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
 //!   deadline is 5 s, two such attempts. While no attempt has reached the server
 //!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
-//!   (requirement N7). Those 3 s bound only resolving and connecting: an attempt that
+//!   (requirement N7). Import adds 30 s to the attempt and overall deadline.
+//!   The 3 s bound only resolving and connecting: an attempt that
 //!   connects within them has until the 5 s deadline for its answer. A write carries
 //!   one idempotency key, made when the write starts and sent again with every retry,
 //!   so a request the server did see is never applied twice. An answer from the server,
@@ -329,6 +330,7 @@ impl Client {
     ) -> Result<(), NdjsonError> {
         debug_assert!(path.starts_with('/'), "{path}");
         let request = Prepared {
+            content_type: "application/json",
             method: Method::Get,
             uri: format!("{}/v1{path}{}", self.origin(), query_string(query)),
             accept: "application/x-ndjson",
@@ -408,6 +410,7 @@ impl Client {
     /// deadline.
     pub fn read_metrics(&self) -> Result<String, ClientError> {
         let request = Prepared {
+            content_type: "application/json",
             method: Method::Get,
             uri: format!("{}/metrics", self.origin()),
             accept: "text/plain",
@@ -463,6 +466,20 @@ impl Client {
         self.send(method, path, query, None)
     }
 
+    /// One Muster JSONL file, with one key across retries. The server gets 30 s for
+    /// the transaction alone, in addition to receiving and decoding the file.
+    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ClientError> {
+        let request = Prepared {
+            method: Method::Post,
+            uri: format!("{}/v1/import?from=muster", self.origin()),
+            content_type: "application/x-ndjson",
+            accept: "application/json",
+            body: Some(body),
+            key: Some(new_key().map_err(ClientError::Key)?),
+        };
+        interpret(&self.waiting(Duration::from_secs(30)).exchange(&request)?)
+    }
+
     fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -476,6 +493,7 @@ impl Client {
             _ => Some(new_key().map_err(ClientError::Key)?),
         };
         let request = Prepared {
+            content_type: "application/json",
             method,
             uri: format!("{}/v1{path}{}", self.origin(), query_string(query)),
             accept: "application/json",
@@ -503,7 +521,11 @@ impl Client {
             && let Some(body) = request
                 .body
                 .as_ref()
-                .filter(|b| b.len() > COMPRESS_OVER && !carries_token(b))
+                .filter(|b| {
+                    // Export lines contain only tokenless views.
+                    b.len() > COMPRESS_OVER
+                        && (request.content_type == "application/x-ndjson" || !carries_token(b))
+                })
             // Compressing in memory doesn't fail, and the body can go as it is if it did.
             && let Ok(compressed) = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)
         {
@@ -591,7 +613,7 @@ impl Client {
         }
         let mut response = if let Some(body) = compressed.or(request.body.as_deref()) {
             let http = builder
-                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CONTENT_TYPE, request.content_type)
                 .body(body)?;
             self.agent.run(
                 self.agent
@@ -707,6 +729,7 @@ fn carries_token(body: &[u8]) -> bool {
 /// A request ready to send: the same bytes, headers and key on every attempt.
 #[derive(Debug)]
 struct Prepared {
+    content_type: &'static str,
     method: Method,
     uri: String,
     accept: &'static str,
@@ -1784,6 +1807,29 @@ mod tests {
         let body = serde_json::json!({"t": "a".repeat(length - r#"{"t":""}"#.len())});
         assert_eq!(body.to_string().len(), length);
         body
+    }
+
+    #[test]
+    fn import_sends_zstd_ndjson_under_the_same_key_on_retry() {
+        let server = TestServer::start(vec![Act::Hang, ok(r#"{"tasks":2,"links":1,"notes":1}"#)]);
+        let body = include_bytes!("../../../tests/golden/export.jsonl");
+        let report = client(&server).import(body.to_vec()).unwrap();
+        assert_eq!(report.tasks, 2);
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        for s in &seen {
+            assert_eq!(s.target, "/v1/import?from=muster");
+            assert_eq!(s.headers["content-type"], "application/x-ndjson");
+            assert_eq!(s.headers["content-encoding"], "zstd");
+            assert_eq!(
+                s.headers["idempotency-key"],
+                seen[0].headers["idempotency-key"]
+            );
+            assert_eq!(
+                zstd::stream::decode_all(&s.body[..]).unwrap(),
+                body.as_slice()
+            );
+        }
     }
 
     #[test]

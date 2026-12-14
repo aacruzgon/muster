@@ -1,16 +1,149 @@
-//! `muster import`: tasks in from JSONL.
-//!
-//! A stub: a Phase 4 task (docs/roadmap.md: `import` and `graph` are Phase 4's) builds it (docs/roadmap.md). Its arguments are declared in
-//! [`crate::cli`]; this file is all that task edits.
+//! `muster import FILE` creates the projects in one Muster export.
+
+use std::fs::File;
+use std::io::Read as _;
+use std::path::PathBuf;
+
+use muster_api::{ExportLine, MAX_IMPORT_BYTES};
+use muster_core::ExitCode;
 
 use super::Context;
-use crate::cli::ImportArgs;
+use super::shared::{self, Host, repo};
+use crate::cli::{ImportArgs, ImportFormat};
+use crate::client::ClientError;
 use crate::error::CliError;
 
-/// Runs the command.
+#[derive(Debug, thiserror::Error)]
+enum ImportFailure {
+    #[error("couldn't read {0}")]
+    Read(PathBuf, #[source] std::io::Error),
+    #[error("the file is over {MAX_IMPORT_BYTES} bytes")]
+    TooLarge,
+    #[error("the import may have committed. {0}")]
+    Uncertain(String, #[source] ClientError),
+}
+
+/// Imports a JSONL file and reports the counts and every omitted link.
 ///
 /// # Errors
-/// Until a Phase 4 task (docs/roadmap.md: `import` and `graph` are Phase 4's) builds it, always [`CliError::NotBuilt`].
-pub fn run(_ctx: &Context, _args: &ImportArgs) -> Result<(), CliError> {
-    Err(CliError::NotBuilt { command: "import" })
+/// Reading the file failed, the import was refused, or the request failed.
+pub fn run(ctx: &Context, args: &ImportArgs) -> Result<(), CliError> {
+    shared::with_process(ctx, |host| execute(ctx, args, host))
+}
+
+pub(super) fn execute(
+    ctx: &Context,
+    args: &ImportArgs,
+    host: &mut Host<'_>,
+) -> Result<(), CliError> {
+    if args.from == ImportFormat::Beads {
+        return Err(CliError::NotBuilt {
+            command: "import --from beads",
+        });
+    }
+    let mut bytes = Vec::new();
+    let path = host.dir.join(&args.file);
+    File::open(&path)
+        .and_then(|f| {
+            f.take(u64::try_from(MAX_IMPORT_BYTES).expect("16 MiB fits u64") + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| CliError::command(ExitCode::Internal, ImportFailure::Read(path, e)))?;
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(CliError::command(
+            ExitCode::BadInput,
+            ImportFailure::TooLarge,
+        ));
+    }
+    let check = recovery(&bytes);
+    let result = ctx.client.import(bytes);
+    // A lost response may also have changed repository mappings.
+    repo::forget(ctx, host);
+    let report = result.map_err(|e| {
+        if e.exit_code() == ExitCode::Unreachable {
+            CliError::command(ExitCode::Unreachable, ImportFailure::Uncertain(check, e))
+        } else {
+            e.into()
+        }
+    })?;
+    host.emit(ctx.output, &report, |out| {
+        writeln!(
+            out,
+            "Imported {} tasks, {} links and {} notes.",
+            report.tasks, report.links, report.notes
+        )?;
+        for link in &report.skipped_links {
+            writeln!(
+                out,
+                "Skipped {} {} {} (missing task in another project).",
+                link.from, link.kind, link.to
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn recovery(bytes: &[u8]) -> String {
+    let mut project = None;
+    let retry = "If unsure, retry the file. Only one import can create its projects.";
+    for raw in bytes.split_inclusive(|b| *b == b'\n') {
+        match serde_json::from_slice::<ExportLine>(raw) {
+            Ok(ExportLine::Task(t)) => {
+                return format!(
+                    "Run `muster show {}`. A new task with the file's title means the whole file landed. {retry}",
+                    t.id
+                );
+            }
+            Ok(ExportLine::Project(p)) if project.is_none() => project = Some(p.key),
+            _ => (),
+        }
+    }
+    project.map_or_else(|| retry.into(), |p| format!(
+        "Run `muster project list`. If {p} is new, the whole file landed. An existing project would refuse the file. {retry}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::shared::testing::Rig;
+
+    #[test]
+    fn import_a_compressed_export_then_refuse_the_whole_file_on_repeat() {
+        let source = Rig::new();
+        source.add_project("uwb");
+        let id = source.create("uwb", "import test");
+        source
+            .run(&["edit", "uwb-1", "--body", &"x".repeat(6000)])
+            .out();
+        let claim = source.claim_as("worker", &id);
+        let dest = Rig::behind_proxy();
+        dest.proxy()
+            .lose_answer(muster_testkit::proxy::Request::containing(
+                "POST /v1/import?from=muster ",
+            ));
+        std::fs::write(
+            dest.work().join("tasks.jsonl"),
+            source.run(&["export"]).out(),
+        )
+        .unwrap();
+        let args = ["import", "tasks.jsonl", "--from", "muster"];
+        assert!(dest.run(&args).out().contains("Imported 1"));
+        let lost = dest.proxy().lost_answers();
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].starts_with(b"HTTP/1.1 200 "));
+        assert!(dest.task(&id).claim.is_none());
+        assert_eq!(dest.task(&id).body.len(), 6000);
+        let renew = dest.run(&[
+            "--agent",
+            "worker",
+            "renew",
+            "uwb-1",
+            "--token",
+            claim.token.expose(),
+        ]);
+        assert_eq!(renew.code(), ExitCode::LeaseLost);
+        let again = dest.run(&args);
+        assert_eq!(again.code(), ExitCode::BadInput);
+        assert!(again.problem().detail().contains("project uwb"));
+    }
 }

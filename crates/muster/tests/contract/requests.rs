@@ -106,6 +106,12 @@ fn relay(client: TcpStream, mut server: TcpStream, kept: &Mutex<Vec<Seen>>) {
             reader.read_exact(&mut body).unwrap();
             raw.clone_from(&body);
         }
+        if head
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("content-encoding: zstd"))
+        {
+            body = zstd::stream::decode_all(body.as_slice()).unwrap();
+        }
         let mut first = head.split_whitespace();
         let (method, target) = (first.next().unwrap(), first.next().unwrap());
         kept.lock().unwrap().push(Seen {
@@ -206,6 +212,17 @@ fn check_request(doc: &Value, request: &Seen) -> Result<&'static Operation, Stri
         .ok_or_else(|| format!("{} {path} is no operation", request.method))?;
     let at = |e: String| format!("{} ({} {}): {e}", op.id, request.method, request.target);
     match (op.body, request.body.is_empty()) {
+        (Some("ExportLine"), false) => {
+            for line in request.body.split_inclusive(|b| *b == b'\n') {
+                let json: Value = serde_json::from_slice(line).map_err(|e| at(e.to_string()))?;
+                validate(
+                    doc,
+                    &json!({"$ref":"#/components/schemas/ExportLine"}),
+                    &json,
+                )
+                .map_err(|e| at(format!("{e}\n{json}")))?;
+            }
+        }
         (Some(body), false) => {
             let json: Value =
                 serde_json::from_slice(&request.body).map_err(|e| at(e.to_string()))?;
@@ -358,8 +375,8 @@ const MORE: &[(&str, Case)] = &[
     }),
 ];
 
-/// The operations whose CLI commands are still stubs (docs/roadmap.md: `graph` and
-/// `import` Phase 4's, `watch`, `inbox`, `push` and the stream R4's), and
+/// The operations whose CLI commands are still stubs (docs/roadmap.md: `graph`
+/// Phase 4's, `watch`, `inbox`, `push` and the stream R4's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
 const NOT_SENT_YET: &[&str] = &[
@@ -368,7 +385,6 @@ const NOT_SENT_YET: &[&str] = &[
     "streamEvents",
     "unsubscribe",
     "clearPush",
-    "importTasks",
 ];
 
 #[test]

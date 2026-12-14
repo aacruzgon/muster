@@ -28,9 +28,9 @@ use serde::de::DeserializeOwned;
 use super::Host;
 use crate::cli::{Cli, Command};
 use crate::commands::{
-    Context, agents, block, claim, close, create, defer, edit, export, host, inbox, link, list,
-    note, project, push, ready, release, renew, reopen, search, show, status, unblock, unlink,
-    watch,
+    Context, agents, block, claim, close, create, defer, edit, export, host, import, inbox, link,
+    list, note, project, push, ready, release, renew, reopen, search, show, status, unblock,
+    unlink, watch,
 };
 use crate::config::{EnvClaim, Environment};
 use crate::error::CliError;
@@ -443,6 +443,7 @@ fn dispatch(ctx: &Context, command: &Command, host: &mut Host<'_>) -> Result<(),
         Command::Note(a) => note::execute(ctx, a, host),
         Command::Project(a) => project::execute(ctx, a, host),
         Command::Status => status::execute(ctx, host),
+        Command::Import(a) => import::execute(ctx, a, host),
         Command::Export => export::execute(ctx, host),
         Command::Watch(a) => watch::execute(ctx, a, host),
         Command::Inbox(a) => inbox::execute(ctx, a, host),

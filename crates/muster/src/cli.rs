@@ -138,7 +138,7 @@ pub enum Command {
     /// This machine's load, reported to the server, and every machine's.
     #[command(subcommand)]
     Host(HostCommand),
-    /// Import tasks from JSONL.
+    /// Create projects from one Muster JSONL export (up to 16 MiB and 10,000 tasks).
     Import(ImportArgs),
     /// Export the whole database as JSONL. Per-project export (--project) isn't built yet.
     // Wait until clap has copied the global flag onto this subcommand.
@@ -705,7 +705,7 @@ pub enum LinkKindArg {
 pub enum ImportFormat {
     /// Muster's own export.
     Muster,
-    /// A Beads `issues.jsonl`.
+    /// A Beads `issues.jsonl` (planned).
     Beads,
 }
 
