@@ -195,7 +195,7 @@ fn a_flood_is_one_item_and_a_chattering_check_is_held_as_one() {
         "{}",
         chatter.summary
     );
-    assert_eq!(a.chatter, vec![("notifier cursor".to_owned(), 3)]);
+    assert_eq!(a.chatter, [("notifier cursor".to_owned(), 3)]);
     // Newest first.
     assert!(a.items.windows(2).all(|w| w[0].number > w[1].number));
 }
