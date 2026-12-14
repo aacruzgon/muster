@@ -274,15 +274,10 @@ fn ready_hands_out_whole_tasks_and_cuts_by_size() {
     });
 }
 
-/// Text in every class of character the size must count as `Task::text_len` does: combining
-/// marks (one character each, not one per grapheme), 4-byte characters and ZWJ sequences,
-/// zero-width and byte-order marks, quotes and backslashes, line breaks; empty strings, empty
-/// and absent fields, labels in a set; and a list of criteria over 1 MiB, past the generation
-/// limit some SurrealQL string functions have. Then 60 tasks of random text from those classes
-/// in every state, with a fixed seed. The store's size is each task's `text_len`, as written
-/// and as read back.
-#[test]
-fn the_stores_size_is_text_len_for_every_class_of_character() {
+/// The tasks of [`the_stores_size_is_text_len_for_every_class_of_character`]: `uwb-1` with
+/// marks, quotes and empty strings, `uwb-2` with a title alone, `uwb-3` to be given criteria
+/// over 1 MiB, and `uwb-4` to `uwb-63` of random text, in every state.
+fn varied_tasks() -> Vec<muster_core::TaskParts> {
     const POOL: &[&str] = &[
         "a",
         "Z",
@@ -342,8 +337,7 @@ fn the_stores_size_is_text_len_for_every_class_of_character() {
     tasks.push(marks);
     // Nothing but a title: no body, labels, criteria or file hints.
     tasks.push(parts("uwb-2", ""));
-    let long = parts("uwb-3", "");
-    tasks.push(long);
+    tasks.push(parts("uwb-3", ""));
     for n in 4..64 {
         let mut p = parts(&format!("uwb-{n}"), &text(&mut next, 200));
         let title = text(&mut next, 40);
@@ -371,6 +365,19 @@ fn the_stores_size_is_text_len_for_every_class_of_character() {
         };
         tasks.push(p);
     }
+    tasks
+}
+
+/// Text in every class of character the size must count as `Task::text_len` does: combining
+/// marks (one character each, not one per grapheme), 4-byte characters and ZWJ sequences,
+/// zero-width and byte-order marks, quotes and backslashes, line breaks; empty strings, empty
+/// and absent fields, labels in a set; and a list of criteria over 1 MiB, past the generation
+/// limit some SurrealQL string functions have. Then 60 tasks of random text from those classes
+/// in every state, with a fixed seed. The store's size is each task's `text_len`, as written
+/// and as read back.
+#[test]
+fn the_stores_size_is_text_len_for_every_class_of_character() {
+    let tasks = varied_tasks();
     run(move || async move {
         let Some((server, store)) = env().await else {
             return;
