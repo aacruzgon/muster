@@ -42,7 +42,7 @@ A search reads its words as the store does ([Search](data-model.md#search)): the
 
 Its score is the sum, over the words, of the BM25 score of each field the word matched in, and hits are ranked by score, the highest first, then by task id, as the store ranks them. tantivy's own top-k collector breaks a tie by where the documents lie in the index, so the index has a collector of its own: each segment keeps its best by score, then by the project key's ordinal in that segment's dictionary (which sorts as the keys do) and the number, and the segments' best are then sorted by score, key and number together. Ties are common in text as uniform as the load seed's.
 
-The scores differ from SurrealDB's in three ways S7 recorded: a task's notes are one field, where SurrealDB scored its best single note; tantivy keeps a field's length in one byte, so BM25's length term is rounded; and it adds in `f32`. So the same tasks match, but the order of hits that score close together can differ from today's.
+The scores differ from SurrealDB's in three ways S7 recorded: a task's notes are one field, where SurrealDB scored its best single note; tantivy keeps a field's length in one byte, so BM25's length term is rounded; and it adds in `f32`. A fourth is tantivy's: until it merges segments, a replaced or removed document still counts in BM25's statistics (the number of documents, how many hold a term, their average length), where SurrealDB's indexes drop it at once, so writes to one task move the scores of others a little (`a_replaced_document_counts_in_the_scores_until_a_merge`). So the order of hits that score close together can differ from today's.
 
 Each hit says where any of its words matched (`title`, `body`, `notes`), from a second pass over the hits only.
 
@@ -50,7 +50,9 @@ A test builds the index from the store's export of random corpora in two project
 
 ### Notes
 
-A task's notes are one field (decision 3), so a document is replaced whole, and every write to a task reads its notes again. Notes are unbounded in number and each may be 4 MiB, so the index holds at most **1 MiB** of a task's notes (`NOTES_BYTES`): the oldest first, the note that crosses the cap cut where a word ends, and the later ones left out. A search then doesn't find a word that is only in a task's notes past its first MiB; nothing else changes.
+A task's notes are one field (decision 3), so a document is replaced whole, and every write to a task reads its notes again. Notes are unbounded in number and each may be 4 MiB, so the index holds at most **1 MiB** of a task's notes (`NOTES_BYTES`): the oldest first, the note that crosses the cap cut where a word ends, and the later ones left out. A search then doesn't find a word that is only in a task's notes past its first MiB.
+
+Notes as one field also change what matches in one case: a word the analyzer splits (`p0-2`, whose terms are `p`, `0` and `2`) matches a task whose notes hold its terms in two notes (`p0` in one, `2` in a later one), which SurrealDB, holding each note apart, doesn't match (`crates/muster-store/tests/search.rs`, `a_word_split_over_two_notes_matches_in_the_index_only`). A word of one term, and every word in a title or a body, match as they do today.
 
 Why 1 MiB: indexing one document takes memory in proportion to its text, measured on the PC by indexing one task into N4's index in a process of its own (`measure notes`, below). The peak of the process (`VmHWM`), which held about 8 to 23 MiB before:
 
