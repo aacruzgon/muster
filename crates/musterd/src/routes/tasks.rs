@@ -13,13 +13,13 @@ use muster_api::{
 };
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
-    EditGuard, NewTask, ReadyQuery, SearchHit, Store, StoreError, StoreResult, TaskFilter,
-    TaskPatch, TransactionTimedOut,
+    EditGuard, HistoryRequest, NewTask, ReadyQuery, SearchHit, ShowRequest, Store, StoreError,
+    StoreResult, TaskFilter, TaskPatch, TransactionTimedOut,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
-use super::support::{Query, Seen, TaskPath, Write, json, reply, stored, task_view};
+use super::support::{Query, Seen, TaskPath, Write, bad_input, json, reply, stored, task_view};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Metrics;
@@ -125,8 +125,7 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
         after: q.one("after")?,
     };
     q.finish()?;
-    muster_api::check_task_limit(params.limit)
-        .map_err(|e| super::support::bad_input(e.to_string()))?;
+    muster_api::check_task_limit(params.limit).map_err(|e| bad_input(e.to_string()))?;
     Ok(params)
 }
 
@@ -147,9 +146,43 @@ fn show_params(mut q: Query) -> ApiResult<ShowParams> {
     let params = ShowParams {
         events: q.flag("events")?,
         notes: q.flag("notes")?,
+        events_limit: q.count("events_limit")?,
+        events_after: q.values_of("events_after")?,
+        notes_limit: q.count("notes_limit")?,
+        notes_after: q.values_of("notes_after")?,
     };
     q.finish()?;
     Ok(params)
+}
+
+/// The page of `list` (`notes` or `events`) that a show asks for: none unless the list is
+/// `included`, which its limit and cursor need.
+fn history_request(
+    list: &str,
+    included: bool,
+    limit: Option<NonZeroU32>,
+    after: Option<&str>,
+) -> ApiResult<Option<HistoryRequest>> {
+    if !included {
+        if limit.is_some() || after.is_some() {
+            return Err(bad_input(format!(
+                "{list}_limit and {list}_after need {list}=true"
+            )));
+        }
+        return Ok(None);
+    }
+    let limit = limit.unwrap_or(muster_api::MAX_HISTORY);
+    if limit > muster_api::MAX_HISTORY {
+        return Err(bad_input(format!(
+            "{list}_limit is at most {}",
+            muster_api::MAX_HISTORY
+        )));
+    }
+    let after = after
+        .map(str::parse)
+        .transpose()
+        .map_err(|e| bad_input(format!("{list}_after: {e}")))?;
+    Ok(Some(HistoryRequest { after, limit }))
 }
 
 /// `GET /v1/ready`.
@@ -314,8 +347,10 @@ where
         .await
 }
 
-/// `GET /v1/tasks/{id}`: the task, its edges in both directions, and its notes and events
-/// when asked for, all from one read ([`Store::show`]).
+/// `GET /v1/tasks/{id}`: the task, its edges in both directions, and a page each of its notes
+/// and events when asked for, all from one read ([`Store::show`]). A page is cut at
+/// [`PAGE_BYTES`] as well as at its limit; unpaged, `muster show` of a task with 25 MiB of
+/// notes took `musterd` to its 368M limit (GitHub #443).
 pub(super) async fn show<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
@@ -323,8 +358,23 @@ pub(super) async fn show<S: Store + 'static>(
     query: Query,
 ) -> ApiResult<Response> {
     let params = show_params(query)?;
+    let request = ShowRequest {
+        notes: history_request(
+            "notes",
+            params.notes,
+            params.notes_limit,
+            params.notes_after.as_deref(),
+        )?,
+        events: history_request(
+            "events",
+            params.events,
+            params.events_limit,
+            params.events_after.as_deref(),
+        )?,
+        bytes: PAGE_BYTES,
+    };
     // One read, one snapshot: the task, its edges, notes and events can't disagree.
-    let detail = state.store().show(&id).await?;
+    let detail = state.store().show(&id, &request).await?;
     let notes = params
         .notes
         .then(|| detail.notes.iter().map(NoteView::from).collect());
@@ -345,6 +395,8 @@ pub(super) async fn show<S: Store + 'static>(
         links: detail.links.iter().map(LinkView::from).collect(),
         notes,
         events,
+        notes_next: detail.notes_next.map(|at| at.to_string()),
+        events_next: detail.events_next.map(|at| at.to_string()),
     })
 }
 

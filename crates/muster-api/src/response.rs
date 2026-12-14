@@ -99,8 +99,14 @@ pub struct SearchParams {
     pub limit: Option<NonZeroU32>,
 }
 
-/// `GET /v1/tasks/{id}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+/// The most notes, or events, one answer of `GET /v1/tasks/{id}` holds, and how many it
+/// holds when the request names no limit.
+pub const MAX_HISTORY: NonZeroU32 = NonZeroU32::new(500).unwrap();
+
+/// `GET /v1/tasks/{id}`. Its notes and events come in pages, each with a limit and a cursor of
+/// its own; a page is cut by its text as well as by its limit, at 4 MiB of characters, and
+/// holds an entry whenever one is left.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ShowParams {
@@ -110,6 +116,16 @@ pub struct ShowParams {
     /// Include the task's notes.
     #[serde(default)]
     pub notes: bool,
+    /// With `events`, at most this many of them; 500 when absent, 500 at most.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    pub events_limit: Option<NonZeroU32>,
+    /// With `events`, continue after this cursor (a previous answer's `events_next`).
+    pub events_after: Option<String>,
+    /// With `notes`, at most this many of them; 500 when absent, 500 at most.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    pub notes_limit: Option<NonZeroU32>,
+    /// With `notes`, continue after this cursor (a previous answer's `notes_next`).
+    pub notes_after: Option<String>,
 }
 
 /// `GET /v1/tasks/{id}/graph`.
@@ -255,12 +271,18 @@ pub struct TaskDetail {
     pub task: TaskView,
     /// Its edges, both directions.
     pub links: Vec<LinkView>,
-    /// Its notes, in commit order, when asked for.
+    /// Its notes, in commit order, when asked for: the page from `notes_after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<NoteView>>,
-    /// Its events, in commit order, when asked for.
+    /// Its events, in commit order, when asked for: the page from `events_after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<HistoryView>>,
+    /// Only when more notes follow this page: send it as `notes_after` for the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_next: Option<String>,
+    /// Only when more events follow this page: send it as `events_after` for the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_next: Option<String>,
 }
 
 /// `GET /v1/tasks/{id}/graph`.

@@ -974,6 +974,36 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: events_limit
+        in: query
+        description: With `events`, at most this many of them; 500 when absent, 500 at most.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      - name: events_after
+        in: query
+        description: With `events`, continue after this cursor (a previous answer's `events_next`).
+        required: false
+        schema:
+          type: string
+      - name: notes_limit
+        in: query
+        description: With `notes`, at most this many of them; 500 when absent, 500 at most.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      - name: notes_after
+        in: query
+        description: With `notes`, continue after this cursor (a previous answer's `notes_next`).
+        required: false
+        schema:
+          type: string
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -3199,7 +3229,12 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/HistoryView'
-          description: Its events, in commit order, when asked for.
+          description: 'Its events, in commit order, when asked for: the page from `events_after`.'
+        events_next:
+          type:
+          - string
+          - 'null'
+          description: 'Only when more events follow this page: send it as `events_after` for the next.'
         links:
           type: array
           items:
@@ -3211,7 +3246,12 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/NoteView'
-          description: Its notes, in commit order, when asked for.
+          description: 'Its notes, in commit order, when asked for: the page from `notes_after`.'
+        notes_next:
+          type:
+          - string
+          - 'null'
+          description: 'Only when more notes follow this page: send it as `notes_after` for the next.'
         task:
           $ref: '#/components/schemas/TaskView'
           description: The task.

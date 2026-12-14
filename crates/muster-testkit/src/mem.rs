@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -69,10 +69,10 @@ use muster_core::{
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPage, ExportPages,
-    Inbox, InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog, PushSettled,
-    ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult,
-    StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext,
-    Written, event_archive_cutoff,
+    HistoryRequest, Inbox, InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog,
+    PushSettled, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, ShowRequest, Store,
+    StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED,
+    UnreadInbox, WriteContext, Written, event_archive_cutoff, history_cut,
 };
 use serde_json::{Map, Value, json};
 
@@ -153,6 +153,23 @@ fn policy(lease: Lease) -> LeasePolicy {
 struct StoredEvent {
     entry: HistoryEntry,
     machine: Machine,
+}
+
+/// The page `page` asks for of a task's `entries`, in commit order, cut as every store cuts it
+/// ([`history_cut`]).
+fn history_page<T>(
+    mut entries: Vec<(HistoryPosition, T)>,
+    page: HistoryRequest,
+    bytes: NonZeroU64,
+    size: fn(&T) -> u64,
+) -> (Vec<T>, Option<HistoryPosition>) {
+    entries.retain(|(at, _)| page.after.is_none_or(|after| *at > after));
+    let sizes: Vec<_> = entries.iter().map(|(at, e)| (*at, size(e))).collect();
+    let (keep, next) = history_cut(&sizes, page.limit, bytes);
+    (
+        entries.into_iter().take(keep).map(|(_, e)| e).collect(),
+        next,
+    )
 }
 
 /// A note with its `note_added` event's place in the task's history, and the order it
@@ -375,10 +392,21 @@ impl State {
     /// A task's notes in commit order: by their `note_added` event's place, then the order
     /// they were written in (SurrealDB's `ORDER BY task_rev, task_seq, id`).
     fn notes_of(&self, id: &TaskId) -> Vec<Note> {
+        self.places_of(id)
+            .into_iter()
+            .map(|(_, note)| note)
+            .collect()
+    }
+
+    /// [`State::notes_of`], each note with its place in the task's history.
+    fn places_of(&self, id: &TaskId) -> Vec<(HistoryPosition, Note)> {
         let mut found: Vec<&StoredNote> =
             self.notes.iter().filter(|n| n.note.task == *id).collect();
         found.sort_by_key(|n| (n.place, n.seq));
-        found.into_iter().map(|n| n.note.clone()).collect()
+        found
+            .into_iter()
+            .map(|n| (n.place, n.note.clone()))
+            .collect()
     }
 
     /// A task's events in commit order.
@@ -1413,14 +1441,28 @@ impl Store for MemStore {
         Ok(st.events_of(id))
     }
 
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
+    async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
         // One lock: the four parts are one snapshot.
         let st = self.lock();
+        let task = st.read_task(id)?.clone();
+        let (notes, notes_next) = request.notes.map_or_else(Default::default, |page| {
+            history_page(st.places_of(id), page, request.bytes, Note::text_len)
+        });
+        let (events, events_next) = request.events.map_or_else(Default::default, |page| {
+            let events = st
+                .events_of(id)
+                .into_iter()
+                .filter_map(|e| Some((e.task.as_ref()?.position, e)))
+                .collect();
+            history_page(events, page, request.bytes, HistoryEntry::text_len)
+        });
         Ok(TaskSnapshot {
-            task: st.read_task(id)?.clone(),
+            task,
             links: st.links_around(id, NonZeroU32::MIN),
-            notes: st.notes_of(id),
-            events: st.events_of(id),
+            notes,
+            notes_next,
+            events,
+            events_next,
         })
     }
 
