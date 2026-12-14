@@ -616,24 +616,25 @@ fn a_command_that_closed_its_own_task_is_told_apart_through_a_busy_history() {
     assert_eq!(bench.task().status, Status::Closed);
 }
 
-/// The same for the renewal that finds the claim gone while the command still runs: a busy
-/// history is no reason to signal it.
+/// The same for the renewal that finds the claim gone while the command still runs: a
+/// history busy through all five of its reads is no reason to signal the command, and the
+/// next renewal looks again.
 #[test]
 fn a_busy_history_after_a_renewal_is_no_reason_to_signal_the_command() {
     let bench = Bench::with_tasks(1);
-    let busy = Busy::before(bench.rig.server(), "events=true", 2);
+    let busy = Busy::before(bench.rig.server(), "events=true", 5);
     bench.rig.point_at(&busy.url, MACHINE_TOKEN);
-    // A renewal every second, and the command stays for five more after closing: the
-    // renewal's look, asked again a second after each busy answer, ends before it does.
+    // A renewal every second, and the command stays for eight more after closing: the
+    // renewal's five reads, a second apart, and the next renewal's end before it does.
     let script = format!(
         r#"{LOG_SIGNALS}
         "$MUSTER" close "$MUSTER_TASK" >/dev/null
-        sleep 5
+        sleep 8
         touch "$OUT/outlived"
         exit 5"#
     );
     let ran = bench.run(&["--task", "uwb-1", "--lease", "3s"], &script);
-    assert_eq!(busy.answered(), 2, "{ran:?}");
+    assert_eq!(busy.answered(), 5, "{ran:?}");
     assert_eq!(ran.code, 5, "{ran:?}");
     assert!(bench.file("outlived").exists());
     assert_eq!(bench.read("signals"), "");

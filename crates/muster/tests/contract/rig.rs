@@ -445,7 +445,7 @@ fn relay(
     let first = head.lines().next().unwrap_or_default();
     let busy = first.contains(matching)
         && left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
     let mut client = client;
     if busy {
