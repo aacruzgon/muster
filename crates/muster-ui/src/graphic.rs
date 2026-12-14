@@ -130,7 +130,42 @@ pub enum Graphic {
         /// The parts.
         parts: Vec<(u32, Ink)>,
     },
+    /// One swimlane of the debrief (wireframe 03): spans and marks on a time axis, each
+    /// place a share of the window, 0 its start and 1 now.
+    Lane {
+        /// The spans: from, to and what each is.
+        spans: Vec<(f64, f64, SpanKind)>,
+        /// The marks: where, and which.
+        marks: Vec<(f64, LaneMark)>,
+    },
+    /// How many events fell in each equal slice of a window, oldest first: the
+    /// debrief's density over its lanes.
+    Bars {
+        /// The counts.
+        counts: Vec<u32>,
+    },
+    /// The inbox's funnel (wireframe 07): each stage's count and ink, the widest first,
+    /// drawn as blocks whose height follows the count on a log scale.
+    Funnel {
+        /// The stages.
+        stages: Vec<(f64, Ink)>,
+    },
 }
+
+/// What a lane's span is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpanKind {
+    /// A claim held: a gray bar.
+    Held,
+    /// A lease lapsed until the holder revived it: dashes.
+    Lapsed,
+    /// A check at warn: an ochre bar.
+    Warn,
+    /// A check at fail: a red bar.
+    Fail,
+}
+
+pub use crate::debrief::LaneMark;
 
 /// The pixel size of one terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +242,187 @@ pub fn draw(
             tone,
         } => bullet(ctx, theme, area, *value, *max, *marker, *tone, s),
         Graphic::Stack { parts } => stack(ctx, theme, area, parts, s),
+        Graphic::Lane { spans, marks } => lane(ctx, theme, area, spans, marks, s),
+        Graphic::Bars { counts } => bars(ctx, theme, area, counts, s),
+        Graphic::Funnel { stages } => funnel(ctx, theme, area, stages, s),
+    }
+}
+
+fn lane(
+    ctx: &mut RenderContext,
+    theme: Theme,
+    area: Rect,
+    spans: &[(f64, f64, SpanKind)],
+    marks: &[(f64, LaneMark)],
+    s: f64,
+) {
+    let mid = area.center().y;
+    let x_of = |share: f64| area.x0 + area.width() * share.clamp(0.0, 1.0);
+    let h = (area.height() * 0.42).min(13.0 * s);
+    for (from, to, kind) in spans {
+        let (x0, x1) = (x_of(*from), x_of(*to).max(x_of(*from) + 2.0 * s));
+        match kind {
+            SpanKind::Lapsed => {
+                let dashed = Stroke::new(1.5 * s).with_dashes(0.0, [4.0 * s, 3.0 * s]);
+                line(
+                    ctx,
+                    theme,
+                    Ink::Fg3,
+                    Point::new(x0, mid),
+                    Point::new(x1, mid),
+                    dashed,
+                );
+            }
+            SpanKind::Held => {
+                let bar = RoundedRect::new(x0, mid - h / 2.0, x1, mid + h / 2.0, h / 2.0);
+                fill(ctx, theme, Ink::Panel2, &bar);
+                outline(ctx, theme, Ink::Line2, &bar, Stroke::new(1.0 * s));
+            }
+            SpanKind::Warn | SpanKind::Fail => {
+                let ink = if *kind == SpanKind::Fail {
+                    Ink::Alarm
+                } else {
+                    Ink::Warn
+                };
+                ctx.set_paint(color(theme.rgb(ink)));
+                ctx.fill_rect(&Rect::new(x0, mid - h / 2.0, x1, mid + h / 2.0));
+            }
+        }
+    }
+    for (at, mark) in marks {
+        let p = Point::new(x_of(*at), mid);
+        let r = 4.5 * s;
+        match mark {
+            LaneMark::Note => {
+                ctx.set_paint(color(theme.rgb(Ink::Fg2)));
+                ctx.fill_path(&Circle::new(p, 3.5 * s).to_path(0.1));
+            }
+            LaneMark::Closed => {
+                let mut tick = BezPath::new();
+                tick.move_to(Point::new(p.x - r, p.y));
+                tick.line_to(Point::new(p.x - r * 0.3, p.y + r * 0.8));
+                tick.line_to(Point::new(p.x + r, p.y - r));
+                ctx.set_paint(color(theme.rgb(Ink::Fg)));
+                ctx.set_stroke(Stroke::new(2.2 * s));
+                ctx.stroke_path(&tick);
+            }
+            LaneMark::Expired => {
+                let x = Stroke::new(2.2 * s);
+                let a = r * 0.8;
+                line(
+                    ctx,
+                    theme,
+                    Ink::Alarm,
+                    Point::new(p.x - a, p.y - a),
+                    Point::new(p.x + a, p.y + a),
+                    x.clone(),
+                );
+                line(
+                    ctx,
+                    theme,
+                    Ink::Alarm,
+                    Point::new(p.x - a, p.y + a),
+                    Point::new(p.x + a, p.y - a),
+                    x,
+                );
+            }
+            LaneMark::Revived => {
+                ctx.set_paint(color(theme.rgb(Ink::Pane)));
+                ctx.fill_path(&Circle::new(p, r).to_path(0.1));
+                ctx.set_paint(color(theme.rgb(Ink::Fg)));
+                ctx.set_stroke(Stroke::new(2.0 * s));
+                ctx.stroke_path(&Circle::new(p, r).to_path(0.1));
+            }
+            LaneMark::OnYou | LaneMark::LastLook => {
+                let mut d = BezPath::new();
+                d.move_to(Point::new(p.x, p.y - r * 1.3));
+                d.line_to(Point::new(p.x + r * 1.3, p.y));
+                d.line_to(Point::new(p.x, p.y + r * 1.3));
+                d.line_to(Point::new(p.x - r * 1.3, p.y));
+                d.close_path();
+                ctx.set_paint(color(theme.rgb(Ink::You)));
+                ctx.fill_path(&d);
+            }
+            LaneMark::Notice => {
+                ctx.set_paint(color(theme.rgb(Ink::Pane)));
+                ctx.fill_path(&Circle::new(p, r * 0.9).to_path(0.1));
+                ctx.set_paint(color(theme.rgb(Ink::You)));
+                ctx.set_stroke(Stroke::new(1.8 * s));
+                ctx.stroke_path(&Circle::new(p, r * 0.9).to_path(0.1));
+            }
+        }
+    }
+}
+
+fn bars(ctx: &mut RenderContext, theme: Theme, area: Rect, counts: &[u32], s: f64) {
+    let top = counts.iter().copied().max().unwrap_or(0);
+    line(
+        ctx,
+        theme,
+        Ink::Line,
+        Point::new(area.x0, area.y1 - 0.5 * s),
+        Point::new(area.x1, area.y1 - 0.5 * s),
+        Stroke::new(1.0 * s),
+    );
+    if top == 0 || counts.is_empty() {
+        return;
+    }
+    let n = f64::from(u32::try_from(counts.len()).unwrap_or(u32::MAX));
+    let pitch = area.width() / n;
+    let room = area.height() - 3.0 * s;
+    ctx.set_paint(color(theme.rgb(Ink::Line2)));
+    for (i, c) in counts.iter().enumerate() {
+        if *c == 0 {
+            continue;
+        }
+        let x = area.x0 + pitch * f64::from(u32::try_from(i).unwrap_or(0));
+        let h = (room * f64::from(*c) / f64::from(top)).max(2.0 * s);
+        ctx.fill_rect(&Rect::new(
+            x + 0.5 * s,
+            area.y1 - h,
+            x + pitch - 0.5 * s,
+            area.y1,
+        ));
+    }
+}
+
+/// A count's share of `top` on a log scale, so a funnel of 1,284 and 2 shows both.
+fn log_share(v: f64, top: f64) -> f64 {
+    if v <= 0.0 || top <= 0.0 {
+        return 0.0;
+    }
+    ((v + 1.0).ln() / (top + 1.0).ln()).clamp(0.0, 1.0)
+}
+
+fn funnel(ctx: &mut RenderContext, theme: Theme, area: Rect, stages: &[(f64, Ink)], s: f64) {
+    if stages.is_empty() {
+        return;
+    }
+    let top = stages.iter().map(|st| st.0).fold(0.0, f64::max);
+    let n = f64::from(u32::try_from(stages.len()).unwrap_or(1));
+    let gap = 10.0 * s;
+    let pitch = area.width() / n;
+    let mid = area.center().y;
+    let mut prev: Option<(f64, f64)> = None;
+    for (i, (v, ink)) in stages.iter().enumerate() {
+        let x0 = area.x0 + pitch * f64::from(u32::try_from(i).unwrap_or(0));
+        let x1 = x0 + pitch - gap;
+        let h = (area.height() * log_share(*v, top)).max(3.0 * s);
+        let (y0, y1) = (mid - h / 2.0, mid + h / 2.0);
+        if let Some((py0, py1)) = prev {
+            // The step from the stage before: what was kept back narrows the funnel.
+            let mut step = BezPath::new();
+            step.move_to(Point::new(x0 - gap, py0));
+            step.line_to(Point::new(x0, y0));
+            step.line_to(Point::new(x0, y1));
+            step.line_to(Point::new(x0 - gap, py1));
+            step.close_path();
+            ctx.set_paint(color(theme.rgb(Ink::Panel2)));
+            ctx.fill_path(&step);
+        }
+        ctx.set_paint(color(theme.rgb(*ink)));
+        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+        prev = Some((y0, y1));
     }
 }
 
@@ -729,6 +945,71 @@ impl Graphic {
                             ('━', tone.ink())
                         } else {
                             ('─', Ink::Line2)
+                        }
+                    })
+                    .collect()
+            }
+            Self::Lane { spans, marks } => {
+                let cell_of = |share: f64| share_of(share, w.saturating_sub(1));
+                let mut out = vec![(' ', Ink::Fg3); w];
+                for (from, to, kind) in spans {
+                    let (ch, ink) = match kind {
+                        SpanKind::Held => ('─', Ink::Fg3),
+                        SpanKind::Lapsed => ('┄', Ink::Fg3),
+                        SpanKind::Warn => ('━', Ink::Warn),
+                        SpanKind::Fail => ('━', Ink::Alarm),
+                    };
+                    for c in out.iter_mut().take(cell_of(*to) + 1).skip(cell_of(*from)) {
+                        *c = (ch, ink);
+                    }
+                }
+                for (at, mark) in marks {
+                    let ink = match mark {
+                        LaneMark::Expired => Ink::Alarm,
+                        LaneMark::OnYou | LaneMark::LastLook | LaneMark::Notice => Ink::You,
+                        LaneMark::Note => Ink::Fg2,
+                        LaneMark::Closed | LaneMark::Revived => Ink::Fg,
+                    };
+                    if let Some(c) = out.get_mut(cell_of(*at)) {
+                        *c = (mark.glyph(), ink);
+                    }
+                }
+                out
+            }
+            Self::Bars { counts } => {
+                const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+                let top = counts.iter().copied().max().unwrap_or(0);
+                let n = counts.len();
+                (0..w)
+                    .map(|i| {
+                        // The counts that fall in this cell, summed.
+                        let from = i * n / w.max(1);
+                        let to = ((i + 1) * n / w.max(1)).max(from + 1).min(n);
+                        let c: u32 = counts
+                            .get(from..to)
+                            .map_or(0, |s| s.iter().max().copied().unwrap_or(0));
+                        if c == 0 || top == 0 {
+                            (' ', Ink::Fg3)
+                        } else {
+                            (BARS[share_of(f64::from(c) / f64::from(top), 7)], Ink::Fg3)
+                        }
+                    })
+                    .collect()
+            }
+            Self::Funnel { stages } => {
+                const BLOCKS: [char; 4] = ['▂', '▄', '▆', '█'];
+                let top = stages.iter().map(|st| st.0).fold(0.0, f64::max);
+                let n = stages.len().max(1);
+                (0..w)
+                    .map(|i| {
+                        let k = (i * n / w.max(1)).min(n - 1);
+                        let end_of_stage = ((k + 1) * w / n).saturating_sub(1);
+                        match stages.get(k) {
+                            Some(_) if i == end_of_stage && k + 1 < n => (' ', Ink::Fg3),
+                            Some((v, ink)) if *v > 0.0 => {
+                                (BLOCKS[share_of(log_share(*v, top), 3)], *ink)
+                            }
+                            _ => ('·', Ink::Line2),
                         }
                     })
                     .collect()

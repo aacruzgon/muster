@@ -1,0 +1,674 @@
+//! The attention model (wireframe 07): which tier each of the human's notices falls in
+//! and why, by a rule per notice kind (ISA-18.2's rationalization, DESIGN.md section 2),
+//! and how the human's attention was spent: the funnel from events to interruptions, the
+//! budget, floods grouped and chattering checks held as one.
+//!
+//! Read-only first: the tiers are the UI's own rules, computed here from what `/v1`
+//! gives (DESIGN.md, section 7); nothing is pushed, held or shelved by them yet. They
+//! show what reached the human and why, and what was kept back.
+
+use std::collections::BTreeMap;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_api::{CheckLevel, NoticeView, TaskView};
+use muster_core::{BlockedOn, NoticeKind, Status, TaskId};
+
+use crate::debrief::Debrief;
+use crate::metrics::Scrape;
+use crate::model::{Model, SEEN_WITHIN, Yours, check_name};
+use crate::snapshot::Answer;
+
+/// The four tiers (DESIGN.md, section 2), and the UI's own screen state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tier {
+    /// Pushed now: worth breaking into what the human is doing.
+    Interrupt,
+    /// Waits in the attention line for the human's next look.
+    Queue,
+    /// Shown in the strips and vitals, never asked for.
+    Ambient,
+    /// In the debrief only.
+    Record,
+    /// On the screen itself: the UI can't vouch for what it shows.
+    Screen,
+}
+
+impl Tier {
+    /// Its name, in capitals as the rules table writes it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "INTERRUPT",
+            Self::Queue => "QUEUE",
+            Self::Ambient => "AMBIENT",
+            Self::Record => "RECORD",
+            Self::Screen => "SCREEN",
+        }
+    }
+}
+
+/// A rule: for one kind of notice, who hears it first, when it reaches the human, what
+/// they are expected to do, whether it can be shelved, and its tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    /// The kind, in words.
+    pub kind: &'static str,
+    /// Its mark.
+    pub glyph: char,
+    /// Who hears it first.
+    pub first_to: &'static str,
+    /// When it reaches the human.
+    pub when: &'static str,
+    /// What the human is expected to do.
+    pub respond: &'static str,
+    /// Whether it can be shelved, and for how long.
+    pub shelve: &'static str,
+    /// Its tier.
+    pub tier: Tier,
+    /// A kind `/v1` doesn't have yet: drawn in gray.
+    pub later: bool,
+}
+
+const fn rule(
+    kind: &'static str,
+    glyph: char,
+    first_to: &'static str,
+    when: &'static str,
+    respond: &'static str,
+    shelve: &'static str,
+    tier: Tier,
+) -> Rule {
+    Rule {
+        kind,
+        glyph,
+        first_to,
+        when,
+        respond,
+        shelve,
+        tier,
+        later: false,
+    }
+}
+
+/// The rules, one per kind of notice `/v1` writes, the UI's own two, and the kinds that
+/// come later. Every rule that reaches the human names a response; a kind with none
+/// never reaches them (ISA-18.2).
+pub const RULES: [Rule; 12] = [
+    rule(
+        "blocked on person",
+        '◆',
+        "orchestrator",
+        "it can't decide it (names you)",
+        "answer, unblock",
+        "no",
+        Tier::Queue,
+    ),
+    rule(
+        "health fail",
+        '●',
+        "both",
+        "at once, also in quiet hours",
+        "muster doctor",
+        "1 h",
+        Tier::Interrupt,
+    ),
+    rule(
+        "health warn",
+        '▲',
+        "orchestrator",
+        "still warn at your next look",
+        "schedule",
+        "yes",
+        Tier::Queue,
+    ),
+    rule(
+        "expired",
+        '✕',
+        "orchestrator",
+        "same task twice in 6 h",
+        "look at the worker",
+        "yes",
+        Tier::Queue,
+    ),
+    rule(
+        "orchestrator silent",
+        '●',
+        "UI rule",
+        "10 m silent with work waiting",
+        "open its pane",
+        "no",
+        Tier::Interrupt,
+    ),
+    rule(
+        "can't vouch",
+        '●',
+        "UI rule",
+        "30 s without an answer",
+        "muster doctor",
+        "no",
+        Tier::Screen,
+    ),
+    rule(
+        "health ok · blocked",
+        '·',
+        "orchestrator",
+        "never: a recovery, a task's own",
+        "—",
+        "—",
+        Tier::Record,
+    ),
+    rule(
+        "lease_expiring etc.",
+        '·',
+        "the holder",
+        "never: the holder's own",
+        "—",
+        "—",
+        Tier::Record,
+    ),
+    rule(
+        "ready/claimed/closed",
+        '·',
+        "orchestrator",
+        "never: debrief only",
+        "—",
+        "—",
+        Tier::Record,
+    ),
+    Rule {
+        later: true,
+        ..rule(
+            "ask · later",
+            '◆',
+            "orchestrator",
+            "escalated, or due in < 30 m",
+            "answer",
+            "no",
+            Tier::Queue,
+        )
+    },
+    Rule {
+        later: true,
+        ..rule(
+            "close gate · later",
+            '◆',
+            "orchestrator",
+            "evidence short after 2 tries",
+            "approve, reopen",
+            "no",
+            Tier::Queue,
+        )
+    },
+    Rule {
+        later: true,
+        ..rule(
+            "no_progress · later",
+            '▲',
+            "orchestrator",
+            "second time for a claim",
+            "look",
+            "yes",
+            Tier::Ambient,
+        )
+    },
+];
+
+/// How many interrupts an hour the human is willing to take: one per 15 minutes,
+/// ISA-18.2's manageable rate for an operator being about 6 an hour.
+pub const INTERRUPT_BUDGET: usize = 4;
+
+/// The priority mix alarm management aims for (EEMUA 191): high, medium, low, in percent.
+pub const MIX_TARGET: [u32; 3] = [5, 15, 80];
+
+/// More than this many notices in [`FLOOD_WINDOW`] is a flood, shown as one item.
+pub const FLOOD_OVER: usize = 10;
+
+/// A flood's window.
+pub const FLOOD_WINDOW: SignedDuration = SignedDuration::from_mins(10);
+
+/// A check that changes level this many times in [`FLOOD_WINDOW`] chatters, and is held
+/// as one item.
+pub const CHATTER_AT: usize = 3;
+
+/// An expiry is queued when the same task expired before within this long.
+pub const EXPIRED_AGAIN: SignedDuration = SignedDuration::from_hours(6);
+
+/// One notice, or a group, as the inbox shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Its number, the newest of a group.
+    pub number: u64,
+    /// When, the newest of a group.
+    pub at: Timestamp,
+    /// The kind in words, or `group`, `chatter`.
+    pub kind: String,
+    /// Its mark.
+    pub glyph: char,
+    /// What it says.
+    pub summary: String,
+    /// The task it concerns, so a click opens it.
+    pub task: Option<TaskId>,
+    /// Its tier, by its rule.
+    pub tier: Tier,
+    /// How it was delivered, or why it was held.
+    pub why: String,
+}
+
+/// What the inbox screen shows, worked out once per snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attention {
+    /// Your unread notices, as items, newest first: groups and chatter folded.
+    pub items: Vec<Item>,
+    /// How many unread notices those items hold.
+    pub unread: usize,
+    /// Your read position.
+    pub read: Option<u64>,
+    /// Whether more unread notices follow the page read.
+    pub more: bool,
+    /// Your push target in words, or none when your notices only wait in your inbox.
+    pub push: Option<String>,
+    /// Interrupts in the last hour.
+    pub interrupts_hour: usize,
+    /// Queued items.
+    pub queued: usize,
+    /// The mix of your unread notices by tier: interrupt, queue, the rest.
+    pub mix: [usize; 3],
+    /// Floods grouped: each one's time, size and first summary.
+    pub floods: Vec<(Timestamp, usize, String)>,
+    /// Checks held as chatter: each one's name and its changes.
+    pub chatter: Vec<(String, usize)>,
+    /// The funnel: events since your last look, notices to you, queued, interrupts.
+    pub funnel: Funnel,
+    /// Notices written to every inbox since `musterd` started, from `/metrics`.
+    pub written: Option<f64>,
+    /// Every inbox's unread notices, from `/metrics`, the deepest first.
+    pub inboxes: Vec<(String, f64)>,
+    /// The UI's own rules that hold now: the orchestrator silent with work waiting.
+    pub silent: Option<String>,
+    /// Deferred tasks: scheduled to come back, with when.
+    pub scheduled: Vec<(TaskId, Timestamp, String)>,
+}
+
+/// From what Muster recorded to what interrupted the human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Funnel {
+    /// Events since your last look, of the tasks read; none when the history wasn't.
+    pub events: Option<usize>,
+    /// Your notices since then: those unread.
+    pub notices: Option<usize>,
+    /// Queued for your next look.
+    pub queued: usize,
+    /// Interrupts.
+    pub interrupts: usize,
+}
+
+impl Attention {
+    /// Works out the attention model of `m`, or why it can't be.
+    pub fn new(m: &Model<'_>) -> Yours<Self> {
+        let you = match m.snapshot.you.as_ref() {
+            None => return Yours::NotRead,
+            Some(y) => y,
+        };
+        let page = match &you.inbox {
+            Answer::Answered(page) => page,
+            Answer::TooOld => return Yours::TooOld,
+            Answer::Failed(why) => return Yours::Failed(why.clone()),
+        };
+        let tasks: BTreeMap<&TaskId, &TaskView> =
+            m.snapshot.tasks.iter().map(|t| (&t.id, t)).collect();
+        let notices: Vec<&NoticeView> = page.notices.iter().collect();
+        let tiers: Vec<(Tier, String)> = notices
+            .iter()
+            .enumerate()
+            .map(|(i, n)| tier_of(n, &notices[..i], &notices[i + 1..], &tasks))
+            .collect();
+        let hour_ago = m
+            .now
+            .checked_sub(SignedDuration::from_hours(1))
+            .unwrap_or(m.now);
+        let interrupts_hour = notices
+            .iter()
+            .zip(&tiers)
+            .filter(|(n, (t, _))| *t == Tier::Interrupt && n.created_at >= hour_ago)
+            .count();
+        let mut mix = [0; 3];
+        for (t, _) in &tiers {
+            mix[match t {
+                Tier::Interrupt => 0,
+                Tier::Queue => 1,
+                _ => 2,
+            }] += 1;
+        }
+        let (items, floods, chatter) = items(&notices, &tiers, &tasks);
+        let queued = items.iter().filter(|i| i.tier == Tier::Queue).count();
+        let interrupts = items.iter().filter(|i| i.tier == Tier::Interrupt).count();
+        let events = match Debrief::new(m.snapshot, m.now) {
+            Yours::Known(d) => Some(d.events()),
+            _ => None,
+        };
+        let scrape = m.snapshot.metrics.as_deref().map(Scrape::parse);
+        let mut inboxes = scrape
+            .as_ref()
+            .map(|s| s.by_label("muster_inbox_unread", "agent"))
+            .unwrap_or_default();
+        inboxes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut scheduled: Vec<(TaskId, Timestamp, String)> = m
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.status == Status::Open)
+            .filter_map(|t| {
+                t.defer_until
+                    .filter(|d| *d > m.now)
+                    .map(|d| (t.id.clone(), d, t.title.as_str().to_owned()))
+            })
+            .collect();
+        scheduled.sort_by_key(|s| s.1);
+        Yours::Known(Self {
+            unread: notices.len(),
+            items,
+            read: Some(page.read.get()),
+            more: page.more,
+            push: match m.push() {
+                Yours::Known(p) => p,
+                _ => None,
+            },
+            interrupts_hour,
+            queued,
+            mix,
+            floods,
+            chatter,
+            funnel: Funnel {
+                events,
+                notices: Some(notices.len()),
+                queued,
+                interrupts,
+            },
+            written: scrape.as_ref().and_then(|s| s.sum("muster_notices_total")),
+            inboxes,
+            silent: silent(m),
+            scheduled,
+        })
+    }
+}
+
+/// The orchestrator silent for [`SEEN_WITHIN`] with work waiting: the UI's own interrupt
+/// rule, in words, when it holds now.
+fn silent(m: &Model<'_>) -> Option<String> {
+    let Yours::Known(crew) = &m.crew else {
+        return None;
+    };
+    let waiting = !m.needs_you.is_empty() || m.counts.ready > 0;
+    let r = crew.first_responder.as_ref()?;
+    (waiting && m.now.duration_since(r.last_seen) > SEEN_WITHIN).then(|| {
+        format!(
+            "{} silent {} with work waiting",
+            r.agent,
+            m.ago(r.last_seen)
+        )
+    })
+}
+
+fn on_you(task: &TaskView) -> bool {
+    task.status == Status::Blocked
+        && task
+            .blocked
+            .as_ref()
+            .is_some_and(|b| b.on == BlockedOn::Person)
+}
+
+/// A notice's tier by its rule, and why, given the notices before and after it.
+fn tier_of(
+    n: &NoticeView,
+    before: &[&NoticeView],
+    after: &[&NoticeView],
+    tasks: &BTreeMap<&TaskId, &TaskView>,
+) -> (Tier, String) {
+    let task = n.task.as_ref().and_then(|t| tasks.get(t));
+    match n.kind.known() {
+        Some(NoticeKind::Blocked) if task.is_some_and(|t| on_you(t)) => {
+            (Tier::Queue, "waits for your next look".to_owned())
+        }
+        Some(NoticeKind::Blocked) => (Tier::Record, "no longer on you".to_owned()),
+        Some(NoticeKind::Health) => match n.health.as_ref().map(|h| h.level) {
+            Some(CheckLevel::Fail) => (Tier::Interrupt, "health fail: at once".to_owned()),
+            Some(CheckLevel::Warn) => {
+                // A warn the check has left since is a record: it cleared itself.
+                let name = n.health.as_ref().map(|h| check_name(&h.check));
+                let cleared = after.iter().find(|a| {
+                    a.health.as_ref().map(|h| check_name(&h.check)) == name
+                        && a.health.as_ref().is_some_and(|h| h.level == CheckLevel::Ok)
+                });
+                match cleared {
+                    Some(a) => (Tier::Record, format!("cleared itself at #{}", a.number)),
+                    None => (Tier::Queue, "still warn: for your next look".to_owned()),
+                }
+            }
+            _ => {
+                let name = n.health.as_ref().map(|h| check_name(&h.check));
+                let paired = before.iter().rev().find(|b| {
+                    b.health.as_ref().map(|h| check_name(&h.check)) == name && name.is_some()
+                });
+                match paired {
+                    Some(p) => (Tier::Record, format!("paired with #{}", p.number)),
+                    None => (Tier::Record, "a recovery".to_owned()),
+                }
+            }
+        },
+        Some(NoticeKind::Expired) => {
+            let again = before.iter().any(|b| {
+                b.kind == NoticeKind::Expired
+                    && b.task == n.task
+                    && n.created_at.duration_since(b.created_at) <= EXPIRED_AGAIN
+            });
+            if again {
+                (Tier::Queue, "expired twice in 6 h".to_owned())
+            } else {
+                (Tier::Ambient, "the orchestrator re-runs it".to_owned())
+            }
+        }
+        _ => (Tier::Record, "debrief only".to_owned()),
+    }
+}
+
+/// The notices as the inbox shows them, newest first: a flood folded into one group, a
+/// chattering check into one item. Also each flood and each chatter, for the budget.
+#[expect(
+    clippy::type_complexity,
+    reason = "the items, and the floods and chatter they fold, returned together"
+)]
+fn items(
+    notices: &[&NoticeView],
+    tiers: &[(Tier, String)],
+    tasks: &BTreeMap<&TaskId, &TaskView>,
+) -> (
+    Vec<Item>,
+    Vec<(Timestamp, usize, String)>,
+    Vec<(String, usize)>,
+) {
+    let mut taken = vec![false; notices.len()];
+    let mut out = Vec::new();
+    let mut floods = Vec::new();
+    let mut chatter = Vec::new();
+    // Chatter: one check changing level CHATTER_AT times or more within the window.
+    let mut by_check: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, n) in notices.iter().enumerate() {
+        if let Some(h) = &n.health {
+            by_check.entry(check_name(&h.check)).or_default().push(i);
+        }
+    }
+    for (name, idx) in by_check {
+        let (Some(&first), Some(&last)) = (idx.first(), idx.last()) else {
+            continue;
+        };
+        let span = notices[last]
+            .created_at
+            .duration_since(notices[first].created_at);
+        if idx.len() >= CHATTER_AT && span <= FLOOD_WINDOW {
+            let worst = idx
+                .iter()
+                .filter_map(|&i| notices[i].health.as_ref().map(|h| h.level))
+                .max_by_key(|l| match l {
+                    CheckLevel::Fail => 2,
+                    CheckLevel::Warn => 1,
+                    CheckLevel::Ok => 0,
+                })
+                .unwrap_or(CheckLevel::Warn);
+            let levels: Vec<&str> = idx
+                .iter()
+                .filter_map(|&i| notices[i].health.as_ref())
+                .map(|h| match h.level {
+                    CheckLevel::Ok => "ok",
+                    CheckLevel::Warn => "warn",
+                    CheckLevel::Fail => "fail",
+                })
+                .collect();
+            for &i in &idx {
+                taken[i] = true;
+            }
+            out.push(Item {
+                number: notices[last].number.get(),
+                at: notices[last].created_at,
+                kind: "chatter".to_owned(),
+                glyph: if worst == CheckLevel::Fail {
+                    '●'
+                } else {
+                    '▲'
+                },
+                summary: format!("{name} {} · {}×", levels.join("→"), idx.len()),
+                task: None,
+                tier: if worst == CheckLevel::Fail {
+                    Tier::Interrupt
+                } else {
+                    Tier::Queue
+                },
+                why: "held as one".to_owned(),
+            });
+            chatter.push((name, idx.len()));
+        }
+    }
+    // Floods: more than FLOOD_OVER of the rest within the window, from the first.
+    let mut i = 0;
+    while i < notices.len() {
+        if taken[i] {
+            i += 1;
+            continue;
+        }
+        let end = (i..notices.len())
+            .take_while(|&j| {
+                notices[j].created_at.duration_since(notices[i].created_at) <= FLOOD_WINDOW
+            })
+            .last()
+            .unwrap_or(i);
+        let group: Vec<usize> = (i..=end).filter(|&j| !taken[j]).collect();
+        if group.len() > FLOOD_OVER {
+            let tier = group
+                .iter()
+                .map(|&j| tiers[j].0)
+                .min()
+                .unwrap_or(Tier::Record);
+            let last = group[group.len() - 1];
+            let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+            for &j in &group {
+                *kinds.entry(kind_words(&notices[j].kind)).or_default() += 1;
+            }
+            let mut kinds: Vec<(String, usize)> = kinds.into_iter().collect();
+            kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
+            let summary = format!(
+                "{} notices in {} · {}",
+                group.len(),
+                crate::model::short(
+                    notices[last]
+                        .created_at
+                        .duration_since(notices[group[0]].created_at)
+                ),
+                kinds.join(", ")
+            );
+            for &j in &group {
+                taken[j] = true;
+            }
+            floods.push((notices[group[0]].created_at, group.len(), summary.clone()));
+            out.push(Item {
+                number: notices[last].number.get(),
+                at: notices[last].created_at,
+                kind: "group".to_owned(),
+                glyph: match tier {
+                    Tier::Interrupt => '●',
+                    Tier::Queue => '▲',
+                    _ => '·',
+                },
+                summary,
+                task: None,
+                tier,
+                why: format!("shown once for {} notices", group.len()),
+            });
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    for (j, n) in notices.iter().enumerate() {
+        if taken[j] {
+            continue;
+        }
+        let (tier, why) = tiers[j].clone();
+        let kind = kind_words(&n.kind);
+        let task = n.task.as_ref().and_then(|t| tasks.get(t));
+        let summary = match (&n.health, task) {
+            (Some(h), _) => format!(
+                "{} {}: {}",
+                check_name(&h.check),
+                level_word(h.level),
+                h.detail
+            ),
+            (None, Some(t)) if n.kind == NoticeKind::Blocked => format!(
+                "{} · {}",
+                t.id,
+                t.blocked
+                    .as_ref()
+                    .map_or_else(|| n.summary.clone(), |b| b.reason.clone())
+            ),
+            _ => n.summary.clone(),
+        };
+        out.push(Item {
+            number: n.number.get(),
+            at: n.created_at,
+            kind,
+            glyph: glyph(n, tier),
+            summary,
+            task: n.task.clone(),
+            tier,
+            why,
+        });
+    }
+    out.sort_by(|a, b| b.number.cmp(&a.number));
+    floods.sort_by_key(|f| f.0);
+    (out, floods, chatter)
+}
+
+/// A notice's kind in words: `lease expiring`; one this build doesn't know, by its name.
+fn kind_words(kind: &muster_api::Growing<NoticeKind>) -> String {
+    match kind {
+        muster_api::Growing::Known(k) => k.as_str().replace('_', " "),
+        muster_api::Growing::Unknown(name) => name.clone(),
+    }
+}
+
+const fn level_word(level: CheckLevel) -> &'static str {
+    match level {
+        CheckLevel::Ok => "ok",
+        CheckLevel::Warn => "warn",
+        CheckLevel::Fail => "fail",
+    }
+}
+
+/// A notice's mark: ◆ on you, ● interrupt, ▲ warn, ✕ expired, · a record.
+fn glyph(n: &NoticeView, tier: Tier) -> char {
+    match (n.kind.known(), tier) {
+        (Some(NoticeKind::Blocked), Tier::Queue) => '◆',
+        (_, Tier::Interrupt) => '●',
+        (Some(NoticeKind::Health), Tier::Queue) => '▲',
+        (Some(NoticeKind::Expired), _) => '✕',
+        _ => '·',
+    }
+}

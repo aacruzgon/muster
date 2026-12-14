@@ -36,7 +36,7 @@ use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
-use crate::snapshot::{ForYou, Snapshot};
+use crate::snapshot::{Answer, ForYou, History, Snapshot};
 use crate::state::Reads;
 use crate::theme::{Ink, Mode, Style, Theme};
 
@@ -792,7 +792,9 @@ impl View {
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
             '1' => self.screen = Screen::Overview,
+            '4' => self.screen = Screen::Inbox,
             '5' => self.screen = Screen::Health,
+            '6' => self.screen = Screen::Debrief,
             't' => self.text_form = !self.text_form,
             'r' => {
                 if let Some(tx) = &self.read_now {
@@ -801,9 +803,9 @@ impl View {
                 }
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
             }
-            '2' | '3' | '4' | '6' => {
+            '2' | '3' => {
                 self.note = Some((
-                    "that view comes later (Phase 4); 1 and 5 are built".to_owned(),
+                    "that view comes later (Phase 4); 1, 4, 5 and 6 are built".to_owned(),
                     Instant::now() + NOTE_FOR,
                 ));
             }
@@ -860,9 +862,10 @@ impl View {
             Some(_) if self.graphics && !self.text_form && size.cols >= 60 => Pixels::Drawn,
             _ => Pixels::TextOnly,
         };
-        let screen = match (self.screen, self.text_form) {
-            (Screen::Overview, true) => Screen::Narrow,
-            (s, _) => s,
+        let screen = if self.text_form {
+            self.screen.text_form()
+        } else {
+            self.screen
         };
         // A snapshot file is a still view, shown at its own time; the server's answers
         // are shown against the clock, so their ages keep counting.
@@ -1120,6 +1123,7 @@ fn spawn_reads(
         reads(
             |now| Snapshot::fetch(&client, now),
             |now| ForYou::fetch(&you, now),
+            |snapshot, previous| History::answer(&client, snapshot, previous),
             every,
             &tx,
             &ask_rx,
@@ -1133,10 +1137,13 @@ fn spawn_reads(
 /// target and inbox are read as you (`you`) with every good read: `you` reads passively
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
-/// [`ForYou::fetch`]).
+/// [`ForYou::fetch`]); then `history` reads, as the viewer, the events of the tasks changed
+/// since your last look, keeping those of the last read whose revision hasn't moved
+/// ([`History::answer`]).
 fn reads(
     mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
+    mut history: impl FnMut(&Snapshot, Option<&History>) -> Answer<History>,
     every: Duration,
     tx: &mpsc::Sender<Snapshot>,
     ask: &Receiver<()>,
@@ -1154,6 +1161,11 @@ fn reads(
         };
         if next.failure.is_none() {
             next.you = Some(fetch_you(now));
+            let previous = match &last.history {
+                Some(Answer::Answered(h)) => Some(h),
+                _ => None,
+            };
+            next.history = Some(history(&next, previous));
             last = next.clone();
             last.samples.clear();
         }
@@ -1192,7 +1204,9 @@ mod tests {
     const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
 
     fn hostile_snapshot() -> Snapshot {
-        let text = include_str!("../../tests/fixtures/needs-you.json");
+        // The debrief's world: needs-you, with notices and events, which the inbox and
+        // the debrief show.
+        let text = include_str!("../../tests/fixtures/since-you-left.json");
         let mut s: Value = serde_json::from_str(text).unwrap();
         for t in s["tasks"].as_array_mut().unwrap() {
             t["title"] = Value::from(HOSTILE);
@@ -1218,6 +1232,16 @@ mod tests {
         s["metrics"] = Value::from(format!(
             "{metrics}\nmuster_memory_working_set_bytes{{process=\"{label}\"}} 5\nmuster_notices_total{{kind=\"{label}\"}} 2\n"
         ));
+        for n in s["you"]["inbox"]["answered"]["notices"]
+            .as_array_mut()
+            .unwrap()
+        {
+            n["summary"] = Value::from(HOSTILE);
+            if let Some(h) = n.get_mut("health").and_then(Value::as_object_mut) {
+                h.insert("detail".to_owned(), Value::from(HOSTILE));
+                h.insert("check".to_owned(), Value::from(HOSTILE));
+            }
+        }
         s["failure"] = Value::from(HOSTILE);
         serde_json::from_value(s).unwrap()
     }
@@ -1252,7 +1276,15 @@ mod tests {
         let s = hostile_snapshot();
         for now in [s.taken_at, s.taken_at + jiff::SignedDuration::from_mins(5)] {
             let model = Model::new(&s, now, TimeZone::UTC);
-            for screen in [Screen::Overview, Screen::Health, Screen::Narrow] {
+            for screen in [
+                Screen::Overview,
+                Screen::Health,
+                Screen::Narrow,
+                Screen::Inbox,
+                Screen::InboxText,
+                Screen::Debrief,
+                Screen::DebriefText,
+            ] {
                 for (cols, rows, pixels) in [
                     (200, 60, Pixels::Drawn),
                     (120, 50, Pixels::TextOnly),
@@ -1296,7 +1328,9 @@ mod tests {
 
     #[test]
     fn hostile_markdown_in_an_opened_task_is_set_as_text_only() {
-        let text = include_str!("../../tests/fixtures/needs-you.json");
+        // The debrief's world: needs-you, with notices and events, which the inbox and
+        // the debrief show.
+        let text = include_str!("../../tests/fixtures/since-you-left.json");
         let mut s: Value = serde_json::from_str(text).unwrap();
         for d in s["details"].as_array_mut().unwrap() {
             d["task"]["body"] = Value::from(HOSTILE_MD);
@@ -1557,6 +1591,35 @@ mod tests {
         assert_eq!(
             view.input(super::Input::Interrupt).expect("handled"),
             Step::Quit
+        );
+    }
+
+    #[test]
+    fn four_and_six_show_the_inbox_and_the_debrief_and_t_their_text_forms() {
+        let mut view = still(None, None);
+        for (key, screen, text) in [
+            ('4', Screen::Inbox, Screen::InboxText),
+            ('6', Screen::Debrief, Screen::DebriefText),
+        ] {
+            assert_eq!(view.key(key), Step::Redraw);
+            assert_eq!(view.screen, screen);
+            assert_eq!(view.screen.text_form(), text);
+            assert_eq!(text.view(), screen, "the tab stays underlined");
+            assert_eq!(text.address(), screen.address());
+            // Escape returns to the overview.
+            assert_eq!(
+                view.input(super::Input::Escape).expect("handled"),
+                Step::Redraw
+            );
+            assert_eq!(view.screen, Screen::Overview);
+        }
+        // The views still to come say so, and change nothing.
+        assert_eq!(view.key('2'), Step::Redraw);
+        assert_eq!(view.screen, Screen::Overview);
+        assert!(
+            view.note
+                .as_ref()
+                .is_some_and(|(n, _)| n.contains("1, 4, 5 and 6"))
         );
     }
 
@@ -1851,7 +1914,13 @@ mod tests {
                             at: now,
                             push: crate::snapshot::Answer::TooOld,
                             inbox: crate::snapshot::Answer::TooOld,
+                            last_read: None,
                         }
+                    },
+                    |snapshot, _| {
+                        // The history is read after you, with each good read.
+                        assert!(snapshot.you.is_some());
+                        crate::snapshot::Answer::TooOld
                     },
                     // Long enough that only an ask reads again within the test.
                     Duration::from_secs(600),

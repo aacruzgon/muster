@@ -91,6 +91,10 @@ pub enum ScreenArg {
     Health,
     /// The overview's narrow text form (11).
     Narrow,
+    /// The inbox and the attention model (07); its text form below 100 columns.
+    Inbox,
+    /// The debrief, since you left (03); its text form below 100 columns.
+    Debrief,
 }
 
 /// A theme by name.
