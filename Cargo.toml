@@ -135,3 +135,10 @@ use_self = "warn"
 # longer fires is reported.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+
+# Debug info for the workspace's crates only; `test` inherits this. On the Mac, kache makes a dSYM
+# bundle for each binary it caches, and with SurrealDB's debug info a test binary's was about
+# 400 MB, nearly half of `target/` (#460). Without the dependencies' debug info, their frames in a
+# backtrace have no file and line.
+[profile.dev.package."*"]
+debug = false
