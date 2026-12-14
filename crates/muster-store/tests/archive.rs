@@ -546,8 +546,8 @@ fn the_archive_reads_only_the_oldest_events_that_fit_the_reply() {
         let received = proxy.bytes_from_server() - received;
         assert!(received < 12 << 20, "received {received} bytes");
         assert!(page.has_more);
-        assert!(!page.events.is_empty());
         let count = page.events.len();
+        assert_eq!(count, 4, "four events fit the 8 MiB page budget");
         for (n, event) in page.events.iter().enumerate() {
             assert_eq!(event.id.as_str(), format!("e{n}"));
             for snapshot in [&event.before, &event.after] {
