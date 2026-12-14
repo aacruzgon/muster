@@ -185,13 +185,12 @@ fn write_out(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 const fn screen(arg: ScreenArg) -> Screen {
     match arg {
-        ScreenArg::Overview => Screen::Overview,
+        // A detail screen is drawn over the overview's tab row.
+        ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent => Screen::Overview,
         ScreenArg::Health => Screen::Health,
         ScreenArg::Narrow => Screen::Narrow,
         ScreenArg::Inbox => Screen::Inbox,
         ScreenArg::Debrief => Screen::Debrief,
-        // A detail screen is drawn over the overview's tab row.
-        ScreenArg::Task | ScreenArg::Agent => Screen::Overview,
     }
 }
 

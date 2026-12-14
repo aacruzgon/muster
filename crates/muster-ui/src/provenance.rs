@@ -250,7 +250,7 @@ impl Provenance {
         let display = m.display_of(&task);
         let closed_at = closed_at(&task, &events);
         let pr = pr_of(&task, &notes, closed_at);
-        let (claims, lapses) = claims(&task, &events);
+        let (claims, gaps) = claims(&task, &events);
         let holders: Vec<&AgentId> = claims.iter().map(|c| &c.agent).collect();
         let audit = pr.and_then(|(n, _)| audit_of(m, n, &notes, &holders, closed_at));
         let done = task.outcome == Some(Growing::Known(Outcome::Done));
@@ -273,9 +273,9 @@ impl Provenance {
             .iter()
             .map(|c| c.to.unwrap_or(end).duration_since(c.from))
             .sum();
-        let lapsed = lapses.iter().map(|(a, b)| b.duration_since(*a)).sum();
+        let lapsed = gaps.iter().map(|(a, b)| b.duration_since(*a)).sum();
         let steps = steps(m, &task, &events, &notes, pr, audit.as_ref(), &links);
-        let lane = lane(&task, &events, &claims, &lapses, closed_at, m.now);
+        let lane = lane(&task, &events, &claims, &gaps, closed_at, m.now);
         let criteria = task
             .acceptance
             .iter()

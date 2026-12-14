@@ -465,17 +465,17 @@ fn heartbeat(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: 
     y + 6
 }
 
-/// One bullet of supervision: a label on two rows, the bar, and its words under it.
+/// One bullet of supervision in `area` (two rows): a label on two rows, the bar, and
+/// its words under it.
 fn bullet(
     c: &mut Canvas,
-    x: u16,
-    y: u16,
-    w: u16,
+    area: Rect,
     label: [&str; 2],
     since: SignedDuration,
     tolerance: Option<SignedDuration>,
     words: &str,
 ) {
+    let (x, y, w) = (area.x, area.y, area.width);
     let lw = 16;
     c.text(x, y, label[0], Pen::new(Ink::Fg2));
     c.text(x, y + 1, label[1], Pen::new(Ink::Fg2));
@@ -527,9 +527,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
     let tolerance = t.tolerance.map(|(d, _)| d);
     bullet(
         c,
-        x,
-        y + 1,
-        w,
+        Rect::new(x, y + 1, w, 2),
         ["since you", "touched it"],
         t.since_human,
         tolerance,
@@ -542,9 +540,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
     };
     bullet(
         c,
-        x,
-        y + 3,
-        w,
+        Rect::new(x, y + 3, w, 2),
         ["since the", "orchestrator"],
         t.since_orchestrator,
         None,

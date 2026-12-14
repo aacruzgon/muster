@@ -278,7 +278,7 @@ fn plan(notes: &[NoteView], agent: &AgentId) -> Option<Plan> {
         .filter(|n| n.author == *agent)
         .find_map(|n| {
             let steps: Vec<(String, bool)> = n.body.lines().filter_map(task_item).collect();
-            (!steps.is_empty()).then(|| Plan {
+            (!steps.is_empty()).then_some(Plan {
                 at: n.created_at,
                 steps,
             })
@@ -292,15 +292,13 @@ fn task_item(line: &str) -> Option<(String, bool)> {
         .strip_prefix("- ")
         .or_else(|| rest.strip_prefix("* "))
         .or_else(|| rest.strip_prefix("+ "))?;
-    let (done, text) = if let Some(t) = rest.strip_prefix("[ ]") {
-        (false, t)
-    } else if let Some(t) = rest
-        .strip_prefix("[x]")
-        .or_else(|| rest.strip_prefix("[X]"))
-    {
-        (true, t)
-    } else {
-        return None;
+    let (done, text) = match rest.strip_prefix("[ ]") {
+        Some(t) => (false, t),
+        None => (
+            true,
+            rest.strip_prefix("[x]")
+                .or_else(|| rest.strip_prefix("[X]"))?,
+        ),
     };
     let text = markdown::flat(text.trim());
     (!text.is_empty()).then_some((text, done))

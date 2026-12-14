@@ -145,7 +145,7 @@ pub fn role_of(snapshot: &Snapshot, agent: &AgentId) -> Role {
                 .iter()
                 .filter(|t| holder(t) == Some(agent))
                 .max_by_key(|t| t.updated_at)
-                .map_or(Role::Worker, |t| role(t))
+                .map_or(Role::Worker, role)
         },
         |t| role(t),
     )

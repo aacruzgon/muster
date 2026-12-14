@@ -219,7 +219,7 @@ struct View {
     /// how far its text form is scrolled; Escape closes the top one.
     details: Vec<(Focus, u16)>,
     /// Asks the focus reader to read what a detail screen shows in full.
-    focus_ask: Option<mpsc::Sender<(Focus, Vec<(TaskId, muster_core::Revision)>)>>,
+    focus_ask: Option<mpsc::Sender<FocusAsk>>,
     /// What the focus reader read.
     focus_read: Option<Receiver<Dossiers>>,
     /// The first strip the agents' list shows, kept while the screen is elsewhere.
@@ -335,25 +335,7 @@ impl View {
             None => (Medium::TempFile, "default"),
         };
         let now = Timestamp::now();
-        let (snapshot, fresh, read_now, focus_ask, focus_read) = match source {
-            Source::File(s) => (*s, None, None, None, None),
-            Source::Server {
-                client,
-                you,
-                every,
-                focus,
-            } => {
-                let (rx, ask_tx) = spawn_reads(*client, *you, every);
-                let (focus_tx, focus_rx) = spawn_focus(*focus);
-                (
-                    Snapshot::empty(now),
-                    Some(rx),
-                    Some(ask_tx),
-                    Some(focus_tx),
-                    Some(focus_rx),
-                )
-            }
-        };
+        let r = readers(source, now);
         let mut view = Self {
             screen: options.screen,
             text_form: false,
@@ -366,9 +348,9 @@ impl View {
                 asked: Instant::now(),
             },
             tz: options.tz,
-            snapshot,
-            fresh,
-            read_now,
+            snapshot: r.snapshot,
+            fresh: r.fresh,
+            read_now: r.read_now,
             size,
             resizing: None,
             shown: None,
@@ -377,8 +359,8 @@ impl View {
             pixel_mouse,
             opened: None,
             details: Vec::new(),
-            focus_ask,
-            focus_read,
+            focus_ask: r.focus_ask,
+            focus_read: r.focus_read,
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -954,6 +936,10 @@ impl View {
 
     /// The escapes of the next frame, and what the trace says of it; the frame is
     /// then the one shown.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one frame, from what is on top to the escapes, in the order it is drawn"
+    )]
     fn compose(&mut self) -> anyhow::Result<Composed> {
         let size = self.size;
         let cell = self.cell();
@@ -1273,17 +1259,54 @@ fn spawn_reads(
     (rx, ask_tx)
 }
 
+/// What the focus reader is asked: a detail screen, and its tasks at their revisions.
+type FocusAsk = (Focus, Vec<(TaskId, muster_core::Revision)>);
+
+/// Where the view's answers come from, once started.
+struct Readers {
+    snapshot: Snapshot,
+    fresh: Option<Receiver<Snapshot>>,
+    read_now: Option<mpsc::Sender<()>>,
+    focus_ask: Option<mpsc::Sender<FocusAsk>>,
+    focus_read: Option<Receiver<Dossiers>>,
+}
+
+/// Starts the readers of `source`: none for a file, which is the snapshot; for a server,
+/// the poll and the focus reader, each on its own thread.
+fn readers(source: Source, now: Timestamp) -> Readers {
+    match source {
+        Source::File(s) => Readers {
+            snapshot: *s,
+            fresh: None,
+            read_now: None,
+            focus_ask: None,
+            focus_read: None,
+        },
+        Source::Server {
+            client,
+            you,
+            every,
+            focus,
+        } => {
+            let (rx, ask_tx) = spawn_reads(*client, *you, every);
+            let (focus_tx, focus_rx) = spawn_focus(*focus);
+            Readers {
+                snapshot: Snapshot::empty(now),
+                fresh: Some(rx),
+                read_now: Some(ask_tx),
+                focus_ask: Some(focus_tx),
+                focus_read: Some(focus_rx),
+            }
+        }
+    }
+}
+
 /// Starts the focus reader on its own thread: it reads, as the viewer, what a detail
 /// screen asks for in full (every note and event of each task), keeping each task whose
 /// revision hasn't moved since its last read ([`crate::focus::read`]). It reads only
 /// when asked, the newest ask first, so a closed detail screen costs nothing.
-fn spawn_focus(
-    client: Client,
-) -> (
-    mpsc::Sender<(Focus, Vec<(TaskId, muster_core::Revision)>)>,
-    Receiver<Dossiers>,
-) {
-    let (ask_tx, ask_rx) = mpsc::channel::<(Focus, Vec<(TaskId, muster_core::Revision)>)>();
+fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
+    let (ask_tx, ask_rx) = mpsc::channel::<FocusAsk>();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut kept: Option<Dossiers> = None;
@@ -2260,12 +2283,12 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(view.back(), Step::Redraw);
         }
-        assert!(view.details.is_empty());
+        assert_eq!(view.details, []);
         assert_eq!(view.screen, Screen::Health);
         // A view's key closes every detail.
         view.open(r4);
         assert_eq!(view.key('1'), Step::Redraw);
-        assert!(view.details.is_empty());
+        assert_eq!(view.details, []);
     }
 
     #[test]

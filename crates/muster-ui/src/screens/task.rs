@@ -320,27 +320,24 @@ fn report(
     };
     section(c, x, y, w, "REPORT", &[(&by, Pen::new(Ink::Fg3))]);
     let mut row = y + 1;
-    match t
+    if let Some(text) = t
         .report
         .as_deref()
         .map(markdown::flat)
         .filter(|r| !r.is_empty())
     {
-        Some(text) => {
-            let most = usize::from(bottom.saturating_sub(row).min(4));
-            for (i, line) in markdown::wrap_plain(&text, w.saturating_sub(1), most)
-                .into_iter()
-                .enumerate()
-            {
-                let lead = if i == 0 { "“" } else { " " };
-                c.text_in(x, row, &format!("{lead}{line}"), w, Pen::new(Ink::Fg));
-                row += 1;
-            }
-        }
-        None => {
-            c.text_in(x, row, "no report yet", w, Pen::new(Ink::Fg3));
+        let most = usize::from(bottom.saturating_sub(row).min(4));
+        for (i, line) in markdown::wrap_plain(&text, w.saturating_sub(1), most)
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if i == 0 { "“" } else { " " };
+            c.text_in(x, row, &format!("{lead}{line}"), w, Pen::new(Ink::Fg));
             row += 1;
         }
+    } else {
+        c.text_in(x, row, "no report yet", w, Pen::new(Ink::Fg3));
+        row += 1;
     }
     row
 }
@@ -359,14 +356,10 @@ fn notes(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
             ("· newest first", Pen::new(Ink::Fg3)),
         ],
     );
-    let mut row = y + 1;
     if p.notes.is_empty() {
-        c.text_in(x, row, "none read", w, Pen::new(Ink::Fg3));
+        c.text_in(x, y + 1, "none read", w, Pen::new(Ink::Fg3));
     }
-    for note in p.notes.iter().rev() {
-        if row >= bottom {
-            break;
-        }
+    for (note, row) in p.notes.iter().rev().zip(y + 1..bottom) {
         let at = c.text(x, row, &m.clock(note.created_at), Pen::new(Ink::Fg3));
         let kind = note.kind.to_string();
         let ink = if kind == "question" {
@@ -382,7 +375,6 @@ fn notes(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
             (x + w).saturating_sub(at + 1),
             Pen::new(Ink::Fg),
         );
-        row += 1;
     }
 }
 
