@@ -8,8 +8,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 use muster_api::{
-    CreateTaskBody, EditTaskBody, HistoryView, LinkView, ListParams, NoteView, ReadyParams,
-    SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail, TaskList, TaskView,
+    CreateTaskBody, EditTaskBody, Graph, GraphParams, GraphTask, HistoryView, LinkView, ListParams,
+    NoteView, ReadyParams, SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail,
+    TaskList, TaskView,
 };
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
@@ -398,6 +399,42 @@ pub(super) async fn show<S: Store + 'static>(
         events,
         notes_next: detail.notes_next.map(|at| at.to_string()),
         events_next: detail.events_next.map(|at| at.to_string()),
+    })
+}
+
+/// The hops of a graph whose request names none.
+const GRAPH_DEPTH: NonZeroU32 = NonZeroU32::new(3).unwrap();
+
+/// `GET /v1/tasks/{id}/graph`: what blocks a task and what it blocks, bounded.
+pub(super) async fn graph<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+    _: Seen,
+    TaskPath(root): TaskPath,
+    mut query: Query,
+) -> ApiResult<Response> {
+    let params = GraphParams {
+        depth: query.count("depth")?,
+    };
+    query.finish()?;
+    let depth = params.depth.unwrap_or(GRAPH_DEPTH);
+    let graph = state.store().graph(&root, depth).await?;
+    let tasks = graph
+        .tasks
+        .into_iter()
+        .map(|t| GraphTask {
+            id: t.id,
+            title: t.title,
+            kind: t.kind.into(),
+            status: t.status.into(),
+            claimed_by: t.claimed_by,
+            blocked_on: t.blocked_on.map(Into::into),
+        })
+        .collect();
+    json(&Graph {
+        root,
+        tasks,
+        links: graph.links.iter().map(LinkView::from).collect(),
+        truncated: graph.truncated,
     })
 }
 
