@@ -7,6 +7,7 @@ mod claim;
 mod commit;
 mod export;
 mod feed;
+mod graph;
 mod index_text;
 mod lifecycle;
 mod machine;
@@ -24,6 +25,7 @@ mod write;
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 
+pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, Password, RetryPolicy,
     SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
@@ -587,7 +589,8 @@ pub struct ExportSnapshot {
 }
 
 /// One page of an export ([`Store::export`]): at most the page size asked for of one kind of
-/// record, except [`ExportPage::Projects`], which holds every project.
+/// record, except [`ExportPage::Projects`], which holds every project. A page of tasks or of
+/// notes is cut by its text as well ([`within_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportPage {
     /// Every project, in key order. Always the first page, sent even when there are none.
@@ -1230,6 +1233,16 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         depth: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<Link>>> + Send;
+    /// What blocks a task and what it blocks, in one snapshot: follow only `blocks` and
+    /// `parent_of`, breadth first, for `depth` hops, up from the task (the links that arrive)
+    /// and down from it (the links that leave), never turning round ([`GraphWalk`]). Each
+    /// hop's links are taken by kind, from and to until the next would exceed 512 tasks
+    /// (root included) or 2048 links. An unknown root is [`Missing::Task`].
+    fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<DependencyGraph>> + Send;
     /// A task's notes, in commit order: each note has its `note_added` event's place in
     /// the task's history (`task_rev`, `task_seq`), and notes are read
     /// `ORDER BY task_rev, task_seq, id`, so the order holds when the clock stands still or
@@ -1259,8 +1272,13 @@ pub trait Store: Send + Sync {
     /// database. A record that doesn't decode or breaks a core invariant fails the export,
     /// as for [`Store::tasks`] and [`Store::projects`]: its error is the last page.
     ///
+    /// A page of tasks or notes also ends with the record that takes its text
+    /// ([`Task::text_len`], [`Note::text_len`]) to `bytes` or past it ([`within_bytes`]), so
+    /// large records don't make large pages (GitHub #444). The SurrealDB store reads the
+    /// records' sizes first, then only the next page's records whole.
+    ///
     /// Called from within a Tokio runtime: a store may read on a task of its own.
-    fn export(&self, page: NonZeroU32) -> ExportPages;
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages;
     /// The archive's selection (roadmap B3; docs/backup-and-recovery.md, "Event
     /// retention"): at most `limit` of the oldest events older than
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,

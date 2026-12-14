@@ -100,6 +100,13 @@ cases! {
         r.run_with(&["--json", "note", "uwb-1", "--kind", "finding"], "It drops frames.", &[]);
         r.run(&["--json", "show", "uwb-1", "--notes", "--events"])
     }
+    graph: "graph", "graph", 0, |r| {
+        two_tasks(r);
+        r.create("uwb", "Ship the release");
+        r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+        r.json(&["link", "uwb-2", "blocks", "uwb-3"]);
+        r.run(&["--json", "graph", "uwb-2", "--depth", "1"])
+    }
     list: "list", "list", 0, |r| {
         two_tasks(r);
         r.run(&["--json", "--project", "uwb", "list", "--status", "open"])
@@ -246,9 +253,9 @@ cases! {
         let response = serde_json::json!({
             "api_version": 1,
             "schema_version": 2,
-            "server_version": "0.1.0",
+            "server_version": "0.2.0",
             "surrealdb_version": "4.0.1",
-            "min_cli_version": "0.1.0",
+            "min_cli_version": "0.2.0",
             "now": jiff::Timestamp::now(),
             "checks": [
                 {

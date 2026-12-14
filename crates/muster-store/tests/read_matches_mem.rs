@@ -484,6 +484,15 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 "{}",
                 t.id
             );
+            for depth in [1, 2, 3, u32::MAX] {
+                let d = NonZeroU32::new(depth).unwrap();
+                assert_eq!(
+                    store.graph(&t.id, d).await.unwrap(),
+                    mem.store.graph(&t.id, d).await.unwrap(),
+                    "{} graph, depth {depth}",
+                    t.id
+                );
+            }
             assert_eq!(
                 store.links(&t.id, NonZeroU32::MIN).await.unwrap(),
                 mem.store.links(&t.id, NonZeroU32::MIN).await.unwrap(),

@@ -15,7 +15,7 @@ mod runtime;
 mod s6;
 
 use core::fmt::Write as _;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1208,7 +1208,7 @@ async fn index_of(store: &SurrealStore, dir: &std::path::Path) -> muster_search:
         let mut after = None;
         loop {
             let page = store
-                .index_texts(&project.key, after, core::num::NonZeroU64::new(64).unwrap())
+                .index_texts(&project.key, after, NonZeroU64::new(64).unwrap())
                 .await
                 .unwrap();
             let Some(last) = page.last() else {

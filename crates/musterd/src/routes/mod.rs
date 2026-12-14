@@ -62,7 +62,7 @@ pub(super) use support::validate_query;
 mod tests;
 
 pub(crate) use machines::Reports;
-pub(crate) use tasks::SearchGate;
+pub(crate) use tasks::{PageGate, SearchGate};
 
 /// The operations of `OPERATIONS` that another task serves, merged beside these routes by
 /// `lib.rs`: `GET /v1/doctor` is O2's (`doctor::router`) and `GET /v1/stream` is R4's
@@ -87,7 +87,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "listTasks" => bind(op.method, tasks::list::<S>),
         "searchTasks" => bind(op.method, tasks::search::<S>),
         "showTask" => bind(op.method, tasks::show::<S>),
-        "graphTask" => bind(op.method, later::graph),
+        "graphTask" => bind(op.method, tasks::graph::<S>),
         "createTask" => bind(op.method, tasks::create::<S>),
         "editTask" => bind(op.method, tasks::edit::<S>),
         "linkTask" => bind(op.method, links::link::<S>),
