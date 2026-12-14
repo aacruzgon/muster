@@ -42,7 +42,8 @@ use serde_json::{Value as Json, json};
 use surrealdb::types::RecordId;
 
 use crate::commit::{
-    Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, state_json, task_record,
+    Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, load_decoded,
+    state_json, task_record,
 };
 use crate::read::BadTask;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
@@ -634,27 +635,40 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
             let key = row["key"].to_string();
-            let loaded = match decode_loaded(without_large_fields(row)) {
-                Ok(loaded) => loaded,
-                Err(BadTask::Invariant(violation)) => {
-                    tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
-                    continue;
-                }
-                Err(BadTask::Decode(bad)) => {
-                    let error: &dyn core::error::Error = &bad;
-                    tracing::error!(%key, error, "a task record doesn't decode; not claimable");
-                    continue;
-                }
+            let Some(loaded) = claimable(&key, decode_loaded(without_large_fields(row))) else {
+                continue;
             };
             if matches!(assess(&loaded.facts(now)), Readiness::Ready(_)) {
-                // The same snapshot, read whole: what the claim writes and hands out.
-                return load(tx, &loaded.task.id).await;
+                // The same snapshot, read whole: what the claim writes and hands out. A record
+                // that breaks an invariant only in a field the candidates leave out (a report
+                // on an open task) is passed over here, as it was when they were read whole.
+                if let Some(whole) = claimable(&key, load_decoded(tx, &loaded.task.id).await?) {
+                    return Ok(whole);
+                }
             }
         }
         if !full {
             return Err(StoreError::NotFound(Missing::ReadyTask).into());
         }
         start += CANDIDATE_PAGE;
+    }
+}
+
+/// A candidate as `decoded`, or `None`, logged, when its record doesn't decode or breaks an
+/// invariant: such a task is never claimable, and passing it over keeps one bad record from
+/// stopping every claim.
+fn claimable(key: &str, decoded: Result<Loaded, BadTask>) -> Option<Loaded> {
+    match decoded {
+        Ok(loaded) => Some(loaded),
+        Err(BadTask::Invariant(violation)) => {
+            tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
+            None
+        }
+        Err(BadTask::Decode(bad)) => {
+            let error: &dyn core::error::Error = &bad;
+            tracing::error!(%key, error, "a task record doesn't decode; not claimable");
+            None
+        }
     }
 }
 

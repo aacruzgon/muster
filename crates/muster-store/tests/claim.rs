@@ -677,6 +677,48 @@ fn a_record_that_breaks_an_invariant_is_invariant_and_passed_over() {
     });
 }
 
+/// A candidate whose record breaks an invariant only in a field the candidate read leaves out
+/// (`open` with a report: the report is omitted with the text) is still passed over by a claim
+/// of the next ready task, in one project and across all of them, which then claims the next
+/// one: the task read whole before the claim breaks the invariant, and one bad record mustn't
+/// stop every claim (GitHub #459's audit).
+#[test]
+fn a_bad_record_in_an_omitted_field_is_passed_over_by_a_claim_of_the_next_ready_task() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let mut top = new_task("broken");
+        top.priority = Priority::URGENT;
+        let bad = create_with(&store, top).await;
+        let good = create(&store, "good").await;
+        server
+            .sql(&format!("UPDATE {} SET report = 'stray';", record(&bad)))
+            .await
+            .unwrap();
+        let before = rev(&server, &bad).await;
+        let e = claim_err(&store, A, t0(), by_id(&bad, 60)).await;
+        assert!(
+            matches!(
+                e,
+                StoreError::Invariant(muster_core::InvariantViolation::StatusAndOutcome)
+            ),
+            "{e:?}"
+        );
+        for project in [Some(uwb()), None] {
+            let g = fresh(
+                store
+                    .claim(&at(A, t0()), next_ready(project, &[]), &granted)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(g.task, good);
+            release(&store, A, t0(), &good, &g.token).await.unwrap();
+        }
+        assert_eq!(rev(&server, &bad).await, before, "the bad task untouched");
+    });
+}
+
 #[test]
 fn a_claim_refuses_what_isnt_ready_and_a_task_that_doesnt_exist() {
     run(|| async {
