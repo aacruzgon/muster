@@ -5,13 +5,13 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use muster::client::Client;
 use muster::config::{Environment, Settings};
-use muster_ui::snapshot::Snapshot;
+use muster_ui::snapshot::{Answer, History, Snapshot};
 use serde_json::{Value, json};
 
 /// Every page of a task's notes is in the snapshot (GitHub #443): the UI reads a task through
@@ -119,12 +119,15 @@ struct BusyServer {
     left: Arc<AtomicUsize>,
     /// How many it has given.
     answered: Arc<AtomicUsize>,
+    /// Its tasks, to change between polls.
+    tasks: Arc<Mutex<Vec<Value>>>,
 }
 
 impl BusyServer {
     fn start(matching: &'static str, times: usize) -> Self {
         let fixture: Value = serde_json::from_str(include_str!("fixtures/needs-you.json")).unwrap();
-        let tasks = two_tasks(&fixture);
+        let tasks = Arc::new(Mutex::new(two_tasks(&fixture)));
+        let listed = Arc::clone(&tasks);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         let left = Arc::new(AtomicUsize::new(times));
@@ -132,7 +135,8 @@ impl BusyServer {
         let (shared, counted) = (Arc::clone(&left), Arc::clone(&answered));
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (fixture, tasks) = (fixture.clone(), tasks.clone());
+                let tasks = listed.lock().expect("the tasks").clone();
+                let fixture = fixture.clone();
                 let (left, answered) = (Arc::clone(&shared), Arc::clone(&counted));
                 thread::spawn(move || {
                     let _ = respond(stream, |first| {
@@ -157,7 +161,19 @@ impl BusyServer {
             dir,
             left,
             answered,
+            tasks,
         }
+    }
+
+    /// A client of it, as the live view has.
+    fn client(&self) -> Client {
+        let env = Environment {
+            xdg_config_home: Some(self.dir.path().to_owned()),
+            ..Environment::default()
+        };
+        let settings = Settings::load(&env).expect("the stub's settings");
+        let agent = "mac:muster-ui".parse().expect("an agent");
+        Client::new(settings.server, settings.token, agent, None)
     }
 
     /// What `muster-ui snapshot` reads from it.
@@ -178,13 +194,7 @@ impl BusyServer {
 #[test]
 fn a_busy_task_keeps_what_the_last_poll_read_of_it() {
     let server = BusyServer::start("/tasks/uwb-1?notes", 0);
-    let env = Environment {
-        xdg_config_home: Some(server.dir.path().to_owned()),
-        ..Environment::default()
-    };
-    let settings = Settings::load(&env).expect("the stub's settings");
-    let agent = "mac:muster-ui".parse().expect("an agent");
-    let client = Client::new(settings.server, settings.token, agent, None);
+    let client = server.client();
     let now = jiff::Timestamp::now();
     let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
     assert_eq!(first.details.len(), 2);
@@ -196,6 +206,54 @@ fn a_busy_task_keeps_what_the_last_poll_read_of_it() {
         3,
         "uwb-2 isn't asked"
     );
+}
+
+/// What a busy poll keeps is the last one's read, beside each task as listed now, and says
+/// when it was read, however many busy polls followed; a good poll forgets that.
+#[test]
+fn what_a_busy_poll_keeps_says_when_it_was_read() {
+    let server = BusyServer::start("/tasks/uwb-", 0);
+    let client = server.client();
+    let now = jiff::Timestamp::now();
+    let later = |s| now + jiff::SignedDuration::from_secs(s);
+    let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
+    let Answer::Answered(read) = History::answer(&client, &first, None) else {
+        panic!("a history");
+    };
+    for task in server.tasks.lock().expect("the tasks").iter_mut() {
+        task["title"] = json!("renamed since");
+        task["rev"] = json!(task["rev"].as_u64().expect("a revision") + 1);
+    }
+    server.left.store(usize::MAX, Ordering::SeqCst);
+
+    let second = Snapshot::fetch(&client, later(5), &first).expect("a snapshot");
+    let third = Snapshot::fetch(&client, later(10), &second).expect("a snapshot");
+    assert_eq!(third.details.len(), 2);
+    for detail in &third.details {
+        assert_eq!(detail.task.title.as_str(), "renamed since");
+        assert_eq!(detail.notes, first.details[0].notes);
+    }
+    let ages: Vec<_> = third.busy_notes.values().copied().collect();
+    assert_eq!(ages, [Some(now), Some(now)]);
+
+    let Answer::Answered(kept) = History::answer(&client, &second, Some(&read)) else {
+        panic!("a history");
+    };
+    let Answer::Answered(kept) = History::answer(&client, &third, Some(&kept)) else {
+        panic!("a history");
+    };
+    assert_eq!(kept.not_read, 0, "what is held isn't counted as not read");
+    let held: Vec<_> = kept.tasks.iter().map(|t| (t.rev, t.as_of)).collect();
+    let before: Vec<_> = read.tasks.iter().map(|t| (t.rev, Some(now))).collect();
+    assert_eq!(held, before);
+
+    server.left.store(0, Ordering::SeqCst);
+    let fourth = Snapshot::fetch(&client, later(15), &third).expect("a snapshot");
+    assert!(fourth.busy_notes.is_empty());
+    let Answer::Answered(fresh) = History::answer(&client, &fourth, Some(&kept)) else {
+        panic!("a history");
+    };
+    assert!(fresh.tasks.iter().all(|t| t.as_of.is_none()), "{fresh:?}");
 }
 
 /// The CLI's configuration under `dir`, for `server`.

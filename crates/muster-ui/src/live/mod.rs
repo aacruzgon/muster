@@ -1993,6 +1993,7 @@ mod tests {
             since: jiff::Timestamp::UNIX_EPOCH,
             tasks: Vec::new(),
             not_read: 7,
+            read_at: None,
         };
         let given: Arc<Mutex<Vec<Option<History>>>> = Arc::default();
         let (tx, rx) = mpsc::channel();

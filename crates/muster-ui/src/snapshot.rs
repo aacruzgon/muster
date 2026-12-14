@@ -98,6 +98,9 @@ pub struct History {
     /// How many more tasks changed since then than were read.
     #[serde(default)]
     pub not_read: usize,
+    /// When this was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<Timestamp>,
 }
 
 /// One task's events, as of one revision.
@@ -110,6 +113,9 @@ pub struct TaskEvents {
     pub rev: Revision,
     /// Its events, oldest first.
     pub events: Vec<HistoryView>,
+    /// When they were read, only when they are behind the task: its read stayed busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<Timestamp>,
 }
 
 /// The most tasks the debrief reads the events of: one request each, the first time, so
@@ -186,8 +192,9 @@ impl History {
     /// holds is taken from it, not read again. GET requests only.
     ///
     /// A read that stays busy keeps what the others read (GitHub #495): no more tasks are
-    /// asked for, and each one left has the events `previous` holds, to be read again by the
-    /// next poll, or is counted in [`History::not_read`].
+    /// asked for, and each one left has the events `previous` holds, marked with when they
+    /// were read ([`TaskEvents::as_of`]) and read again by the next poll, or is counted in
+    /// [`History::not_read`].
     ///
     /// # Errors
     /// The first read that fails other than busy, and a busy one that leaves no task's
@@ -216,6 +223,7 @@ impl History {
                             task: t.id.clone(),
                             rev: t.rev,
                             events: detail.events.unwrap_or_default(),
+                            as_of: None,
                         });
                         continue;
                     }
@@ -225,7 +233,10 @@ impl History {
             }
             // Its older revision stays with it, so the next poll reads it again.
             match held {
-                Some(held) => out.push(held.clone()),
+                Some(held) => out.push(TaskEvents {
+                    as_of: held.as_of.or(previous.and_then(|p| p.read_at)),
+                    ..held.clone()
+                }),
                 None => not_read += 1,
             }
         }
@@ -235,6 +246,7 @@ impl History {
                 since,
                 tasks: out,
                 not_read,
+                read_at: None,
             }),
         }
     }
@@ -253,7 +265,11 @@ impl History {
     /// failure is kept as the answer, not raised.
     pub fn answer(client: &Client, snapshot: &Snapshot, previous: Option<&Self>) -> Answer<Self> {
         let since = Self::since(snapshot.you.as_ref(), snapshot.taken_at);
-        Answer::of(Self::fetch(client, &snapshot.tasks, since, previous))
+        let read = Self::fetch(client, &snapshot.tasks, since, previous);
+        Answer::of(read.map(|history| Self {
+            read_at: Some(snapshot.taken_at),
+            ..history
+        }))
     }
 }
 
