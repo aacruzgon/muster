@@ -394,15 +394,23 @@ const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 /// then wait for the next sweep; the pushes still owed are in the detail.
 fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u64) -> CheckResult {
     let (level, detail) = match result {
-        Ok(Ok(mut backlog)) if unread > 0 => (
-            CheckLevel::Warn,
-            format!(
-                "the owed pushes couldn't be read ({unread} failed reads); \
-                 {} owed wait for the next sweep; {}",
-                pushes(backlog.pending),
-                given_up_detail(&mut backlog)
-            ),
-        ),
+        Ok(Ok(mut backlog)) if unread > 0 => {
+            let reads = if unread == 1 { "read" } else { "reads" };
+            let wait = if backlog.pending == 1 {
+                "waits"
+            } else {
+                "wait"
+            };
+            (
+                CheckLevel::Warn,
+                format!(
+                    "the owed pushes couldn't be read ({unread} failed {reads}); \
+                     {} owed {wait} for the next sweep; {}",
+                    pushes(backlog.pending),
+                    given_up_detail(&mut backlog)
+                ),
+            )
+        }
         Ok(Ok(backlog)) if backlog.gave_up.is_empty() => (
             CheckLevel::Ok,
             format!(

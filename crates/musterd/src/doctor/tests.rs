@@ -709,6 +709,21 @@ fn pending_pushes_sum_only_the_recipients_beyond_the_first_three() {
     );
 }
 
+#[test]
+fn pending_pushes_use_the_singular_for_one_failed_read_and_one_owed_push() {
+    let backlog = muster_store::PushBacklog {
+        pending: 1,
+        gave_up: vec![],
+    };
+    let result = pending_pushes_check(Ok(Ok(backlog)), 1);
+    assert_eq!(result.level, CheckLevel::Warn);
+    assert_eq!(
+        result.detail,
+        "the owed pushes couldn't be read (1 failed read); 1 push owed waits for the next \
+         sweep; 0 pushes given up in the last 24 h"
+    );
+}
+
 fn hour_of(counts: Counts) -> Hour {
     Hour {
         counts,
