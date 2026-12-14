@@ -56,14 +56,8 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 2] = [
-    (
-        "importTasks",
-        503,
-        "stub in routes/later.rs (roadmap Phase 4)",
-    ),
-    ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
-];
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 1] =
+    [("listEvents", 503, "stub in routes/later.rs (roadmap R4)")];
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in
 /// `components.responses.Problem` and `docs/cli-and-api.md`.
@@ -2549,22 +2543,37 @@ async fn exercise_unimplemented_error_paths(
     srv.check("graphTask", graph, StatusCode::OK, Some(rec))
         .await;
 
+    let import = Req::post("/v1/import")
+        .key(srv.fresh_key())
+        .header("content-type", "application/x-ndjson");
+    srv.check(
+        "importTasks",
+        import.clone().no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "importTasks",
+        import.clone().raw(b"{}".to_vec()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "importTasks",
+        import.raw(Vec::new()),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+
     // The remaining stubs still validate authentication and their Problem responses.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 2] = [
-        (
-            "importTasks",
-            Req::post("/v1/import")
-                .key(srv.fresh_key())
-                .header("content-type", "application/x-ndjson")
-                .raw(b"".to_vec()),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "listEvents",
-            Req::get("/v1/events"),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-    ];
+    let unimplemented_reqs: [(&str, Req, StatusCode); 1] = [(
+        "listEvents",
+        Req::get("/v1/events"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )];
     for (op_id, req, current_status) in unimplemented_reqs {
         srv.check(
             op_id,
@@ -3723,9 +3732,7 @@ async fn export_tasks_returns_200_ndjson() {
     assert_eq!(text.lines().count(), 5, "{text}");
 }
 
-// The Phase 4 import task turns this case on when it builds the endpoint.
 #[tokio::test]
-#[ignore = "not built yet (roadmap Phase 4)"]
 async fn import_tasks_returns_200_import_report() {
     let srv = LiveServer::start().await;
     srv.check(

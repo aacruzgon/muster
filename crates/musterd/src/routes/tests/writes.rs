@@ -652,7 +652,7 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
 }
 
 #[tokio::test]
-async fn import_and_events_say_they_are_not_built_rather_than_pretend() {
+async fn events_say_they_are_not_built_rather_than_pretend() {
     let app = App::new();
     // R4 serves the event feed from the notifier's read (ADR 0004).
     let events = app.get("/events?limit=5").await;
@@ -662,10 +662,6 @@ async fn import_and_events_say_they_are_not_built_rather_than_pretend() {
         "{}",
         events.text()
     );
-    let import = app
-        .send(Req::write(Method::Post, "/import", &json!({})).key("\"i1\""))
-        .await;
-    import.expect_problem(ExitCode::Unreachable);
 }
 
 /// Each write that changes a task's text, or may add a note to it, hands the task to the search

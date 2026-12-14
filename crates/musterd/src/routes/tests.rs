@@ -27,6 +27,7 @@ mod alloperations;
 mod compression;
 mod errors;
 mod idempotency;
+mod import;
 mod reads;
 mod validation;
 mod versions;
@@ -71,9 +72,12 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        Self::with_config(config())
+    }
+
+    fn with_config(config: Config) -> Self {
         let clock = MemClock::new(t0());
         let store = Arc::new(MemStore::new(clock.clone()));
-        let config = config();
         let auth = Arc::new(Auth::for_config(
             FixedPeers::new()
                 .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))

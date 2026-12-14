@@ -2154,7 +2154,7 @@ components:
         One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
         with a `record` field naming which. The view is open, as every view is, so a line from
         a newer Muster reads here with the fields this version doesn't know ignored, and a
-        value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+        value of a set that grew kept as [`Growing::Unknown`], which an import can't
         store and must refuse.
     GpuBody:
       type: object
@@ -2315,7 +2315,9 @@ components:
           type:
           - object
           - 'null'
-          description: The changed fields after.
+          description: |-
+            The changed fields after. The reserved key `imported` is true on import events,
+            which issue no notices.
         at:
           type: string
           format: date-time
@@ -2373,6 +2375,11 @@ components:
           type: integer
           description: A count
           minimum: 0
+        skipped_links:
+          type: array
+          items:
+            $ref: '#/components/schemas/LinkView'
+          description: Links left out because a task in another project hasn't been imported yet.
         tasks:
           type: integer
           description: A count

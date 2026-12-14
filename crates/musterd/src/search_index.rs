@@ -2,11 +2,10 @@
 //! in `search_index`, follows the change feed into it, and applies the writes `musterd`'s own
 //! routes hand it, so that a search right after a write sees it.
 //!
-//! **Two ways in, one position.** A route hands each task it wrote to ([`Indexer::changed`])
-//! once the database has committed; [`Indexer::fresh`], which a search calls, waits until
-//! every task handed over before it was called is read again and committed, so the search sees
-//! it (the user's choice of freshness). The change feed is the other way in, and the only one
-//! the index's recorded position comes from: every [`POLL`] the keeper reads the feed through
+//! **Two ways in, one position.** A route hands over the tasks it wrote once the database has
+//! committed. [`Indexer::fresh`] waits until the keeper has read and indexed every task handed
+//! over before the call. The change feed is the other way in, and the only one the index's
+//! recorded position comes from: every [`POLL`] the keeper reads the feed through
 //! the follower the notifier and `/v1/stream` share ([`Follower`], ADR 0004's overlap rule), reads
 //! again each task whose text a commit changed (`created`, `edited`, `note_added`), and
 //! commits with the position the follower has reached, the newest stamp delivered plus one. A
@@ -100,6 +99,8 @@ pub enum IndexState {
 enum Ask {
     /// A route wrote to this task, and the database committed it.
     Changed(TaskId),
+    /// A route committed a batch of tasks in one write.
+    ChangedMany(Vec<TaskId>),
     /// A search wants the index with every write handed over so far.
     Fresh(oneshot::Sender<Result<Arc<SearchIndex>, NotReady>>),
 }
@@ -118,6 +119,7 @@ impl core::fmt::Debug for Ask {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Changed(task) => write!(f, "Changed({task})"),
+            Self::ChangedMany(tasks) => write!(f, "ChangedMany({})", tasks.len()),
             Self::Fresh(_) => f.write_str("Fresh"),
         }
     }
@@ -145,6 +147,13 @@ impl Indexer {
     /// waits; with no keeper running the task is dropped, and the feed brings it.
     pub fn changed(&self, task: &TaskId) {
         let _ = self.asks.send(Ask::Changed(task.clone()));
+    }
+
+    /// Hands the keeper the tasks from one committed write without waiting for indexing.
+    pub(crate) fn changed_many(&self, tasks: Vec<TaskId>) {
+        if !tasks.is_empty() {
+            let _ = self.asks.send(Ask::ChangedMany(tasks));
+        }
     }
 
     /// The index, with every task handed over before this call read again and committed.
@@ -208,8 +217,10 @@ impl Indexer {
         let mut out = Vec::new();
         if let Some(asks) = taken.as_mut() {
             while let Ok(ask) = asks.try_recv() {
-                if let Ask::Changed(task) = ask {
-                    out.push(task);
+                match ask {
+                    Ask::Changed(task) => out.push(task),
+                    Ask::ChangedMany(tasks) => out.extend(tasks),
+                    Ask::Fresh(_) => {}
                 }
             }
         }
@@ -340,7 +351,7 @@ impl<S: Store + 'static> Keeper<S> {
                     Some(Ask::Fresh(reply)) => {
                         let _ = reply.send(Err(NotReady::Building));
                     }
-                    Some(Ask::Changed(_)) => {}
+                    Some(Ask::Changed(_) | Ask::ChangedMany(_)) => {}
                     None => std::future::pending::<()>().await,
                 },
             }
@@ -388,7 +399,7 @@ impl<S: Store + 'static> Keeper<S> {
                         let _ = reply.send(Err(NotReady::Building));
                     }
                     // The feed brings it: the build follows the feed from before it began.
-                    Some(Ask::Changed(_)) => {}
+                    Some(Ask::Changed(_) | Ask::ChangedMany(_)) => {}
                     None => std::future::pending::<()>().await,
                 },
             }
@@ -561,6 +572,7 @@ fn take(
         Ask::Changed(task) => {
             pending.insert(task);
         }
+        Ask::ChangedMany(tasks) => pending.extend(tasks),
         Ask::Fresh(reply) => waiting.push(reply),
     }
 }

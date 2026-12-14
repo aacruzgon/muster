@@ -1772,7 +1772,8 @@ impl SurrealStore {
         Fut: Future<Output = Step<T>>,
     {
         let retries = self.shared.options.retry.retries;
-        self.write_once_retrying(ctx, respond, retries, body).await
+        self.write_once_retrying(ctx, respond, retries, self.deadline(), body)
+            .await
     }
 
     /// [`Self::write_once`] for a claim of the next ready task, which retries a conflict up to
@@ -1788,7 +1789,8 @@ impl SurrealStore {
         Fut: Future<Output = Step<T>>,
     {
         let retries = self.shared.options.retry.next_ready_retries;
-        self.write_once_retrying(ctx, respond, retries, body).await
+        self.write_once_retrying(ctx, respond, retries, self.deadline(), body)
+            .await
     }
 
     /// [`Self::write_once`], retrying a conflict up to `retries` times.
@@ -1797,13 +1799,13 @@ impl SurrealStore {
         ctx: &WriteContext,
         respond: Respond<'_, T>,
         retries: u32,
+        deadline: Deadline,
         mut body: F,
     ) -> StoreResult<Written<T>>
     where
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        let deadline = self.deadline();
         let mut retries = Retries::up_to(self.shared.options.retry, retries);
         loop {
             let session = self.session(deadline).await?;
@@ -1959,6 +1961,26 @@ impl Store for SurrealStore {
 
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
         export::export(self, page, bytes)
+    }
+
+    async fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &crate::ImportFile,
+        respond: Respond<'_, crate::Imported>,
+    ) -> StoreResult<Written<crate::Imported>> {
+        let deadline = Deadline::starting_now(Duration::from_secs(30));
+        let write = self.write_once_retrying(
+            ctx,
+            respond,
+            self.shared.options.retry.retries,
+            deadline,
+            |tx| async move {
+                let result = crate::import::apply(&tx, ctx, file).await;
+                (tx, result)
+            },
+        );
+        crate::telemetry::observe("import", write).await
     }
 
     async fn archivable_events(

@@ -4,6 +4,8 @@ A notice tells an agent that something happened to a task it cares about: its le
 
 Notices are a convenience. The task state is always in the database, and `muster ready` is the source of truth for what can be started.
 
+An [import](procedures.md#export-import-and-restore) sends no notices. Its events remain in the history and on the stream with `after.imported` set to `true`. Later changes to those tasks, including the end of a deferral, notify as usual.
+
 ## Who is told
 
 There are two kinds of recipient, and both are agents (`<machine>:<name>`, [CLI and API](cli-and-api.md#commands)).

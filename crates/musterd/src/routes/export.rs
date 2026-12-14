@@ -50,7 +50,7 @@ enum CutOff {
 }
 
 /// A page's lines, each a compact [`ExportLine`] and `\n`.
-fn lines(page: &ExportPage) -> Result<Bytes, serde_json::Error> {
+pub(crate) fn lines(page: &ExportPage) -> Result<Bytes, serde_json::Error> {
     let mut body = Vec::new();
     let mut push = |line: &ExportLine| -> Result<(), serde_json::Error> {
         serde_json::to_writer(&mut body, line)?;
