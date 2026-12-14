@@ -250,12 +250,12 @@ fn import_refused_after_its_writes_leaves_nothing() {
             store.task(&"b-1".parse().unwrap()).await,
             Err(StoreError::NotFound(_))
         ));
-        assert!(
+        assert_eq!(
             store
                 .events(&"b-1".parse().unwrap())
                 .await
-                .unwrap_or_default()
-                .is_empty()
+                .unwrap_or_default(),
+            []
         );
     });
 }
