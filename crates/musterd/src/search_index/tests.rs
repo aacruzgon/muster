@@ -902,6 +902,10 @@ mod audit {
         stress(false, true).await;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writers, searchers and the faults, which share the run's state, written out"
+    )]
     async fn stress(faults: bool, restarts: bool) {
         let fx = Fx::new().await;
         let mem = Arc::clone(&fx.mem);
@@ -942,7 +946,7 @@ mod audit {
                     let k = next.fetch_add(1, Ordering::SeqCst);
                     let w_ = word(k);
                     let held = live.read().await;
-                    let id = if n % 3 == 0 && !mine.is_empty() {
+                    let id = if n.is_multiple_of(3) && !mine.is_empty() {
                         let id = mine[usize::try_from(k).unwrap() % mine.len()].clone();
                         let _ = mem
                             .add_note(
@@ -1007,7 +1011,7 @@ mod audit {
                             // The latest writes, most likely missing, and a sample of the rest.
                             let len = snapshot.len();
                             for (i, (id, w)) in snapshot.iter().enumerate() {
-                                if i + 40 < len && i % 37 != 0 {
+                                if i + 40 < len && !i.is_multiple_of(37) {
                                     continue;
                                 }
                                 let hits = found(&index, w);
@@ -1025,7 +1029,7 @@ mod audit {
                             counts.behind.fetch_add(1, Ordering::SeqCst);
                         }
                         Err(e) => {
-                            if counts.failed.load(Ordering::SeqCst) % 500 == 0 {
+                            if counts.failed.load(Ordering::SeqCst).is_multiple_of(500) {
                                 eprintln!("failed at {:?}: {e} (restarts {})", Instant::now(), counts.restarts.load(Ordering::SeqCst));
                             }
                             counts.failed.fetch_add(1, Ordering::SeqCst);
