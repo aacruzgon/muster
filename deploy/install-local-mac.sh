@@ -356,6 +356,7 @@ peer_check = \"local\"
 bind = \"127.0.0.1:$PORT\"
 machine_tokens = \"$STATE/machine-tokens.toml\"
 notifier_cursor = \"$STATE/notifier-cursor\"
+search_index = \"$STATE/search\"
 database_url = \"ws://127.0.0.1:$SURREAL_PORT\"
 database_user = \"musterd\""
 config_file "$CONF/backup.env" "# The hourly backup on this Mac (deploy/backup/README.md); written by install-local-mac.sh.
