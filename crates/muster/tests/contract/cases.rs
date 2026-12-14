@@ -246,9 +246,9 @@ cases! {
         let response = serde_json::json!({
             "api_version": 1,
             "schema_version": 2,
-            "server_version": "0.1.0",
+            "server_version": "0.2.0",
             "surrealdb_version": "4.0.1",
-            "min_cli_version": "0.1.0",
+            "min_cli_version": "0.2.0",
             "now": jiff::Timestamp::now(),
             "checks": [
                 {
