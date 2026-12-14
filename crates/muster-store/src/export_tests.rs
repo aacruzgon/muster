@@ -14,7 +14,7 @@ use super::*;
 use crate::surreal::Connection;
 use crate::surreal::tests::{Raw, as_user, ctx, mem_store, raw_conn};
 use crate::test_runtime::run;
-use crate::{NewTask, Store, StoreError, StoredResponse, migrate};
+use crate::{NewTask, Store, StoreError, StoredResponse, TaskPatch, migrate};
 
 /// Three projects of 40 tasks; some tasks with two or three edges of a kind, some with three
 /// notes, so a small page ends inside one task's rows.
@@ -404,6 +404,118 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     assert_eq!(after.notes.len(), 1);
 }
 
+/// Writes made after records were sized and before their pages are read (GitHub #444): with
+/// a budget of one character every page holds one record, and the sizes run ahead of the
+/// pages, since one statement sizes many. A task that grows and a note added among notes
+/// already sized change neither the pages nor their records: the sizes and the records are
+/// read in the export's one snapshot.
+async fn writes_between_sizes_and_pages_are_invisible(store: &SurrealStore) {
+    seed_five(store).await;
+    let now: Timestamp = "2026-12-13T10:00:30Z".parse().unwrap();
+    for (n, task) in [1, 1, 2, 2, 3, 3, 4, 4, 5, 5].into_iter().enumerate() {
+        let key = format!("note-{n}");
+        let _ = store
+            .add_note(
+                &ctx("mac:orch", &key, 10 + u8::try_from(n).unwrap(), now),
+                &uwb(task),
+                muster_core::NoteKind::Progress,
+                format!("note {n}"),
+                &rsp,
+            )
+            .await
+            .unwrap();
+    }
+    let before = export_within(store, page(1000), ALL, Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!((before.tasks.len(), before.notes.len()), (5, 10));
+
+    let (out, mut pages) = ExportPages::channel();
+    let one = NonZeroU64::MIN;
+    let reading = tokio::spawn(read_into(
+        store,
+        page(1000),
+        one,
+        Duration::from_mins(1),
+        out,
+    ));
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(pages.next().await.unwrap().unwrap());
+    }
+    assert!(matches!(got[1], ExportPage::Tasks(ref t) if t[0].id == uwb(1)));
+
+    // Every task is sized; the channel holds two pages, so the fifth task's is read later.
+    let now: Timestamp = "2026-12-13T10:01:00Z".parse().unwrap();
+    let grown = TaskPatch {
+        body: Some("grown ".repeat(1000)),
+        ..TaskPatch::default()
+    };
+    let _ = store
+        .edit_task(
+            &ctx("mac:orch", "during-1", 40, now),
+            &uwb(5),
+            grown,
+            muster_core::EditGuard::Force,
+            &rsp,
+        )
+        .await
+        .unwrap();
+    loop {
+        let next = pages.next().await.unwrap().unwrap();
+        let notes = matches!(next, ExportPage::Notes(_));
+        got.push(next);
+        if notes {
+            break;
+        }
+    }
+    // Every note is sized; the fourth task's third note would come before the fifth task's.
+    let _ = store
+        .add_note(
+            &ctx("mac:orch", "during-2", 41, now),
+            &uwb(4),
+            muster_core::NoteKind::Progress,
+            "written during the export".to_owned(),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    while let Some(page) = pages.next().await {
+        got.push(page.unwrap());
+    }
+    reading.await.unwrap();
+    for page in &got {
+        match page {
+            ExportPage::Tasks(t) => assert_eq!(t.len(), 1, "{page:?}"),
+            ExportPage::Notes(n) => assert_eq!(n.len(), 1, "{page:?}"),
+            ExportPage::Projects(_) | ExportPage::Links(_) => {}
+        }
+    }
+    let during = ExportPages::ready(got.into_iter().map(Ok).collect())
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        during, before,
+        "an export sees no write made after its begin"
+    );
+
+    // A new export sees both.
+    let after = export_within(store, page(1000), one, Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!(after.tasks[4].body.len(), 6000);
+    assert_eq!(after.notes.len(), 11);
+    assert_eq!(after.notes[8].body, "written during the export");
+}
+
+#[test]
+fn writes_between_sizes_and_pages_are_invisible_on_mem() {
+    run(|| async {
+        writes_between_sizes_and_pages_are_invisible(&mem_store().await).await;
+    });
+}
+
 #[test]
 fn writes_between_pages_are_invisible_on_mem() {
     run(|| async {
@@ -425,6 +537,23 @@ fn writes_between_pages_are_invisible_on_a_server() {
             .await
             .unwrap();
         writes_between_pages_are_invisible(&store).await;
+    });
+}
+
+#[test]
+fn writes_between_sizes_and_pages_are_invisible_on_a_server() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        writes_between_sizes_and_pages_are_invisible(&store).await;
     });
 }
 
@@ -507,4 +636,57 @@ fn a_size_read_takes_more_records_after_small_ones() {
     assert_eq!(ask(&sizes), Some(SIZE_LARGE));
     add(&mut sizes, 99, 1);
     assert_eq!(ask(&sizes), None, "the last record");
+}
+
+/// A note's size as [`NOTE_SIZES`] reads it is [`Note::text_len`]: characters, not UTF-8 bytes
+/// or UTF-16 units, for two-, three- and four-byte characters and combining marks alike
+/// (GitHub #444). A page cut by one and checked by the other would be cut wrongly.
+#[test]
+fn a_notes_size_in_surrealql_is_its_text_len() {
+    run(|| async {
+        let store = mem_store().await;
+        seed_five(&store).await;
+        let bodies = [
+            String::new(),
+            "plain".to_owned(),
+            "é ü ñ ß".to_owned(),
+            "✓ → 日本語".to_owned(),
+            "😀🎉 𝄞".to_owned(),
+            "e\u{301}a\u{308}".to_owned(),
+            "ü".repeat(5000),
+        ];
+        let now: Timestamp = "2026-12-13T10:00:30Z".parse().unwrap();
+        for (n, body) in bodies.iter().enumerate() {
+            let _ = store
+                .add_note(
+                    &ctx(
+                        "mac:orch",
+                        &format!("note-{n}"),
+                        10 + u8::try_from(n).unwrap(),
+                        now,
+                    ),
+                    &uwb(1),
+                    muster_core::NoteKind::Progress,
+                    body.clone(),
+                    &rsp,
+                )
+                .await
+                .unwrap();
+        }
+        let notes = export_within(&store, page(1000), ALL, Duration::from_mins(1))
+            .await
+            .unwrap()
+            .notes;
+        let want: Vec<u64> = notes.iter().map(Note::text_len).collect();
+        assert_eq!(want, [0, 5, 7, 7, 4, 4, 5000]);
+        let got: Vec<u64> = rows(
+            &crate::surreal::tests::raw(&store),
+            Cursor::start().bind(Stmt::new(NOTE_SIZES), page(1000)),
+        )
+        .await
+        .into_iter()
+        .map(|row| serde_json::from_value(row["size"].clone()).unwrap())
+        .collect();
+        assert_eq!(got, want);
+    });
 }
