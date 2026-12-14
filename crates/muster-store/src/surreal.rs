@@ -114,7 +114,7 @@ pub struct ConnectOptions {
     /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
     /// own limit on one WebSocket message. A reply past it fails every call in flight on the
     /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
-    /// with the data are sized to stay far under it ([`crate::feed`]'s pages come to an
+    /// with the data are sized to stay far under it (the change feed's pages come to an
     /// eighth of it). Tests set it low to reach it with a few tasks. An embedded engine has
     /// no messages and ignores it.
     pub max_reply: usize,
