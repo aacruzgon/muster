@@ -177,6 +177,49 @@ pub struct HistoryPosition {
     pub seq: u16,
 }
 
+/// The position as a page of history gives it as its cursor, `12.0`: the revision, then the
+/// place in its commit. A client sends it back as it got it, and reads nothing from it.
+impl core::fmt::Display for HistoryPosition {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.task_rev.get(), self.seq)
+    }
+}
+
+/// Text that no page gave as its cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not a cursor")]
+pub struct BadCursor;
+
+impl core::str::FromStr for HistoryPosition {
+    type Err = BadCursor;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Digits alone: `u32` and `u16` also read a leading `+`, which no cursor has.
+        let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+        let (rev, seq) = s
+            .split_once('.')
+            .filter(|(rev, seq)| digits(rev) && digits(seq))
+            .ok_or(BadCursor)?;
+        Ok(Self {
+            task_rev: Revision::from_cursor(rev.parse().map_err(|_| BadCursor)?),
+            seq: seq.parse().map_err(|_| BadCursor)?,
+        })
+    }
+}
+
+impl HistoryEntry {
+    /// How much text it holds: the characters of its `before` and `after` as compact JSON. A
+    /// page of a task's history is cut by the sum of these as well as by a count (GitHub
+    /// #443). The store counts the same with SurrealQL's `encoding::json::encode`.
+    pub fn text_len(&self) -> u64 {
+        [&self.before, &self.after]
+            .into_iter()
+            .flatten()
+            .map(|v| v.to_string().chars().count() as u64)
+            .sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +253,30 @@ mod tests {
         assert_eq!(read, commit_order);
         // A later commit's first event comes after an earlier commit's every event.
         assert!(at(r2, u16::MAX) < at(r3, 0));
+    }
+
+    #[test]
+    fn a_position_reads_back_from_its_cursor() {
+        let position = at(Revision::FIRST, 3);
+        assert_eq!(position.to_string(), "1.3");
+        assert_eq!("1.3".parse(), Ok(position));
+        let largest = "4294967295.65535".parse::<HistoryPosition>().unwrap();
+        assert_eq!(largest.to_string(), "4294967295.65535");
+        for bad in [
+            "",
+            "1",
+            "1.",
+            ".1",
+            "1.2.3",
+            "+1.2",
+            "1.+2",
+            "-1.0",
+            " 1.0",
+            "a.b",
+            "4294967296.0",
+            "1.65536",
+        ] {
+            assert_eq!(bad.parse::<HistoryPosition>(), Err(BadCursor), "{bad:?}");
+        }
     }
 }

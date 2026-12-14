@@ -363,6 +363,11 @@ impl Revision {
     pub const fn get(self) -> u32 {
         self.0
     }
+
+    /// The revision a [history cursor](crate::HistoryPosition) names.
+    pub(crate) const fn from_cursor(n: u32) -> Self {
+        Self(n)
+    }
 }
 
 /// Every field of a [`Task`], for building one; [`Task::new`] checks the rules that

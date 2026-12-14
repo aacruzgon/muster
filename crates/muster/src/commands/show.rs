@@ -21,14 +21,9 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
     if args.brief && ctx.output == Output::Json {
         return Err(CommandError::BriefIsText.into());
     }
-    let mut query = Vec::new();
-    if args.events {
-        query.push(("events", "true".to_owned()));
-    }
-    if args.notes || args.brief {
-        query.push(("notes", "true".to_owned()));
-    }
-    let detail: TaskDetail = shared::get(ctx, &shared::task_path(&args.id, ""), &query)?;
+    // Every page of them: the brief shows the newest notes, and `show` all it was asked for.
+    let notes = args.notes || args.brief;
+    let detail = ctx.client.task_detail(&args.id, notes, args.events)?;
     if args.brief {
         let text = brief(detail).render();
         return host.emit(Output::Human, &(), |out| out.write_all(text.as_bytes()));
@@ -204,6 +199,47 @@ mod tests {
         assert!(json.stdout.is_empty(), "{}", json.stdout);
         let both = ["muster", "show", "uwb-1", "--brief", "--notes"];
         assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(both).is_err());
+    }
+
+    #[test]
+    fn show_reads_every_page_of_the_notes_and_events() {
+        let rig = rig_with_task();
+        let large = "relay ".repeat(1536 * 1024 / 6);
+        // Nine notes and five edits of 1.5 MiB: three pages of each, at 4 MiB a page, so a
+        // client that follows only the first cursor misses the last.
+        for n in 1..=9 {
+            rig.run_in(&["note", "uwb-1"], &format!("{n} {large}"), &Env::default())
+                .out();
+        }
+        for n in 1..=5 {
+            rig.run_in(
+                &["edit", "uwb-1", "--body", "-"],
+                &format!("{n} {large}"),
+                &Env::default(),
+            )
+            .out();
+        }
+        let d: TaskDetail = rig
+            .run(&["--json", "show", "uwb-1", "--notes", "--events"])
+            .json();
+        let notes: Vec<_> = d
+            .notes
+            .unwrap()
+            .iter()
+            .map(|n| n.body[..1].to_owned())
+            .collect();
+        assert_eq!(notes, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+        let events = d.events.unwrap();
+        assert_eq!(events.len(), 15);
+        assert_eq!(events.last().unwrap().verb, EventVerb::Edited);
+        assert_eq!((d.notes_next, d.events_next), (None, None));
+
+        let brief = rig.run(&["show", "uwb-1", "--brief"]);
+        assert!(
+            brief.out().contains("The last 5 of its 9 notes"),
+            "{}",
+            brief.out().chars().take(2000).collect::<String>()
+        );
     }
 
     #[test]
