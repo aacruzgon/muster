@@ -109,6 +109,12 @@ A screen never states as absent what it didn't read. When a busy server leaves a
 - The narrow form's **since you left** counts the claims whose notes this poll didn't read (`notes: 2 not read (server busy)`) instead of saying there is no note you haven't read.
 - A claim's **silence** is counted only up to when its notes were read: one never read is not quiet and has no timeline, and the all-clear's receipt says how many it couldn't tell (`quiet: notes not read for 2 claims`).
 - The **task and agent screens** say `notes as of HH:MM (the server was busy)`, or `notes not read`, over the notes they fall back to. An agent screen says nothing about its plan from unread notes, or about who touched the task until the task is read in full.
+- A task's **claims**, when its events weren't read, say `not read yet` with no time held or lapsed; from only some of its events, the two times say they are `in events read`. The narrow form says under its verdict which events it has, as the wide one does.
+- The agent screen's **track record** counts releases, expiries, take-backs and the median claim over the tasks read in full, and audits over the closes whose links were read; each number that leaves tasks out says how many (`7 not read`), and is `–` when nothing it counts from was read. A missing tolerance says how many tasks' runs weren't counted.
+- A **timeline** (the agent's heartbeat, a strip) past what was read of its notes is shaded and dashed (`░` in text), and draws no silence there.
+- The **debrief's lanes** shade, as `░ not read`, the part of a held claim whose notes weren't read, so that no dot there doesn't read as no note.
+- The inbox's **every inbox** says `not available` when `/metrics` has no unread count: `musterd` writes none both when no inbox holds an unread notice and when it couldn't read them.
+- The evidence ladder's `╌` stands for a rung not recorded or not read, and its legend says both.
 - An **expired lease** stays red on the narrow strip while its notes are busy.
 
 ## Colour in the task view

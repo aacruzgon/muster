@@ -6,7 +6,7 @@
    claim · work · PR · CI · audit · merge · close
    ■ Muster saw it · ◌ an agent says so · □ not yet
    ◑ on it now · ◇ waits on you · ▲ may be stale
-   ╌ not recorded
+   ╌ not recorded / not read
  4 Muster saw · 1 an agent's word · 2 not recorded
  (CI, merge)
 

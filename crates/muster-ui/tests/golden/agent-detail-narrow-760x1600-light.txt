@@ -34,12 +34,12 @@
  TRACK RECORD  claude · opus 5.5 · worker · 30 days
  14 tasks held
  6 closed done
- 0 released
+ 0 released · 7 not read
  4/5 closes audited
  1 missed audit · fail
- 2 lease expiries
- 2h00m median claim
- 0 taken back
+ 2 lease expiries · 7 not read
+ 2h00m median claim · 7 not read
+ 0 taken back · 7 not read
  audits are linked audit tasks; a missed audit counts
  as a fail · 1 from before audit tasks began: no
  audit recorded, not counted · 7 of 14 read in full

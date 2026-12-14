@@ -207,19 +207,43 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
             w,
             Pen::new(Ink::Warn),
         );
-    } else if let Story::Partial { since } = p.story {
-        let words = since.map_or_else(
-            || "its events aren't read yet: they are read when it opens".to_owned(),
-            |at| {
-                format!(
-                    "its events since {} only: the rest are read when it opens",
-                    m.clock(at)
-                )
-            },
-        );
+    } else if let Some(words) = partial_story(m, p) {
         c.text_in(x + 2, y + 2, &words, w, Pen::new(Ink::Fg3));
     }
 }
+
+/// What says that not all its events were read, when they weren't.
+fn partial_story(m: &Model<'_>, p: &Provenance) -> Option<String> {
+    let Story::Partial { since } = p.story else {
+        return None;
+    };
+    Some(since.map_or_else(
+        || "its events aren't read yet: they are read when it opens".to_owned(),
+        |at| {
+            format!(
+                "its events since {} only: the rest are read when it opens",
+                m.clock(at)
+            )
+        },
+    ))
+}
+
+/// What stands for no claim rows: never claimed, or claimed with its events unread.
+fn no_claims(p: &Provenance) -> &'static str {
+    if p.task.claim_epoch.get() == 0 {
+        "never claimed"
+    } else {
+        "not read yet"
+    }
+}
+
+/// How long its claims were held and its leases lapsed.
+fn held_and_lapsed(p: &Provenance) -> String {
+    format!("held {} · lapsed {}", short(p.held), short(p.lapsed))
+}
+
+/// What [`held_and_lapsed`] is over when not every event was read.
+const OF_EVENTS_READ: &str = "in events read";
 
 /// The left column: the brief, acceptance, the report and the notes.
 fn brief(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, rows: u16) {
@@ -657,13 +681,7 @@ fn claims(
     );
     let mut row = y + 1;
     if p.claims.is_empty() {
-        // A claim epoch with no claim to show: its events weren't read.
-        let words = if p.task.claim_epoch.get() == 0 {
-            "never claimed"
-        } else {
-            "not read yet"
-        };
-        c.text_in(x, row, words, w, Pen::new(Ink::Fg3));
+        c.text_in(x, row, no_claims(p), w, Pen::new(Ink::Fg3));
         return row + 1;
     }
     let most = usize::from(bottom.saturating_sub(row + 5).max(1));
@@ -706,8 +724,11 @@ fn claims(
         );
         row += 1;
     }
-    let held = format!("held {} · lapsed {}", short(p.held), short(p.lapsed));
-    c.text_in(x, row, &held, w, Pen::new(Ink::Fg3));
+    c.text_in(x, row, &held_and_lapsed(p), w, Pen::new(Ink::Fg3));
+    if matches!(p.story, Story::Partial { .. }) {
+        row += 1;
+        c.text_in(x, row, OF_EVENTS_READ, w, Pen::new(Ink::Fg3));
+    }
     row + 1
 }
 
@@ -900,6 +921,8 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
             format!("▲ not all read in full: {why}"),
             Pen::new(Ink::Warn),
         );
+    } else if let Some(words) = partial_story(m, p) {
+        l.text(words, Pen::new(Ink::Fg3));
     }
     l.title("BRIEF", "b: the whole task");
     let body = markdown::flat(&t.body);
@@ -955,7 +978,7 @@ fn legend(l: &mut Lines) {
     for group in [
         &["■ Muster saw it", "◌ an agent says so", "□ not yet"][..],
         &["◑ on it now", "◇ waits on you", "▲ may be stale"],
-        &["╌ not recorded"],
+        &["╌ not recorded / not read"],
     ] {
         whole_items(l, group);
     }
@@ -1041,10 +1064,17 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
         None => l.text("no report yet", Pen::new(Ink::Fg3)),
     }
     narrow_notes_and_links(m, l, p);
-    l.title(
-        "CLAIMS",
-        &format!("held {} · lapsed {}", short(p.held), short(p.lapsed)),
-    );
+    if p.claims.is_empty() {
+        l.title("CLAIMS", "");
+        l.text(no_claims(p), Pen::new(Ink::Fg3));
+    } else if matches!(p.story, Story::Partial { .. }) {
+        l.title(
+            "CLAIMS",
+            &format!("{} · {OF_EVENTS_READ}", held_and_lapsed(p)),
+        );
+    } else {
+        l.title("CLAIMS", &held_and_lapsed(p));
+    }
     for cl in &p.claims {
         let to = cl.to.map_or_else(String::new, |t| m.clock(t));
         l.add(&[

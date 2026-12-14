@@ -56,17 +56,31 @@ fn lines(frame: &Frame) -> String {
         .join("\n")
 }
 
-/// The overview, `cols` wide, as a live view that has read every note it was given.
-fn overview(s: &Snapshot, cols: u16, read: Option<Timestamp>) -> Frame {
+/// `screen`, `cols` wide, as a live view that has read every note it was given.
+fn screen(s: &Snapshot, screen: Screen, cols: u16, read: Option<Timestamp>) -> Frame {
     let mut model = Model::new(s, s.taken_at, TimeZone::UTC);
     model.mark_unread(|_| read);
     let mut canvas = Canvas::new(cols, 80, Theme::new(Mode::Light), Pixels::TextOnly);
-    screens::draw(Screen::Overview, &model, &mut canvas);
+    screens::draw(screen, &model, &mut canvas);
     canvas.finish()
+}
+
+/// The overview.
+fn overview(s: &Snapshot, cols: u16, read: Option<Timestamp>) -> Frame {
+    screen(s, Screen::Overview, cols, read)
 }
 
 /// A detail screen, `cols` wide, without graphics.
 fn detail(s: &Snapshot, focus: Focus, cols: u16) -> Frame {
+    detail_as(s, focus, cols, Pixels::TextOnly)
+}
+
+/// The same with its graphics kept apart, as a pane that draws them has it.
+fn drawn(s: &Snapshot, focus: Focus, cols: u16) -> Frame {
+    detail_as(s, focus, cols, Pixels::Drawn)
+}
+
+fn detail_as(s: &Snapshot, focus: Focus, cols: u16, pixels: Pixels) -> Frame {
     let render = Render {
         screen: Screen::Overview,
         cols,
@@ -79,12 +93,7 @@ fn detail(s: &Snapshot, focus: Focus, cols: u16) -> Frame {
         focus: Some(focus),
     };
     let model = Model::new(s, s.taken_at, render.tz.clone());
-    let mut canvas = Canvas::new(
-        render.cols,
-        render.rows,
-        Theme::new(render.mode),
-        Pixels::TextOnly,
-    );
+    let mut canvas = Canvas::new(render.cols, render.rows, Theme::new(render.mode), pixels);
     muster_ui::draw(&render, &model, &mut canvas);
     canvas.finish()
 }
@@ -266,6 +275,255 @@ fn a_task_whose_links_are_unread_has_no_missed_audit() {
     }
 }
 
+/// A claimed task whose events weren't read hasn't been held for no time, and the screen
+/// says its story is partial, at every width.
+#[test]
+fn a_task_whose_events_are_unread_has_no_held_time() {
+    let s = fixture_with("task-detail", |v| {
+        v["dossiers"] = Value::Null;
+        v["history"] = Value::Null;
+    });
+    let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let p = Provenance::new(&m, &"mus-74".parse().unwrap()).unwrap();
+    assert!(p.claims.is_empty() && p.task.claim_epoch.get() > 0);
+    for cols in [36, 54, 171] {
+        let page = flat(&lines(&detail(&s, task_focus("mus-74"), cols)));
+        assert!(!page.contains("held 0 s"), "{cols}\n{page}");
+        assert!(!page.contains("never claimed"), "{cols}\n{page}");
+        assert!(page.contains("not read yet"), "{cols}\n{page}");
+        assert!(
+            page.contains("its events aren't read yet"),
+            "{cols}\n{page}"
+        );
+    }
+    for cols in [36, 54] {
+        let page = flat(&lines(&detail(&s, task_focus("mus-74"), cols)));
+        assert!(page.contains("CLAIMS not read yet"), "{cols}\n{page}");
+    }
+}
+
+/// With some events read, the time held and lapsed is of those, and says so.
+#[test]
+fn held_and_lapsed_from_some_events_say_so() {
+    let s = fixture_with("task-detail", |v| v["dossiers"] = Value::Null);
+    for cols in [36, 54, 171] {
+        let page = flat(&lines(&detail(&s, task_focus("mus-88"), cols)));
+        assert!(page.contains("lapsed 18m"), "{cols}\n{page}");
+        assert!(page.contains("in events read"), "{cols}\n{page}");
+    }
+    // Read in full, they stand alone.
+    let s = fixture_with("task-detail", |_| {});
+    let page = flat(&lines(&detail(&s, task_focus("mus-74"), 54)));
+    assert!(!page.contains("in events read"), "{page}");
+}
+
+/// The track record counts only what was read, and says beside its numbers how many
+/// tasks weren't.
+#[test]
+fn the_track_record_says_how_many_tasks_its_numbers_leave_out() {
+    let agent = || agent_focus("mac:r4-notifier");
+    let none = fixture_with("agent-detail", |v| v["dossiers"] = Value::Null);
+    let page = flat(&lines(&detail(&none, agent(), 54)));
+    for said in [
+        "– released · 14 not read",
+        "– lease expiries · 14 not read",
+        "– taken back · 14 not read",
+        "– median claim · 14 not read",
+    ] {
+        assert!(page.contains(said), "{said}\n{page}");
+    }
+    for never in [
+        "0 released",
+        "0 lease expiries",
+        "0 taken back",
+        "0/0 closes audited",
+        "0 missed audits",
+    ] {
+        assert!(!page.contains(never), "{never}\n{page}");
+    }
+    assert!(page.contains("– closes audited · 6 not read"), "{page}");
+    assert!(
+        page.contains("– missed audits · fail · 6 not read"),
+        "{page}"
+    );
+    // What the task list says is known.
+    assert!(page.contains("14 tasks held 6 closed done"), "{page}");
+    // Read in part, the numbers stand with what they leave out.
+    let some = fixture_with("agent-detail", |_| {});
+    let page = flat(&lines(&detail(&some, agent(), 54)));
+    assert!(page.contains("2 lease expiries · 7 not read"), "{page}");
+    assert!(page.contains("0 released · 7 not read"), "{page}");
+    // The wide form says it under or beside each, never cut, down to its narrowest.
+    for cols in [100, 120, 171] {
+        for (s, n) in [(&none, 14), (&some, 7)] {
+            let page = lines(&detail(s, agent(), cols));
+            let said = page.matches(&format!("{n} not read")).count();
+            assert!(said >= 4, "{cols}: {said}\n{page}");
+        }
+    }
+}
+
+/// Too few runs for a tolerance isn't said of runs that weren't read.
+#[test]
+fn a_tolerance_from_unread_runs_says_so() {
+    let s = fixture_with("agent-detail", |v| {
+        v["dossiers"]["details"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|d| d["task"]["id"] == "mus-88");
+    });
+    for cols in [54, 171] {
+        let page = flat(&lines(&detail(&s, agent_focus("mac:r4-notifier"), cols)));
+        assert!(page.contains("not enough history"), "{cols}\n{page}");
+        assert!(page.contains("13 tasks not read"), "{cols}\n{page}");
+    }
+}
+
+/// An unread rung is drawn as one not recorded, so the legend names both.
+#[test]
+fn the_legend_names_the_glyph_of_an_unread_rung() {
+    let s = fixture_with("task-detail", |v| v["dossiers"] = Value::Null);
+    for cols in [36, 54, 99] {
+        let page = flat(&lines(&detail(&s, task_focus("mus-74"), cols)));
+        assert!(page.contains("╌ not recorded / not read"), "{cols}\n{page}");
+    }
+}
+
+/// The text form of each timeline drawn, `cells` wide.
+fn timelines(frame: &Frame, cells: u16) -> Vec<Vec<(char, Ink)>> {
+    frame
+        .marks
+        .iter()
+        .filter(|m| matches!(m.graphic, Graphic::Timeline { .. }))
+        .map(|m| m.graphic.text_form(cells))
+        .collect()
+}
+
+/// Notes from an earlier poll show silence only up to when they were read: what came
+/// after is drawn as not read.
+#[test]
+fn a_heartbeat_from_an_earlier_poll_draws_no_silence_past_it() {
+    let s = fixture_with("agent-detail", |v| {
+        v["dossiers"] = Value::Null;
+        busy(v, &[("mus-88", Some("2026-12-08T16:50:00Z"))]);
+        let detail = v["details"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|d| d["task"]["id"] == "mus-88")
+            .unwrap();
+        // Its newest note then was 15:23's and 16:30's: none from after the read.
+        detail["notes"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|n| n["created_at"].as_str().unwrap() < "2026-12-08T16:00");
+    });
+    let line = &timelines(&drawn(&s, agent_focus("mac:r4-notifier"), 171), 180)[0];
+    // A cell a minute: read to 16:50, 52 minutes ago.
+    assert!(line.iter().rev().take(50).all(|c| c.0 == '░'), "{line:?}");
+    assert_eq!(
+        line[100],
+        ('·', Ink::Warn),
+        "quiet until the read: {line:?}"
+    );
+    let page = lines(&detail(&s, agent_focus("mac:r4-notifier"), 171));
+    assert!(page.contains("░ notes not read since 16:50"), "{page}");
+}
+
+/// Notes never read draw no timeline that looks like silence.
+#[test]
+fn a_heartbeat_with_notes_never_read_is_drawn_unread() {
+    let s = fixture_with("agent-detail", |v| {
+        v["dossiers"] = Value::Null;
+        busy(v, &[("mus-88", None)]);
+    });
+    let line = &timelines(&drawn(&s, agent_focus("mac:r4-notifier"), 171), 180)[0];
+    assert!(
+        line.iter().all(|c| c.0 != '·' || c.1 != Ink::Warn),
+        "{line:?}"
+    );
+    assert_eq!(line.last().unwrap().0, '░', "{line:?}");
+    let page = lines(&detail(&s, agent_focus("mac:r4-notifier"), 171));
+    assert!(page.contains("░ notes not read"), "{page}");
+}
+
+/// The same on an overview strip.
+#[test]
+fn a_strip_from_an_earlier_poll_draws_nothing_known_past_it() {
+    let s = fixture_with("needs-you", |v| {
+        busy(v, &[("mus-92", Some("2026-12-08T17:10:00Z"))]);
+    });
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(171, 80, Theme::new(Mode::Light), Pixels::Drawn);
+    screens::draw(Screen::Overview, &model, &mut canvas);
+    let frame = canvas.finish();
+    // 60 minutes: read to 17:10, 32 minutes ago.
+    let unread = timelines(&frame, 60)
+        .into_iter()
+        .filter(|l| l.iter().rev().take(30).all(|c| c.0 == '░'))
+        .count();
+    assert_eq!(unread, 1);
+}
+
+/// A scrape without the unread count says nothing of who has unread notices.
+#[test]
+fn an_inbox_count_the_metrics_lack_is_not_available() {
+    let s = fixture_with("since-you-left", |v| {
+        v["metrics"] = json!("muster_lease_expiries_total 3\n");
+    });
+    for cols in [120, 171] {
+        let page = flat(&lines(&screen(&s, Screen::Inbox, cols, None)));
+        assert!(!page.contains("no inbox holds"), "{cols}\n{page}");
+        assert!(page.contains("not available"), "{cols}\n{page}");
+    }
+}
+
+/// A claim whose events weren't read, and whose notes weren't either, is marked on the
+/// debrief's timeline: no ticks there isn't no notes.
+#[test]
+fn a_debrief_lane_marks_notes_it_did_not_read() {
+    for (read_at, cells) in [
+        (None, "░░░░░░░░░░░░"),
+        (Some("2026-12-08T17:10:00Z"), "░░░░░"),
+    ] {
+        let s = fixture_with("since-you-left", |v| {
+            busy(v, &[("mus-88", read_at)]);
+            v["history"]["answered"]["tasks"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| t["task"] != "mus-88");
+            v["history"]["answered"]["not_read"] = json!(1);
+            // Notes kept from an earlier poll end where it read them.
+            for d in v["details"].as_array_mut().unwrap() {
+                if d["task"]["id"] == "mus-88" {
+                    d["notes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|n| n["created_at"].as_str().unwrap() < "2026-12-08T17:00");
+                }
+            }
+        });
+        for cols in [76, 171] {
+            let page = lines(&screen(&s, Screen::Debrief, cols, None));
+            let lane = page
+                .lines()
+                .find(|l| l.contains("r4-notifier"))
+                .unwrap_or_else(|| panic!("{page}"));
+            assert!(lane.contains(cells), "{cols}\n{page}");
+            assert!(page.contains("░ not read"), "{cols}\n{page}");
+        }
+    }
+    // With its notes read by this poll, the ticks are all there.
+    let s = fixture_with("since-you-left", |v| {
+        v["history"]["answered"]["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| t["task"] != "mus-88");
+    });
+    let page = lines(&screen(&s, Screen::Debrief, 171, None));
+    assert!(!page.contains('░'), "{page}");
+}
+
 /// With no notes read, the pull request and the work aren't "not yet".
 #[test]
 fn a_task_whose_notes_are_unread_names_no_absence_from_them() {
@@ -336,7 +594,8 @@ fn an_agent_screen_with_unread_notes_claims_nothing_from_them() {
             !page.contains("NOTES 0") && !page.contains("0 notes"),
             "{cols}\n{page}"
         );
-        let quiet = frame.marks.iter().any(|m| {
+        let drawn = drawn(&s, agent_focus("mac:r4-notifier"), cols);
+        let quiet = drawn.marks.iter().any(|m| {
             matches!(
                 m.graphic,
                 Graphic::Timeline {

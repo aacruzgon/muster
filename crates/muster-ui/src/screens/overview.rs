@@ -1147,6 +1147,11 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
             notes: s.notes.iter().map(|n| mins(n.created_at)).collect(),
             claimed: Some(mins(s.claimed_at)).filter(|c| *c <= span),
             quiet_from: quiet.then(|| mins(last).min(span)),
+            // Notes from an earlier poll say nothing of the time since.
+            unread_from: s
+                .seen_until
+                .filter(|until| *until < m.now)
+                .map(|until| mins(until).min(span)),
         },
     );
 }
