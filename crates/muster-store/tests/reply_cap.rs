@@ -23,8 +23,9 @@ use muster_core::{
 };
 use muster_store::migrate;
 use muster_store::{
-    ClaimGranted, ClaimRequest, ClaimTarget, ConnectOptions, Connection, Credentials, NewTask,
-    Password, ReadyQuery, RequestHash, Store, StoredResponse, SurrealStore, WriteContext, Written,
+    ClaimGranted, ClaimRequest, ClaimTarget, ConnectOptions, Connection, Credentials, FeedPaging,
+    NewTask, Password, ReadyQuery, RequestHash, Store, StoredResponse, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
@@ -378,6 +379,95 @@ fn feed_pages_of_any_size_read_the_same_commits() {
                 read.extend(page);
             }
             assert_eq!(read, all, "read on after the last commit, limit {limit}");
+        }
+    });
+}
+
+/// Each reader of the feed sizes its own pages: one that has read small commits, and so asks
+/// for a thousand at a time, doesn't make another's read of large ones ask for as many. With
+/// one paging for the store, the second read asked for 102 change sets of 60 KiB tasks, a reply
+/// past the limit, which would fail every call in flight on the connection.
+#[test]
+fn each_reader_of_the_feed_sizes_its_own_pages() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let ids = large_tasks(&store).await;
+        let large = store
+            .changes_since(Versionstamp::ZERO, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        let after_large = large.last().unwrap().versionstamp.next().unwrap();
+        for _ in 0..30 {
+            server
+                .sql(
+                    "CREATE event SET actor = 'admin', machine = 'musterd', \
+                     verb = 'expired', at = time::now();",
+                )
+                .await
+                .unwrap();
+        }
+        let hundred = NonZeroU32::new(100).unwrap();
+        // A reader that follows the small commits, as the notifier does at the head of the feed.
+        let following = FeedPaging::new();
+        let small = store
+            .changes_since_paged(after_large, hundred, &following)
+            .await
+            .unwrap();
+        assert_eq!(small.len(), 30);
+        // And one that catches up from the start, as a stream with an old cursor does.
+        let catching_up = FeedPaging::new();
+        let all = store
+            .changes_since_paged(Versionstamp::ZERO, hundred, &catching_up)
+            .await
+            .unwrap();
+        let created: Vec<TaskId> = all
+            .iter()
+            .flat_map(|set| &set.entries)
+            .filter_map(|entry| entry.task.as_ref().map(|t| t.id.clone()))
+            .collect();
+        assert_eq!(created, ids);
+        assert_eq!(all.len(), large.len() + 30);
+        // Each goes on with its own sizes.
+        let again = store
+            .changes_since_paged(after_large, hundred, &following)
+            .await
+            .unwrap();
+        assert_eq!(again, small);
+    });
+}
+
+/// A reader's first page holds one change set, so commits as large as an import's, which can't
+/// be split (about 16 MiB of a 64 MiB limit, a quarter), are read one at a time. Here each
+/// commit writes 2,500 events in one transaction, about 400 KiB, and three of them on a first
+/// page of four were a reply past the 1 MiB limit.
+#[test]
+fn commits_as_large_as_an_import_are_read_one_a_page() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let import = "FOR $n IN 0..2500 { \
+                CREATE event SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+                at = time::now(), after = { text: string::repeat('m', 120), imported: true }; \
+            };";
+        for _ in 0..3 {
+            server.sql(import).await.unwrap();
+        }
+        let hundred = NonZeroU32::new(100).unwrap();
+        for paging in [None, Some(FeedPaging::new())] {
+            let sets = match &paging {
+                None => store.changes_since(Versionstamp::ZERO, hundred).await,
+                Some(paging) => {
+                    store
+                        .changes_since_paged(Versionstamp::ZERO, hundred, paging)
+                        .await
+                }
+            }
+            .unwrap();
+            let events: Vec<usize> = sets.iter().map(|set| set.entries.len()).collect();
+            assert_eq!(events, [2500, 2500, 2500]);
         }
     });
 }

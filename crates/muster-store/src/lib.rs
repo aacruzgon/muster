@@ -24,6 +24,7 @@ mod write;
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 
+pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
@@ -1474,6 +1475,22 @@ pub trait Store: Send + Sync {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
+    /// [`Store::changes_since`] for a reader that keeps its own [`FeedPaging`] from one read
+    /// to the next: the notifier, each `GET /v1/stream`, the clock guard. `SHOW CHANGES`
+    /// returns whole change sets, as many as asked for, so each of its pages asks for as many
+    /// as fit a budget at the size of the largest the reader's last page held (GitHub #459).
+    /// [`Store::changes_since`] reads with paging of its own, which starts small again on
+    /// every call. A store whose replies have no size limit ignores `paging`, as the default
+    /// does.
+    fn changes_since_paged(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+        paging: &FeedPaging,
+    ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send {
+        let _ = paging;
+        self.changes_since(since, limit)
+    }
     /// Open tasks whose deferral, or whose parent's, ended in `(after, until]`: the
     /// notifier's "became ready" scan, since a deferral ending writes nothing.
     fn deferrals_ended(

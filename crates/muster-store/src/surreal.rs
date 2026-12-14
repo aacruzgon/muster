@@ -1208,8 +1208,6 @@ struct Shared {
     /// Held while a new session is opened, so concurrent callers open one between them.
     reconnecting: tokio::sync::Mutex<()>,
     clock: Mutex<ClockReading>,
-    /// How many change sets a page of `changes_since` asks for.
-    feed_paging: FeedPaging,
 }
 
 /// The SurrealDB implementation of [`Store`]. Cheap to clone: clones share the connection.
@@ -1279,12 +1277,12 @@ async fn newest_stamp_at_or_after(
                 let mut pages = 0_u32;
                 // `SHOW CHANGES` returns the whole change sets, `task`'s with every task its
                 // commit wrote: a page asks for as many as fit the budget (GitHub #459).
-                let sizes = FeedPaging::new(budget);
+                let sizes = FeedPaging::new();
                 loop {
-                    let size = sizes.size(paging.page);
+                    let size = sizes.size(budget, paging.page);
                     let mut res = tx.run(Stmt::show_changes(table, since, size)).await?;
                     let rows: Vec<ChangeRow> = res.take(0)?;
-                    sizes.read(rows.iter().map(ChangeRow::size).max());
+                    sizes.read_rows(&rows);
                     pages += 1;
                     read += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:
@@ -1511,7 +1509,6 @@ impl SurrealStore {
             .then(|| RenewAt::starting_now(options.session.renew_after()));
         Ok(Self {
             shared: Arc::new(Shared {
-                feed_paging: FeedPaging::new(options.feed_budget()),
                 options,
                 session: RwLock::new(Arc::new(Session {
                     conn,
@@ -1547,9 +1544,9 @@ impl SurrealStore {
         self.shared.options.transaction_timeout
     }
 
-    /// How many change sets a page of `changes_since` asks for ([`FeedPaging`]).
-    pub(crate) fn feed_paging(&self) -> &FeedPaging {
-        &self.shared.feed_paging
+    /// The bytes a page of the change feed should come to ([`ConnectOptions::feed_budget`]).
+    pub(crate) fn feed_budget(&self) -> u64 {
+        self.shared.options.feed_budget()
     }
 
     /// A new call's deadline.
@@ -2118,7 +2115,21 @@ impl Store for SurrealStore {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
-        crate::telemetry::observe("changes_since", feed::changes_since(self, since, limit)).await
+        let paging = FeedPaging::new();
+        self.changes_since_paged(since, limit, &paging).await
+    }
+
+    async fn changes_since_paged(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+        paging: &FeedPaging,
+    ) -> StoreResult<Vec<ChangeSet>> {
+        crate::telemetry::observe(
+            "changes_since",
+            feed::changes_since(self, since, limit, paging),
+        )
+        .await
     }
 
     async fn deferrals_ended(
@@ -3223,8 +3234,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
             assert!(found.complete && found.stamp.is_some(), "{found:?}");
-            // One page of `task`, and more than one of `event`: four change sets, then as
-            // many of 20 KB as fit 64 KiB.
+            // One page of `task`, and more than one of `event`: one change set, then as many
+            // of 20 KB as fit 64 KiB.
             assert!(found.pages >= 5, "{found:?}");
         });
     }
