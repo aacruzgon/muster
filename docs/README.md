@@ -14,6 +14,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Task lifecycle](lifecycle.md) | Statuses, transitions, who may make each |
 | [Concurrency and consistency](concurrency.md) | Atomic claims, write skew, leases, retries, idempotency |
 | [CLI and API](cli-and-api.md) | Commands, exit codes, the OpenAPI contract |
+| [Search index](search-index.md) | The tantivy index `musterd` keeps for `muster search`: its analyzer (SurrealDB's), ranking, the note cap, building it, recovery, measured at N4 |
 | [Notices](notices.md) | Who is told what: the holder and subscribers, notice kinds, `health` notices, the inbox, fetching, push adapters, delivery guarantees |
 | [Procedures](procedures.md) | *Accepted, not built yet* ([ADR 0010](decisions/0010-procedures.md)): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
