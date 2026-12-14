@@ -327,6 +327,28 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|e| Err(IndexError::Io(std::io::Error::other(e.to_string()))))
 }
 
+/// A build's task, aborted when the keeper drops it: a keeper that stops (its own task aborted,
+/// as `musterd`'s shutdown and the tests' crashes do) leaves no build behind to finish later and
+/// remove the generation the next keeper serves.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for Aborting<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
 /// The keeper, beside the notifier: opens or builds the index in `search_index` and keeps it
 /// current. With no `search_index` it keeps none, and never ends.
 ///
@@ -542,8 +564,11 @@ impl<S: Store + 'static> Keeper<S> {
                 cursor: start.get(),
                 built: start.get(),
             };
-            let building = tokio::spawn(build(self.state.clone(), self.root.clone(), mark));
-            tokio::pin!(building);
+            let mut building = Aborting(tokio::spawn(build(
+                self.state.clone(),
+                self.root.clone(),
+                mark,
+            )));
             // An import that committed during the build, whose route asked for another: it may
             // be stamped before the build began, and not have been visible to it.
             let mut again = false;
