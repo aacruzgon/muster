@@ -1563,7 +1563,8 @@ pub trait Store: Send + Sync {
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
     /// [`Store::changes_since`] for a reader that keeps its own [`FeedPaging`] from one read
-    /// to the next: the notifier, each `GET /v1/stream`, the clock guard. `SHOW CHANGES`
+    /// to the next: the notifier, each `GET /v1/stream`, the search index's keeper, the clock
+    /// guard. `SHOW CHANGES`
     /// returns whole change sets, as many as asked for, so each of its pages asks for as many
     /// as fit a budget at the size of the largest the reader's last page held (GitHub #459).
     /// [`Store::changes_since`] reads with paging of its own, which starts small again on

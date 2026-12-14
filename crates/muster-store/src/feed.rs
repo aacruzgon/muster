@@ -465,7 +465,7 @@ const FIRST_PAGE: u32 = 1;
 /// reply was past the limit, from which the pages grow again with what that one weighs.
 ///
 /// Each reader keeps its own ([`crate::Store::changes_since_paged`]): the notifier, each
-/// `GET /v1/stream`, the clock guard. Shared, a reader of small commits would make the next
+/// `GET /v1/stream`, the search index's keeper, the clock guard. Shared, a reader of small commits would make the next
 /// read of another ask for a thousand of the large ones it is about to read, and fail
 /// (GitHub #459).
 #[derive(Debug, Default)]

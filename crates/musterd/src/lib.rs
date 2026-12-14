@@ -208,7 +208,7 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
         }
     };
     // The change feed's connection, apart from the one the requests share: the notifier's, and
-    // every read of the feed (the stream's and the clock guard's). The SDK answers a reply past
+    // every read of the feed (the stream's, the search index keeper's and the clock guard's). The SDK answers a reply past
     // its limit by resetting the connection it came on, failing every call in flight there, so
     // the feed's reads, whose change sets grow with the data, can't fail requests (GitHub
     // #459). The schema was checked on the first.
@@ -697,8 +697,8 @@ impl<S> AppState<S> {
         }
     }
 
-    /// The same state with the change feed's readers on `store`: the notifier, the stream and
-    /// the clock guard. In `musterd serve` it is a connection of their own, so that a reply too
+    /// The same state with the change feed's readers on `store`: the notifier, the stream, the
+    /// search index's keeper and the clock guard. In `musterd serve` it is a connection of their own, so that a reply too
     /// large for the SDK, which resets the connection it came on and fails every call in
     /// flight there, can't fail the requests' calls (GitHub #459).
     #[must_use]
@@ -730,8 +730,8 @@ impl<S> AppState<S> {
         &self.store
     }
 
-    /// The store the notifier reads and writes through, and the stream and the clock guard
-    /// read the change feed through: [`AppState::store`] unless [`AppState::with_feed_store`]
+    /// The store the notifier reads and writes through, and the stream, the search index's
+    /// keeper and the clock guard read the change feed through: [`AppState::store`] unless [`AppState::with_feed_store`]
     /// gave it another.
     pub fn feed_store(&self) -> &S {
         &self.feed_store
