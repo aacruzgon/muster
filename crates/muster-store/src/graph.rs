@@ -175,10 +175,14 @@ mod tests {
         Link::new(LinkKind::Blocks, id(from), id(to)).unwrap()
     }
 
-    /// Walks two hops down from `uwb-1`, offering every link each hop, as `MemStore` does.
-    fn two_hops(links: &[Link]) -> Walked {
+    fn parent(from: u32, to: u32) -> Link {
+        Link::new(LinkKind::ParentOf, id(from), id(to)).unwrap()
+    }
+
+    /// Walks `hops` hops from `uwb-1`, offering every link each hop, as `MemStore` does.
+    fn walked(links: &[Link], hops: u32) -> Walked {
         let mut walk = GraphWalk::new(&id(1));
-        for _ in 0..2 {
+        for _ in 0..hops {
             links.iter().for_each(|link| walk.visit(link));
             if !walk.advance() {
                 break;
@@ -196,12 +200,12 @@ mod tests {
                 .flat_map(|from| (100..151).map(move |to| blocks(from, to)))
                 .take(MAX_LINKS - 40),
         );
-        let whole = two_hops(&links);
+        let whole = walked(&links, 2);
         assert_eq!(whole.links.len(), MAX_LINKS);
         assert!(!whole.truncated);
 
         links.push(blocks(41, 200));
-        let cut = two_hops(&links);
+        let cut = walked(&links, 2);
         assert_eq!(cut.links, whole.links);
         assert!(cut.truncated);
     }
@@ -211,9 +215,47 @@ mod tests {
         // The root and 511 tasks, then a link among them on the second hop.
         let mut links: Vec<_> = (2..=512).map(|n| blocks(1, n)).collect();
         links.push(blocks(2, 3));
-        let walked = two_hops(&links);
+        let walked = walked(&links, 2);
         assert_eq!(walked.tasks.len(), MAX_TASKS);
         assert_eq!(walked.links.len(), 512);
         assert!(!walked.truncated);
+    }
+
+    #[test]
+    fn a_link_one_walk_has_kept_still_leads_the_other_on() {
+        // uwb-4 blocks the root, so the walk up keeps 3->4 on its second hop. The walk
+        // down reaches uwb-3 on that hop too, takes 3->4 again on its third, and only so
+        // gets to what uwb-4 blocks besides the root.
+        let links = [
+            parent(1, 2),
+            parent(2, 3),
+            blocks(3, 4),
+            blocks(4, 1),
+            blocks(4, 5),
+        ];
+        let walked = walked(&links, 4);
+        assert!(walked.links.contains(&blocks(4, 5)), "{:?}", walked.links);
+    }
+
+    #[test]
+    fn a_hop_that_repeats_every_link_found_still_sees_the_first_one_omitted() {
+        // An epic waiting on its ten children, which block and parent 200 more tasks. The
+        // second hop offers the 20 links of the first again beside 2200 new ones, so it
+        // takes one row beyond the link limit to show that a link was left out.
+        let children = 2..12_u32;
+        let mut links: Vec<_> = children
+            .clone()
+            .flat_map(|c| [parent(1, c), blocks(c, 1)])
+            .collect();
+        for task in 100..300 {
+            links.extend(children.clone().map(|c| blocks(c, task)));
+            links.push(parent(2 + task % 10, task));
+        }
+        // Keep the offered rows just past the limit: 20 found, 2000 blocks, then parents.
+        links.retain(|l| l.kind() == LinkKind::Blocks || l.to().number.get() < 129);
+        assert_eq!(links.len(), MAX_LINKS + 1);
+        let walked = walked(&links, 2);
+        assert_eq!(walked.links.len(), MAX_LINKS);
+        assert!(walked.truncated);
     }
 }

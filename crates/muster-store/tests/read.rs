@@ -2025,8 +2025,9 @@ fn graph_flags_the_first_omitted_task_or_link() {
 }
 
 /// A hop's statements are limited to 2049 rows, so each must be ordered before it is cut:
-/// otherwise the walk keeps whichever links the database gave first. The dense case above
-/// cuts the blocks that leave a task; these cut the blocks that arrive and the children.
+/// otherwise the walk keeps whichever links the database gave first. Each case here is one
+/// task's links, which the database gives in no id order: the blocks that arrive, the blocks
+/// that leave and the children. A task has one parent, so that statement is never cut.
 #[test]
 fn graph_keeps_the_first_links_by_id_when_a_statement_is_cut() {
     run(|| async {
@@ -2052,6 +2053,7 @@ fn graph_keeps_the_first_links_by_id_when_a_statement_is_cut() {
             };
             FOR $n IN 3..2102 {
                 RELATE $root->parent_of->(type::record('task', ['epic', $n]));
+                RELATE (type::record('task', ['a1', 1]))->blocks->(type::record('task', ['epic', $n]));
             };
         ";
         server.sql(seed).await.unwrap();
@@ -2070,6 +2072,14 @@ fn graph_keeps_the_first_links_by_id_when_a_statement_is_cut() {
             .collect();
         assert_eq!(down.links, first);
         assert!(down.truncated);
+
+        // `epic-2` sorts first of what `a1-1` blocks.
+        let blocked = store.graph(&tid("a1-1"), limit(1)).await.unwrap();
+        let first: Vec<_> = (2..=512)
+            .map(|n| link(LinkKind::Blocks, "a1-1", &format!("epic-{n}")))
+            .collect();
+        assert_eq!(blocked.links, first);
+        assert!(blocked.truncated);
     });
 }
 
