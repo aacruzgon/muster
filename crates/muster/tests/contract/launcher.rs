@@ -854,6 +854,7 @@ for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 #[cfg(target_os = "linux")]
 const WITNESS: &str = r#"my $out = $ENV{OUT};
 $SIG{HUP} = sub { open my $f, '>>', "$out/witness"; print $f "HUP\n"; close $f };
+open my $ready, '>', "$out/witness-ready"; close $ready;
 for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 "#;
 
@@ -942,6 +943,8 @@ fn a_hangup_that_reached_the_whole_group_is_not_passed_on_again() {
     let terminal = bench.start(bench.under_a_terminal(&shell));
     bench.ticking(|| {
         bench.wait_for("ready");
+        // The detached command can be ready before the witness installs its HUP handler.
+        bench.wait_for("witness-ready");
         terminal.signal(Signal::SIGKILL);
         wait_until("the hangup of the group", || {
             bench.read("witness") == "HUP\n"
