@@ -47,6 +47,13 @@ pub(super) fn execute(
     args: &ClaimArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
+    // Fail closed: a `--token-socket` with no socket handed over would print the token.
+    if let (Some(m), None) = (args.token_socket, &args.token_out) {
+        return Err(CliError::command(
+            muster_core::ExitCode::BadInput,
+            NoSocket(m),
+        ));
+    }
     let claimed: ClaimResponse = match &args.id {
         Some(id) => shared::post(
             ctx,
@@ -146,6 +153,12 @@ fn undelivered(
     CliError::command(muster_core::ExitCode::BadInput, error)
 }
 
+/// `--token-socket` given, and no socket handed over: only a command line that
+/// `Cli::parse_with_claim` didn't parse can be so, and nothing is claimed.
+#[derive(Debug, thiserror::Error)]
+#[error("--token-socket {0}: no socket was handed over, so nothing is claimed")]
+struct NoSocket(i32);
+
 /// Why `claim --token-socket` failed once the claim was made. None of them carries the
 /// token.
 #[derive(Debug, thiserror::Error)]
@@ -164,8 +177,8 @@ enum Undelivered {
     #[error(
         "claimed {task}, but its token couldn't be written to the socket sent over \
          descriptor {fd} ({kind}), and releasing the claim failed ({release}): it stands \
-         until {lease_until}, and only `muster claim {task}` by this agent gives its token \
-         again"
+         until {lease_until}, and only `muster claim {task} --token-socket M` by this agent \
+         gives its token again"
     )]
     Stands {
         task: TaskId,
@@ -178,7 +191,7 @@ enum Undelivered {
     #[error(
         "{task} was already yours, but its token couldn't be written to the socket sent \
          over descriptor {fd} ({kind}); the claim stands until {lease_until}, and \
-         `muster claim {task}` by this agent gives its token again"
+         `muster claim {task} --token-socket M` by this agent gives its token again"
     )]
     AlreadyYours {
         task: TaskId,
@@ -456,6 +469,25 @@ mod tests {
             assert!(shown.out().contains(RELEASE_NOTE), "{}", shown.out());
         }
 
+        /// A `--token-socket` with no socket handed over fails closed: nothing is
+        /// claimed, and nothing printed.
+        #[test]
+        fn a_token_socket_without_its_socket_claims_nothing() {
+            let rig = rig();
+            let args = ClaimArgs {
+                id: Some("uwb-1".parse().unwrap()),
+                lease: None,
+                token_socket: Some(9),
+                token_out: None,
+            };
+            let e = rig
+                .execute_with(&Env::default(), |ctx, host| execute(ctx, &args, host))
+                .unwrap_err();
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+            assert!(e.problem().detail().contains("--token-socket 9"), "{e:?}");
+            assert_eq!(rig.task(&"uwb-1".parse().unwrap()).status, Status::Open);
+        }
+
         /// A claim that was already the caller's keeps its claim: the caller had its token.
         #[test]
         fn a_claim_already_yours_whose_token_cant_be_delivered_stands() {
@@ -476,6 +508,10 @@ mod tests {
             assert_eq!(e.exit_code(), ExitCode::BadInput);
             let detail = e.problem().detail().to_owned();
             assert!(detail.contains("was already yours"), "{detail}");
+            assert!(
+                detail.contains("--token-socket M` by this agent"),
+                "{detail}"
+            );
             assert!(!detail.contains(first.token.expose()), "{detail}");
             let again = rig.claim_as("human", &"uwb-1".parse().unwrap());
             assert_eq!(again.token, first.token);
