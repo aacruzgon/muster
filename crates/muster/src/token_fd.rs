@@ -191,8 +191,8 @@ pub(crate) fn read_fd(fd: i32) -> Result<ClaimToken, TokenFdError> {
 ///
 /// # Errors
 /// [`TokenFdError`]: `m` is 0, 1 or 2, isn't open or isn't a Unix socket whose peer is
-/// still there, the process can't be made non-dumpable, the caller writes nothing within
-/// [`SOCKET_WAIT`], or what it writes isn't a claim token.
+/// still there, the process can't be made non-dumpable, the caller writes nothing for
+/// [`SOCKET_WAIT`] (counted per read), or what it writes isn't a claim token.
 #[cfg(unix)]
 pub(crate) fn read_socket(m: i32) -> Result<ClaimToken, TokenFdError> {
     check_number(m)?;
