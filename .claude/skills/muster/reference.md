@@ -32,6 +32,16 @@ Every command takes `--json` and `--agent NAME`. `--project P` is also available
   open; neither stops a process that opened the CLI's memory or attached to it then (any
   process of the user under `ptrace_scope` 0, only an ancestor under 1)
   ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands)).
+- **A claim's token on a socket:** `muster claim [ID] --token-socket M` keeps a new claim's
+  token off standard output, which another process of the user can read through
+  `/proc/<pid>/fd/1` when it is a pipe. The CLI hides itself and hands over its socket as above
+  before it connects to the server; the caller checks the peer and writes one newline into the
+  socket to say it took it; only then is the claim made, and the token is written there, one
+  line, never on stdout, which shows `<on socket>` in its place (`--json`: in `token`). A socket
+  that can't be used, or no newline within 30 seconds, is exit 1 with nothing claimed. A token
+  that can't be delivered once claimed is exit 1, never printed, and a new claim is released.
+  The same window is left: a process that opened the CLI's memory or attached to it before it
+  hid itself can read the token from memory.
 
 ## Commands
 
@@ -52,7 +62,7 @@ The holder's writes (token from the environment, `--token`, `--token-fd` or `--t
 
 | Command | Does |
 | --- | --- |
-| `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready one; prints the token (`--json`: `ClaimResponse`, token in `token`) |
+| `muster claim [ID] [--lease 15m] [--token-socket M]` | Claim the task, or the top ready one; prints the token (`--json`: `ClaimResponse`, token in `token`), or with `--token-socket` writes it to a socket and prints `<on socket>` |
 | `muster renew ID [--lease 15m]` | Extend the lease (never to before its current end), or revive an expired one if nobody took the task since |
 | `muster note ID [--kind progress\|finding\|question\|report]` | Add a note from stdin (anyone may note any task) |
 | `muster release ID [--note - [--note-kind K]]` | Give the task back to ready |
