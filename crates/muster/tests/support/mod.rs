@@ -104,10 +104,15 @@ impl Muster {
     /// Runs `command`, made by [`Muster::command`] or [`Muster::command_of`], with `stdin`
     /// on its standard input, and what it did.
     pub(crate) fn run_command(&self, mut command: Command, stdin: &str) -> Run {
+        command.stdout(Stdio::piped());
+        self.run_command_keeping_stdout(command, stdin)
+    }
+
+    /// As [`Muster::run_command`], with the standard output `command` was given.
+    pub(crate) fn run_command_keeping_stdout(&self, mut command: Command, stdin: &str) -> Run {
         self.log.lock().unwrap().clear();
         let mut child = command
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
