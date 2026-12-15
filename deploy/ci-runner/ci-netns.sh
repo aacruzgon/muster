@@ -74,8 +74,9 @@ trap 'kill -TERM "$command_pid" 2>/dev/null || true' TERM INT
 while :; do
   done_pid=""
   wait -n -p done_pid "$inner" "$slirp" && status=0 || status=$?
-  # An empty done_pid means a signal interrupted the wait.
-  [[ -z "$done_pid" ]] || break
+  # A signal that interrupts the wait leaves done_pid unset (bash 5.2 unsets
+  # it rather than leaving it empty), so read it with a default under set -u.
+  [[ -z "${done_pid:-}" ]] || break
 done
 
 if [[ "$done_pid" == "$slirp" ]]; then
