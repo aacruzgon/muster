@@ -1,6 +1,6 @@
 //! Runs the real `muster` binary in a throwaway home with a valid configuration,
 //! against a local server that records every request and answers each one at once
-//! with a "not found" problem.
+//! with a "not found" problem, or with what a test's [`Answer`] gives for it.
 //!
 //! The server is what lets these tests outlive the stubs: a command that isn't built
 //! says so, and a built one asks the server, which answers in a millisecond. Either
@@ -45,6 +45,11 @@ impl Run {
     }
 }
 
+/// What a test answers a request with, given its text: a status and a JSON body, or
+/// `None` for "not found". It runs on the server's thread for that request, so it may
+/// wait before it answers.
+pub(crate) type Answer = Arc<dyn Fn(&str) -> Option<(u16, String)> + Send + Sync>;
+
 /// A config directory, and the binary run against it and its server.
 pub(crate) struct Muster {
     /// Holds the config directory for as long as the runs do.
@@ -57,8 +62,13 @@ impl Muster {
     /// A home with a good `config.toml`, naming the recording server, and a token
     /// file of mode 600. Tests take parts away through [`Muster::config_dir`].
     pub(crate) fn configured() -> Self {
+        Self::answering(Arc::new(|_| None))
+    }
+
+    /// As [`Muster::configured`], its server answering with `answer`.
+    pub(crate) fn answering(answer: Answer) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (server, log) = serve();
+        let (server, log) = serve(answer);
         let m = Self { dir, log };
         let config = m.config_dir();
         std::fs::create_dir(&config).unwrap();
@@ -137,7 +147,7 @@ pub(crate) fn set_mode(path: &std::path::Path, mode: u32) {
 }
 
 /// Starts the recording server: its address, and its log.
-fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
+fn serve(answer: Answer) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -145,16 +155,22 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let log = Arc::clone(&shared);
+            let given = Arc::clone(&answer);
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                let _ = respond(stream, &log, &*given);
             });
         }
     });
     (address, log)
 }
 
-/// Reads one request, records it, and answers "not found" with this API's versions.
-fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) -> std::io::Result<()> {
+/// Reads one request, records it, and answers what `answer` gives, or "not found", with
+/// this API's versions.
+fn respond(
+    stream: TcpStream,
+    log: &Mutex<Vec<String>>,
+    answer: &(dyn Fn(&str) -> Option<(u16, String)> + Send + Sync),
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut text = String::new();
     let mut length = 0;
@@ -177,17 +193,27 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) -> std::io::Result<()> {
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     text.push_str(&String::from_utf8_lossy(&body));
-    log.lock().unwrap().push(text);
-    let problem = serde_json::to_string(
-        &Problem::new(ExitCode::NotFound, "the test server has nothing").unwrap(),
-    )
-    .unwrap();
+    log.lock().unwrap().push(text.clone());
+    let (status, kind, body) = answer(&text).map_or_else(
+        || {
+            let problem = serde_json::to_string(
+                &Problem::new(ExitCode::NotFound, "the test server has nothing").unwrap(),
+            )
+            .unwrap();
+            (
+                "404 Not Found".to_owned(),
+                "application/problem+json",
+                problem,
+            )
+        },
+        |(status, body)| (format!("{status} Answered"), "application/json", body),
+    );
     let mut out = stream;
     write!(
         out,
-        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\
-         Content-Type: application/problem+json\r\nContent-Length: {}\r\n\
-         {HEADER_API_VERSION}: {API_VERSION}\r\n{HEADER_MIN_CLI_VERSION}: 0.1.0\r\n\r\n{problem}",
-        problem.len()
+        "HTTP/1.1 {status}\r\nConnection: close\r\n\
+         Content-Type: {kind}\r\nContent-Length: {}\r\n\
+         {HEADER_API_VERSION}: {API_VERSION}\r\n{HEADER_MIN_CLI_VERSION}: 0.1.0\r\n\r\n{body}",
+        body.len()
     )
 }

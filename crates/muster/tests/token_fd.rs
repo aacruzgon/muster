@@ -11,6 +11,12 @@
 //! `the_token_is_in_no_file_another_process_can_read` (`--token-fd`, its command line,
 //! environment and memory) and `an_attacker_in_the_window_never_gets_the_token`
 //! (`--token-socket`, against copies of its descriptors taken while it is dumpable).
+//!
+//! `claim --token-socket` sends the token the other way, against a server that answers
+//! a claim with [`TOKEN`]: it reaches the caller over the socket and never standard
+//! output, a token the caller drops is released, and on Linux the claim's connection is
+//! made once the binary is hidden, and the same attacker, reading standard output's pipe
+//! too, never gets it (`an_attacker_in_the_window_never_gets_a_claims_token`).
 
 mod support;
 
@@ -425,6 +431,283 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
         python,
         &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "5"],
         &["renew", "uwb-1"],
+    );
+    let c = counts(&run, &out);
+    eprintln!("{out}");
+    if c["window_copies"] == "0" {
+        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
+        return;
+    }
+    assert_ne!(c["stolen"], "0", "{out}");
+}
+
+/// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
+fn claim_answer() -> String {
+    serde_json::json!({
+        "task": "uwb-1",
+        "token": TOKEN,
+        "epoch": 1,
+        "lease_until": "2026-11-24T00:15:00Z",
+        "mode": "fresh",
+        "repeat": "new",
+    })
+    .to_string()
+}
+
+/// Whether `request` is a claim, of `uwb-1` or of the top ready task.
+fn is_claim(request: &str) -> bool {
+    let line = request.lines().next().unwrap_or_default();
+    line.contains("/tasks/uwb-1/claim ") || line.contains("/claims ")
+}
+
+/// A binary whose server answers a claim with [`TOKEN`], after `before` returns, and a
+/// release of `uwb-1` with the task released.
+fn claiming(before: impl Fn() + Send + Sync + 'static) -> Muster {
+    Muster::answering(std::sync::Arc::new(move |request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if is_claim(request) {
+            before();
+            Some((200, claim_answer()))
+        } else if line.contains("/tasks/uwb-1/release ") {
+            Some((
+                200,
+                include_str!("../../../tests/golden/release.json").to_owned(),
+            ))
+        } else {
+            None
+        }
+    }))
+}
+
+/// Runs `muster args --token-socket 3` through the claim caller's script in `mode`
+/// (`claim` or `claim-drop`): the run, the script's counts, and the binary's standard
+/// output. `out` is where that output is written.
+fn claim_over_socket(
+    m: &Muster,
+    python: &str,
+    mode: &str,
+    out: &std::path::Path,
+    args: &[&str],
+) -> (Run, std::collections::BTreeMap<String, String>, String) {
+    let out_path = out.to_str().unwrap();
+    let words = [mode, env!("CARGO_BIN_EXE_muster"), TOKEN, out_path];
+    let (run, text) = socket_caller(m, python, &words, args);
+    let c = counts(&run, &text);
+    let printed = std::fs::read_to_string(out).unwrap_or_default();
+    (run, c, printed)
+}
+
+#[test]
+fn a_claims_token_goes_over_the_socket_and_never_to_standard_output() {
+    let Some(python) = python() else { return };
+    let m = claiming(|| {});
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    for args in [
+        &["--json", "claim", "uwb-1"][..],
+        &["claim", "uwb-1"],
+        &["--json", "--project", "uwb", "claim"],
+    ] {
+        let (run, c, printed) = claim_over_socket(&m, python, "claim", &out, args);
+        assert_eq!(c["exit"], "0", "{args:?}: {c:?} {run:?}");
+        assert_eq!(c["got"], "1", "{args:?}: {c:?} {run:?}");
+        assert_eq!(c["stdout_token"], "0", "{args:?}: {printed}");
+        assert!(!printed.contains(TOKEN), "{args:?}: {printed}");
+        assert!(!run.stderr.contains(TOKEN), "{args:?}: {run:?}");
+        if args[0] == "--json" {
+            let shown: serde_json::Value = serde_json::from_str(&printed).unwrap();
+            assert_eq!(shown["token"], "<on socket>", "{printed}");
+            assert_eq!(shown["task"], "uwb-1", "{printed}");
+        } else {
+            assert!(printed.contains("\ntoken: <on socket>\n"), "{printed}");
+        }
+    }
+}
+
+/// The caller takes the socket and closes it before the claim's answer comes: the
+/// token can't be delivered, so the claim is released, with the token, and the command
+/// fails without printing it.
+#[test]
+fn a_claims_token_the_caller_drops_is_released_not_printed() {
+    let Some(python) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let dropped = dir.path().join("out.dropped");
+    let m = claiming(move || {
+        let start = std::time::Instant::now();
+        while !dropped.exists() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let (run, c, printed) = claim_over_socket(
+        &m,
+        python,
+        "claim-drop",
+        &out,
+        &["--json", "claim", "uwb-1"],
+    );
+    assert_eq!(c["exit"], "1", "{c:?} {run:?}");
+    assert_eq!(c["stdout_token"], "0", "{printed}");
+    assert_eq!(printed, "");
+    assert!(run.stderr.contains("so the claim was released"), "{run:?}");
+    assert!(!run.stderr.contains(TOKEN), "{run:?}");
+    let release = run
+        .requests
+        .iter()
+        .find(|r| r.contains("/tasks/uwb-1/release "))
+        .unwrap_or_else(|| panic!("no release: {run:?}"));
+    assert!(release.contains(TOKEN), "{release}");
+}
+
+#[test]
+fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
+    let m = claiming(|| {});
+    let run = through_sh(
+        &m,
+        r#"exec "$0" "$@" 9<&-"#,
+        &["claim", "uwb-1", "--token-socket", "9"],
+        &[],
+        "",
+    );
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("descriptor 9 isn't open"), "{run:?}");
+    assert!(run.requests.is_empty(), "{run:?}");
+    for (fd, name) in [("0", "input"), ("1", "output"), ("2", "error")] {
+        let run = m.run(&["claim", "uwb-1", "--token-socket", fd], &[]);
+        assert_eq!(run.code, Some(1), "{fd}: {run:?}");
+        assert!(run.stderr.contains(&format!("standard {name}")), "{run:?}");
+        assert!(run.requests.is_empty(), "{run:?}");
+    }
+    let run = with_fd3(&m, &["claim", "uwb-1", "--token-socket", "3"], &[], "");
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr
+            .contains("descriptor 3 can't be sent the token's socket"),
+        "{run:?}"
+    );
+    assert!(run.requests.is_empty(), "{run:?}");
+}
+
+/// The claim's connection, which brings the token, is opened by a process that has
+/// already hidden itself: when the server has the claim's request, and before it
+/// answers, the binary's memory can't be opened.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_claim_is_made_by_a_process_already_hidden() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let Some(python) = python() else { return };
+    if !may_open_a_childs_memory() {
+        return;
+    }
+    let (arrived, has_arrived) = channel::<()>();
+    let (go, wait_for_go) = channel::<()>();
+    let (arrived, wait_for_go) = (Mutex::new(arrived), Mutex::new(wait_for_go));
+    let m = claiming(move || {
+        arrived.lock().unwrap().send(()).unwrap();
+        let _ = wait_for_go
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let script = script();
+    let mut caller = m
+        .command_of(
+            python,
+            &[
+                "-I",
+                &script,
+                "claim",
+                env!("CARGO_BIN_EXE_muster"),
+                TOKEN,
+                out.to_str().unwrap(),
+                "--json",
+                "claim",
+                "uwb-1",
+            ],
+            &[("PATH", "/usr/bin:/bin")],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(caller.stdout.take().unwrap()).lines();
+    let pid: u32 = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|l| l.strip_prefix("pid=").map(|p| p.parse().unwrap()))
+        .expect("the caller started no child");
+    has_arrived
+        .recv_timeout(Duration::from_secs(20))
+        .expect("no claim came");
+    // The binary waits for the answer, holding the connection it made.
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem"));
+    go.send(()).unwrap();
+    let rest: Vec<String> = lines.map_while(Result::ok).collect();
+    caller.wait().unwrap();
+    let e = mem.expect_err("the claim's connection was made while the binary was dumpable");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    let last = rest.last().cloned().unwrap_or_default();
+    assert!(
+        last.contains("got=1") && last.contains("exit=0"),
+        "{rest:?}"
+    );
+}
+
+/// `claim --token-socket` against the attacker of
+/// [`an_attacker_in_the_window_never_gets_the_token`], which here also reads standard
+/// output's pipe through every copy it took of it: it gets everything the claim prints,
+/// and never the token.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_attacker_in_the_window_never_gets_a_claims_token() {
+    let Some(python) = python() else { return };
+    let m = claiming(|| {});
+    let trials = "20";
+    let (run, out) = socket_caller(
+        &m,
+        python,
+        &["race-claim", env!("CARGO_BIN_EXE_muster"), TOKEN, trials],
+        &["--json", "claim", "uwb-1"],
+    );
+    let c = counts(&run, &out);
+    eprintln!("{out}");
+    if c["window_copies"] == "0" {
+        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
+        return;
+    }
+    assert_eq!(c["stolen"], "0", "{out}");
+    assert_eq!(c["stolen_sockets"], "0", "{out}");
+    assert_eq!(c["refused"], c["forged_sent"], "{out}");
+    assert_eq!(c["got"], trials, "{out}");
+    assert_eq!(c["stdout_token"], "0", "{out}");
+    assert_eq!(c["late_copies"], "0", "{out}");
+    assert_eq!(c["exits"], "0", "{out}");
+}
+
+/// The control for the test above: the same attacker takes the token of a plain
+/// `claim`, which prints it on standard output. So the attacker is able, and keeping the
+/// token off standard output is what stops it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
+    let Some(python) = python() else { return };
+    let m = claiming(|| {});
+    let (run, out) = socket_caller(
+        &m,
+        python,
+        &[
+            "race-claim-stdout",
+            env!("CARGO_BIN_EXE_muster"),
+            TOKEN,
+            "5",
+        ],
+        &["--json", "claim", "uwb-1"],
     );
     let c = counts(&run, &out);
     eprintln!("{out}");

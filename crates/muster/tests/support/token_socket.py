@@ -20,6 +20,23 @@ usage:
       `race-trusting` is the control: its caller writes the token into the first socket
       it gets, without the peer check, so the attacker should get it.
 
+  `claim --token-socket 3`, the token on its way out (TOKEN is the one the test's server
+  answers the claim with; OUT is where the child's standard output is written):
+  python3 -I token_socket.py claim MUSTER TOKEN OUT ARG...
+      One careful claim: the caller takes only a socket whose peer is the child (pid and
+      uid), says so with a newline, and reads the token from it. Prints `pid=<child>` at
+      once, then one line of counts: `got=1` if the token came, and `stdout_token=1` if
+      it was on the child's standard output.
+  python3 -I token_socket.py claim-drop MUSTER TOKEN OUT ARG...
+      As `claim`, but the caller closes the socket once it has taken it, then prints
+      `dropped` and makes the file OUT.dropped, before the counts.
+  python3 -I token_socket.py race-claim|race-claim-stdout MUSTER TOKEN TRIALS ARG... (Linux only)
+      `race` for a claim: the attacker stops each child right after its exec, copies every
+      descriptor it can, standard output's pipe included, and reads every copy for as long
+      as the child lives. The caller reads the child's standard output only once it has
+      exited. `race-claim-stdout` is the control: a plain `claim`, which prints the token
+      on standard output, so the attacker should get it there.
+
 The child's environment is this process's, which the test sets.
 """
 
@@ -58,19 +75,30 @@ def peer(sock):
     return pid, uid
 
 
-def spawn(muster, args):
-    """`muster args... --token-socket 3`: the child, and the caller's end of the pair."""
-    caller, child_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    moved = high(os.dup(child_end.fileno()))
-    child_end.close()
-    pid = os.posix_spawn(
-        muster,
-        [muster, *args, "--token-socket", "3"],
-        dict(os.environ),
-        file_actions=[(os.POSIX_SPAWN_DUP2, moved, 3)],
-    )
-    os.close(moved)
-    return pid, caller
+def spawn(muster, args, stdout_pipe=False, with_socket=True):
+    """`muster args... --token-socket 3`: the child, the caller's end of the pair, and
+    with `stdout_pipe` the read end of a pipe on the child's standard output.
+    Without `with_socket`, `muster args...` and no socket."""
+    actions, close_after = [], []
+    caller = None
+    if with_socket:
+        caller, child_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        moved = high(os.dup(child_end.fileno()))
+        child_end.close()
+        actions.append((os.POSIX_SPAWN_DUP2, moved, 3))
+        close_after.append(moved)
+        args = [*args, "--token-socket", "3"]
+    out = None
+    if stdout_pipe:
+        out, write = os.pipe()
+        os.set_inheritable(out, False)
+        write = high(write)
+        actions.append((os.POSIX_SPAWN_DUP2, write, 1))
+        close_after.append(write)
+    pid = os.posix_spawn(muster, [muster, *args], dict(os.environ), file_actions=actions)
+    for fd in close_after:
+        os.close(fd)
+    return pid, caller, out
 
 
 def careful_caller(pid, caller, token, counts, trusting=False):
@@ -99,9 +127,77 @@ def careful_caller(pid, caller, token, counts, trusting=False):
     caller.close()
 
 
+def claim_reader(pid, caller, counts, drop=False):
+    """Waits for sockets over `caller`; takes the first whose peer is `pid` and this uid
+    (a newline says so), and reads the token from it, or with `drop` closes it. Refuses
+    every other. What it read."""
+    caller.settimeout(WAIT)
+    deadline = time.monotonic() + WAIT
+    while time.monotonic() < deadline:
+        try:
+            _data, fds, _flags, _addr = socket.recv_fds(caller, 1, 4)
+        except (TimeoutError, OSError):
+            break
+        if not fds and not _data:
+            break
+        for fd in fds:
+            got = socket.socket(fileno=fd)
+            if peer(got) != (pid, os.getuid()):
+                counts["refused"] += 1
+                got.close()
+                continue
+            got.sendall(b"\n")
+            caller.close()
+            if drop:
+                got.close()
+                print("dropped", flush=True)
+                if drop is not True:
+                    # The test's server waits for this file before it answers the claim.
+                    open(drop, "w").close()
+                return b""
+            got.settimeout(WAIT)
+            read = bytearray()
+            while True:
+                try:
+                    chunk = got.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                read.extend(chunk)
+            got.close()
+            return bytes(read)
+    caller.close()
+    return b""
+
+
+def drain(fd):
+    """All a pipe gives until its end."""
+    read = bytearray()
+    while chunk := os.read(fd, 4096):
+        read.extend(chunk)
+    os.close(fd)
+    return bytes(read)
+
+
+def claim(muster, token, out, args, drop=False):
+    counts = {"got": 0, "refused": 0, "stdout_token": 0}
+    pid, caller, stdout = spawn(muster, args, stdout_pipe=True)
+    print(f"pid={pid}", flush=True)
+    read = claim_reader(pid, caller, counts, out + ".dropped" if drop else False)
+    counts["got"] = int(read == token + b"\n")
+    printed = drain(stdout)
+    _, status = os.waitpid(pid, 0)
+    counts["stdout_token"] = int(token in printed)
+    counts["exit"] = os.waitstatus_to_exitcode(status)
+    with open(out, "wb") as f:
+        f.write(printed)
+    print(" ".join(f"{k}={v}" for k, v in counts.items()))
+
+
 def call(muster, token, args, hold=False):
     counts = {"written": 0, "refused": 0, "unwritten": 0}
-    pid, caller = spawn(muster, args)
+    pid, caller, _ = spawn(muster, args)
     careful_caller(pid, caller, token, counts)
     if hold:
         print(f"pid={pid}", flush=True)
@@ -130,6 +226,7 @@ def attacker(pid, token, counts, stop):
     tried = set()
     stolen = bytearray()
     forged = []
+    pipes = []
 
     def use(fd):
         # Whatever comes over it: data, and any descriptor, read too.
@@ -137,7 +234,8 @@ def attacker(pid, token, counts, stop):
             os.set_blocking(fd, False)
             s = socket.socket(fileno=fd)
         except OSError:
-            os.close(fd)
+            # Not a socket: a pipe (standard output's, say), read for as long as it lives.
+            pipes.append(fd)
             return
         try:
             for _ in range(3):
@@ -172,7 +270,8 @@ def attacker(pid, token, counts, stop):
 
     first = True
     while not stop.is_set():
-        for n in range(3, 24):
+        # Standard output (1), whose pipe a claim's caller reads, and 3 to 23.
+        for n in (1, *range(3, 24)):
             for how in ("getfd", "proc"):
                 if (n, how) in tried:
                     continue
@@ -201,6 +300,11 @@ def attacker(pid, token, counts, stop):
                 stolen.extend(mine.recv(4096))
             except (BlockingIOError, OSError):
                 pass
+        for fd in pipes:
+            try:
+                stolen.extend(os.read(fd, 4096))
+            except OSError:
+                pass
         time.sleep(0.001)
     for mine in forged:
         try:
@@ -209,6 +313,12 @@ def attacker(pid, token, counts, stop):
         except OSError:
             pass
         mine.close()
+    for fd in pipes:
+        try:
+            stolen.extend(os.read(fd, 4096))
+        except OSError:
+            pass
+        os.close(fd)
     os.close(pidfd)
     # Any 8 bytes of the token in what it took counts as a theft.
     taken = bytes(stolen)
@@ -221,7 +331,7 @@ def race(muster, token, trials, args, trusting):
                              "forged_sent", "stolen_sockets", "stolen")}
     exits = []
     for _ in range(trials):
-        pid, caller = spawn(muster, args)
+        pid, caller, _ = spawn(muster, args)
         # Stopped right after its exec: the dumpable window, held open.
         os.kill(pid, signal.SIGSTOP)
         stop = threading.Event()
@@ -236,10 +346,37 @@ def race(muster, token, trials, args, trusting):
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
 
 
+def race_claim(muster, token, trials, args, plain):
+    counts = {k: 0 for k in ("got", "refused", "window_copies", "late_copies", "forged_sent",
+                             "stolen_sockets", "stolen", "stdout_token")}
+    exits = []
+    for _ in range(trials):
+        pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain)
+        os.kill(pid, signal.SIGSTOP)
+        stop = threading.Event()
+        thief = threading.Thread(target=attacker, args=(pid, token, counts, stop), daemon=True)
+        thief.start()
+        if not plain:
+            read = claim_reader(pid, caller, counts)
+            counts["got"] += int(read == token + b"\n")
+        # Standard output only once the child is gone: the attacker reads first.
+        _, status = os.waitpid(pid, 0)
+        stop.set()
+        thief.join(5)
+        counts["stdout_token"] += int(token in drain(stdout))
+        exits.append(os.waitstatus_to_exitcode(status))
+    counts["exits"] = ",".join(sorted({str(e) for e in exits}))
+    print(" ".join(f"{k}={v}" for k, v in counts.items()))
+
+
 mode, muster, token = sys.argv[1], sys.argv[2], sys.argv[3].encode()
 if mode in ("call", "hold"):
     call(muster, token, sys.argv[4:], mode == "hold")
 elif mode in ("race", "race-trusting"):
     race(muster, token, int(sys.argv[4]), sys.argv[5:], mode == "race-trusting")
+elif mode in ("claim", "claim-drop"):
+    claim(muster, token, sys.argv[4], sys.argv[5:], mode == "claim-drop")
+elif mode in ("race-claim", "race-claim-stdout"):
+    race_claim(muster, token, int(sys.argv[4]), sys.argv[5:], mode == "race-claim-stdout")
 else:
     sys.exit(f"unknown mode {mode}")
