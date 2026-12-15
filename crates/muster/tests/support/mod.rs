@@ -11,7 +11,7 @@
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use muster_api::{API_VERSION, HEADER_API_VERSION, HEADER_MIN_CLI_VERSION, Problem};
@@ -98,8 +98,22 @@ impl Muster {
 
     /// Runs `muster args` with `env` set, and what it did.
     pub(crate) fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        self.run_command(self.command(args, env), "")
+    }
+
+    /// Runs `command`, made by [`Muster::command`] or [`Muster::command_of`], with `stdin`
+    /// on its standard input, and what it did.
+    pub(crate) fn run_command(&self, mut command: Command, stdin: &str) -> Run {
         self.log.lock().unwrap().clear();
-        let out = self.command(args, env).output().unwrap();
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that exits without reading its input leaves this pipe broken.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let out = child.wait_with_output().unwrap();
         // The server records a request before it answers, and the binary waits for
         // the answer, so every request is in the log by the time the binary exits.
         let requests = core::mem::take(&mut *self.log.lock().unwrap());
