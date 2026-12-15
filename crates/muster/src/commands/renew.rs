@@ -159,7 +159,7 @@ mod tests {
                 id: "uwb-1".parse().unwrap(),
                 token: None,
                 token_fd: None,
-                ready_fd: None,
+                token_socket: None,
             },
             lease: None,
         };

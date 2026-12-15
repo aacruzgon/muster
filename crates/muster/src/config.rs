@@ -11,9 +11,8 @@
 //!   `human` ([`agent_kind`], [`Launch`]).
 //! - **The project** is `--project`, then the current repo's mapping, then
 //!   `MUSTER_PROJECT`.
-//! - **The claim token** is `--token` or `--token-fd`, then `MUSTER_TOKEN` or
-//!   `MUSTER_TOKEN_FD`, but those two only for the task `MUSTER_TASK` names
-//!   ([`EnvClaim`]).
+//! - **The claim token** is `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only
+//!   for the task `MUSTER_TASK` names ([`EnvClaim`]).
 //!
 //! The process environment is read once, into an [`Environment`], so the rules above
 //! are tested on plain values.
@@ -28,7 +27,6 @@ use muster_core::{AgentId, AgentKind, ClaimToken, ExitCode, IdError, Machine, Pr
 use serde::Deserialize;
 
 use crate::error::CliError;
-use crate::token_fd::TokenFdError;
 
 /// The agent name when neither `--agent` nor `MUSTER_AGENT` gives one: the human at
 /// the terminal.
@@ -47,7 +45,7 @@ pub struct Environment {
     pub project: Option<String>,
     /// `MUSTER_AGENT`, as given: the name `--agent` doesn't give.
     pub agent: Option<String>,
-    /// `MUSTER_TASK`, `MUSTER_TOKEN` and `MUSTER_TOKEN_FD`.
+    /// `MUSTER_TASK` and `MUSTER_TOKEN`.
     pub claim: EnvClaim,
     /// `MUSTER_AGENT_KIND`, as given.
     pub agent_kind: Option<String>,
@@ -74,8 +72,7 @@ impl Environment {
             xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
             project: text("MUSTER_PROJECT"),
             agent: text("MUSTER_AGENT"),
-            claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN"))
-                .with_token_fd(text("MUSTER_TOKEN_FD")),
+            claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
             agent_kind: text("MUSTER_AGENT_KIND"),
             launcher: text("MUSTER_LAUNCHER"),
             run: text("MUSTER_RUN"),
@@ -112,9 +109,7 @@ impl Environment {
 }
 
 /// The claim `rex-agent` hands a worker spawned from a task: `MUSTER_TASK` names the
-/// task and `MUSTER_TOKEN` is the claim's token. A launcher that keeps the token out of
-/// the environment sets `MUSTER_TOKEN_FD` instead, the number of a descriptor the token
-/// is read from ([`crate::token_fd`]); both at once is refused.
+/// task and `MUSTER_TOKEN` is the claim's token.
 ///
 /// The token is sent only for that task. A worker that closes or blocks another task,
 /// such as a duplicate it found, would otherwise send its own claim's token there and
@@ -125,9 +120,6 @@ pub struct EnvClaim {
     task: Option<TaskId>,
     /// `MUSTER_TOKEN`, as given, parsed only when it is going to be sent.
     token: Option<String>,
-    /// `MUSTER_TOKEN_FD`, as given, parsed and read only when its token is going to be
-    /// sent.
-    token_fd: Option<String>,
 }
 
 impl fmt::Debug for EnvClaim {
@@ -136,12 +128,11 @@ impl fmt::Debug for EnvClaim {
         f.debug_struct("EnvClaim")
             .field("task", &self.task)
             .field("token", &self.token.as_ref().map(|_| ".."))
-            .field("token_fd", &self.token_fd)
             .finish()
     }
 }
 
-/// A `MUSTER_TOKEN` or `MUSTER_TOKEN_FD` that can't be sent.
+/// A `MUSTER_TOKEN` that can't be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EnvTokenError {
     /// It is set, to nothing. An empty token is never sent.
@@ -150,15 +141,6 @@ pub enum EnvTokenError {
     /// It isn't a claim token. The value is left out: it is a secret.
     #[error("MUSTER_TOKEN isn't a claim token (64 lowercase hex digits)")]
     Malformed,
-    /// Both are set: which one is the claim's is the launcher's mistake, not a guess.
-    #[error("MUSTER_TOKEN and MUSTER_TOKEN_FD are both set: set one")]
-    Both,
-    /// `MUSTER_TOKEN_FD` isn't a descriptor's number.
-    #[error("MUSTER_TOKEN_FD isn't a file descriptor number")]
-    NotAnFd,
-    /// Its descriptor gave no claim token.
-    #[error("MUSTER_TOKEN_FD: {0}")]
-    Fd(#[from] TokenFdError),
 }
 
 impl EnvClaim {
@@ -168,37 +150,21 @@ impl EnvClaim {
         Self {
             task: task.and_then(|s| s.parse().ok()),
             token,
-            token_fd: None,
         }
     }
 
-    /// The claim with `MUSTER_TOKEN_FD`'s value.
-    #[must_use]
-    pub fn with_token_fd(mut self, token_fd: Option<String>) -> Self {
-        self.token_fd = token_fd;
-        self
-    }
-
-    /// `MUSTER_TOKEN`, or the token read from `MUSTER_TOKEN_FD`, if it is the claim on
-    /// `id`: `None` when `MUSTER_TASK` names another task, or none, or neither is set.
-    /// The descriptor is read, and closed, only then.
+    /// `MUSTER_TOKEN` if it is the claim on `id`: `None` when `MUSTER_TASK` names
+    /// another task, or none, or `MUSTER_TOKEN` is unset.
     ///
     /// # Errors
-    /// When it is the claim on `id` but is empty or isn't a claim token, when both are
-    /// set, or when the descriptor gives no token. That is the environment's mistake and
-    /// is refused, not sent as `""` or ignored, and never made up for by the other.
+    /// When it is the claim on `id` but is empty or isn't a claim token. That is the
+    /// environment's mistake and is refused, not sent as `""` or ignored.
     pub fn token_for(&self, id: &TaskId) -> Result<Option<ClaimToken>, EnvTokenError> {
         if self.task.as_ref() != Some(id) {
             return Ok(None);
         }
-        let raw = match (&self.token, &self.token_fd) {
-            (Some(_), Some(_)) => return Err(EnvTokenError::Both),
-            (None, Some(fd)) => {
-                let fd = fd.parse().map_err(|_| EnvTokenError::NotAnFd)?;
-                return Ok(Some(crate::token_fd::read(fd, None)?));
-            }
-            (None, None) => return Ok(None),
-            (Some(raw), None) => raw,
+        let Some(raw) = &self.token else {
+            return Ok(None);
         };
         if raw.is_empty() {
             return Err(EnvTokenError::Empty);

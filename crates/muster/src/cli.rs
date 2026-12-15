@@ -53,7 +53,8 @@ impl TypedValueParser for ClaimTokenParser {
     }
 }
 
-/// A `--token-fd` value: a descriptor's number, which [`crate::token_fd::read`] judges.
+/// A `--token-fd` or `--token-socket` value: a descriptor's number, which
+/// [`crate::token_fd`] judges.
 fn fd_number(s: &str) -> Result<i32, String> {
     s.parse::<i32>()
         .ok()
@@ -61,14 +62,20 @@ fn fd_number(s: &str) -> Result<i32, String> {
         .ok_or_else(|| "a file descriptor's number, such as 3".to_owned())
 }
 
-/// The claim token read from `--token-fd`'s descriptor, or the bad-input error that says
-/// why there is none. The text doesn't repeat what was read.
-fn token_from_fd(fd: i32, ready: Option<i32>) -> Result<ClaimToken, clap::Error> {
-    crate::token_fd::read(fd, ready).map_err(|e| {
-        Cli::command().error(
-            clap::error::ErrorKind::InvalidValue,
-            format!("--token-fd: {e}"),
-        )
+/// The claim token read from `--token-fd`'s or `--token-socket`'s descriptor, `None`
+/// with neither, or the bad-input error that says why there is none. The text doesn't
+/// repeat what was read.
+fn token_from_descriptor(
+    token_fd: Option<i32>,
+    token_socket: Option<i32>,
+) -> Result<Option<ClaimToken>, clap::Error> {
+    let (flag, read) = match (token_fd, token_socket) {
+        (Some(fd), _) => ("--token-fd", crate::token_fd::read_fd(fd)),
+        (None, Some(m)) => ("--token-socket", crate::token_fd::read_socket(m)),
+        (None, None) => return Ok(None),
+    };
+    read.map(Some).map_err(|e| {
+        Cli::command().error(clap::error::ErrorKind::InvalidValue, format!("{flag}: {e}"))
     })
 }
 
@@ -346,9 +353,9 @@ pub struct RunArgs {
 
 /// The task and claim token of `renew` and `release`, which always need a token.
 ///
-/// `MUSTER_TOKEN` and `MUSTER_TOKEN_FD` aren't read by clap: `Cli::parse_with_claim`
-/// reads them, and only for the task `MUSTER_TASK` names ([`EnvClaim`]). It also reads
-/// `--token-fd`'s descriptor into [`TokenArgs::token`].
+/// `MUSTER_TOKEN` isn't read by clap: `Cli::parse_with_claim` reads it, and only for
+/// the task `MUSTER_TASK` names ([`EnvClaim`]). It also reads `--token-fd`'s or
+/// `--token-socket`'s descriptor into [`TokenArgs::token`].
 #[derive(Debug, Args)]
 pub struct TokenArgs {
     /// The task.
@@ -357,17 +364,19 @@ pub struct TokenArgs {
     /// as `rex-agent` sets both for a worker spawned from a task.
     #[arg(long, value_parser = ClaimTokenParser)]
     pub token: Option<ClaimToken>,
-    /// Read the claim token from inherited file descriptor FD (3 or above), up to its
-    /// first newline, and close it: the token is then in neither the command line nor
-    /// the environment. Refused with `--token`.
+    /// Read the claim token from inherited file descriptor FD (3 or above), an
+    /// anonymous pipe the caller wrote it into, up to its first newline, and close it:
+    /// the token is then in neither the command line nor the environment. Refused with
+    /// `--token`.
     #[arg(long, value_name = "FD", conflicts_with = "token", value_parser = fd_number)]
     pub token_fd: Option<i32>,
-    /// With `--token-fd`: once this process can't be read by others (non-dumpable, on
-    /// Linux), write one newline to inherited descriptor FD and close it, then read the
-    /// token. A caller that writes the token only after it closes that window.
-    #[arg(long, value_name = "FD", requires = "token_fd", conflicts_with = "token",
+    /// Get the claim token over a socket made after this process hid itself: send one
+    /// end of a new socket pair over inherited Unix socket FD (3 or above), the CLI's
+    /// end of the caller's socket pair, and read the token the caller writes into it
+    /// (docs/cli-and-api.md). Refused with `--token` or `--token-fd`.
+    #[arg(long, value_name = "FD", conflicts_with_all = ["token", "token_fd"],
           value_parser = fd_number)]
-    pub ready_fd: Option<i32>,
+    pub token_socket: Option<i32>,
 }
 
 /// `muster renew`.
@@ -400,30 +409,32 @@ pub struct ReleaseArgs {
 ///
 /// `MUSTER_TOKEN` isn't read by clap here: clap counts a value from the environment
 /// as given, so `--force` would conflict with the token `rex-agent` sets for every
-/// worker. `Cli::parse_with_claim` reads it instead, or `MUSTER_TOKEN_FD`, only without
-/// `--force` and only for the task `MUSTER_TASK` names ([`EnvClaim`]). It also reads
-/// `--token-fd`'s descriptor into [`HolderArgs::token`].
+/// worker. `Cli::parse_with_claim` reads it instead, only without `--force` and only
+/// for the task `MUSTER_TASK` names ([`EnvClaim`]). It also reads `--token-fd`'s or
+/// `--token-socket`'s descriptor into [`HolderArgs::token`].
 #[derive(Debug, Args)]
 pub struct HolderArgs {
     /// The claim token, while you hold the task; when absent, `MUSTER_TOKEN` if
     /// `MUSTER_TASK` names this task, as `rex-agent` sets both for its workers.
     #[arg(long, value_parser = ClaimTokenParser)]
     pub token: Option<ClaimToken>,
-    /// Read the claim token from inherited file descriptor FD (3 or above), up to its
-    /// first newline, and close it: the token is then in neither the command line nor
-    /// the environment. Refused with `--token`.
+    /// Read the claim token from inherited file descriptor FD (3 or above), an
+    /// anonymous pipe the caller wrote it into, up to its first newline, and close it:
+    /// the token is then in neither the command line nor the environment. Refused with
+    /// `--token`.
     #[arg(long, value_name = "FD", conflicts_with = "token", value_parser = fd_number)]
     pub token_fd: Option<i32>,
-    /// With `--token-fd`: once this process can't be read by others (non-dumpable, on
-    /// Linux), write one newline to inherited descriptor FD and close it, then read the
-    /// token. A caller that writes the token only after it closes that window.
-    #[arg(long, value_name = "FD", requires = "token_fd",
-          conflicts_with_all = ["token", "force"], value_parser = fd_number)]
-    pub ready_fd: Option<i32>,
+    /// Get the claim token over a socket made after this process hid itself: send one
+    /// end of a new socket pair over inherited Unix socket FD (3 or above), the CLI's
+    /// end of the caller's socket pair, and read the token the caller writes into it
+    /// (docs/cli-and-api.md). Refused with `--token` or `--token-fd`.
+    #[arg(long, value_name = "FD", conflicts_with_all = ["token", "token_fd"],
+          value_parser = fd_number)]
+    pub token_socket: Option<i32>,
     /// Act on a task another agent holds, without its token: its claim ends as
-    /// released, and the holder gets "lease lost" (exit 4). Refused with `--token` or
-    /// `--token-fd`; a `MUSTER_TOKEN` or `MUSTER_TOKEN_FD` in the environment is ignored.
-    #[arg(long, conflicts_with_all = ["token", "token_fd"])]
+    /// released, and the holder gets "lease lost" (exit 4). Refused with `--token`,
+    /// `--token-fd` or `--token-socket`; a `MUSTER_TOKEN` in the environment is ignored.
+    #[arg(long, conflicts_with_all = ["token", "token_fd", "token_socket"])]
     pub force: bool,
 }
 
@@ -756,19 +767,19 @@ pub enum ImportFormat {
 }
 
 impl Cli {
-    /// Parses a command line, then reads `--token-fd`'s descriptor, or fills in the
-    /// environment's claim ([`EnvClaim`]) where clap doesn't read it: `close` and
-    /// `block` ([`HolderArgs`]), `renew` and `release` ([`TokenArgs`]).
+    /// Parses a command line, then reads `--token-fd`'s or `--token-socket`'s
+    /// descriptor, or fills in the environment's claim ([`EnvClaim`]) where clap doesn't
+    /// read it: `close` and `block` ([`HolderArgs`]), `renew` and `release`
+    /// ([`TokenArgs`]).
     ///
-    /// An explicit `--token` or `--token-fd` wins: the environment isn't looked at, so
-    /// its descriptor isn't read either. `--token` with `--token-fd` is refused by clap.
+    /// An explicit `--token`, `--token-fd` or `--token-socket` wins: the environment
+    /// isn't looked at. Two of them together are refused by clap.
     ///
     /// # Errors
-    /// What clap refuses, a `--token-fd` that gives no claim token, an empty or
-    /// malformed `MUSTER_TOKEN` or a `MUSTER_TOKEN_FD` that gives none for the task it is
-    /// going to be sent for, both of them set for it, and a `renew` or `release` left
-    /// without a token: none of `--token`, `--token-fd`, `MUSTER_TOKEN` or
-    /// `MUSTER_TOKEN_FD` for this task.
+    /// What clap refuses, a descriptor that gives no claim token, an empty or malformed
+    /// `MUSTER_TOKEN` for the task it is going to be sent for, and a `renew` or
+    /// `release` left without a token: none of the three flags, nor a `MUSTER_TOKEN` for
+    /// this task.
     pub fn parse_with_claim(
         args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
         env: &EnvClaim,
@@ -783,16 +794,16 @@ impl Cli {
         };
         self.command = match self.command {
             Command::Close(mut a) => {
-                if let Some(fd) = a.holder.token_fd {
-                    a.holder.token = Some(token_from_fd(fd, a.holder.ready_fd)?);
+                if let Some(t) = token_from_descriptor(a.holder.token_fd, a.holder.token_socket)? {
+                    a.holder.token = Some(t);
                 } else if !a.holder.force && a.holder.token.is_none() {
                     a.holder = a.holder.with_env_token(from_env(&a.id)?);
                 }
                 Command::Close(a)
             }
             Command::Block(mut a) => {
-                if let Some(fd) = a.holder.token_fd {
-                    a.holder.token = Some(token_from_fd(fd, a.holder.ready_fd)?);
+                if let Some(t) = token_from_descriptor(a.holder.token_fd, a.holder.token_socket)? {
+                    a.holder.token = Some(t);
                 } else if !a.holder.force && a.holder.token.is_none() {
                     a.holder = a.holder.with_env_token(from_env(&a.id)?);
                 }
@@ -813,15 +824,15 @@ impl Cli {
 }
 
 impl TokenArgs {
-    /// Reads the token from `--token-fd`'s descriptor, or fills it from the
-    /// environment's claim when neither `--token` nor `--token-fd` was given.
+    /// Reads the token from `--token-fd`'s or `--token-socket`'s descriptor, or fills it
+    /// from the environment's claim when none of the three flags was given.
     ///
     /// # Errors
     /// When there is still no token, since `verb` needs one, the descriptor gives none,
-    /// or the environment's is empty, malformed or given twice.
+    /// or the environment's is empty or malformed.
     fn with_env_token(&mut self, env: &EnvClaim, verb: &str) -> Result<(), clap::Error> {
-        if let Some(fd) = self.token_fd {
-            self.token = Some(token_from_fd(fd, self.ready_fd)?);
+        if let Some(t) = token_from_descriptor(self.token_fd, self.token_socket)? {
+            self.token = Some(t);
         } else if self.token.is_none() {
             self.token = env
                 .token_for(&self.id)
@@ -831,8 +842,8 @@ impl TokenArgs {
             return Err(Cli::command().error(
                 clap::error::ErrorKind::MissingRequiredArgument,
                 format!(
-                    "`{verb} {id}` needs a claim token: `--token` or `--token-fd`, or \
-                     `MUSTER_TOKEN` or `MUSTER_TOKEN_FD` with `MUSTER_TASK` set to `{id}`",
+                    "`{verb} {id}` needs a claim token: `--token`, `--token-fd` or \
+                     `--token-socket`, or `MUSTER_TOKEN` with `MUSTER_TASK` set to `{id}`",
                     id = self.id
                 ),
             ));
@@ -1328,69 +1339,123 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_explicit_token_fd_wins_over_the_environment() {
-        let both = env_for_uwb_1().with_token_fd(Some("not a number".to_owned()));
-        for env in [env_for_uwb_1(), both] {
+    fn token_socket_reads_the_token_for_every_holder_write() {
+        for args in holder_writes("uwb-1") {
+            let (m, caller) = crate::token_fd::tests::socket_caller(&format!("{OTHER}\n"));
+            let m = m.to_string();
+            let mut args = args.clone();
+            args.extend(["--token-socket", &m]);
+            assert_eq!(
+                sent(&args, &EnvClaim::default()).unwrap(),
+                Some(OTHER.to_owned()),
+                "{args:?}"
+            );
+            assert!(caller.join().unwrap(), "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_flag_wins_over_muster_token() {
+        for args in holder_writes("uwb-1") {
+            let fd = pipe_with(OTHER).to_string();
+            let mut by_fd = args.clone();
+            by_fd.extend(["--token-fd", &fd]);
+            assert_eq!(
+                sent(&by_fd, &env_for_uwb_1()).unwrap(),
+                Some(OTHER.to_owned()),
+                "{by_fd:?}"
+            );
+            let (m, caller) = crate::token_fd::tests::socket_caller(OTHER);
+            let m = m.to_string();
+            let mut by_socket = args.clone();
+            by_socket.extend(["--token-socket", &m]);
+            assert_eq!(
+                sent(&by_socket, &env_for_uwb_1()).unwrap(),
+                Some(OTHER.to_owned()),
+                "{by_socket:?}"
+            );
+            assert!(caller.join().unwrap());
+        }
+        // And over a `MUSTER_TOKEN` that would be refused: it isn't looked at.
+        let fd = pipe_with(OTHER).to_string();
+        assert_eq!(
+            sent(
+                &["close", "uwb-1", "--token-fd", &fd],
+                &env(Some("uwb-1"), Some(""))
+            )
+            .unwrap(),
+            Some(OTHER.to_owned())
+        );
+    }
+
+    #[test]
+    fn the_token_flags_exclude_each_other_and_force_excludes_them_all() {
+        // Refused by clap before any descriptor is read.
+        for (one, two) in [
+            (["--token", TOKEN], ["--token-fd", "3"]),
+            (["--token", TOKEN], ["--token-socket", "3"]),
+            (["--token-fd", "3"], ["--token-socket", "4"]),
+        ] {
             for args in holder_writes("uwb-1") {
-                let fd = pipe_with(OTHER).to_string();
                 let mut args = args.clone();
-                args.extend(["--token-fd", &fd]);
+                args.extend(one);
+                args.extend(two);
+                let e = with_env(&args, &EnvClaim::default()).unwrap_err();
                 assert_eq!(
-                    sent(&args, &env).unwrap(),
-                    Some(OTHER.to_owned()),
-                    "{args:?} {env:?}"
+                    e.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+                assert_eq!(parse_error_exit(&e), ExitCode::BadInput);
+            }
+        }
+        for verb in ["close", "block"] {
+            for flag in ["--token-fd", "--token-socket"] {
+                let mut args = holder_writes("uwb-1")
+                    .into_iter()
+                    .find(|a| a[0] == verb)
+                    .unwrap();
+                args.extend(["--force", flag, "3"]);
+                let e = with_env(&args, &EnvClaim::default()).unwrap_err();
+                assert_eq!(
+                    e.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
                 );
             }
         }
+        // `--ready-fd` is gone: `--token-socket` replaced it.
+        assert!(!parses(&[
+            "renew",
+            "uwb-1",
+            "--token-fd",
+            "3",
+            "--ready-fd",
+            "4"
+        ]));
     }
 
     #[test]
-    fn token_and_token_fd_exclude_each_other_and_force_excludes_both() {
-        // Refused by clap before any descriptor is read.
-        for args in holder_writes("uwb-1") {
-            let mut args = args.clone();
-            args.extend(["--token", TOKEN, "--token-fd", "3"]);
-            let e = with_env(&args, &EnvClaim::default()).unwrap_err();
-            assert_eq!(
-                e.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{args:?}"
-            );
-            assert_eq!(parse_error_exit(&e), ExitCode::BadInput);
-        }
-        for verb in ["close", "block"] {
-            let mut args = holder_writes("uwb-1")
-                .into_iter()
-                .find(|a| a[0] == verb)
-                .unwrap();
-            args.extend(["--force", "--token-fd", "3"]);
-            let e = with_env(&args, &EnvClaim::default()).unwrap_err();
-            assert_eq!(
-                e.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_token_fd_that_isnt_a_descriptor_number_or_is_a_standard_one_is_refused() {
-        for bad in ["abc", "-1", "", "3.0", "99999999999"] {
-            let e =
-                with_env(&["renew", "uwb-1", "--token-fd", bad], &EnvClaim::default()).unwrap_err();
-            assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{bad:?}");
-        }
-        // 0, 1 and 2 are the command's own streams: refused, never read, never closed.
-        for (fd, name) in [("0", "input"), ("1", "output"), ("2", "error")] {
-            for args in holder_writes("uwb-1") {
-                let mut args = args.clone();
-                args.extend(["--token-fd", fd]);
-                let e = with_env(&args, &env_for_uwb_1()).unwrap_err();
-                assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
-                let text = e.to_string();
-                assert!(text.contains(&format!("standard {name}")), "{text}");
-                // No fall back to the environment's token.
-                assert!(!text.contains(TOKEN), "{text}");
+    fn a_descriptor_that_isnt_a_number_or_is_a_standard_one_is_refused() {
+        for flag in ["--token-fd", "--token-socket"] {
+            for bad in ["abc", "-1", "", "3.0", "99999999999"] {
+                let e = with_env(&["renew", "uwb-1", flag, bad], &EnvClaim::default()).unwrap_err();
+                assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{flag} {bad:?}");
+            }
+            // 0, 1 and 2 are the command's own streams: refused, never read, never closed.
+            for (fd, name) in [("0", "input"), ("1", "output"), ("2", "error")] {
+                for args in holder_writes("uwb-1") {
+                    let mut args = args.clone();
+                    args.extend([flag, fd]);
+                    let e = with_env(&args, &env_for_uwb_1()).unwrap_err();
+                    assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+                    let text = e.to_string();
+                    assert!(text.contains(flag), "{text}");
+                    assert!(text.contains(&format!("standard {name}")), "{text}");
+                    // No fall back to the environment's token.
+                    assert!(!text.contains(TOKEN), "{text}");
+                }
             }
         }
     }
@@ -1421,102 +1486,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn muster_token_fd_is_the_claim_on_muster_task_only() {
-        use std::io::{Read as _, Write as _};
-        use std::os::fd::AsRawFd as _;
-
-        let fd_env = |fd: i32| env(Some("uwb-1"), None).with_token_fd(Some(fd.to_string()));
-        for args in holder_writes("uwb-1") {
-            let fd = pipe_with(TOKEN);
-            assert_eq!(
-                sent(&args, &fd_env(fd)).unwrap(),
-                Some(TOKEN.to_owned()),
-                "{args:?}"
-            );
-        }
-        // For another task, under `--force`, or beside `--token`, it isn't read: the
-        // pipe still holds the token. The descriptor stays this test's own.
-        let (mut reader, mut writer) = std::io::pipe().unwrap();
-        writer.write_all(TOKEN.as_bytes()).unwrap();
-        drop(writer);
-        let unread = fd_env(reader.as_raw_fd());
-        assert_eq!(sent(&["close", "uwb-2"], &unread).unwrap(), None);
-        assert_eq!(sent(&["close", "uwb-1", "--force"], &unread).unwrap(), None);
-        assert_eq!(
-            sent(&["renew", "uwb-1", "--token", OTHER], &unread).unwrap(),
-            Some(OTHER.to_owned())
-        );
-        assert!(with_env(&["renew", "uwb-2"], &unread).is_err());
-        let mut left = String::new();
-        reader.read_to_string(&mut left).unwrap();
-        assert_eq!(left, TOKEN);
-    }
-
-    #[test]
-    fn muster_token_and_muster_token_fd_together_are_refused() {
-        let both = env_for_uwb_1().with_token_fd(Some("3".to_owned()));
-        for args in holder_writes("uwb-1") {
-            let e = with_env(&args, &both).unwrap_err();
-            assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+    fn a_socket_caller_that_writes_no_token_is_refused_without_a_fallback() {
+        for (text, says) in [("", "gave no token"), ("abc\n", "isn't a claim token")] {
+            let (m, caller) = crate::token_fd::tests::socket_caller(text);
+            let m = m.to_string();
+            let e =
+                with_env(&["renew", "uwb-1", "--token-socket", &m], &env_for_uwb_1()).unwrap_err();
+            assert!(caller.join().unwrap());
+            assert_eq!(parse_error_exit(&e), ExitCode::BadInput);
             let msg = e.to_string();
-            assert!(msg.contains("both set"), "{msg}");
+            assert!(
+                msg.contains("--token-socket") && msg.contains(says),
+                "{msg}"
+            );
             assert!(!msg.contains(TOKEN), "{msg}");
         }
-        // Only for the task they are the claim on.
-        assert_eq!(sent(&["close", "uwb-2"], &both).unwrap(), None);
     }
 
     #[test]
-    fn a_muster_token_fd_that_isnt_a_number_or_is_standard_is_refused_for_its_task() {
-        for (bad, says) in [
-            ("x", "isn't a file descriptor number"),
-            ("", "isn't a file"),
-            ("1", "standard output"),
-        ] {
-            let e = with_env(
-                &["renew", "uwb-1"],
-                &env(Some("uwb-1"), None).with_token_fd(Some(bad.to_owned())),
-            )
-            .unwrap_err();
-            assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{bad:?}");
-            assert!(e.to_string().contains(says), "{bad:?}: {e}");
-        }
-    }
-
-    #[test]
-    fn clap_itself_never_reads_muster_token_fd() {
+    fn clap_itself_never_reads_the_descriptor_flags_from_the_environment() {
         let cmd = Cli::command();
         for verb in ["block", "close", "renew", "release"] {
-            let fd = cmd
-                .find_subcommand(verb)
-                .unwrap()
-                .get_arguments()
-                .find(|a| a.get_id() == "token_fd")
-                .unwrap();
-            assert_eq!(fd.get_env(), None, "{verb}");
-        }
-    }
-
-    #[test]
-    fn ready_fd_needs_token_fd() {
-        for args in holder_writes("uwb-1") {
-            for extra in [
-                &["--ready-fd", "4"][..],
-                &["--ready-fd", "4", "--token", TOKEN],
-            ] {
-                let mut args = args.clone();
-                args.extend(extra);
-                let e = with_env(&args, &EnvClaim::default()).unwrap_err();
-                assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+            for id in ["token_fd", "token_socket"] {
+                let arg = cmd
+                    .find_subcommand(verb)
+                    .unwrap()
+                    .get_arguments()
+                    .find(|a| a.get_id() == id)
+                    .unwrap();
+                assert_eq!(arg.get_env(), None, "{verb} {id}");
             }
-        }
-        for verb in ["close", "block"] {
-            let mut args = holder_writes("uwb-1")
-                .into_iter()
-                .find(|a| a[0] == verb)
-                .unwrap();
-            args.extend(["--force", "--ready-fd", "4"]);
-            assert!(with_env(&args, &EnvClaim::default()).is_err(), "{args:?}");
         }
     }
 }

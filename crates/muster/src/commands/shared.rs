@@ -86,8 +86,8 @@ pub enum CommandError {
     },
     /// A command that needs a claim token and has none.
     #[error(
-        "`{verb}` needs a claim token: --token or --token-fd, or MUSTER_TOKEN or \
-         MUSTER_TOKEN_FD with MUSTER_TASK set"
+        "`{verb}` needs a claim token: --token, --token-fd or --token-socket, or \
+         MUSTER_TOKEN with MUSTER_TASK set"
     )]
     NoToken {
         /// The command.

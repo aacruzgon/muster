@@ -25,8 +25,9 @@ zstd.workspace = true
 # (`extended-siginfo`: a small C shim, built with the `cc` that `ring` already needs).
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
 # `process`: `prctl(PR_SET_DUMPABLE)` on Linux, before a claim token is read from a
-# descriptor (`token_fd.rs`).
-nix = { workspace = true, features = ["process"] }
+# descriptor; `socket` and `uio`: the socket pair `--token-socket` sends over `SCM_RIGHTS`
+# (`token_fd.rs`).
+nix = { workspace = true, features = ["process", "socket", "uio"] }
 
 [target.'cfg(unix)'.dependencies]
 socket2.workspace = true

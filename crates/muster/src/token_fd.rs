@@ -1,50 +1,66 @@
-//! The claim token read from an inherited file descriptor: `--token-fd N` and
-//! `MUSTER_TOKEN_FD=N` (docs/cli-and-api.md, "Commands").
+//! The claim token read from an inherited descriptor instead of the command line or the
+//! environment: `--token-fd N` and `--token-socket M` (docs/cli-and-api.md, "Commands").
 //!
 //! A token in the command line or in the environment can be read by any other process
 //! of the same user while the CLI runs (`/proc/<pid>/cmdline` and `/proc/<pid>/environ`
-//! on Linux, `ps -E` on macOS). A caller that keeps the token to itself writes it into a
-//! pipe instead and passes the read end as descriptor `N`: the token is then in neither.
+//! on Linux, `ps -E` on macOS). These two modes keep it out of both.
 //!
-//! The CLI reads descriptor `N` up to the first newline or the end of the file, at most
-//! [`MAX_LEN`] bytes, and closes it. Standard input, output and error (0, 1 and 2) are
-//! refused, so the token never takes the place of a report on standard input. A
-//! descriptor that isn't open, can't be read, gives nothing, gives too much or gives
-//! something that isn't a claim token is refused: there is no fallback to
-//! `MUSTER_TOKEN`.
+//! - **`--token-fd N`**: the caller writes the token into an anonymous pipe before the
+//!   CLI starts and passes the read end as descriptor `N`. The CLI reads it up to the
+//!   first newline or the end, at most [`MAX_LEN`] bytes, and closes it.
+//! - **`--token-socket M`**: `M` is the CLI's end of a Unix socket pair the caller made.
+//!   The CLI makes a second socket pair of its own, sends one end to the caller over `M`
+//!   (one newline byte carrying it as `SCM_RIGHTS`), closes `M` and that end, and reads
+//!   the token from the end it kept, as for `--token-fd`, waiting at most
+//!   [`SOCKET_WAIT`]. The caller writes the token into the end it received, and only if
+//!   that end's peer credentials (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS) name
+//!   the CLI's pid and the caller's own uid.
 //!
-//! Two more ways in stay open to a process of the same user: the CLI's memory once the
-//! token is in it (`/proc/<pid>/mem`, `gdb -p` where Yama's `ptrace_scope` is 0), and the
-//! pipe itself, which `/proc/<pid>/fd/N` opens a second time for whoever reads it first.
-//! On Linux the CLI therefore makes itself non-dumpable (`PR_SET_DUMPABLE` 0) before it
-//! opens `N`: the kernel then lets no other process of the user, only root, open its
-//! `mem`, `fd` or `environ`, or attach to it. The process was dumpable from its `exec`
-//! until then, so a caller writes the token only once the CLI says it is ready: with
-//! `--ready-fd M`, the CLI writes one newline to descriptor `M` and closes it after the
-//! bit is set and before it reads. A caller without `--ready-fd` that writes the token
-//! first leaves it in the pipe, open to `/proc/<pid>/fd/N`, for that short window.
+//! On Linux the CLI makes itself non-dumpable (`PR_SET_DUMPABLE` 0) before it touches
+//! either descriptor: from then on no other process of the user, only root, can open its
+//! `/proc/<pid>/mem`, `fd` or `environ`, copy one of its descriptors with `pidfd_getfd`,
+//! or attach to it. Between its `exec` and that call it is dumpable, and a process of the
+//! same user can take a copy of any descriptor it holds, a copy that stays valid after
+//! the bit is set (the audit of #558 took the token pipe in 20 of 20 trials). That is why
+//! `--token-socket` exists: the socket the token travels on is made after the bit is set,
+//! so no copy of it can be taken; a copy of `M`, taken in the window, can only send the
+//! caller a socket of its own, which the peer-credential check refuses. With
+//! `--token-fd` the token sits in a pipe that could be copied in the window: use it
+//! where the window doesn't matter. Neither mode stops a debugger that attaches in the
+//! window (Yama `ptrace_scope` 0) and injects code; a binary the user can't read,
+//! installed by root, starts non-dumpable and closes that too (a follow-up).
 //!
-//! macOS has no `/proc`, and lets a process of the same user read another's memory only
-//! with the debugging rights a signed debugger or root has, so nothing is set there:
-//! `ptrace(PT_DENY_ATTACH)` would also stop the user's own debugger and crash reporter,
-//! and nix offers no safe call for it. `--ready-fd` works there as on Linux.
+//! macOS has no `/proc` and no `pidfd_getfd`, and lets a process of the same user attach
+//! to another only with a signed debugger's rights or root's, as long as Developer Mode
+//! (`DevToolsSecurity`) is off; with it on, the user's own `lldb` attaches to a `muster`
+//! built without the hardened runtime. Nothing is set there: `ptrace(PT_DENY_ATTACH)`
+//! would also turn away the user's own debugger, and nix has no safe call for it.
 //!
-//! On a system that isn't Unix there are no inherited descriptors to name, and every
-//! `--token-fd` is refused.
+//! Both descriptors are inherited: nothing in this process owns them, and the CLI reads
+//! the token while it parses its command line, before it opens anything of its own. That
+//! is what lets [`read_fd`] and [`read_socket`] close them through a raw number without
+//! `unsafe`, which the workspace forbids. Standard input, output and error (0, 1 and 2)
+//! are refused, never read or closed. Every failure is refused with a reason that never
+//! repeats what was read, and there is no fallback to `MUSTER_TOKEN`. On a system that
+//! isn't Unix both are always refused.
 
 use core::fmt;
+use core::time::Duration;
 use std::io;
 
 use muster_core::ClaimToken;
 
 /// The most bytes read before a newline: a token is 64, so anything this long is no
 /// token, and reading stops.
-pub const MAX_LEN: usize = 256;
+pub(crate) const MAX_LEN: usize = 256;
+
+/// How long `--token-socket` waits for the token once it has sent its socket.
+pub(crate) const SOCKET_WAIT: Duration = Duration::from_secs(30);
 
 /// Why a descriptor gave no claim token. None of them repeats what was read: it may be a
 /// real token with a typo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum TokenFdError {
+pub(crate) enum TokenFdError {
     /// 0, 1 or 2: the command's own standard input, output or error.
     #[error(
         "descriptor {0} is standard {name}: pass the token on descriptor 3 or above",
@@ -54,6 +70,10 @@ pub enum TokenFdError {
     /// Nothing is open at that number.
     #[error("descriptor {0} isn't open")]
     NotOpen(i32),
+    /// `/dev/fd` is missing (on Linux it is `/proc/self/fd`), so no descriptor can be
+    /// opened by its number.
+    #[error("descriptor {0} can't be read: there is no /dev/fd (is /proc mounted?)")]
+    NoDevFd(i32),
     /// It is open but can't be read: a socket, or a descriptor open only for writing.
     #[error("descriptor {fd} can't be read: {kind}")]
     Unreadable {
@@ -62,6 +82,21 @@ pub enum TokenFdError {
         /// What opening or reading it failed with.
         kind: io::ErrorKind,
     },
+    /// `--token-socket`'s descriptor couldn't take the socket: it isn't a Unix socket,
+    /// or the caller closed its end.
+    #[error("descriptor {fd} can't be sent the token's socket: {errno}")]
+    NotSent {
+        /// The descriptor.
+        fd: i32,
+        /// What sending failed with.
+        errno: nix::errno::Errno,
+    },
+    /// The socket pair couldn't be made.
+    #[error("the token's socket can't be made: {0}")]
+    NoSocket(nix::errno::Errno),
+    /// The caller wrote nothing within [`SOCKET_WAIT`].
+    #[error("descriptor {0} gave no token within {secs} seconds", secs = SOCKET_WAIT.as_secs())]
+    TimedOut(i32),
     /// It ended, or its first line did, before any byte.
     #[error("descriptor {0} gave no token")]
     Empty(i32),
@@ -71,21 +106,12 @@ pub enum TokenFdError {
     /// What it gave isn't 64 lowercase hex digits.
     #[error("what descriptor {0} gave isn't a claim token (64 lowercase hex digits)")]
     Malformed(i32),
-    /// The readiness descriptor is the token's own.
-    #[error("--ready-fd {0} is the descriptor the token is read from: give another")]
-    ReadySame(i32),
-    /// The readiness descriptor is a standard one, isn't open, or can't be written.
-    #[error("--ready-fd {fd} can't be written: {kind}")]
-    ReadyUnwritable {
-        /// The descriptor.
-        fd: i32,
-        /// What opening or writing it failed with.
-        kind: io::ErrorKind,
-    },
     /// The process couldn't make itself non-dumpable, so the token isn't read.
+    #[cfg(target_os = "linux")]
     #[error("this process can't hide its memory from other processes ({0}), so it reads no token")]
     NotHidden(io::ErrorKind),
     /// Not a Unix system.
+    #[cfg(not(unix))]
     #[error("a token can be read from a descriptor only on a Unix system")]
     Unsupported,
 }
@@ -98,69 +124,165 @@ fn standard_name(fd: i32) -> impl fmt::Display {
     }
 }
 
-/// Reads the claim token from inherited descriptor `fd` and closes it, having first made
-/// this process non-dumpable on Linux and, with `ready`, written one newline to that
-/// descriptor and closed it ([the module](self)).
-///
-/// # Errors
-/// [`TokenFdError`]: either descriptor is 0, 1 or 2 (it is left alone), `fd` isn't open
-/// or can't be read, `ready` is `fd` or can't be written, the process can't be made
-/// non-dumpable, or what `fd` gave isn't a claim token. An open `fd` is closed whatever
-/// it gave.
-#[cfg(unix)]
-pub fn read(fd: i32, ready: Option<i32>) -> Result<ClaimToken, TokenFdError> {
+/// Refuses a standard or negative descriptor before anything is done with it.
+fn check_number(fd: i32) -> Result<(), TokenFdError> {
     if (0..=2).contains(&fd) {
         return Err(TokenFdError::Standard(fd));
     }
     if fd < 0 {
         return Err(TokenFdError::NotOpen(fd));
     }
-    if let Some(m) = ready {
-        if m == fd {
-            return Err(TokenFdError::ReadySame(fd));
-        }
-        if !(3..).contains(&m) {
-            return Err(TokenFdError::ReadyUnwritable {
-                fd: m,
-                kind: io::ErrorKind::InvalidInput,
-            });
-        }
+    Ok(())
+}
+
+/// `--token-fd`: the token from inherited descriptor `fd`, an anonymous pipe the caller
+/// wrote it into, read once this process is non-dumpable (on Linux).
+///
+/// `fd` is closed on every path past the number's check, unless it isn't open.
+///
+/// # Ownership
+/// `fd` must be inherited and owned by nothing in this process: it is closed through its
+/// number. The command line is parsed before anything else is opened, which holds that.
+///
+/// # Errors
+/// [`TokenFdError`]: `fd` is 0, 1 or 2, isn't open or can't be read, the process can't
+/// be made non-dumpable, or what `fd` gave isn't a claim token.
+#[cfg(unix)]
+pub(crate) fn read_fd(fd: i32) -> Result<ClaimToken, TokenFdError> {
+    check_number(fd)?;
+    let token = hide().and_then(|()| {
+        // Opening `/dev/fd/N` is `dup(N)` on macOS and the BSDs. On Linux it opens the
+        // same pipe again (a regular file from its start), and fails for a socket. A
+        // non-dumpable process may still open its own.
+        let file = std::fs::File::open(format!("/dev/fd/{fd}")).map_err(|e| open_error(fd, &e))?;
+        from_reader(file, fd)
+    });
+    if token != Err(TokenFdError::NotOpen(fd)) {
+        close_inherited(fd);
     }
-    hide()?;
-    // Opening `/dev/fd/N` is `dup(N)` on macOS and the BSDs, and on Linux opens the same
-    // pipe or file again: either way it reads what `N` holds, and fails if `N` isn't
-    // open, without `unsafe`, which the workspace forbids. A non-dumpable process may
-    // still open its own.
-    let file = std::fs::File::open(format!("/dev/fd/{fd}")).map_err(|e| match e.kind() {
-        // macOS says EBADF, Linux ENOENT, for a number nothing is open at.
-        io::ErrorKind::NotFound => TokenFdError::NotOpen(fd),
-        _ if e.raw_os_error() == Some(nix::libc::EBADF) => TokenFdError::NotOpen(fd),
-        kind => TokenFdError::Unreadable { fd, kind },
-    })?;
-    if let Some(m) = ready
-        && let Err(kind) = signal_ready(m)
-    {
-        close(fd);
-        return Err(TokenFdError::ReadyUnwritable { fd: m, kind });
-    }
-    let token = from_reader(file, fd);
-    close(fd);
     token
 }
 
-/// Every `--token-fd` is refused here: see the module.
+/// `--token-socket`: the token from a socket pair this process makes once it is
+/// non-dumpable (on Linux), one end of which it sends over inherited descriptor `m`, the
+/// CLI's end of the caller's socket pair ([the module](self)).
+///
+/// `m` is closed on every path past the number's check, unless it isn't open.
+///
+/// # Ownership
+/// As for [`read_fd`].
+///
+/// # Errors
+/// [`TokenFdError`]: `m` is 0, 1 or 2, isn't open or isn't a Unix socket whose peer is
+/// still there, the process can't be made non-dumpable, the caller writes nothing within
+/// [`SOCKET_WAIT`], or what it writes isn't a claim token.
+#[cfg(unix)]
+pub(crate) fn read_socket(m: i32) -> Result<ClaimToken, TokenFdError> {
+    check_number(m)?;
+    let mut closed = false;
+    let token = hide().and_then(|()| {
+        let (kept, theirs) = socket_pair()?;
+        let stream = std::os::unix::net::UnixStream::from(kept);
+        // Before its peer is sent: macOS refuses a socket option (EINVAL) once the peer
+        // has closed it.
+        stream
+            .set_read_timeout(Some(SOCKET_WAIT))
+            .map_err(|e| TokenFdError::Unreadable {
+                fd: m,
+                kind: e.kind(),
+            })?;
+        send_socket(m, &theirs)?;
+        close_inherited(m);
+        closed = true;
+        drop(theirs);
+        from_reader(stream, m).map_err(|e| match e {
+            TokenFdError::Unreadable {
+                kind: io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut,
+                ..
+            } => TokenFdError::TimedOut(m),
+            other => other,
+        })
+    });
+    if !closed && token != Err(TokenFdError::NotOpen(m)) {
+        close_inherited(m);
+    }
+    token
+}
+
+/// Every descriptor mode is refused here: see the module.
 ///
 /// # Errors
 /// Always [`TokenFdError::Unsupported`].
 #[cfg(not(unix))]
-pub fn read(_fd: i32, _ready: Option<i32>) -> Result<ClaimToken, TokenFdError> {
+pub(crate) fn read_fd(_fd: i32) -> Result<ClaimToken, TokenFdError> {
     Err(TokenFdError::Unsupported)
 }
 
+/// As [`read_fd`].
+///
+/// # Errors
+/// Always [`TokenFdError::Unsupported`].
+#[cfg(not(unix))]
+pub(crate) fn read_socket(_m: i32) -> Result<ClaimToken, TokenFdError> {
+    Err(TokenFdError::Unsupported)
+}
+
+/// What opening `/dev/fd/<fd>` failed with, as a refusal.
+#[cfg(unix)]
+fn open_error(fd: i32, e: &io::Error) -> TokenFdError {
+    match e.kind() {
+        io::ErrorKind::NotFound if !std::path::Path::new("/dev/fd").exists() => {
+            TokenFdError::NoDevFd(fd)
+        }
+        // macOS says EBADF, Linux ENOENT, for a number nothing is open at.
+        io::ErrorKind::NotFound => TokenFdError::NotOpen(fd),
+        _ if e.raw_os_error() == Some(nix::libc::EBADF) => TokenFdError::NotOpen(fd),
+        kind => TokenFdError::Unreadable { fd, kind },
+    }
+}
+
+/// A Unix stream socket pair, neither end inherited by a process this one starts.
+#[cfg(unix)]
+fn socket_pair() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), TokenFdError> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+    // macOS has no `SOCK_CLOEXEC`; both ends are closed there before anything is started.
+    #[cfg(target_os = "linux")]
+    let flags = SockFlag::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = SockFlag::empty();
+    socketpair(AddressFamily::Unix, SockType::Stream, None, flags).map_err(TokenFdError::NoSocket)
+}
+
+/// Sends `theirs` over `m`: one newline byte, carrying it as `SCM_RIGHTS`.
+#[cfg(unix)]
+fn send_socket(m: i32, theirs: &std::os::fd::OwnedFd) -> Result<(), TokenFdError> {
+    use std::os::fd::AsRawFd as _;
+
+    use nix::errno::Errno;
+    use nix::sys::socket::{ControlMessage, MsgFlags, UnixAddr, sendmsg};
+
+    let fds = [theirs.as_raw_fd()];
+    let byte = [io::IoSlice::new(b"\n")];
+    loop {
+        match sendmsg::<UnixAddr>(
+            m,
+            &byte,
+            &[ControlMessage::ScmRights(&fds)],
+            MsgFlags::empty(),
+            None,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINTR) => {}
+            Err(Errno::EBADF) => return Err(TokenFdError::NotOpen(m)),
+            Err(errno) => return Err(TokenFdError::NotSent { fd: m, errno }),
+        }
+    }
+}
+
 /// Makes this process non-dumpable on Linux, so no other non-root process can open its
-/// `/proc/<pid>/mem`, `fd` or `environ`, or attach to it, for the rest of its life (an
-/// `exec` would make it dumpable again; the commands that read a token start none that
-/// get it). It also leaves no core dump.
+/// `/proc/<pid>/mem`, `fd` or `environ`, copy its descriptors, or attach to it, for the
+/// rest of its life (an `exec` would make it dumpable again; the commands that read a
+/// token start none that get it). It also leaves no core dump.
 #[cfg(target_os = "linux")]
 fn hide() -> Result<(), TokenFdError> {
     nix::sys::prctl::set_dumpable(false)
@@ -177,37 +299,12 @@ fn hide() -> Result<(), TokenFdError> {
     Ok(())
 }
 
-/// Tells the caller the token may be written: one newline on descriptor `m`, which is
-/// then closed, so a caller waiting for the end of the file sees it too.
-#[cfg(unix)]
-fn signal_ready(m: i32) -> Result<(), io::ErrorKind> {
-    use std::io::Write as _;
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .open(format!("/dev/fd/{m}"))
-        .and_then(|mut file| file.write_all(b"\n"))
-        .map_err(|e| {
-            if e.raw_os_error() == Some(nix::libc::EBADF) {
-                io::ErrorKind::NotFound
-            } else {
-                e.kind()
-            }
-        });
-    // Not open: nothing to close.
-    if written != Err(io::ErrorKind::NotFound) {
-        close(m);
-    }
-    written
-}
-
 /// Closes inherited descriptor `fd`, so a process this one starts doesn't inherit it.
 ///
 /// `nix::unistd::close` takes what can be turned into a raw descriptor; this is one that
-/// nothing in this process owns. The CLI reads the token while it parses its command
-/// line, before it opens anything itself, so `fd`, which was open when `read` opened its
-/// copy, is the one the caller passed down and no file of this process's.
+/// nothing in this process owns ([the module](self), "Both descriptors are inherited").
 #[cfg(unix)]
-fn close(fd: i32) {
+pub(crate) fn close_inherited(fd: i32) {
     struct Inherited(i32);
     impl std::os::fd::IntoRawFd for Inherited {
         fn into_raw_fd(self) -> std::os::fd::RawFd {
@@ -252,13 +349,52 @@ fn from_reader(mut input: impl io::Read, fd: i32) -> Result<ClaimToken, TokenFdE
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn from(bytes: &[u8]) -> Result<ClaimToken, TokenFdError> {
         from_reader(bytes, 7)
+    }
+
+    /// The caller's side of `--token-socket`, in this process: the CLI's end of a socket
+    /// pair, for [`read_socket`] to own and close, and a thread that receives the CLI's
+    /// socket over the other end and writes `text` into it. The thread gives back
+    /// whether a socket came.
+    #[cfg(unix)]
+    pub(crate) fn socket_caller(text: &str) -> (i32, std::thread::JoinHandle<bool>) {
+        use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+
+        use nix::sys::socket::{ControlMessageOwned, MsgFlags, UnixAddr, recvmsg, send};
+
+        let (ours, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let text = text.to_owned();
+        let caller = std::thread::spawn(move || {
+            let mut byte = [0_u8; 1];
+            let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
+            let mut iov = [io::IoSliceMut::new(&mut byte)];
+            let Ok(msg) = recvmsg::<UnixAddr>(
+                ours.as_raw_fd(),
+                &mut iov,
+                Some(&mut space),
+                MsgFlags::empty(),
+            ) else {
+                return false;
+            };
+            let Some(ControlMessageOwned::ScmRights(fds)) = msg.cmsgs().unwrap().next() else {
+                return false;
+            };
+            let mut rest = text.as_bytes();
+            while !rest.is_empty() {
+                let n = send(fds[0], rest, MsgFlags::empty()).unwrap();
+                rest = &rest[n..];
+            }
+            // Received by this thread and owned by nothing else.
+            close_inherited(fds[0]);
+            true
+        });
+        (cli.into_raw_fd(), caller)
     }
 
     #[test]
@@ -318,15 +454,17 @@ mod tests {
     #[test]
     fn standard_descriptors_are_refused_and_left_open() {
         for fd in 0..=2 {
-            assert_eq!(read(fd, None).unwrap_err(), TokenFdError::Standard(fd));
+            assert_eq!(read_fd(fd).unwrap_err(), TokenFdError::Standard(fd));
+            assert_eq!(read_socket(fd).unwrap_err(), TokenFdError::Standard(fd));
         }
         assert!(
-            read(1, None)
+            read_fd(1)
                 .unwrap_err()
                 .to_string()
                 .contains("standard output")
         );
-        assert_eq!(read(-1, None).unwrap_err(), TokenFdError::NotOpen(-1));
+        assert_eq!(read_fd(-1).unwrap_err(), TokenFdError::NotOpen(-1));
+        assert_eq!(read_socket(-1).unwrap_err(), TokenFdError::NotOpen(-1));
     }
 
     #[cfg(unix)]
@@ -338,9 +476,9 @@ mod tests {
         let (reader, mut writer) = io::pipe().unwrap();
         writer.write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
         // The read end is handed over as an inherited descriptor would be: owned by
-        // nothing in this process, so `read` may close it.
+        // nothing in this process, so `read_fd` may close it.
         let fd = reader.into_raw_fd();
-        assert_eq!(read(fd, None).unwrap().expose(), TOKEN);
+        assert_eq!(read_fd(fd).unwrap().expose(), TOKEN);
         // Its read end is closed: the pipe has no reader left.
         let e = writer.write_all(b"more").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
@@ -349,41 +487,50 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_empty_pipe_is_no_token_and_is_closed_too() {
+        use std::io::Write as _;
         use std::os::fd::IntoRawFd as _;
 
-        let (reader, writer) = io::pipe().unwrap();
-        drop(writer);
+        let (reader, mut writer) = io::pipe().unwrap();
         let fd = reader.into_raw_fd();
-        assert_eq!(read(fd, None), Err(TokenFdError::Empty(fd)));
+        writer.write_all(b"\n").unwrap();
+        assert_eq!(read_fd(fd), Err(TokenFdError::Empty(fd)));
+        let e = writer.write_all(b"more").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[cfg(unix)]
     #[test]
-    fn ready_fd_gets_one_newline_before_the_token_is_read_and_is_closed() {
-        use std::io::{Read as _, Write as _};
-        use std::os::fd::IntoRawFd as _;
-
-        let (token_reader, mut token_writer) = io::pipe().unwrap();
-        let (mut ready_reader, ready_writer) = io::pipe().unwrap();
-        token_writer.write_all(TOKEN.as_bytes()).unwrap();
-        drop(token_writer);
-        let (fd, m) = (token_reader.into_raw_fd(), ready_writer.into_raw_fd());
-        assert_eq!(read(fd, Some(m)).unwrap().expose(), TOKEN);
-        // One newline, then the end: the write end was closed.
-        let mut said = Vec::new();
-        ready_reader.read_to_end(&mut said).unwrap();
-        assert_eq!(said, b"\n");
+    fn a_socket_pair_gives_the_token_over_a_socket_made_for_it() {
+        let (m, caller) = socket_caller(&format!("{TOKEN}\n"));
+        assert_eq!(read_socket(m).unwrap().expose(), TOKEN);
+        assert!(caller.join().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn ready_fd_must_be_another_descriptor_and_no_standard_one() {
-        assert_eq!(read(5, Some(5)), Err(TokenFdError::ReadySame(5)));
-        for m in [0, 1, 2, -1] {
-            assert!(
-                matches!(read(5, Some(m)), Err(TokenFdError::ReadyUnwritable { fd, .. }) if fd == m),
-                "{m}"
-            );
-        }
+    fn a_socket_caller_that_writes_nothing_gives_no_token() {
+        let (m, caller) = socket_caller("");
+        assert_eq!(read_socket(m), Err(TokenFdError::Empty(m)));
+        assert!(caller.join().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_no_socket_to_send_over_and_is_closed() {
+        use std::io::Read as _;
+        use std::os::fd::IntoRawFd as _;
+
+        let (mut reader, writer) = io::pipe().unwrap();
+        let m = writer.into_raw_fd();
+        let e = read_socket(m).unwrap_err();
+        assert!(
+            matches!(e, TokenFdError::NotSent { fd, errno: nix::errno::Errno::ENOTSOCK } if fd == m),
+            "{e:?}"
+        );
+        // The write end was closed: the reader sees the end.
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -395,7 +542,7 @@ mod tests {
         let (reader, mut writer) = io::pipe().unwrap();
         writer.write_all(TOKEN.as_bytes()).unwrap();
         drop(writer);
-        read(reader.into_raw_fd(), None).unwrap();
+        read_fd(reader.into_raw_fd()).unwrap();
         assert!(!nix::sys::prctl::get_dumpable().unwrap());
     }
 }
