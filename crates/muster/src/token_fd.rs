@@ -626,12 +626,14 @@ pub(crate) mod tests {
             assert_eq!(send(fd, ack, MsgFlags::empty()).unwrap(), ack.len());
             let mut got = Vec::new();
             let mut buf = [0_u8; 128];
-            while read {
-                match recv(fd, &mut buf, MsgFlags::empty()) {
-                    Ok(0) => break,
-                    Ok(n) => got.extend_from_slice(&buf[..n]),
-                    Err(nix::errno::Errno::EINTR) => {}
-                    Err(e) => panic!("{e}"),
+            if read {
+                loop {
+                    match recv(fd, &mut buf, MsgFlags::empty()) {
+                        Ok(0) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                        Err(nix::errno::Errno::EINTR) => {}
+                        Err(e) => panic!("{e}"),
+                    }
                 }
             }
             // Received by this thread and owned by nothing else.

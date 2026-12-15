@@ -8,7 +8,7 @@
 //! With `--token-socket M` the token is written to a socket instead, never on standard
 //! output, which shows [`ON_SOCKET`] in its place. The socket was handed over while the
 //! command line was parsed, before the claim's connection was made
-//! ([`crate::token_fd`]). If the token can't be written there once the claim is made, a
+//! (`token_fd.rs`). If the token can't be written there once the claim is made, a
 //! new claim is released, since nobody holds its token, and the command fails (exit 1):
 //! there is never a fall back to standard output.
 
@@ -489,7 +489,7 @@ mod tests {
             let c = rig.claim_as("human", &"uwb-1".parse().unwrap());
             // The token the release is sent with is dead, so the server refuses it.
             let dead = ClaimResponse {
-                token: ClaimToken::from_hex(&"b".repeat(64)).unwrap(),
+                token: ClaimToken::from_hex("b".repeat(64)).unwrap(),
                 repeat: Repeat::New,
                 ..c.clone()
             };
