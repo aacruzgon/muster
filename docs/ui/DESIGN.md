@@ -146,7 +146,7 @@ The decision card for `muster ask` / `answer`: the question, short context, **op
 At 54 columns and with no images, the overview keeps its reading order and gets shorter: two-line strips without machine prefixes, a four-cell lease bar, text horizon, cell sparklines, the monitoring chain, since-you-left and the board. This layout *is* the text twin of `@overview`.
 
 ### 12 Agents: orchestrators and each project's agents
-*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)); not built. The decisions it leaves to the user are at its end.*
+*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)); not built. The user's decisions of the same day are at its end.*
 
 The Agents tab (`3`, `@agents`) answers "who answers for each project, and who works on it?". Several orchestrators can share one `musterd`: in the wireframe, `mac:orchestrator` runs project `app` from the Mac and `build-box:orchestrator` runs `ops` and `web` from the other machine. Today's UI names one first responder, the unlaunched agent seen last, so the second orchestrator shows nowhere; its agents column lists only claim holders, which an orchestrator never is; and nothing in `/v1` ties an agent to a project ([README](README.md#running-it)).
 
@@ -170,33 +170,35 @@ The Agents tab (`3`, `@agents`) answers "who answers for each project, and who w
 
 **Addresses.** `@agents` is the tab; `@agents/<project>` one project's section (`@agents/app`), as `@health/<check>` is a check; `@agents.orchestrators`, `@agents.people` and `@agents.others` its left column's regions; `@agents?group=machine` (or `orchestrator`) the other groupings. An agent's detail stays `@agent/<machine>:<name>`.
 
-**What the contract needs.** One read-only field: `AgentView.watching`, the projects of the agent's live task-notice subscriptions in key order, and `watching_every_project`, true when one of them is for every project (no sentinel key). `musterd` fills both from `Store::subscriptions`, which already lists every live subscription, so no store change and no migration; `openapi.yaml` gains two optional response fields, which `oasdiff` doesn't count as a break; `muster agents` prints them. It changes one rule: `GET /v1/subscriptions` answers "never another agent's", and `/v1/agents` would show which projects another agent watches, though not its notice kinds or when it lapses. Until a server sends the field, the UI uses today's rule, listing every agent it matches instead of the one seen last, marked `inferred`, with its projects "not known".
+**What the contract needs.** One read-only field: `AgentView.watching`, the projects of the agent's live task-notice subscriptions in key order, and `watching_every_project`, true when one of them is for every project (no sentinel key). `musterd` fills both from `Store::subscriptions`, which already lists every live subscription, so no store change and no migration; `openapi.yaml` gains two optional response fields, which `oasdiff` doesn't count as a break; `muster agents` prints them. It changes one rule: `GET /v1/subscriptions` answers "never another agent's", and `/v1/agents` shows which projects another agent watches, the project keys and nothing more: not its notice kinds or when it lapses (decision 4 below). Until a server sends the field, the UI uses today's rule, listing every agent it matches instead of the one seen last, marked `inferred`, with its projects "not known".
 
-The options weighed for each question, with what each would need:
+The options weighed for each question, with what each would need; the one taken on 2026-12-14 is marked:
 
 | Question | Option | Contract | Against the existing rules |
 | --- | --- | --- | --- |
-| Who is an orchestrator | **Its live subscription, no launcher** (recommended) | `AgentView.watching`; no migration | Uses what `rex-agent` already records; passive reads are untouched; misses an orchestrator until its first subscription |
+| Who is an orchestrator | **Its live subscription, no launcher** (taken) | `AgentView.watching`; no migration | Uses what `rex-agent` already records; passive reads are untouched; misses an orchestrator until its first subscription |
 | | A reported role: `Muster-Agent-Role` from `MUSTER_AGENT_ROLE` (`orchestrator`, `worker`), set by `rex-agent` for its workers and on its calls as the orchestrator, and by the orchestrator's own start line | the header in `muster-api`; an `AgentRole` growing set in `muster-core`; the store's `AgentReport`; `schema/migrations/0007_agent_role.surql`; `AgentView.role`; the CLI reading and checking the variable; `rex-agent` | The same shape as kind, launcher and run, but the agent's own word (P6), and every orchestrator's environment must carry it; kind is rewritten at each refresh, so a call without the header would clear the role unless the role is kept until another replaces it, a new rule |
 | | Today's inference, every match listed | none | Counts an agent run by hand outside a launcher, and gives no projects |
 | | Registration: `muster agent --role orchestrator --project app,ops`, a `PUT` of the caller's own record | a new operation and body; a migration for the role and the projects; a CLI command | Explicit, but one more step each session, and stale when a session ends without unregistering; orchestrators are named per session |
-| Its projects | **Its subscriptions** (recommended) | the same field | Exactly who is told about the project |
+| Its projects | **Its subscriptions** (taken) | the same field | Exactly who is told about the project |
 | | Recorded activity: an `agent_project:[agent, project]` row with `last_at`, refreshed at most once a minute on each recorded request naming a project (a `project` query or body, a task id in the path) | a migration; a write beside `last_seen`'s; `AgentView.projects` | Shows where it acted, not what it answers for: an auditor reading another project's task would count; passive reads skip it, as `last_seen` does |
 | | Reported: `Muster-Agent-Projects` from `MUSTER_PROJECTS` | a header, a migration, a field | Another variable to keep right, and the agent's word |
 | | Configured: a project's `orchestrator` setting | a migration and an admin write | Stale, since an orchestrator's name changes with its session |
-| The first responder | **Per project** (recommended), the attention line naming the one for what needs you | none beyond the above | P5 per project; the silence rule per project |
+| The first responder | **Per project** (taken), the attention line naming the one for what needs you | none beyond the above | P5 per project; the silence rule per project |
 | | One, globally, as today | none | Hides every other orchestrator |
 
-A link from each worker to the orchestrator that spawned it (`Muster-Agent-Parent` from a `MUSTER_PARENT` that `rex-agent` sets) would make "by orchestrator" exact rather than by project; it needs a header, a migration and a field, and nothing in this design depends on it.
+A link from each worker to the orchestrator that spawned it (`Muster-Agent-Parent` from a `MUSTER_PARENT` that `rex-agent` sets) would make "by orchestrator" exact rather than by project; it needs a header, a migration and a field, and nothing in this design depends on it. Not now (decision 5).
 
-**Decisions for the user** (each with the design's recommendation first):
+**Decisions taken (2026-12-14).** The user decided 1 to 4 on [the design's pull request](https://github.com/aacruzgon/muster/pull/549); 5 and 6 follow the design's recommendation and are taken by default, so the user can still change them at review:
 
-1. How Muster knows an orchestrator: by its live subscription and no launcher (recommended), by a reported `Muster-Agent-Role`, by today's inference listing every match, or by registration.
-2. How its projects are known: its subscriptions (recommended), recorded activity, a reported header, or a project setting.
-3. Whether `/v1/agents` may show which projects another agent's subscriptions watch (recommended: yes, the projects only, not the kinds or the lapse), which changes "never another agent's" for subscriptions.
-4. The first responder per project, with the attention line naming the one for what needs you (recommended), or one globally as today.
-5. The worker-to-orchestrator link: not now (recommended), or a `Muster-Agent-Parent` header with the rest.
-6. How long retired agents stay on the tab: the last 7 days, folded (recommended), or not at all.
+1. **Who is an orchestrator:** an agent with a live task-notice subscription and no launcher (not a person, a view or a reporter). Not a reported `Muster-Agent-Role`, not today's inference alone (kept only for a server without `watching`), not registration.
+2. **Its projects:** the projects its live subscriptions name. Not recorded activity, a reported header or a project setting.
+3. **The first responder:** one per project, the attention line naming the one for what needs you, with `+N` for the others.
+4. **What `/v1/agents` shows of another agent's subscriptions:** the project keys it watches (`watching`, `watching_every_project`), and nothing more.
+5. **The worker-to-orchestrator link** (`Muster-Agent-Parent`): not now. *(Taken by default.)*
+6. **Retired agents on the tab:** those of the last 7 days, folded. *(Taken by default.)*
+
+Open, for the build: an orchestrator on another host than the workers it spawns, or one that spawns with `--no-push`, isn't subscribed by `rex-agent` ([rex-agent](../rex-agent-integration.md#notifications)), so it shows under *not tied to a project* until it runs `muster watch` for its projects.
 
 ## 5. Interactions
 
@@ -292,7 +294,7 @@ The UI can be built on today's `/v1` for a small board, but several views need a
 5. **The delegation contract's home.** Keep it in the orchestrator's brief and CLAUDE.md (and have the UI read a file), or make it a Muster project setting that close gates and asks enforce?
 6. **The first write.** Which comes first after read-only: mark seen (your own read position), answer (with `ask`), or take back?
 7. **Live GitHub state.** Should the UI ever call `gh` for CI status, clearly labelled live, or show only what the orchestrator recorded as evidence?
-8. **Several orchestrators.** How Muster knows an orchestrator and its projects, and whether the first responder is named per project: the options and a recommendation are in [12](#12-agents-orchestrators-and-each-projects-agents), under *Decisions for the user*.
+8. **Several orchestrators.** *Decided 2026-12-14:* an orchestrator is known by its live subscriptions, its projects are the ones they name, and the first responder is named per project ([12](#12-agents-orchestrators-and-each-projects-agents), *Decisions taken*).
 
 ## 12. References
 
