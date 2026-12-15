@@ -262,6 +262,25 @@ pub(crate) fn task_ids() -> ArrayBuilder {
 pub(crate) fn project_key() -> Object {
     text("A project key, such as uwb", Some("^[a-z][a-z0-9-]{0,15}$"))
 }
+pub(crate) fn watching() -> ArrayBuilder {
+    ArrayBuilder::new()
+        .items(project_key())
+        .unique_items(true)
+        .description(Some(
+            "The projects named by the agent's live subscriptions that name any notice kind but \
+             health, in key order. A server that knows the field always sends it, [] when there \
+             are none; absent from an older server",
+        ))
+}
+pub(crate) fn watching_every_project() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::Boolean)
+        .description(Some(
+            "Whether one of those subscriptions is for every project; sent, and absent, as \
+             watching is",
+        ))
+        .build()
+}
 pub(crate) fn machine() -> Object {
     text("A machine, such as mac", Some("^[a-z][a-z0-9-]{0,31}$"))
 }
