@@ -102,6 +102,8 @@ impl Handover {
             .args(arguments)
             .env("MUSTER_TASK", claimed.task.to_string())
             .env("MUSTER_TOKEN", claimed.token.expose())
+            // As for the command `muster run` starts: one claim token, this run's.
+            .env_remove("MUSTER_TOKEN_FD")
             .env("MUSTER_LAUNCHER", LAUNCHER)
             .env("MUSTER_RUN", &self.run_id)
             .stdin(Stdio::piped())

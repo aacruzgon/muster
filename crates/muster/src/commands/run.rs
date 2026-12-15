@@ -517,6 +517,9 @@ fn start(
         .env("MUSTER_AGENT", ctx.agent().name())
         .env("MUSTER_TASK", claimed.task.to_string())
         .env("MUSTER_TOKEN", claimed.token.expose())
+        // `muster run`'s own, if it was given one, is no claim of this run's; beside
+        // `MUSTER_TOKEN` it would make the command's `muster` calls refuse both.
+        .env_remove("MUSTER_TOKEN_FD")
         .env("MUSTER_PROJECT", claimed.task.project.to_string())
         .env("MUSTER_LAUNCHER", LAUNCHER)
         .env("MUSTER_RUN", run_id)

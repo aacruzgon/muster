@@ -85,7 +85,10 @@ pub enum CommandError {
         name: String,
     },
     /// A command that needs a claim token and has none.
-    #[error("`{verb}` needs a claim token: --token, or MUSTER_TOKEN with MUSTER_TASK set")]
+    #[error(
+        "`{verb}` needs a claim token: --token or --token-fd, or MUSTER_TOKEN or \
+         MUSTER_TOKEN_FD with MUSTER_TASK set"
+    )]
     NoToken {
         /// The command.
         verb: &'static str,
