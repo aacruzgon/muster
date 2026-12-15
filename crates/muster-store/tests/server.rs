@@ -1113,7 +1113,7 @@ fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
             refused(server.sql_as(&musterd, misspelled).await, "does not exist");
         }
         let tables = &server.sql("INFO FOR DB").await.unwrap()[0]["tables"];
-        assert_eq!(tables.as_object().unwrap().len(), 16, "{tables}");
+        assert_eq!(tables.as_object().unwrap().len(), 18, "{tables}");
         // The correctly spelled edge works.
         server
             .sql_as(&musterd, "RELATE task:['uwb', 1]->blocks->task:['uwb', 2]")
