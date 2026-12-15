@@ -1422,6 +1422,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn muster_token_fd_is_the_claim_on_muster_task_only() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+
         let fd_env = |fd: i32| env(Some("uwb-1"), None).with_token_fd(Some(fd.to_string()));
         for args in holder_writes("uwb-1") {
             let fd = pipe_with(TOKEN);
@@ -1433,8 +1436,6 @@ mod tests {
         }
         // For another task, under `--force`, or beside `--token`, it isn't read: the
         // pipe still holds the token. The descriptor stays this test's own.
-        use std::io::{Read as _, Write as _};
-        use std::os::fd::AsRawFd as _;
         let (mut reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(TOKEN.as_bytes()).unwrap();
         drop(writer);
