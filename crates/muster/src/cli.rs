@@ -63,8 +63,8 @@ fn fd_number(s: &str) -> Result<i32, String> {
 
 /// The claim token read from `--token-fd`'s descriptor, or the bad-input error that says
 /// why there is none. The text doesn't repeat what was read.
-fn token_from_fd(fd: i32) -> Result<ClaimToken, clap::Error> {
-    crate::token_fd::read(fd).map_err(|e| {
+fn token_from_fd(fd: i32, ready: Option<i32>) -> Result<ClaimToken, clap::Error> {
+    crate::token_fd::read(fd, ready).map_err(|e| {
         Cli::command().error(
             clap::error::ErrorKind::InvalidValue,
             format!("--token-fd: {e}"),
@@ -362,6 +362,12 @@ pub struct TokenArgs {
     /// the environment. Refused with `--token`.
     #[arg(long, value_name = "FD", conflicts_with = "token", value_parser = fd_number)]
     pub token_fd: Option<i32>,
+    /// With `--token-fd`: once this process can't be read by others (non-dumpable, on
+    /// Linux), write one newline to inherited descriptor FD and close it, then read the
+    /// token. A caller that writes the token only after it closes that window.
+    #[arg(long, value_name = "FD", requires = "token_fd", conflicts_with = "token",
+          value_parser = fd_number)]
+    pub ready_fd: Option<i32>,
 }
 
 /// `muster renew`.
@@ -408,6 +414,12 @@ pub struct HolderArgs {
     /// the environment. Refused with `--token`.
     #[arg(long, value_name = "FD", conflicts_with = "token", value_parser = fd_number)]
     pub token_fd: Option<i32>,
+    /// With `--token-fd`: once this process can't be read by others (non-dumpable, on
+    /// Linux), write one newline to inherited descriptor FD and close it, then read the
+    /// token. A caller that writes the token only after it closes that window.
+    #[arg(long, value_name = "FD", requires = "token_fd",
+          conflicts_with_all = ["token", "force"], value_parser = fd_number)]
+    pub ready_fd: Option<i32>,
     /// Act on a task another agent holds, without its token: its claim ends as
     /// released, and the holder gets "lease lost" (exit 4). Refused with `--token` or
     /// `--token-fd`; a `MUSTER_TOKEN` or `MUSTER_TOKEN_FD` in the environment is ignored.
@@ -772,7 +784,7 @@ impl Cli {
         self.command = match self.command {
             Command::Close(mut a) => {
                 if let Some(fd) = a.holder.token_fd {
-                    a.holder.token = Some(token_from_fd(fd)?);
+                    a.holder.token = Some(token_from_fd(fd, a.holder.ready_fd)?);
                 } else if !a.holder.force && a.holder.token.is_none() {
                     a.holder = a.holder.with_env_token(from_env(&a.id)?);
                 }
@@ -780,7 +792,7 @@ impl Cli {
             }
             Command::Block(mut a) => {
                 if let Some(fd) = a.holder.token_fd {
-                    a.holder.token = Some(token_from_fd(fd)?);
+                    a.holder.token = Some(token_from_fd(fd, a.holder.ready_fd)?);
                 } else if !a.holder.force && a.holder.token.is_none() {
                     a.holder = a.holder.with_env_token(from_env(&a.id)?);
                 }
@@ -809,7 +821,7 @@ impl TokenArgs {
     /// or the environment's is empty, malformed or given twice.
     fn with_env_token(&mut self, env: &EnvClaim, verb: &str) -> Result<(), clap::Error> {
         if let Some(fd) = self.token_fd {
-            self.token = Some(token_from_fd(fd)?);
+            self.token = Some(token_from_fd(fd, self.ready_fd)?);
         } else if self.token.is_none() {
             self.token = env
                 .token_for(&self.id)
@@ -1481,6 +1493,29 @@ mod tests {
                 .find(|a| a.get_id() == "token_fd")
                 .unwrap();
             assert_eq!(fd.get_env(), None, "{verb}");
+        }
+    }
+
+    #[test]
+    fn ready_fd_needs_token_fd() {
+        for args in holder_writes("uwb-1") {
+            for extra in [
+                &["--ready-fd", "4"][..],
+                &["--ready-fd", "4", "--token", TOKEN],
+            ] {
+                let mut args = args.clone();
+                args.extend(extra);
+                let e = with_env(&args, &EnvClaim::default()).unwrap_err();
+                assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+            }
+        }
+        for verb in ["close", "block"] {
+            let mut args = holder_writes("uwb-1")
+                .into_iter()
+                .find(|a| a[0] == verb)
+                .unwrap();
+            args.extend(["--force", "--ready-fd", "4"]);
+            assert!(with_env(&args, &EnvClaim::default()).is_err(), "{args:?}");
         }
     }
 }

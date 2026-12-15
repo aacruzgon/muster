@@ -195,7 +195,7 @@ impl EnvClaim {
             (Some(_), Some(_)) => return Err(EnvTokenError::Both),
             (None, Some(fd)) => {
                 let fd = fd.parse().map_err(|_| EnvTokenError::NotAnFd)?;
-                return Ok(Some(crate::token_fd::read(fd)?));
+                return Ok(Some(crate::token_fd::read(fd, None)?));
             }
             (None, None) => return Ok(None),
             (Some(raw), None) => raw,
