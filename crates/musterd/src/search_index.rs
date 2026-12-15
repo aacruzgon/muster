@@ -724,13 +724,14 @@ impl<S: Store + 'static> Keeper<S> {
                     continue;
                 }
             };
-            let changed = read.changed.clone();
+            // The tasks the feed brought are pending from now: those whose text a failed read
+            // leaves unapplied stay so, and the first search reads them again.
+            self.pending.extend(read.changed.iter().cloned());
             match self.take_in(current, read).await {
                 Ok(Some(why)) => return Ok(Some(why)),
                 Ok(None) => {}
                 Err(Unapplied::Read(e)) => {
                     tracing::warn!(error = %e, "can't read the tasks the change feed brought; they stay pending");
-                    self.pending.extend(changed);
                 }
                 Err(e @ Unapplied::Index(_)) => return Err(e.into()),
             }
@@ -769,7 +770,12 @@ impl<S: Store + 'static> Keeper<S> {
     }
 
     /// Reads again `changed` and every pending task, replaces their documents, and commits,
-    /// recording `record` if given and otherwise the position the last commit recorded.
+    /// recording `record` if given and otherwise the position the last commit recorded. Should a
+    /// read of their text fail, the documents already replaced are committed, at the position
+    /// last recorded, and leave the pending tasks; the rest stay as they were. So a long list of
+    /// pending tasks drains a part at a time while reads fail now and then, rather than be read
+    /// again whole each time until every read of it succeeds (the re-audit of #504). The
+    /// position doesn't move, so a crash before the next commit reads them again from the feed.
     async fn apply(
         &mut self,
         current: &mut Current,
@@ -778,8 +784,17 @@ impl<S: Store + 'static> Keeper<S> {
     ) -> Result<(), Unapplied> {
         changed.extend(self.pending.iter().cloned());
         let ids: Vec<TaskId> = changed.into_iter().collect();
+        let mut done = 0;
         for chunk in ids.chunks(READ_AT_ONCE) {
-            let texts: Vec<TaskText> = self.state.store().task_texts(chunk).await?;
+            let texts: Vec<TaskText> = match self.state.store().task_texts(chunk).await {
+                Ok(texts) => texts,
+                Err(e) => {
+                    if done > 0 {
+                        self.commit(current, None, &ids[..done]).await?;
+                    }
+                    return Err(e.into());
+                }
+            };
             let gone: Vec<TaskId> = chunk
                 .iter()
                 .filter(|id| !texts.iter().any(|t| &t.task == *id))
@@ -794,7 +809,20 @@ impl<S: Store + 'static> Keeper<S> {
                 Ok(())
             })
             .await?;
+            done += chunk.len();
         }
+        self.commit(current, record, &ids).await?;
+        Ok(())
+    }
+
+    /// Commits the documents of `applied`, recording `record` if given and otherwise the
+    /// position the last commit recorded, and takes `applied` off the pending tasks.
+    async fn commit(
+        &mut self,
+        current: &mut Current,
+        record: Option<Versionstamp>,
+        applied: &[TaskId],
+    ) -> Result<(), IndexError> {
         let mark = Mark {
             cursor: record.unwrap_or(current.recorded).get(),
             built: current.built.get(),
@@ -802,7 +830,7 @@ impl<S: Store + 'static> Keeper<S> {
         let index = Arc::clone(&current.index);
         let text = mark.text();
         blocking(move || index.commit(Some(&text))).await?;
-        for id in &ids {
+        for id in applied {
             self.pending.remove(id);
         }
         if let Some(record) = record {

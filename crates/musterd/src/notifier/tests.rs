@@ -97,6 +97,14 @@ pub(crate) struct Hooked {
     pub(crate) failing_feed: std::sync::atomic::AtomicBool,
     /// When set, the next read of the projects fails, once: a build fails.
     pub(crate) failing_build: std::sync::atomic::AtomicBool,
+    /// How many of the next reads of the feed fail, as `failing_feed` does.
+    pub(crate) failing_feed_reads: std::sync::atomic::AtomicUsize,
+    /// How many of the next reads of where the feed starts fail.
+    pub(crate) failing_feed_starts: std::sync::atomic::AtomicUsize,
+    /// Every this-many-th read of tasks' text fails, counting from the first read (0: none).
+    pub(crate) failing_text_every: std::sync::atomic::AtomicUsize,
+    /// How many reads of tasks' text it was asked for.
+    pub(crate) text_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -145,7 +153,21 @@ impl Hooked {
             failing_feed_start: std::sync::atomic::AtomicBool::new(false),
             failing_feed: std::sync::atomic::AtomicBool::new(false),
             failing_build: std::sync::atomic::AtomicBool::new(false),
+            failing_feed_reads: std::sync::atomic::AtomicUsize::new(0),
+            failing_feed_starts: std::sync::atomic::AtomicUsize::new(0),
+            failing_text_every: std::sync::atomic::AtomicUsize::new(0),
+            text_reads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Takes one off `left` if it isn't 0: whether it wasn't, so this call fails.
+    fn take_one(left: &std::sync::atomic::AtomicUsize) -> bool {
+        left.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        )
+        .is_ok()
     }
 
     /// How many reads of the feed it answered.
@@ -208,7 +230,14 @@ impl Store for Hooked {
             *left = left.saturating_sub(1);
             failing
         };
-        if failing {
+        let read = self
+            .text_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let every = self
+            .failing_text_every
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if failing || (every > 0 && read.is_multiple_of(every)) {
             return Err(muster_store::StoreError::Busy);
         }
         self.inner.task_texts(ids).await
@@ -409,7 +438,9 @@ impl Store for Hooked {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        if self.failing_feed.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.failing_feed.load(std::sync::atomic::Ordering::SeqCst)
+            || Self::take_one(&self.failing_feed_reads)
+        {
             return Err(muster_store::StoreError::Unavailable(
                 "the change feed can't be read".into(),
             ));
@@ -495,6 +526,7 @@ impl Store for Hooked {
         if self
             .failing_feed_start
             .load(std::sync::atomic::Ordering::SeqCst)
+            || Self::take_one(&self.failing_feed_starts)
         {
             return Err(muster_store::StoreError::Busy);
         }

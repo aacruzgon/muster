@@ -787,6 +787,41 @@ async fn an_index_whose_feed_start_can_t_be_read_is_built_again_and_serves() {
     assert!(!failed.load(Ordering::SeqCst), "the open failed");
 }
 
+/// A start whose catch-up brings more tasks than a run of good text reads covers, while one
+/// read in three fails, keeps the chunks it read: what the failed read left pending drains a
+/// part at a time, and a search is soon answered with every task. Were each failed read to
+/// throw away the chunks read before it, four chunks would never be read in one go, and every
+/// search would be answered busy for as long as reads fail (the re-audit of #504, round 3).
+#[tokio::test]
+async fn a_backlog_drains_while_one_text_read_in_three_fails() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    // Acknowledged by the last `musterd`, which stopped before the index took them in: four
+    // chunks of the keeper's reads.
+    let mut backlog = Vec::new();
+    for _ in 0..4 * super::READ_AT_ONCE {
+        backlog.push(fx.task("Walrus", "").await.to_string());
+    }
+    backlog.sort();
+    fx.store.failing_text_every.store(3, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    let mut busy = 0;
+    let index = loop {
+        match fx.state.search().fresh().await {
+            Ok(index) => break index,
+            Err(NotReady::Behind) if busy < 10 => busy += 1,
+            Err(e) => panic!("still not served after {busy} busy answers: {e}"),
+        }
+    };
+    let mut hits = found(&index, "walrus");
+    hits.sort();
+    assert_eq!(hits, backlog, "stale");
+}
+
 /// Tests the re-audit of #504 (muster-271) wrote: a failed text read on the feed's path, and a
 /// stress test of the guarantee, busy and never stale, across builds, restarts and failed reads.
 mod audit {
