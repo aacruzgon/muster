@@ -822,6 +822,45 @@ async fn a_backlog_drains_while_one_text_read_in_three_fails() {
     assert_eq!(hits, backlog, "stale");
 }
 
+/// Starts a keeper over an index that serves, with the next `fail` reads of the feed failing,
+/// or of where it starts if `start`: whether it opened that index, rather than build one.
+async fn opened_after_failed_feed_reads(start: bool, fail: usize) -> bool {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let id = fx.task("Yak shaving", "").await;
+    if start {
+        fx.store.failing_feed_starts.store(fail, Ordering::SeqCst);
+    } else {
+        fx.store.failing_feed_reads.store(fail, Ordering::SeqCst);
+    }
+    fx.start_polling(Duration::from_secs(3600));
+    let opened = fx.ready().await.index_dir().unwrap() == generation;
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    assert_eq!(fx.store.failing_feed_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fx.store.failing_feed_starts.load(Ordering::SeqCst), 0);
+    opened
+}
+
+/// A start reads the change feed, and where it starts, up to [`super::FEED_TRIES`] times
+/// before it builds the index instead: a read that fails one time fewer costs a second each,
+/// and the index opens; one that fails that many times has the index built (the user's
+/// decision of 2026-12-15).
+#[tokio::test]
+async fn a_start_reads_the_feed_three_times_before_it_builds() {
+    assert_eq!(super::FEED_TRIES, 3);
+    assert!(opened_after_failed_feed_reads(false, 2).await, "built");
+    assert!(!opened_after_failed_feed_reads(false, 3).await, "opened");
+    assert!(opened_after_failed_feed_reads(true, 2).await, "built");
+    assert!(!opened_after_failed_feed_reads(true, 3).await, "opened");
+}
+
 /// Tests the re-audit of #504 (muster-271) wrote: a failed text read on the feed's path, and a
 /// stress test of the guarantee, busy and never stale, across builds, restarts and failed reads.
 mod audit {
@@ -935,6 +974,13 @@ mod audit {
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn stress_rebuilds_and_restarts() {
         stress(false, true).await;
+    }
+
+    /// Failed text reads across restarts: a restart's catch-up leaves pending what they left
+    /// unread (the re-audit of #504, round 3).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn stress_rebuilds_failed_text_reads_and_restarts() {
+        stress(true, true).await;
     }
 
     #[expect(
@@ -1079,9 +1125,6 @@ mod audit {
         while Instant::now() < until {
             round += 1;
             tokio::time::sleep(Duration::from_millis(250)).await;
-            // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
-            // of commits, not every commit since the test began.
-            clock.advance(SignedDuration::from_millis(250)).unwrap();
             // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
             // of commits, not every commit since the test began.
             clock.advance(SignedDuration::from_millis(250)).unwrap();
