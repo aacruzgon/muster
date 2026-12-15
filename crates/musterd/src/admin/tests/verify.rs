@@ -301,11 +301,11 @@ async fn a_database_the_store_wrote_passes() {
         return;
     };
     everything(&store(&rig, &server).await).await;
-    // The rows really are there: every table has at least one, but the event archive's
-    // marker, which is never committed.
+    // Every live table has a row, except the uncommitted archive marker. A fresh database
+    // also has no migrated legacy prefix; only an upgrade populates that table.
     let info = rows(&server, "INFO FOR DB").await;
     for table in info["tables"].as_object().unwrap().keys() {
-        if table == "event_archive" {
+        if matches!(table.as_str(), "event_archive" | "background_legacy") {
             continue;
         }
         let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
@@ -738,7 +738,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 10\n"
+         verify: the database records no schema migration, the manifest 11\n"
     );
     assert!(ran.result.is_err());
 }
