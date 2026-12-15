@@ -67,25 +67,52 @@ if ! read -r -n1 _ < "$state/ready"; then
 fi
 touch "$state/up"
 
-# systemd stops the unit with SIGTERM to this script; pass it on to COMMAND
-# and keep the network up while COMMAND shuts down.
-trap 'kill -TERM "$command_pid" 2>/dev/null || true' TERM INT
+# systemd stops the unit with SIGTERM to this script. Pass it on to COMMAND and
+# keep the network up while COMMAND shuts down. Only the first stop is passed
+# on: runsvc.sh traps one TERM, and a second would kill it before the runner's
+# listener has shut down.
+stopping=""
+stop_command() {
+  [[ -z "$stopping" ]] || return 0
+  stopping=1
+  kill -TERM "$command_pid" 2>/dev/null || true
+}
+trap stop_command TERM INT
 
-while :; do
-  done_pid=""
-  wait -n -p done_pid "$inner" "$slirp" && status=0 || status=$?
-  # A signal that interrupts the wait leaves done_pid unset (bash 5.2 unsets
-  # it rather than leaving it empty), so read it with a default under set -u.
-  [[ -z "${done_pid:-}" ]] || break
-done
+# Waits until one of the given processes has exited, and leaves its PID in
+# done_pid and its status in status. A signal interrupts wait, which then
+# leaves done_pid unset (bash 5.2 unsets it rather than leaving it empty), so
+# read it with a default under set -u and wait again.
+wait_for_exit() {
+  local pid
+  while :; do
+    done_pid=""
+    wait -n -p done_pid "$@" && status=0 || status=$?
+    [[ -z "${done_pid:-}" ]] || return 0
+    # A signal that lands as a process exits can make wait -n forget it, and
+    # answer "no such job" from then on. wait PID still has its status.
+    for pid in "$@"; do
+      kill -0 "$pid" 2>/dev/null && continue
+      done_pid="$pid"
+      wait "$pid" && status=0 || status=$?
+      return 0
+    done
+  done
+}
+
+wait_for_exit "$inner" "$slirp"
 
 if [[ "$done_pid" == "$slirp" ]]; then
   slirp=""
   echo "ci-netns: slirp4netns exited with status $status; stopping the command" >&2
-  kill -TERM "$command_pid" 2>/dev/null || true
-  wait "$inner" || true
+  # A stop that was asked for before this is still a clean stop. Otherwise the
+  # lost network is the failure, even if a stop follows while COMMAND shuts down.
+  stop_first="$stopping"
+  stop_command
+  wait_for_exit "$inner"
   inner=""
-  exit 1
+  [[ -n "$stop_first" ]] || exit 1
+else
+  inner=""
 fi
-inner=""
 exit "$status"
