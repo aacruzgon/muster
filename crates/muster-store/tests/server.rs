@@ -128,7 +128,7 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             .unwrap();
         let info = &res[0];
         let tables = info["tables"].as_object().unwrap();
-        assert_eq!(tables.len(), 17);
+        assert_eq!(tables.len(), 18);
         assert!(
             tables
                 .values()

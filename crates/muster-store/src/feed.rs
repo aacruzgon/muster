@@ -688,7 +688,7 @@ pub(crate) fn wire_size(value: &Value) -> u64 {
 #[derive(Debug, SurrealValue)]
 pub(crate) struct ChangeRow {
     pub(crate) versionstamp: u64,
-    changes: Vec<Value>,
+    pub(crate) changes: Vec<Value>,
 }
 
 impl ChangeRow {

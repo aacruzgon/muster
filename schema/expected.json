@@ -16,6 +16,7 @@
     "tables": {
       "agent": "DEFINE TABLE agent TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "background_change": "DEFINE TABLE background_change TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE",
+      "background_legacy": "DEFINE TABLE background_legacy TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "blocks": "DEFINE TABLE blocks TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "counter": "DEFINE TABLE counter TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "duplicates": "DEFINE TABLE duplicates TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
@@ -55,11 +56,29 @@
       "events": {},
       "fields": {
         "entry": "DEFINE FIELD entry ON background_change TYPE none | object FLEXIBLE PERMISSIONS FULL",
+        "lease_until": "DEFINE FIELD lease_until ON background_change TYPE none | datetime PERMISSIONS FULL",
         "legacy": "DEFINE FIELD legacy ON background_change TYPE none | bool PERMISSIONS FULL",
+        "prefix_end": "DEFINE FIELD prefix_end ON background_change TYPE none | int PERMISSIONS FULL",
         "projects": "DEFINE FIELD projects ON background_change TYPE array<string> DEFAULT [] PERMISSIONS FULL",
-        "projects.*": "DEFINE FIELD projects.* ON background_change TYPE string PERMISSIONS FULL"
+        "projects.*": "DEFINE FIELD projects.* ON background_change TYPE string PERMISSIONS FULL",
+        "revision": "DEFINE FIELD revision ON background_change TYPE none | u32 PERMISSIONS FULL",
+        "task": "DEFINE FIELD task ON background_change TYPE none | record<task> PERMISSIONS FULL"
       },
       "indexes": {},
+      "tables": {}
+    },
+    "background_legacy": {
+      "events": {},
+      "fields": {
+        "changes": "DEFINE FIELD changes ON background_legacy TYPE array<object> FLEXIBLE PERMISSIONS FULL",
+        "changes.*": "DEFINE FIELD changes.* ON background_legacy TYPE object FLEXIBLE PERMISSIONS FULL",
+        "projects": "DEFINE FIELD projects ON background_legacy TYPE array<string> PERMISSIONS FULL",
+        "projects.*": "DEFINE FIELD projects.* ON background_legacy TYPE string PERMISSIONS FULL",
+        "stamp": "DEFINE FIELD stamp ON background_legacy TYPE int PERMISSIONS FULL"
+      },
+      "indexes": {
+        "legacy_stamp": "DEFINE INDEX legacy_stamp ON background_legacy FIELDS stamp UNIQUE"
+      },
       "tables": {}
     },
     "blocks": {
@@ -269,6 +288,7 @@
     },
     "task": {
       "events": {
+        "background_task": "DEFINE EVENT background_task ON task WHEN $event = 'UPDATE' THEN { UPSERT type::record('background_change', ['task', record::id($after.id)]) SET task = $after.id, revision = $after.rev, lease_until = $after.claim.lease_until RETURN NONE }",
         "no_task_delete": "DEFINE EVENT no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' }"
       },
       "fields": {
