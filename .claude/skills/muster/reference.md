@@ -20,6 +20,16 @@ Every command takes `--json` and `--agent NAME`. `--project P` is also available
   `MUSTER_TASK` names. So a worker that closes or blocks *another* task (a duplicate it found)
   gets that task's own answer, not exit 4. `--force` ignores the environment's token, and
   `--force` with `--token` is refused (exit 1).
+- **Token on a descriptor:** `renew`, `release`, `close` and `block` also take `--token-fd N`
+  (or `MUSTER_TOKEN_FD=N`, for `MUSTER_TASK`'s task only): the token is read from inherited
+  descriptor `N` (3 or more) up to its first newline, and `N` is closed, so the token is in
+  neither the command line nor the environment. Flags win over the environment; `--token` with
+  `--token-fd`, `--force` with either, and `MUSTER_TOKEN` with `MUSTER_TOKEN_FD` are refused
+  (exit 1), and so is a descriptor that isn't open or gives no claim token, with no fall back.
+  On Linux the CLI makes itself non-dumpable before reading, so other non-root processes can't
+  open its memory or descriptors; with `--ready-fd M` it then writes a newline to `M`, and a
+  caller writes the token only after that
+  ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands)).
 
 ## Commands
 
@@ -36,7 +46,7 @@ Reads:
 | `muster status` / `muster doctor` | Reachability and versions / health checks |
 | `muster schema NAME` | The JSON Schema of a command's `--json` output (`muster schema problem` for errors) |
 
-The holder's writes (token from the environment or `--token`):
+The holder's writes (token from the environment, `--token` or `--token-fd`):
 
 | Command | Does |
 | --- | --- |
