@@ -1056,21 +1056,35 @@ fn wait_until_ready(bind: SocketAddr, child: &mut ChildGuard) {
     }
 }
 
-async fn wait_for_lock_claim(log_path: &Path, child: &mut ChildGuard) -> String {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let log = std::fs::read_to_string(log_path).unwrap();
-            if log.contains("the admin socket lock is held")
-                || log.contains("admin socket listening")
-            {
-                break log;
-            }
-            assert!(child.0.try_wait().unwrap().is_none(), "{log}");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
+async fn wait_for_lock_claim(log_path: &Path, child: &mut ChildGuard, timeout: Duration) -> String {
+    wait_for_startup_log(
+        log_path,
+        child,
+        &["the admin socket lock is held", "admin socket listening"],
+        timeout,
+    )
     .await
-    .expect("musterd never reported its admin socket claim")
+}
+
+async fn wait_for_startup_log(
+    log_path: &Path,
+    child: &mut ChildGuard,
+    messages: &[&str],
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = std::fs::read_to_string(log_path).unwrap();
+        if messages.iter().any(|message| log.contains(message)) {
+            return log;
+        }
+        assert!(child.0.try_wait().unwrap().is_none(), "{log}");
+        assert!(
+            Instant::now() < deadline,
+            "musterd never logged any of {messages:?}: {log}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[test]
@@ -1251,7 +1265,7 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
                 .spawn()
                 .unwrap(),
         );
-        let log = wait_for_lock_claim(&log_path, &mut child).await;
+        let log = wait_for_lock_claim(&log_path, &mut child, Duration::from_secs(15)).await;
         assert!(
             log.contains("the admin socket lock is held by an admin command"),
             "{log}"
@@ -1276,6 +1290,8 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
 
 #[test]
 fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
+    const LISTENING: &str = r#""message":"listening""#;
+
     runtime().block_on(async {
         let Some(server) = migrated(Storage::Memory).await else {
             return;
@@ -1291,31 +1307,34 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
         write_secret(&credentials.join("musterd.pass"), format!("{password}\n"));
         let sandbox = Sandbox::new(dir.path());
         let socket_path = sandbox.admin_socket();
-        let serve = |config: &Path| {
-            let mut command = sandbox.command(env!("CARGO_BIN_EXE_musterd"));
-            command
+        let serve = |name: &str, database_url: &str| {
+            // Let the kernel assign each HTTP port. Read readiness from the child's own
+            // log, since a TCP probe on a preselected port could reach another test.
+            let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let config = dir.path().join(format!("{name}.toml"));
+            std::fs::write(&config, config_text(bind, database_url, &tokens_path)).unwrap();
+            let log = dir.path().join(format!("{name}.log"));
+            let child = sandbox
+                .command(env!("CARGO_BIN_EXE_musterd"))
                 .arg("--config")
-                .arg(config)
+                .arg(&config)
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", &credentials)
                 .env("RUST_LOG", "info")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null());
-            command
+                .stdout(Stdio::null())
+                .stderr(File::create(&log).unwrap())
+                .spawn()
+                .unwrap();
+            (ChildGuard(child), log)
         };
 
         // A real daemon holds the lock. It connects directly, so the proxy below sees
         // only the second daemon's connections.
-        let first_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
-        let first_config = dir.path().join("first.toml");
+        let startup_guard = Duration::from_secs(60);
         let direct_url = format!("ws://{}", server.address());
-        std::fs::write(
-            &first_config,
-            config_text(first_bind, &direct_url, &tokens_path),
-        )
-        .unwrap();
-        let mut first = ChildGuard(serve(&first_config).stderr(Stdio::piped()).spawn().unwrap());
-        wait_for_tcp_listener(first_bind, &mut first);
+        let (mut first, first_log) = serve("first", &direct_url);
+        wait_for_startup_log(&first_log, &mut first, &[LISTENING], startup_guard).await;
         let lock = File::open(socket_path.with_added_extension("lock")).unwrap();
         assert!(matches!(
             lock.try_lock_shared(),
@@ -1323,19 +1342,10 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
         ));
         let original_inode = std::fs::symlink_metadata(&socket_path).unwrap().ino();
 
-        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
-        let config = dir.path().join("second.toml");
-        std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
-        let log_path = dir.path().join("second-musterd.log");
-        let mut child = ChildGuard(
-            serve(&config)
-                .stderr(std::fs::File::create(&log_path).unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        let (mut child, log_path) = serve("second", &url);
 
         // Observe the claim attempt before testing that it could not take the socket.
-        let log = wait_for_lock_claim(&log_path, &mut child).await;
+        let log = wait_for_lock_claim(&log_path, &mut child, startup_guard).await;
         assert!(first.0.try_wait().unwrap().is_none());
         assert!(child.0.try_wait().unwrap().is_none());
         assert_eq!(
@@ -1353,8 +1363,8 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
         // Killing the first daemon releases its lock and leaves the stale socket behind.
         // The second can now take over and connect to SurrealDB.
         let _log = first.stop();
-        wait_for_tcp_listener(bind, &mut child);
-        assert!(proxy.connections() >= 1);
+        let log = wait_for_startup_log(&log_path, &mut child, &[LISTENING], startup_guard).await;
+        assert!(proxy.connections() >= 1, "{log}");
     });
 }
 
