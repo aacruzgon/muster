@@ -172,10 +172,11 @@ def attacker(pid, token, counts, stop):
 
     first = True
     while not stop.is_set():
+        # 3 to 23, every number on every pass: a number can be closed and opened again
+        # for something else, so a copy is known by what it is, its file and its access
+        # mode, not by its number.
         for n in range(3, 24):
             for how in ("getfd", "proc"):
-                if (n, how) in tried:
-                    continue
                 fd = None
                 if how == "getfd":
                     fd = getfd(pidfd, n)
@@ -186,10 +187,22 @@ def attacker(pid, token, counts, stop):
                         fd = None
                 if fd is None:
                     continue
-                tried.add((n, how))
+                st = os.fstat(fd)
+                key = (st.st_dev, st.st_ino, fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+                if key in tried:
+                    os.close(fd)
+                    continue
+                tried.add(key)
                 if first:
                     counts["window_copies"] += 1
+                elif os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/maps":
+                    # The child's start-up reads its own maps (glibc's
+                    # pthread_getattr_np, for Rust's runtime) before it hides itself:
+                    # copyable, and harmless.
+                    counts["late_files"] += 1
                 else:
+                    # Anything else copied after the child went on: the token could
+                    # travel on it, so nothing else may be copyable by then.
                     counts["late_copies"] += 1
                 use(fd)
         if first:
@@ -218,7 +231,7 @@ def attacker(pid, token, counts, stop):
 
 def race(muster, token, trials, args, trusting):
     counts = {k: 0 for k in ("written", "refused", "unwritten", "window_copies", "late_copies",
-                             "forged_sent", "stolen_sockets", "stolen")}
+                             "late_files", "forged_sent", "stolen_sockets", "stolen")}
     exits = []
     for _ in range(trials):
         pid, caller = spawn(muster, args)

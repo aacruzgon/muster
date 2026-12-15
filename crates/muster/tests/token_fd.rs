@@ -407,7 +407,9 @@ fn an_attacker_in_the_window_never_gets_the_token() {
     assert_eq!(c["refused"], c["forged_sent"], "{out}");
     assert_eq!(c["written"], trials, "{out}");
     assert_eq!(c["unwritten"], "0", "{out}");
-    // No descriptor was copied once the child had hidden itself.
+    // No socket or pipe was copied once the child went on: it opens them only once it
+    // has hidden itself. (Its own maps, which its start-up reads before that, may be:
+    // `late_files`.)
     assert_eq!(c["late_copies"], "0", "{out}");
     assert!(run.sent(TOKEN), "{out} {run:?}");
 }
