@@ -413,8 +413,8 @@ fn an_attacker_in_the_window_never_gets_the_token() {
     assert_eq!(c["refused"], c["forged_sent"], "{out}");
     assert_eq!(c["written"], trials, "{out}");
     assert_eq!(c["unwritten"], "0", "{out}");
-    // No socket or pipe was copied once the child went on: it opens them only once it
-    // has hidden itself. (A file its start-up opens before that may be: `late_files`.)
+    // Nothing was copied once the child went on but the maps its start-up reads before
+    // it hides itself (`late_files`): its sockets are made once it has hidden itself.
     assert_eq!(c["late_copies"], "0", "{out}");
     assert!(run.sent(TOKEN), "{out} {run:?}");
 }
@@ -687,8 +687,9 @@ fn an_attacker_in_the_window_never_gets_a_claims_token() {
     assert_eq!(c["refused"], c["forged_sent"], "{out}");
     assert_eq!(c["got"], trials, "{out}");
     assert_eq!(c["stdout_token"], "0", "{out}");
-    // Neither the claim's connection nor its socket was copied: both are made once the
-    // child has hidden itself.
+    // Neither the claim's connection (on `M`'s old number, 3) nor its socket was
+    // copied: both are made once the child has hidden itself, and the attacker tries
+    // every number on every pass, knowing a copy by its file.
     assert_eq!(c["late_copies"], "0", "{out}");
     assert_eq!(c["exits"], "0", "{out}");
 }

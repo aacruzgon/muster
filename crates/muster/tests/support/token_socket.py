@@ -271,11 +271,12 @@ def attacker(pid, token, counts, stop):
 
     first = True
     while not stop.is_set():
-        # Standard output (1), whose pipe a claim's caller reads, and 3 to 23.
+        # Standard output (1), whose pipe a claim's caller reads, and 3 to 23, every
+        # number on every pass: a number can be closed and opened again for something
+        # else (a claim's connection takes `M`'s, 3), so a copy is known by what it is,
+        # its file and its access mode, not by its number.
         for n in (1, *range(3, 24)):
             for how in ("getfd", "proc"):
-                if (n, how) in tried:
-                    continue
                 fd = None
                 if how == "getfd":
                     fd = getfd(pidfd, n)
@@ -286,17 +287,23 @@ def attacker(pid, token, counts, stop):
                         fd = None
                 if fd is None:
                     continue
-                tried.add((n, how))
+                st = os.fstat(fd)
+                key = (st.st_dev, st.st_ino, fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+                if key in tried:
+                    os.close(fd)
+                    continue
+                tried.add(key)
                 if first:
                     counts["window_copies"] += 1
-                elif stat.S_ISSOCK(os.fstat(fd).st_mode) or stat.S_ISFIFO(os.fstat(fd).st_mode):
-                    # A socket or a pipe the child opened after it was let go: the token
-                    # could travel on one, so none may be copyable by then.
-                    counts["late_copies"] += 1
-                else:
-                    # A file the child's start-up opens and closes before it hides
-                    # itself (the runtime reads /proc/self/maps): copyable, and harmless.
+                elif os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/maps":
+                    # The child's start-up reads its own maps (glibc's
+                    # pthread_getattr_np, for Rust's runtime) before it hides itself:
+                    # copyable, and harmless.
                     counts["late_files"] += 1
+                else:
+                    # Anything else copied after the child went on: the token could
+                    # travel on it, so nothing else may be copyable by then.
+                    counts["late_copies"] += 1
                 use(fd)
         if first:
             first = False
