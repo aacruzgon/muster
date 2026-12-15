@@ -317,6 +317,18 @@ pub(crate) async fn apply(
             Err(e) => return Err(e),
         }
     }
+    // One compact boundary shares this import's commit stamp. Neither background reader
+    // needs its quiet events; the keeper can recover every new task by paging its projects.
+    let projects: Vec<String> = file
+        .projects
+        .iter()
+        .map(|(_, p)| p.key.to_string())
+        .collect();
+    tx.run(
+        Stmt::new("CREATE background_change SET projects = $projects RETURN NONE")
+            .bind(Param::new("projects"), projects),
+    )
+    .await?;
     Ok(plan.result)
 }
 

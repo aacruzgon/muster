@@ -542,6 +542,8 @@ pub(crate) enum FeedTable {
     Task,
     /// `event`.
     Event,
+    /// Compact task pointers and normal events for background readers.
+    Background,
 }
 
 impl FeedTable {
@@ -552,6 +554,7 @@ impl FeedTable {
         match self {
             Self::Task => "task",
             Self::Event => "event",
+            Self::Background => "background_change",
         }
     }
 }

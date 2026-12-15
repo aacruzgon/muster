@@ -47,6 +47,208 @@ fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
 }
 
+/// A background read must not decode an import's history, including repeated overlap reads.
+/// The stream still gets that history, and adjacent normal commits keep their stamps/events.
+#[test]
+fn background_import_reads_only_projects_and_keeps_adjacent_events() {
+    run(|| async {
+        let store = mem_store().await;
+        let now = Timestamp::now();
+        let source = file("compact", 2);
+        let _ = store
+            .import(&ctx("mac:x", "import", 1, now), &source, &respond)
+            .await
+            .unwrap();
+        let id = &source.tasks[0].1.id;
+        let _ = store
+            .add_note(
+                &ctx("mac:x", "note", 2, now),
+                id,
+                muster_core::NoteKind::Finding,
+                "ordinary".into(),
+                &|_| respond(&Imported::default()),
+            )
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let full = store
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].entries.len(), 2, "import history is still public");
+        let paging = crate::FeedPaging::background();
+        for _ in 0..3 {
+            let compact = store
+                .changes_since_paged(Versionstamp::ZERO, limit, &paging)
+                .await
+                .unwrap();
+            assert_eq!(compact.len(), 2);
+            assert_eq!(compact[0].versionstamp, full[0].versionstamp);
+            assert!(
+                compact[0].entries.is_empty(),
+                "quiet history must never be fetched"
+            );
+            assert_eq!(compact[0].projects, vec![source.projects[0].1.key.clone()]);
+            assert_eq!(
+                compact[1].entries, full[1].entries,
+                "the normal commit is intact"
+            );
+        }
+    });
+}
+
+/// The reply limit is deliberately below one imported task, not just below a whole import.
+/// Repeated idle overlap reads must fit it without asking for either original table's feed.
+#[test]
+fn background_import_and_idle_rereads_fit_a_tiny_reply_limit() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let options = as_user(&server, server.musterd().unwrap());
+        let writer = SurrealStore::open(options.clone()).await.unwrap();
+        let mut source = file("tiny", 2);
+        for (_, task) in &mut source.tasks {
+            task.body = "x".repeat(16_000);
+        }
+        let _ = writer
+            .import(
+                &ctx("mac:x", "import", 1, Timestamp::now()),
+                &source,
+                &respond,
+            )
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let full = writer
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].entries.len(), 2);
+        let tiny = SurrealStore::open(ConnectOptions {
+            max_reply: 4096,
+            ..options
+        })
+        .await
+        .unwrap();
+        let paging = crate::FeedPaging::background();
+        for _ in 0..3 {
+            let sets = tiny
+                .changes_since_paged(Versionstamp::ZERO, limit, &paging)
+                .await
+                .unwrap();
+            assert_eq!(sets.len(), 1);
+            assert_eq!(sets[0].versionstamp, full[0].versionstamp);
+            assert_eq!(sets[0].entries, []);
+            assert_eq!(sets[0].projects, vec!["tiny".parse().unwrap()]);
+            assert!(!paging.cut_short());
+        }
+        // Task-only commits, such as renewals, must still advance the cursor and settle
+        // the notifier's lag accounting, without bringing a whole task record along.
+        server
+            .sql("UPDATE task:['tiny', 1] SET rev += 1")
+            .await
+            .unwrap();
+        let since = full[0].versionstamp.next().unwrap();
+        let ordinary = writer.changes_since(since, limit).await.unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].entries, []);
+        let compact = tiny
+            .changes_since_paged(since, limit, &paging)
+            .await
+            .unwrap();
+        assert_eq!(compact, ordinary);
+    });
+}
+
+/// An upgrade must preserve old event ids/stamps and compact old imports too. The offline
+/// migration may read the old import once; the server's reader must fit a 4 KiB reply limit.
+#[test]
+fn background_upgrade_preserves_the_prefix_without_reading_old_imports() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate_with(
+            &admin,
+            &crate::schema::MIGRATIONS[..10],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server.sql("CREATE project:old SET name = 'Old'; \
+            CREATE event:earlier SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now(); \
+            BEGIN; \
+            CREATE task:['old', 1] SET project = project:old, title = 'Legacy', body = string::repeat('x', 16000); \
+            CREATE event:imported SET task = task:['old', 1], task_rev = 1, task_seq = 0, \
+              actor = 'admin', machine = 'musterd', verb = 'created', at = time::now(), \
+              after = { imported: true, status: 'open', body: string::repeat('x', 16000) }; \
+            COMMIT; \
+            CREATE event:later SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();").await.unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        // Resume the same migration after its data writes but before its version record.
+        server.sql("DELETE schema_migration:11").await.unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let options = as_user(&server, server.musterd().unwrap());
+        let full = SurrealStore::open(options.clone())
+            .await
+            .unwrap()
+            .changes_since(Versionstamp::ZERO, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 3);
+        let tiny = SurrealStore::open(ConnectOptions {
+            max_reply: 4096,
+            ..options
+        })
+        .await
+        .unwrap();
+        let paging = crate::FeedPaging::background();
+        let mut since = Versionstamp::ZERO;
+        let mut compact = Vec::new();
+        loop {
+            let sets = tiny
+                .changes_since_paged(since, NonZeroU32::new(100).unwrap(), &paging)
+                .await
+                .unwrap();
+            let Some(last) = sets.last() else { break };
+            since = last.versionstamp.next().unwrap();
+            compact.extend(sets);
+            if !paging.cut_short() {
+                break;
+            }
+        }
+        compact.retain(|set| !set.entries.is_empty() || !set.projects.is_empty());
+        assert_eq!(
+            compact.len(),
+            3,
+            "each original commit once after a resumed migration"
+        );
+        assert_eq!(compact[0], full[0]);
+        assert_eq!(compact[1].versionstamp, full[1].versionstamp);
+        assert_eq!(compact[1].entries, []);
+        assert_eq!(compact[1].projects, vec!["old".parse().unwrap()]);
+        assert_eq!(compact[2], full[2]);
+        for _ in 0..3 {
+            assert_eq!(
+                tiny.changes_since_paged(since, NonZeroU32::new(100).unwrap(), &paging)
+                    .await
+                    .unwrap(),
+                []
+            );
+        }
+    });
+}
+
 #[test]
 fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export() {
     run(|| async {

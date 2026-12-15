@@ -12,6 +12,7 @@ fn sets(stamps: impl IntoIterator<Item = Versionstamp>) -> Vec<ChangeSet> {
     stamps
         .into_iter()
         .map(|versionstamp| ChangeSet {
+            projects: Vec::new(),
             versionstamp,
             entries: Vec::new(),
         })

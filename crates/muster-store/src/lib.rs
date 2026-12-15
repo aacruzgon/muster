@@ -403,6 +403,9 @@ pub struct ChangeSet {
     pub versionstamp: Versionstamp,
     /// The events it recorded.
     pub entries: Vec<HistoryEntry>,
+    /// Projects to index again when following the compact background feed: an import's
+    /// new projects, without its quiet history entries. Empty on the public event feed.
+    pub projects: Vec<ProjectKey>,
 }
 
 /// One page of `list` ([`Store::task_page`]): its tasks, in id order, and whether a task the

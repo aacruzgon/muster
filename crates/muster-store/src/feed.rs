@@ -68,6 +68,9 @@ use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
 #[path = "search_tests.rs"]
 mod search_tests;
 
+#[path = "background_feed.rs"]
+mod background;
+
 /// A record this module reads that doesn't decode: a bug, reported loudly as the source of
 /// [`StoreError::Unavailable`], except in the change feed, which skips and logs it.
 #[derive(Debug, thiserror::Error)]
@@ -503,6 +506,8 @@ pub struct FeedPaging {
     /// Which reader this is, for logs and tests.
     reader: u64,
     state: Mutex<PagingState>,
+    /// Background readers need project markers and normal events, rather than imported history.
+    background: bool,
 }
 
 /// The span of a page that failed, which the reader reads one change set a page.
@@ -520,6 +525,8 @@ struct Careful {
 /// What a [`FeedPaging`] knows of the reader's last pages.
 #[derive(Debug, Clone, Copy, Default)]
 struct PagingState {
+    /// Cached migrated-prefix end: not read yet, absent, or past its last source stamp.
+    background_start: Prefix,
     /// The largest change set of a commit the last page that held one held, in bytes
     /// ([`wire_size`]); `None` before the first.
     largest: Option<u64>,
@@ -529,6 +536,15 @@ struct PagingState {
     careful: Option<Careful>,
     /// Whether the last read stopped before it had the commits asked for or the feed's end.
     cut_short: bool,
+}
+
+/// A background reader's knowledge of the migrated prefix.
+#[derive(Debug, Clone, Copy, Default)]
+enum Prefix {
+    #[default]
+    Unread,
+    Empty,
+    End(u64),
 }
 
 impl Default for FeedPaging {
@@ -545,6 +561,17 @@ impl FeedPaging {
         Self {
             reader: READERS.fetch_add(1, Ordering::Relaxed),
             state: Mutex::new(PagingState::default()),
+            background: false,
+        }
+    }
+
+    /// Paging for the notifier or search keeper: imports carry project keys and no events.
+    /// The public stream continues to use [`Self::new`], which includes imported history.
+    #[must_use]
+    pub fn background() -> Self {
+        Self {
+            background: true,
+            ..Self::new()
         }
     }
 
@@ -890,6 +917,7 @@ async fn change_sets(
             found.push(ChangeSet {
                 versionstamp: Versionstamp::from_raw(stamp),
                 entries: entries(stamp, changes),
+                projects: Vec::new(),
             });
             if found.len() >= wanted {
                 return Ok(found);
@@ -913,7 +941,11 @@ pub(crate) async fn changes_since(
     let deadline = CallDeadline::starting_now(store.transaction_timeout());
     store
         .read(|tx| async move {
-            let result = change_sets(&tx, paging, budget, deadline, since, limit).await;
+            let result = if paging.background {
+                background::read(&tx, paging, budget, deadline, since, limit).await
+            } else {
+                change_sets(&tx, paging, budget, deadline, since, limit).await
+            };
             (tx, result)
         })
         .await

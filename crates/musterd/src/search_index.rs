@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use jiff::SignedDuration;
-use muster_core::{EventVerb, TaskId, TaskText, Versionstamp};
+use muster_core::{EventVerb, ProjectKey, TaskId, TaskText, Versionstamp};
 use muster_search::{Builder, IndexError, Opened, SearchIndex};
 use muster_store::{FeedPaging, Store, StoreError};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -276,7 +276,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
             indexer,
             root,
             asks,
-            paging: FeedPaging::new(),
+            paging: FeedPaging::background(),
         }
         .run()
         .await
@@ -437,7 +437,7 @@ impl<S: Store + 'static> Keeper<S> {
                     let applied = if current.pending.is_empty() {
                         Ok(())
                     } else {
-                        self.apply(&mut current, BTreeSet::new(), None).await
+                        self.apply(&mut current, Changes::default(), None).await
                     };
                     let answer = match &applied {
                         Ok(()) => Ok(Arc::clone(&current.index)),
@@ -493,11 +493,14 @@ impl<S: Store + 'static> Keeper<S> {
     async fn apply(
         &self,
         current: &mut Current,
-        mut changed: BTreeSet<TaskId>,
+        mut changed: Changes,
         record: Option<Versionstamp>,
     ) -> anyhow::Result<()> {
-        changed.extend(current.pending.iter().cloned());
-        let ids: Vec<TaskId> = changed.into_iter().collect();
+        for project in &changed.projects {
+            self.index_project(current, project).await?;
+        }
+        changed.tasks.extend(current.pending.iter().cloned());
+        let ids: Vec<TaskId> = changed.tasks.into_iter().collect();
         for chunk in ids.chunks(READ_AT_ONCE) {
             let texts: Vec<TaskText> = self.state.store().task_texts(chunk).await?;
             let gone: Vec<TaskId> = chunk
@@ -528,6 +531,41 @@ impl<S: Store + 'static> Keeper<S> {
         }
         Ok(())
     }
+
+    /// An import's marker names new projects. Reading their text a page at a time also
+    /// recovers a crash between the database commit and the route's handoff.
+    async fn index_project(&self, current: &Current, project: &ProjectKey) -> anyhow::Result<()> {
+        let mut after = None;
+        loop {
+            let texts = self
+                .state
+                .store()
+                .index_texts(project, after, BUILD_PAGE_BYTES)
+                .await?;
+            let Some(last) = texts.last() else { break };
+            after = Some(last.task.number);
+            let index = Arc::clone(&current.index);
+            blocking(move || {
+                index.replace(&texts)?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Text changed by ordinary events and projects introduced by import markers.
+#[derive(Debug, Default)]
+struct Changes {
+    tasks: BTreeSet<TaskId>,
+    projects: BTreeSet<ProjectKey>,
+}
+
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty() && self.projects.is_empty()
+    }
 }
 
 /// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is: the tasks whose text the
@@ -537,21 +575,22 @@ async fn read_feed<S: Store>(
     store: &S,
     feed: &mut Follower,
     paging: &FeedPaging,
-) -> Result<BTreeSet<TaskId>, StoreError> {
-    let mut changed = BTreeSet::new();
+) -> Result<Changes, StoreError> {
+    let mut changed = Changes::default();
     for _ in 0..PAGES_A_POLL {
         let since = feed.since();
         let page = store.changes_since_paged(since, PAGE, paging).await?;
         let Page { fresh, end } = feed.sort_read(page, paging.cut_short());
         for set in fresh {
             feed.delivered(set.versionstamp);
+            changed.projects.extend(set.projects);
             for entry in &set.entries {
                 if matches!(
                     entry.verb,
                     EventVerb::Created | EventVerb::Edited | EventVerb::NoteAdded
                 ) && let Some(task) = &entry.task
                 {
-                    changed.insert(task.id.clone());
+                    changed.tasks.insert(task.id.clone());
                 }
             }
         }
