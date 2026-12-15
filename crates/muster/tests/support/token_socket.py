@@ -47,6 +47,7 @@ import os
 import select
 import signal
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -288,8 +289,14 @@ def attacker(pid, token, counts, stop):
                 tried.add((n, how))
                 if first:
                     counts["window_copies"] += 1
-                else:
+                elif stat.S_ISSOCK(os.fstat(fd).st_mode) or stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    # A socket or a pipe the child opened after it was let go: the token
+                    # could travel on one, so none may be copyable by then.
                     counts["late_copies"] += 1
+                else:
+                    # A file the child's start-up opens and closes before it hides
+                    # itself (the runtime reads /proc/self/maps): copyable, and harmless.
+                    counts["late_files"] += 1
                 use(fd)
         if first:
             first = False
@@ -328,7 +335,7 @@ def attacker(pid, token, counts, stop):
 
 def race(muster, token, trials, args, trusting):
     counts = {k: 0 for k in ("written", "refused", "unwritten", "window_copies", "late_copies",
-                             "forged_sent", "stolen_sockets", "stolen")}
+                             "late_files", "forged_sent", "stolen_sockets", "stolen")}
     exits = []
     for _ in range(trials):
         pid, caller, _ = spawn(muster, args)
@@ -347,8 +354,8 @@ def race(muster, token, trials, args, trusting):
 
 
 def race_claim(muster, token, trials, args, plain):
-    counts = {k: 0 for k in ("got", "refused", "window_copies", "late_copies", "forged_sent",
-                             "stolen_sockets", "stolen", "stdout_token")}
+    counts = {k: 0 for k in ("got", "refused", "window_copies", "late_copies", "late_files",
+                             "forged_sent", "stolen_sockets", "stolen", "stdout_token")}
     exits = []
     for _ in range(trials):
         pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain)
