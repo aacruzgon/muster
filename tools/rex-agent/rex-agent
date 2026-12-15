@@ -4128,6 +4128,10 @@ def subagent_catch_up(running, transcript):
                     continue
                 try:
                     row = json.loads(line)
+                    # An api-request-blob row repeats the tool_result without toolUseResult,
+                    # which would read as a finished call.
+                    if row.get("type") != "user":
+                        continue
                     blocks = row["message"]["content"]
                     for block in blocks if isinstance(blocks, list) else []:
                         if block.get("type") == "tool_result" and block["tool_use_id"] in waiting:
@@ -4258,7 +4262,12 @@ def cmd_hook(a):
     except OSError:
         pass
     if a.event in ("stop", "session-start"):
-        subagent_update(d, a.event, data)
+        # The turn's report and the session's id matter more than the subagent marker.
+        try:
+            subagent_update(d, a.event, data)
+        except Exception as e:
+            sys.stderr.write("rex-agent: couldn't update the running subagents (%s: %s)\n"
+                             % (type(e).__name__, e))
     if a.event in ("agy-start", "agy-pre-invocation", "agy-stop"):
         _record_agy_meta(d, data)
         meta = read_json(os.path.join(d, "meta.json"), {}) or {}

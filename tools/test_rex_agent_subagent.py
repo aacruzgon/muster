@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import threading
 import time
 import unittest
 from unittest import mock
@@ -54,11 +55,14 @@ class Base(launch.Base):
         self.returned(use_id, {"status": "async_launched", "isAsync": True, "agentId": agent_id})
 
     def record(self, use_id, result):
-        """A tool_result row, as Claude Code's transcript records one."""
-        row = {"type": "user", "toolUseResult": result, "message": {"content": [
-            {"type": "tool_result", "tool_use_id": use_id, "content": "..."}]}}
+        """A call's result, as Claude Code's transcript records it: the user's row, then an
+        api-request-blob row that repeats the tool_result block without toolUseResult."""
+        message = {"content": [{"type": "tool_result", "tool_use_id": use_id, "content": "..."}]}
         with open(self.transcript, "a") as f:
-            f.write(json.dumps(row) + "\n")
+            f.write(json.dumps({"type": "user", "toolUseResult": result, "message": message})
+                    + "\n")
+            f.write(json.dumps({"type": "api-request-blob", "hash": "h", "message": message})
+                    + "\n")
 
 
 class ForegroundTest(Base):
@@ -162,6 +166,85 @@ class StaleTest(Base):
         self.assertEqual(self.call("toolu_2"), 2)
         self.hook("session-start", source="resume")
         self.assertEqual(self.call("toolu_3"), 0)
+
+
+class FailOpenTest(Base):
+    """The marker's upkeep never stops the worker's own Stop and SessionStart hooks."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.call("toolu_1"), 0)
+
+    def end_turn(self, **data):
+        """The worker's Stop hook: the reports it pushed to the orchestrator."""
+        pushed = []
+        with mock.patch.object(self.ra, "push_to_orchestrator",
+                               lambda d, meta, text: pushed.append(text)), \
+                mock.patch.object(self.ra, "muster_turn_report", lambda d, text: None):
+            code, _ = self.hook("stop", last_assistant_message="the report", **data)
+        self.assertEqual(code, 0)
+        return pushed
+
+    def assert_delivered(self, pushed):
+        self.assertEqual(len(pushed), 1)
+        self.assertIn("the report", pushed[0])
+        with open(os.path.join(self.d, "result.md")) as f:
+            self.assertEqual(f.read(), "the report\n")
+
+    def assert_session_recorded(self):
+        code, _ = self.hook("session-start", source="resume", session_id="sid-1")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.ra.read_json(os.path.join(self.d, "meta.json"))
+                         ["claude_session_id"], "sid-1")
+
+    def break_the_lock(self):
+        os.remove(self.marker + ".lock")
+        os.mkdir(self.marker + ".lock")
+
+    def test_the_turns_end_drops_a_call_left_without_a_result(self):
+        self.assert_delivered(self.end_turn(background_tasks=[]))
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_a_malformed_list_of_running_subagents_does_not_stop_the_report(self):
+        self.assert_delivered(self.end_turn(background_tasks=["a1"]))
+
+    def test_a_file_error_does_not_stop_the_report(self):
+        self.break_the_lock()
+        self.assert_delivered(self.end_turn(background_tasks=[]))
+
+    def test_a_file_error_does_not_stop_the_session_being_recorded(self):
+        self.break_the_lock()
+        self.assert_session_recorded()
+
+    def test_a_malformed_marker_does_not_stop_the_session_being_recorded(self):
+        with open(self.marker, "w") as f:
+            json.dump({"toolu_1": "a1"}, f)
+        self.assert_session_recorded()
+
+
+class LockTest(Base):
+    def test_a_guard_waits_for_the_lock_before_it_reads_the_marker(self):
+        import fcntl
+        codes = []
+
+        def guard():
+            try:
+                self.ra.subagent_guard(self.d, {"tool_name": "Agent", "tool_use_id": "toolu_2"})
+                codes.append(0)
+            except SystemExit as e:
+                codes.append(e.code)
+
+        thread = threading.Thread(target=guard)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with open(self.marker + ".lock", "a") as lock:  # another hook, mid-update
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                thread.start()
+                thread.join(0.3)
+                self.assertTrue(thread.is_alive(), "the guard did not wait")
+                with open(self.marker, "w") as f:
+                    json.dump({"toolu_1": {"since": time.time(), "description": "first"}}, f)
+            thread.join(10)
+        self.assertEqual(codes, [2])
 
 
 class SettingsTest(Base):
