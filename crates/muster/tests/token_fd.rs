@@ -185,6 +185,23 @@ fn a_closed_standard_or_wrong_kind_of_descriptor_is_refused() {
             assert_eq!(run.code, Some(1), "{flag} {bad}: {run:?}");
         }
     }
+    // A closed `M` whose number the CLI's own socket pair then gets, the lowest free
+    // ones: refused as not open, never sent over or closed.
+    for (closed, fd) in [(r#"3<&-"#, "3"), (r#"3<&- 4<&-"#, "4")] {
+        let run = through_sh(
+            &m,
+            &format!(r#"exec "$0" "$@" {closed}"#),
+            &["renew", "uwb-1", "--token-socket", fd],
+            &[],
+            "",
+        );
+        assert!(!run.ran(), "{fd}: {run:?}");
+        assert_eq!(run.code, Some(1), "{fd}: {run:?}");
+        assert!(
+            run.stderr.contains(&format!("descriptor {fd} isn't open")),
+            "{fd}: {run:?}"
+        );
+    }
     // A pipe is no socket to send the token's socket over.
     let run = with_fd3(&m, &["renew", "uwb-1", "--token-socket", "3"], &[], TOKEN);
     assert!(!run.ran(), "{run:?}");
@@ -202,35 +219,11 @@ fn a_closed_standard_or_wrong_kind_of_descriptor_is_refused() {
     assert_eq!(run.code, Some(1), "{run:?}");
 }
 
-/// A running `muster renew --token-fd 3`, the token written before it started: once it
-/// has read the token and waits on a server that never answers, another process of the
-/// same user (this test) can't open its memory or its environment, and its command line,
-/// which anyone may read, doesn't hold the token.
+/// A server that takes a connection and never answers, so the binary waits with the
+/// token in its memory; `m`'s config points at it.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_token_is_in_no_file_another_process_can_read() {
-    use std::io::{ErrorKind, Write as _};
-    use std::net::TcpListener;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let opens = |path: &str| std::fs::File::open(path).map(drop);
-
-    // The control: this test may open a dumpable child's memory, so a refusal below is
-    // the binary's doing, not the sandbox's.
-    let mut control = Command::new("sleep").arg("30").spawn().unwrap();
-    let control_opens = opens(&format!("/proc/{}/mem", control.id()));
-    control.kill().unwrap();
-    control.wait().unwrap();
-    if let Err(e) = control_opens {
-        eprintln!("skipped: this sandbox lets no process open its child's memory ({e})");
-        return;
-    }
-
-    let m = Muster::configured();
-    // A server that takes the connection and never answers, so the binary waits with the
-    // token in its memory.
-    let hang = TcpListener::bind("127.0.0.1:0").unwrap();
+fn hang(m: &Muster) -> std::net::TcpListener {
+    let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(
         m.config_dir().join("config.toml"),
         format!(
@@ -239,6 +232,77 @@ fn the_token_is_in_no_file_another_process_can_read() {
         ),
     )
     .unwrap();
+    hang.set_nonblocking(true).unwrap();
+    hang
+}
+
+/// Waits for the binary to connect to `hang`: by then it has read its token.
+#[cfg(target_os = "linux")]
+fn connected(hang: &std::net::TcpListener) -> std::net::TcpStream {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        match hang.accept() {
+            Ok((stream, _)) => return stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "it never connected"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Whether this test may open a dumpable child's memory: if not, a refusal below would be
+/// the sandbox's doing, not the binary's, and the test is skipped.
+#[cfg(target_os = "linux")]
+fn may_open_a_childs_memory() -> bool {
+    let mut control = Command::new("sleep").arg("30").spawn().unwrap();
+    let opens = std::fs::File::open(format!("/proc/{}/mem", control.id()));
+    control.kill().unwrap();
+    control.wait().unwrap();
+    if let Err(e) = &opens {
+        eprintln!("skipped: this sandbox lets no process open its child's memory ({e})");
+    }
+    opens.is_ok()
+}
+
+/// What another process of the same user (this test) sees of a running `muster` that has
+/// read its token and waits on a server that never answers: its memory and environment
+/// can't be opened, and its command line, which anyone may read, holds `flag` and not the
+/// token.
+#[cfg(target_os = "linux")]
+fn assert_hidden(pid: u32, flag: &str) {
+    for file in ["mem", "environ"] {
+        let e = std::fs::File::open(format!("/proc/{pid}/{file}")).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{flag} {file}: {e}"
+        );
+    }
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    assert!(cmdline.contains(flag), "{cmdline:?}");
+    assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+}
+
+/// A running `muster renew --token-fd 3`, the token written before it started, once it
+/// has read the token ([`assert_hidden`]).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_token_is_in_no_file_another_process_can_read() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    if !may_open_a_childs_memory() {
+        return;
+    }
+    let m = Muster::configured();
+    let hang = hang(&m);
     let mut child = m
         .command_of(
             "/bin/sh",
@@ -256,39 +320,60 @@ fn the_token_is_in_no_file_another_process_can_read() {
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    let pid = child.id();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
     drop(stdin);
-    hang.set_nonblocking(true).unwrap();
-    let start = Instant::now();
-    let _connection = loop {
-        match hang.accept() {
-            Ok((stream, _)) => break stream,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                assert!(
-                    start.elapsed() < Duration::from_secs(20),
-                    "it never connected"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("{e}"),
-        }
-    };
-
-    // The token read and the request on its way: nothing to open, and the command line
-    // doesn't hold it.
-    for file in ["mem", "environ"] {
-        let e = opens(&format!("/proc/{pid}/{file}")).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{file}: {e}");
-    }
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-    let cmdline = String::from_utf8_lossy(&cmdline);
-    assert!(cmdline.contains("--token-fd"), "{cmdline:?}");
-    assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
-
+    let _connection = connected(&hang);
+    assert_hidden(child.id(), "--token-fd");
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+/// As above for a running `muster renew --token-socket 3`, given its token by the
+/// careful caller.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+
+    let Some(python) = python() else { return };
+    if !may_open_a_childs_memory() {
+        return;
+    }
+    let m = Muster::configured();
+    let hang = hang(&m);
+    let script = script();
+    let mut caller = m
+        .command_of(
+            python,
+            &[
+                "-I",
+                &script,
+                "hold",
+                env!("CARGO_BIN_EXE_muster"),
+                TOKEN,
+                "renew",
+                "uwb-1",
+            ],
+            &[("PATH", "/usr/bin:/bin")],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(caller.stdout.take().unwrap()).lines();
+    let pid: u32 = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|l| l.strip_prefix("pid=").map(|p| p.parse().unwrap()))
+        .expect("the caller wrote no token");
+    let connection = connected(&hang);
+    assert_hidden(pid, "--token-socket");
+    // No answer, ever: closing the connection ends the binary (it can't reach the
+    // server), and then the caller, which waits for it.
+    drop(connection);
+    drop(hang);
+    caller.wait().unwrap();
 }
 
 /// `--token-socket` against an attacker of the same user, as #558's audit found one: it

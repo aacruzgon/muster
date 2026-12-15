@@ -8,6 +8,9 @@ usage:
   python3 -I token_socket.py call MUSTER TOKEN ARG...
       One careful call: `MUSTER ARG... --token-socket 3`, the token written only into
       a socket whose peer is the child (pid and uid). Prints one line of counts.
+  python3 -I token_socket.py hold MUSTER TOKEN ARG...
+      As `call`, but prints `pid=<child>` as soon as the token is written, before it
+      waits for the child, so the test can look at the child while it runs.
   python3 -I token_socket.py race|race-trusting MUSTER TOKEN TRIALS ARG...    (Linux only)
       As `call`, TRIALS times, against an attacker of the same user (this process)
       that stops each child right after its exec, takes a copy of every descriptor it
@@ -96,10 +99,12 @@ def careful_caller(pid, caller, token, counts, trusting=False):
     caller.close()
 
 
-def call(muster, token, args):
+def call(muster, token, args, hold=False):
     counts = {"written": 0, "refused": 0, "unwritten": 0}
     pid, caller = spawn(muster, args)
     careful_caller(pid, caller, token, counts)
+    if hold:
+        print(f"pid={pid}", flush=True)
     _, status = os.waitpid(pid, 0)
     counts["exit"] = os.waitstatus_to_exitcode(status)
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
@@ -232,8 +237,8 @@ def race(muster, token, trials, args, trusting):
 
 
 mode, muster, token = sys.argv[1], sys.argv[2], sys.argv[3].encode()
-if mode == "call":
-    call(muster, token, sys.argv[4:])
+if mode in ("call", "hold"):
+    call(muster, token, sys.argv[4:], mode == "hold")
 elif mode in ("race", "race-trusting"):
     race(muster, token, int(sys.argv[4]), sys.argv[5:], mode == "race-trusting")
 else:
