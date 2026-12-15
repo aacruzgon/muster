@@ -530,7 +530,7 @@ pub(crate) mod tests {
         // The write end was closed: the reader sees the end.
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).unwrap();
-        assert!(rest.is_empty());
+        assert_eq!(rest, Vec::<u8>::new());
     }
 
     #[cfg(target_os = "linux")]
