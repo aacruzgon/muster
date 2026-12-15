@@ -187,7 +187,7 @@ fn a_closed_standard_or_wrong_kind_of_descriptor_is_refused() {
     }
     // A closed `M` whose number the CLI's own socket pair then gets, the lowest free
     // ones: refused as not open, never sent over or closed.
-    for (closed, fd) in [(r#"3<&-"#, "3"), (r#"3<&- 4<&-"#, "4")] {
+    for (closed, fd) in [("3<&-", "3"), ("3<&- 4<&-", "4")] {
         let run = through_sh(
             &m,
             &format!(r#"exec "$0" "$@" {closed}"#),
