@@ -2,7 +2,7 @@
 
 A design for Muster's Phase 4 UI ([roadmap](../roadmap.md#phase-4-scale-and-convenience), [risks Q13](../risks.md#open-questions)). The UI is for one human who supervises a team of AI coding agents through an orchestrator agent, and it is also for those agents. It is read-only first. Its first target is a native Rust app drawing in a Rex pane with the kitty graphics protocol ([spike](../spikes/ui-kitty-pane.md)).
 
-The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository. The research brief behind the principles is [`literature.md`](literature.md).
+The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository; wireframe 12 (2026-12-14) was drawn the same way, in the same palette and cell grid, and its PNGs rendered with headless Chrome and reduced to 64 colours. The research brief behind the principles is [`literature.md`](literature.md).
 
 **Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs; U2 (decided 2026-12-14) adds 03 and 07, each with a narrow text form, without the scrubber, shelving or snooze ([README](README.md#the-debrief-since-you-left)); U3 adds 05 and 06, with their narrow text forms, from what tasks record today: CI, merge, the audited head, cost, the peek and turns stay "not available yet" ([README](README.md#task-detail-what-backs-this-close)). Your push target and unread notices are read as `<machine>:human` on every poll, as passive reads that don't make you look present, without marking anything read. The idle workers and the first responder come from `GET /v1/agents`. What the API can't give yet (metric history, who handled what) is shown as "not available yet". The rest stays in Phase 4.
 
@@ -19,10 +19,11 @@ The wireframes are in `svg/` (one per screen, linked from the table) and `png/` 
 | [09](svg/09-shared-view-addresses.svg) ([light](png/09-shared-view-addresses.png), [dark](png/09-shared-view-addresses-dark.png)) | Shared view: addresses, pointing, text twin | How do the orchestrator and I look at the same thing? *(novel)* |
 | [10](svg/10-decision-card-later.svg) ([light](png/10-decision-card-later.png), [dark](png/10-decision-card-later-dark.png)) | Later: decision card and delegation contract | How do I answer what only I can decide, and who decided that? *(novel, beyond read-only)* |
 | [11](svg/11-narrow-pane.svg) ([light](png/11-narrow-pane.png), [dark](png/11-narrow-pane-dark.png)) | Narrow pane | What does the overview become at 54 columns, or with no graphics? |
+| [12](svg/12-agents.svg) ([light](png/12-agents.png), [dark](png/12-agents-dark.png)) | Agents: every orchestrator and each project's agents | Who answers for each project, and who works on it? *(design, 2026-12-14; not built)* |
 
 ## 1. The situation it is designed for
 
-Today the user runs an orchestrator Claude session that spawns 3 to 10 workers in Rex tabs on two machines, gets their reports pushed, has every pull request audited by another agent, merges when CI and the audit pass, and asks the user only for real decisions. The user checks in between other work. Muster will carry this: tasks with dependencies, atomic claims with leases, holder notices, subscriptions, inboxes, push, health checks and metrics.
+Today the user runs an orchestrator Claude session that spawns 3 to 10 workers in Rex tabs on two machines (or several orchestrators sharing one `musterd`, each for its own projects: [12](#12-agents-orchestrators-and-each-projects-agents)), gets their reports pushed, has every pull request audited by another agent, merges when CI and the audit pass, and asks the user only for real decisions. The user checks in between other work. Muster will carry this: tasks with dependencies, atomic claims with leases, holder notices, subscriptions, inboxes, push, health checks and metrics.
 
 Three users, with different needs:
 
@@ -73,7 +74,7 @@ The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; ho
 
 ## 3. Information architecture
 
-**Objects.** Task (with its links, claim, notes, events, evidence), agent (identity, claim, inbox, heartbeat), notice, check, and the views that combine them. The human is an object too: `mac:human`, an agent in Muster's model with an inbox, subscriptions and a read position, which anchors "since you left" on every machine.
+**Objects.** Task (with its links, claim, notes, events, evidence), agent (identity; what it is to the team, an orchestrator, a worker, a person or a view; the projects it answers for or works on; claim, inbox, heartbeat), notice, check, and the views that combine them. The human is an object too: `mac:human`, an agent in Muster's model with an inbox, subscriptions and a read position, which anchors "since you left" on every machine.
 
 **Display statuses.** Muster stores four statuses (`open`, `in_progress`, `blocked`, `closed`); the UI shows the states a supervisor reasons with, all derived from the record:
 
@@ -90,9 +91,9 @@ The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; ho
 
 "On you" is derived in v1 from `blocked.on = person`, which today also covers "waits on the orchestrator". Section 8 proposes how to tell the two apart.
 
-**Views and navigation.** Six top-level views on number keys (Overview, Graph, Agents, Inbox, Health, Debrief), plus detail views for a task and an agent, reached from any mention. Shneiderman's levels map to HP-HMI's display hierarchy: Overview is level 1 (the whole span of control), Graph, Agents, Inbox and Health are level 2, task and agent details are level 3, and the raw `/metrics`, doctor output and event log are level 4.
+**Views and navigation.** Six top-level views on number keys (Overview, Graph, Agents, Inbox, Health, Debrief), plus detail views for a task and an agent, reached from any mention. Shneiderman's levels map to HP-HMI's display hierarchy: Overview is level 1 (the whole span of control), Graph, Agents (every orchestrator and each project's agents: [12](#12-agents-orchestrators-and-each-projects-agents)), Inbox and Health are level 2, task and agent details are level 3, and the raw `/metrics`, doctor output and event log are level 4.
 
-**Persistent chrome.** Three rows never move (visual momentum [59]): the tab row with the stream's liveness and the clock; the **attention line** (how many things need you, the board's counts, the first responder); and the key row, which ends with the current view's address.
+**Persistent chrome.** Three rows never move (visual momentum [59]): the tab row with the stream's liveness and the clock; the **attention line** (how many things need you, the board's counts, the first responder: with several orchestrators, the one that answers for what needs you and how many others there are, [12](#12-agents-orchestrators-and-each-projects-agents)); and the key row, which ends with the current view's address.
 
 **Addresses.** Every view and region has one (section 6). The grammar:
 
@@ -100,6 +101,7 @@ The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; ho
 @overview  @graph?focus=mus-88  @debrief?since=13:05  @health/notifier_lag
 @mus-74  @mus-74.lane  @mus-74.evidence  @mus-74.notes  @mus-74.brief  @mus-74.graph
 @agent/mac:r4-notifier  @agent/mac:r4-notifier.heartbeat  .plan  .peek
+@agents  @agents/app  @agents.orchestrators  @agents.people  @agents.others  @agents?group=machine
 @inbox/mac:human  @inbox/mac:human#2011
 any address + ?at=2026-12-08T15:30        the same view in the past
 ```
@@ -142,6 +144,59 @@ The decision card for `muster ask` / `answer`: the question, short context, **op
 
 ### 11 Narrow pane
 At 54 columns and with no images, the overview keeps its reading order and gets shorter: two-line strips without machine prefixes, a four-cell lease bar, text horizon, cell sparklines, the monitoring chain, since-you-left and the board. This layout *is* the text twin of `@overview`.
+
+### 12 Agents: orchestrators and each project's agents
+*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)); not built. The decisions it leaves to the user are at its end.*
+
+The Agents tab (`3`, `@agents`) answers "who answers for each project, and who works on it?". Several orchestrators can share one `musterd`: in the wireframe, `mac:orchestrator` runs project `app` from the Mac and `build-box:orchestrator` runs `ops` and `web` from the other machine. Today's UI names one first responder, the unlaunched agent seen last, so the second orchestrator shows nowhere; its agents column lists only claim holders, which an orchestrator never is; and nothing in `/v1` ties an agent to a project ([README](README.md#running-it)).
+
+**The tab, wide.** The left column lists **orchestrators**, one card each in an agent's teal: its kind and model, machine, the projects it is first responder for as chips, its workers (holding, idle, retired), and *because*, the record that makes it one ("subscribed to app, no launcher"), so an inference is never shown as a fact (P6). Under them, the receipt's own check, "every project with open work has a live one", and earlier orchestrator sessions folded (`+ 3 earlier sessions`, `e`). Then **people and views** (`<machine>:human`, `<machine>:muster-ui`, each machine's `muster-host`), listed with what they are and never a responder; **not tied to a project**, an agent with no subscription, no claim and no task held, listed so that nothing Muster records is hidden; a **machines × projects** grid (■ holding, □ idle); and **how Muster knows**, the rules below in one place. The rest of the pane is one section per **project**: its key, its first responder and how recently it was seen, its counts (holding, idle, retired, ready, on you), then its workers, holding first, one two-line row each: the claimed glyph, the agent, kind and model, launcher, the claim (task id and title), the lease as a strip shows it (ring, `waiting · PR #N`, ochre `quiet 34m`), and its newest note. An idle worker shows the task it held last and how that ended; retired workers from the last 7 days fold into one line (`+ 2 retired`, `e` expands it). `g` groups by machine or by orchestrator instead of by project; `⏎` opens an agent's detail (06).
+
+**Who is an orchestrator.** An agent that no launcher started, that is not a person (named `human`, or of kind `human`), a view (`muster-ui`) or a reporter (`muster-host`), not retired, and that holds a **live subscription** to a task notice (`ready`, `blocked`, `closed`, `expired` or `claimed`; one to `health` alone doesn't count). `rex-agent spawn --task` already subscribes the spawning orchestrator to the task's project ([rex-agent](../rex-agent-integration.md#notifications)), and an orchestrator that runs `muster watch` is subscribed too; a worker needs no subscription, since holder notices follow the claim. So this asks nothing new of an agent, and it is P5's own definition: the first responder is who Muster tells first. An agent that matches today's rule (unlaunched, not a person or a view) but holds no subscription is listed under *not tied to a project* and is never named first responder; one that gains a subscription (its first spawn, or `muster watch`) becomes an orchestrator at the next poll.
+
+**Its projects.** An orchestrator's projects are the projects its live task-notice subscriptions name; a subscription to every project makes it a candidate for each. A worker's project is its claim's task's; an idle or retired worker's is the project of the newest task whose `last_claim` is its own, from `GET /v1/tasks`, which the UI already reads every poll; retired agents come from `GET /v1/agents?retired=true`, read only while the tab is open. One agent may appear under two projects (an auditor that held a task in each); it is listed under each, its row saying which claim.
+
+**The first responder, per project.** Each project's first responder is, of the orchestrators subscribed to that project by name, the one seen last; failing those, of the orchestrators subscribed to every project, the one seen last. It is live while seen within 10 minutes (`SEEN_WITHIN`), in teal, and quiet after, in gray; the UI's silence rule (07) applies per project: a project's first responder silent for 10 minutes while work waits there (a ready task, a claim, a block on you) is an interrupt. A project with open work and no first responder at all is a warning on the receipt, naming the project.
+
+**The overview, with several orchestrators.** With one orchestrator nothing changes. With more:
+
+- **The attention line** names the first responder of the project of the top "needs you" item (`1st responder build-box:orchestrator for ops +1`); with nothing needing you, the one seen last; `+N` counts the other live orchestrators.
+- **The agents column** has one band per orchestrator, at most three, then `+N more → 3 Agents`, each one line: its name, `1st ·` and its projects, and how recently it was seen. Workers' strips stay one per claim, sorted by attention; their task ids already name the project. Idle workers keep their count beside the ready queue.
+- **WATCHING FOR YOU's `1st` row** becomes one line per orchestrator: its projects, its name, its age.
+- **The all-clear's receipt** says "first responders active · app, ops, web", checked per project with open work, and warns "web: first responder quiet 12m" when one isn't.
+- **The narrow overview (11)** has one orchestrator line per orchestrator instead of one.
+
+**The narrow text form** (below 100 columns, `t`, and `muster view @agents --text`) keeps the same order in one column: the attention line, orchestrators (name, machine, projects, age), each project with its first responder and its workers (name without the machine, the machine in a column of its own, since here it is the point, kind, claim, lease or state), people and views, and the agents not tied to a project. It is the text twin of `@agents`.
+
+**Addresses.** `@agents` is the tab; `@agents/<project>` one project's section (`@agents/app`), as `@health/<check>` is a check; `@agents.orchestrators`, `@agents.people` and `@agents.others` its left column's regions; `@agents?group=machine` (or `orchestrator`) the other groupings. An agent's detail stays `@agent/<machine>:<name>`.
+
+**What the contract needs.** One read-only field: `AgentView.watching`, the projects of the agent's live task-notice subscriptions in key order, and `watching_every_project`, true when one of them is for every project (no sentinel key). `musterd` fills both from `Store::subscriptions`, which already lists every live subscription, so no store change and no migration; `openapi.yaml` gains two optional response fields, which `oasdiff` doesn't count as a break; `muster agents` prints them. It changes one rule: `GET /v1/subscriptions` answers "never another agent's", and `/v1/agents` would show which projects another agent watches, though not its notice kinds or when it lapses. Until a server sends the field, the UI uses today's rule, listing every agent it matches instead of the one seen last, marked `inferred`, with its projects "not known".
+
+The options weighed for each question, with what each would need:
+
+| Question | Option | Contract | Against the existing rules |
+| --- | --- | --- | --- |
+| Who is an orchestrator | **Its live subscription, no launcher** (recommended) | `AgentView.watching`; no migration | Uses what `rex-agent` already records; passive reads are untouched; misses an orchestrator until its first subscription |
+| | A reported role: `Muster-Agent-Role` from `MUSTER_AGENT_ROLE` (`orchestrator`, `worker`), set by `rex-agent` for its workers and on its calls as the orchestrator, and by the orchestrator's own start line | the header in `muster-api`; an `AgentRole` growing set in `muster-core`; the store's `AgentReport`; `schema/migrations/0007_agent_role.surql`; `AgentView.role`; the CLI reading and checking the variable; `rex-agent` | The same shape as kind, launcher and run, but the agent's own word (P6), and every orchestrator's environment must carry it; kind is rewritten at each refresh, so a call without the header would clear the role unless the role is kept until another replaces it, a new rule |
+| | Today's inference, every match listed | none | Counts an agent run by hand outside a launcher, and gives no projects |
+| | Registration: `muster agent --role orchestrator --project app,ops`, a `PUT` of the caller's own record | a new operation and body; a migration for the role and the projects; a CLI command | Explicit, but one more step each session, and stale when a session ends without unregistering; orchestrators are named per session |
+| Its projects | **Its subscriptions** (recommended) | the same field | Exactly who is told about the project |
+| | Recorded activity: an `agent_project:[agent, project]` row with `last_at`, refreshed at most once a minute on each recorded request naming a project (a `project` query or body, a task id in the path) | a migration; a write beside `last_seen`'s; `AgentView.projects` | Shows where it acted, not what it answers for: an auditor reading another project's task would count; passive reads skip it, as `last_seen` does |
+| | Reported: `Muster-Agent-Projects` from `MUSTER_PROJECTS` | a header, a migration, a field | Another variable to keep right, and the agent's word |
+| | Configured: a project's `orchestrator` setting | a migration and an admin write | Stale, since an orchestrator's name changes with its session |
+| The first responder | **Per project** (recommended), the attention line naming the one for what needs you | none beyond the above | P5 per project; the silence rule per project |
+| | One, globally, as today | none | Hides every other orchestrator |
+
+A link from each worker to the orchestrator that spawned it (`Muster-Agent-Parent` from a `MUSTER_PARENT` that `rex-agent` sets) would make "by orchestrator" exact rather than by project; it needs a header, a migration and a field, and nothing in this design depends on it.
+
+**Decisions for the user** (each with the design's recommendation first):
+
+1. How Muster knows an orchestrator: by its live subscription and no launcher (recommended), by a reported `Muster-Agent-Role`, by today's inference listing every match, or by registration.
+2. How its projects are known: its subscriptions (recommended), recorded activity, a reported header, or a project setting.
+3. Whether `/v1/agents` may show which projects another agent's subscriptions watch (recommended: yes, the projects only, not the kinds or the lapse), which changes "never another agent's" for subscriptions.
+4. The first responder per project, with the attention line naming the one for what needs you (recommended), or one globally as today.
+5. The worker-to-orchestrator link: not now (recommended), or a `Muster-Agent-Parent` header with the rest.
+6. How long retired agents stay on the tab: the last 7 days, folded (recommended), or not at all.
 
 ## 5. Interactions
 
@@ -193,7 +248,7 @@ At 54 columns and with no images, the overview keeps its reading order and gets 
 The UI can be built on today's `/v1` for a small board, but several views need aggregates or history that would otherwise mean listing every task or keeping state in the client. In order of need:
 
 1. **Counts.** `GET /v1/counts?by=status,project,agent[&at=T]`: counts by display status (ready and waiting need the readiness rule, so the server should compute them) per project and per agent, and optionally as of a time for the debrief's then → now. The roadmap already names this.
-2. **Agents.** `GET /v1/agents`: each agent's kind, model, launcher, run, machine, push target, `last_seen`, retired flag, current claim and inbox position. **Served in part** ([GitHub #225](https://github.com/aacruzgon/muster/issues/225)): every field but the push target and the inbox position, which stay the agent's own (item 6).
+2. **Agents.** `GET /v1/agents`: each agent's kind, model, launcher, run, machine, push target, `last_seen`, retired flag, current claim and inbox position. **Served in part** ([GitHub #225](https://github.com/aacruzgon/muster/issues/225)): every field but the push target and the inbox position, which stay the agent's own (item 6). **Who answers for which project** (design, [12](#12-agents-orchestrators-and-each-projects-agents)): each agent's `watching`, the projects its live subscriptions name, so the UI can tell every orchestrator and its projects; no migration, since the subscriptions are already stored.
 3. **A project graph in one request.** `GET /v1/projects/{key}/graph?frontier=…&hops=2`: nodes and edges with display status and a downstream-open count (leverage), so the UI doesn't make 500 `/tasks/{id}/graph` calls. Layout stays in the client.
 4. **Events by time, across tasks.** `GET /v1/events?since=T&until=T[&project=…]`, paged in commit order, to rebuild any view at a past time and to build the debrief. The stream's resume (`Last-Event-ID`) covers the live tail.
 5. **Metric history.** `GET /v1/series?metric=…&range=24h&step=5m`, served from an extended version of the in-memory hour window (5-minute steps for 24 hours is 288 points per series, small against N9). Without it, the UI shows only the hour window and what it sampled while open.
@@ -237,6 +292,7 @@ The UI can be built on today's `/v1` for a small board, but several views need a
 5. **The delegation contract's home.** Keep it in the orchestrator's brief and CLAUDE.md (and have the UI read a file), or make it a Muster project setting that close gates and asks enforce?
 6. **The first write.** Which comes first after read-only: mark seen (your own read position), answer (with `ask`), or take back?
 7. **Live GitHub state.** Should the UI ever call `gh` for CI status, clearly labelled live, or show only what the orchestrator recorded as evidence?
+8. **Several orchestrators.** How Muster knows an orchestrator and its projects, and whether the first responder is named per project: the options and a recommendation are in [12](#12-agents-orchestrators-and-each-projects-agents), under *Decisions for the user*.
 
 ## 12. References
 
