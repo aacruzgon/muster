@@ -47,6 +47,7 @@ use crate::error::ApiError;
 mod agents;
 mod claims;
 mod export;
+mod import;
 mod later;
 mod links;
 mod machines;
@@ -57,6 +58,9 @@ mod support;
 mod tasks;
 
 pub(super) use support::validate_query;
+/// The export's encoder and the import's decoder, for the round trip `verify` checks.
+#[cfg(test)]
+pub(crate) use {export::lines as export_lines, import::decode as decode_import};
 
 #[cfg(test)]
 mod tests;
@@ -117,7 +121,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "listAgents" => bind(op.method, agents::list::<S>),
         "reportMachine" => bind(op.method, machines::report::<S>),
         "listMachines" => bind(op.method, machines::list::<S>),
-        "importTasks" => bind(op.method, later::import),
+        "importTasks" => bind(op.method, import::import::<S>),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),
         _ => bind(op.method, unrouted),

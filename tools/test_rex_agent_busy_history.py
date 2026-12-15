@@ -39,6 +39,7 @@ class BusyHistoryTest(launch.Base):
                                      "muster_bin": "/bin/muster"})
         self.shows = []  # the answers `muster show` gives, in turn; the last is repeated
         self.asked = 0
+        self.renew_answer = LOST  # the claim is over
         self.pushed = []
         for patch in (
                 mock.patch.object(self.ra, "muster", self.fake_muster),
@@ -50,7 +51,7 @@ class BusyHistoryTest(launch.Base):
 
     def fake_muster(self, args, **kwargs):
         if "show" not in args:
-            return LOST  # renew and close: the claim is over
+            return self.renew_answer  # renew and close
         self.asked += 1
         return self.shows.pop(0) if len(self.shows) > 1 else self.shows[0]
 
@@ -92,6 +93,22 @@ class BusyHistoryTest(launch.Base):
         self.assertEqual(self.asked, 1)
         self.assertIn("Stop working on it", self.ra.lost_notice(self.d))
         self.assertEqual(len(self.pushed), 1)
+
+    def test_a_resume_that_got_no_answer_is_asked_again(self):
+        # A resume straight after a restart can find the server busy (5) or the network not
+        # up yet (6): the claim rex-agent gave back stays unsettled until a hook hears.
+        for code in (5, 6):
+            with self.subTest(code=code):
+                self.ra.update_claim(self.d, ended={"how": "released", "at": 1})
+                self.renew_answer = done(code, err='{"code": %d, "detail": "no answer"}' % code)
+                self.shows = [history("pc:other")]
+                self.assertEqual(self.ra.muster_renew(self.d, "resume", even_ended=True), code)
+                self.assertEqual(self.ra.lost_notice(self.d), "")
+                # The keeper leaves an ended claim alone; the worker's next prompt asks.
+                self.assertIsNone(self.ra.muster_renew(self.d, "keeper"))
+                self.renew_answer = LOST
+                self.assertEqual(self.ra.muster_renew(self.d, "prompt"), 4)
+                self.assertIn("Stop working on it", self.ra.lost_notice(self.d))
 
     def test_giving_back_with_a_busy_history_says_it_is_unknown(self):
         self.shows = [BUSY]

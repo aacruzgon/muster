@@ -263,19 +263,31 @@ impl Indexer {
         *self.poll.lock().unwrap_or_else(PoisonError::into_inner) = poll;
     }
 
-    /// The tasks handed over so far, when no keeper took them (the routes' tests).
+    /// The tasks handed over so far, when no keeper took them (the routes' tests); none of
+    /// the asks may be a build's.
     #[cfg(test)]
     pub(crate) fn handed(&self) -> Vec<TaskId> {
+        let (tasks, rebuilds) = self.asked();
+        assert_eq!(rebuilds, 0, "a route asked for a build");
+        tasks
+    }
+
+    /// The tasks handed over so far, and how many builds were asked for, when no keeper took
+    /// them (the routes' tests).
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> (Vec<TaskId>, usize) {
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out = Vec::new();
+        let (mut tasks, mut rebuilds) = (Vec::new(), 0);
         if let Some(asks) = taken.as_mut() {
             while let Ok(ask) = asks.try_recv() {
-                if let Ask::Changed(task) = ask {
-                    out.push(task);
+                match ask {
+                    Ask::Changed(task) => tasks.push(task),
+                    Ask::Rebuild => rebuilds += 1,
+                    Ask::Fresh(_) => {}
                 }
             }
         }
-        out
+        (tasks, rebuilds)
     }
 
     fn set(&self, state: IndexState) {

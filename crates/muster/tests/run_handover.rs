@@ -264,11 +264,10 @@ fn a_history_the_newer_muster_finds_busy_is_asked_again_and_is_exit_5() {
 
     let calls = deploy.calls();
     assert_parses(&calls);
-    assert_eq!(
-        commands(&calls),
-        ["close", "show", "show", "show", "show", "show"],
-        "{said}"
-    );
+    // Each `show` of the newer `muster` asks `musterd` three times by itself, so two of
+    // them are the reads this run would make itself: a busy history takes as long as
+    // before the deploy, not three times as long (GitHub #516).
+    assert_eq!(commands(&calls), ["close", "show", "show"], "{said}");
 }
 
 #[test]

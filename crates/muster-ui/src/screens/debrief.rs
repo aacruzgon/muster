@@ -99,6 +99,10 @@ pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
         );
         y += 1;
         y = lane_rows(m, c, &d, 1, y, room, label, lanes);
+        if any_unread(&d.lanes[..lanes]) {
+            c.text_in(1, y, UNREAD_LEGEND, room, Pen::new(Ink::Warn));
+            y += 1;
+        }
         y += 1;
     }
     y = ranked(m, c, &d, 1, y, room, bottom.saturating_sub(y) / 2 + 1);
@@ -268,7 +272,22 @@ fn timeline(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, 
     row = lane_rows(m, c, d, x, row, w, label, lanes);
     axis(m, c, d, lane_x, row, lane_w);
     c.text_in(lane_x, row + 1, LEGEND, lane_w, Pen::new(Ink::Fg3));
+    // Beside the legend, under the agents' names, only when a lane has it.
+    if any_unread(&d.lanes[..lanes]) {
+        c.text_in(x, row + 1, UNREAD_LEGEND, label, Pen::new(Ink::Warn));
+    }
     row + 2
+}
+
+/// What a lane's shaded part means.
+const UNREAD_LEGEND: &str = "░ not read";
+
+/// Whether any of `lanes` has a part whose notes weren't read.
+fn any_unread(lanes: &[Lane]) -> bool {
+    lanes
+        .iter()
+        .flat_map(|l| &l.held)
+        .any(|h| h.unread_from.is_some())
 }
 
 /// The health lane, your lane and `lanes` of the agents' lanes, from row `y`, each
@@ -367,18 +386,20 @@ fn lane_row(
         label.saturating_sub(1),
         Pen::new(Ink::Fg),
     );
-    let spans = lane
-        .held
-        .iter()
-        .map(|h| {
-            let kind = if h.lapsed {
-                SpanKind::Lapsed
-            } else {
-                SpanKind::Held
-            };
-            (s(h.from), h.to.map_or(1.0, s), kind)
-        })
-        .collect();
+    let held = lane.held.iter().map(|h| {
+        let kind = if h.lapsed {
+            SpanKind::Lapsed
+        } else {
+            SpanKind::Held
+        };
+        (s(h.from), h.to.map_or(1.0, s), kind)
+    });
+    // Drawn over the bars: where no note mark says nothing.
+    let unread = lane.held.iter().filter_map(|h| {
+        h.unread_from
+            .map(|at| (s(at), h.to.map_or(1.0, s), SpanKind::Unread))
+    });
+    let spans = held.chain(unread).collect();
     let marks = lane.marks.iter().map(|(at, mk)| (s(*at), *mk)).collect();
     c.mark(
         Rect::new(x + label, y, lane_w, 1),

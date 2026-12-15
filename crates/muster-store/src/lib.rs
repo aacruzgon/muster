@@ -8,6 +8,7 @@ mod commit;
 mod export;
 mod feed;
 mod graph;
+mod import;
 mod index_text;
 mod lifecycle;
 mod machine;
@@ -27,6 +28,7 @@ mod test_runtime;
 
 pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
+pub use import::{ImportError, ImportFile, ImportPlan, Imported};
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
     RetryPolicy, SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
@@ -742,6 +744,15 @@ pub enum Missing {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    /// A refusal inside a file. The whole transaction rolls back.
+    #[error("line {line}: {source}")]
+    Import {
+        /// One-based line in the input file.
+        line: usize,
+        /// The rule the line broke.
+        #[source]
+        source: ImportError,
+    },
     /// Something doesn't exist.
     #[error("not found: {0}")]
     NotFound(Missing),
@@ -874,6 +885,7 @@ impl StoreError {
             | Self::EventTooLarge { .. }
             | Self::Notice(_) => ExitCode::Internal,
             Self::Rule(_)
+            | Self::Import { .. }
             | Self::NotReady(_)
             | Self::TokenRequired
             | Self::ForceNotAllowed
@@ -1331,6 +1343,15 @@ pub trait Store: Send + Sync {
     ///
     /// Called from within a Tokio runtime: a store may read on a task of its own.
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages;
+
+    /// Create the file's projects, tasks, notes and links atomically. Recheck on each
+    /// conflict. Every event carries the importing agent and `after.imported = true`.
+    fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &ImportFile,
+        respond: Respond<'_, Imported>,
+    ) -> impl Future<Output = StoreResult<Written<Imported>>> + Send;
     /// The archive's selection (roadmap B3; docs/backup-and-recovery.md, "Event
     /// retention"): at most `limit` of the oldest events older than
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,

@@ -591,13 +591,17 @@ fn every_inbox(
     );
     let mut row = y + 1;
     if a.inboxes.is_empty() {
+        // `musterd` writes no series when its read found none, and none when the read
+        // failed: without one, who has unread notices isn't known.
         let why = if m.snapshot.metrics.is_some() {
-            "no inbox holds an unread notice"
+            "not available: /metrics has no unread count"
         } else {
             "/metrics wasn't read"
         };
-        c.text_in(x, row, why, w, Pen::new(Ink::Fg3));
-        row += 1;
+        for line in wrap(why, w) {
+            c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
+            row += 1;
+        }
     } else {
         c.text(x, row, "agent", Pen::new(Ink::Fg3));
         c.text_right(x + w, row, "unread", Pen::new(Ink::Fg3));

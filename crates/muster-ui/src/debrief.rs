@@ -70,6 +70,9 @@ pub struct Held {
     pub to: Option<Timestamp>,
     /// Whether this span is a lapse: the lease ran out and the holder revived it.
     pub lapsed: bool,
+    /// From when what its holder wrote wasn't read, so that no note mark there says
+    /// nothing; none when it all was.
+    pub unread_from: Option<Timestamp>,
 }
 
 /// One agent's lane: the claims it held in the window and what happened on them.
@@ -354,6 +357,7 @@ fn lanes(snapshot: &Snapshot, history: &History, since: Timestamp, now: Timestam
                         from,
                         to: Some(e.at),
                         lapsed: false,
+                        unread_from: None,
                     });
                     let mark = match verb {
                         Some(EventVerb::Expired) => Some(LaneMark::Expired),
@@ -379,6 +383,7 @@ fn lanes(snapshot: &Snapshot, history: &History, since: Timestamp, now: Timestam
                             from: from.max(since),
                             to: Some(e.at),
                             lapsed: true,
+                            unread_from: None,
                         });
                         lane.marks.push((e.at, LaneMark::Revived));
                     }
@@ -400,6 +405,8 @@ fn lanes(snapshot: &Snapshot, history: &History, since: Timestamp, now: Timestam
                 from,
                 to: None,
                 lapsed: false,
+                // Events from an earlier poll end where it read them.
+                unread_from: t.as_of.map(|at| at.max(from)),
             });
         }
     }
@@ -427,21 +434,45 @@ fn held_through(
             continue;
         };
         let lane = lane_of(lanes, &c.agent);
-        lane.held.push(Held {
-            from: c.claimed_at.max(since),
-            to: None,
-            lapsed: false,
-        });
+        let from = c.claimed_at.max(since);
         let notes = snapshot
             .details
             .iter()
-            .filter(|d| d.task.id == t.id)
-            .flat_map(|d| d.notes.iter().flatten());
-        for n in notes {
+            .find(|d| d.task.id == t.id)
+            .and_then(|d| d.notes.as_deref());
+        lane.held.push(Held {
+            from,
+            to: None,
+            lapsed: false,
+            unread_from: notes_unread_from(snapshot, t, notes.is_some(), since)
+                .map(|at| at.max(from)),
+        });
+        for n in notes.into_iter().flatten() {
             if n.created_at >= since && n.created_at <= now && n.author == c.agent {
                 lane.marks.push((n.created_at, LaneMark::Note));
             }
         }
+    }
+}
+
+/// From when the notes on `t`, a task whose events this window didn't read, are
+/// unknown: the window's start when the poll has none, the earlier poll's read when they
+/// are its and the task changed after; none when they are all there, or it didn't change.
+fn notes_unread_from(
+    snapshot: &Snapshot,
+    t: &TaskView,
+    read: bool,
+    since: Timestamp,
+) -> Option<Timestamp> {
+    if t.updated_at < since {
+        return None;
+    }
+    if !read {
+        return Some(since);
+    }
+    match snapshot.busy_notes.get(&t.id)? {
+        Some(read_at) => (t.updated_at > *read_at).then_some(*read_at),
+        None => Some(since),
     }
 }
 

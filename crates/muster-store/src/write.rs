@@ -29,7 +29,7 @@ use muster_core::{
     EventVerb, Link, LinkKind, Outcome, Revision, Status, Task, TaskId, TaskNumber, decide_edit,
 };
 use serde_json::{Map, Value as Json, json};
-use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
 
 use crate::read::stored_task;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
@@ -42,6 +42,7 @@ const PROJECT: Param = Param::new("project");
 const KEY: Param = Param::new("key");
 const FROM_TASK: Param = Param::new("from_task");
 const TO_TASK: Param = Param::new("to_task");
+const ROWS: Param = Param::new("rows");
 const FRONTIER: Param = Param::new("frontier");
 const TITLE: Param = Param::new("title");
 const BODY: Param = Param::new("body");
@@ -293,7 +294,7 @@ async fn edit(
 /// task gets one parent, and a `blocks` or `parent_of` edge closes no cycle. Then it bumps
 /// `counter:graph` and both ends' `rev`, relates them, and writes a `linked` event about each
 /// end, `from`'s first.
-async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
+pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
     let edge = Edge::of(link.kind())?;
     let (from, to) = (task_record(link.from()), task_record(link.to()));
     exists(tx, link.from()).await?;
@@ -340,6 +341,26 @@ async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), F
         .await
 }
 
+/// Relates many pairs of one kind in one statement, for import, which has checked the
+/// graph rules over them; the schema's unique indexes still hold.
+pub(crate) async fn relate_all(tx: &Tx, kind: LinkKind, links: &[&Link]) -> Result<(), Fail> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<Object> = links
+        .iter()
+        .map(|link| {
+            let mut row = Object::new();
+            row.insert("in", task_record(link.from()));
+            row.insert("out", task_record(link.to()));
+            row
+        })
+        .collect();
+    tx.run(Stmt::new(Edge::of(kind)?.relate_all).bind(ROWS, rows))
+        .await?;
+    Ok(())
+}
+
 /// Removes an edge by the rules of [`crate::Store::unlink`]: both ends and the edge exist, and
 /// it isn't the `duplicates` edge of a task closed as `duplicate`. Then it bumps
 /// `counter:graph` and both ends' `rev`, deletes the edge, and writes an `unlinked` event about
@@ -383,7 +404,7 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
 
 /// Bumps `counter:graph`, which every link change writes, so any two conflict and run one at
 /// a time (docs/concurrency.md, "Write skew"). Its first bump creates it.
-async fn bump_graph(tx: &Tx) -> Result<(), Fail> {
+pub(crate) async fn bump_graph(tx: &Tx) -> Result<(), Fail> {
     tx.run(Stmt::new("UPSERT counter:graph SET n += 1 RETURN NONE"))
         .await?;
     Ok(())
@@ -429,6 +450,8 @@ struct Edge {
     find: &'static str,
     /// Relates `$from_task` to `$to_task`.
     relate: &'static str,
+    /// Relates each `{ in, out }` of `$rows`.
+    relate_all: &'static str,
     /// Deletes the edge from `$from_task` to `$to_task`.
     delete: &'static str,
     /// For a kind that must stay acyclic, the tasks one hop on from each task in
@@ -442,24 +465,28 @@ impl Edge {
             LinkKind::Blocks => Self {
                 find: "SELECT VALUE id FROM blocks WHERE in = $from_task AND out = $to_task LIMIT 1",
                 relate: "RELATE $from_task->blocks->$to_task RETURN NONE",
+                relate_all: "INSERT RELATION INTO blocks $rows RETURN NONE",
                 delete: "DELETE blocks WHERE in = $from_task AND out = $to_task RETURN NONE",
                 next: Some("RETURN array::flatten($frontier->blocks->task)"),
             },
             LinkKind::ParentOf => Self {
                 find: "SELECT VALUE id FROM parent_of WHERE in = $from_task AND out = $to_task LIMIT 1",
                 relate: "RELATE $from_task->parent_of->$to_task RETURN NONE",
+                relate_all: "INSERT RELATION INTO parent_of $rows RETURN NONE",
                 delete: "DELETE parent_of WHERE in = $from_task AND out = $to_task RETURN NONE",
                 next: Some("RETURN array::flatten($frontier->parent_of->task)"),
             },
             LinkKind::RelatesTo => Self {
                 find: "SELECT VALUE id FROM relates_to WHERE in = $from_task AND out = $to_task LIMIT 1",
                 relate: "RELATE $from_task->relates_to->$to_task RETURN NONE",
+                relate_all: "INSERT RELATION INTO relates_to $rows RETURN NONE",
                 delete: "DELETE relates_to WHERE in = $from_task AND out = $to_task RETURN NONE",
                 next: None,
             },
             LinkKind::Duplicates => Self {
                 find: "SELECT VALUE id FROM duplicates WHERE in = $from_task AND out = $to_task LIMIT 1",
                 relate: "RELATE $from_task->duplicates->$to_task RETURN NONE",
+                relate_all: "INSERT RELATION INTO duplicates $rows RETURN NONE",
                 delete: "DELETE duplicates WHERE in = $from_task AND out = $to_task RETURN NONE",
                 next: None,
             },
@@ -486,7 +513,7 @@ impl Edge {
 }
 
 /// An edge as its events describe it: `{ kind, from, to }`, the ids written `uwb-17`.
-fn link_json(link: &Link) -> Json {
+pub(crate) fn link_json(link: &Link) -> Json {
     json!({"kind": link.kind(), "from": link.from(), "to": link.to()})
 }
 
@@ -496,7 +523,8 @@ fn link_json(link: &Link) -> Json {
 
 /// What one commit has done so far: which tasks it bumped, to which `rev`, and how many events
 /// it recorded about each, so every event gets its place (`task_rev`, `task_seq`).
-struct Commit<'c> {
+pub(crate) struct Commit<'c> {
+    imported: bool,
     ctx: &'c WriteContext,
     at: Datetime,
     /// Each task this commit wrote, with its `rev` afterwards.
@@ -509,9 +537,25 @@ impl<'c> Commit<'c> {
     fn new(ctx: &'c WriteContext) -> Result<Self, Fail> {
         Ok(Self {
             ctx,
+            imported: false,
             at: to_datetime(ctx.now)?,
             revs: BTreeMap::new(),
             seqs: BTreeMap::new(),
+        })
+    }
+
+    /// Continue the imported tasks' histories with any linked events.
+    pub(crate) fn imported(
+        ctx: &'c WriteContext,
+        revs: BTreeMap<TaskId, u32>,
+        seqs: BTreeMap<TaskId, u16>,
+    ) -> Result<Self, Fail> {
+        Ok(Self {
+            ctx,
+            at: to_datetime(ctx.now)?,
+            revs,
+            seqs,
+            imported: true,
         })
     }
 
@@ -546,6 +590,12 @@ impl<'c> Commit<'c> {
         before: Option<Json>,
         after: Option<Json>,
     ) -> Result<(), Fail> {
+        let mut after = after;
+        if self.imported
+            && let Some(fields) = &mut after
+        {
+            fields["imported"] = true.into();
+        }
         let rev = self.touch(tx, id).await?;
         let next = self.seqs.entry(id.clone()).or_insert(0);
         let seq = *next;
@@ -600,7 +650,7 @@ fn not_found(id: &TaskId) -> Fail {
 }
 
 /// Refuses a task that doesn't exist.
-async fn exists(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
+pub(crate) async fn exists(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
     let mut res = tx
         .run(Stmt::new("SELECT VALUE id FROM ONLY $task").bind(TASK, task_record(id)))
         .await?;

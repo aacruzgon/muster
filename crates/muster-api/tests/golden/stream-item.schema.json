@@ -45,7 +45,7 @@
         "description": "Who made it."
       },
       "after": {
-        "description": "The changed fields after.",
+        "description": "The changed fields after. The reserved key `imported` is true on import events,\nwhich issue no notices.",
         "type": [
           "object",
           "null"

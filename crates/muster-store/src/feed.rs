@@ -463,7 +463,7 @@ const DEFINITIONS: u32 = 2;
 
 /// How many change sets a reader's first page asks for, before it has seen a commit: one,
 /// since an import's commit, which can't be split, can be a change set of tens of MiB (each
-/// imported task whole in `task`'s feed, up to 60,000 events in `event`'s), and a few of them
+/// imported task whole in `task`'s feed, up to 30,000 events in `event`'s), and a few of them
 /// on one page would pass the SDK's limit.
 const FIRST_PAGE: u32 = 1;
 

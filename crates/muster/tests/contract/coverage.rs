@@ -10,7 +10,7 @@ use super::rig::Rig;
 
 /// The commands whose output is a later task's (docs/roadmap.md): each still says it
 /// isn't built, so the day one is built this test fails until it has a golden.
-const NOT_BUILT: &[(&str, &[&str])] = &[("import", &["import", "tasks.jsonl"])];
+const NOT_BUILT: &[(&str, &[&str])] = &[];
 
 /// Every command, as its golden is named: `claim`, `project-add`.
 fn commands() -> BTreeSet<String> {

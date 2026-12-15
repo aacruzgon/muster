@@ -172,6 +172,14 @@ impl Store for StatusOnly {
     ) -> StoreResult<u64> {
         self.other()
     }
+    async fn import(
+        &self,
+        _ctx: &WriteContext,
+        _file: &muster_store::ImportFile,
+        _respond: Respond<'_, muster_store::Imported>,
+    ) -> StoreResult<Written<muster_store::Imported>> {
+        self.other()
+    }
     async fn create_task(
         &self,
         _: &WriteContext,
