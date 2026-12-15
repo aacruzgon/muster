@@ -27,8 +27,10 @@ Every command takes `--json` and `--agent NAME`. `--project P` is also available
   and the environment; each descriptor serves one call. The three token flags exclude each
   other and `--force`, and win over `MUSTER_TOKEN`. A descriptor that isn't open or gives no
   claim token is exit 1, with no fall back. On Linux the CLI makes itself non-dumpable before
-  it reads; `--token-socket` also closes the short window before that, which `--token-fd`
-  leaves open
+  it reads, but a process of the same user that gets in between its `exec` and that call keeps
+  what it took. `--token-socket` closes the descriptor-copy path, which `--token-fd` leaves
+  open; neither stops a process that opened the CLI's memory or attached to it then (any
+  process of the user under `ptrace_scope` 0, only an ancestor under 1)
   ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands)).
 
 ## Commands

@@ -12,23 +12,38 @@
 //!   The CLI makes a second socket pair of its own, sends one end to the caller over `M`
 //!   (one newline byte carrying it as `SCM_RIGHTS`), closes `M` and that end, and reads
 //!   the token from the end it kept, as for `--token-fd`, waiting at most
-//!   [`SOCKET_WAIT`]. The caller writes the token into the end it received, and only if
-//!   that end's peer credentials (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS) name
-//!   the CLI's pid and the caller's own uid.
+//!   [`SOCKET_WAIT`] for each read. The caller writes the token into the end it
+//!   received, and only if that end's peer credentials (`SO_PEERCRED` on Linux,
+//!   `LOCAL_PEERPID` and `LOCAL_PEERCRED` on macOS) name the CLI's pid and the caller's
+//!   own uid. On macOS `LOCAL_PEERPID` is the last process to send or receive on the
+//!   peer socket, not the one that made it; that is the CLI here, since only it ever
+//!   holds the end it kept.
 //!
 //! On Linux the CLI makes itself non-dumpable (`PR_SET_DUMPABLE` 0) before it touches
 //! either descriptor: from then on no other process of the user, only root, can open its
 //! `/proc/<pid>/mem`, `fd` or `environ`, copy one of its descriptors with `pidfd_getfd`,
-//! or attach to it. Between its `exec` and that call it is dumpable, and a process of the
-//! same user can take a copy of any descriptor it holds, a copy that stays valid after
-//! the bit is set (the audit of #558 took the token pipe in 20 of 20 trials). That is why
-//! `--token-socket` exists: the socket the token travels on is made after the bit is set,
-//! so no copy of it can be taken; a copy of `M`, taken in the window, can only send the
-//! caller a socket of its own, which the peer-credential check refuses. With
-//! `--token-fd` the token sits in a pipe that could be copied in the window: use it
-//! where the window doesn't matter. Neither mode stops a debugger that attaches in the
-//! window (Yama `ptrace_scope` 0) and injects code; a binary the user can't read,
-//! installed by root, starts non-dumpable and closes that too (a follow-up).
+//! or attach to it. Between its `exec` and that call it is dumpable, and what another
+//! process of the same user opens or copies in that window it keeps after the bit is
+//! set: the kernel checks access only then.
+//!
+//! - **A copy of a descriptor** (`/proc/<pid>/fd/N`, `pidfd_getfd`): the audit of #558
+//!   copied a `--token-fd` pipe in 20 of 20 trials and read the token from it. With
+//!   `--token-socket` the token travels on a socket made after the bit is set, which no
+//!   copy can reach, and a copy of `M` can only send the caller a socket of its own,
+//!   which the peer-credential check refuses. That path is closed for `--token-socket`
+//!   and open for `--token-fd`.
+//! - **The memory** (`/proc/<pid>/mem` opened, or a debugger attached, in the window):
+//!   it can read the token once the caller has written it, with no injection needed.
+//!   Neither mode stops that.
+//!
+//! What a process may do in the window depends on Yama's `ptrace_scope`. At 0, any
+//! process of the user may copy descriptors with `pidfd_getfd`, open `mem` or attach. At
+//! 1, those need it to be an ancestor of the CLI (the caller, or one of its own), but
+//! opening `/proc/<pid>/fd/N` doesn't (it needs only read access), so a `--token-fd` pipe
+//! stays open to any process of the user while `--token-socket` leaves nothing to one
+//! that isn't an ancestor (`/proc` can't reopen a socket). A `muster` binary the user
+//! can't read starts non-dumpable from its `exec`, so it has no window at all; that holds
+//! only when root owns it, and a root-owned execute-only install is a follow-up.
 //!
 //! macOS has no `/proc` and no `pidfd_getfd`, and lets a process of the same user attach
 //! to another only with a signed debugger's rights or root's, as long as Developer Mode
