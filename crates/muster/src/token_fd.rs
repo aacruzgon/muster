@@ -813,6 +813,54 @@ pub(crate) mod tests {
         assert!(!e.to_string().contains(TOKEN), "{e}");
     }
 
+    /// macOS's collector of descriptors in flight empties a socket whose only reference
+    /// is in a message when it runs, which any process passing descriptors sets off: the
+    /// token must reach the caller all the same. A thread here passes and drops
+    /// descriptors all the while (a Python test of a socket dropped once sent lost about
+    /// half of its tokens so).
+    #[cfg(unix)]
+    #[test]
+    fn a_claims_token_reaches_its_caller_while_descriptors_are_passed_around() {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use nix::sys::socket::{ControlMessage, MsgFlags, UnixAddr, sendmsg};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+                    let (c, _d) = std::os::unix::net::UnixStream::pair().unwrap();
+                    let fds = [c.as_raw_fd()];
+                    let _ = sendmsg::<UnixAddr>(
+                        a.as_raw_fd(),
+                        &[io::IoSlice::new(b"\n")],
+                        &[ControlMessage::ScmRights(&fds)],
+                        MsgFlags::empty(),
+                        None,
+                    );
+                }
+            })
+        };
+        let token = ClaimToken::from_hex(TOKEN).unwrap();
+        let mut lost = 0;
+        for _ in 0..300 {
+            let (m, reader) = socket_reader(b"\n", true);
+            let socket = open_socket(m).unwrap();
+            socket.deliver(&token).unwrap();
+            drop(socket);
+            if reader.join().unwrap() != Some(format!("{TOKEN}\n").into_bytes()) {
+                lost += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
+        assert_eq!(lost, 0, "tokens lost of 300");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_claims_socket_the_caller_doesnt_take_is_refused() {
