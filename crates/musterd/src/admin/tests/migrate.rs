@@ -102,7 +102,8 @@ async fn an_empty_database_is_exported_then_migrated() {
         out.contains(
             "applied 0001_init, 0002_task_status_first, 0003_event_archive, 0004_notices, \
              0005_agents, 0006_agy, 0007_machines, 0008_task_status_order, 0009_stopwords, \
-             0010_search_long_text; the database is at schema 10"
+             0010_search_long_text, \
+             0011_background_change; the database is at schema 11"
         ),
         "{out}"
     );
@@ -118,7 +119,8 @@ async fn an_empty_database_is_exported_then_migrated() {
             "0007_machines",
             "0008_task_status_order",
             "0009_stopwords",
-            "0010_search_long_text"
+            "0010_search_long_text",
+            "0011_background_change"
         ])
     );
     let exports = rig.exports();
@@ -166,7 +168,8 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
             "0007_machines",
             "0008_task_status_order",
             "0009_stopwords",
-            "0010_search_long_text"
+            "0010_search_long_text",
+            "0011_background_change"
         ])
     );
     assert_eq!(rows(&server, "INFO FOR DB").await, before);
@@ -217,7 +220,8 @@ async fn it_refuses_while_the_admin_socket_lock_is_held() {
             "0007_machines",
             "0008_task_status_order",
             "0009_stopwords",
-            "0010_search_long_text"
+            "0010_search_long_text",
+            "0011_background_change"
         ])
     );
 }

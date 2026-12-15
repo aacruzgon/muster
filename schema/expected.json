@@ -15,6 +15,7 @@
     "sequences": {},
     "tables": {
       "agent": "DEFINE TABLE agent TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "background_change": "DEFINE TABLE background_change TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE",
       "blocks": "DEFINE TABLE blocks TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "counter": "DEFINE TABLE counter TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "duplicates": "DEFINE TABLE duplicates TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
@@ -46,6 +47,17 @@
         "push": "DEFINE FIELD push ON agent TYPE none | string ASSERT $value = NONE OR $value = 'rex' OR string::starts_with($value, 'webhook:') PERMISSIONS FULL",
         "retired_at": "DEFINE FIELD retired_at ON agent TYPE none | datetime PERMISSIONS FULL",
         "run": "DEFINE FIELD run ON agent TYPE none | string PERMISSIONS FULL"
+      },
+      "indexes": {},
+      "tables": {}
+    },
+    "background_change": {
+      "events": {},
+      "fields": {
+        "entry": "DEFINE FIELD entry ON background_change TYPE none | object FLEXIBLE PERMISSIONS FULL",
+        "legacy": "DEFINE FIELD legacy ON background_change TYPE none | bool PERMISSIONS FULL",
+        "projects": "DEFINE FIELD projects ON background_change TYPE array<string> DEFAULT [] PERMISSIONS FULL",
+        "projects.*": "DEFINE FIELD projects.* ON background_change TYPE string PERMISSIONS FULL"
       },
       "indexes": {},
       "tables": {}
@@ -82,7 +94,9 @@
     },
     "event": {
       "events": {
-        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND !($before.at < (event_archive:run).cutoff AND (event_archive:run).cutoff <= time::now() - 1y AND (event_archive:run).cutoff > time::now() - 1y - 1m AND ($before.task = NONE OR (SELECT VALUE id FROM event WHERE task = $before.task AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != [] AND ($before.verb NOTINSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] OR (SELECT VALUE id FROM event WHERE task = $before.task AND verb INSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != []))) THEN { THROW 'events are append-only' }"
+        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND !($before.at < (event_archive:run).cutoff AND (event_archive:run).cutoff <= time::now() - 1y AND (event_archive:run).cutoff > time::now() - 1y - 1m AND ($before.task = NONE OR (SELECT VALUE id FROM event WHERE task = $before.task AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != [] AND ($before.verb NOTINSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] OR (SELECT VALUE id FROM event WHERE task = $before.task AND verb INSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != []))) THEN { THROW 'events are append-only' }",
+        "background_archive": "DEFINE EVENT background_archive ON event WHEN $event = 'DELETE' THEN { DELETE type::record('background_change', ['event', record::id($before.id)]) RETURN NONE }",
+        "background_event": "DEFINE EVENT background_event ON event WHEN $event = 'CREATE' AND $after.after.imported != true THEN { CREATE type::record('background_change', ['event', record::id($after.id)]) SET entry = $after RETURN NONE }"
       },
       "fields": {
         "actor": "DEFINE FIELD actor ON event TYPE string PERMISSIONS FULL",
