@@ -218,6 +218,16 @@ pub(in crate::commands) fn link_text(l: &LinkView) -> String {
 /// What a claim answered: the task, until when, and the token, which is the one thing a
 /// claimer needs to keep.
 pub(in crate::commands) fn claimed(out: &mut dyn Write, c: &ClaimResponse) -> io::Result<()> {
+    claimed_showing(out, c, c.token.expose())
+}
+
+/// What a claim answered, with `token` shown for its token: `claim --token-socket`
+/// shows where the token went instead.
+pub(in crate::commands) fn claimed_showing(
+    out: &mut dyn Write,
+    c: &ClaimResponse,
+    token: &str,
+) -> io::Result<()> {
     let how = match (c.repeat, c.mode) {
         (Repeat::AlreadyYours, _) => " (already yours; the lease is renewed)",
         (Repeat::New, ClaimMode::TakeOverExpired) => " (took over an expired claim)",
@@ -230,7 +240,7 @@ pub(in crate::commands) fn claimed(out: &mut dyn Write, c: &ClaimResponse) -> io
         c.lease_until,
         c.epoch.get()
     )?;
-    writeln!(out, "token: {}", c.token.expose())
+    writeln!(out, "token: {token}")
 }
 
 /// What a renewal answered.

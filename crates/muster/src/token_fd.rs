@@ -1,9 +1,13 @@
-//! The claim token read from an inherited descriptor instead of the command line or the
-//! environment: `--token-fd N` and `--token-socket M` (docs/cli-and-api.md, "Commands").
+//! The claim token passed on an inherited descriptor instead of the command line, the
+//! environment or standard output: `--token-fd N` and `--token-socket M` for the token on
+//! its way in, and `claim --token-socket M` for a new claim's token on its way out
+//! (docs/cli-and-api.md, "Commands").
 //!
 //! A token in the command line or in the environment can be read by any other process
 //! of the same user while the CLI runs (`/proc/<pid>/cmdline` and `/proc/<pid>/environ`
-//! on Linux, `ps -E` on macOS). These two modes keep it out of both.
+//! on Linux, `ps -E` on macOS). So can one on standard output when that is a pipe: on
+//! Linux, opening `/proc/<pid>/fd/1` gives the reader a read end of the same pipe, and
+//! needs only read access. These modes keep the token out of all three.
 //!
 //! - **`--token-fd N`**: the caller writes the token into an anonymous pipe before the
 //!   CLI starts and passes the read end as descriptor `N`. The CLI reads it up to the
@@ -18,9 +22,15 @@
 //!   own uid. On macOS `LOCAL_PEERPID` is the last process to send or receive on the
 //!   peer socket, not the one that made it; that is the CLI here, since only it ever
 //!   holds the end it kept.
+//! - **`claim --token-socket M`**: the same hand-over the other way. The CLI makes its
+//!   socket pair and sends one end over `M`, and the caller, once that end's peer
+//!   credentials pass the same check, writes one newline into it to say it has taken
+//!   it. Only then does the CLI open the connection that makes the claim; it writes the
+//!   new claim's token, and a newline, into the end it kept, never on standard output.
 //!
 //! On Linux the CLI makes itself non-dumpable (`PR_SET_DUMPABLE` 0) before it touches
-//! either descriptor: from then on no other process of the user, only root, can open its
+//! any of these descriptors, and so `claim --token-socket` before it connects to the
+//! server: from then on no other process of the user, only root, can open its
 //! `/proc/<pid>/mem`, `fd` or `environ`, copy one of its descriptors with `pidfd_getfd`,
 //! or attach to it. Between its `exec` and that call it is dumpable, and what another
 //! process of the same user opens or copies in that window it keeps after the bit is
@@ -30,8 +40,10 @@
 //!   copied a `--token-fd` pipe in 20 of 20 trials and read the token from it. With
 //!   `--token-socket` the token travels on a socket made after the bit is set, which no
 //!   copy can reach, and a copy of `M` can only send the caller a socket of its own,
-//!   which the peer-credential check refuses. That path is closed for `--token-socket`
-//!   and open for `--token-fd`.
+//!   which the peer-credential check refuses. For `claim --token-socket` the connection
+//!   that brings the token from the server is made after the bit is set too, and a copy
+//!   of standard output gets everything the claim prints but the token. That path is
+//!   closed for `--token-socket` and open for `--token-fd`.
 //! - **The memory** (`/proc/<pid>/mem` opened, or a debugger attached, in the window):
 //!   it can read the token once the caller has written it, with no injection needed.
 //!   Neither mode stops that.
@@ -51,13 +63,14 @@
 //! built without the hardened runtime. Nothing is set there: `ptrace(PT_DENY_ATTACH)`
 //! would also turn away the user's own debugger, and nix has no safe call for it.
 //!
-//! Both descriptors are inherited: nothing in this process owns them, and the CLI reads
-//! the token while it parses its command line, before it opens anything of its own. That
-//! is what lets [`read_fd`] and [`read_socket`] close them through a raw number without
-//! `unsafe`, which the workspace forbids. Standard input, output and error (0, 1 and 2)
+//! The descriptors are inherited: nothing in this process owns them, and the CLI reads
+//! the token, or for `claim` hands its socket over, while it parses its command line,
+//! before it opens anything of its own. That is what lets [`read_fd`], [`read_socket`]
+//! and [`open_socket`] close them through a raw number without `unsafe`, which the
+//! workspace forbids. Standard input, output and error (0, 1 and 2)
 //! are refused, never read or closed. Every failure is refused with a reason that never
 //! repeats what was read, and there is no fallback to `MUSTER_TOKEN`. On a system that
-//! isn't Unix both are always refused.
+//! isn't Unix every mode is always refused.
 
 use core::fmt;
 use core::time::Duration;
@@ -111,6 +124,10 @@ pub(crate) enum TokenFdError {
     /// The socket pair couldn't be made.
     #[error("the token's socket can't be made: {0}")]
     NoSocket(nix::errno::Errno),
+    /// `claim --token-socket`'s caller wrote something other than the newline that
+    /// says it took the token's socket, or closed it.
+    #[error("descriptor {0}'s caller didn't take the token's socket")]
+    NotTaken(i32),
     /// The caller wrote nothing for [`SOCKET_WAIT`].
     #[error("descriptor {0}'s caller wrote nothing for {secs} seconds", secs = SOCKET_WAIT.as_secs())]
     TimedOut(i32),
@@ -195,9 +212,87 @@ pub(crate) fn read_fd(fd: i32) -> Result<ClaimToken, TokenFdError> {
 /// [`SOCKET_WAIT`] (counted per read), or what it writes isn't a claim token.
 #[cfg(unix)]
 pub(crate) fn read_socket(m: i32) -> Result<ClaimToken, TokenFdError> {
+    // Before its peer is sent: macOS refuses a socket option (EINVAL) once the peer has
+    // closed it.
+    let (stream, theirs) = hand_over(m)?;
+    // The caller writes into the end it got, which carries its bytes to `stream`
+    // whether or not the end is still in flight, so it needn't be kept.
+    drop(theirs);
+    from_reader(stream, m).map_err(|e| timed_out(e, m))
+}
+
+/// A read that ran out of [`SOCKET_WAIT`] as [`TokenFdError::TimedOut`].
+#[cfg(unix)]
+fn timed_out(e: TokenFdError, m: i32) -> TokenFdError {
+    match e {
+        TokenFdError::Unreadable {
+            kind: io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut,
+            ..
+        } => TokenFdError::TimedOut(m),
+        other => other,
+    }
+}
+
+/// `claim --token-socket`: the socket a new claim's token is written into, made as for
+/// [`read_socket`] once this process is non-dumpable (on Linux), its other end sent over
+/// inherited descriptor `m`. It waits for the caller to take that end: the caller writes
+/// one newline into it once it has checked the end's peer, at most [`SOCKET_WAIT`] after
+/// it was sent. The command makes its claim only after this, so the connection that
+/// carries the token's answer is opened by a process already hidden, and a caller that
+/// isn't there is found out before anything is claimed.
+///
+/// The end sent is kept open here until the caller has written: on macOS the kernel's
+/// collector of descriptors in flight can empty a socket whose only reference is in a
+/// message, while any process passes descriptors, and the token written into it would
+/// then never reach the caller.
+///
+/// `m` is closed on every path past the number's check, unless it isn't open.
+///
+/// # Ownership
+/// As for [`read_fd`].
+///
+/// # Errors
+/// [`TokenFdError`]: `m` is 0, 1 or 2, isn't open or isn't a Unix socket whose peer is
+/// still there, the process can't be made non-dumpable, or the caller doesn't write its
+/// newline within [`SOCKET_WAIT`], or writes something else.
+#[cfg(unix)]
+pub(crate) fn open_socket(m: i32) -> Result<TokenSocket, TokenFdError> {
+    use std::io::Read as _;
+
+    let (stream, theirs) = hand_over(m)?;
+    let mut byte = [0_u8; 1];
+    let taken = loop {
+        match (&stream).read(&mut byte) {
+            Ok(1) if byte[0] == b'\n' => break Ok(()),
+            Ok(_) => break Err(TokenFdError::NotTaken(m)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                break Err(timed_out(
+                    TokenFdError::Unreadable {
+                        fd: m,
+                        kind: e.kind(),
+                    },
+                    m,
+                ));
+            }
+        }
+    };
+    drop(theirs);
+    taken.map(|()| TokenSocket { stream, m })
+}
+
+/// The hand-over both socket modes share: once non-dumpable, a new socket pair, with a
+/// read timeout of [`SOCKET_WAIT`] on the end kept, the other end sent over `m`, and `m`
+/// closed. It gives back both ends; the caller has its own copy of the one sent.
+///
+/// `m` is closed on every path past the number's check, unless it isn't open.
+#[cfg(unix)]
+fn hand_over(
+    m: i32,
+) -> Result<(std::os::unix::net::UnixStream, std::os::fd::OwnedFd), TokenFdError> {
     check_number(m)?;
     let mut closed = false;
-    let token = hide().and_then(|()| {
+    let ends = hide().and_then(|()| {
         let (kept, theirs) = socket_pair()?;
         // A fresh descriptor that got `m`'s number proves `m` wasn't open: sending over
         // it would send to this process's own socket, and closing it would close a
@@ -220,19 +315,74 @@ pub(crate) fn read_socket(m: i32) -> Result<ClaimToken, TokenFdError> {
         send_socket(m, &theirs)?;
         close_inherited(m);
         closed = true;
-        drop(theirs);
-        from_reader(stream, m).map_err(|e| match e {
-            TokenFdError::Unreadable {
-                kind: io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut,
-                ..
-            } => TokenFdError::TimedOut(m),
-            other => other,
-        })
+        Ok((stream, theirs))
     });
-    if !closed && token != Err(TokenFdError::NotOpen(m)) {
+    if !closed && !matches!(ends, Err(TokenFdError::NotOpen(fd)) if fd == m) {
         close_inherited(m);
     }
-    token
+    ends
+}
+
+/// The socket `claim --token-socket` writes the new claim's token into
+/// ([`open_socket`]): the CLI's end of the pair whose other end the caller received.
+#[cfg(unix)]
+pub(crate) struct TokenSocket {
+    stream: std::os::unix::net::UnixStream,
+    /// The descriptor it was sent over, for messages.
+    m: i32,
+}
+
+/// Not a Unix system: there is never one ([`open_socket`] is refused).
+#[cfg(not(unix))]
+pub(crate) struct TokenSocket(core::convert::Infallible);
+
+impl fmt::Debug for TokenSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenSocket(..)")
+    }
+}
+
+#[cfg(unix)]
+impl TokenSocket {
+    /// The descriptor the socket was sent over.
+    pub(crate) const fn sent_over(&self) -> i32 {
+        self.m
+    }
+
+    /// Writes `token` and a newline, then ends the socket's writing, so the caller sees
+    /// the end after the line.
+    ///
+    /// # Errors
+    /// What writing failed with: `BrokenPipe` when the caller closed its end, or never
+    /// took it and is gone.
+    pub(crate) fn deliver(&self, token: &ClaimToken) -> io::Result<()> {
+        use std::io::Write as _;
+        let mut line = Vec::with_capacity(token.expose().len() + 1);
+        line.extend_from_slice(token.expose().as_bytes());
+        line.push(b'\n');
+        let written = (&self.stream).write_all(&line);
+        line.fill(0);
+        written?;
+        // The line is in the socket: an end the caller has already closed changes nothing.
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+impl TokenSocket {
+    /// Never called: there is no socket.
+    pub(crate) fn sent_over(&self) -> i32 {
+        match self.0 {}
+    }
+
+    /// Never called: there is no socket.
+    ///
+    /// # Errors
+    /// None.
+    pub(crate) fn deliver(&self, _token: &ClaimToken) -> io::Result<()> {
+        match self.0 {}
+    }
 }
 
 /// Every descriptor mode is refused here: see the module.
@@ -250,6 +400,15 @@ pub(crate) fn read_fd(_fd: i32) -> Result<ClaimToken, TokenFdError> {
 /// Always [`TokenFdError::Unsupported`].
 #[cfg(not(unix))]
 pub(crate) fn read_socket(_m: i32) -> Result<ClaimToken, TokenFdError> {
+    Err(TokenFdError::Unsupported)
+}
+
+/// As [`read_fd`].
+///
+/// # Errors
+/// Always [`TokenFdError::Unsupported`].
+#[cfg(not(unix))]
+pub(crate) fn open_socket(_m: i32) -> Result<TokenSocket, TokenFdError> {
     Err(TokenFdError::Unsupported)
 }
 
@@ -389,49 +548,97 @@ pub(crate) mod tests {
         from_reader(bytes, 7)
     }
 
+    /// Receives one descriptor over `ours`, as a caller does: `None` if none came, or,
+    /// on Linux, if it came while this process (the CLI here) was still dumpable.
+    #[cfg(unix)]
+    fn receive(ours: &std::os::unix::net::UnixStream) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd as _;
+
+        use nix::sys::socket::{ControlMessageOwned, MsgFlags, UnixAddr, recvmsg};
+
+        let mut byte = [0_u8; 1];
+        let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
+        let mut iov = [io::IoSliceMut::new(&mut byte)];
+        let msg = recvmsg::<UnixAddr>(
+            ours.as_raw_fd(),
+            &mut iov,
+            Some(&mut space),
+            MsgFlags::empty(),
+        )
+        .ok()?;
+        let Some(ControlMessageOwned::ScmRights(fds)) = msg.cmsgs().unwrap().next() else {
+            return None;
+        };
+        // The CLI is this process: it hid itself before it sent the socket.
+        #[cfg(target_os = "linux")]
+        if nix::sys::prctl::get_dumpable().unwrap() {
+            close_inherited(fds[0]);
+            return None;
+        }
+        Some(fds[0])
+    }
+
     /// The caller's side of `--token-socket`, in this process: the CLI's end of a socket
     /// pair, for [`read_socket`] to own and close, and a thread that receives the CLI's
     /// socket over the other end and writes `text` into it. The thread gives back
     /// whether a socket came.
     #[cfg(unix)]
     pub(crate) fn socket_caller(text: &str) -> (i32, std::thread::JoinHandle<bool>) {
-        use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+        use std::os::fd::IntoRawFd as _;
 
-        use nix::sys::socket::{ControlMessageOwned, MsgFlags, UnixAddr, recvmsg, send};
+        use nix::sys::socket::{MsgFlags, send};
 
         let (ours, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         let text = text.to_owned();
         let caller = std::thread::spawn(move || {
-            let mut byte = [0_u8; 1];
-            let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
-            let mut iov = [io::IoSliceMut::new(&mut byte)];
-            let Ok(msg) = recvmsg::<UnixAddr>(
-                ours.as_raw_fd(),
-                &mut iov,
-                Some(&mut space),
-                MsgFlags::empty(),
-            ) else {
+            let Some(fd) = receive(&ours) else {
                 return false;
             };
-            let Some(ControlMessageOwned::ScmRights(fds)) = msg.cmsgs().unwrap().next() else {
-                return false;
-            };
-            // The CLI is this process: it hid itself before it sent the socket.
-            #[cfg(target_os = "linux")]
-            if nix::sys::prctl::get_dumpable().unwrap() {
-                close_inherited(fds[0]);
-                return false;
-            }
             let mut rest = text.as_bytes();
             while !rest.is_empty() {
-                let n = send(fds[0], rest, MsgFlags::empty()).unwrap();
+                let n = send(fd, rest, MsgFlags::empty()).unwrap();
                 rest = &rest[n..];
             }
             // Received by this thread and owned by nothing else.
-            close_inherited(fds[0]);
+            close_inherited(fd);
             true
         });
         (cli.into_raw_fd(), caller)
+    }
+
+    /// The caller's side of `claim --token-socket`, in this process: the CLI's end of a
+    /// socket pair, for [`open_socket`] to own and close, and a thread that receives the
+    /// CLI's socket over the other end, writes `ack` into it (a newline says it took it),
+    /// and then reads it to its end, or without `read` closes it. The thread gives back
+    /// what it read, `None` if no socket came.
+    #[cfg(unix)]
+    pub(crate) fn socket_reader(
+        ack: &'static [u8],
+        read: bool,
+    ) -> (i32, std::thread::JoinHandle<Option<Vec<u8>>>) {
+        use std::os::fd::IntoRawFd as _;
+
+        use nix::sys::socket::{MsgFlags, recv, send};
+
+        let (ours, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let fd = receive(&ours)?;
+            assert_eq!(send(fd, ack, MsgFlags::empty()).unwrap(), ack.len());
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 128];
+            while read {
+                match recv(fd, &mut buf, MsgFlags::empty()) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            // Received by this thread and owned by nothing else.
+            close_inherited(fd);
+            Some(got)
+        });
+        (cli.into_raw_fd(), reader)
     }
 
     #[test]
@@ -493,6 +700,7 @@ pub(crate) mod tests {
         for fd in 0..=2 {
             assert_eq!(read_fd(fd).unwrap_err(), TokenFdError::Standard(fd));
             assert_eq!(read_socket(fd).unwrap_err(), TokenFdError::Standard(fd));
+            assert_eq!(open_socket(fd).unwrap_err(), TokenFdError::Standard(fd));
         }
         assert!(
             read_fd(1)
@@ -502,6 +710,7 @@ pub(crate) mod tests {
         );
         assert_eq!(read_fd(-1).unwrap_err(), TokenFdError::NotOpen(-1));
         assert_eq!(read_socket(-1).unwrap_err(), TokenFdError::NotOpen(-1));
+        assert_eq!(open_socket(-1).unwrap_err(), TokenFdError::NotOpen(-1));
     }
 
     #[cfg(unix)]
@@ -557,17 +766,74 @@ pub(crate) mod tests {
         use std::io::Read as _;
         use std::os::fd::IntoRawFd as _;
 
-        let (mut reader, writer) = io::pipe().unwrap();
-        let m = writer.into_raw_fd();
-        let e = read_socket(m).unwrap_err();
+        let modes: [fn(i32) -> Result<(), TokenFdError>; 2] =
+            [|m| read_socket(m).map(drop), |m| open_socket(m).map(drop)];
+        for hand_over in modes {
+            let (mut reader, writer) = io::pipe().unwrap();
+            let m = writer.into_raw_fd();
+            let e = hand_over(m).unwrap_err();
+            assert!(
+                matches!(e, TokenFdError::NotSent { fd, errno: nix::errno::Errno::ENOTSOCK } if fd == m),
+                "{e:?}"
+            );
+            // The write end was closed: the reader sees the end.
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, Vec::<u8>::new());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claims_socket_carries_the_token_and_then_its_end() {
+        let (m, reader) = socket_reader(b"\n", true);
+        let socket = open_socket(m).unwrap();
+        assert_eq!(socket.sent_over(), m);
+        socket
+            .deliver(&ClaimToken::from_hex(TOKEN).unwrap())
+            .unwrap();
+        // The reader saw the end after the line, while the socket was still open here.
+        assert_eq!(
+            reader.join().unwrap().unwrap(),
+            format!("{TOKEN}\n").into_bytes()
+        );
+        drop(socket);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claims_socket_whose_caller_closed_it_takes_no_token() {
+        let (m, reader) = socket_reader(b"\n", false);
+        let socket = open_socket(m).unwrap();
+        assert_eq!(reader.join().unwrap(), Some(Vec::new()));
+        let e = socket
+            .deliver(&ClaimToken::from_hex(TOKEN).unwrap())
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+        assert!(!e.to_string().contains(TOKEN), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claims_socket_the_caller_doesnt_take_is_refused() {
+        let (m, reader) = socket_reader(b"x", false);
+        assert_eq!(open_socket(m).unwrap_err(), TokenFdError::NotTaken(m));
+        reader.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claims_socket_is_refused_when_the_callers_end_is_gone() {
+        use std::os::fd::IntoRawFd as _;
+
+        let (ours, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(ours);
+        let m = cli.into_raw_fd();
+        let e = open_socket(m).unwrap_err();
         assert!(
-            matches!(e, TokenFdError::NotSent { fd, errno: nix::errno::Errno::ENOTSOCK } if fd == m),
+            matches!(e, TokenFdError::NotSent { fd, .. } if fd == m),
             "{e:?}"
         );
-        // The write end was closed: the reader sees the end.
-        let mut rest = Vec::new();
-        reader.read_to_end(&mut rest).unwrap();
-        assert_eq!(rest, Vec::<u8>::new());
     }
 
     /// Whether this process was dumpable when [`socket_pair`] last made a pair.
@@ -642,5 +908,30 @@ pub(crate) mod tests {
         );
         assert!(!PAIRED_WHILE_DUMPABLE.load(Ordering::SeqCst));
         assert!(!nix::sys::prctl::get_dumpable().unwrap());
+    }
+
+    /// `claim --token-socket`'s socket, like `--token-socket`'s, is made once the process
+    /// is non-dumpable, and sent after.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_socket_hides_the_process_before_it_makes_its_pair() {
+        use core::sync::atomic::Ordering;
+
+        if !in_a_fresh_process(
+            "token_fd::tests::open_socket_hides_the_process_before_it_makes_its_pair",
+        ) {
+            return;
+        }
+        let (m, reader) = socket_reader(b"\n", true);
+        let socket = open_socket(m).unwrap();
+        assert!(!PAIRED_WHILE_DUMPABLE.load(Ordering::SeqCst));
+        assert!(!nix::sys::prctl::get_dumpable().unwrap());
+        socket
+            .deliver(&ClaimToken::from_hex(TOKEN).unwrap())
+            .unwrap();
+        assert!(
+            reader.join().unwrap().is_some(),
+            "the caller got no socket, or got it while the CLI was dumpable"
+        );
     }
 }

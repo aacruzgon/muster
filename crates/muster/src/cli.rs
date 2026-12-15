@@ -129,7 +129,8 @@ pub enum Command {
     Link(LinkArgs),
     /// Remove an edge between tasks.
     Unlink(LinkArgs),
-    /// Claim a task, or the top ready task; prints the claim token.
+    /// Claim a task, or the top ready task; prints the claim token, or with
+    /// `--token-socket` writes it to a socket.
     Claim(ClaimArgs),
     /// Claim a task, run a command with the claim, and record how it exits.
     Run(RunArgs),
@@ -325,6 +326,16 @@ pub struct ClaimArgs {
     /// The lease, 1s to 24h; 15m when absent.
     #[arg(long)]
     pub lease: Option<Lease>,
+    /// Write the claim token to a socket made after this process hid itself, never on
+    /// standard output: send one end of a new socket pair over inherited Unix socket FD
+    /// (3 or above), the CLI's end of the caller's socket pair, before the claim is made,
+    /// and write the token into the other (docs/cli-and-api.md). The output then shows
+    /// `<on socket>` for the token.
+    #[arg(long, value_name = "FD", value_parser = fd_number)]
+    pub token_socket: Option<i32>,
+    /// The socket `--token-socket` handed over, which `Cli::parse_with_claim` makes.
+    #[arg(skip)]
+    pub(crate) token_out: Option<crate::token_fd::TokenSocket>,
 }
 
 /// `muster run`.
@@ -770,7 +781,8 @@ impl Cli {
     /// Parses a command line, then reads `--token-fd`'s or `--token-socket`'s
     /// descriptor, or fills in the environment's claim ([`EnvClaim`]) where clap doesn't
     /// read it: `close` and `block` ([`HolderArgs`]), `renew` and `release`
-    /// ([`TokenArgs`]).
+    /// ([`TokenArgs`]). For `claim --token-socket` it hands the token's socket over
+    /// ([`ClaimArgs::token_socket`]), so that is done before the claim's connection.
     ///
     /// An explicit `--token`, `--token-fd` or `--token-socket` wins: the environment
     /// isn't looked at. Two of them together are refused by clap.
@@ -779,7 +791,7 @@ impl Cli {
     /// What clap refuses, a descriptor that gives no claim token, an empty or malformed
     /// `MUSTER_TOKEN` for the task it is going to be sent for, and a `renew` or
     /// `release` left without a token: none of the three flags, nor a `MUSTER_TOKEN` for
-    /// this task.
+    /// this task. A `claim --token-socket` whose socket can't be handed over.
     pub fn parse_with_claim(
         args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
         env: &EnvClaim,
@@ -816,6 +828,20 @@ impl Cli {
             Command::Release(mut a) => {
                 a.token.with_env_token(env, "release")?;
                 Command::Release(a)
+            }
+            Command::Claim(mut a) => {
+                if let Some(m) = a.token_socket {
+                    // Here, before any connection is made: the claim's answer, which
+                    // carries the token, comes over a connection this hidden process opens.
+                    let socket = crate::token_fd::open_socket(m).map_err(|e| {
+                        Self::command().error(
+                            clap::error::ErrorKind::InvalidValue,
+                            format!("--token-socket: {e}"),
+                        )
+                    })?;
+                    a.token_out = Some(socket);
+                }
+                Command::Claim(a)
             }
             other => other,
         };
