@@ -626,12 +626,21 @@ pub(crate) mod tests {
             assert_eq!(send(fd, ack, MsgFlags::empty()).unwrap(), ack.len());
             let mut got = Vec::new();
             let mut buf = [0_u8; 128];
+            // Without the end after the line, this fails rather than waits for ever.
+            let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
             if read {
                 loop {
-                    match recv(fd, &mut buf, MsgFlags::empty()) {
+                    match recv(fd, &mut buf, MsgFlags::MSG_DONTWAIT) {
                         Ok(0) => break,
                         Ok(n) => got.extend_from_slice(&buf[..n]),
-                        Err(nix::errno::Errno::EINTR) => {}
+                        Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "the socket never ended after {} bytes",
+                                got.len()
+                            );
+                            std::thread::sleep(core::time::Duration::from_millis(1));
+                        }
                         Err(e) => panic!("{e}"),
                     }
                 }
