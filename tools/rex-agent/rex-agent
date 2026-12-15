@@ -35,6 +35,7 @@ to get around usage limits).
 """
 
 import argparse
+import contextlib
 
 import json
 import os
@@ -4036,6 +4037,12 @@ def worker_settings():
                       "SessionStart": [hook("session-start")],
                       "PreToolUse": [dict(matcher="Bash", **hook("guard")),
                                      dict(matcher="Agent|Task|Workflow", **hook("subagent"))],
+                      # What ends a subagent (subagent_update): the Agent call's result, the
+                      # subagent's hand-back, TaskStop, or its stop. Claude Code 2.1.348 fires no
+                      # SubagentStop for a web-fetch subagent or for one TaskStop stopped (#555).
+                      "PostToolUse": [dict(matcher="Agent|Task|SubagentHandback|TaskStop",
+                                           **hook("subagent-done"))],
+                      "PostToolUseFailure": [dict(matcher="Agent|Task", **hook("subagent-done"))],
                       "SubagentStop": [hook("subagent-stop")],
                       **({"StopFailure": [hook("stop-failure")]} if claude_has_stop_failure() else {})},
             # Messages from the orchestrator and peers go straight in, never held behind an
@@ -4056,11 +4063,80 @@ CLAUDE_UNSANDBOXED = tuple("muster %s *" % c for c in MUSTER_UNSANDBOXED)
 
 
 # A worker may run one subagent at a time (the user allowed it on 2026-11-23, after an auditor
-# used one to read GitHub's docs), never a workflow or another Rex worker. The marker is cleared
-# by SubagentStop; one older than this is taken to be left over from a subagent that never
-# reported stopping.
+# used one to read GitHub's docs), never a workflow or another Rex worker. The marker holds the
+# running ones, {the Agent call's tool_use_id: {since, description, agent_id}}; agent_id is set
+# once a call has left its subagent running in the background. An entry goes when its call
+# returns, its subagent hands back or stops, or the worker's turn ends without it; one older
+# than SUBAGENT_STALE_SECONDS is dropped whatever happened, so no marker blocks for ever.
 SUBAGENT_MARKER = "subagent.json"
 SUBAGENT_STALE_SECONDS = 2 * 3600
+
+
+@contextlib.contextmanager
+def subagents(d):
+    """The worker's running subagents, under a lock (hooks of parallel calls run at once);
+    what the caller leaves in the dict is saved."""
+    import fcntl
+    marker = os.path.join(d, SUBAGENT_MARKER)
+    with open(marker + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        saved = read_json(marker, None) or {}
+        if "since" in saved:  # written by an earlier rex-agent: one entry, no call id
+            saved = {"": saved}
+        now = time.time()
+        running = {k: v for k, v in saved.items()
+                   if now - v.get("since", 0) < SUBAGENT_STALE_SECONDS}
+        yield running
+        if running:
+            write_json(marker, running)
+        else:
+            try:
+                os.remove(marker)
+            except OSError:
+                pass
+
+
+def subagent_returned(running, key, response):
+    """Apply an Agent call's result: a background launch keeps its entry under the subagent's
+    id (status async_launched); any other result, or a failure, means it has finished."""
+    if key not in running:
+        return
+    if isinstance(response, dict) and (response.get("isAsync")
+                                       or str(response.get("status")).endswith("_launched")):
+        running[key]["agent_id"] = response.get("agentId") or response.get("taskId")
+    else:
+        del running[key]
+
+
+def subagent_gone(running, agent_id):
+    if agent_id:
+        for key in [k for k, v in running.items() if v.get("agent_id") == agent_id]:
+            del running[key]
+
+
+def subagent_catch_up(running, transcript):
+    """Apply the results the transcript already has for calls no hook reported: Claude Code
+    fires no PostToolUse for a call the user interrupted or another hook blocked, and a worker
+    spawned by an earlier rex-agent has no PostToolUse hook."""
+    waiting = {k for k, v in running.items() if k and not v.get("agent_id")}
+    if not waiting or not transcript:
+        return
+    try:
+        with open(transcript, errors="replace") as f:
+            for line in f:
+                if not any(key in line for key in waiting):
+                    continue
+                try:
+                    row = json.loads(line)
+                    blocks = row["message"]["content"]
+                    for block in blocks if isinstance(blocks, list) else []:
+                        if block.get("type") == "tool_result" and block["tool_use_id"] in waiting:
+                            subagent_returned(running, block["tool_use_id"],
+                                              row.get("toolUseResult"))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except OSError:
+        pass
 
 
 def subagent_guard(d, data):
@@ -4071,17 +4147,53 @@ def subagent_guard(d, data):
             "rex-agent blocked this: workers don't run workflows (they start many agents). Use "
             "one subagent with the Agent tool, or ask the orchestrator in your report.\n")
         sys.exit(2)
-    marker = os.path.join(d, SUBAGENT_MARKER)
-    running = read_json(marker, None)
-    if running and time.time() - running.get("since", 0) < SUBAGENT_STALE_SECONDS:
+    with subagents(d) as running:
+        subagent_catch_up(running, data.get("transcript_path"))
+        other = next(iter(running.values()), None)
+        if not other:
+            desc = (data.get("tool_input") or {}).get("description") or ""
+            running[data.get("tool_use_id") or ""] = {"since": time.time(),
+                                                      "description": desc[:120]}
+    if other:
         sys.stderr.write(
             "rex-agent blocked this: workers run one subagent at a time, and one is still "
             "running (%s, started %d min ago). Wait for its result, or do this yourself.\n"
-            % (running.get("description") or "no description",
-               (time.time() - running.get("since", 0)) // 60))
+            % (other.get("description") or "no description",
+               (time.time() - other.get("since", 0)) // 60))
         sys.exit(2)
-    desc = (data.get("tool_input") or {}).get("description") or ""
-    write_json(marker, {"since": time.time(), "description": desc[:120]})
+
+
+def subagent_update(d, event, data):
+    """The hooks that end a worker's subagents: subagent-done (PostToolUse and
+    PostToolUseFailure), subagent-stop, and the worker's own stop and session-start."""
+    if not os.path.exists(os.path.join(d, SUBAGENT_MARKER)):
+        return
+    with subagents(d) as running:
+        if event == "session-start":
+            # A new Claude Code process has no subagents; a compact keeps them.
+            if data.get("source") in ("startup", "resume"):
+                running.clear()
+        elif event == "subagent-done":
+            tool = data.get("tool_name")
+            given = data.get("tool_input") or {}
+            if tool in ("Agent", "Task"):
+                subagent_returned(running, data.get("tool_use_id") or "", data.get("tool_response"))
+            elif tool == "SubagentHandback":
+                subagent_gone(running, data.get("agent_id"))
+            elif tool == "TaskStop":
+                subagent_gone(running, given.get("task_id") or given.get("shell_id"))
+        elif event == "subagent-stop":
+            # By id only: Claude Code's internal agents (an empty agent_type) stop too.
+            subagent_catch_up(running, data.get("transcript_path"))
+            subagent_gone(running, data.get("agent_id"))
+        elif event == "stop" and isinstance(data.get("background_tasks"), list):
+            # The worker's turn ended, so no foreground call is running, and background_tasks
+            # names every background subagent that still is.
+            subagent_catch_up(running, data.get("transcript_path"))
+            alive = {t.get("id") for t in data["background_tasks"]
+                     if t.get("status") not in ("completed", "failed", "killed", "stopped")}
+            for key in [k for k, v in running.items() if v.get("agent_id") not in alive]:
+                del running[key]
 
 
 def cmd_hook(a):
@@ -4131,10 +4243,10 @@ def cmd_hook(a):
         except ValueError:
             pass
         return
-    if a.event == "subagent-stop":
+    if a.event in ("subagent-done", "subagent-stop"):
         try:
-            os.remove(os.path.join(d, SUBAGENT_MARKER))
-        except OSError:
+            subagent_update(d, a.event, json.loads(sys.stdin.read() or "{}"))
+        except ValueError:
             pass
         return
     try:
@@ -4145,6 +4257,8 @@ def cmd_hook(a):
         write_json(os.path.join(d, "hook-%s.json" % a.event), data)
     except OSError:
         pass
+    if a.event in ("stop", "session-start"):
+        subagent_update(d, a.event, data)
     if a.event in ("agy-start", "agy-pre-invocation", "agy-stop"):
         _record_agy_meta(d, data)
         meta = read_json(os.path.join(d, "meta.json"), {}) or {}
@@ -7360,7 +7474,7 @@ def main():
     ho.set_defaults(fn=cmd_handover)
     h.add_argument("event", choices=["stop", "stop-failure", "notify", "prompt", "session-start",
                                      "guard", "subagent",
-                                     "subagent-stop", "agy-start", "agy-pre-invocation",
+                                     "subagent-done", "subagent-stop", "agy-start", "agy-pre-invocation",
                                      "agy-stop", "agy-guard", "agy-subagent", "agy-post-tool"])
     h.set_defaults(fn=cmd_hook)
 
