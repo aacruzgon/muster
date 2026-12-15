@@ -2235,7 +2235,7 @@ mod tests {
             assert_eq!(SchemaSnapshot::expected(), &found);
             assert_eq!(schema_drift(&conn).await.unwrap(), []);
             // Every table the schema defines is in it, with its fields, and the guards.
-            assert_eq!(SchemaSnapshot::expected().table_names().count(), 16);
+            assert_eq!(SchemaSnapshot::expected().table_names().count(), 18);
         });
     }
 
