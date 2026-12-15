@@ -87,7 +87,7 @@ pub const RETRY: Duration = Duration::from_secs(5);
 /// How many times in a row an opening reads the change feed before it builds the index instead:
 /// a build needs nothing from the feed before it began, so a feed that can't be read, such as one
 /// holding a change set past the SDK's reply limit, doesn't keep search down.
-const FEED_TRIES: u32 = 3;
+pub const FEED_TRIES: u32 = 3;
 
 /// How long an opening waits before it reads the change feed again.
 const FEED_RETRY: Duration = Duration::from_secs(1);
