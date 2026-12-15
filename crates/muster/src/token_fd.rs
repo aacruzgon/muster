@@ -54,7 +54,9 @@ use muster_core::ClaimToken;
 /// token, and reading stops.
 pub(crate) const MAX_LEN: usize = 256;
 
-/// How long `--token-socket` waits for the token once it has sent its socket.
+/// How long `--token-socket` waits for each read of the token once it has sent its
+/// socket (`SO_RCVTIMEO`): a caller that writes nothing for this long is refused. The
+/// caller is trusted, so a whole-read deadline isn't kept.
 pub(crate) const SOCKET_WAIT: Duration = Duration::from_secs(30);
 
 /// Why a descriptor gave no claim token. None of them repeats what was read: it may be a
@@ -94,8 +96,8 @@ pub(crate) enum TokenFdError {
     /// The socket pair couldn't be made.
     #[error("the token's socket can't be made: {0}")]
     NoSocket(nix::errno::Errno),
-    /// The caller wrote nothing within [`SOCKET_WAIT`].
-    #[error("descriptor {0} gave no token within {secs} seconds", secs = SOCKET_WAIT.as_secs())]
+    /// The caller wrote nothing for [`SOCKET_WAIT`].
+    #[error("descriptor {0}'s caller wrote nothing for {secs} seconds", secs = SOCKET_WAIT.as_secs())]
     TimedOut(i32),
     /// It ended, or its first line did, before any byte.
     #[error("descriptor {0} gave no token")]
@@ -182,6 +184,15 @@ pub(crate) fn read_socket(m: i32) -> Result<ClaimToken, TokenFdError> {
     let mut closed = false;
     let token = hide().and_then(|()| {
         let (kept, theirs) = socket_pair()?;
+        // A fresh descriptor that got `m`'s number proves `m` wasn't open: sending over
+        // it would send to this process's own socket, and closing it would close a
+        // descriptor `kept` or `theirs` owns.
+        {
+            use std::os::fd::AsRawFd as _;
+            if kept.as_raw_fd() == m || theirs.as_raw_fd() == m {
+                return Err(TokenFdError::NotOpen(m));
+            }
+        }
         let stream = std::os::unix::net::UnixStream::from(kept);
         // Before its peer is sent: macOS refuses a socket option (EINVAL) once the peer
         // has closed it.
@@ -250,6 +261,11 @@ fn socket_pair() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), TokenFd
     let flags = SockFlag::SOCK_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let flags = SockFlag::empty();
+    #[cfg(all(test, target_os = "linux"))]
+    tests::PAIRED_WHILE_DUMPABLE.store(
+        nix::sys::prctl::get_dumpable().unwrap_or(true),
+        core::sync::atomic::Ordering::SeqCst,
+    );
     socketpair(AddressFamily::Unix, SockType::Stream, None, flags).map_err(TokenFdError::NoSocket)
 }
 
@@ -385,6 +401,12 @@ pub(crate) mod tests {
             let Some(ControlMessageOwned::ScmRights(fds)) = msg.cmsgs().unwrap().next() else {
                 return false;
             };
+            // The CLI is this process: it hid itself before it sent the socket.
+            #[cfg(target_os = "linux")]
+            if nix::sys::prctl::get_dumpable().unwrap() {
+                close_inherited(fds[0]);
+                return false;
+            }
             let mut rest = text.as_bytes();
             while !rest.is_empty() {
                 let n = send(fds[0], rest, MsgFlags::empty()).unwrap();
@@ -533,16 +555,77 @@ pub(crate) mod tests {
         assert_eq!(rest, Vec::<u8>::new());
     }
 
+    /// Whether this process was dumpable when [`socket_pair`] last made a pair.
+    #[cfg(target_os = "linux")]
+    pub(crate) static PAIRED_WHILE_DUMPABLE: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(true);
+
+    /// Runs test `name` again, alone, in a new process of this test binary, and says
+    /// whether this is that process. Dumpability is the process's: in this one another
+    /// test may have cleared it already, which would let a check of it pass whatever the
+    /// code under test did.
+    #[cfg(target_os = "linux")]
+    fn in_a_fresh_process(name: &str) -> bool {
+        const FRESH: &str = "MUSTER_TOKEN_FD_TEST_FRESH";
+        if std::env::var_os(FRESH).is_some() {
+            assert!(
+                nix::sys::prctl::get_dumpable().unwrap(),
+                "a fresh test process starts dumpable"
+            );
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(FRESH, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("1 passed"), "{text}");
+        false
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn reading_a_token_makes_the_process_non_dumpable() {
+    fn reading_a_token_from_a_pipe_makes_the_process_non_dumpable() {
         use std::io::Write as _;
         use std::os::fd::IntoRawFd as _;
 
+        if !in_a_fresh_process(
+            "token_fd::tests::reading_a_token_from_a_pipe_makes_the_process_non_dumpable",
+        ) {
+            return;
+        }
         let (reader, mut writer) = io::pipe().unwrap();
         writer.write_all(TOKEN.as_bytes()).unwrap();
         drop(writer);
         read_fd(reader.into_raw_fd()).unwrap();
+        assert!(!nix::sys::prctl::get_dumpable().unwrap());
+    }
+
+    /// The socket the token travels on is made once the process is non-dumpable, so no
+    /// copy of it can be taken: no pair made while dumpable, and none sent before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_socket_hides_the_process_before_it_makes_its_pair() {
+        use core::sync::atomic::Ordering;
+
+        if !in_a_fresh_process(
+            "token_fd::tests::read_socket_hides_the_process_before_it_makes_its_pair",
+        ) {
+            return;
+        }
+        let (m, caller) = socket_caller(&format!("{TOKEN}\n"));
+        assert_eq!(read_socket(m).unwrap().expose(), TOKEN);
+        assert!(
+            caller.join().unwrap(),
+            "the caller got no socket, or got it while the CLI was dumpable"
+        );
+        assert!(!PAIRED_WHILE_DUMPABLE.load(Ordering::SeqCst));
         assert!(!nix::sys::prctl::get_dumpable().unwrap());
     }
 }
