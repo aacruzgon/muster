@@ -8,12 +8,14 @@ usage:
   python3 -I token_socket.py call MUSTER TOKEN ARG...
       One careful call: `MUSTER ARG... --token-socket 3`, the token written only into
       a socket whose peer is the child (pid and uid). Prints one line of counts.
-  python3 -I token_socket.py race MUSTER TOKEN TRIALS ARG...    (Linux only)
+  python3 -I token_socket.py race|race-trusting MUSTER TOKEN TRIALS ARG...    (Linux only)
       As `call`, TRIALS times, against an attacker of the same user (this process)
       that stops each child right after its exec, takes a copy of every descriptor it
       can (pidfd_getfd, /proc/<pid>/fd/N) while it is dumpable, keeps trying for as long
       as the child lives, and with every socket it copied tries to take what comes over
       it and to send the caller a socket of its own. Prints one line of counts.
+      `race-trusting` is the control: its caller writes the token into the first socket
+      it gets, without the peer check, so the attacker should get it.
 
 The child's environment is this process's, which the test sets.
 """
@@ -68,9 +70,9 @@ def spawn(muster, args):
     return pid, caller
 
 
-def careful_caller(pid, caller, token, counts):
+def careful_caller(pid, caller, token, counts, trusting=False):
     """Waits for sockets over `caller`; writes the token into the first whose peer is
-    `pid` and this uid, and refuses every other."""
+    `pid` and this uid, and refuses every other. A `trusting` caller doesn't check."""
     caller.settimeout(WAIT)
     deadline = time.monotonic() + WAIT
     while time.monotonic() < deadline:
@@ -82,7 +84,7 @@ def careful_caller(pid, caller, token, counts):
             break
         for fd in fds:
             got = socket.socket(fileno=fd)
-            if peer(got) == (pid, os.getuid()):
+            if trusting or peer(got) == (pid, os.getuid()):
                 got.sendall(token + b"\n")
                 got.close()
                 counts["written"] += 1
@@ -209,7 +211,7 @@ def attacker(pid, token, counts, stop):
         counts["stolen"] += 1
 
 
-def race(muster, token, trials, args):
+def race(muster, token, trials, args, trusting):
     counts = {k: 0 for k in ("written", "refused", "unwritten", "window_copies", "late_copies",
                              "forged_sent", "stolen_sockets", "stolen")}
     exits = []
@@ -220,7 +222,7 @@ def race(muster, token, trials, args):
         stop = threading.Event()
         thief = threading.Thread(target=attacker, args=(pid, token, counts, stop), daemon=True)
         thief.start()
-        careful_caller(pid, caller, token, counts)
+        careful_caller(pid, caller, token, counts, trusting)
         _, status = os.waitpid(pid, 0)
         stop.set()
         thief.join(5)
@@ -232,7 +234,7 @@ def race(muster, token, trials, args):
 mode, muster, token = sys.argv[1], sys.argv[2], sys.argv[3].encode()
 if mode == "call":
     call(muster, token, sys.argv[4:])
-elif mode == "race":
-    race(muster, token, int(sys.argv[4]), sys.argv[5:])
+elif mode in ("race", "race-trusting"):
+    race(muster, token, int(sys.argv[4]), sys.argv[5:], mode == "race-trusting")
 else:
     sys.exit(f"unknown mode {mode}")

@@ -326,3 +326,26 @@ fn an_attacker_in_the_window_never_gets_the_token() {
     assert_eq!(c["late_copies"], "0", "{out}");
     assert!(run.sent(TOKEN), "{out} {run:?}");
 }
+
+/// The control for the test above: the same attacker against a caller that writes the
+/// token into the first socket it gets, without checking its peer, takes the token. So
+/// the attacker is able, and the peer check is what stops it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
+    let Some(python) = python() else { return };
+    let m = Muster::configured();
+    let (run, out) = socket_caller(
+        &m,
+        python,
+        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "5"],
+        &["renew", "uwb-1"],
+    );
+    let c = counts(&run, &out);
+    eprintln!("{out}");
+    if c["window_copies"] == "0" {
+        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
+        return;
+    }
+    assert_ne!(c["stolen"], "0", "{out}");
+}
