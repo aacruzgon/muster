@@ -146,7 +146,7 @@ The decision card for `muster ask` / `answer`: the question, short context, **op
 At 54 columns and with no images, the overview keeps its reading order and gets shorter: two-line strips without machine prefixes, a four-cell lease bar, text horizon, cell sparklines, the monitoring chain, since-you-left and the board. This layout *is* the text twin of `@overview`.
 
 ### 12 Agents: orchestrators and each project's agents
-*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)); not built. The user's decisions of the same day, and the one left after the audit, are at its end.*
+*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)); not built. The user's decisions of the same day are at its end.*
 
 The Agents tab (`3`, `@agents`) answers "who answers for each project, and who works on it?". Several orchestrators can share one `musterd`: in the wireframe, `mac:orchestrator` runs project `app` from the Mac and `build-box:orchestrator` runs `ops` and `web` from the other machine. Today's UI names one first responder, the unlaunched agent seen last, so the second orchestrator shows nowhere; its agents column lists only claim holders, which an orchestrator never is; and nothing in `/v1` ties an agent to a project ([README](README.md#running-it)).
 
@@ -204,18 +204,14 @@ The options weighed for each question, with what each would need; the one taken 
 
 A link from each worker to the orchestrator that spawned it (`Muster-Agent-Parent` from a `MUSTER_PARENT` that `rex-agent` sets) would make "by orchestrator" exact rather than by project; it needs a header, a migration and a field, and nothing in this design depends on it. Not now (decision 5).
 
-**Decisions taken (2026-12-14).** The user decided 1 to 4 on [the design's pull request](https://github.com/aacruzgon/muster/pull/549); 5 and 6 follow the design's recommendation and are taken by default, so the user can still change them at review:
+**Decisions taken (2026-12-14).** The user decided 1 to 4 and 6 on [the design's pull request](https://github.com/aacruzgon/muster/pull/549); 5 follows the design's recommendation and is taken by default, so the user can still change it at review:
 
 1. **Who is an orchestrator:** an agent with a live task-notice subscription and no launcher (not a person, a view or a reporter). Not a reported `Muster-Agent-Role`, not today's inference alone (kept only for a server without `watching`), not registration.
 2. **Its projects:** the projects its live subscriptions name. Not recorded activity, a reported header or a project setting.
 3. **The first responder:** one per project, the attention line naming the one for what needs you, with `+N` for the others.
 4. **What `/v1/agents` shows of another agent's subscriptions:** the project keys it watches (`watching`, `watching_every_project`), and nothing more (beyond the fact, implied, that it has such a subscription).
 5. **The worker-to-orchestrator link** (`Muster-Agent-Parent`): not now. *(Taken by default.)*
-6. **Past workers on the tab:** those seen in the last 7 days, folded (as *finished*, the audit's naming). *(Taken by default; see below.)*
-
-**Decisions for the user** (left after the audit, 2026-12-14):
-
-1. **Decision 6's reading.** A retired agent is one unseen for 30 days, so none was seen in the last 7; decision 6 is read as the workers last seen between 10 minutes and 7 days ago, named *finished*, folded per project, with retired agents not on the tab at all (`muster agents --retired` lists them). Recommended: this reading. The other is a second fold of agents retired in the last 7 days, which needs the tab to read `GET /v1/agents?retired=true` and shows workers unseen for 30 to 37 days.
+6. **Past workers on the tab:** the 7-day fold covers *finished* workers, those with no claim last seen between 10 minutes and 7 days ago, folded per project; retired agents (unseen 30 days) never appear on the tab, and `muster agents --retired` still lists them. Not a fold of agents retired in the last 7 days.
 
 ## 5. Interactions
 
