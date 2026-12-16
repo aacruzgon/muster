@@ -276,8 +276,8 @@ pub(crate) fn watching_every_project() -> Object {
     ObjectBuilder::new()
         .schema_type(Type::Boolean)
         .description(Some(
-            "Whether one of those subscriptions is for every project; sent, and absent, as \
-             watching is",
+            "Whether one of the agent's live subscriptions that name any notice kind but \
+             health is for every project; sent, and absent, as watching is",
         ))
         .build()
 }

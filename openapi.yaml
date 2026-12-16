@@ -1724,7 +1724,7 @@ components:
           uniqueItems: true
         watching_every_project:
           type: boolean
-          description: Whether one of those subscriptions is for every project; sent, and absent, as watching is
+          description: Whether one of the agent's live subscriptions that name any notice kind but health is for every project; sent, and absent, as watching is
     BlockBody:
       type: object
       description: '`POST /v1/tasks/{id}/block`.'
