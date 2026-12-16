@@ -822,6 +822,42 @@ async fn a_backlog_drains_while_one_text_read_in_three_fails() {
     assert_eq!(hits, backlog, "stale");
 }
 
+/// A failed text read's partial commit keeps the recorded position: a crash before the rest
+/// of the backlog is read again loses nothing, even when the backlog is older than the overlap
+/// before the newest change the catch-up read (the re-audit of #504, round 4).
+#[tokio::test]
+async fn a_partial_commit_keeps_the_recorded_position_across_a_crash() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let mut backlog = Vec::new();
+    for _ in 0..4 * super::READ_AT_ONCE {
+        backlog.push(fx.task("Walrus", "").await.to_string());
+    }
+    backlog.sort();
+    // A later commit, past the overlap after the backlog: the position the catch-up reaches.
+    fx.clock.advance(SignedDuration::from_secs(6)).unwrap();
+    let _ = fx.task("Otter", "").await;
+    // The third read fails: two chunks are committed, and the rest stay pending.
+    fx.store.failing_text_every.store(3, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    // No search drains what is pending before the crash.
+    fx.crash().await;
+    fx.store.failing_text_every.store(0, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    assert_eq!(
+        fx.ready().await.index_dir().unwrap(),
+        generation,
+        "opened again"
+    );
+    let mut hits = found(&*fx.fresh_index().await, "walrus");
+    hits.sort();
+    assert_eq!(hits, backlog, "lost");
+}
+
 /// Starts a keeper over an index that serves, with the next `fail` reads of the feed failing,
 /// or of where it starts if `start`: whether it opened that index, rather than build one.
 async fn opened_after_failed_feed_reads(start: bool, fail: usize) -> bool {
@@ -855,7 +891,14 @@ async fn opened_after_failed_feed_reads(start: bool, fail: usize) -> bool {
 #[tokio::test]
 async fn a_start_reads_the_feed_three_times_before_it_builds() {
     assert_eq!(super::FEED_TRIES, 3);
+    // The tries are a second apart (the same decision): two failed reads cost two seconds.
+    let began = std::time::Instant::now();
     assert!(opened_after_failed_feed_reads(false, 2).await, "built");
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
     assert!(!opened_after_failed_feed_reads(false, 3).await, "opened");
     assert!(opened_after_failed_feed_reads(true, 2).await, "built");
     assert!(!opened_after_failed_feed_reads(true, 3).await, "opened");
