@@ -282,7 +282,7 @@ fn may_open_a_childs_memory() -> bool {
 /// open after the checks: it is closed when the binary exits.
 #[cfg(target_os = "linux")]
 fn assert_hidden(pid: u32, connection: &std::net::TcpStream, flag: &str) {
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Read as _};
 
     let folder = format!("/proc/{pid}");
     let invisible = match std::fs::metadata(&folder) {
@@ -305,13 +305,18 @@ fn assert_hidden(pid: u32, connection: &std::net::TcpStream, flag: &str) {
         assert!(cmdline.contains(flag), "{cmdline:?}");
         assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
     }
+    // Its request is read and dropped: then the end of the stream, not data, is what
+    // a closed connection gives.
     connection.set_nonblocking(true).unwrap();
-    let mut byte = [0; 1];
-    let open = connection.peek(&mut byte);
-    assert!(
-        matches!(&open, Err(e) if e.kind() == ErrorKind::WouldBlock),
-        "{flag}: the binary is gone ({open:?}), so its /proc folder proves nothing"
-    );
+    let mut buffer = [0; 4096];
+    loop {
+        match (&*connection).read(&mut buffer) {
+            Ok(0) => panic!("{flag}: the binary is gone, so its /proc folder proves nothing"),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{flag}: {e}"),
+        }
+    }
 }
 
 /// A running `muster renew --token-fd 3`, the token written before it started, once it
