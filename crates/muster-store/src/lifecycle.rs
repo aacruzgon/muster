@@ -376,7 +376,9 @@ async fn holder_action(
             (revived.clone(), to, last_claim, Some(revived))
         }
         // Only a release ends a claim the reaper already ended without acting.
-        HolderDecision::ReleaseExpired { .. } => return Err(LifecycleFailure::Decision.into()),
+        HolderDecision::ReleaseExpired { .. } | HolderDecision::Supersede { .. } => {
+            return Err(LifecycleFailure::Decision.into());
+        }
     };
     let state = op.state(to, by.now)?;
     let new = changed(old, |p| {

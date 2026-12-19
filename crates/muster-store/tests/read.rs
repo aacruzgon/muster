@@ -1700,6 +1700,8 @@ impl Graph {
                     .chain(self.broken_blockers[*j].iter().copied())
                     .collect();
                 let facts = ReadinessFacts {
+                    run_step: None,
+                    spawn_round: muster_core::SpawnRound::None,
                     status: t.status(),
                     kind: t.kind,
                     claim: t.claim(),

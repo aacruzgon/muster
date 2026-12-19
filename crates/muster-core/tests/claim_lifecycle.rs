@@ -225,6 +225,8 @@ impl World {
     fn readiness(&self) -> Readiness {
         let blockers = self.blockers();
         assess(&ReadinessFacts {
+            run_step: None,
+            spawn_round: muster_core::SpawnRound::None,
             status: self.task.status(),
             kind: TaskKind::Task,
             claim: self.task.claim(),
@@ -331,6 +333,8 @@ impl World {
     fn claim(&mut self, w: Who) -> Result<(), String> {
         let blockers = self.blockers();
         let facts = ReadinessFacts {
+            run_step: None,
+            spawn_round: muster_core::SpawnRound::None,
             status: self.task.status(),
             kind: TaskKind::Task,
             claim: self.task.claim(),
@@ -561,7 +565,9 @@ impl World {
                 self.write(state, Some(last_claim), epoch);
                 Ok(())
             }
-            Ok(d @ HolderDecision::Force { .. }) => Err(format!("{d:?} for a token")),
+            Ok(d @ (HolderDecision::Force { .. } | HolderDecision::Supersede { .. })) => {
+                Err(format!("{d:?} for a token"))
+            }
             // A release kills a live or revivable token whatever the task's readiness.
             Err(e)
                 if action == HolderAction::Release && (live_lease || truth == Truth::Revivable) =>

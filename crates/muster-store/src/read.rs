@@ -585,6 +585,8 @@ async fn ready_listed(
                 }
             };
             let facts = ReadinessFacts {
+                run_step: None,
+                spawn_round: muster_core::SpawnRound::None,
                 status: c.task.status(),
                 kind: c.task.kind,
                 claim: c.task.claim(),

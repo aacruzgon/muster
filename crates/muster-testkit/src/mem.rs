@@ -441,6 +441,8 @@ impl State {
         now: Timestamp,
     ) -> ReadinessFacts<'a> {
         ReadinessFacts {
+            run_step: None,
+            spawn_round: muster_core::SpawnRound::None,
             status: task.status(),
             kind: task.kind,
             claim: task.claim(),
@@ -1061,6 +1063,22 @@ fn holder_action(
             let revived = revive_in_passing(tx, id, &old)?;
             let state = op.state(to, tx.now)?;
             settle(tx, id, revived, state, last_claim, verb)?;
+        }
+        HolderDecision::Supersede { last_claim } => {
+            let state = TaskState::Closed(muster_core::Closure {
+                outcome: Outcome::Superseded,
+                report: None,
+            });
+            settle(
+                tx,
+                id,
+                state_json(&old),
+                state,
+                last_claim,
+                EventVerb::Closed,
+            )?;
+            tx.touch_dependants(id)?;
+            return Ok(tx.task(id)?.clone());
         }
         HolderDecision::ReleaseExpired { last_claim } => {
             let state = old.state().clone();

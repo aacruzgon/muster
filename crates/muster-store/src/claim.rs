@@ -517,6 +517,11 @@ async fn release_one(
     let credential = Credential::Token(token.clone());
     let decision = decide_holder_action(HolderAction::Release, &credential, old, readiness, by.now)
         .map_err(StoreError::from)?;
+    let verb = if matches!(decision, HolderDecision::Supersede { .. }) {
+        EventVerb::Closed
+    } else {
+        EventVerb::Released
+    };
     let (before, state, last_claim, revived) = match decision {
         HolderDecision::Apply { to, last_claim } => {
             (state_json(old), released(to)?, last_claim, None)
@@ -536,6 +541,15 @@ async fn release_one(
             });
             (revived.clone(), released(to)?, last_claim, Some(revived))
         }
+        HolderDecision::Supersede { last_claim } => (
+            state_json(old),
+            TaskState::Closed(muster_core::Closure {
+                outcome: muster_core::Outcome::Superseded,
+                report: None,
+            }),
+            last_claim,
+            None,
+        ),
         HolderDecision::ReleaseExpired { last_claim } => {
             (state_json(old), old.state().clone(), Some(last_claim), None)
         }
@@ -556,14 +570,8 @@ async fn release_one(
         )
         .await?;
     }
-    by.event(
-        tx,
-        &mut place,
-        EventVerb::Released,
-        Some(before),
-        Some(state_json(&new)),
-    )
-    .await?;
+    by.event(tx, &mut place, verb, Some(before), Some(state_json(&new)))
+        .await?;
     Ok(place)
 }
 

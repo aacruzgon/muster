@@ -68,6 +68,8 @@ impl Loaded {
     /// The facts [`muster_core::assess`] and [`muster_core::decide_claim`] judge, at `now`.
     pub(crate) fn facts(&self, now: Timestamp) -> ReadinessFacts<'_> {
         ReadinessFacts {
+            run_step: None,
+            spawn_round: muster_core::SpawnRound::None,
             status: self.task.status(),
             kind: self.task.kind,
             claim: self.task.claim(),
