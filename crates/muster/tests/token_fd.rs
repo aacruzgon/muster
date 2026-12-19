@@ -619,6 +619,35 @@ fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
     assert!(run.requests.is_empty(), "{run:?}");
 }
 
+/// Whether this process's `/proc` is mounted with `hidepid` set to hide a process it
+/// may not trace (`invisible` or `2`, or `ptraceable` or `4`, which hides the same
+/// ones): there, such a process has no folder at all.
+#[cfg(target_os = "linux")]
+fn proc_hides_processes() -> bool {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // `ID PARENT MAJOR:MINOR ROOT POINT OPTIONS [OPTIONAL...] - TYPE SOURCE SUPER`: the
+    // last mount on `/proc` is the one seen.
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let point = mount.split(' ').nth(4)?;
+            let mut filesystem = filesystem.split(' ');
+            let kind = filesystem.next()?;
+            let options = filesystem.nth(1)?;
+            (point == "/proc" && kind == "proc").then_some(options.to_owned())
+        })
+        .last()
+        .is_some_and(|options| {
+            options.split(',').any(|o| {
+                matches!(
+                    o,
+                    "hidepid=invisible" | "hidepid=2" | "hidepid=ptraceable" | "hidepid=4"
+                )
+            })
+        })
+}
+
 /// The claim's connection, which brings the token, is opened by a process that has
 /// already hidden itself: when the server has the claim's request, and before it
 /// answers, the binary's memory can't be opened (or, under hidepid, its /proc folder
@@ -628,8 +657,8 @@ fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
 fn a_claim_is_made_by_a_process_already_hidden() {
     use std::io::{BufRead as _, BufReader};
     use std::process::Stdio;
-    use std::sync::Mutex;
     use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     let Some(python) = python() else { return };
@@ -639,12 +668,18 @@ fn a_claim_is_made_by_a_process_already_hidden() {
     let (arrived, has_arrived) = channel::<()>();
     let (go, wait_for_go) = channel::<()>();
     let (arrived, wait_for_go) = (Mutex::new(arrived), Mutex::new(wait_for_go));
-    let m = claiming(move || {
-        arrived.lock().unwrap().send(()).unwrap();
-        let _ = wait_for_go
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(20));
+    // How the server's hold on the claim's answer ended, once it has: `true` if by `go`.
+    let held = Arc::new(Mutex::new(None::<bool>));
+    let m = claiming({
+        let held = Arc::clone(&held);
+        move || {
+            arrived.lock().unwrap().send(()).unwrap();
+            let went = wait_for_go
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+            *held.lock().unwrap() = Some(went.is_ok());
+        }
     });
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
@@ -679,18 +714,30 @@ fn a_claim_is_made_by_a_process_already_hidden() {
         .expect("no claim came");
     // The binary waits for the answer, holding the connection it made. Where /proc
     // is mounted hidepid (ProtectProc=invisible, as on CI's runners), a process this
-    // one may not trace has no folder at all: the same refusal, made stronger. That
-    // the binary is still there is shown below: it got the answer held back until now.
+    // one may not trace has no folder at all: the same refusal, made stronger. Anywhere
+    // else a missing folder is a binary already gone, which proves nothing.
     let folder = format!("/proc/{pid}");
     let invisible = match std::fs::metadata(&folder) {
         Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => panic!("{folder}: {e}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && proc_hides_processes() => true,
+        Err(e) => panic!("{folder}: {e}: the binary is gone, so this proves nothing"),
     };
     let mem = std::fs::File::open(format!("{folder}/mem"));
+    // That it was still there when looked at: the server hadn't answered it yet, and
+    // it gets that answer below (`got=1`), so it was alive, and its pid its own.
+    assert_eq!(
+        *held.lock().unwrap(),
+        None,
+        "the claim was answered before the binary was looked at"
+    );
     go.send(()).unwrap();
     let rest: Vec<String> = lines.map_while(Result::ok).collect();
     caller.wait().unwrap();
+    assert_eq!(
+        *held.lock().unwrap(),
+        Some(true),
+        "the server's hold on the answer ended without `go`"
+    );
     let e = mem.expect_err("the claim's connection was made while the binary was dumpable");
     let refused = if invisible {
         std::io::ErrorKind::NotFound
