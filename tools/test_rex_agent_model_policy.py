@@ -1538,6 +1538,22 @@ class ClosingMarkerEnvironmentTest(CloseBase):
                                        env_without_locale(TZ="UTC"))
         self.assertTrue(seen["closing"])
 
+    def test_tell_with_LC_ALL_or_LC_TIME_set_agrees_with_a_plain_close(self):
+        # LANG=C or LC_TIME=C in place of LC_ALL=C would give way to these.
+        for tell_env in (env_without_locale(LC_ALL="de_DE.UTF-8"),
+                         env_without_locale(LC_TIME="de_DE.UTF-8"),
+                         env_without_locale(LC_ALL="ja_JP.UTF-8", LANG="fr_FR.UTF-8")):
+            self.tmp_cleanup_worker()
+            seen = self.check_during_close(env_without_locale(), tell_env)
+            self.assertTrue(seen["closing"], tell_env)
+            self.tmp_cleanup_worker()
+            seen = self.check_during_close(tell_env, env_without_locale())
+            self.assertTrue(seen["closing"], tell_env)
+
+    def tmp_cleanup_worker(self):
+        shutil_rmtree = __import__("shutil").rmtree
+        shutil_rmtree(os.path.join(os.environ["REX_AGENT_HOME"], "runs", "cx"), ignore_errors=True)
+
     def test_same_environment_still_holds(self):
         seen = self.check_during_close(env_without_locale(LANG="en_CA.UTF-8"),
                                        env_without_locale(LANG="en_CA.UTF-8"))
@@ -1684,8 +1700,42 @@ class ClosingMarkerStartTest(CloseBase):
         with open(mark, "w") as f:
             f.write("%d\n%s" % (os.getpid(), self.ra.proc_start(os.getpid())))
         self.assertTrue(self.ra.closing_in_progress(d))
-        with mock.patch.object(self.ra, "proc_start", lambda pid: ""):  # ps can't say: no match
-            self.assertFalse(self.ra.closing_in_progress(d))
+        with open(mark, "w") as f:  # another start time: the pid was reused
+            f.write("%d\nnot the start time" % os.getpid())
+        self.assertFalse(self.ra.closing_in_progress(d))
+
+    def test_a_start_time_that_cant_be_read_leaves_a_live_close_holding(self):
+        """`ps` won't run inside a macOS sandbox (setuid), where a worker's `tell` runs."""
+        d = self.worker()
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        with open(mark, "w") as f:
+            f.write("%d\nSat Dec 19 16:47:01 2026" % os.getpid())
+        with mock.patch.object(self.ra, "proc_start", lambda pid: ""):
+            self.assertTrue(self.ra.closing_in_progress(d))
+        self.assertTrue(os.path.exists(mark))  # and the marker is not deleted for everyone
+        with mock.patch.object(self.ra, "proc_start", lambda pid: ""), \
+                mock.patch.object(self.ra, "pid_alive", lambda pid: False):
+            self.assertFalse(self.ra.closing_in_progress(d))  # a dead pid still clears it
+
+    def test_proc_start_reads_the_ticks_from_proc_on_linux(self):
+        proc = os.path.join(self.tmp.name, "proc")
+        os.makedirs(os.path.join(proc, "123"))
+        # comm holds spaces and a parenthesis; field 22 (starttime) is 987654.
+        fields = ["S", "1", "123", "123", "0", "-1", "4194560", "1", "0", "0", "0", "1", "2", "0", "0",
+                  "20", "0", "1", "0", "987654", "1000", "2"]
+        with open(os.path.join(proc, "123", "stat"), "w") as f:
+            f.write("123 (a b) c) " + " ".join(fields) + "\n")
+        with mock.patch.object(self.ra, "PROC", proc):
+            self.assertEqual(self.ra.proc_start(123), "987654")
+            with mock.patch.object(self.ra.subprocess, "Popen") as popen:
+                self.assertEqual(self.ra.proc_start(124), "")  # no such process
+                popen.assert_not_called()  # and ps is not asked on a system with /proc
+        with mock.patch.object(self.ra, "PROC", os.path.join(self.tmp.name, "no-proc")), \
+                mock.patch.object(self.ra.subprocess, "Popen") as popen:
+            popen.return_value.__enter__.return_value.communicate.return_value = ("Sat Dec 19\n", "")
+            self.assertEqual(self.ra.proc_start(123), "Sat Dec 19")
+            self.assertEqual(popen.call_args.kwargs["env"]["LC_ALL"], "C")
+            self.assertEqual(popen.call_args.kwargs["env"]["TZ"], "UTC0")
 
 
 if __name__ == "__main__":

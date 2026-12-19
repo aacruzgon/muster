@@ -2885,10 +2885,23 @@ def proc_command(pid):
         return ""
 
 
+PROC = "/proc"
+
+
 def proc_start(pid):
-    """PID's start time as `ps` gives it ('' when ps can't say): with the pid, who it is. `ps`
-    writes it in the caller's locale and time zone, and `close` (in a Rex pane) and `tell` (from
-    a launchd or systemd job) run in different ones: always the C locale and UTC."""
+    """When PID started, as a string that is the same wherever it is read ('' when it can't be
+    told): with the pid, who it is. On Linux, the ticks since boot in /proc/PID/stat (field 22),
+    which no locale, time zone or clock step changes. Elsewhere `ps -o lstart=`, which writes it
+    in the caller's locale and time zone, and `close` (in a Rex pane) and `tell` (from a launchd
+    job) run in different ones: always the C locale and UTC."""
+    if os.path.isdir(PROC):
+        try:
+            with open(os.path.join(PROC, str(pid), "stat")) as f:
+                # "PID (comm) STATE ...": comm may hold spaces and parentheses, so cut after the
+                # last ")"; STATE is field 3, so field 22 is the 20th after it.
+                return f.read().rpartition(")")[2].split()[19]
+        except (OSError, IndexError):
+            return ""
     try:
         with subprocess.Popen(["ps", "-p", str(pid), "-o", "lstart="], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True,
@@ -6892,8 +6905,13 @@ def closing_in_progress(d):
     except OSError:
         return False
     # The process must be the one that wrote it, by start time: a reused pid doesn't hold it.
-    if pid_alive(pid) and (not started or proc_start(pid) == started):
-        return True
+    # A start time that can't be read (`ps` won't run in a macOS sandbox, where a `tell` from a
+    # worker does) leaves a live pid holding: a stale marker then refuses, which is safe, and
+    # an unwatched turn started mid-close is not.
+    if pid_alive(pid):
+        now = proc_start(pid) if started else ""
+        if not started or not now or now == started:
+            return True
     with contextlib.suppress(OSError):
         os.unlink(mark)
     return False
