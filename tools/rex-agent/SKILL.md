@@ -139,7 +139,7 @@ rex-agent config                                              # the settings in 
   as it was (also when the daemon accepts the connection and doesn't answer; a daemon that isn't
   running means no turn); `close --force` closes the pane anyway. While it stops the turn, a
   `tell` to the worker is refused (the marker names the closing process, so one left by an
-  interrupted close is ignored), so it can't start a turn nobody watches; a second look after the
+  interrupted or killed close is ignored, by pid and start time), so it can't start a turn nobody watches; a second look after the
   stop catches a turn started in between.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
@@ -722,10 +722,11 @@ The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's 
   machine or under one name, can't both start),
   or a Codex worker whose pane is gone while its thread still has a turn in progress on the
   daemon (a pane closed by hand doesn't stop the turn). That last one is only counted: nothing
-  interrupts it, so `revive` still works. The daemon is asked once, under one deadline (6 s);
+  interrupts it, so `revive` still works. The daemon is asked once, under one deadline (6 s, slow answers included);
   a worker `close` confirmed stopped isn't asked. **A Codex daemon that hangs keeps the Codex
   pool full** ("its Codex daemon doesn't answer" in the refusal): restart it with
-  `codex app-server daemon restart`, then spawn again.
+  `codex app-server daemon restart` (with the account's `CODEX_HOME` for an account other than the
+  default; the restart also stops any turn still running there), then spawn again.
 - **`revive`** takes the same lock and reservation for a worker that isn't live (a closed or
   exited one), holds it until the new pane has recorded itself, counts what the same call has
   already restarted, and refuses what would go over `max`. When only another host can't be asked,

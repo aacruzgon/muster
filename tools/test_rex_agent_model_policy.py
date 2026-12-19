@@ -682,12 +682,14 @@ class FakeCodexDaemon:
     enough for `close`: initialize, thread/read, thread/turns/list and turn/interrupt."""
 
     def __init__(self, path, turn_status="inProgress", thread_status="active", stops=True,
-                 hang_on=(), respawn=False, delay=0):
+                 hang_on=(), respawn=False, delay=0, drop_on=(), stubborn=False):
         self.path = path
         self.turn = {"id": "turn-1", "status": turn_status, "items": []}
         self.turns = [self.turn]  # newest first
         self.hang_on = hang_on    # methods that are never answered
         self.delay = delay        # seconds before each answer
+        self.drop_on = drop_on    # methods that make it hang up
+        self.stubborn = stubborn  # a turn started after the first interrupt ignores interrupts
         self.respawn = respawn    # the first interrupt is followed by a new turn (a late `tell`)
         self.thread_status = thread_status
         self.stops = stops  # whether turn/interrupt ends the turn
@@ -758,6 +760,9 @@ class FakeCodexDaemon:
         self.calls.append((method, p))
         if method in self.hang_on:
             return
+        if method in self.drop_on:
+            conn.close()
+            return
         time.sleep(self.delay)
         if method == "thread/read":
             res = {"thread": {"id": p["threadId"], "status": {"type": self.thread_status}}}
@@ -766,7 +771,7 @@ class FakeCodexDaemon:
         elif method == "turn/interrupt":
             if self.stops:
                 for t in self.turns:
-                    if t["id"] == p["turnId"]:
+                    if t["id"] == p["turnId"] and not (self.stubborn and t["id"] == "turn-2"):
                         t["status"] = "interrupted"
                 if self.respawn and len(self.turns) == 1:
                     self.turns.insert(0, {"id": "turn-2", "status": "inProgress", "items": []})
@@ -1052,6 +1057,57 @@ class ReservationNamesTest(ReservationBase):
         self.assertEqual([kw.get("timeout") for kw in kws], [12])
 
 
+class ReservationMoreTest(ReservationBase):
+    def test_a_codex_and_an_agy_spawn_of_one_name_keep_their_own_reservations(self):
+        """One file per spawn process, not per name: the agy spawn's cleanup leaves the codex one."""
+        inner = {}
+
+        def agy_one():
+            self.during = None
+            self.agy("--model", "gemini-4-neon-high", name="w1")
+            inner["after"] = self.reservations()
+
+        self.during = agy_one
+        self.codex(name="w1")
+        self.assertEqual(inner["after"], ["w1"])  # the codex spawn's, still held
+
+    def test_a_reservation_whose_process_is_gone_is_dropped_though_it_is_recent(self):
+        os.makedirs(self.ra.pools_dir())
+        path = os.path.join(self.ra.pools_dir(), "gone.json")
+        with open(path, "w") as f:
+            json.dump({"name": "gone", "agent": "codex", "model": "", "account": "default",
+                       "pid": 2 ** 22 + 777, "created": time.time()}, f)
+        self.assertEqual(self.ra.pool_reservations("codex", "default"), [])
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_name_whose_pane_has_opened_since_this_spawn_began_is_refused(self):
+        """The spawn A has written its meta.json (its reservation stops counting) before B,
+        which passed the early name check, takes the lock."""
+        got = {}
+
+        def during():
+            self.during = None
+            self.add_run(self.mine, "w1", agent="codex", model="gpt-6.2-astra", block="block:a")
+            try:
+                self.ra.reserve_pool("codex", "gpt-6.2-astra", "default", "w1")
+                got["b"] = "reserved"
+            except SystemExit:
+                got["b"] = "refused: " + self.ra._last_die[0]
+
+        self.during = during
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.codex(name="w1")
+        self.assertIn("refused: a worker named w1 exists already", got["b"])
+        self.assertEqual(self.reservations(), [])
+
+    def test_the_refusal_names_the_restart_stops_turns_and_other_accounts(self):
+        w = [{"name": "x", "agent": "codex", "model": "", "account": "default", "unsure": True}]
+        msg = self.ra.pool_full(["codex"], "codex", "default", [("mac", w[0])])
+        self.assertIn("codex app-server daemon restart", msg)
+        self.assertIn("CODEX_HOME", msg)
+        self.assertIn("stops any turn still running", msg)
+
+
 class AgyEffortTest(PoolBase):
     def test_agy_effort_is_refused_while_agy_models_is_set(self):
         msg = self.refused_agy("--model", "claude-opus-5-5-high", "--effort", "max")
@@ -1095,9 +1151,33 @@ class HungDaemonPoolTest(CodexTurnBase):
             took = time.time() - t0
         asked = len([c for c in daemon.calls if c[0] == "thread/read"])
         self.assertLess(asked, 8)  # it stopped asking at the deadline
-        self.assertEqual(len(rows), 8 - asked)  # the answered ones were idle; the rest are unsure
+        # The answered ones were idle; the rest are unsure, the one cut off by the deadline too.
+        self.assertIn(len(rows), (8 - asked, 8 - asked + 1))
         self.assertTrue(all(r["unsure"] for r in rows))
-        self.assertLess(took, 3)
+        self.assertLess(took, 1.6)
+
+    def test_slow_answers_cant_run_over_the_deadline(self):
+        daemon = FakeCodexDaemon(self.sock, delay=0.8)  # each answer just inside the deadline
+        self.addCleanup(daemon.stop)
+        self.runs(3)
+        with mock.patch.object(self.ra, "POOL_ASK_SECONDS", 1):
+            t0 = time.time()
+            rows = self.ra.live_workers("codex", "default")
+            took = time.time() - t0
+        self.assertLess(took, 1.6)
+        self.assertTrue(rows and all(r["unsure"] for r in rows))
+
+    def test_the_deadline_fits_in_what_another_host_waits_for_it(self):
+        r = self.ra
+        self.assertLess(r.POOL_ASK_SECONDS + r.PANE_GRACE + 2, r.POOL_REMOTE_SECONDS)
+
+    def test_a_connection_that_drops_mid_ask_counts_the_threads_not_answered(self):
+        daemon = FakeCodexDaemon(self.sock, drop_on=("thread/read",))
+        self.addCleanup(daemon.stop)
+        self.runs(3)
+        rows = self.ra.live_workers("codex", "default")
+        self.assertEqual(sorted(r["name"] for r in rows), ["c0", "c1", "c2"])
+        self.assertTrue(all(r["unsure"] for r in rows))
 
     def test_a_read_timeout_on_one_thread_counts_it_and_the_rest_not_asked(self):
         daemon = FakeCodexDaemon(self.sock, hang_on=("thread/turns/list",))
@@ -1142,6 +1222,23 @@ class HungDaemonPoolTest(CodexTurnBase):
                      codex_sock=self.sock, codex_thread="th-1", turn_stopped=time.time())
         self.assertEqual(self.ra.live_workers("codex", "default"), [])
         self.assertEqual(daemon.calls, [])
+
+
+class ResumeTest(Base):
+    def test_resume_forgets_that_the_turn_was_stopped(self):
+        d = self.add_run(os.environ["REX_AGENT_HOME"], "cx", agent="codex", state="closed",
+                         block="block:old", turn_stopped=time.time(), cwd=self.tmp.name)
+        ra = self.ra
+        with mock.patch.object(ra, "revive_command", lambda *a: (["/bin/codex", "resume", "t"], "")), \
+                mock.patch.object(ra, "rex", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")), \
+                mock.patch.object(ra, "start_trust_watch", lambda *a: None), \
+                mock.patch.object(ra, "ensure_codex_watcher", lambda *a: None), \
+                mock.patch.object(ra, "exec_worker", lambda *a, **k: None):
+            ra.cmd_resume(argparse.Namespace(name="cx"))
+        with open(os.path.join(d, "meta.json")) as f:
+            meta = json.load(f)
+        self.assertNotIn("turn_stopped", meta)
+        self.assertEqual(meta["revived"], 1)
 
 
 class NoDaemonTest(Base):
@@ -1201,6 +1298,29 @@ class CloseMoreTest(CloseBase):
         self.assertFalse(os.path.exists(mark))
         with open(mark, "w") as f:
             f.write("%d\n" % os.getpid())
+        self.assertTrue(self.ra.closing_in_progress(d))
+
+    def test_a_second_look_that_cant_stop_a_new_turn_refuses_the_close(self):
+        daemon = FakeCodexDaemon(self.sock, respawn=True, stubborn=True)
+        self.addCleanup(daemon.stop)
+        d = self.worker()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.close()
+        self.assertIn("turn-2", self.ra._last_die[0])
+        self.assertEqual(self.status(d), "working")
+        self.assertEqual(self.events, ["watcher stopped", "watcher restarted"])
+        with open(os.path.join(d, "meta.json")) as f:
+            self.assertNotIn("turn_stopped", json.load(f))
+
+    def test_a_marker_whose_pid_was_reused_by_another_process_is_ignored(self):
+        d = self.worker()
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        with open(mark, "w") as f:  # our own live pid, but a start time that isn't ours
+            f.write("%d\nThu Jan  1 00:00:00 1970" % os.getpid())
+        self.assertFalse(self.ra.closing_in_progress(d))
+        self.assertFalse(os.path.exists(mark))
+        with open(mark, "w") as f:  # the real thing, as `close` writes it
+            f.write("%d\n%s" % (os.getpid(), self.ra.proc_start(os.getpid())))
         self.assertTrue(self.ra.closing_in_progress(d))
 
     def test_a_turn_a_late_tell_started_is_stopped_too(self):
@@ -1316,6 +1436,65 @@ class ReviveMoreTest(ReviveBase):
         self.assertEqual(len(os.listdir(self.ra.pools_dir())), 1)  # still held, the pane unrecorded
         th.join(10)
         self.assertEqual(os.listdir(self.ra.pools_dir()), [])  # released once it recorded itself
+
+    def test_two_workers_come_back_into_room_for_two(self):
+        """The first one's new pane is recorded before the second is checked: it counts once."""
+        self.set_config(pools={"codex": {"agent": "codex", "max": 2}})
+        self.old_worker("old1", state="exited")
+        self.old_worker("old2", state="exited")
+        released, out = [], io.StringIO()
+
+        def rex(*a, **k):
+            if a[:2] == ("window", "new"):
+                name = a[4]
+                p = os.path.join(self.mine, "runs", name, "meta.json")
+                m = json.load(open(p))
+                m["block"] = "block:new-" + name  # what `resume` in the new tab does
+                json.dump(m, open(p, "w"))
+                json.dump({"state": "done", "updated": time.time()},
+                          open(os.path.join(os.path.dirname(p), "status.json"), "w"))
+                return subprocess.CompletedProcess(a, 0, json.dumps({"window_id": "w"}), "")
+            return subprocess.CompletedProcess(a, 0, "", "")
+
+        with mock.patch.object(self.ra, "session_layout", lambda s: ([], [])), \
+                mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "pane_alive",
+                                  lambda meta: meta.get("block", "").startswith("block:new")), \
+                mock.patch.object(self.ra, "live_claim", lambda d: {"task": "muster-9"}), \
+                mock.patch.object(self.ra, "muster_release_dead",
+                                  lambda n, d, why: released.append(n) or True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.cmd_revive(argparse.Namespace(names=["old1", "old2"], dry_run=False, session=None))
+        self.assertIn("old1: revived", out.getvalue())
+        self.assertIn("old2: revived", out.getvalue())
+        self.assertEqual(released, [])
+
+    def test_the_second_is_refused_when_room_is_for_one(self):
+        out = io.StringIO()  # (the default pool max is 1)
+        self.old_worker("old1", state="exited")
+        self.old_worker("old2", state="exited")
+
+        def rex(*a, **k):
+            if a[:2] == ("window", "new"):
+                name = a[4]
+                p = os.path.join(self.mine, "runs", name, "meta.json")
+                m = json.load(open(p))
+                m["block"] = "block:new-" + name
+                json.dump(m, open(p, "w"))
+                json.dump({"state": "done", "updated": time.time()},
+                          open(os.path.join(os.path.dirname(p), "status.json"), "w"))
+                return subprocess.CompletedProcess(a, 0, json.dumps({"window_id": "w"}), "")
+            return subprocess.CompletedProcess(a, 0, "", "")
+
+        with mock.patch.object(self.ra, "session_layout", lambda s: ([], [])), \
+                mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "pane_alive",
+                                  lambda meta: meta.get("block", "").startswith("block:new")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.cmd_revive(argparse.Namespace(names=["old1", "old2"], dry_run=False, session=None))
+        self.assertIn("old1: revived", out.getvalue())
+        self.assertIn("old2: can't revive", out.getvalue())
+        self.assertIn("allows 1 live worker", out.getvalue())
 
     def test_a_dry_run_leaves_no_reservation(self):
         self.old_worker()

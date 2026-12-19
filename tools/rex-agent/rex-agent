@@ -418,7 +418,8 @@ def agy_model_unknown_in_pools(model):
 
 POOL_TURN_DAYS = 7      # a Codex run older than this is not asked whether its turn still runs
 POOL_RESERVATION_SECONDS = 3600  # a reservation older than this is dropped, its pid reused or not
-POOL_ASK_SECONDS = 6    # all of `live`'s questions to a Codex daemon, together
+POOL_ASK_SECONDS = 6    # all of `live`'s questions to a Codex daemon, together, slow answers too
+POOL_REMOTE_SECONDS = 12  # what a spawn waits for another host's `live` (which must fit in it)
 
 
 def pools_dir():
@@ -493,33 +494,34 @@ def codex_turns_running(runs):
         except (OSError, EOFError):
             out.update((n, True) for n, _ in items)
             continue
-        asked = 0
+        done = 0  # the threads answered so far; the rest count as running if the daemon fails
         try:
             for n, th in items:
-                if time.time() > end:
+                if time.time() >= end:
                     break
-                asked += 1
                 try:
-                    st = (c.result("thread/read", {"threadId": th, "includeTurns": False})
+                    # Each call gets what is left of the deadline, so slow answers can't run over it.
+                    st = (c.result("thread/read", {"threadId": th, "includeTurns": False},
+                                   timeout=max(0.1, end - time.time()))
                           .get("thread") or {}).get("status") or {}
-                    if st.get("type") != "active":
-                        continue
-                    turns = c.result("thread/turns/list", {"threadId": th, "limit": 1,
-                                                           "itemsView": "notLoaded"}).get("data") or []
-                    if turns and turns[0].get("status") == "inProgress":
-                        out[n] = False
+                    if st.get("type") == "active":
+                        turns = c.result("thread/turns/list", {"threadId": th, "limit": 1,
+                                                               "itemsView": "notLoaded"},
+                                         timeout=max(0.1, end - time.time())).get("data") or []
+                        if turns and turns[0].get("status") == "inProgress":
+                            out[n] = False
                 except CodexTimeout:
-                    asked -= 1
                     break
                 except CodexError:
                     pass  # the daemon doesn't know the thread
+                done += 1
             else:
                 continue
-            out.update((n, True) for n, _ in items[asked:])
         except (OSError, EOFError):
-            out.update((n, True) for n, _ in items[asked:])
+            pass
         finally:
             c.close()
+        out.update((n, True) for n, _ in items[done:])
     return out
 
 
@@ -581,7 +583,13 @@ def cmd_live(a):
 
 def pool_full(mine, agent, account, live):
     """The refusal message if any pool in MINE already has `max` of the LIVE [(host, worker)]
-    workers, else None."""
+    workers, else None. A worker named twice on one host counts once."""
+    seen, once = set(), []
+    for h, w in live:
+        if (h, w.get("name")) not in seen:
+            seen.add((h, w.get("name")))
+            once.append((h, w))
+    live = once
     for pool in mine:
         inside = [(h, w) for h, w in live if pool in pools_of(agent, w.get("model"))]
         mx = config()["pools"][pool].get("max", 1)
@@ -593,8 +601,9 @@ def pool_full(mine, agent, account, live):
                                  for h, w in inside)))
             if any(w.get("unsure") for _, w in inside):
                 msg += (". Its Codex daemon doesn't answer, so a pane-less worker can't be told "
-                        "finished: restart the daemon (`codex app-server daemon restart`), "
-                        "then try again")
+                        "finished: restart the daemon (`codex app-server daemon restart`, with "
+                        "the account's CODEX_HOME for an account other than the default), then "
+                        "try again. The restart also stops any turn still running on it")
             return msg
     return None
 
@@ -607,7 +616,7 @@ def ask_hosts(agent, account, mine):
     for h in sorted(hosts):
         if h == me:
             continue
-        r = remote(h, ["live", "--agent", agent, "--account", account], timeout=12)
+        r = remote(h, ["live", "--agent", agent, "--account", account], timeout=POOL_REMOTE_SECONDS)
         try:
             ws = json.loads(r.stdout) if r.returncode == 0 else None
         except ValueError:
@@ -641,6 +650,10 @@ def try_reserve_pool(agent, model, account, name, revive=False, extra=()):
         for r in pool_reservations(agent, account):
             if r.get("name") == name:
                 return None, "a spawn or revive named %s is already starting" % name, False
+        if not revive and os.path.isfile(os.path.join(run_dir(name), "meta.json")):
+            # Another spawn of this name has opened its pane since this one began: a second
+            # would open another and overwrite the run folder.
+            return None, "a worker named %s exists already; pick another name" % name, False
         why = pool_full(mine, agent, account,
                         [(me, w) for w in live_workers(agent, account, name)] + list(extra))
         if why:
@@ -2868,6 +2881,16 @@ def proc_command(pid):
     try:
         return subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
                               capture_output=True, text=True).stdout
+    except OSError:
+        return ""
+
+
+def proc_start(pid):
+    """PID's start time as `ps` gives it ('' when ps can't say): with the pid, who it is."""
+    try:
+        with subprocess.Popen(["ps", "-p", str(pid), "-o", "lstart="], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True) as ps:
+            return ps.communicate()[0].strip()
     except OSError:
         return ""
 
@@ -5573,8 +5596,8 @@ class Codex:
             self.backlog.append(m)
         raise CodexTimeout("%s: no answer from the Codex daemon in %ds" % (method, timeout))
 
-    def result(self, method, params=None):
-        r = self.call(method, params)
+    def result(self, method, params=None, timeout=None):
+        r = self.call(method, params, timeout)
         if "error" in r:
             raise CodexError("%s: %s" % (method, (r["error"] or {}).get("message") or r["error"]))
         return r["result"]
@@ -6862,10 +6885,11 @@ def closing_in_progress(d):
     mark = os.path.join(d, CLOSING_MARK)
     try:
         with open(mark) as f:
-            pid = f.read().strip()
+            pid, _, started = f.read().strip().partition("\n")
     except OSError:
         return False
-    if pid_alive(pid):
+    # The process must be the one that wrote it, by start time: a reused pid doesn't hold it.
+    if pid_alive(pid) and (not started or proc_start(pid) == started):
         return True
     with contextlib.suppress(OSError):
         os.unlink(mark)
@@ -6958,7 +6982,7 @@ def cmd_close(a):
         # start a turn nobody watches). The marker holds this process's pid: a close that is
         # interrupted leaves a marker `tell` ignores once the pid is gone.
         closing = os.path.join(d, CLOSING_MARK)
-        write_atomic(closing, "%d\n" % os.getpid())
+        write_atomic(closing, "%d\n%s" % (os.getpid(), proc_start(os.getpid())))
         try:
             stop_codex_watcher(meta, a.name)
             turn_note, stopped = codex_stop_turn(meta, d)
@@ -6967,7 +6991,7 @@ def cmd_close(a):
                 # since: look once more, so nothing is left running.
                 time.sleep(CLOSE_SETTLE)
                 again, stopped = codex_stop_turn(meta, d)
-                if "interrupted" in again:
+                if "interrupted" in again or not stopped:
                     turn_note += again
             if not stopped and not a.force:
                 die("%s: not closed: %s (close --force closes the pane anyway)" % (
