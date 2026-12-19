@@ -238,21 +238,21 @@ async fn import_caps_the_number_of_tasks_before_writing() {
 async fn import_caps_the_events_of_one_commit() {
     let app = App::new();
     let note = EXPORT.lines().nth(4).unwrap();
-    let file = format!("{note}\n").repeat(30_001);
+    let file = format!("{note}\n").repeat(60_001);
     let refused = app.send(request(&app, &file)).await;
     let problem = refused.expect_problem(ExitCode::BadInput);
-    assert!(problem.detail().contains("line 30001:"), "{problem:?}");
+    assert!(problem.detail().contains("line 60001:"), "{problem:?}");
 }
 
 #[tokio::test]
 async fn import_counts_two_history_entries_for_each_link() {
     let app = App::new();
     let link = EXPORT.lines().nth(3).unwrap();
-    let file = format!("{link}\n").repeat(15_001);
+    let file = format!("{link}\n").repeat(30_001);
     let refused = app.send(request(&app, &file)).await;
     let problem = refused.expect_problem(ExitCode::BadInput);
     assert!(
-        problem.detail().contains("line 15001:") && problem.detail().contains("history"),
+        problem.detail().contains("line 30001:") && problem.detail().contains("history"),
         "{problem:?}"
     );
 }

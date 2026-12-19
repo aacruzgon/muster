@@ -18,7 +18,7 @@ use crate::error::{ApiError, ApiResult};
 const MAX_TASKS: usize = 10_000;
 /// One task or note writes one history entry, a link two. Background readers use the
 /// compact feed, so a large import's quiet history is read only by an explicit stream.
-const MAX_EVENTS: usize = 30_000;
+const MAX_EVENTS: usize = 60_000;
 
 pub(super) async fn import<S: Store + 'static>(
     State(state): State<AppState<S>>,

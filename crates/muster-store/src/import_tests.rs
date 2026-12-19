@@ -590,7 +590,7 @@ fn import_writes_the_links_between_its_own_tasks_in_pages() {
 #[test]
 fn import_at_its_limits_reads_back_from_the_feed() {
     const TASKS: u32 = 10_000;
-    const NOTES: u32 = 20_000;
+    const NOTES: u32 = 50_000;
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
@@ -602,10 +602,10 @@ fn import_at_its_limits_reads_back_from_the_feed() {
         let options = as_user(&server, server.musterd().unwrap());
         let store = SurrealStore::open(options.clone()).await.unwrap();
 
-        // musterd's limits: 10,000 tasks, 30,000 history entries and 16 MiB a file.
+        // musterd's limits: 10,000 tasks, 60,000 history entries and 16 MiB a file.
         let mut big = file("big", TASKS);
         for (_, task) in &mut big.tasks {
-            task.body = "t".repeat(800);
+            task.body = "t".repeat(100);
         }
         let now = Timestamp::now();
         for i in 0..NOTES {
@@ -651,6 +651,6 @@ fn import_at_its_limits_reads_back_from_the_feed() {
             .await
             .unwrap();
         let sizes: Vec<usize> = changes.iter().map(|c| c.entries.len()).collect();
-        assert_eq!(sizes.iter().max(), Some(&30_000), "{sizes:?}");
+        assert_eq!(sizes.iter().max(), Some(&60_000), "{sizes:?}");
     });
 }
