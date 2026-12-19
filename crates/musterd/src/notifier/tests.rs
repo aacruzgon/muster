@@ -77,6 +77,34 @@ pub(crate) struct Hooked {
     pub(crate) fail_after_full: std::sync::atomic::AtomicBool,
     /// Whether the read in progress is the one after a full page that must fail.
     fail_next: std::sync::atomic::AtomicBool,
+    /// Where the change feed starts, as `Store::feed_start` tells it: a restored database's
+    /// starts when it was restored. `None` leaves it to the store.
+    pub(crate) feed_start: Mutex<Option<Versionstamp>>,
+    /// The tasks whose history the feed carries as an import's (`after.imported`).
+    pub(crate) imported: Mutex<BTreeSet<TaskId>>,
+    /// When set, a build's read of a project's page after its first waits for a permit of
+    /// this, once: the build has read the project's tasks, and a test writes behind it.
+    pub(crate) build_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Whether a build's read is waiting at the gate.
+    pub(crate) build_held: std::sync::atomic::AtomicBool,
+    /// How many of the next reads of tasks' text (`task_texts`) fail, as SurrealDB past its
+    /// deadline would.
+    pub(crate) failing_texts: Mutex<usize>,
+    /// While set, every read of where the feed starts fails.
+    pub(crate) failing_feed_start: std::sync::atomic::AtomicBool,
+    /// While set, every read of the feed fails, as one holding a change set past the SDK's
+    /// reply limit would (the re-audit of #504).
+    pub(crate) failing_feed: std::sync::atomic::AtomicBool,
+    /// When set, the next read of the projects fails, once: a build fails.
+    pub(crate) failing_build: std::sync::atomic::AtomicBool,
+    /// How many of the next reads of the feed fail, as `failing_feed` does.
+    pub(crate) failing_feed_reads: std::sync::atomic::AtomicUsize,
+    /// How many of the next reads of where the feed starts fail.
+    pub(crate) failing_feed_starts: std::sync::atomic::AtomicUsize,
+    /// Every this-many-th read of tasks' text fails, counting from the first read (0: none).
+    pub(crate) failing_text_every: std::sync::atomic::AtomicUsize,
+    /// How many reads of tasks' text it was asked for.
+    pub(crate) text_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -117,7 +145,29 @@ impl Hooked {
             feed_paused: std::sync::atomic::AtomicBool::new(false),
             fail_after_full: std::sync::atomic::AtomicBool::new(false),
             fail_next: std::sync::atomic::AtomicBool::new(false),
+            feed_start: Mutex::new(None),
+            imported: Mutex::new(BTreeSet::new()),
+            build_gate: Mutex::new(None),
+            build_held: std::sync::atomic::AtomicBool::new(false),
+            failing_texts: Mutex::new(0),
+            failing_feed_start: std::sync::atomic::AtomicBool::new(false),
+            failing_feed: std::sync::atomic::AtomicBool::new(false),
+            failing_build: std::sync::atomic::AtomicBool::new(false),
+            failing_feed_reads: std::sync::atomic::AtomicUsize::new(0),
+            failing_feed_starts: std::sync::atomic::AtomicUsize::new(0),
+            failing_text_every: std::sync::atomic::AtomicUsize::new(0),
+            text_reads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Takes one off `left` if it isn't 0: whether it wasn't, so this call fails.
+    fn take_one(left: &std::sync::atomic::AtomicUsize) -> bool {
+        left.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        )
+        .is_ok()
     }
 
     /// How many reads of the feed it answered.
@@ -148,6 +198,50 @@ impl Hooked {
 }
 
 impl Store for Hooked {
+    async fn index_texts(
+        &self,
+        project: &ProjectKey,
+        after: Option<muster_core::TaskNumber>,
+        bytes: NonZeroU64,
+    ) -> StoreResult<Vec<muster_core::TaskText>> {
+        let read = self.inner.index_texts(project, after, bytes).await;
+        let gate = if after.is_some() {
+            self.build_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        if let Some(gate) = gate {
+            self.build_held
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(gate.acquire().await.unwrap());
+        }
+        read
+    }
+    async fn task_texts(&self, ids: &[TaskId]) -> StoreResult<Vec<muster_core::TaskText>> {
+        let failing = {
+            let mut left = self
+                .failing_texts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        let read = self
+            .text_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let every = self
+            .failing_text_every
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if failing || (every > 0 && read.is_multiple_of(every)) {
+            return Err(muster_store::StoreError::Busy);
+        }
+        self.inner.task_texts(ids).await
+    }
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
         let read = self.inner.ready(query, now).await;
         self.after_ready().await;
@@ -352,6 +446,13 @@ impl Store for Hooked {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+        if self.failing_feed.load(std::sync::atomic::Ordering::SeqCst)
+            || Self::take_one(&self.failing_feed_reads)
+        {
+            return Err(muster_store::StoreError::Unavailable(
+                "the change feed can't be read".into(),
+            ));
+        }
         if self.feed_paused.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Vec::new());
         }
@@ -411,7 +512,40 @@ impl Store for Hooked {
             self.fail_next
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        let imported = self
+            .imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut page = page;
+        for entry in page.iter_mut().flat_map(|set| set.entries.iter_mut()) {
+            if entry
+                .task
+                .as_ref()
+                .is_some_and(|t| imported.contains(&t.id))
+            {
+                let after = entry.after.get_or_insert_with(|| serde_json::json!({}));
+                after["imported"] = true.into();
+            }
+        }
         Ok(page)
+    }
+    async fn feed_start(&self) -> StoreResult<Option<Versionstamp>> {
+        if self
+            .failing_feed_start
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || Self::take_one(&self.failing_feed_starts)
+        {
+            return Err(muster_store::StoreError::Busy);
+        }
+        let start = *self
+            .feed_start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match start {
+            Some(start) => Ok(Some(start)),
+            None => self.inner.feed_start().await,
+        }
     }
     async fn deferrals_ended(
         &self,
@@ -424,6 +558,12 @@ impl Store for Hooked {
         self.inner.status().await
     }
     async fn projects(&self) -> StoreResult<Vec<Project>> {
+        if self
+            .failing_build
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(muster_store::StoreError::Busy);
+        }
         self.inner.projects().await
     }
     async fn project(&self, key: &ProjectKey) -> StoreResult<Project> {

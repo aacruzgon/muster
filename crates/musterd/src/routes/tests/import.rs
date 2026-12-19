@@ -35,10 +35,18 @@ async fn imported_tasks_are_searchable_without_waiting_for_the_feed() {
         .unwrap();
     app.send(request(&app, EXPORT)).await.expect(StatusCode::OK);
 
-    let index = tokio::time::timeout(Duration::from_secs(30), search.fresh())
-        .await
-        .expect("the index applies the import in time")
-        .unwrap();
+    // The route asked for a build: searches are answered that the index is building until
+    // the new one serves.
+    let index = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(index) = search.fresh().await {
+                return index;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the index is built with the import in time");
     for (word, task) in [("relay", "uwb-1"), ("filter", "uwb-2"), ("frames", "uwb-1")] {
         let hits = index
             .search(None, &SearchText::new(word).unwrap(), NonZeroU32::MAX)
@@ -61,13 +69,16 @@ async fn import_replays_a_key_and_releases_claims_without_reusing_an_epoch() {
         first.json(),
         json!({"tasks":2,"links":1,"notes":1,"skipped_links":[]})
     );
-    assert_eq!(app.state.search().handed(), [id("uwb-2"), id("uwb-1")]);
+    // The import asks for a build of the search index, and hands over no task.
+    assert_eq!(app.state.search().asked(), (vec![], 1));
     let replay = app.send(req.clone().raw(&format!("{backwards}\n"))).await;
     assert_eq!(replay.bytes, first.bytes);
+    // A replay asks again: it can answer before the first request asked.
+    assert_eq!(app.state.search().asked(), (vec![], 1), "the replay");
     app.send(req.raw(EXPORT))
         .await
         .expect_problem(ExitCode::BadInput);
-    assert_eq!(app.state.search().handed(), []);
+    assert_eq!(app.state.search().asked(), (vec![], 0));
     let task = app.store.task(&id("uwb-1")).await.unwrap();
     assert_eq!(task.status(), muster_core::Status::Open);
     assert!(task.claim().is_none() && task.last_claim().is_none());

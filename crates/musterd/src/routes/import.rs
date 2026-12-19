@@ -7,7 +7,7 @@ use muster_api::{
     ExportLine, Growing, ImportFormat, ImportReport, LinkView, MAX_IMPORT_BYTES, TaskView,
 };
 use muster_core::{Blocked, ClaimEpoch, Link, Note, Project, Status, Task, TaskRecord};
-use muster_store::{ImportFile, Imported, Store, Written};
+use muster_store::{ImportFile, Imported, Store};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -46,10 +46,9 @@ pub(super) async fn import<S: Store + 'static>(
         skipped_links: result.skipped_links.iter().map(LinkView::from).collect(),
     });
     let written = state.store().import(&ctx, &file, &respond).await?;
-    if matches!(&written, Written::Fresh(_)) {
-        let ids = file.tasks.into_iter().map(|(_, task)| task.id).collect();
-        state.search().changed_many(ids);
-    }
+    // The search index is built again, so it reads the import's new projects as one: on a
+    // replay too, which can answer before the first request asked (docs/search-index.md).
+    state.search().rebuild();
     Ok(reply(written, &respond))
 }
 
