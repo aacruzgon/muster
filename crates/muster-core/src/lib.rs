@@ -13,6 +13,7 @@ mod machine;
 mod note;
 mod notice;
 mod notify;
+mod procedure;
 mod project;
 mod readiness;
 mod remote;
@@ -54,6 +55,7 @@ pub use notify::{
     lease_source, lease_warning_due, ready_notices, revision_source, snapshot_blocked_on,
     snapshot_holder, subscribers, summary,
 };
+pub use procedure::*;
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
 pub use remote::{RemoteError, RepoRemote};

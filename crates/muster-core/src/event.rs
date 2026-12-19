@@ -42,11 +42,31 @@ pub enum EventVerb {
     Unlinked,
     /// A note was added.
     NoteAdded,
+    /// A procedure started.
+    ProcedureStarted,
+    /// Step evidence was recorded without moving the run.
+    StepReported,
+    /// A step passed.
+    StepPassed,
+    /// A step failed.
+    StepFailed,
+    /// A step was reset or retried.
+    StepReset,
+    /// An out-of-order fact breached a gate.
+    StepBreached,
+    /// A run was detached.
+    ProcedureDetached,
+    /// A run was abandoned.
+    ProcedureEnded,
+    /// A decision was raised.
+    DecisionRaised,
+    /// A decision was answered.
+    DecisionAnswered,
 }
 
 impl EventVerb {
     /// Every verb, in the order the enum declares them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 24] = [
         Self::Created,
         Self::Edited,
         Self::Claimed,
@@ -61,6 +81,16 @@ impl EventVerb {
         Self::Linked,
         Self::Unlinked,
         Self::NoteAdded,
+        Self::ProcedureStarted,
+        Self::StepReported,
+        Self::StepPassed,
+        Self::StepFailed,
+        Self::StepReset,
+        Self::StepBreached,
+        Self::ProcedureDetached,
+        Self::ProcedureEnded,
+        Self::DecisionRaised,
+        Self::DecisionAnswered,
     ];
 
     /// The verb as the wire and the schema spell it: its serde name.
@@ -81,6 +111,16 @@ impl EventVerb {
             Self::Linked => "linked",
             Self::Unlinked => "unlinked",
             Self::NoteAdded => "note_added",
+            Self::ProcedureStarted => "procedure_started",
+            Self::StepReported => "step_reported",
+            Self::StepPassed => "step_passed",
+            Self::StepFailed => "step_failed",
+            Self::StepReset => "step_reset",
+            Self::StepBreached => "step_breached",
+            Self::ProcedureDetached => "procedure_detached",
+            Self::ProcedureEnded => "procedure_ended",
+            Self::DecisionRaised => "decision_raised",
+            Self::DecisionAnswered => "decision_answered",
         }
     }
 
@@ -90,20 +130,18 @@ impl EventVerb {
     /// guard and `muster-store`'s selection list the same verbs.
     #[must_use]
     pub const fn records_status(self) -> bool {
-        match self {
+        matches!(
+            self,
             Self::Created
-            | Self::Claimed
-            | Self::Revived
-            | Self::Released
-            | Self::Expired
-            | Self::Closed
-            | Self::Blocked
-            | Self::Unblocked
-            | Self::Reopened => true,
-            Self::Edited | Self::Deferred | Self::Linked | Self::Unlinked | Self::NoteAdded => {
-                false
-            }
-        }
+                | Self::Claimed
+                | Self::Revived
+                | Self::Released
+                | Self::Expired
+                | Self::Closed
+                | Self::Blocked
+                | Self::Unblocked
+                | Self::Reopened
+        )
     }
 }
 
