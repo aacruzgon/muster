@@ -1,0 +1,642 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mw" viewBox="0 0 2496 3800" width="2496" height="3800" role="img" aria-label="12 Agents: every orchestrator and each project's agents">
+<title>12 Agents: every orchestrator and each project's agents</title>
+<style>
+.mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+@media (prefers-color-scheme: dark){.mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}}
+[data-theme=light] .mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+[data-theme=dark] .mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}
+.mw text{white-space:pre}
+.mw .m{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:23px}
+.mw .s{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+.mw .b{font-weight:650}
+.mw .i{font-style:italic}
+.mw .fg{fill:var(--fg)}.mw .fg2{fill:var(--fg2)}.mw .fg3{fill:var(--fg3)}
+.mw .you{fill:var(--you)}.mw .alarm{fill:var(--alarm)}.mw .warn{fill:var(--warn)}.mw .agent{fill:var(--agent)}
+.mw .ann{fill:var(--ann)}.mw .wh{fill:var(--white)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg2)"/></marker><marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker><marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--agent)"/></marker><marker id="arry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--you)"/></marker></defs>
+<rect x="0" y="0" width="2496" height="3800" fill="var(--bg)"/>
+<text x="48.0" y="70.0" class="s fg3" text-anchor="start" style="font-size:30px;font-weight:600;letter-spacing:2px">MUSTER UI · WIREFRAME 12</text>
+<text x="48.0" y="118.0" class="s fg" text-anchor="start" style="font-size:44px;font-weight:700">Agents: every orchestrator and each project's agents</text>
+<text x="48.0" y="154.0" class="s fg2" text-anchor="start" style="font-size:26px">Two orchestrators on two machines share one musterd: mac:orchestrator runs app, build-box:orchestrator runs ops and web. Design, not built.</text>
+<text x="2448.0" y="158.0" class="s fg3" text-anchor="end" style="font-size:20px">Rex pane · 2400×1600 px · 171×57 cells of 14×28 px</text>
+<rect x="47" y="169" width="2402" height="1602" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="2400" height="1600" viewBox="0 0 2400 1600" overflow="hidden">
+<rect x="0.0" y="0.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<text x="14.0" y="20.0" class="m fg b" text-anchor="start">muster</text>
+<text x="126.0" y="20.0" class="m fg2" text-anchor="start">all projects</text>
+<text x="336.0" y="20.0" class="m fg2" text-anchor="start">1 Overview</text>
+<text x="518.0" y="20.0" class="m fg2" text-anchor="start">2 Graph</text>
+<rect x="644.0" y="0.0" width="140.0" height="28.0" rx="0" fill="var(--pane)"/>
+<line x1="644.0" y1="26.0" x2="784.0" y2="26.0" stroke="var(--fg)" stroke-width="3" stroke-linecap="butt"/>
+<text x="658.0" y="20.0" class="m fg b" text-anchor="start">3 Agents</text>
+<text x="812.0" y="20.0" class="m fg2" text-anchor="start">4 Inbox</text>
+<text x="952.0" y="20.0" class="m fg2" text-anchor="start">5 Health</text>
+<text x="1106.0" y="20.0" class="m fg2" text-anchor="start">6 Debrief</text>
+<text x="2100.0" y="20.0" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
+<circle cx="2079.0" cy="14.0" r="4.095" fill="var(--fg2)"/>
+<rect x="14.0" y="45.0" width="196.0" height="22.0" rx="5" fill="var(--you)"/>
+<polygon points="26.6,48.7 33.9,56.0 26.6,63.3 19.3,56.0" fill="var(--white)"/>
+<text x="33.6" y="62.0" class="m wh b" text-anchor="start"> 1 need you </text>
+<text x="280.0" y="62.0" class="m fg" text-anchor="start">8 working</text>
+<text x="406.0" y="62.0" class="m fg2" text-anchor="start">   idle </text>
+<text x="518.0" y="62.0" class="m fg" text-anchor="start">2</text>
+<text x="532.0" y="62.0" class="m fg2" text-anchor="start">   ready </text>
+<text x="658.0" y="62.0" class="m fg" text-anchor="start">9</text>
+<text x="672.0" y="62.0" class="m fg2" text-anchor="start">   blocked </text>
+<text x="826.0" y="62.0" class="m fg" text-anchor="start">1</text>
+<text x="840.0" y="62.0" class="m you" text-anchor="start"> (1 on you)</text>
+<text x="994.0" y="62.0" class="m fg2" text-anchor="start">   health </text>
+<text x="1134.0" y="62.0" class="m fg" text-anchor="start">ok</text>
+<text x="1624.0" y="62.0" class="m fg2" text-anchor="start">1st responder </text>
+<text x="1820.0" y="62.0" class="m agent" text-anchor="start">build-box:orchestrator</text>
+<text x="2128.0" y="62.0" class="m fg2" text-anchor="start"> for ops</text>
+<text x="2240.0" y="62.0" class="m fg3" text-anchor="start">  +1</text>
+<circle cx="1588.0" cy="56.0" r="17" fill="var(--ann)"/>
+<text x="1588.0" y="63.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>
+<line x1="826.0" y1="98.0" x2="826.0" y2="1554.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="118.0" class="m fg2 b" text-anchor="start">ORCHESTRATORS</text>
+<text x="210.0" y="118.0" class="m fg3" text-anchor="start">2 · first responder per project</text>
+<line x1="672.0" y1="112.0" x2="760.0" y2="112.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="764.0" cy="112.0" r="17" fill="var(--ann)"/>
+<text x="764.0" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
+<rect x="8.0" y="138.0" width="790.0" height="178.0" rx="6" fill="var(--agent-bg)"/>
+<circle cx="21.0" cy="160.0" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M21.0,153.5 A6.5,6.5 0 0 1 21.0,166.5 Z" fill="var(--agent)" stroke="none"/>
+<text x="42.0" y="166.0" class="m agent b" text-anchor="start">mac:orchestrator</text>
+<text x="784.0" y="166.0" class="m agent" text-anchor="end">active 1m ago</text>
+<text x="42.0" y="194.0" class="m fg2" text-anchor="start">claude · opus 5.5</text>
+<text x="280.0" y="194.0" class="m fg3" text-anchor="start"> · machine </text>
+<text x="434.0" y="194.0" class="m fg2" text-anchor="start">mac</text>
+<text x="476.0" y="194.0" class="m fg3" text-anchor="start"> · no launcher</text>
+<text x="42.0" y="226.0" class="m fg3" text-anchor="start">first responder  </text>
+<rect x="280.0" y="208.0" width="70.0" height="24.0" rx="12" fill="var(--pane)" stroke="var(--agent)" stroke-width="1.5"/>
+<text x="294.0" y="226.0" class="m fg b" text-anchor="start">app</text>
+<rect x="364.0" y="208.0" width="126.0" height="24.0" rx="12" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="378.0" y="226.0" class="m fg3" text-anchor="start">web 2nd</text>
+<text x="42.0" y="258.0" class="m fg3" text-anchor="start">workers          </text>
+<text x="280.0" y="258.0" class="m fg2" text-anchor="start">3 holding · 1 idle · 2 finished</text>
+<text x="42.0" y="286.0" class="m fg3" text-anchor="start">because          </text>
+<text x="280.0" y="286.0" class="m fg2" text-anchor="start">subscribed to app and web</text>
+<text x="42.0" y="310.0" class="m fg3" text-anchor="start"></text>
+<rect x="8.0" y="336.0" width="790.0" height="178.0" rx="6" fill="var(--agent-bg)"/>
+<circle cx="21.0" cy="358.0" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M21.0,351.5 A6.5,6.5 0 0 1 21.0,364.5 Z" fill="var(--agent)" stroke="none"/>
+<text x="42.0" y="364.0" class="m agent b" text-anchor="start">build-box:orchestrator</text>
+<text x="784.0" y="364.0" class="m agent" text-anchor="end">active 3m ago</text>
+<text x="42.0" y="392.0" class="m fg2" text-anchor="start">claude · opus 5.5</text>
+<text x="280.0" y="392.0" class="m fg3" text-anchor="start"> · machine </text>
+<text x="434.0" y="392.0" class="m fg2" text-anchor="start">build-box</text>
+<text x="560.0" y="392.0" class="m fg3" text-anchor="start"> · no launcher</text>
+<text x="42.0" y="424.0" class="m fg3" text-anchor="start">first responder  </text>
+<rect x="280.0" y="406.0" width="70.0" height="24.0" rx="12" fill="var(--pane)" stroke="var(--agent)" stroke-width="1.5"/>
+<text x="294.0" y="424.0" class="m fg b" text-anchor="start">ops</text>
+<rect x="364.0" y="406.0" width="70.0" height="24.0" rx="12" fill="var(--pane)" stroke="var(--agent)" stroke-width="1.5"/>
+<text x="378.0" y="424.0" class="m fg b" text-anchor="start">web</text>
+<text x="42.0" y="456.0" class="m fg3" text-anchor="start">workers          </text>
+<text x="280.0" y="456.0" class="m fg2" text-anchor="start">5 holding · 1 idle · 1 finished</text>
+<text x="42.0" y="484.0" class="m fg3" text-anchor="start">because          </text>
+<text x="280.0" y="484.0" class="m fg2" text-anchor="start">subscribed to ops and web</text>
+<text x="42.0" y="508.0" class="m fg3" text-anchor="start"></text>
+<path d="M14.5,560.0 L18.8,564.6 L27.5,554.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="566.0" class="m fg2" text-anchor="start">every project with active work has a live one</text>
+<text x="42.0" y="594.0" class="m fg3" text-anchor="start">+ 3 other sessions: quiet, 1st only of paused  e</text>
+<text x="14.0" y="656.0" class="m fg2 b" text-anchor="start">PEOPLE AND VIEWS</text>
+<text x="252.0" y="656.0" class="m fg3" text-anchor="start">4 · never a responder</text>
+<line x1="574.0" y1="650.0" x2="760.0" y2="650.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="764.0" cy="650.0" r="17" fill="var(--ann)"/>
+<text x="764.0" y="657.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>
+<text x="14.0" y="698.0" class="m fg" text-anchor="start">mac:human</text>
+<text x="336.0" y="698.0" class="m fg2" text-anchor="start">person</text>
+<text x="784.0" y="698.0" class="m fg3" text-anchor="end">acted 38m ago</text>
+<text x="14.0" y="726.0" class="m fg" text-anchor="start">mac:muster-ui</text>
+<text x="336.0" y="726.0" class="m fg2" text-anchor="start">view</text>
+<text x="784.0" y="726.0" class="m fg3" text-anchor="end">reads every 10 s</text>
+<text x="14.0" y="754.0" class="m fg" text-anchor="start">mac:muster-host</text>
+<text x="336.0" y="754.0" class="m fg2" text-anchor="start">reporter</text>
+<text x="784.0" y="754.0" class="m fg3" text-anchor="end">sampled 1m ago</text>
+<text x="14.0" y="782.0" class="m fg" text-anchor="start">build-box:muster-host</text>
+<text x="336.0" y="782.0" class="m fg2" text-anchor="start">reporter</text>
+<text x="784.0" y="782.0" class="m fg3" text-anchor="end">sampled 1m ago</text>
+<text x="14.0" y="852.0" class="m fg2 b" text-anchor="start">NOT TIED TO A PROJECT</text>
+<text x="322.0" y="852.0" class="m fg3" text-anchor="start">1</text>
+<line x1="364.0" y1="846.0" x2="760.0" y2="846.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="764.0" cy="846.0" r="17" fill="var(--ann)"/>
+<text x="764.0" y="853.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">3</text>
+<circle cx="21.0" cy="888.0" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<text x="42.0" y="894.0" class="m fg" text-anchor="start">mac:scratch-1</text>
+<text x="224.0" y="894.0" class="m fg3" text-anchor="start">   other · no launcher · seen 22m</text>
+<text x="42.0" y="922.0" class="m fg3" text-anchor="start">no subscription, no claim yet: listed, never 1st</text>
+<text x="14.0" y="984.0" class="m fg2 b" text-anchor="start">MACHINES × PROJECTS</text>
+<text x="294.0" y="984.0" class="m fg3" text-anchor="start">agents</text>
+<line x1="406.0" y1="978.0" x2="760.0" y2="978.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="764.0" cy="978.0" r="17" fill="var(--ann)"/>
+<text x="764.0" y="985.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">4</text>
+<text x="280.0" y="1022.0" class="m fg3" text-anchor="start">app</text>
+<text x="420.0" y="1022.0" class="m fg3" text-anchor="start">ops</text>
+<text x="560.0" y="1022.0" class="m fg3" text-anchor="start">web</text>
+<text x="14.0" y="1052.0" class="m fg2" text-anchor="start">mac</text>
+<text x="280.0" y="1052.0" class="m fg" text-anchor="start">■■■□</text>
+<text x="420.0" y="1052.0" class="m fg3" text-anchor="start">·</text>
+<text x="560.0" y="1052.0" class="m fg" text-anchor="start">■</text>
+<text x="14.0" y="1080.0" class="m fg2" text-anchor="start">build-box</text>
+<text x="280.0" y="1080.0" class="m fg3" text-anchor="start">·</text>
+<text x="420.0" y="1080.0" class="m fg" text-anchor="start">■■■</text>
+<text x="560.0" y="1080.0" class="m fg" text-anchor="start">■□</text>
+<text x="14.0" y="1114.0" class="m fg3" text-anchor="start">■ holding  □ idle  · none</text>
+<text x="14.0" y="1168.0" class="m fg2 b" text-anchor="start">HOW MUSTER KNOWS</text>
+<text x="252.0" y="1168.0" class="m fg3" text-anchor="start">design, not built</text>
+<line x1="518.0" y1="1162.0" x2="760.0" y2="1162.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="764.0" cy="1162.0" r="17" fill="var(--ann)"/>
+<text x="764.0" y="1169.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">5</text>
+<text x="14.0" y="1210.0" class="m fg2" text-anchor="start">orchestrator</text>
+<text x="252.0" y="1210.0" class="m fg3" text-anchor="start">no launcher, not a person, a view or a</text>
+<text x="252.0" y="1238.0" class="m fg3" text-anchor="start">reporter; subscribed to a task notice</text>
+<text x="14.0" y="1266.0" class="m fg2" text-anchor="start">current</text>
+<text x="252.0" y="1266.0" class="m fg3" text-anchor="start">seen ≤ 10 m, or 1st of active work</text>
+<text x="14.0" y="1294.0" class="m fg2" text-anchor="start">its projects</text>
+<text x="252.0" y="1294.0" class="m fg3" text-anchor="start">subscriptions; a worker's: its claim</text>
+<text x="252.0" y="1322.0" class="m fg3" text-anchor="start">or its newest task by updated_at</text>
+<text x="14.0" y="1350.0" class="m fg2" text-anchor="start">1st</text>
+<text x="252.0" y="1350.0" class="m fg3" text-anchor="start">live first, then by name, then the</text>
+<text x="252.0" y="1378.0" class="m fg3" text-anchor="start">longest running (first seen), then id</text>
+<text x="14.0" y="1406.0" class="m fg2" text-anchor="start">idle</text>
+<text x="252.0" y="1406.0" class="m fg3" text-anchor="start">a worker with no claim, seen ≤ 10 m</text>
+<text x="14.0" y="1434.0" class="m fg2" text-anchor="start">finished</text>
+<text x="252.0" y="1434.0" class="m fg3" text-anchor="start">no claim, seen 10 m to 7 d ago, folded</text>
+<text x="14.0" y="1462.0" class="m fg2" text-anchor="start">retired</text>
+<text x="252.0" y="1462.0" class="m fg3" text-anchor="start">unseen 30 days: not on this tab</text>
+<text x="14.0" y="1490.0" class="m fg2" text-anchor="start">paused</text>
+<text x="252.0" y="1490.0" class="m fg3" text-anchor="start">no worker's claim, its 1st quiet</text>
+<text x="840.0" y="118.0" class="m fg2 b" text-anchor="start">PROJECTS</text>
+<text x="966.0" y="118.0" class="m fg3" text-anchor="start">3 · grouped by project (g: by machine, by orchestrator)</text>
+<line x1="1764.0" y1="112.0" x2="2346.0" y2="112.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="2334.0" cy="112.0" r="17" fill="var(--ann)"/>
+<text x="2334.0" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">6</text>
+<text x="868.0" y="156.0" class="m fg3" text-anchor="start">agent</text>
+<text x="1218.0" y="156.0" class="m fg3" text-anchor="start">kind · model</text>
+<text x="1512.0" y="156.0" class="m fg3" text-anchor="start">launcher</text>
+<text x="1680.0" y="156.0" class="m fg3" text-anchor="start">claim</text>
+<text x="2240.0" y="156.0" class="m fg3" text-anchor="start">lease</text>
+<text x="840.0" y="214.0" class="m fg b" text-anchor="start">APP</text>
+<text x="910.0" y="214.0" class="m fg3" text-anchor="start">1st </text>
+<text x="966.0" y="214.0" class="m agent" text-anchor="start">mac:orchestrator</text>
+<text x="1190.0" y="214.0" class="m agent" text-anchor="start">  active 1m</text>
+<text x="2380.0" y="214.0" class="m fg3" text-anchor="end">3 holding · 1 idle · 2 finished · ready 4</text>
+<line x1="840.0" y1="228.0" x2="2380.0" y2="228.0" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="838.0" cy="174.0" r="17" fill="var(--ann)"/>
+<text x="838.0" y="181.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">7</text>
+<circle cx="847.0" cy="256.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,249.5 A6.5,6.5 0 0 1 847.0,262.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="262.0" class="m fg b" text-anchor="start">mac:app-login</text>
+<text x="1218.0" y="262.0" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<text x="1512.0" y="262.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="262.0" class="m fg" text-anchor="start">app-41</text>
+<text x="1792.0" y="262.0" class="m fg2" text-anchor="start">Login rate limits</text>
+<text x="2324.0" y="262.0" class="m fg2" text-anchor="end">11m</text>
+<circle cx="2362.0" cy="256.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,245.0 A11,11 0 1 1 2351.1,257.4" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="290.0" class="m fg3" text-anchor="start">4m </text>
+<text x="910.0" y="290.0" class="m fg2" text-anchor="start">progress </text>
+<text x="1036.0" y="290.0" class="m fg2" text-anchor="start">limiter wired per account; 12/12 tests pass</text>
+<circle cx="847.0" cy="332.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,325.5 A6.5,6.5 0 0 1 847.0,338.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="338.0" class="m fg b" text-anchor="start">mac:app-csv</text>
+<text x="1218.0" y="338.0" class="m fg3" text-anchor="start">codex · gpt-5.6</text>
+<text x="1512.0" y="338.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="338.0" class="m fg" text-anchor="start">app-44</text>
+<text x="1792.0" y="338.0" class="m fg2" text-anchor="start">CSV export of invoices</text>
+<text x="2324.0" y="338.0" class="m fg2" text-anchor="end">9m</text>
+<circle cx="2362.0" cy="332.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,321.0 A11,11 0 1 1 2355.5,340.9" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="366.0" class="m fg3" text-anchor="start">7m </text>
+<text x="910.0" y="366.0" class="m fg2" text-anchor="start">progress </text>
+<text x="1036.0" y="366.0" class="m fg2" text-anchor="start">streaming writer; 3 of 5 steps</text>
+<circle cx="847.0" cy="408.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,401.5 A6.5,6.5 0 0 1 847.0,414.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="414.0" class="m fg b" text-anchor="start">mac:pr212-audit</text>
+<text x="1218.0" y="414.0" class="m fg3" text-anchor="start">claude · opus 5.5</text>
+<text x="1512.0" y="414.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="414.0" class="m fg" text-anchor="start">app-47</text>
+<text x="1792.0" y="414.0" class="m fg2" text-anchor="start">Audit PR #212: login limits</text>
+<text x="2324.0" y="414.0" class="m fg2" text-anchor="end">13m</text>
+<circle cx="2362.0" cy="408.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,397.0 A11,11 0 1 1 2354.0,400.5" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="442.0" class="m fg3" text-anchor="start">2m </text>
+<text x="910.0" y="442.0" class="m fg2" text-anchor="start">finding </text>
+<text x="1022.0" y="442.0" class="m fg2" text-anchor="start">limiter keyed by IP only; must-fix</text>
+<circle cx="847.0" cy="484.0" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<text x="868.0" y="490.0" class="m fg2" text-anchor="start">mac:app-onboard</text>
+<text x="1218.0" y="490.0" class="m fg3" text-anchor="start">agy · gemini 3 pro</text>
+<text x="1512.0" y="490.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="2380.0" y="490.0" class="m fg3" text-anchor="end">idle 4m</text>
+<text x="868.0" y="518.0" class="m fg3" text-anchor="start"> </text>
+<text x="882.0" y="518.0" class="m fg3" text-anchor="start">no claim · last held app-38, closed done 17:31</text>
+<text x="868.0" y="552.0" class="m fg3" text-anchor="start">+ 2 finished · mac:app-search, mac:app-i18n · last seen Dec 12    e</text>
+<text x="840.0" y="640.0" class="m fg b" text-anchor="start">OPS</text>
+<text x="910.0" y="640.0" class="m fg3" text-anchor="start">1st </text>
+<text x="966.0" y="640.0" class="m agent" text-anchor="start">build-box:orchestrator</text>
+<text x="1274.0" y="640.0" class="m agent" text-anchor="start">  active 3m</text>
+<polygon points="1458.0,627.0 1465.0,634.0 1458.0,641.0 1451.0,634.0" fill="var(--you)"/>
+<text x="1474.0" y="640.0" class="m you" text-anchor="start">1 on you: ops-15</text>
+<text x="2380.0" y="640.0" class="m fg3" text-anchor="end">3 holding · ready 2</text>
+<line x1="840.0" y1="654.0" x2="2380.0" y2="654.0" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="682.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,675.5 A6.5,6.5 0 0 1 847.0,688.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="688.0" class="m fg b" text-anchor="start">build-box:ops-backup</text>
+<text x="1218.0" y="688.0" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<text x="1512.0" y="688.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="688.0" class="m fg" text-anchor="start">ops-17</text>
+<text x="1792.0" y="688.0" class="m fg2" text-anchor="start">Rotate nightly backups</text>
+<text x="2324.0" y="688.0" class="m fg2" text-anchor="end">12m</text>
+<circle cx="2362.0" cy="682.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,671.0 A11,11 0 1 1 2351.5,678.6" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="716.0" class="m fg3" text-anchor="start">6m </text>
+<text x="910.0" y="716.0" class="m fg2" text-anchor="start">progress </text>
+<text x="1036.0" y="716.0" class="m fg2" text-anchor="start">keep 14 dailies and 8 weeklies; dry run ok</text>
+<rect x="834.0" y="742.0" width="2.0" height="62.0" rx="1" fill="var(--line2)"/>
+<circle cx="847.0" cy="758.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,751.5 A6.5,6.5 0 0 1 847.0,764.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="764.0" class="m fg b" text-anchor="start">build-box:ops-tls</text>
+<text x="1218.0" y="764.0" class="m fg3" text-anchor="start">codex · gpt-5.6</text>
+<text x="1512.0" y="764.0" class="m fg3" text-anchor="start">muster-run</text>
+<text x="1680.0" y="764.0" class="m fg" text-anchor="start">ops-19</text>
+<text x="1792.0" y="764.0" class="m fg2" text-anchor="start">Renew TLS certificates</text>
+<text x="2380.0" y="764.0" class="m fg2" text-anchor="end">waiting · PR #88</text>
+<text x="868.0" y="792.0" class="m fg3" text-anchor="start">21m </text>
+<text x="924.0" y="792.0" class="m fg2" text-anchor="start">report </text>
+<text x="1022.0" y="792.0" class="m fg2" text-anchor="start">PR #88 opened; CI green; awaiting a reply</text>
+<rect x="834.0" y="818.0" width="5.0" height="62.0" rx="2" fill="var(--warn)"/>
+<circle cx="847.0" cy="834.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,827.5 A6.5,6.5 0 0 1 847.0,840.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="840.0" class="m fg b" text-anchor="start">build-box:ops-alerts</text>
+<text x="1218.0" y="840.0" class="m fg3" text-anchor="start">agy · gemini 3 pro</text>
+<text x="1512.0" y="840.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="840.0" class="m fg" text-anchor="start">ops-21</text>
+<text x="1792.0" y="840.0" class="m fg2" text-anchor="start">Disk alerts to the pager</text>
+<text x="2324.0" y="840.0" class="m warn" text-anchor="end">quiet 34m</text>
+<circle cx="2362.0" cy="834.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,823.0 A11,11 0 0 1 2364.1,844.8" fill="none" stroke="var(--warn)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="868.0" class="m fg3" text-anchor="start">34m </text>
+<text x="924.0" y="868.0" class="m fg2" text-anchor="start">progress </text>
+<text x="1050.0" y="868.0" class="m fg2" text-anchor="start">thresholds drafted; asked which rota (ops-15)</text>
+<text x="840.0" y="964.0" class="m fg b" text-anchor="start">WEB</text>
+<text x="910.0" y="964.0" class="m fg3" text-anchor="start">1st </text>
+<text x="966.0" y="964.0" class="m agent" text-anchor="start">build-box:orchestrator</text>
+<text x="1274.0" y="964.0" class="m agent" text-anchor="start">  active 3m</text>
+<text x="1428.0" y="964.0" class="m fg3" text-anchor="start">  +1 watching</text>
+<text x="2380.0" y="964.0" class="m fg3" text-anchor="end">2 holding · 1 idle · 1 finished · ready 1</text>
+<line x1="840.0" y1="978.0" x2="2380.0" y2="978.0" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="1006.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,999.5 A6.5,6.5 0 0 1 847.0,1012.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="1012.0" class="m fg b" text-anchor="start">build-box:web-theme</text>
+<text x="1218.0" y="1012.0" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<text x="1512.0" y="1012.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="1012.0" class="m fg" text-anchor="start">web-9</text>
+<text x="1792.0" y="1012.0" class="m fg2" text-anchor="start">Dark mode toggle</text>
+<text x="2324.0" y="1012.0" class="m fg2" text-anchor="end">14m</text>
+<circle cx="2362.0" cy="1006.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,995.0 A11,11 0 1 1 2357.3,996.0" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="1040.0" class="m fg3" text-anchor="start">3m </text>
+<text x="910.0" y="1040.0" class="m fg2" text-anchor="start">progress </text>
+<text x="1036.0" y="1040.0" class="m fg2" text-anchor="start">colours moved to CSS variables; both themes pass</text>
+<circle cx="847.0" cy="1082.0" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M847.0,1075.5 A6.5,6.5 0 0 1 847.0,1088.5 Z" fill="var(--fg)" stroke="none"/>
+<text x="868.0" y="1088.0" class="m fg b" text-anchor="start">mac:web-forms</text>
+<text x="1218.0" y="1088.0" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<text x="1512.0" y="1088.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="1680.0" y="1088.0" class="m fg" text-anchor="start">web-12</text>
+<text x="1792.0" y="1088.0" class="m fg2" text-anchor="start">Form validation messages</text>
+<text x="2324.0" y="1088.0" class="m fg2" text-anchor="end">6m</text>
+<circle cx="2362.0" cy="1082.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M2362.0,1071.0 A11,11 0 0 1 2368.5,1090.9" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="1116.0" class="m fg3" text-anchor="start">1m </text>
+<text x="910.0" y="1116.0" class="m fg2" text-anchor="start">progress </text>
+<text x="1036.0" y="1116.0" class="m fg2" text-anchor="start">9 of 14 fields; aria-live next</text>
+<circle cx="847.0" cy="1158.0" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<text x="868.0" y="1164.0" class="m fg2" text-anchor="start">build-box:web-perf</text>
+<text x="1218.0" y="1164.0" class="m fg3" text-anchor="start">codex · gpt-5.6</text>
+<text x="1512.0" y="1164.0" class="m fg3" text-anchor="start">rex-agent</text>
+<text x="2380.0" y="1164.0" class="m fg3" text-anchor="end">idle 7m</text>
+<text x="868.0" y="1192.0" class="m fg3" text-anchor="start"> </text>
+<text x="882.0" y="1192.0" class="m fg3" text-anchor="start">no claim · last held web-7, released 17:35</text>
+<text x="868.0" y="1226.0" class="m fg3" text-anchor="start">+ 1 finished · build-box:web-seo · last seen Dec 13    e</text>
+<circle cx="1680.0" cy="1170.0" r="17" fill="var(--ann)"/>
+<text x="1680.0" y="1177.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">9</text>
+<text x="840.0" y="1276.0" class="m fg3" text-anchor="start">paused  uwb · 2 ready · no worker's claim · its 1st mac:alancruz-ad quiet since Dec 9    e</text>
+<text x="840.0" y="1322.0" class="m fg3" text-anchor="start">idle workers 2 · ready queue 9 · workers on mac 5, on build-box 5 · an orchestrator may answer for several</text>
+<rect x="0.0" y="1568.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<rect x="14.0" y="1571.0" width="70.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28.0" y="1588.0" class="m fg" text-anchor="start">j k</text>
+<text x="98.0" y="1588.0" class="m fg2" text-anchor="start">move</text>
+<rect x="182.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="196.0" y="1588.0" class="m fg" text-anchor="start">⏎</text>
+<text x="238.0" y="1588.0" class="m fg2" text-anchor="start">open</text>
+<rect x="322.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="336.0" y="1588.0" class="m fg" text-anchor="start">g</text>
+<text x="378.0" y="1588.0" class="m fg2" text-anchor="start">group</text>
+<rect x="476.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="490.0" y="1588.0" class="m fg" text-anchor="start">e</text>
+<text x="532.0" y="1588.0" class="m fg2" text-anchor="start">expand folds</text>
+<rect x="728.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="742.0" y="1588.0" class="m fg" text-anchor="start">/</text>
+<text x="784.0" y="1588.0" class="m fg2" text-anchor="start">filter</text>
+<rect x="896.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="910.0" y="1588.0" class="m fg" text-anchor="start">t</text>
+<text x="952.0" y="1588.0" class="m fg2" text-anchor="start">text form</text>
+<rect x="1106.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1120.0" y="1588.0" class="m fg" text-anchor="start">y</text>
+<text x="1162.0" y="1588.0" class="m fg2" text-anchor="start">copy address</text>
+<text x="2030.0" y="1588.0" class="m fg3" text-anchor="start">at</text>
+<text x="2072.0" y="1588.0" class="m agent" text-anchor="start">@agents</text>
+</svg>
+<text x="48.0" y="1844.0" class="s fg3" text-anchor="start" style="font-size:22px">The narrow text form at 54 columns: @agents --text</text>
+<rect x="47" y="1859" width="762" height="886" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="1860" width="760" height="884" viewBox="0 0 760 884" overflow="hidden">
+<rect x="0.0" y="0.0" width="760.0" height="28.0" rx="0" fill="var(--panel)"/>
+<text x="14.0" y="20.0" class="m fg b" text-anchor="start">muster</text>
+<rect x="126.0" y="4.0" width="172.0" height="21.0" rx="5" fill="var(--you)"/>
+<text x="132.0" y="20.0" class="m wh b" text-anchor="start">◆1 need you</text>
+<text x="746.0" y="20.0" class="m fg2" text-anchor="end">● live 17:42</text>
+<text x="14.0" y="48.0" class="m fg2" text-anchor="start">8 working · idle 2 · ready 9 · health ok</text>
+<circle cx="730.0" cy="42.0" r="17" fill="var(--ann)"/>
+<text x="730.0" y="49.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">10</text>
+<text x="14.0" y="92.8" class="m fg2 b" text-anchor="start">ORCHESTRATORS</text>
+<text x="210.0" y="92.8" class="m fg3" text-anchor="start">2</text>
+<circle cx="21.0" cy="114.8" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M21.0,108.3 A6.5,6.5 0 0 1 21.0,121.3 Z" fill="var(--agent)" stroke="none"/>
+<text x="42.0" y="120.8" class="m agent" text-anchor="start">orchestrator</text>
+<text x="238.0" y="120.8" class="m fg3" text-anchor="start">mac</text>
+<text x="392.0" y="120.8" class="m fg" text-anchor="start">app</text>
+<text x="448.0" y="120.8" class="m fg3" text-anchor="start">web 2nd</text>
+<text x="746.0" y="120.8" class="m agent" text-anchor="end">1m</text>
+<circle cx="21.0" cy="142.8" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M21.0,136.3 A6.5,6.5 0 0 1 21.0,149.3 Z" fill="var(--agent)" stroke="none"/>
+<text x="42.0" y="148.8" class="m agent" text-anchor="start">orchestrator</text>
+<text x="238.0" y="148.8" class="m fg3" text-anchor="start">build-box</text>
+<text x="392.0" y="148.8" class="m fg" text-anchor="start">ops web</text>
+<text x="746.0" y="148.8" class="m agent" text-anchor="end">3m</text>
+<text x="14.0" y="193.6" class="m fg b" text-anchor="start">APP</text>
+<text x="56.0" y="193.6" class="m fg3" text-anchor="start">  1st </text>
+<text x="140.0" y="193.6" class="m agent" text-anchor="start">orchestrator</text>
+<text x="308.0" y="193.6" class="m fg3" text-anchor="start"> mac · 3 holding</text>
+<circle cx="21.0" cy="215.6" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,209.1 A6.5,6.5 0 0 1 21.0,222.1 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="221.6" class="m fg" text-anchor="start">app-login</text>
+<text x="224.0" y="221.6" class="m fg3" text-anchor="start">mac</text>
+<text x="378.0" y="221.6" class="m fg3" text-anchor="start">claude</text>
+<text x="476.0" y="221.6" class="m fg" text-anchor="start">app-41</text>
+<text x="746.0" y="221.6" class="m fg2" text-anchor="end">11m</text>
+<circle cx="21.0" cy="243.6" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,237.1 A6.5,6.5 0 0 1 21.0,250.1 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="249.6" class="m fg" text-anchor="start">app-csv</text>
+<text x="224.0" y="249.6" class="m fg3" text-anchor="start">mac</text>
+<text x="378.0" y="249.6" class="m fg3" text-anchor="start">codex</text>
+<text x="476.0" y="249.6" class="m fg" text-anchor="start">app-44</text>
+<text x="746.0" y="249.6" class="m fg2" text-anchor="end">9m</text>
+<circle cx="21.0" cy="271.6" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,265.1 A6.5,6.5 0 0 1 21.0,278.1 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="277.6" class="m fg" text-anchor="start">pr212-audit</text>
+<text x="224.0" y="277.6" class="m fg3" text-anchor="start">mac</text>
+<text x="378.0" y="277.6" class="m fg3" text-anchor="start">claude</text>
+<text x="476.0" y="277.6" class="m fg" text-anchor="start">app-47</text>
+<text x="746.0" y="277.6" class="m fg2" text-anchor="end">13m</text>
+<circle cx="21.0" cy="299.6" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<text x="42.0" y="305.6" class="m fg2" text-anchor="start">app-onboard</text>
+<text x="224.0" y="305.6" class="m fg3" text-anchor="start">mac</text>
+<text x="378.0" y="305.6" class="m fg3" text-anchor="start">agy</text>
+<text x="746.0" y="305.6" class="m fg3" text-anchor="end">idle 4m · app-38</text>
+<text x="42.0" y="333.6" class="m fg3" text-anchor="start">+ 2 finished</text>
+<text x="14.0" y="378.4" class="m fg b" text-anchor="start">OPS</text>
+<text x="56.0" y="378.4" class="m fg3" text-anchor="start">  1st </text>
+<text x="140.0" y="378.4" class="m agent" text-anchor="start">orchestrator</text>
+<text x="308.0" y="378.4" class="m fg3" text-anchor="start"> build-box · 3 holding</text>
+<polygon points="632.0,365.4 639.0,372.4 632.0,379.4 625.0,372.4" fill="var(--you)"/>
+<text x="646.0" y="378.4" class="m you" text-anchor="start">1</text>
+<circle cx="21.0" cy="400.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,393.9 A6.5,6.5 0 0 1 21.0,406.9 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="406.4" class="m fg" text-anchor="start">ops-backup</text>
+<text x="224.0" y="406.4" class="m fg3" text-anchor="start">build-box</text>
+<text x="378.0" y="406.4" class="m fg3" text-anchor="start">claude</text>
+<text x="476.0" y="406.4" class="m fg" text-anchor="start">ops-17</text>
+<text x="746.0" y="406.4" class="m fg2" text-anchor="end">12m</text>
+<circle cx="21.0" cy="428.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,421.9 A6.5,6.5 0 0 1 21.0,434.9 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="434.4" class="m fg" text-anchor="start">ops-tls</text>
+<text x="224.0" y="434.4" class="m fg3" text-anchor="start">build-box</text>
+<text x="378.0" y="434.4" class="m fg3" text-anchor="start">codex</text>
+<text x="476.0" y="434.4" class="m fg" text-anchor="start">ops-19</text>
+<text x="746.0" y="434.4" class="m fg2" text-anchor="end">waiting #88</text>
+<rect x="0.0" y="440.4" width="4.0" height="28.0" rx="1" fill="var(--warn)"/>
+<circle cx="21.0" cy="456.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,449.9 A6.5,6.5 0 0 1 21.0,462.9 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="462.4" class="m fg" text-anchor="start">ops-alerts</text>
+<text x="224.0" y="462.4" class="m fg3" text-anchor="start">build-box</text>
+<text x="378.0" y="462.4" class="m fg3" text-anchor="start">agy</text>
+<text x="476.0" y="462.4" class="m fg" text-anchor="start">ops-21</text>
+<text x="746.0" y="462.4" class="m warn" text-anchor="end">quiet 34m</text>
+<text x="14.0" y="507.2" class="m fg b" text-anchor="start">WEB</text>
+<text x="56.0" y="507.2" class="m fg3" text-anchor="start">  1st </text>
+<text x="140.0" y="507.2" class="m agent" text-anchor="start">orchestrator</text>
+<text x="308.0" y="507.2" class="m fg3" text-anchor="start"> build-box · 2 holding</text>
+<circle cx="21.0" cy="529.2" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,522.7 A6.5,6.5 0 0 1 21.0,535.7 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="535.2" class="m fg" text-anchor="start">web-theme</text>
+<text x="224.0" y="535.2" class="m fg3" text-anchor="start">build-box</text>
+<text x="378.0" y="535.2" class="m fg3" text-anchor="start">claude</text>
+<text x="476.0" y="535.2" class="m fg" text-anchor="start">web-9</text>
+<text x="746.0" y="535.2" class="m fg2" text-anchor="end">14m</text>
+<circle cx="21.0" cy="557.2" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,550.7 A6.5,6.5 0 0 1 21.0,563.7 Z" fill="var(--fg)" stroke="none"/>
+<text x="42.0" y="563.2" class="m fg" text-anchor="start">web-forms</text>
+<text x="224.0" y="563.2" class="m fg3" text-anchor="start">mac</text>
+<text x="378.0" y="563.2" class="m fg3" text-anchor="start">claude</text>
+<text x="476.0" y="563.2" class="m fg" text-anchor="start">web-12</text>
+<text x="746.0" y="563.2" class="m fg2" text-anchor="end">6m</text>
+<circle cx="21.0" cy="585.2" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<text x="42.0" y="591.2" class="m fg2" text-anchor="start">web-perf</text>
+<text x="224.0" y="591.2" class="m fg3" text-anchor="start">build-box</text>
+<text x="378.0" y="591.2" class="m fg3" text-anchor="start">codex</text>
+<text x="746.0" y="591.2" class="m fg3" text-anchor="end">idle 7m · web-7</text>
+<text x="42.0" y="619.2" class="m fg3" text-anchor="start">+ 1 finished</text>
+<text x="14.0" y="655.6" class="m fg3" text-anchor="start">paused  uwb · 2 ready · 1st quiet since Dec 9</text>
+<text x="14.0" y="692.0" class="m fg2 b" text-anchor="start">PEOPLE AND VIEWS</text>
+<text x="252.0" y="692.0" class="m fg3" text-anchor="start">4</text>
+<text x="42.0" y="720.0" class="m fg2" text-anchor="start">human</text>
+<text x="224.0" y="720.0" class="m fg3" text-anchor="start">mac</text>
+<text x="746.0" y="720.0" class="m fg3" text-anchor="end">person · acted 38m</text>
+<text x="42.0" y="748.0" class="m fg2" text-anchor="start">muster-ui</text>
+<text x="224.0" y="748.0" class="m fg3" text-anchor="start">mac</text>
+<text x="746.0" y="748.0" class="m fg3" text-anchor="end">view</text>
+<text x="42.0" y="776.0" class="m fg2" text-anchor="start">muster-host</text>
+<text x="224.0" y="776.0" class="m fg3" text-anchor="start">mac, build-box</text>
+<text x="746.0" y="776.0" class="m fg3" text-anchor="end">reporter</text>
+<text x="14.0" y="820.8" class="m fg2 b" text-anchor="start">NOT TIED TO A PROJECT</text>
+<text x="322.0" y="820.8" class="m fg3" text-anchor="start">1</text>
+<circle cx="21.0" cy="842.8" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<text x="42.0" y="848.8" class="m fg2" text-anchor="start">scratch-1</text>
+<text x="224.0" y="848.8" class="m fg3" text-anchor="start">mac</text>
+<text x="746.0" y="848.8" class="m fg3" text-anchor="end">other · seen 22m</text>
+<rect x="0.0" y="854.0" width="760.0" height="30.0" rx="0" fill="var(--panel)"/>
+<rect x="14.0" y="858.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28.0" y="875.0" class="m fg" text-anchor="start">⏎</text>
+<text x="70.0" y="875.0" class="m fg2" text-anchor="start">open</text>
+<rect x="154.0" y="858.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="168.0" y="875.0" class="m fg" text-anchor="start">g</text>
+<text x="210.0" y="875.0" class="m fg2" text-anchor="start">group</text>
+<text x="746.0" y="875.0" class="m agent" text-anchor="end">@agents</text>
+</svg>
+<text x="48.0" y="2778.0" class="s fg3" text-anchor="start" style="font-size:20px">Rex pane · 760×1600 px · 54×57 cells of 14×28 px (cut short here)</text>
+<text x="870.0" y="1844.0" class="s fg3" text-anchor="start" style="font-size:22px">What changes on the overview (01, 02, 11) with two orchestrators</text>
+<circle cx="2430.0" cy="1836.0" r="17" fill="var(--ann)"/>
+<text x="2430.0" y="1843.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">11</text>
+<text x="870.0" y="1884.0" class="s fg2" text-anchor="start" style="font-size:21px;font-weight:600">The attention line names the first responder of what needs you, and counts the rest</text>
+<rect x="869" y="1895" width="1580" height="46" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="884.0" y="1925.0" class="m fg2" text-anchor="start">8 working   ready 9   blocked 1</text>
+<text x="1318.0" y="1925.0" class="m you" text-anchor="start"> (1 on you)</text>
+<text x="1472.0" y="1925.0" class="m fg2" text-anchor="start">   health ok</text>
+<text x="1682.0" y="1925.0" class="m fg2" text-anchor="start">1st responder </text>
+<text x="1878.0" y="1925.0" class="m agent" text-anchor="start">build-box:orchestrator</text>
+<text x="2186.0" y="1925.0" class="m fg2" text-anchor="start"> for ops</text>
+<text x="2298.0" y="1925.0" class="m fg3" text-anchor="start">  +1</text>
+<text x="870.0" y="1994.0" class="s fg2" text-anchor="start" style="font-size:21px;font-weight:600">The agents column: one band per current orchestrator (at most 3, then “+N more → 3 Agents”), each saying what it answers for</text>
+<rect x="869" y="2005" width="1580" height="130" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<rect x="878.0" y="2014.0" width="936.0" height="50.0" rx="6" fill="var(--agent-bg)"/>
+<circle cx="891.0" cy="2036.0" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M891.0,2029.5 A6.5,6.5 0 0 1 891.0,2042.5 Z" fill="var(--agent)" stroke="none"/>
+<text x="912.0" y="2044.0" class="m agent b" text-anchor="start">mac:orchestrator</text>
+<text x="1136.0" y="2044.0" class="m fg2" text-anchor="start">  1st · </text>
+<text x="1248.0" y="2044.0" class="m fg" text-anchor="start">app</text>
+<text x="1800.0" y="2044.0" class="m agent" text-anchor="end">active 1m ago</text>
+<rect x="878.0" y="2072.0" width="936.0" height="50.0" rx="6" fill="var(--agent-bg)"/>
+<circle cx="891.0" cy="2094.0" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M891.0,2087.5 A6.5,6.5 0 0 1 891.0,2100.5 Z" fill="var(--agent)" stroke="none"/>
+<text x="912.0" y="2102.0" class="m agent b" text-anchor="start">build-box:orchestrator</text>
+<text x="1220.0" y="2102.0" class="m fg2" text-anchor="start">  1st · </text>
+<text x="1332.0" y="2102.0" class="m fg" text-anchor="start">ops · web</text>
+<text x="1800.0" y="2102.0" class="m agent" text-anchor="end">active 3m ago</text>
+<text x="1850.0" y="2052.0" class="m fg3" text-anchor="start">strips: one per claim, as today;</text>
+<text x="1850.0" y="2080.0" class="m fg3" text-anchor="start">a task id names its project</text>
+<text x="1850.0" y="2108.0" class="m fg3" text-anchor="start">idle workers 2 · ready queue 9</text>
+<text x="870.0" y="2190.0" class="s fg2" text-anchor="start" style="font-size:21px;font-weight:600">WATCHING FOR YOU's 1st row, one line per current orchestrator</text>
+<rect x="869" y="2201" width="762" height="130" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="884.0" y="2236.0" class="m fg3" text-anchor="start">stream </text>
+<text x="982.0" y="2236.0" class="m fg" text-anchor="start">● live</text>
+<text x="1066.0" y="2236.0" class="m fg2" text-anchor="start"> · last event 2 s</text>
+<text x="884.0" y="2264.0" class="m fg3" text-anchor="start">1st    </text>
+<text x="982.0" y="2264.0" class="m fg" text-anchor="start">app      </text>
+<text x="1108.0" y="2264.0" class="m agent" text-anchor="start">mac:orchestrator</text>
+<text x="1332.0" y="2264.0" class="m fg3" text-anchor="start"> 1m</text>
+<text x="884.0" y="2292.0" class="m fg3" text-anchor="start">       </text>
+<text x="982.0" y="2292.0" class="m fg" text-anchor="start">ops web  </text>
+<text x="1108.0" y="2292.0" class="m agent" text-anchor="start">build-box:orchestrator</text>
+<text x="1416.0" y="2292.0" class="m fg3" text-anchor="start"> 3m</text>
+<text x="884.0" y="2320.0" class="m fg3" text-anchor="start">       </text>
+<text x="982.0" y="2320.0" class="m fg3" text-anchor="start">         </text>
+<text x="1108.0" y="2320.0" class="m fg3" text-anchor="start">each active project has one</text>
+<text x="1670.0" y="2190.0" class="s fg2" text-anchor="start" style="font-size:21px;font-weight:600">The receipt, a paused project, and (another state) a warning</text>
+<rect x="1669" y="2201" width="780" height="130" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<path d="M1684.5,2230.0 L1688.8,2234.6 L1697.5,2224.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1712.0" y="2236.0" class="m fg" text-anchor="start">first responders active · app, ops, web</text>
+<text x="1712.0" y="2264.0" class="m fg3" text-anchor="start">paused: uwb · 2 ready · 1st quiet since Dec 9</text>
+<polygon points="1691.0,2290.2 1698.8,2303.9 1683.2,2303.9" fill="var(--warn)"/>
+<text x="1712.0" y="2306.0" class="m warn" text-anchor="start">ops: first responder quiet 12m, 3 claims</text>
+<text x="870.0" y="2386.0" class="s fg2" text-anchor="start" style="font-size:21px;font-weight:600">The narrow overview (11): one line per current orchestrator</text>
+<rect x="869" y="2397" width="762" height="74" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="884.0" y="2428.0" class="m fg3" text-anchor="start">orchestrator </text>
+<text x="1066.0" y="2428.0" class="m agent" text-anchor="start">orchestrator</text>
+<text x="1234.0" y="2428.0" class="m fg2" text-anchor="start"> mac app · 1m</text>
+<text x="884.0" y="2456.0" class="m fg3" text-anchor="start">orchestrator </text>
+<text x="1066.0" y="2456.0" class="m agent" text-anchor="start">orchestrator</text>
+<text x="1234.0" y="2456.0" class="m fg2" text-anchor="start"> build-box ops web · 3m</text>
+<text x="1670.0" y="2386.0" class="s fg2" text-anchor="start" style="font-size:21px;font-weight:600">The silence rule: today's, plus one per project (07)</text>
+<rect x="1669" y="2397" width="780" height="74" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<text x="1684.0" y="2428.0" class="m fg" text-anchor="start">1st quiet 10 m, claim held, another live → interrupt</text>
+<text x="1684.0" y="2456.0" class="m fg" text-anchor="start">no unlaunched agent live, work waiting: as today</text>
+<text x="48.0" y="2980.0" class="s ann" text-anchor="start" style="font-size:22px;font-weight:700;letter-spacing:1.5px">NOTES</text>
+<circle cx="65.0" cy="3021.0" r="17" fill="var(--ann)"/>
+<text x="65.0" y="3028.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
+<text x="98.0" y="3030.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Every orchestrator, by what Muster records</text>
+<text x="98.0" y="3063.0" class="s fg2" text-anchor="start" style="font-size:25px">An orchestrator is an agent no launcher started, not a</text>
+<text x="98.0" y="3096.0" class="s fg2" text-anchor="start" style="font-size:25px">person, a view or a reporter, that holds a live</text>
+<text x="98.0" y="3129.0" class="s fg2" text-anchor="start" style="font-size:25px">subscription: rex-agent spawn --task already</text>
+<text x="98.0" y="3162.0" class="s fg2" text-anchor="start" style="font-size:25px">subscribes it to the task's project. Only current ones</text>
+<text x="98.0" y="3195.0" class="s fg2" text-anchor="start" style="font-size:25px">get a card (seen in 10 m, or 1st of active work);</text>
+<text x="98.0" y="3228.0" class="s fg2" text-anchor="start" style="font-size:25px">other sessions fold.</text>
+<circle cx="65.0" cy="3299.0" r="17" fill="var(--ann)"/>
+<text x="65.0" y="3306.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>
+<text x="98.0" y="3308.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">People and views are listed, never responders</text>
+<text x="98.0" y="3341.0" class="s fg2" text-anchor="start" style="font-size:25px">The human, muster-ui and the machines' reporters, with</text>
+<text x="98.0" y="3374.0" class="s fg2" text-anchor="start" style="font-size:25px">what they are. Passive reads don't move the human's</text>
+<text x="98.0" y="3407.0" class="s fg2" text-anchor="start" style="font-size:25px">last act.</text>
+<circle cx="65.0" cy="3478.0" r="17" fill="var(--ann)"/>
+<text x="65.0" y="3485.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">3</text>
+<text x="98.0" y="3487.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Not tied to a project</text>
+<text x="98.0" y="3520.0" class="s fg2" text-anchor="start" style="font-size:25px">An agent with no subscription and no task to place it</text>
+<text x="98.0" y="3553.0" class="s fg2" text-anchor="start" style="font-size:25px">by: shown once so nothing Muster records is hidden,</text>
+<text x="98.0" y="3586.0" class="s fg2" text-anchor="start" style="font-size:25px">but never named first responder.</text>
+<circle cx="65.0" cy="3657.0" r="17" fill="var(--ann)"/>
+<text x="65.0" y="3664.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">4</text>
+<text x="98.0" y="3666.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Machines × projects</text>
+<text x="98.0" y="3699.0" class="s fg2" text-anchor="start" style="font-size:25px">Who works where, at a glance: a project may draw</text>
+<text x="98.0" y="3732.0" class="s fg2" text-anchor="start" style="font-size:25px">workers from both machines (web has one on the Mac).</text>
+<circle cx="898.0" cy="3021.0" r="17" fill="var(--ann)"/>
+<text x="898.0" y="3028.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">5</text>
+<text x="931.0" y="3030.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The rules, on the screen</text>
+<text x="931.0" y="3063.0" class="s fg2" text-anchor="start" style="font-size:25px">How each fact is known, in one place, so the human can</text>
+<text x="931.0" y="3096.0" class="s fg2" text-anchor="start" style="font-size:25px">tell an inference from a record (P6).</text>
+<circle cx="898.0" cy="3167.0" r="17" fill="var(--ann)"/>
+<text x="898.0" y="3174.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">6</text>
+<text x="931.0" y="3176.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">One section per project</text>
+<text x="931.0" y="3209.0" class="s fg2" text-anchor="start" style="font-size:25px">Its first responder, then its workers, holding first,</text>
+<text x="931.0" y="3242.0" class="s fg2" text-anchor="start" style="font-size:25px">as a strip says them. A paused project (no worker's</text>
+<text x="931.0" y="3275.0" class="s fg2" text-anchor="start" style="font-size:25px">claim, its 1st quiet) folds into one gray line, with</text>
+<text x="931.0" y="3308.0" class="s fg2" text-anchor="start" style="font-size:25px">no interrupt. g groups by machine or by orchestrator.</text>
+<circle cx="898.0" cy="3379.0" r="17" fill="var(--ann)"/>
+<text x="898.0" y="3386.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">7</text>
+<text x="931.0" y="3388.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">First responder per project</text>
+<text x="931.0" y="3421.0" class="s fg2" text-anchor="start" style="font-size:25px">Live first, then subscribed by name, then the longest-</text>
+<text x="931.0" y="3454.0" class="s fg2" text-anchor="start" style="font-size:25px">running session, so it doesn't flip. Teal while seen</text>
+<text x="931.0" y="3487.0" class="s fg2" text-anchor="start" style="font-size:25px">in 10 m, gray after; silent 10 m while a worker holds</text>
+<text x="931.0" y="3520.0" class="s fg2" text-anchor="start" style="font-size:25px">a claim there, and another is live, is an interrupt.</text>
+<text x="931.0" y="3553.0" class="s fg2" text-anchor="start" style="font-size:25px">Another watcher shows as 2nd.</text>
+<circle cx="898.0" cy="3624.0" r="17" fill="var(--ann)"/>
+<text x="898.0" y="3631.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>
+<text x="931.0" y="3633.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The attention line names who answers for what needs you</text>
+<text x="931.0" y="3666.0" class="s fg2" text-anchor="start" style="font-size:25px">With one orchestrator it reads as today. With more, it</text>
+<text x="931.0" y="3699.0" class="s fg2" text-anchor="start" style="font-size:25px">names the first responder of the top needs-you item's</text>
+<text x="931.0" y="3732.0" class="s fg2" text-anchor="start" style="font-size:25px">project, when it is current, else the current one seen</text>
+<text x="931.0" y="3765.0" class="s fg2" text-anchor="start" style="font-size:25px">last, and +N for the other current ones.</text>
+<circle cx="1714.0" cy="3021.0" r="17" fill="var(--ann)"/>
+<text x="1714.0" y="3028.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">9</text>
+<text x="1747.0" y="3030.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Idle and finished workers, by project</text>
+<text x="1747.0" y="3063.0" class="s fg2" text-anchor="start" style="font-size:25px">A worker with no claim sits under its newest task by</text>
+<text x="1747.0" y="3096.0" class="s fg2" text-anchor="start" style="font-size:25px">updated_at: idle if seen in 10 m, finished if seen in</text>
+<text x="1747.0" y="3129.0" class="s fg2" text-anchor="start" style="font-size:25px">7 days, folded into one line that e expands. Retired</text>
+<text x="1747.0" y="3162.0" class="s fg2" text-anchor="start" style="font-size:25px">agents aren't on the tab.</text>
+<circle cx="1714.0" cy="3233.0" r="17" fill="var(--ann)"/>
+<text x="1714.0" y="3240.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">10</text>
+<text x="1747.0" y="3242.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The text twin is the narrow form</text>
+<text x="1747.0" y="3275.0" class="s fg2" text-anchor="start" style="font-size:25px">Same order in one column; the machine moves to a</text>
+<text x="1747.0" y="3308.0" class="s fg2" text-anchor="start" style="font-size:25px">column of its own, since here it is the point. muster</text>
+<text x="1747.0" y="3341.0" class="s fg2" text-anchor="start" style="font-size:25px">view @agents --text prints it.</text>
+<circle cx="1714.0" cy="3412.0" r="17" fill="var(--ann)"/>
+<text x="1714.0" y="3419.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">11</text>
+<text x="1747.0" y="3421.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The overview keeps its shape</text>
+<text x="1747.0" y="3454.0" class="s fg2" text-anchor="start" style="font-size:25px">One band and one 1st line per current orchestrator, a</text>
+<text x="1747.0" y="3487.0" class="s fg2" text-anchor="start" style="font-size:25px">receipt check per project with active work, paused</text>
+<text x="1747.0" y="3520.0" class="s fg2" text-anchor="start" style="font-size:25px">ones on one gray line, and today's silence rule kept,</text>
+<text x="1747.0" y="3553.0" class="s fg2" text-anchor="start" style="font-size:25px">plus one per project.</text>
+</svg>

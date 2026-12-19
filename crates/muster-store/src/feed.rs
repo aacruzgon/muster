@@ -590,6 +590,13 @@ impl FeedPaging {
         self.lock().cut_short
     }
 
+    /// Whether this is a background reader's paging ([`Self::background`]): its pages hold an
+    /// import's project marker instead of its history.
+    #[must_use]
+    pub fn is_background(&self) -> bool {
+        self.background
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, PagingState> {
         self.state
             .lock()
@@ -946,6 +953,22 @@ pub(crate) async fn changes_since(
             } else {
                 change_sets(&tx, paging, budget, deadline, since, limit).await
             };
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::feed_start`]: the first change set of `task`'s feed, its own definition
+/// included, which `change_sets` leaves out. `task` and `event` are defined together, by the
+/// first migration or by the import of a restore.
+pub(crate) async fn feed_start(store: &SurrealStore) -> StoreResult<Option<Versionstamp>> {
+    store
+        .read(|tx| async move {
+            let first = page(&tx, FeedTable::Task, Versionstamp::ZERO, NonZeroU32::MIN).await;
+            let result = first.map(|rows| {
+                rows.first()
+                    .map(|row| Versionstamp::from_raw(row.versionstamp))
+            });
             (tx, result)
         })
         .await

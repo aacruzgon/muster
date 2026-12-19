@@ -121,7 +121,8 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
     keeper.abort();
     let _ = keeper.await;
     // An already committed index exists, but none of the following writes will be handed
-    // to it. This is a crash between the database commit and the import route's handoff.
+    // to it. This is a crash between the database commit and the import route's ask for a
+    // build: the keeper finds the import's marker in the feed and builds the index again.
     drop(state);
     notifier::write_cursor(&cursor, Versionstamp::at(Timestamp::now()).unwrap()).unwrap();
     let _ = store

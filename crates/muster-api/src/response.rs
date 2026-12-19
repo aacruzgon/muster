@@ -88,7 +88,8 @@ pub struct SearchParams {
     /// The words to find in titles, bodies and notes: a task matches only when every
     /// word appears somewhere in it, in any combination of those fields. Stopwords
     /// such as `the` and `in` are ignored. Empty or blank text, text with no letter or
-    /// digit, and text of stopwords alone are refused (exit 1).
+    /// digit, text of stopwords alone, and text of more than 64 words or 4,096 bytes are
+    /// refused (exit 1).
     #[param(value_type = String, min_length = 1)]
     pub q: SearchText,
     /// One project, or every project.

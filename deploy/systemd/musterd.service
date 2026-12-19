@@ -36,6 +36,13 @@ SendSIGKILL=yes
 # at a time, musterd peaked at 324 MiB under N4's mixed load under this limit, and at 338 MiB
 # with none; one such search alone costs it about 270 MiB at N4 (docs/operations.md, "Memory").
 MemoryMax=368M
+# glibc gives each thread that allocates an arena of its own, up to 8 a core, and keeps what
+# a thread freed in its arena. The search index's keeper works on tokio's blocking threads, so
+# with the default, 32 clients reading large pages while the keeper indexed the largest task
+# (a 3.9 MB body of new words and 1 MiB of notes) took musterd to 363 to 368 MiB, at this
+# limit; with two arenas, 203 to 219 MiB, and searches were no slower (docs/search-index.md,
+# "Measured through musterd").
+Environment=MALLOC_ARENA_MAX=2
 NoNewPrivileges=yes
 ProtectSystem=strict
 # read-only, never "yes": "yes" hides /run/user/<uid>, which holds the credential and the admin socket

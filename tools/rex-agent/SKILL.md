@@ -610,8 +610,10 @@ rex-agent spawn --account work [--require-quota] ...
   spawn more workers; the guard blocks `rex-agent spawn` (local or `--host`) in a worker.
 - **Workers may use one subagent at a time** (the Agent tool), for example to read web pages or
   search widely. A worker-only `PreToolUse` hook on `Agent|Task`
-  refuses a second while the first runs (marker `runs/<name>/subagent.json`, cleared by
-  `SubagentStop`, stale after 2 h), and refuses the `Workflow` tool outright. Don't write
+  refuses a second while the first runs, and refuses the `Workflow` tool outright. The first
+  stops counting when its foreground call returns or, in the background, when it hands back,
+  stops or is stopped with `TaskStop` (marker `runs/<name>/subagent.json`, by call and agent id;
+  also cleared when the worker's turn ends without it, and stale after 2 h). Don't write
   "don't spawn agents" in briefs any more; write "no Rex workers or workflows; one subagent
   at a time is fine".
 - Rex tabs already show working, blocked and done for every Claude Code session, because Claude

@@ -475,6 +475,8 @@ async fn the_direct_commands_refuse_a_server_in_another_runtime_directory() {
         .open(other.with_added_extension("lock"))
         .unwrap();
     lock.lock().unwrap();
+    // A child can still have the same open file description before close-on-exec.
+    let inherited = lock.try_clone().unwrap();
     for command in direct_commands(&rig) {
         let error = rig.run(command).await.err();
         assert!(
@@ -482,6 +484,7 @@ async fn the_direct_commands_refuse_a_server_in_another_runtime_directory() {
             "{error}"
         );
     }
+    lock.unlock().unwrap();
     drop(lock);
 
     // With neither, the commands get past the socket checks (and stop later, at a
@@ -490,6 +493,7 @@ async fn the_direct_commands_refuse_a_server_in_another_runtime_directory() {
         let error = rig.run(command).await.err();
         assert!(!matches!(error, AdminError::Socket(_)), "{error}");
     }
+    drop(inherited);
 }
 
 #[tokio::test]

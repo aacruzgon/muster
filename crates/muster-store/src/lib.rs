@@ -1253,6 +1253,16 @@ pub trait Store: Send + Sync {
         }
     }
 
+    /// The stamp of the oldest change the change feed holds, the tables' own definitions
+    /// included; `None` when it holds none, or the store can't tell. A database restored from
+    /// an export has a feed that starts when it was restored: `surreal import` writes no
+    /// change of the records it loads, only each table's definition (tested on 4.0.1). So
+    /// `musterd`'s search index, whose position is older than the start of the feed, knows
+    /// the database isn't the one it was kept from (docs/search-index.md, "The keeper").
+    fn feed_start(&self) -> impl Future<Output = StoreResult<Option<Versionstamp>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Full-text search over titles, bodies and notes, one hit per task. A task is a
     /// hit only when **every word** of `text` appears somewhere in it: in its title,
     /// its body or one of its notes, in any combination, so a task titled "Relay

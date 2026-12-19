@@ -1933,6 +1933,10 @@ impl Store for SurrealStore {
         .await
     }
 
+    async fn feed_start(&self) -> StoreResult<Option<Versionstamp>> {
+        crate::telemetry::observe("feed_start", feed::feed_start(self)).await
+    }
+
     async fn search(
         &self,
         project: Option<&ProjectKey>,

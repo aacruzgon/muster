@@ -318,7 +318,7 @@ pub(crate) async fn apply(
         }
     }
     // One compact boundary shares this import's commit stamp. Neither background reader
-    // needs its quiet events; the keeper can recover every new task by paging its projects.
+    // needs its quiet events; the keeper builds its index again when it meets the marker.
     let projects: Vec<String> = file
         .projects
         .iter()

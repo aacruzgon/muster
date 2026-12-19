@@ -14,8 +14,8 @@ use muster_api::{
 };
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
-    EditGuard, HistoryRequest, NewTask, ReadyQuery, SearchHit, ShowRequest, Store, StoreError,
-    StoreResult, TaskFilter, TaskPatch, TransactionTimedOut, Written,
+    EditGuard, HistoryRequest, Missing, NewTask, ReadyQuery, SearchHit, ShowRequest, Store,
+    StoreError, StoreResult, TaskFilter, TaskPatch, TransactionTimedOut, Written,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
@@ -24,6 +24,7 @@ use super::support::{Query, Seen, TaskPath, Write, bad_input, json, reply, store
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Metrics;
+use crate::search_index::{IndexState, NotReady};
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
@@ -130,6 +131,16 @@ impl PageGate {
             &self.0,
             PAGE_WAIT,
             "too many task lists or histories at once: try again",
+        )
+        .await
+    }
+
+    /// The same turn, for a search from the index: it holds its hits' tasks as a page does.
+    pub(super) async fn search(&self) -> ApiResult<SemaphorePermit<'_>> {
+        turn(
+            &self.0,
+            PAGE_WAIT,
+            "too many searches, task lists or histories at once: try again",
         )
         .await
     }
@@ -282,24 +293,114 @@ pub(super) async fn list<S: Store + 'static>(
     })
 }
 
-/// `GET /v1/search`: one hit per task, as the store ranks them. A search across every project
-/// runs in a turn of [`SearchGate`]'s, held until its answer is made.
+/// `GET /v1/search`: one hit per task, ranked by the search index `musterd` keeps
+/// (docs/search-index.md), each with its task as the store has it now. A search takes a turn of
+/// [`PageGate`]'s, as a page of tasks does: what it holds is its hits' tasks, up to
+/// [`PAGE_BYTES`] of them. With no index kept (no `search_index`), the store searches, as before
+/// the index, a search across every project in a turn of [`SearchGate`]'s.
 pub(super) async fn search<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     query: Query,
 ) -> ApiResult<Response> {
     let params = search_params(query)?;
-    let answer = search_answer(&state, &params);
-    match params.project {
-        Some(_) => answer.await,
-        None => state.searches().run(answer).await,
+    if matches!(state.search().state(), IndexState::Off) {
+        let answer = store_search_answer(&state, &params);
+        return match params.project {
+            Some(_) => answer.await,
+            None => state.searches().run(answer).await,
+        };
+    }
+    let _turn = state.pages().search().await?;
+    index_search_answer(&state, &params).await
+}
+
+/// How long a search waits for the index to take in every write handed over before it
+/// ([`crate::search_index::Indexer::fresh`]) before it is answered busy: half the store's 2 s
+/// for the whole search, which leaves the other half for the search and its hits' reads.
+const FRESH_WAIT: Duration = Duration::from_secs(1);
+
+/// The index's search and each hit's task, all within the store's deadline for a search
+/// ([`Store::transaction_timeout`] from its start), as the store's search was.
+async fn index_search_answer<S: Store + 'static>(
+    state: &AppState<S>,
+    params: &SearchParams,
+) -> ApiResult<Response> {
+    let store = state.store();
+    let until = Instant::now() + store.transaction_timeout();
+    // An unknown project is 404, as the store's search answered: the index has no hit in it,
+    // which can't be told from a project with no match.
+    if let Some(project) = &params.project {
+        tokio::time::timeout_at(until, store.project(project))
+            .await
+            .map_err(|_| search_timeout())?
+            .map_err(search_error)?;
+    }
+    let wait = until.min(Instant::now() + FRESH_WAIT);
+    let index = match tokio::time::timeout_at(wait, state.search().fresh()).await {
+        Ok(Ok(index)) => index,
+        Ok(Err(not_ready)) => return Err(not_ready_error(&not_ready)),
+        Err(_) => return Err(not_ready_error(&NotReady::Behind)),
+    };
+    let project = params.project.clone();
+    let text = params.q.clone();
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_LIMIT)
+        .min(muster_api::MAX_TASKS);
+    let search = async move {
+        let found: Vec<muster_search::IndexHit> =
+            tokio::task::spawn_blocking(move || index.search(project.as_ref(), &text, limit))
+                .await
+                .map_err(|e| ApiError::internal(format!("the search index's search failed: {e}")))?
+                .map_err(|e| {
+                    ApiError::new(
+                        ExitCode::Unreachable,
+                        format!("the search index can't be read: {e}"),
+                    )
+                })?;
+        Ok::<_, ApiError>(
+            found
+                .into_iter()
+                .map(|hit| SearchHit {
+                    task: hit.task,
+                    matched: hit.matched,
+                })
+                .collect(),
+        )
+    };
+    let hits = searched(
+        search,
+        until.saturating_duration_since(Instant::now()),
+        state.metrics(),
+        |ids| async move { store.text_lens(&ids).await },
+        |id| async move { store.task(&id).await },
+    )
+    .await?;
+    json(&SearchResults { hits })
+}
+
+/// Why a search can't use the index, as an answer: while it builds, 503 (exit 6) with a
+/// message that says so, which the CLI's retries cover; while it can't yet take in the writes
+/// handed over before the search, busy (exit 5), never an answer without them.
+fn not_ready_error(not_ready: &NotReady) -> ApiError {
+    match not_ready {
+        NotReady::Building => ApiError::new(
+            ExitCode::Unreachable,
+            "the search index is building: try again in a minute",
+        ),
+        NotReady::Behind => ApiError::new(
+            ExitCode::Busy,
+            "the search index is still taking in recent writes: try again",
+        ),
+        other => ApiError::new(ExitCode::Unreachable, other.to_string()),
     }
 }
 
-/// The search itself and each hit's task, as [`search`] answers them, all within the store's
-/// deadline for the search ([`Store::transaction_timeout`] from its start, GitHub #402).
-async fn search_answer<S: Store + 'static>(
+/// The store's own full-text search and each hit's task, as [`search`] answers them with no
+/// index, all within the store's deadline for the search ([`Store::transaction_timeout`] from
+/// its start, GitHub #402).
+async fn store_search_answer<S: Store + 'static>(
     state: &AppState<S>,
     params: &SearchParams,
 ) -> ApiResult<Response> {
@@ -338,25 +439,43 @@ fn search_error(error: StoreError) -> ApiError {
     }
 }
 
+/// A search's error as its answer: the store's as [`search_error`] maps it, the index's as it is.
+trait SearchFailure {
+    fn answer(self) -> ApiError;
+}
+
+impl SearchFailure for StoreError {
+    fn answer(self) -> ApiError {
+        search_error(self)
+    }
+}
+
+impl SearchFailure for ApiError {
+    fn answer(self) -> ApiError {
+        self
+    }
+}
+
 /// `search`, then the hits that fit in [`PAGE_BYTES`] by their tasks' sizes (`sizes`, one
 /// read), then their tasks ([`hit_views`]), all done within `budget` counted from the
 /// search's start, not from its end.
-async fn searched<Z, ZFut, F, Fut>(
-    search: impl Future<Output = StoreResult<Vec<SearchHit>>>,
+async fn searched<E, Z, ZFut, F, Fut>(
+    search: impl Future<Output = Result<Vec<SearchHit>, E>>,
     budget: Duration,
     metrics: &Metrics,
     sizes: Z,
     read: F,
 ) -> ApiResult<Vec<SearchHitView>>
 where
+    E: SearchFailure,
     Z: FnOnce(Vec<TaskId>) -> ZFut,
     ZFut: Future<Output = StoreResult<Vec<u64>>>,
     F: Fn(TaskId) -> Fut,
     Fut: Future<Output = StoreResult<Task>>,
 {
     let until = Instant::now() + budget;
-    let mut found = search.await.map_err(search_error)?;
     let fitting = async {
+        let mut found = search.await.map_err(SearchFailure::answer)?;
         let lens = sizes(found.iter().map(|hit| hit.task.clone()).collect())
             .await
             .map_err(search_error)?;
@@ -369,7 +488,9 @@ where
     })?
 }
 
-/// The hits with their tasks, in the store's order, [`HIT_READS_AT_ONCE`] tasks read at a time.
+/// The hits with their tasks, in the search's order, [`HIT_READS_AT_ONCE`] tasks read at a
+/// time. A hit whose task the store doesn't have is left out: the index may name one the
+/// database no longer holds until it is built again.
 ///
 /// Read one by one after the search, each with a deadline of its own, a large `limit` had no
 /// bound: at N4 a search in one project for 500 hits took up to 2.8 s, past the CLI's 2.5 s
@@ -379,19 +500,25 @@ where
     F: Fn(TaskId) -> Fut,
     Fut: Future<Output = StoreResult<Task>>,
 {
-    stream::iter(found)
+    let views: Vec<Option<SearchHitView>> = stream::iter(found)
         .map(|hit| {
             let task = read(hit.task);
             async move {
-                Ok::<_, ApiError>(SearchHitView {
-                    task: TaskView::from(&task.await.map_err(search_error)?),
+                let task = match task.await {
+                    Ok(task) => task,
+                    Err(StoreError::NotFound(Missing::Task(_))) => return Ok(None),
+                    Err(e) => return Err(search_error(e)),
+                };
+                Ok::<_, ApiError>(Some(SearchHitView {
+                    task: TaskView::from(&task),
                     matched: hit.matched.into_iter().map(Into::into).collect(),
-                })
+                }))
             }
         })
         .buffered(HIT_READS_AT_ONCE)
         .try_collect()
-        .await
+        .await?;
+    Ok(views.into_iter().flatten().collect())
 }
 
 /// `GET /v1/tasks/{id}`: the task, its edges in both directions, and a page each of its notes
@@ -508,11 +635,29 @@ pub(super) async fn create<S: Store + 'static>(
     };
     let respond = stored(StatusCode::CREATED, task_view);
     let written = state.store().create_task(&ctx, new, &respond).await?;
-    // The search index reads the task again once the database has committed it.
-    if let Written::Fresh(task) = &written {
-        state.search().changed(&task.id);
+    // The search index reads the task again once the database has committed it. A replay
+    // hands over the first request's task too: answered before that request handed it over,
+    // a search right after the replay would otherwise miss it.
+    match &written {
+        Written::Fresh(task) => state.search().changed(&task.id),
+        Written::Replayed(first) => {
+            if let Some(id) = created_task(first) {
+                state.search().changed(&id);
+            }
+        }
     }
     Ok(reply(written, &respond))
+}
+
+/// The task a stored answer of `create` names: its body is the task's view.
+fn created_task(first: &muster_store::StoredResponse) -> Option<TaskId> {
+    #[derive(serde::Deserialize)]
+    struct Created {
+        id: TaskId,
+    }
+    serde_json::from_slice::<Created>(&first.body)
+        .ok()
+        .map(|c| c.id)
 }
 
 /// `PATCH /v1/tasks/{id}`: refused while another agent holds the claim, unless `force`.
@@ -768,7 +913,7 @@ mod hit_tests {
             reads.fetch_add(1, Ordering::SeqCst);
             std::future::pending::<StoreResult<Task>>()
         };
-        let found = async { Ok((1..=3).map(hit).collect()) };
+        let found = async { StoreResult::Ok((1..=3).map(hit).collect()) };
         // Bounded here, so that reads without the deadline fail the test rather than hang it.
         let err = tokio::time::timeout(
             Duration::from_secs(2),
@@ -798,12 +943,12 @@ mod hit_tests {
             budget,
             &metrics,
             small,
-            |id| async move { Ok(task(&id)) },
+            |id| async move { StoreResult::Ok(task(&id)) },
         )
         .await
         .unwrap_err();
         let read = searched(
-            async { Ok(vec![hit(1)]) },
+            async { StoreResult::Ok(vec![hit(1)]) },
             budget,
             &metrics,
             small,
@@ -826,7 +971,7 @@ mod hit_tests {
     ) -> ApiResult<Vec<SearchHitView>> {
         let found = async move {
             tokio::time::sleep(search).await;
-            Ok((1..=20).map(hit).collect())
+            StoreResult::Ok((1..=20).map(hit).collect())
         };
         searched(found, budget, &Metrics::new(), small, |id| async move {
             tokio::time::sleep(read).await;
@@ -865,7 +1010,7 @@ mod hit_tests {
             small,
             |id| {
                 reads.fetch_add(1, Ordering::SeqCst);
-                async move { Ok(task(&id)) }
+                async move { StoreResult::Ok(task(&id)) }
             },
         )
         .await
@@ -884,13 +1029,13 @@ mod hit_tests {
         let err = tokio::time::timeout(
             Duration::from_secs(2),
             searched(
-                async { Ok((1..=3).map(hit).collect()) },
+                async { StoreResult::Ok((1..=3).map(hit).collect()) },
                 Duration::from_millis(100),
                 &metrics,
                 |_| std::future::pending::<StoreResult<Vec<u64>>>(),
                 |id| {
                     reads.fetch_add(1, Ordering::SeqCst);
-                    async move { Ok(task(&id)) }
+                    async move { StoreResult::Ok(task(&id)) }
                 },
             ),
         )
@@ -909,7 +1054,7 @@ mod hit_tests {
         let reads = AtomicUsize::new(0);
         let third = PAGE_BYTES.get() / 3;
         let views = searched(
-            async { Ok((1..=5).map(hit).collect()) },
+            async { StoreResult::Ok((1..=5).map(hit).collect()) },
             Duration::from_secs(30),
             &Metrics::new(),
             |ids: Vec<TaskId>| async move {
@@ -918,7 +1063,7 @@ mod hit_tests {
             },
             |id| {
                 reads.fetch_add(1, Ordering::SeqCst);
-                async move { Ok(task(&id)) }
+                async move { StoreResult::Ok(task(&id)) }
             },
         )
         .await
@@ -927,11 +1072,11 @@ mod hit_tests {
         assert_eq!(ids(&views), ["uwb-1", "uwb-2", "uwb-3", "uwb-4"]);
         assert_eq!(reads.load(Ordering::SeqCst), 4);
         let err = searched(
-            async { Ok(vec![hit(1)]) },
+            async { StoreResult::Ok(vec![hit(1)]) },
             Duration::from_secs(30),
             &Metrics::new(),
             |_| async { Err(StoreError::Unavailable("connection refused".into())) },
-            |id| async move { Ok(task(&id)) },
+            |id| async move { StoreResult::Ok(task(&id)) },
         )
         .await
         .unwrap_err();
@@ -939,8 +1084,19 @@ mod hit_tests {
     }
 
     #[tokio::test]
-    async fn a_failed_read_is_the_answer() {
+    async fn a_failed_read_is_the_answer_and_a_task_gone_is_left_out() {
         let err = hit_views((1..=3).map(hit).collect(), |id| async move {
+            if id.to_string() == "uwb-2" {
+                Err(StoreError::Unavailable("connection refused".into()))
+            } else {
+                Ok(task(&id))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.problem().code(), ExitCode::Unreachable);
+        // A hit the index still names and the database no longer holds.
+        let views = hit_views((1..=3).map(hit).collect(), |id| async move {
             if id.to_string() == "uwb-2" {
                 Err(StoreError::NotFound(Missing::Task(id)))
             } else {
@@ -948,7 +1104,7 @@ mod hit_tests {
             }
         })
         .await
-        .unwrap_err();
-        assert_eq!(err.problem().code(), ExitCode::NotFound);
+        .unwrap();
+        assert_eq!(ids(&views), ["uwb-1", "uwb-3"]);
     }
 }

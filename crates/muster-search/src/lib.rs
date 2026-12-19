@@ -2,6 +2,7 @@
 
 mod analyzer;
 mod collect;
+mod directory;
 mod index;
 
 pub use analyzer::{MAX_TERM_BYTES, query_words, search_words, terms};

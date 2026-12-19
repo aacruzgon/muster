@@ -10,7 +10,7 @@ use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -20,7 +20,7 @@ use muster_store::{NewTask, RequestHash, Store, StoredResponse, WriteContext, Wr
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
 
-use super::{IndexState, NotReady, run};
+use super::{IndexState, Mark, NotReady, run};
 use crate::AppState;
 use crate::config::Config;
 use crate::notifier::PAGE;
@@ -210,8 +210,10 @@ fn found(index: &SearchIndex, text: &str) -> Vec<String> {
 async fn until_found(fx: &Fx, text: &str, want: &[&str]) {
     tokio::time::timeout(PATIENCE, async {
         loop {
-            let index = fx.fresh_index().await;
-            if found(&index, text) == want {
+            // Building again is no failure: the next try may find it.
+            if let Ok(index) = fx.state.search().fresh().await
+                && found(&index, text) == want
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -280,7 +282,9 @@ async fn a_restart_reads_again_a_write_a_crash_left_out_of_the_index() {
     // The database commits; the process dies before the index does anything with it.
     fx.crash().await;
     let _ = fx.task("Lynx", "").await;
-    fx.start();
+    // No poll of the feed: the open reads it to its end before the index serves, so the first
+    // search sees a write the last `musterd` may have acknowledged.
+    fx.start_polling(Duration::from_secs(3600));
     let index = fx.ready().await;
     assert_eq!(
         index.index_dir().unwrap(),
@@ -288,7 +292,7 @@ async fn a_restart_reads_again_a_write_a_crash_left_out_of_the_index() {
         "opened, not built again"
     );
     drop(index);
-    until_found(&fx, "lynx", &["uwb-2"]).await;
+    assert_eq!(found(&*fx.fresh_index().await, "lynx"), ["uwb-2"]);
 
     // A write handed over and committed to the index before a crash stays too.
     let id = fx.task("Ocelot", "").await;
@@ -312,7 +316,11 @@ async fn an_index_whose_position_the_feed_no_longer_holds_is_built_again() {
         let old =
             muster_core::Versionstamp::at(Timestamp::now() - SignedDuration::from_hours(31 * 24))
                 .unwrap();
-        let _ = b.finish(Some(&old.get().to_string())).unwrap();
+        let mark = Mark {
+            cursor: old.get(),
+            built: old.get(),
+        };
+        let _ = b.finish(Some(&mark.text())).unwrap();
     }
     fx.start();
     let index = fx.ready().await;
@@ -380,9 +388,12 @@ async fn a_start_reads_the_feed_from_the_overlap_before_the_recorded_position() 
     // Stamped 2 s before the recorded position: inside the overlap.
     fx.clock.set(at + SignedDuration::from_secs(8));
     let id = fx.task("Lynx", "").await;
-    fx.start_polling(Duration::from_millis(100));
+    fx.start_polling(Duration::from_secs(3600));
     assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
-    until_found(&fx, "lynx", &[id.to_string().as_str()]).await;
+    assert_eq!(
+        found(&*fx.fresh_index().await, "lynx"),
+        [id.to_string().as_str()]
+    );
 }
 
 /// The operations tantivy's last commit of `index` counts: each commit takes one.
@@ -409,6 +420,237 @@ async fn a_search_with_nothing_handed_over_commits_nothing() {
     let index = fx.fresh_index().await;
     assert!(opstamp(&index) > before);
     assert_eq!(found(&index, "zebra"), ["uwb-2"]);
+}
+
+/// An index of `zebra` alone (`uwb-7`, which the database doesn't have), at `cursor`.
+fn stray_index(root: &Path, cursor: muster_core::Versionstamp) -> std::path::PathBuf {
+    let mut b = Builder::start(root).unwrap();
+    b.add(&TaskText::new("uwb-7".parse().unwrap(), "zebra", ""))
+        .unwrap();
+    let mark = Mark {
+        cursor: cursor.get(),
+        built: cursor.get(),
+    };
+    b.finish(Some(&mark.text())).unwrap().index_dir().unwrap()
+}
+
+/// An index whose position is older than the start of the database's change feed is of
+/// another database, as a restore from an export makes (its feed starts when it was
+/// restored), and is built again; one whose position the feed reaches back to is opened.
+#[tokio::test]
+async fn an_index_older_than_the_database_s_change_feed_is_built_again() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    let now = muster_core::Versionstamp::at(fx.clock.now()).unwrap();
+
+    // The feed reaches back past the overlap before the position: the same database.
+    let generation = stray_index(&fx.root(), now);
+    *fx.store.feed_start.lock().unwrap() = Some(now.saturating_sub(SignedDuration::from_secs(60)));
+    fx.start_polling(Duration::from_secs(3600));
+    let index = fx.ready().await;
+    assert_eq!(index.index_dir().unwrap(), generation, "opened");
+    assert_eq!(found(&index, "zebra"), ["uwb-7"]);
+    drop(index);
+    fx.crash().await;
+
+    // A restore: the feed starts after the position, and the index holds a task the
+    // database doesn't.
+    *fx.store.feed_start.lock().unwrap() = Some(now.saturating_sub(OVERLAP_LESS_A_SECOND));
+    fx.start_polling(Duration::from_secs(3600));
+    let index = fx.ready().await;
+    assert_ne!(index.index_dir().unwrap(), generation, "built again");
+    assert_eq!(found(&index, "zebra"), Vec::<String>::new());
+    assert_eq!(found(&index, "relay"), ["uwb-1"]);
+}
+
+/// Within the overlap before a position: a feed that starts there doesn't hold every commit
+/// a start reads again.
+const OVERLAP_LESS_A_SECOND: SignedDuration = SignedDuration::from_secs(4);
+
+/// The feed bringing an import's commit, stamped after the index's build began, builds the
+/// index again: imported history is one commit the keeper doesn't read task by task, and a
+/// crash may have lost the import route's ask. The new index holds the import and isn't built
+/// again for the same commit.
+#[tokio::test]
+async fn an_import_the_feed_brings_builds_the_index_again_once() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_millis(100));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.store.feed_paused.store(true, Ordering::SeqCst);
+    fx.store
+        .imported
+        .lock()
+        .unwrap()
+        .insert("uwb-2".parse().unwrap());
+    let id = fx.task("Walrus", "").await;
+    fx.note(&id, "an imported note").await;
+    assert_eq!(id.to_string(), "uwb-2");
+    // Time moves on, as it does while the keeper builds.
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.store.feed_paused.store(false, Ordering::SeqCst);
+    until_found(&fx, "walrus imported", &["uwb-2"]).await;
+    let built = fx.ready().await.index_dir().unwrap();
+    assert_ne!(built, generation, "built again");
+    // Several polls later, the same import hasn't built it again.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.ready().await.index_dir().unwrap(), built);
+}
+
+/// `Indexer::rebuild`, the import route's ask, builds the index again from the database.
+#[tokio::test]
+async fn a_rebuild_asked_for_builds_the_index_from_the_database() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    // Written and never handed over, nor read from the feed.
+    let _ = fx.task("Yak shaving", "").await;
+    assert_eq!(found(&*fx.fresh_index().await, "yak"), Vec::<String>::new());
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.state.search().rebuild();
+    until_found(&fx, "yak", &["uwb-2"]).await;
+    assert_ne!(fx.ready().await.index_dir().unwrap(), generation);
+}
+
+/// Holds the next build once it has read `uwb`'s tasks; the returned gate lets it go on.
+fn hold_the_build(fx: &Fx) -> Arc<tokio::sync::Semaphore> {
+    fx.store.build_held.store(false, Ordering::SeqCst);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fx.store.build_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    gate
+}
+
+/// Waits until the build is held after reading `uwb`'s tasks.
+async fn build_is_held(fx: &Fx) {
+    tokio::time::timeout(PATIENCE, async {
+        while !fx.store.build_held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the build reaches the gate");
+}
+
+/// A route writes and hands its task over while the build is held past the task's project,
+/// then the build goes on: the first search of the new index finds the write, with no read of
+/// the feed (the docs: a search sees every write `musterd` acknowledged before it; the audit
+/// of #504).
+async fn a_write_during_the_build_is_seen_by_the_first_search(
+    fx: &mut Fx,
+    gate: &tokio::sync::Semaphore,
+) {
+    build_is_held(fx).await;
+    let id = fx.task("Yak shaving", "").await;
+    fx.state.search().changed(&id);
+    gate.add_permits(1);
+    let _ = fx.ready().await;
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+}
+
+/// The first start, with no index.
+#[tokio::test]
+async fn a_write_handed_over_during_the_first_build_is_seen_by_the_next_search() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    let gate = hold_the_build(&fx);
+    fx.start_polling(Duration::from_secs(3600));
+    a_write_during_the_build_is_seen_by_the_first_search(&mut fx, &gate).await;
+}
+
+/// A restore: the index is of another database, and built again.
+#[tokio::test]
+async fn a_write_handed_over_during_a_restore_s_build_is_seen_by_the_next_search() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    let now = muster_core::Versionstamp::at(fx.clock.now()).unwrap();
+    let _ = stray_index(&fx.root(), now);
+    *fx.store.feed_start.lock().unwrap() = Some(now.saturating_sub(OVERLAP_LESS_A_SECOND));
+    let gate = hold_the_build(&fx);
+    fx.start_polling(Duration::from_secs(3600));
+    a_write_during_the_build_is_seen_by_the_first_search(&mut fx, &gate).await;
+    assert_eq!(
+        found(&*fx.fresh_index().await, "zebra"),
+        Vec::<String>::new()
+    );
+}
+
+/// An import's route asks for a build.
+#[tokio::test]
+async fn a_write_handed_over_during_an_import_s_build_is_seen_by_the_next_search() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    let gate = hold_the_build(&fx);
+    fx.state.search().rebuild();
+    a_write_during_the_build_is_seen_by_the_first_search(&mut fx, &gate).await;
+    assert_ne!(
+        fx.ready().await.index_dir().unwrap(),
+        generation,
+        "built again"
+    );
+}
+
+/// A write handed over while the keeper waits to try a failed open again is seen by the first
+/// search after the open, though the feed doesn't bring it.
+#[tokio::test]
+async fn a_write_handed_over_while_a_failed_open_waits_is_seen_by_the_next_search() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    // Where the feed starts can't be read, so the keeper builds, and the build fails.
+    fx.store.feed_paused.store(true, Ordering::SeqCst);
+    fx.store.failing_feed_start.store(true, Ordering::SeqCst);
+    fx.store.failing_build.store(true, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    tokio::time::timeout(PATIENCE, async {
+        while !matches!(fx.state.search().state(), IndexState::Failed(_)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the open fails");
+    fx.store.failing_feed_start.store(false, Ordering::SeqCst);
+    let id = fx.task("Yak shaving", "").await;
+    fx.state.search().changed(&id);
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+}
+
+/// A read of a handed-over task's text that fails while a search waits answers that search
+/// busy, and leaves the index serving with the task still pending: the next search reads it
+/// again and finds it. The index doesn't fail, for 5 s of answers that it is unavailable.
+#[tokio::test]
+async fn a_failed_read_of_a_task_s_text_answers_busy_and_keeps_the_index_serving() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    let id = fx.task("Yak shaving", "").await;
+    fx.state.search().changed(&id);
+    *fx.store.failing_texts.lock().unwrap() = 1;
+    assert_eq!(
+        fx.state.search().fresh().await.unwrap_err(),
+        NotReady::Behind
+    );
+    assert!(
+        matches!(fx.state.search().state(), IndexState::Ready(_)),
+        "still serving"
+    );
+    let index = fx.fresh_index().await;
+    assert_eq!(found(&index, "yak"), [id.to_string().as_str()]);
+    assert_eq!(index.index_dir().unwrap(), generation, "the same index");
 }
 
 /// The keeper reads the change feed through the feed's store, the notifier's connection in
@@ -444,4 +686,547 @@ async fn the_keeper_reads_the_feed_through_the_feeds_store_with_paging_of_its_ow
         .clone();
     assert!(pagings.len() > 1, "{pagings:?}");
     assert!(pagings.iter().all(|&p| p == pagings[0]), "{pagings:?}");
+}
+
+/// Watches the keeper of `fx` from now on: whether it is ever `Failed`.
+fn watch_for_failure(fx: &Fx) -> (JoinHandle<()>, Arc<AtomicBool>) {
+    let failed = Arc::new(AtomicBool::new(false));
+    let (state, seen) = (fx.state.clone(), Arc::clone(&failed));
+    let watching = tokio::spawn(async move {
+        loop {
+            if matches!(state.search().state(), IndexState::Failed(_)) {
+                seen.store(true, Ordering::SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    (watching, failed)
+}
+
+/// A read of a task's text that fails while a start catches up from the feed leaves the task
+/// pending, as it does once the index serves: the index opens and serves, and the first search
+/// reads the task again. The open doesn't fail, for 5 s of answers that the index is
+/// unavailable (the re-audit of #504).
+#[tokio::test]
+async fn a_failed_text_read_during_the_start_s_catch_up_leaves_the_task_pending() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    // Acknowledged by the last `musterd`, which stopped before the index took it in.
+    let id = fx.task("Yak shaving", "").await;
+    *fx.store.failing_texts.lock().unwrap() = 1;
+    fx.start_polling(Duration::from_secs(3600));
+    let (watching, failed) = watch_for_failure(&fx);
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    watching.abort();
+    assert_eq!(
+        *fx.store.failing_texts.lock().unwrap(),
+        0,
+        "the read failed"
+    );
+    assert!(!failed.load(Ordering::SeqCst), "the open failed");
+}
+
+/// An opened index whose change feed can't be read to its end at the start, as one holding a
+/// change set past the SDK's reply limit, is built again rather than opened again every 5 s for
+/// as long as the read fails: the new index holds what the feed couldn't bring, and serves.
+#[tokio::test]
+async fn an_opened_index_whose_feed_can_t_be_read_is_built_again_and_serves() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let id = fx.task("Yak shaving", "").await;
+    fx.store.failing_feed.store(true, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    let (watching, failed) = watch_for_failure(&fx);
+    assert_ne!(fx.ready().await.index_dir().unwrap(), generation, "built");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    // A route's write is seen, the feed still failing.
+    let otter = fx.task("Otter", "").await;
+    fx.state.search().changed(&otter);
+    assert_eq!(
+        found(&*fx.fresh_index().await, "otter"),
+        [otter.to_string().as_str()]
+    );
+    watching.abort();
+    assert!(!failed.load(Ordering::SeqCst), "the open failed");
+}
+
+/// The same when where the feed starts can't be read: the index is built again and serves.
+#[tokio::test]
+async fn an_index_whose_feed_start_can_t_be_read_is_built_again_and_serves() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let id = fx.task("Yak shaving", "").await;
+    fx.store.failing_feed_start.store(true, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    let (watching, failed) = watch_for_failure(&fx);
+    assert_ne!(fx.ready().await.index_dir().unwrap(), generation, "built");
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    watching.abort();
+    assert!(!failed.load(Ordering::SeqCst), "the open failed");
+}
+
+/// A start whose catch-up brings more tasks than a run of good text reads covers, while one
+/// read in three fails, keeps the chunks it read: what the failed read left pending drains a
+/// part at a time, and a search is soon answered with every task. Were each failed read to
+/// throw away the chunks read before it, four chunks would never be read in one go, and every
+/// search would be answered busy for as long as reads fail (the re-audit of #504, round 3).
+#[tokio::test]
+async fn a_backlog_drains_while_one_text_read_in_three_fails() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    // Acknowledged by the last `musterd`, which stopped before the index took them in: four
+    // chunks of the keeper's reads.
+    let mut backlog = Vec::new();
+    for _ in 0..4 * super::READ_AT_ONCE {
+        backlog.push(fx.task("Walrus", "").await.to_string());
+    }
+    backlog.sort();
+    fx.store.failing_text_every.store(3, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    let mut busy = 0;
+    let index = loop {
+        match fx.state.search().fresh().await {
+            Ok(index) => break index,
+            Err(NotReady::Behind) if busy < 10 => busy += 1,
+            Err(e) => panic!("still not served after {busy} busy answers: {e}"),
+        }
+    };
+    let mut hits = found(&index, "walrus");
+    hits.sort();
+    assert_eq!(hits, backlog, "stale");
+}
+
+/// A failed text read's partial commit keeps the recorded position: a crash before the rest
+/// of the backlog is read again loses nothing, even when the backlog is older than the overlap
+/// before the newest change the catch-up read (the re-audit of #504, round 4).
+#[tokio::test]
+async fn a_partial_commit_keeps_the_recorded_position_across_a_crash() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let mut backlog = Vec::new();
+    for _ in 0..4 * super::READ_AT_ONCE {
+        backlog.push(fx.task("Walrus", "").await.to_string());
+    }
+    backlog.sort();
+    // A later commit, past the overlap after the backlog: the position the catch-up reaches.
+    fx.clock.advance(SignedDuration::from_secs(6)).unwrap();
+    let _ = fx.task("Otter", "").await;
+    // The third read fails: two chunks are committed, and the rest stay pending.
+    fx.store.failing_text_every.store(3, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
+    // No search drains what is pending before the crash.
+    fx.crash().await;
+    fx.store.failing_text_every.store(0, Ordering::SeqCst);
+    fx.start_polling(Duration::from_secs(3600));
+    assert_eq!(
+        fx.ready().await.index_dir().unwrap(),
+        generation,
+        "opened again"
+    );
+    let mut hits = found(&*fx.fresh_index().await, "walrus");
+    hits.sort();
+    assert_eq!(hits, backlog, "lost");
+}
+
+/// Starts a keeper over an index that serves, with the next `fail` reads of the feed failing,
+/// or of where it starts if `start`: whether it opened that index, rather than build one.
+async fn opened_after_failed_feed_reads(start: bool, fail: usize) -> bool {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.crash().await;
+    let id = fx.task("Yak shaving", "").await;
+    if start {
+        fx.store.failing_feed_starts.store(fail, Ordering::SeqCst);
+    } else {
+        fx.store.failing_feed_reads.store(fail, Ordering::SeqCst);
+    }
+    fx.start_polling(Duration::from_secs(3600));
+    let opened = fx.ready().await.index_dir().unwrap() == generation;
+    assert_eq!(
+        found(&*fx.fresh_index().await, "yak"),
+        [id.to_string().as_str()],
+        "stale"
+    );
+    assert_eq!(fx.store.failing_feed_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fx.store.failing_feed_starts.load(Ordering::SeqCst), 0);
+    opened
+}
+
+/// A start reads the change feed, and where it starts, up to [`super::FEED_TRIES`] times
+/// before it builds the index instead: a read that fails one time fewer costs a second each,
+/// and the index opens; one that fails that many times has the index built (the user's
+/// decision of 2026-12-15).
+#[tokio::test]
+async fn a_start_reads_the_feed_three_times_before_it_builds() {
+    assert_eq!(super::FEED_TRIES, 3);
+    // The tries are a second apart (the same decision): two failed reads cost two seconds.
+    let began = std::time::Instant::now();
+    assert!(opened_after_failed_feed_reads(false, 2).await, "built");
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!opened_after_failed_feed_reads(false, 3).await, "opened");
+    assert!(opened_after_failed_feed_reads(true, 2).await, "built");
+    assert!(!opened_after_failed_feed_reads(true, 3).await, "opened");
+}
+
+/// Tests the re-audit of #504 (muster-271) wrote: a failed text read on the feed's path, and a
+/// stress test of the guarantee, busy and never stale, across builds, restarts and failed reads.
+mod audit {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    use tokio::sync::RwLock;
+
+    use super::*;
+
+    /// A word no other write uses, of consonants the stemmer leaves alone.
+    fn word(n: u64) -> String {
+        const ALPHA: &[u8] = b"bcdfghjklmnpqrtvwxz";
+        let mut s = String::from("zq");
+        let mut n = n;
+        loop {
+            s.push(char::from(ALPHA[usize::try_from(n % 19).unwrap()]));
+            n /= 19;
+            if n == 0 {
+                break;
+            }
+        }
+        s
+    }
+
+    fn ctx(clock: &MemClock, key: String) -> WriteContext {
+        clock.advance(SignedDuration::from_millis(1)).unwrap();
+        WriteContext {
+            agent: "mac:w1".parse().unwrap(),
+            idempotency: IdempotencyKey::new(key).unwrap(),
+            request_hash: RequestHash([7; 32]),
+            now: clock.now(),
+        }
+    }
+
+    fn new_task(title: &str) -> NewTask {
+        NewTask {
+            project: "uwb".parse().unwrap(),
+            title: Title::new(title).unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        }
+    }
+
+    /// A failed read of the text of tasks the feed brought leaves the index serving: the follower
+    /// goes back, and a later poll reads them again (the re-audit of #504).
+    #[tokio::test]
+    async fn a_failed_text_read_of_what_the_feed_brought_keeps_the_index_serving() {
+        let mut fx = Fx::new().await;
+        let _ = fx.task("Relay restart", "").await;
+        fx.start_polling(Duration::from_millis(50));
+        let generation = fx.ready().await.index_dir().unwrap();
+        *fx.store.failing_texts.lock().unwrap() = 3;
+        let _ = fx.task("Yak shaving", "").await;
+        let failed = Arc::new(AtomicBool::new(false));
+        let watching = {
+            let (state, failed) = (fx.state.clone(), Arc::clone(&failed));
+            tokio::spawn(async move {
+                loop {
+                    if matches!(state.search().state(), IndexState::Failed(_)) {
+                        failed.store(true, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        };
+        until_found(&fx, "yak", &["uwb-2"]).await;
+        watching.abort();
+        assert!(!failed.load(Ordering::SeqCst), "the index failed");
+        assert_eq!(
+            *fx.store.failing_texts.lock().unwrap(),
+            0,
+            "the reads failed"
+        );
+        assert_eq!(fx.ready().await.index_dir().unwrap(), generation);
+        assert!(matches!(fx.state.search().state(), IndexState::Ready(_)));
+    }
+
+    #[derive(Default, Debug)]
+    struct Counts {
+        ok: AtomicUsize,
+        building: AtomicUsize,
+        behind: AtomicUsize,
+        failed: AtomicUsize,
+        checked_words: AtomicUsize,
+        first_after_new_index: AtomicUsize,
+        first_after_restart: AtomicUsize,
+        writes: AtomicUsize,
+        rebuilds: AtomicUsize,
+        restarts: AtomicUsize,
+        text_faults: AtomicUsize,
+    }
+
+    /// Writers commit and hand over, as routes do, and only then count a write acknowledged;
+    /// searchers check that every write acknowledged before their `fresh()` is in the index
+    /// it answers with; meanwhile the index is built again for imports, the keeper is crashed
+    /// and started again (no write in flight across a crash: a process's routes die with it),
+    /// and text reads fail. Busy answers are fine; a stale `Ok` fails the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn stress_rebuilds_and_failed_text_reads() {
+        stress(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn stress_rebuilds_and_restarts() {
+        stress(false, true).await;
+    }
+
+    /// Failed text reads across restarts: a restart's catch-up leaves pending what they left
+    /// unread (the re-audit of #504, round 3).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn stress_rebuilds_failed_text_reads_and_restarts() {
+        stress(true, true).await;
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writers, searchers and the faults, which share the run's state, written out"
+    )]
+    async fn stress(faults: bool, restarts: bool) {
+        let fx = Fx::new().await;
+        let mem = Arc::clone(&fx.mem);
+        let store = Arc::clone(&fx.store);
+        let clock = fx.clock.clone();
+        let root = fx.root();
+        let start = |poll: Duration| {
+            let state = Fx::state_over(&store, &clock, Some(&root));
+            state.search().set_poll(poll);
+            let running = tokio::spawn(run(state.clone()));
+            (state, running)
+        };
+        let (state, running) = start(Duration::from_millis(200));
+        let _ = tokio::time::timeout(PATIENCE, state.search().wait_ready())
+            .await
+            .unwrap();
+        let live = Arc::new(RwLock::new((state, running)));
+        let acked: Arc<StdMutex<Vec<(TaskId, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let counts = Arc::new(Counts::default());
+        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut jobs = Vec::new();
+        for w in 0..4 {
+            let (mem, clock, live, acked, stop, counts, next) = (
+                Arc::clone(&mem),
+                clock.clone(),
+                Arc::clone(&live),
+                Arc::clone(&acked),
+                Arc::clone(&stop),
+                Arc::clone(&counts),
+                Arc::clone(&next),
+            );
+            jobs.push(tokio::spawn(async move {
+                let mut mine: Vec<TaskId> = Vec::new();
+                let mut n = 0_u64;
+                while !stop.load(Ordering::SeqCst) {
+                    n += 1;
+                    let k = next.fetch_add(1, Ordering::SeqCst);
+                    let w_ = word(k);
+                    let held = live.read().await;
+                    let id = if n.is_multiple_of(3) && !mine.is_empty() {
+                        let id = mine[usize::try_from(k).unwrap() % mine.len()].clone();
+                        let _ = mem
+                            .add_note(
+                                &ctx(&clock, format!("n{w}-{n}")),
+                                &id,
+                                NoteKind::Progress,
+                                w_.clone(),
+                                &rsp,
+                            )
+                            .await
+                            .unwrap();
+                        id
+                    } else {
+                        let task = fresh(
+                            mem.create_task(&ctx(&clock, format!("c{w}-{n}")), new_task(&w_), &rsp)
+                                .await
+                                .unwrap(),
+                        );
+                        mine.push(task.id.clone());
+                        task.id
+                    };
+                    held.0.search().changed(&id);
+                    acked.lock().unwrap().push((id, w_));
+                    drop(held);
+                    counts.writes.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let (live, acked, stop, counts) = (
+                Arc::clone(&live),
+                Arc::clone(&acked),
+                Arc::clone(&stop),
+                Arc::clone(&counts),
+            );
+            jobs.push(tokio::spawn(async move {
+                let mut generation = None;
+                let mut handle: Option<usize> = None;
+                while !stop.load(Ordering::SeqCst) {
+                    let snapshot: Vec<(TaskId, String)> = acked.lock().unwrap().clone();
+                    let (state, handle_id) = {
+                        let held = live.read().await;
+                        (held.0.clone(), counts.restarts.load(Ordering::SeqCst))
+                    };
+                    match state.search().fresh().await {
+                        Ok(index) => {
+                            counts.ok.fetch_add(1, Ordering::SeqCst);
+                            let dir = index.index_dir().unwrap();
+                            if generation.as_ref() != Some(&dir) {
+                                if generation.is_some() {
+                                    counts.first_after_new_index.fetch_add(1, Ordering::SeqCst);
+                                }
+                                generation = Some(dir);
+                            }
+                            if handle != Some(handle_id) {
+                                if handle.is_some() {
+                                    counts.first_after_restart.fetch_add(1, Ordering::SeqCst);
+                                }
+                                handle = Some(handle_id);
+                            }
+                            // The latest writes, most likely missing, and a sample of the rest.
+                            let len = snapshot.len();
+                            for (i, (id, w)) in snapshot.iter().enumerate() {
+                                if i + 40 < len && !i.is_multiple_of(37) {
+                                    continue;
+                                }
+                                let hits = found(&index, w);
+                                assert!(
+                                    hits.contains(&id.to_string()),
+                                    "STALE: {id} ({w}) acknowledged before the search, not in its answer {hits:?}"
+                                );
+                                counts.checked_words.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(NotReady::Building) => {
+                            counts.building.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(NotReady::Behind) => {
+                            counts.behind.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            if counts.failed.load(Ordering::SeqCst).is_multiple_of(500) {
+                                eprintln!("failed at {:?}: {e} (restarts {})", Instant::now(), counts.restarts.load(Ordering::SeqCst));
+                            }
+                            counts.failed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }));
+        }
+        let until = Instant::now() + Duration::from_secs(40);
+        let mut round = 0_u32;
+        while Instant::now() < until {
+            round += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
+            // of commits, not every commit since the test began.
+            clock.advance(SignedDuration::from_millis(250)).unwrap();
+            match round % 24 {
+                1 | 4 | 13 | 16 if faults => {
+                    *store.failing_texts.lock().unwrap() = 2;
+                    counts.text_faults.fetch_add(1, Ordering::SeqCst);
+                }
+                8 => {
+                    live.read().await.0.search().rebuild();
+                    counts.rebuilds.fetch_add(1, Ordering::SeqCst);
+                }
+                20 if restarts => {
+                    let mut held = live.write().await;
+                    held.1.abort();
+                    let _ = (&mut held.1).await;
+                    // The old process is gone, its index's files let go, before the next starts.
+                    held.0 = Fx::state_over(&store, &clock, None);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    *held = start(Duration::from_millis(if round % 48 == 20 {
+                        3_600_000
+                    } else {
+                        200
+                    }));
+                    counts.restarts.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for job in jobs {
+            job.await.unwrap();
+        }
+        eprintln!("stress: {counts:?}");
+        assert!(counts.first_after_new_index.load(Ordering::SeqCst) > 0);
+        assert!(!restarts || counts.restarts.load(Ordering::SeqCst) > 0);
+        assert!(counts.ok.load(Ordering::SeqCst) > 20);
+        // Once the writes stop, the last keeper (a restarted one, if there were restarts)
+        // serves, and every write acknowledged is in its index. Whether an answer came between
+        // restarts depends on the machine: a restart's catch-up of a few hundred tasks takes
+        // seconds in a debug build under load.
+        let state = live.read().await.0.clone();
+        *store.failing_texts.lock().unwrap() = 0;
+        let index = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Ok(index) = state.search().fresh().await {
+                    return index;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the last keeper serves");
+        for (id, w) in acked.lock().unwrap().iter() {
+            assert!(
+                found(&index, w).contains(&id.to_string()),
+                "STALE: {id} ({w}) acknowledged, not in the last keeper's index"
+            );
+        }
+        live.write().await.1.abort();
+    }
 }
