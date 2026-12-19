@@ -2886,10 +2886,13 @@ def proc_command(pid):
 
 
 def proc_start(pid):
-    """PID's start time as `ps` gives it ('' when ps can't say): with the pid, who it is."""
+    """PID's start time as `ps` gives it ('' when ps can't say): with the pid, who it is. `ps`
+    writes it in the caller's locale and time zone, and `close` (in a Rex pane) and `tell` (from
+    a launchd or systemd job) run in different ones: always the C locale and UTC."""
     try:
         with subprocess.Popen(["ps", "-p", str(pid), "-o", "lstart="], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, text=True) as ps:
+                              stderr=subprocess.DEVNULL, text=True,
+                              env=dict(os.environ, LC_ALL="C", TZ="UTC0")) as ps:
             return ps.communicate()[0].strip()
     except OSError:
         return ""

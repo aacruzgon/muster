@@ -1502,5 +1502,191 @@ class ReviveMoreTest(ReviveBase):
         self.assertEqual(os.listdir(self.ra.pools_dir()) if os.path.isdir(self.ra.pools_dir()) else [], [])
 
 
+def env_without_locale(**extra):
+    e = {k: v for k, v in os.environ.items() if k not in ("LANG", "LC_ALL", "LC_TIME")}
+    e.update(extra)
+    return e
+
+
+class ClosingMarkerEnvironmentTest(CloseBase):
+    """`close` writes the marker in its environment; `tell` checks it in its own (a Rex pane, an
+    SSH session, a launchd or systemd job). The close is alive throughout, so every check
+    during the stop must say "closing"."""
+
+    def check_during_close(self, close_env, tell_env):
+        d = self.worker()
+        seen = {}
+
+        def stop(meta, d_):
+            with mock.patch.dict(os.environ, tell_env, clear=True):
+                seen["closing"] = self.ra.closing_in_progress(d_)
+                seen["mark left"] = os.path.exists(os.path.join(d_, self.ra.CLOSING_MARK))
+            return " (stand-in: no turn)", True
+
+        with mock.patch.dict(os.environ, close_env, clear=True), \
+                mock.patch.object(self.ra, "codex_stop_turn", stop):
+            self.close()
+        return seen
+
+    def test_close_in_en_CA_tell_without_LANG(self):
+        seen = self.check_during_close(env_without_locale(LANG="en_CA.UTF-8"), env_without_locale())
+        self.assertTrue(seen["closing"])
+        self.assertTrue(seen["mark left"])
+
+    def test_close_and_tell_in_different_TZ(self):
+        seen = self.check_during_close(env_without_locale(TZ="America/Toronto"),
+                                       env_without_locale(TZ="UTC"))
+        self.assertTrue(seen["closing"])
+
+    def test_same_environment_still_holds(self):
+        seen = self.check_during_close(env_without_locale(LANG="en_CA.UTF-8"),
+                                       env_without_locale(LANG="en_CA.UTF-8"))
+        self.assertTrue(seen["closing"])
+
+
+class PoolDedupeTest(PoolBase):
+    """pool_full counts a (host, name) once: two different workers of one name on two hosts are
+    two, and two names on one host are two."""
+
+    def w(self, name, **k):
+        return dict({"name": name, "agent": "codex", "model": "", "account": "default"}, **k)
+
+    def test_same_name_on_two_hosts_counts_two(self):
+        self.set_config(pools={"codex": {"agent": "codex", "max": 2}})
+        msg = self.ra.pool_full(["codex"], "codex", "default",
+                                [("mac", self.w("w1")), ("pc", self.w("w1"))])
+        self.assertIsNotNone(msg)
+        self.assertIn("has 2", msg)
+
+    def test_two_names_on_one_host_count_two(self):
+        self.set_config(pools={"codex": {"agent": "codex", "max": 2}})
+        self.assertIsNotNone(self.ra.pool_full(["codex"], "codex", "default",
+                                               [("mac", self.w("a")), ("mac", self.w("b"))]))
+
+    def test_a_name_twice_on_one_host_counts_once(self):
+        self.set_config(pools={"codex": {"agent": "codex", "max": 2}})
+        self.assertIsNone(self.ra.pool_full(["codex"], "codex", "default",
+                                            [("mac", self.w("a")), ("mac", self.w("a"))]))
+
+
+class DelayByMethod(FakeCodexDaemon):
+    def __init__(self, path, delays=None, **kw):
+        self.delays = delays or {}
+        super().__init__(path, **kw)
+
+    def reply(self, conn, msg):
+        time.sleep(self.delays.get(msg["method"], 0))
+        return super().reply(conn, msg)
+
+
+class DeadlineTest(CodexTurnBase):
+    runs = HungDaemonPoolTest.runs
+
+    def test_a_slow_daemon_with_many_threads_stays_inside(self):
+        daemon = FakeCodexDaemon(self.sock, delay=0.4, thread_status="active")
+        self.addCleanup(daemon.stop)
+        self.runs(6)
+        with mock.patch.object(self.ra, "POOL_ASK_SECONDS", 1):
+            t0 = time.time()
+            rows = self.ra.live_workers("codex", "default")
+            took = time.time() - t0
+        self.assertLess(took, 1.4)
+        self.assertEqual(len(rows), 6)  # every turn is inProgress or not answered: all live
+
+    def test_drop_on_turns_list_counts_from_that_thread(self):
+        daemon = FakeCodexDaemon(self.sock, drop_on=("thread/turns/list",))
+        self.addCleanup(daemon.stop)
+        self.runs(3)
+        rows = self.ra.live_workers("codex", "default")
+        self.assertEqual(sorted(r["name"] for r in rows), ["c0", "c1", "c2"])
+        self.assertTrue(all(r["unsure"] for r in rows))
+
+
+    def test_a_slow_turns_list_stays_inside_too(self):
+        """The second call of a thread gets what is left, not what was left at connect."""
+        daemon = DelayByMethod(self.sock, delays={"thread/read": 1.0, "thread/turns/list": 1.5})
+        self.addCleanup(daemon.stop)
+        self.runs(1)
+        with mock.patch.object(self.ra, "POOL_ASK_SECONDS", 2):
+            t0 = time.time()
+            rows = self.ra.live_workers("codex", "default")
+            took = time.time() - t0
+        self.assertLess(took, 2.25)
+        self.assertTrue(rows and all(r.get("unsure") for r in rows))
+
+    def test_a_daemon_that_hangs_on_initialize_costs_the_deadline(self):
+        daemon = FakeCodexDaemon(self.sock, hang_on=("initialize",))
+        self.addCleanup(daemon.stop)
+        self.runs(2)
+        with mock.patch.object(self.ra, "POOL_ASK_SECONDS", 1):
+            t0 = time.time()
+            rows = self.ra.live_workers("codex", "default")
+            took = time.time() - t0
+        self.assertLess(took, 1.6)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r.get("unsure") for r in rows))
+
+
+class UnknownThreadDaemon(FakeCodexDaemon):
+    """Answers thread/read with an error for the threads in `unknown` (a deleted thread)."""
+
+    def __init__(self, path, unknown=(), **kw):
+        self.unknown = unknown
+        super().__init__(path, **kw)
+
+    def reply(self, conn, msg):
+        p = msg.get("params") or {}
+        if msg["method"] == "thread/read" and p.get("threadId") in self.unknown:
+            self.calls.append((msg["method"], p))
+            data = json.dumps({"id": msg["id"], "error": {"message": "no such thread"}}).encode()
+            conn.sendall(bytes([0x81, len(data)]) + data)
+            return
+        return super().reply(conn, msg)
+
+
+class UnknownThreadTest(CodexTurnBase):
+    runs = HungDaemonPoolTest.runs
+
+    def test_a_thread_the_daemon_doesnt_know_isnt_live_and_the_rest_are_asked(self):
+        daemon = UnknownThreadDaemon(self.sock, unknown=("th-0",))
+        self.addCleanup(daemon.stop)
+        self.runs(3)
+        rows = self.ra.live_workers("codex", "default")
+        self.assertEqual(sorted(r["name"] for r in rows), ["c1", "c2"])  # their turns run
+        self.assertFalse(any(r.get("unsure") for r in rows))
+
+
+
+
+class ClosingMarkerStartTest(CloseBase):
+    def test_close_writes_a_start_time_that_tell_checks(self):
+        d = self.worker()
+        seen = {}
+
+        def stop(meta, d_):
+            with open(os.path.join(d_, self.ra.CLOSING_MARK)) as f:
+                seen["pid"], _, seen["start"] = f.read().strip().partition("\n")
+            return " (stand-in)", True
+
+        with mock.patch.object(self.ra, "codex_stop_turn", stop):
+            self.close()
+        self.assertEqual(seen["pid"], str(os.getpid()))
+        self.assertTrue(seen["start"])  # not empty: tell has something to compare
+        self.assertEqual(seen["start"], self.ra.proc_start(os.getpid()))
+
+    def test_proc_start_says_when_a_process_started(self):
+        self.assertTrue(self.ra.proc_start(os.getpid()))
+        self.assertEqual(self.ra.proc_start(2 ** 22 + 99), "")
+
+    def test_a_marker_with_a_start_time_is_checked_against_the_process(self):
+        d = self.worker()
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        with open(mark, "w") as f:
+            f.write("%d\n%s" % (os.getpid(), self.ra.proc_start(os.getpid())))
+        self.assertTrue(self.ra.closing_in_progress(d))
+        with mock.patch.object(self.ra, "proc_start", lambda pid: ""):  # ps can't say: no match
+            self.assertFalse(self.ra.closing_in_progress(d))
+
+
 if __name__ == "__main__":
     unittest.main()
