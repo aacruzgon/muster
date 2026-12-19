@@ -280,20 +280,49 @@ fn may_open_a_childs_memory() -> bool {
 /// read its token and waits on a server that never answers: its memory and environment
 /// can't be opened, and its command line, which anyone may read, holds `flag` and not the
 /// token.
+///
+/// Where `/proc` is mounted with `hidepid=invisible` (systemd's `ProtectProc=invisible`,
+/// as on the CI runners), a process this one may not trace, which a non-dumpable one is,
+/// has no folder there at all: that is the same refusal, made stronger. A process that has
+/// exited has none either, so `connection`, the binary's one to the server, must still be
+/// open after the checks: it is closed when the binary exits.
 #[cfg(target_os = "linux")]
-fn assert_hidden(pid: u32, flag: &str) {
+fn assert_hidden(pid: u32, connection: &std::net::TcpStream, flag: &str) {
+    use std::io::{ErrorKind, Read as _};
+
+    let folder = format!("/proc/{pid}");
+    let invisible = match std::fs::metadata(&folder) {
+        Ok(_) => false,
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Err(e) => panic!("{flag} {folder}: {e}"),
+    };
     for file in ["mem", "environ"] {
-        let e = std::fs::File::open(format!("/proc/{pid}/{file}")).unwrap_err();
-        assert_eq!(
-            e.kind(),
-            std::io::ErrorKind::PermissionDenied,
-            "{flag} {file}: {e}"
-        );
+        let e = std::fs::File::open(format!("{folder}/{file}")).unwrap_err();
+        let refused = if invisible {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::PermissionDenied
+        };
+        assert_eq!(e.kind(), refused, "{flag} {file}: {e}");
     }
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-    let cmdline = String::from_utf8_lossy(&cmdline);
-    assert!(cmdline.contains(flag), "{cmdline:?}");
-    assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+    if !invisible {
+        let cmdline = std::fs::read(format!("{folder}/cmdline")).unwrap();
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        assert!(cmdline.contains(flag), "{cmdline:?}");
+        assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+    }
+    // Its request is read and dropped: then the end of the stream, not data, is what
+    // a closed connection gives.
+    connection.set_nonblocking(true).unwrap();
+    let mut buffer = [0; 4096];
+    loop {
+        match (&*connection).read(&mut buffer) {
+            Ok(0) => panic!("{flag}: the binary is gone, so its /proc folder proves nothing"),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{flag}: {e}"),
+        }
+    }
 }
 
 /// A running `muster renew --token-fd 3`, the token written before it started, once it
@@ -329,8 +358,8 @@ fn the_token_is_in_no_file_another_process_can_read() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
     drop(stdin);
-    let _connection = connected(&hang);
-    assert_hidden(child.id(), "--token-fd");
+    let connection = connected(&hang);
+    assert_hidden(child.id(), &connection, "--token-fd");
     child.kill().unwrap();
     child.wait().unwrap();
 }
@@ -374,7 +403,7 @@ fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
         .find_map(|l| l.strip_prefix("pid=").map(|p| p.parse().unwrap()))
         .expect("the caller wrote no token");
     let connection = connected(&hang);
-    assert_hidden(pid, "--token-socket");
+    assert_hidden(pid, &connection, "--token-socket");
     // No answer, ever: closing the connection ends the binary (it can't reach the
     // server), and then the caller, which waits for it.
     drop(connection);
@@ -413,8 +442,9 @@ fn an_attacker_in_the_window_never_gets_the_token() {
     assert_eq!(c["refused"], c["forged_sent"], "{out}");
     assert_eq!(c["written"], trials, "{out}");
     assert_eq!(c["unwritten"], "0", "{out}");
-    // Nothing was copied once the child went on but the maps its start-up reads before
-    // it hides itself (`late_files`): its sockets are made once it has hidden itself.
+    // No socket or pipe was copied once the child went on: it opens them only once it
+    // has hidden itself. (A file its loader or runtime opens read-only before that, a
+    // shared library or its own maps, may be: `late_files`.)
     assert_eq!(c["late_copies"], "0", "{out}");
     assert!(run.sent(TOKEN), "{out} {run:?}");
 }

@@ -215,6 +215,17 @@ def getfd(pidfd, n):
     return fd if fd >= 0 else None
 
 
+def startup_file(pid, fd):
+    """A read-only file the child's loader or runtime opens before `main` hides it: the
+    loader's cache and the shared libraries it maps, and the child's own maps, which
+    glibc's pthread_getattr_np reads for Rust's runtime."""
+    path = os.readlink(f"/proc/self/fd/{fd}")
+    return fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY and (
+        path in (f"/proc/{pid}/maps", "/etc/ld.so.cache")
+        or (path.startswith("/usr/lib/") and ".so" in os.path.basename(path))
+    )
+
+
 def attacker(pid, token, counts, stop):
     """Copies what it can of `pid`'s descriptors, for as long as it lives, and tries
     every socket copy both ways."""
@@ -294,9 +305,9 @@ def attacker(pid, token, counts, stop):
                 tried.add(key)
                 if first:
                     counts["window_copies"] += 1
-                elif os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/maps":
-                    # The child's start-up reads its own maps (glibc's
-                    # pthread_getattr_np, for Rust's runtime) before it hides itself:
+                elif startup_file(pid, fd):
+                    # A file the child's loader or runtime opens read-only before `main`
+                    # hides it (the SIGSTOP can land while it is still in ld.so):
                     # copyable, and harmless.
                     counts["late_files"] += 1
                 else:

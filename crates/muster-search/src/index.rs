@@ -26,6 +26,7 @@ use tantivy::{
 
 use crate::analyzer::{TOKENIZER, Words, query_words};
 use crate::collect::{NUMBER, PROJECT, Ranked};
+use crate::directory::IndexDirectory;
 use muster_core::TaskText;
 
 /// The version of the index's schema and analyzer. An index of another format is built again:
@@ -260,7 +261,7 @@ impl SearchIndex {
         if !dir.is_dir() {
             return Ok(Opened::Build(BuildReason::Missing));
         }
-        let index = match Index::open_in_dir(&dir) {
+        let index = match IndexDirectory::open(&dir).and_then(Index::open) {
             Ok(index) => with_tokenizer(index),
             Err(e) => return Ok(Opened::Build(BuildReason::Unreadable(e.to_string()))),
         };
@@ -603,7 +604,11 @@ impl Builder {
         let dir = root.join(&generation);
         fs::create_dir(&dir)?;
         let (schema, fields) = schema();
-        let index = with_tokenizer(Index::create_in_dir(&dir, schema)?);
+        let index = with_tokenizer(Index::create(
+            IndexDirectory::open(&dir)?,
+            schema,
+            tantivy::IndexSettings::default(),
+        )?);
         let writer = index.writer_with_num_threads(1, BUILD_HEAP)?;
         Ok(Self {
             root: root.to_owned(),

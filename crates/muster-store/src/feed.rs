@@ -919,6 +919,22 @@ pub(crate) async fn changes_since(
         .await
 }
 
+/// [`crate::Store::feed_start`]: the first change set of `task`'s feed, its own definition
+/// included, which `change_sets` leaves out. `task` and `event` are defined together, by the
+/// first migration or by the import of a restore.
+pub(crate) async fn feed_start(store: &SurrealStore) -> StoreResult<Option<Versionstamp>> {
+    store
+        .read(|tx| async move {
+            let first = page(&tx, FeedTable::Task, Versionstamp::ZERO, NonZeroU32::MIN).await;
+            let result = first.map(|rows| {
+                rows.first()
+                    .map(|row| Versionstamp::from_raw(row.versionstamp))
+            });
+            (tx, result)
+        })
+        .await
+}
+
 // ---------------------------------------------------------------------------------------------
 // Deferrals
 // ---------------------------------------------------------------------------------------------

@@ -122,6 +122,35 @@ fn a_database_whose_tables_were_only_defined_has_an_empty_feed() {
     });
 }
 
+/// The feed starts with the tables' definitions, before the first commit, and stays where it
+/// starts as commits follow; a database made later starts later, as a restored one does, its
+/// tables defined by the import (`musterd`'s search index tells the two apart by it).
+#[test]
+fn the_feed_starts_when_the_database_s_tables_were_defined() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let start = store.feed_start().await.unwrap().expect("the definitions");
+        let uwb = project(&store, "uwb").await;
+        let _ = create(&store, new_task(&uwb, "a")).await;
+        let first = whole(&store, 1000).await[0].versionstamp;
+        assert!(start < first, "{start:?} {first:?}");
+        let _ = create(&store, new_task(&uwb, "b")).await;
+        assert_eq!(store.feed_start().await.unwrap(), Some(start));
+
+        let Some((_later, restored)) = setup().await else {
+            return;
+        };
+        let later = restored
+            .feed_start()
+            .await
+            .unwrap()
+            .expect("the definitions");
+        assert!(later > first, "{later:?} {first:?}");
+    });
+}
+
 /// The same writes on a store: two tasks, then one that blocks the first under the second, an
 /// edit, a link and an unlink.
 async fn writes<S: Store>(store: &S) -> Vec<TaskId> {
