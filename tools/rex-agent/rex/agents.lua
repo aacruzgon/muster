@@ -154,8 +154,8 @@ rex.action{
       { id = "build", title = "build · Sonnet, high", subtitle = "well-scoped coding, fixes, tests" },
       { id = "deep", title = "deep · Opus, high", subtitle = "open-ended work, migrations, audits, review" },
       { id = "quick", title = "quick · Haiku, xhigh", subtitle = "lookups, sweeps, summaries, mechanical edits" },
-      { id = "codex", title = "Codex", subtitle = "your Codex defaults" },
-      { id = "agy", title = "Antigravity (agy)", subtitle = "your Antigravity CLI defaults" },
+      { id = "codex", title = "Codex", subtitle = "the model and effort your rex-agent config allows" },
+      { id = "agy", title = "Antigravity (agy)", subtitle = "the model your rex-agent config allows" },
     } }
     if role == nil then return end
     local cwd
@@ -185,8 +185,12 @@ rex.action{
     if not h then error("rex-agent didn't run: " .. tostring(err), 0) end
     h:write(brief)
     h:close_stdin()
-    local r = h:wait(20)
-    if r == nil then return "rex-agent spawn is still starting the worker; its tab will appear" end
+    local r = h:wait(25)
+    if r == nil then
+      -- It may be asking another host about a pool (up to 12 s a host), or refused by one: its
+      -- refusal then reaches no one here. `rex-agent status` shows whether the worker started.
+      return "rex-agent spawn is still starting the worker; its tab will appear (a refusal, such as a full pool, isn't shown here: check `rex-agent status`)"
+    end
     local stdout = table.concat(out)
     if not r.ok then error("rex-agent spawn failed: " .. table.concat(errs), 0) end
     local window = stdout:match('"window": "([^"]+)"')
