@@ -189,9 +189,6 @@ pub enum GateError {
     /// There are still unanswered decisions.
     #[error("the task has open decisions")]
     OpenDecisions,
-    /// The spawned task has yet to close, or an audit hasn't been spawned.
-    #[error("the current spawned task must close before retry")]
-    RetryTask,
     /// A step's round is exhausted.
     #[error("the step has no more rounds")]
     RoundLimit,
@@ -234,6 +231,12 @@ impl StepChange {
         self.run.round = *rounds;
         self.run.step.clone_from(&step.name);
         self.run.since = context.now;
+        if step.kind == StepKind::Work
+            && let Some(holder) = context.task.claim()
+            && !self.run.add_author(&holder.agent)
+        {
+            return Err(GateError::AuthorLimit);
+        }
         self.spawn = step
             .task
             .as_ref()
