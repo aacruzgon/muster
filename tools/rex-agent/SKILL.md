@@ -139,7 +139,9 @@ rex-agent config                                              # the settings in 
   as it was (also when the daemon accepts the connection and doesn't answer; a daemon that isn't
   running means no turn); `close --force` closes the pane anyway. While it stops the turn, a
   `tell` to the worker is refused (the marker names the closing process, so one left by an
-  interrupted or killed close is ignored, by pid and start time), so it can't start a turn nobody watches; a second look after the
+  interrupted or killed close is ignored, by pid and start time: `/proc` ticks on Linux, `ps` in
+  the C locale and UTC elsewhere; a live pid whose start time can't be read, as in a macOS
+  sandbox, still holds), so it can't start a turn nobody watches; a second look after the
   stop catches a turn started in between.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
