@@ -567,8 +567,7 @@ pub(crate) mod tests {
         let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
         let mut iov = [io::IoSliceMut::new(&mut byte)];
         // Close-on-exec, as a caller's should be: a child another test starts keeps no
-        // copy of it once it runs its program ([`wait_for_the_end`]). macOS has no
-        // `MSG_CMSG_CLOEXEC`.
+        // copy of it once it runs its program ([`wait_for_the_end`]).
         #[cfg(target_os = "linux")]
         let flags = MsgFlags::MSG_CMSG_CLOEXEC;
         #[cfg(not(target_os = "linux"))]
@@ -583,7 +582,25 @@ pub(crate) mod tests {
             close_inherited(fds[0]);
             return None;
         }
-        Some(fds[0])
+        #[cfg(target_os = "linux")]
+        let fd = fds[0];
+        // macOS has no `MSG_CMSG_CLOEXEC`, and setting the flag after needs an `AsFd`,
+        // which a received number gives only through `unsafe`: opening `/dev/fd/N` there
+        // is `dup(N)`, and std opens close-on-exec. The copy shares the socket's open
+        // file, so it reads as well; it is opened for writing only because macOS refuses
+        // to open for reading a socket its collector of descriptors in flight reached
+        // ([`open_socket`]), as it can one [`read_socket`] sent.
+        #[cfg(not(target_os = "linux"))]
+        let fd = {
+            use std::os::fd::IntoRawFd as _;
+            let copy = std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("/dev/fd/{}", fds[0]))
+                .unwrap();
+            close_inherited(fds[0]);
+            copy.into_raw_fd()
+        };
+        Some(fd)
     }
 
     /// Waits until the peer of socket `fd` is gone: the end of the stream, which comes
@@ -946,6 +963,36 @@ pub(crate) mod tests {
             matches!(e, TokenFdError::NotSent { fd, .. } if fd == m),
             "{e:?}"
         );
+    }
+
+    /// A socket [`receive`] gives a test reaches no child another test starts: it is
+    /// close-on-exec, on macOS too.
+    #[cfg(unix)]
+    #[test]
+    fn a_received_socket_is_close_on_exec() {
+        use std::os::fd::AsRawFd as _;
+
+        use nix::sys::socket::{ControlMessage, MsgFlags, UnixAddr, sendmsg};
+
+        // `receive` takes only what a hidden CLI sent.
+        hide().unwrap();
+        let (ours, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (sent, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        sendmsg::<UnixAddr>(
+            cli.as_raw_fd(),
+            &[io::IoSlice::new(b"\n")],
+            &[ControlMessage::ScmRights(&[sent.as_raw_fd()])],
+            MsgFlags::empty(),
+            None,
+        )
+        .unwrap();
+        let fd = receive(&ours).unwrap();
+        let reached = std::process::Command::new("test")
+            .args(["-e", &format!("/dev/fd/{fd}")])
+            .status()
+            .unwrap();
+        close_inherited(fd);
+        assert!(!reached.success(), "descriptor {fd} reached a child");
     }
 
     /// Whether this process was dumpable when [`socket_pair`] last made a pair.
