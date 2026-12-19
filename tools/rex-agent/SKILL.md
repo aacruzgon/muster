@@ -136,7 +136,9 @@ rex-agent config                                              # the settings in 
   watcher, interrupts the turn in progress on the worker's thread (`turn/interrupt`) and
   checks that it is no longer `inProgress`; its output says so (`interrupted its Codex turn ...;
   confirmed`). If the turn can't be confirmed stopped, `close` refuses and leaves the worker
-  as it was; `close --force` closes the pane anyway.
+  as it was (also when the daemon accepts the connection and doesn't answer; a daemon that isn't
+  running means no turn); `close --force` closes the pane anyway. While it stops the turn, a
+  `tell` to the worker is refused, so it can't start a turn nobody watches.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
 Run files live in `~/.claude/rex-agent/runs/<name>/`: `task.md`, `status.json`, `result.md`
@@ -692,16 +694,33 @@ another file (a spawn passes it on to the worker).
 | `agents_session` | `"agents"` | the Rex session an SSH spawn opens its worker in |
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
 
-The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's memory. With
-`codex_models` or `codex_efforts` set, `--codex-arg` can't carry `-m`, `-p` or `-c model...` /
-`-c model_reasoning_effort...`; with `agy_models` set, `--agy-arg` can't carry `--model`;
-`resume` and `revive` keep a worker's recorded launch. Pools are checked per account (`--account`)
-and run side by side: one Codex worker, one agy Gemini worker and one agy Claude+GPT worker at
-once, say. The check asks each host in `hosts` over SSH (`rex-agent live`, an internal command, so
-every machine needs the same install) and **refuses** when one can't answer. "Live" means the
-pane is open: close the worker (or let it exit) to free its pool. An agy spawn with no model (no
-`--model`, no `agy_models`) isn't in a pool that has a `match`, so set `agy_models` wherever pools
-are set.
+The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's memory.
+
+- **Lists.** With `codex_models` or `codex_efforts` set, `--codex-arg` is an **allow-list**, not a
+  list of refused spellings (clap and agy's Go flag parser each have spellings a deny-list
+  missed): only `-s`/`--sandbox`, `-a`/`--ask-for-approval`, `--add-dir`, `--remote`,
+  `--approve-for-me`, `--dangerously-bypass-approvals-and-sandbox`, `--search`, `--no-alt-screen`,
+  `--no-daemon`, and `-c`/`--config` with a `sandbox_workspace_write.`, `permissions.` or
+  `shell_environment_policy.` key (or `approval_policy`, `sandbox_mode`) get through, joined
+  (`-cKEY=V`, `-sVALUE`) or not. Any other argument is refused, whatever it sets. With `agy_models`
+  set, `--agy-arg` may carry only `--mode`, `--add-dir`, `--sandbox`,
+  `--dangerously-skip-permissions` and `--disable-slash-commands`, with one or two dashes. The
+  model and effort go through `--model` and `--effort`. `resume` keeps a worker's recorded launch.
+- **Pools** are checked per account (`--account`) and run side by side: one Codex worker, one agy
+  Gemini worker and one agy Claude+GPT worker at once, say. Workers on this machine are counted
+  first; then each host in `hosts` is asked over SSH (`rex-agent live`, an internal command, so
+  every machine needs the same install and a running Rex). A host that can't answer, or a Rex
+  that can't say which panes are open, **refuses** the spawn: the pool is never guessed empty.
+- **Live** means the pane is open (close the worker, or let it exit, to free its pool), a spawn
+  that is starting (it reserves its place under a lock before it asks the other hosts, and
+  releases it when it fails; two spawns at once, even one on each machine, can't both start),
+  or a Codex worker whose pane is gone while its thread still has a turn in progress on the
+  daemon (a pane closed by hand doesn't stop the turn). That last one is only counted: nothing
+  interrupts it, so `revive` still works.
+- **`revive`** checks the pools for a worker that isn't live (a closed or exited one), counting
+  what the same call has already restarted, and refuses what would go over `max`.
+- An agy spawn with no model (no `--model`, no `agy_models`) is refused while an agy pool names
+  models: agy's own default could be any of them.
 
 A file that doesn't parse, or a setting of the wrong type, stops every command with what to
 fix (the worker guard hook still refuses what it refuses). A key the script doesn't know is

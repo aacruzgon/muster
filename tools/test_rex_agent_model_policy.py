@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -51,6 +52,8 @@ class Base(unittest.TestCase):
         spec = importlib.util.spec_from_loader(loader.name, loader)
         self.ra = importlib.util.module_from_spec(spec)
         loader.exec_module(self.ra)
+        # Never the real daemon: a socket that nothing listens on, unless a test starts one.
+        self.ra.CODEX_SOCK = os.path.join(self.tmp.name, "no-daemon.sock")
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -84,7 +87,7 @@ class Base(unittest.TestCase):
         with open(os.path.join(d, "meta.json"), "w") as f:
             json.dump(meta, f)
         with open(os.path.join(d, "status.json"), "w") as f:
-            json.dump({"state": state, "turn": 0}, f)
+            json.dump({"state": state, "turn": 0, "updated": time.time()}, f)
         return d
 
 
@@ -92,14 +95,18 @@ class SpawnBase(Base):
     """`rex-agent spawn ...` through the real argument parser, stopped where _spawn would open a
     pane: what it would have started with (agent, model, effort, account label)."""
 
-    def spawn(self, *argv):
+    during = None  # called inside the spawn, where it would open its pane
+
+    def spawn(self, *argv, name="w1"):
         ra, seen = self.ra, {}
 
         def stop(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort,
                  claim, started):
             seen.update(agent=agent, model=model, effort=effort, label=label)
+            if self.during:
+                self.during()
 
-        with mock.patch.object(sys, "argv", ["rex-agent", "spawn", "-s", "session:s", "-n", "w1"]
+        with mock.patch.object(sys, "argv", ["rex-agent", "spawn", "-s", "session:s", "-n", name]
                                + list(argv) + ["brief"]), \
                 mock.patch.object(ra, "_spawn", stop), \
                 mock.patch.object(ra, "ensure_codex_daemon", lambda *a, **k: None), \
@@ -109,9 +116,9 @@ class SpawnBase(Base):
             ra.main()
         return seen
 
-    def refused_spawn(self, *argv):
+    def refused_spawn(self, *argv, **kw):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.spawn(*argv)
+            self.spawn(*argv, **kw)
         return self.ra._last_die[0]
 
 
@@ -172,12 +179,39 @@ class CodexPolicyTest(SpawnBase):
                          "--codex-arg=sandbox_workspace_write.network_access=true")
         self.assertEqual(got["model"], "gpt-6.2-astra")
 
+    def test_the_allow_list_refuses_every_spelling_of_a_model_effort_or_profile(self):
+        # The audit's bypasses (clap takes a value glued to a short flag; the later -c wins) and
+        # the keys that set an effort or model without being named so.
+        for arg in (["-cmodel_reasoning_effort=xhigh"], ["-c", "plan_mode_reasoning_effort=xhigh"],
+                    ["-pdeep"], ["-m", "x"], ["-mgpt-x"], ["--model", "x"], ["--model=x"],
+                    ["--config=model=\"x\""], ["-c", "model_provider=x"], ["-cmodel=x"],
+                    ["-c", "profiles.p.model=x"], ["--oss"], ["--enable=fast"], ["-c"],
+                    ["-i", "pic.png"], ["hello"], ["-C", "/elsewhere"], ["-s"]):
+            self.assertIsNotNone(self.ra.codex_arg_refusal(arg), arg)
+            self.refused_spawn("--agent", "codex", *["--codex-arg=" + x for x in arg])
+
+    def test_the_allow_list_passes_sandbox_and_approval_settings(self):
+        for arg in (["-s", "workspace-write"], ["-sread-only"], ["--sandbox=read-only"],
+                    ["-a", "never"], ["-anever"], ["--ask-for-approval", "on-request"],
+                    ["--add-dir", "/x"], ["--add-dir=/x"], ["--remote", "unix://"],
+                    ["-c", "sandbox_workspace_write.network_access=true"],
+                    ["-csandbox_workspace_write.network_access=false"],
+                    ["--config=approval_policy=\"never\""], ["-c", "permissions.x.network.enabled=true"],
+                    ["--approve-for-me"], ["--dangerously-bypass-approvals-and-sandbox"],
+                    ["--no-daemon"], ["--search"], []):
+            self.assertIsNone(self.ra.codex_arg_refusal(arg), arg)
+        got = self.spawn("--agent", "codex", "--codex-arg=-s", "--codex-arg=read-only",
+                         "--codex-arg=-csandbox_workspace_write.network_access=false")
+        self.assertEqual(got["model"], "gpt-6.2-astra")
+
     def test_only_one_list_set(self):
         self.configure(codex_efforts=["medium", "high"])
         got = self.spawn("--agent", "codex")
         self.assertEqual((got["model"], got["effort"]), (None, "medium"))
         self.assertEqual(self.spawn("--agent", "codex", "--model", "anything")["model"], "anything")
         self.assertIn("medium, high", self.refused_spawn("--agent", "codex", "--effort", "low"))
+        # The allow-list holds with either list set.
+        self.refused_spawn("--agent", "codex", "--codex-arg=-cmodel_reasoning_effort=xhigh")
 
     def test_no_policy_is_todays_behaviour(self):
         self.configure()
@@ -213,6 +247,8 @@ class PoolBase(SpawnBase):
             return self.remote_answer(host, args)
 
         for p in (mock.patch.object(self.ra, "remote", remote),
+                  mock.patch.object(self.ra, "rex_answers", lambda: True),
+                  mock.patch.object(self.ra, "PANE_GRACE", 0),
                   mock.patch.object(self.ra, "pane_alive", lambda meta: True)):
             p.start()
             self.addCleanup(p.stop)
@@ -225,11 +261,11 @@ class PoolBase(SpawnBase):
         cfg["self"] = "mac"
         self.configure(**cfg)
 
-    def codex(self, *argv):
-        return self.spawn("--agent", "codex", *argv)
+    def codex(self, *argv, **kw):
+        return self.spawn("--agent", "codex", *argv, **kw)
 
-    def agy(self, *argv):
-        return self.spawn("--agent", "agy", *argv)
+    def agy(self, *argv, **kw):
+        return self.spawn("--agent", "agy", *argv, **kw)
 
     def refused_agy(self, *argv):
         return self.refused_spawn("--agent", "agy", *argv)
@@ -249,10 +285,68 @@ class AgyModelTest(PoolBase):
         self.assertIn("--model", self.refused_agy("--agy-arg=--model=claude-x"))
         self.assertIn("--model", self.refused_agy("--agy-arg=--model", "--agy-arg=claude-x"))
 
-    def test_no_list_is_todays_behaviour(self):
+    def test_agy_reads_go_style_flags_so_every_spelling_of_model_is_refused(self):
+        # agy parses with Go's flag package: -model is --model, and the --agy-arg comes last.
+        for arg in (["-model", "claude-opus-5-5-high"], ["-model=claude-opus-5-5-high"],
+                    ["--model=claude-opus-5-5-high"], ["--agent=x"], ["-settings", "{}"],
+                    ["--settings={}"], ["--effort", "max"], ["-p"], ["hello"], ["---model=x"],
+                    ["--mode"]):
+            self.assertIsNotNone(self.ra.agy_arg_refusal(arg), arg)
+            self.refused_agy(*["--agy-arg=" + x for x in arg])
+
+    def test_the_allow_list_passes_mode_folders_and_boolean_flags(self):
+        for arg in (["--mode", "plan"], ["-mode", "plan"], ["--mode=plan"], ["-mode=accept-edits"],
+                    ["--add-dir", "/x"], ["--sandbox"], ["-sandbox=true"],
+                    ["--dangerously-skip-permissions"], ["--disable-slash-commands"], []):
+            self.assertIsNone(self.ra.agy_arg_refusal(arg), arg)
+        self.assertEqual(self.agy("--agy-arg=-mode", "--agy-arg=plan")["model"], "gemini-4-neon-high")
+
+    def test_agy_arg_model_reads_every_spelling_and_the_last_wins(self):
+        f = self.ra.agy_arg_model
+        self.assertIsNone(f([]))
+        self.assertEqual(f(["--model", "a"]), "a")
+        self.assertEqual(f(["-model", "a"]), "a")
+        self.assertEqual(f(["-model=a"]), "a")
+        self.assertEqual(f(["--model=a", "-model", "b"]), "b")
+        self.assertIsNone(f(["--mode", "model"]))
+
+    def test_a_model_given_through_agy_arg_without_a_list_is_not_passed_twice(self):
+        self.set_config(agy_models=[], pools={})
+        seen = {}
+        with mock.patch.object(self.ra, "write_agy_hooks", lambda *x, **k: self.tmp.name), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                mock.patch.object(self.ra, "share_root", lambda: self.tmp.name), \
+                mock.patch.object(self.ra, "agy_bin", lambda: "/bin/agy"), \
+                mock.patch.object(self.ra, "rex", lambda *a, **k: (_ for _ in ()).throw(RuntimeError)):
+            a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False,
+                                   permission_mode=None, agy_arg=["-model", "claude-x"], split=False)
+            d = self.ra.run_dir("dup")
+            cwd = os.path.join(self.tmp.name, "plain")
+            os.makedirs(cwd)
+            with self.assertRaises(RuntimeError):
+                self.ra._spawn(a, "session:s", "dup", d, "brief", cwd, "agy", None, None, [],
+                               "claude-x", None, None, [])
+        with open(os.path.join(d, "first-launch.json")) as f:
+            cmd = json.load(f)["cmd"]
+        self.assertNotIn("--model", cmd)
+        self.assertEqual(cmd.count("claude-x"), 1)
+
+    def test_a_spawn_with_no_model_is_refused_while_an_agy_pool_names_models(self):
         self.set_config(agy_models=[])
+        msg = self.refused_agy()
+        self.assertIn("agy_models", msg)
+        # A pool with no `match` takes any model, known or not; and no agy pool, no question.
+        self.set_config(agy_models=[], pools={"agy": {"agent": "agy"}})
+        self.assertIsNone(self.agy()["model"])
+        self.set_config(agy_models=[], pools={"codex": {"agent": "codex"}})
+        self.assertIsNone(self.agy()["model"])
+
+    def test_no_list_is_todays_behaviour(self):
+        self.set_config(agy_models=[], pools={})
         self.assertIsNone(self.agy()["model"])  # agy's own
         self.assertEqual(self.agy("--model", "claude-x")["model"], "claude-x")
+        self.set_config(agy_models=[])
         # A model in --agy-arg still counts for the pools.
         self.add_run(self.mine, "g1", model="claude-opus-5-5-high", block="block:g1")
         self.assertIn("g1", self.refused_agy("--agy-arg=--model=gpt-x"))
@@ -313,8 +407,7 @@ class PoolTest(PoolBase):
     def test_a_done_worker_whose_pane_is_open_is_live_but_one_whose_pane_is_gone_is_not(self):
         self.add_run(self.mine, "idle", model="claude-opus-5-5-high", state="done", block="block:i")
         self.assertIn("idle", self.refused_agy("--model", "claude-opus-5-5-high"))
-        with mock.patch.object(self.ra, "pane_alive", lambda meta: False), \
-                mock.patch.object(self.ra, "PANE_GRACE", 0):
+        with mock.patch.object(self.ra, "pane_alive", lambda meta: False):
             self.assertEqual(self.agy("--model", "claude-opus-5-5-high")["agent"], "agy")
 
     def test_the_account_is_the_one_asked_for(self):
@@ -381,6 +474,186 @@ class PoolTest(PoolBase):
             self.assertIn("pcx on pc", self.refused_spawn("--agent", "codex"))
             self.assertEqual(self.agy("--account", "spare", "--model", "claude-opus-5-5-high")["label"],
                              "spare")
+
+
+class ReservationTest(PoolBase):
+    """A spawn that has passed the check holds its place until its run exists (the audit's race)."""
+
+    def reservations(self):
+        d = self.ra.pools_dir()
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_a_second_spawn_while_the_first_is_starting_is_refused(self):
+        inner = {}
+
+        def second():
+            self.during = None
+            inner["reserved"] = self.reservations()
+            inner["msg"] = self.refused_spawn("--agent", "codex", name="w2")
+
+        self.during = second
+        self.codex()
+        self.assertEqual(inner["reserved"], ["w1.json"])
+        self.assertIn("w1 on mac", inner["msg"])
+        # The first spawn is over (its stand-in never wrote a run): the place is free again.
+        self.assertEqual(self.reservations(), [])
+        self.assertEqual(self.codex(name="w3")["agent"], "codex")
+
+    def test_the_reservation_is_released_when_the_spawn_fails(self):
+        def fail():
+            raise RuntimeError("worktree add failed")
+
+        self.during = fail
+        with self.assertRaises(RuntimeError):
+            self.codex()
+        self.assertEqual(self.reservations(), [])
+
+    def test_the_reservation_is_written_before_the_other_host_is_asked(self):
+        seen = []
+        self.remote_answer = lambda h, args: seen.append(self.reservations()) or \
+            subprocess.CompletedProcess(args, 0, "[]", "")
+        self.codex()
+        self.assertEqual(seen, [["w1.json"]])
+
+    def test_a_refusal_by_the_other_host_releases_the_reservation(self):
+        self.remote_answer = lambda h, args: subprocess.CompletedProcess(args, 255, "", "no route")
+        self.refused_spawn("--agent", "codex")
+        self.assertEqual(self.reservations(), [])
+
+    def test_a_spawn_on_each_machine_at_once_makes_both_refuse(self):
+        """This machine's spawn sees the other's reservation, which `live` reports there."""
+        ws = [{"name": "pcw", "agent": "codex", "model": "", "account": "default"}]
+        self.remote_answer = lambda h, args: subprocess.CompletedProcess(args, 0, json.dumps(ws), "")
+        self.assertIn("pcw on pc", self.refused_spawn("--agent", "codex"))
+        self.assertEqual(self.reservations(), [])
+
+    def test_a_reservation_whose_process_is_gone_is_dropped(self):
+        os.makedirs(self.ra.pools_dir())
+        path = os.path.join(self.ra.pools_dir(), "old.json")
+        with open(path, "w") as f:
+            json.dump({"name": "old", "agent": "codex", "model": "", "account": "default",
+                       "pid": 2 ** 22 + 12345}, f)
+        self.assertEqual(self.codex()["agent"], "codex")
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_reservation_stops_counting_once_its_run_has_a_meta_json(self):
+        """The run's own record counts then, not both."""
+        self.set_config(pools={"codex": {"agent": "codex", "max": 2}})
+        os.makedirs(self.ra.pools_dir())
+        with open(os.path.join(self.ra.pools_dir(), "r1.json"), "w") as f:
+            json.dump({"name": "r1", "agent": "codex", "model": "", "account": "default",
+                       "pid": os.getpid()}, f)
+        self.add_run(self.mine, "r1", agent="codex", block="block:r")
+        self.assertEqual(len(self.ra.live_workers("codex", "default")), 1)
+        self.assertEqual(self.codex()["agent"], "codex")  # one of two places is used
+
+    def test_the_check_and_the_reservation_are_one_step_under_the_lock(self):
+        events, real = [], self.ra.pools_lock
+
+        @contextlib.contextmanager
+        def lock():
+            events.append("locked")
+            with real():
+                yield
+            events.append("unlocked")
+
+        self.remote_answer = lambda h, args: events.append("asked") or \
+            subprocess.CompletedProcess(args, 0, "[]", "")
+        with mock.patch.object(self.ra, "pools_lock", lock):
+            self.codex()
+        self.assertEqual(events, ["locked", "unlocked", "asked"])  # reserved inside the lock
+        # A real second process blocks on the lock while this one holds it.
+        with real():
+            p = subprocess.Popen([sys.executable, "-c", (
+                "import importlib.machinery as m, importlib.util as u;"
+                "l=m.SourceFileLoader('r',%r);sp=u.spec_from_loader('r',l);r=u.module_from_spec(sp);"
+                "l.exec_module(r)\nwith r.pools_lock(): print('got it')") % SCRIPT],
+                stdout=subprocess.PIPE, text=True, env=dict(os.environ))
+            time.sleep(0.5)
+            self.assertIsNone(p.poll())  # still waiting
+        self.assertIn("got it", p.communicate(timeout=10)[0])
+
+
+class RexDownTest(PoolBase):
+    def test_workers_are_not_counted_gone_when_rex_cant_be_asked(self):
+        self.add_run(self.mine, "cx", agent="codex", block="block:c")
+        with mock.patch.object(self.ra, "pane_alive", lambda meta: False), \
+                mock.patch.object(self.ra, "rex_answers", lambda: False):
+            self.assertIn("Rex doesn't answer", self.refused(self.ra.live_workers, "codex", "default"))
+            self.assertIn("Rex doesn't answer", self.refused_spawn("--agent", "codex"))
+            # `live` for another host's spawn exits non-zero with nothing on stdout.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.refused(self.ra.cmd_live, argparse.Namespace(agent="codex", account="default"))
+            self.assertEqual(out.getvalue(), "")
+
+    def test_the_grace_for_a_gone_pane_is_spent_once_not_per_worker(self):
+        for i in range(8):
+            self.add_run(self.mine, "old%d" % i, agent="codex", state="working", block="block:%d" % i)
+        slept = []
+        with mock.patch.object(self.ra, "pane_alive", lambda meta: False), \
+                mock.patch.object(self.ra.time, "sleep", lambda t: slept.append(t)):
+            self.ra.live_workers("codex", "default")
+        self.assertEqual(slept, [self.ra.PANE_GRACE])
+
+
+class ReviveTest(PoolBase):
+    def old_worker(self, name="old", state="closed", model="gpt-6.2-astra"):
+        d = self.add_run(self.mine, name, agent="codex", state=state, block="block:" + name,
+                         model=model, codex_thread="th-" + name, cwd=self.tmp.name,
+                         launch=["env", "/bin/codex", "-C", self.tmp.name, "-m", model])
+        with open(os.path.join(d, "codex.json"), "w") as f:
+            json.dump({"thread": "th-" + name}, f)
+
+    def revive(self, *names):
+        out = io.StringIO()
+        with mock.patch.object(self.ra, "session_layout", lambda s: ([], [])), \
+                mock.patch.object(self.ra, "pane_alive",
+                                  lambda meta: not meta.get("block", "").startswith("block:old")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.cmd_revive(argparse.Namespace(names=list(names), dry_run=True, session=None))
+        return out.getvalue()
+
+    def test_reviving_while_another_worker_holds_the_pool_is_refused(self):
+        self.add_run(self.mine, "live1", agent="codex", block="block:1", model="gpt-6.2-astra")
+        self.old_worker()
+        out = self.revive("old")
+        self.assertIn("can't revive", out)
+        self.assertIn("live1 on mac", out)
+        self.assertNotIn("would run", out)
+
+    def test_reviving_into_a_free_pool_goes_ahead(self):
+        self.old_worker()
+        self.assertIn("would run", self.revive("old"))
+
+    def test_reviving_when_another_host_holds_the_pool_is_refused(self):
+        self.old_worker()
+        ws = [{"name": "pcw", "agent": "codex", "model": "", "account": "default"}]
+        self.remote_answer = lambda h, args: subprocess.CompletedProcess(args, 0, json.dumps(ws), "")
+        self.assertIn("pcw on pc", self.revive("old"))
+        self.remote_answer = lambda h, args: subprocess.CompletedProcess(args, 255, "", "no route")
+        self.assertIn("can't ask pc", self.revive("old"))
+
+    def test_two_workers_of_one_pool_are_not_both_revived_by_one_call(self):
+        self.old_worker("old1")
+        self.old_worker("old2")
+        calls = []
+        real = self.ra.rex
+        out = io.StringIO()
+
+        def rex(*a, **k):
+            calls.append(a)
+            return subprocess.CompletedProcess(a, 0, json.dumps({"window_id": "w", "block_ids": ["b"]}), "")
+
+        with mock.patch.object(self.ra, "session_layout", lambda s: ([], [])), \
+                mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "pane_alive",
+                                  lambda meta: not meta.get("block", "").startswith("block:old")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.cmd_revive(argparse.Namespace(names=["old1", "old2"], dry_run=False, session=None))
+        self.assertIn("old1: revived", out.getvalue())
+        self.assertIn("old2: can't revive", out.getvalue())
+        self.assertIn("old1 on mac", out.getvalue())
 
 
 class FakeCodexDaemon:
@@ -551,7 +824,7 @@ class CloseTest(Base):
     def test_a_daemon_that_doesnt_answer_means_no_turn_to_stop(self):
         d = self.worker()
         out = self.close()
-        self.assertIn("didn't answer", out)
+        self.assertIn("isn't running", out)
         self.assertEqual(self.status(d), "closed")
 
     def test_a_turn_that_wont_stop_refuses_the_close_and_leaves_the_worker_as_it_was(self):
@@ -578,6 +851,112 @@ class CloseTest(Base):
         self.assertEqual(out.strip(), "closed cl")
         self.assertEqual(self.events, ["pane closed"])
         self.assertEqual(self.status(d), "closed")
+
+
+class CodexTurnPoolTest(PoolBase):
+    """A Codex worker whose pane was closed by hand still holds the pool while its turn runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.sockdir = tempfile.mkdtemp(prefix="cx")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.sockdir, ignore_errors=True))
+        self.sock = os.path.join(self.sockdir, "s")
+        self.set_config(pools={"codex": {"agent": "codex"}}, hosts={})
+        p = mock.patch.object(self.ra, "pane_alive", lambda meta: False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def gone_worker(self, state="exited"):
+        self.add_run(self.mine, "cx", agent="codex", state=state, block="block:gone",
+                     codex_sock=self.sock, codex_thread="th-1")
+
+    def test_a_running_turn_counts_though_the_pane_is_gone(self):
+        daemon = FakeCodexDaemon(self.sock)
+        self.addCleanup(daemon.stop)
+        for state in ("exited", "closed"):
+            self.gone_worker(state)
+            self.assertIn("cx on mac", self.refused_spawn("--agent", "codex"))
+            self.assertEqual(daemon.interrupts(), [])  # counting only: revive must still work
+            self.tmp_run_remove("cx")
+
+    def tmp_run_remove(self, name):
+        __import__("shutil").rmtree(os.path.join(self.mine, "runs", name))
+
+    def test_an_idle_or_completed_one_doesnt(self):
+        for thread_status, turn_status in (("idle", "completed"), ("active", "completed")):
+            sock = self.sock + thread_status
+            daemon = FakeCodexDaemon(sock, turn_status=turn_status, thread_status=thread_status)
+            self.addCleanup(daemon.stop)
+            self.add_run(self.mine, "cx-" + thread_status, agent="codex", state="exited",
+                         block="block:gone", codex_sock=sock, codex_thread="th-1")
+            self.assertEqual(self.codex(name="n-" + thread_status)["agent"], "codex")
+
+    def test_no_daemon_means_nothing_runs_but_a_hung_one_is_not_guessed_free(self):
+        self.gone_worker()
+        with mock.patch.object(self.ra, "CODEX_SOCK", self.sock):
+            self.assertEqual(self.codex()["agent"], "codex")  # nothing listens
+        def hung(**kw):
+            raise socket.timeout("timed out")
+
+        with mock.patch.object(self.ra, "Codex", hung):
+            self.assertIn("cx on mac", self.refused_spawn("--agent", "codex", name="w9"))
+
+    def test_runs_older_than_a_week_are_not_asked(self):
+        d = self.add_run(self.mine, "stale", agent="codex", state="exited", block="block:gone",
+                         codex_sock=self.sock, codex_thread="th-1")
+        with open(os.path.join(d, "status.json"), "w") as f:
+            json.dump({"state": "exited", "updated": time.time() - 8 * 86400}, f)
+        daemon = FakeCodexDaemon(self.sock)
+        self.addCleanup(daemon.stop)
+        self.assertEqual(self.codex()["agent"], "codex")
+        self.assertEqual(daemon.calls, [])
+
+
+class CloseGuardTest(CloseTest):
+    def test_a_daemon_that_accepts_but_never_answers_refuses_the_close(self):
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(self.sock)
+        srv.listen(5)
+        threading.Thread(target=lambda: srv.accept(), daemon=True).start()
+        self.addCleanup(srv.close)
+        d = self.worker()
+        with mock.patch.object(self.ra, "CODEX_STOP_TIMEOUT", 0.5), \
+                self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.close()
+        self.assertIn("--force", self.ra._last_die[0])
+        self.assertEqual(self.events, ["watcher stopped", "watcher restarted"])  # pane left open
+        self.assertEqual(self.status(d), "working")
+        with mock.patch.object(self.ra, "CODEX_STOP_TIMEOUT", 0.5):
+            out = self.close(force=True)
+        self.assertEqual(self.status(d), "closed")
+        self.assertIn("didn't answer", out)
+
+    def test_a_tell_while_the_turn_is_being_stopped_is_refused_and_the_mark_goes_after(self):
+        daemon = FakeCodexDaemon(self.sock)
+        self.addCleanup(daemon.stop)
+        d = self.worker()
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        seen = {}
+        real = self.ra.codex_stop_turn
+
+        def stop(meta, d_):
+            seen["marked"] = os.path.exists(mark)
+            with self.assertRaises(self.ra.DeliverError):
+                self.ra.deliver("cx", "hello", sender="x", raise_on_error=True)
+            return real(meta, d_)
+
+        with mock.patch.object(self.ra, "codex_stop_turn", stop):
+            self.close()
+        self.assertTrue(seen["marked"])
+        self.assertFalse(os.path.exists(mark))
+
+    def test_a_refused_close_takes_the_mark_away(self):
+        daemon = FakeCodexDaemon(self.sock, stops=False)
+        self.addCleanup(daemon.stop)
+        d = self.worker()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.close()
+        self.assertFalse(os.path.exists(os.path.join(d, self.ra.CLOSING_MARK)))
 
 
 if __name__ == "__main__":
