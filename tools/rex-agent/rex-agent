@@ -121,6 +121,10 @@ CONFIG_DEFAULTS = {
     "build_dir_roots": [],   # ... and the folders whose Cargo projects use it
     "self": "",              # this machine's host name for HOST:NAME ("": hosts.json, else hostname)
     "hosts": None,           # {"NAME": {"ssh": "user@host"}} (None: hosts.json's)
+    "codex_models": [],      # the models a Codex worker may run; the first is the default ([]: any)
+    "codex_efforts": [],     # the efforts a Codex worker may run; the first is the default ([]: any)
+    "agy_models": [],        # the models an agy worker may run; the first is the default ([]: any)
+    "pools": {},             # {"NAME": {"agent", "match": [model prefix], "max"}}: live workers per account
 }
 _CONFIG = []  # (path or None, the settings in force, the file's unknown keys), once read
 
@@ -167,6 +171,24 @@ def _config_errors(raw):
     if hosts is not None and not (isinstance(hosts, dict) and all(
             isinstance(h, dict) and isinstance(h.get("ssh"), str) and h["ssh"] for h in hosts.values())):
         errs.append('hosts maps a host name to a table with ssh = "user@host"')
+    for k in ("codex_models", "codex_efforts", "agy_models"):
+        v = raw.get(k, [])
+        if not (isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)):
+            errs.append("%s must be a list of non-empty strings" % k)
+        elif k == "codex_efforts" and any(x not in EFFORTS for x in v):
+            errs.append("codex_efforts holds efforts from %s" % ", ".join(EFFORTS))
+    pools = raw.get("pools", {})
+    if not isinstance(pools, dict):
+        errs.append("pools must be a table of pools")
+    else:
+        for n, p in pools.items():
+            if not isinstance(p, dict) or p.get("agent") not in ("codex", "agy") \
+                    or not isinstance(p.get("match", []), list) \
+                    or not all(isinstance(x, str) and x for x in p.get("match", [])) \
+                    or isinstance(p.get("max", 1), bool) or not isinstance(p.get("max", 1), int) \
+                    or p.get("max", 1) < 1:
+                errs.append('pools.%s is a table with agent = "codex" or "agy", match = a list of '
+                            "model-name prefixes (empty: every model) and max = a number from 1" % n)
     return errs
 
 
@@ -229,6 +251,166 @@ def default_effort(model):
     key that is part of the model's name, else None (Claude Code's own default)."""
     m = (model or "").lower()
     return next((e for key, e in config()["model_effort"].items() if key.lower() in m), None)
+
+
+# ---------------------------------------------------------------- model policy (#596)
+#
+# The user's rules for Codex and agy workers live in the config, not in an orchestrator's notes:
+# an orchestrator that forgot them started a Codex worker at xhigh on Codex's own default model,
+# and an agy worker on a Claude model, which used up agy's Claude+GPT window in minutes.
+
+def arg_value(args, names):
+    """The value of the last `NAME VALUE` or `NAME=VALUE` among ARGS for one of NAMES (long
+    flags), else None."""
+    out = None
+    for i, x in enumerate(args or []):
+        for n in names:
+            if x == n and i + 1 < len(args):
+                out = args[i + 1]
+            elif x.startswith(n + "="):
+                out = x[len(n) + 1:]
+    return out
+
+
+def codex_arg_overrides(cargs):
+    """What a --codex-arg changes that the model policy owns: a subset of {"model", "effort",
+    "profile"} (a profile can set both)."""
+    out = set()
+    args = list(cargs or [])
+    for i, x in enumerate(args):
+        if x in ("-m", "--model") or x.startswith("--model="):
+            out.add("model")
+        elif x in ("-p", "--profile") or x.startswith("--profile="):
+            out.add("profile")
+        else:
+            val = None
+            if x in ("-c", "--config") and i + 1 < len(args):
+                val = args[i + 1]
+            elif x.startswith("--config="):
+                val = x[len("--config="):]
+            key = (val or "").split("=", 1)[0].strip()
+            if key == "model":
+                out.add("model")
+            elif key == "model_reasoning_effort":
+                out.add("effort")
+    return out
+
+
+def codex_policy(model, effort, cargs):
+    """(model, effort) for a Codex worker under the config's codex_models and codex_efforts: the
+    first of each when it isn't given, and a die() naming the allowed values when it is given
+    outside the list. Both lists empty: no policy, MODEL and EFFORT as given."""
+    c = config()
+    models, efforts = c["codex_models"], c["codex_efforts"]
+    over = codex_arg_overrides(cargs)
+    if models and ("model" in over or "profile" in over):
+        die("codex_models is set: pass the model with --model (allowed: %s), not through "
+            "--codex-arg" % ", ".join(models))
+    if efforts and ("effort" in over or "profile" in over):
+        die("codex_efforts is set: pass the effort with --effort (allowed: %s), not through "
+            "--codex-arg" % ", ".join(efforts))
+    if models:
+        model = model or models[0]
+        if model not in models:
+            die("Codex model %r isn't allowed: codex_models in %s allows %s" % (
+                model, config_file() or "the config", ", ".join(models)))
+    if efforts:
+        effort = effort or efforts[0]
+        if effort not in efforts:
+            die("Codex effort %r isn't allowed: codex_efforts in %s allows %s" % (
+                effort, config_file() or "the config", ", ".join(efforts)))
+    return model, effort
+
+
+def agy_policy(model, aargs):
+    """An agy worker's model under the config's agy_models: --model, else the first of the list,
+    and a die() naming the allowed models for any other. With no list, --model or one in
+    --agy-arg (None: agy's own default)."""
+    models = config()["agy_models"]
+    in_arg = arg_value(aargs, ("--model",))
+    if not models:
+        return model or in_arg
+    if in_arg:
+        die("agy_models is set: pass the model with --model (allowed: %s), not through "
+            "--agy-arg" % ", ".join(models))
+    model = model or models[0]
+    if model not in models:
+        die("agy model %r isn't allowed: agy_models in %s allows %s" % (
+            model, config_file() or "the config", ", ".join(models)))
+    return model
+
+
+def pools_of(agent, model):
+    """The names of the pools a worker of AGENT on MODEL counts in: the pool's agent is the
+    worker's, and the model starts with one of its `match` names (case-insensitive; no `match`:
+    every model, even an unknown one)."""
+    m = (model or "").lower()
+    return sorted(n for n, p in config()["pools"].items() if p["agent"] == agent and (
+        not p.get("match") or (m and any(m.startswith(x.lower()) for x in p["match"]))))
+
+
+def live_workers(agent, account):
+    """[{name, agent, model, account}]: this machine's workers of AGENT on ACCOUNT whose pane is
+    open (not closed or exited), whatever their turn is doing."""
+    out = []
+    for n in all_runs():
+        d = run_dir(n)
+        meta = read_json(os.path.join(d, "meta.json"))
+        if not isinstance(meta, dict) or meta.get("agent") != agent:
+            continue
+        if (meta.get("account") or "default") != account:
+            continue
+        if load_status(d).get("state") in ENDED:
+            continue
+        if meta.get("block") and pane_gone(d, meta)[0]:
+            continue
+        out.append({"name": n, "agent": agent, "model": meta.get("model") or "", "account": account})
+    return out
+
+
+def cmd_live(a):
+    """The workers of an agent with an open pane on this machine, as JSON: what another host's
+    spawn asks to check the pools."""
+    print(json.dumps(live_workers(a.agent, a.account)))
+
+
+def check_pools(agent, model, account):
+    """Refuse a spawn that would put more live workers in a pool than its `max`, counting this
+    machine and every host in `hosts`, per account; die() naming the live workers and their
+    hosts, or when another host can't be asked."""
+    mine = pools_of(agent, model)
+    if not mine:
+        return
+    me, hosts = hosts_config()
+    live = [(me, w) for w in live_workers(agent, account)]
+
+    def full():
+        for pool in mine:
+            inside = [(h, w) for h, w in live if pool in pools_of(agent, w.get("model"))]
+            mx = config()["pools"][pool].get("max", 1)
+            if len(inside) >= mx:
+                die("the %s pool allows %d live worker%s per account, and has %d (account %s): %s; "
+                    "close one first" % (pool, mx, "" if mx == 1 else "s", len(inside), account,
+                                         ", ".join("%s on %s (%s)" % (w.get("name"), h,
+                                                                      w.get("model") or "default model")
+                                                   for h, w in inside)))
+
+    full()  # this machine's alone may settle it: no need to ask the others
+    for h in sorted(hosts):
+        if h == me:
+            continue
+        r = remote(h, ["live", "--agent", agent, "--account", account], timeout=30)
+        try:
+            ws = json.loads(r.stdout) if r.returncode == 0 else None
+        except ValueError:
+            ws = None
+        if not isinstance(ws, list):
+            die("can't ask %s which %s workers run on account %r (%s), so the %s pool can't be "
+                "checked: refusing to start one (install the same rex-agent there, and check "
+                "its SSH)" % (h, agent, account, remote_error(r) if r.returncode != 0 else
+                              "unreadable answer", "/".join(mine)))
+        live += [(h, w) for w in ws if isinstance(w, dict)]
+    full()
 
 MODEL_GUIDE = """\
 Presets (rex-agent spawn --role R; --model/--effort override either part):
@@ -2687,8 +2869,14 @@ def cmd_spawn(a):
     role = roles().get(a.role) if a.role else {}
     model = a.model or role.get("model")
     effort = a.effort or role.get("effort") or (default_effort(model) if agent == "claude" else None)
+    if agent == "codex":
+        model, effort = codex_policy(model, effort, a.codex_arg)
+    if agent == "agy":
+        model = agy_policy(model, a.agy_arg)
     if agent == "codex" and effort == "max":
         die("Codex's reasoning effort goes up to xhigh, not max")
+    if agent in ("codex", "agy"):
+        check_pools(agent, model, label)
     quota_guard(agent, acct, model, a.require_quota)
     if a.split and not (a.block or os.environ.get("REX_BLOCK")):
         die("--split needs a pane to split beside: run inside Rex or pass --block")
@@ -6336,6 +6524,64 @@ def cmd_resume(a):
     exec_worker(a.name, cmd, meta.get("cwd"))
 
 
+def stop_codex_watcher(meta, name):
+    """Stop a Codex worker's watcher: only the recorded pid, and only if it is still this
+    worker's watcher."""
+    wpid = meta.get("watcher_pid")
+    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
+        os.kill(int(wpid), 15)
+
+
+CODEX_INTERRUPT_WAIT = 15  # seconds `close` waits for an interrupted turn to stop
+
+
+def codex_stop_turn(meta, d):
+    """Interrupt the turn in progress on a Codex worker's thread and confirm it stopped:
+    (note for close's message, whether no turn is left running). Nothing to stop when the
+    worker has no thread recorded or the daemon doesn't answer (nothing there can be running)."""
+    thread = meta.get("codex_thread") or (read_json(os.path.join(d, "codex.json"), {}) or {}).get("thread")
+    if not thread:
+        return " (no Codex thread recorded: no turn to stop)", True
+    try:
+        c = Codex(sock=meta.get("codex_sock"))
+    except (CodexError, OSError, EOFError) as e:
+        return " (the Codex daemon didn't answer (%s): no turn to stop there)" % e, True
+
+    def turn_of(tid=None):
+        turns = c.result("thread/turns/list", {"threadId": thread, "limit": 5,
+                                               "itemsView": "notLoaded"}).get("data") or []
+        return next((t for t in turns if t.get("id") == tid), None) if tid else (
+            turns[0] if turns else None)
+
+    try:
+        th = c.result("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
+        kind = (th.get("status") or {}).get("type")
+        if kind != "active":
+            return " (its Codex thread is %s: no turn running)" % kind, True
+        turn = turn_of()
+        if not turn or turn.get("status") != "inProgress":
+            return " (its Codex thread has no turn in progress)", True
+        tid = turn["id"]
+        r = c.call("turn/interrupt", {"threadId": thread, "turnId": tid})
+        why = ""
+        if "error" in r:
+            why = " (turn/interrupt: %s)" % ((r["error"] or {}).get("message") or r["error"])
+        end = time.time() + CODEX_INTERRUPT_WAIT
+        while True:
+            status = (turn_of(tid) or {}).get("status")
+            if status != "inProgress":
+                return " (interrupted its Codex turn %s; confirmed: it is now %s)" % (
+                    tid, status or "gone"), True
+            if time.time() > end:
+                return " (asked its Codex turn %s to stop, but it is still inProgress after %ds%s)" % (
+                    tid, CODEX_INTERRUPT_WAIT, why), False
+            time.sleep(0.5)
+    except (CodexError, OSError, EOFError, KeyError) as e:
+        return " (couldn't confirm its Codex turn stopped: %s)" % e, False
+    finally:
+        c.close()
+
+
 def cmd_close(a):
     d = need_run(a.name)
     meta = read_json(os.path.join(d, "meta.json"))
@@ -6348,16 +6594,22 @@ def cmd_close(a):
         die("--blocked needs the reason")
     if a.remove_worktree and meta.get("worktree"):
         worker_git_env(meta["worktree"], meta["repo"])
-    note = close_worker_pane(meta, a.name)
+    turn_note = ""
+    if meta.get("agent") == "codex":
+        # A Codex turn runs on the daemon, not in the pane: closing the pane alone leaves it
+        # editing the worktree (#596). The watcher goes first, so the interrupted turn isn't
+        # reported as the worker's last result.
+        stop_codex_watcher(meta, a.name)
+        turn_note, stopped = codex_stop_turn(meta, d)
+        if not stopped and not a.force:
+            ensure_codex_watcher(d, a.name, meta)
+            die("%s: not closed: %s (close --force closes the pane anyway)" % (
+                a.name, turn_note.strip(" ()")))
+    note = close_worker_pane(meta, a.name) + turn_note
     set_status(d, "closed")
     kpid = keeper_pid(d, a.name)
     if kpid:
         os.kill(kpid, 15)  # only the recorded pid, checked to be this worker's keeper
-    wpid = meta.get("watcher_pid")
-    if wpid and pid_alive(wpid):
-        # Only the recorded pid, and only if it is still this worker's watcher.
-        if ("codex-watch %s" % a.name) in proc_command(wpid):
-            os.kill(int(wpid), 15)
     hdir = meta.get("agy_hooks_dir")
     if hdir and "zzz-rex-agent-hooks-" in hdir and os.path.isdir(hdir):
         shutil.rmtree(hdir, ignore_errors=True)
@@ -7403,6 +7655,11 @@ def main():
     af.add_argument("name")
     af.set_defaults(fn=cmd_agy_flush)
 
+    lv = sub.add_parser("live", help=argparse.SUPPRESS)  # JSON: an agent's workers with an open pane
+    lv.add_argument("--agent", required=True, choices=["codex", "agy"])
+    lv.add_argument("--account", default="default")
+    lv.set_defaults(fn=cmd_live)
+
     apr = sub.add_parser("agy-peers-refresh", help=argparse.SUPPRESS)  # refresh worker peers cache
     apr.add_argument("hooks_dir")
     apr.set_defaults(fn=cmd_agy_peers_refresh)
@@ -7445,6 +7702,9 @@ def main():
                         "the task, its last report as a note)")
     c.add_argument("--blocked", metavar="REASON",
                    help="block the worker's Muster task on a person, with REASON")
+    c.add_argument("--force", action="store_true",
+                   help="close the pane even when a Codex worker's running turn can't be "
+                        "confirmed stopped (default: refuse, and leave the worker as it was)")
     c.set_defaults(fn=cmd_close)
 
     wc = sub.add_parser("wt-create", help=argparse.SUPPRESS)  # Claude Code WorktreeCreate hook

@@ -49,7 +49,7 @@ rex-agent tell TARGET "<message>" [--from NAME] [--no-paste]  # worker, Claude/A
 rex-agent peers [--json] [--local]                            # who `tell` can reach (both machines)
 rex-agent status [--all] [--json]                             # alias: ls; with each worker's task
 rex-agent result NAME
-rex-agent close NAME [--remove-worktree] [--done | --blocked REASON]  # releases its Muster task (see Muster)
+rex-agent close NAME [--remove-worktree] [--done | --blocked REASON] [--force]  # releases its Muster task (see Muster)
 rex-agent quota [--json] [--provider P] [--account A] [--refresh]   # capacity per account (see Quota)
 rex-agent --host HOST COMMAND ...                             # run on another machine (see Across machines)
 rex-agent config                                              # the settings in force, as JSON
@@ -132,6 +132,11 @@ rex-agent config                                              # the settings in 
   Codex thread, so it arrives even mid-turn; it pastes into the pane only if that fails
   (`--paste` forces the paste). Then `wait` again, or let the report be pushed.
 - **close** closes the worker's tab or pane (and a Codex worker's watcher, by its recorded pid).
+  A Codex worker's turn runs on the Codex daemon, not in the pane, so `close` first stops the
+  watcher, interrupts the turn in progress on the worker's thread (`turn/interrupt`) and
+  checks that it is no longer `inProgress`; its output says so (`interrupted its Codex turn ...;
+  confirmed`). If the turn can't be confirmed stopped, `close` refuses and leaves the worker
+  as it was; `close --force` closes the pane anyway.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
 Run files live in `~/.claude/rex-agent/runs/<name>/`: `task.md`, `status.json`, `result.md`
@@ -679,9 +684,24 @@ another file (a spawn passes it on to the worker).
 | `seed_builds` | `false` | warm builds with Worktrunk |
 | `model_effort` | `{}` | default effort per model (`haiku = "xhigh"`) |
 | `roles` | the three presets | `[roles.NAME]` changes or adds a preset |
+| `codex_models` | `[]` (any) | the models a Codex worker may run; the first is the default when `--model` isn't given. A spawn outside the list exits with the allowed values |
+| `codex_efforts` | `[]` (any) | the same for `--effort` (`["high"]`: no worker at xhigh by accident) |
+| `agy_models` | `[]` (any) | the same for an agy worker's `--model` |
+| `pools` | `{}` | `[pools.NAME]` with `agent` (`codex` or `agy`), `match` (model-name prefixes; none: every model) and `max` (default 1): at most `max` live workers in the pool per account across this machine and every host in `hosts`, else the spawn exits naming the live workers and their hosts |
 | `self`, `hosts` | hostname, none | other machines (see above) |
 | `agents_session` | `"agents"` | the Rex session an SSH spawn opens its worker in |
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
+
+The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's memory. With
+`codex_models` or `codex_efforts` set, `--codex-arg` can't carry `-m`, `-p` or `-c model...` /
+`-c model_reasoning_effort...`; with `agy_models` set, `--agy-arg` can't carry `--model`;
+`resume` and `revive` keep a worker's recorded launch. Pools are checked per account (`--account`)
+and run side by side: one Codex worker, one agy Gemini worker and one agy Claude+GPT worker at
+once, say. The check asks each host in `hosts` over SSH (`rex-agent live`, an internal command, so
+every machine needs the same install) and **refuses** when one can't answer. "Live" means the
+pane is open: close the worker (or let it exit) to free its pool. An agy spawn with no model (no
+`--model`, no `agy_models`) isn't in a pool that has a `match`, so set `agy_models` wherever pools
+are set.
 
 A file that doesn't parse, or a setting of the wrong type, stops every command with what to
 fix (the worker guard hook still refuses what it refuses). A key the script doesn't know is
