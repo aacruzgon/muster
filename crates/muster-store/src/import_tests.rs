@@ -631,8 +631,14 @@ fn import_at_its_limits_reads_back_from_the_feed() {
             )
             .sum();
         assert!((15 << 20..16 << 20).contains(&text), "{text} bytes");
+        // What this checks is the read, so a loaded test machine's slow commit mustn't fail it.
         let _ = store
-            .import(&ctx("mac:x", "big", 1, now), &big, &respond)
+            .import_within(
+                &ctx("mac:x", "big", 1, now),
+                &big,
+                &respond,
+                Duration::from_mins(2),
+            )
             .await
             .unwrap();
 
