@@ -637,7 +637,7 @@ fn proc_hides_processes() -> bool {
             let options = filesystem.nth(1)?;
             (point == "/proc" && kind == "proc").then_some(options.to_owned())
         })
-        .last()
+        .next_back()
         .is_some_and(|options| {
             options.split(',').any(|o| {
                 matches!(
