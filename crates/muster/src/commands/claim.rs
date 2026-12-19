@@ -450,6 +450,7 @@ mod tests {
             let (m, reader) = socket_reader(b"\n", false);
             let socket = open_socket(m).unwrap();
             assert_eq!(reader.join().unwrap(), Some(Vec::new()));
+            socket.wait_for_the_callers_end();
             let args = ClaimArgs {
                 id: Some("uwb-1".parse().unwrap()),
                 lease: None,
@@ -496,6 +497,7 @@ mod tests {
             let (m, reader) = socket_reader(b"\n", false);
             let socket = open_socket(m).unwrap();
             reader.join().unwrap();
+            socket.wait_for_the_callers_end();
             let args = ClaimArgs {
                 id: Some("uwb-1".parse().unwrap()),
                 lease: None,

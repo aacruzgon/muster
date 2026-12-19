@@ -349,6 +349,13 @@ impl TokenSocket {
         self.m
     }
 
+    /// Waits until the caller's end is gone ([`tests::wait_for_the_end`]).
+    #[cfg(test)]
+    pub(crate) fn wait_for_the_callers_end(&self) {
+        use std::os::fd::AsRawFd as _;
+        tests::wait_for_the_end(self.stream.as_raw_fd());
+    }
+
     /// Writes `token` and a newline, then ends the socket's writing, so the caller sees
     /// the end after the line.
     ///
@@ -559,13 +566,14 @@ pub(crate) mod tests {
         let mut byte = [0_u8; 1];
         let mut space = nix::cmsg_space!([std::os::fd::RawFd; 1]);
         let mut iov = [io::IoSliceMut::new(&mut byte)];
-        let msg = recvmsg::<UnixAddr>(
-            ours.as_raw_fd(),
-            &mut iov,
-            Some(&mut space),
-            MsgFlags::empty(),
-        )
-        .ok()?;
+        // Close-on-exec, as a caller's should be: a child another test starts keeps no
+        // copy of it once it runs its program ([`wait_for_the_end`]). macOS has no
+        // `MSG_CMSG_CLOEXEC`.
+        #[cfg(target_os = "linux")]
+        let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = MsgFlags::empty();
+        let msg = recvmsg::<UnixAddr>(ours.as_raw_fd(), &mut iov, Some(&mut space), flags).ok()?;
         let Some(ControlMessageOwned::ScmRights(fds)) = msg.cmsgs().unwrap().next() else {
             return None;
         };
@@ -576,6 +584,51 @@ pub(crate) mod tests {
             return None;
         }
         Some(fds[0])
+    }
+
+    /// Waits until the peer of socket `fd` is gone: the end of the stream, which comes
+    /// once every copy of the peer is closed. A child another test starts holds a copy
+    /// of every descriptor of this process until it runs its program, so a test that
+    /// needs its peer gone, not only closed here, waits for this (10 seconds at most).
+    #[cfg(unix)]
+    pub(crate) fn wait_for_the_end(fd: std::os::fd::RawFd) {
+        use nix::sys::socket::{MsgFlags, recv};
+
+        let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
+        let mut byte = [0_u8; 1];
+        loop {
+            match recv(fd, &mut byte, MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT) {
+                Ok(0) => return,
+                Ok(_) => panic!("the peer wrote, and is still there"),
+                Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => {
+                    assert!(std::time::Instant::now() < deadline, "the peer never went");
+                    std::thread::sleep(core::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// That `writer`'s pipe has no reader left: writing to it fails with `BrokenPipe`
+    /// once every copy of its read end is closed, a child's too ([`wait_for_the_end`]).
+    #[cfg(unix)]
+    fn assert_broken(writer: &mut io::PipeWriter) {
+        use std::io::Write as _;
+
+        let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
+        loop {
+            match writer.write_all(b"m") {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return,
+                Err(e) => panic!("{e}"),
+                Ok(()) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the pipe still has a reader"
+                    );
+                    std::thread::sleep(core::time::Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     /// The caller's side of `--token-socket`, in this process: the CLI's end of a socket
@@ -737,8 +790,7 @@ pub(crate) mod tests {
         let fd = reader.into_raw_fd();
         assert_eq!(read_fd(fd).unwrap().expose(), TOKEN);
         // Its read end is closed: the pipe has no reader left.
-        let e = writer.write_all(b"more").unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        assert_broken(&mut writer);
     }
 
     #[cfg(unix)]
@@ -751,8 +803,7 @@ pub(crate) mod tests {
         let fd = reader.into_raw_fd();
         writer.write_all(b"\n").unwrap();
         assert_eq!(read_fd(fd), Err(TokenFdError::Empty(fd)));
-        let e = writer.write_all(b"more").unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        assert_broken(&mut writer);
     }
 
     #[cfg(unix)]
@@ -817,6 +868,7 @@ pub(crate) mod tests {
         let (m, reader) = socket_reader(b"\n", false);
         let socket = open_socket(m).unwrap();
         assert_eq!(reader.join().unwrap(), Some(Vec::new()));
+        socket.wait_for_the_callers_end();
         let e = socket
             .deliver(&ClaimToken::from_hex(TOKEN).unwrap())
             .unwrap_err();
@@ -883,10 +935,11 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_claims_socket_is_refused_when_the_callers_end_is_gone() {
-        use std::os::fd::IntoRawFd as _;
+        use std::os::fd::{AsRawFd as _, IntoRawFd as _};
 
         let (ours, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(ours);
+        wait_for_the_end(cli.as_raw_fd());
         let m = cli.into_raw_fd();
         let e = open_socket(m).unwrap_err();
         assert!(
