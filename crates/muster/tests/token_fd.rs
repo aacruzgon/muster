@@ -621,7 +621,8 @@ fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
 
 /// The claim's connection, which brings the token, is opened by a process that has
 /// already hidden itself: when the server has the claim's request, and before it
-/// answers, the binary's memory can't be opened.
+/// answers, the binary's memory can't be opened (or, under hidepid, its /proc folder
+/// isn't there), and the binary then gets that answer, so it was alive when looked at.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_claim_is_made_by_a_process_already_hidden() {
@@ -676,13 +677,27 @@ fn a_claim_is_made_by_a_process_already_hidden() {
     has_arrived
         .recv_timeout(Duration::from_secs(20))
         .expect("no claim came");
-    // The binary waits for the answer, holding the connection it made.
-    let mem = std::fs::File::open(format!("/proc/{pid}/mem"));
+    // The binary waits for the answer, holding the connection it made. Where /proc
+    // is mounted hidepid (ProtectProc=invisible, as on CI's runners), a process this
+    // one may not trace has no folder at all: the same refusal, made stronger. That
+    // the binary is still there is shown below: it got the answer held back until now.
+    let folder = format!("/proc/{pid}");
+    let invisible = match std::fs::metadata(&folder) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => panic!("{folder}: {e}"),
+    };
+    let mem = std::fs::File::open(format!("{folder}/mem"));
     go.send(()).unwrap();
     let rest: Vec<String> = lines.map_while(Result::ok).collect();
     caller.wait().unwrap();
     let e = mem.expect_err("the claim's connection was made while the binary was dumpable");
-    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    let refused = if invisible {
+        std::io::ErrorKind::NotFound
+    } else {
+        std::io::ErrorKind::PermissionDenied
+    };
+    assert_eq!(e.kind(), refused, "{e}");
     let last = rest.last().cloned().unwrap_or_default();
     assert!(
         last.contains("got=1") && last.contains("exit=0"),
