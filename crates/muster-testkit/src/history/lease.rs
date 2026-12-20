@@ -58,10 +58,11 @@ impl From<&Task> for State {
 /// An operation on one task without changing graph edges.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// Claim by id, including a repeat or takeover.
-    Claim(AgentId),
-    /// Extend or revive this token.
-    Renew(ClaimToken),
+    /// Claim by id, including a repeat or takeover, asking for this lease length.
+    Claim(AgentId, SignedDuration),
+    /// Extend or revive this token, asking for this lease length. A renewal never
+    /// shortens a live lease (#351).
+    Renew(ClaimToken, SignedDuration),
     /// Give up this token.
     Release(ClaimToken),
     /// Close with the presented authority and outcome.
@@ -84,14 +85,11 @@ pub enum Op {
 /// A request and the exact time passed to the store.
 #[derive(Clone, Debug)]
 pub struct Call {
-    /// Server time used by this call, independent of the recorder’s ticks.
+    /// Server time used by this call, independent of the recorder's ticks.
     pub now: Timestamp,
     /// The operation invoked.
     pub op: Op,
 }
-
-/// The requested lease duration for claims and renewals in this model.
-pub const LEASE: SignedDuration = SignedDuration::from_secs(60);
 
 /// The observable part of a store answer on this task.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,7 +100,7 @@ pub enum Answer {
     Renewed(Timestamp, RenewMode),
     /// The task returned by a lifecycle change or read.
     State(Box<State>),
-    /// A pass reported ending this holder’s claim.
+    /// A pass reported ending this holder's claim.
     Expired(AgentId),
     /// The expiry check left this task alone.
     Kept,
@@ -133,7 +131,8 @@ pub struct LeaseLife {
 }
 
 impl LeaseLife {
-    /// Bind opaque tokens by epoch from observations in this task’s subhistory.
+    /// Bind opaque tokens by epoch from observations in this task's subhistory. Regular
+    /// passes are told apart by their `now`, so no two in one history may share one.
     pub fn observed(history: &History<Call, Answer>, duplicate_edge: bool) -> Self {
         let mut tokens = BTreeMap::new();
         let mut remember = |owner: &Owner| {
@@ -162,6 +161,9 @@ impl LeaseLife {
         // even if that generation began with a claim whose reply was lost.
         let mut issued = HashSet::new();
         tokens.retain(|_, token| issued.insert(token.clone()));
+        // A regular pass skips a task silently when its transaction stays busy, which only
+        // a write that may have committed can cause. A refusal or Busy commits nothing, so
+        // a pass it alone overlaps must still report a due lease.
         let contested_passes = history
             .operations()
             .iter()
@@ -169,6 +171,10 @@ impl LeaseLife {
                 matches!(pass.input.op, Op::Expire { all: false })
                     && history.operations().iter().any(|write| {
                         !matches!(write.input.op, Op::Read | Op::Expire { .. })
+                            && match &write.completion {
+                                Completion::Returned { output, .. } => !refused(output),
+                                Completion::Unknown => true,
+                            }
                             && pass.returned_at().is_none_or(|end| write.invoked < end)
                             && write.returned_at().is_none_or(|end| pass.invoked < end)
                     })
@@ -182,8 +188,8 @@ impl LeaseLife {
         }
     }
 
-    fn claim(&self, s: &mut State, who: &AgentId, now: Timestamp) -> Answer {
-        let until = now + LEASE;
+    fn claim(&self, s: &mut State, who: &AgentId, now: Timestamp, lease: SignedDuration) -> Answer {
+        let until = now + lease;
         let mode = if let Some((h, end)) = &mut s.holder {
             if h.agent == *who {
                 *end = until.max(*end);
@@ -215,14 +221,14 @@ impl LeaseLife {
     fn apply(&self, s: &mut State, call: &Call) -> Result<Answer, Answer> {
         let now = call.now;
         match &call.op {
-            Op::Claim(who) => return Ok(self.claim(s, who, now)),
-            Op::Renew(t) => {
+            Op::Claim(who, lease) => return Ok(self.claim(s, who, now, *lease)),
+            Op::Renew(t, lease) => {
                 let h = s.holding(t)?.clone();
                 let (end, mode) = if let Some((_, end)) = s.holder {
-                    (end.max(now + LEASE), RenewMode::Extended)
+                    (end.max(now + *lease), RenewMode::Extended)
                 } else {
                     s.last = None;
-                    (now + LEASE, RenewMode::Revived)
+                    (now + *lease, RenewMode::Revived)
                 };
                 s.holder = Some((h, end));
                 s.status = Status::InProgress;
@@ -348,25 +354,29 @@ impl Model for LeaseLife {
         (after != *s).then_some(after)
     }
     fn changes_nothing(&self, c: &Call, a: &Answer) -> bool {
-        matches!(c.op, Op::Read)
-            || matches!(
-                a,
-                Answer::Busy
-                    | Answer::NotReported
-                    | Answer::Kept
-                    | Answer::Lost(_)
-                    | Answer::Held(_)
-                    | Answer::NotReady(_)
-                    | Answer::Rule(_)
-                    | Answer::MissingEdge
-            )
+        matches!(c.op, Op::Read) || matches!(a, Answer::NotReported | Answer::Kept) || refused(a)
     }
+}
+
+/// An answer from a call that committed nothing: it gave up busy or was refused.
+fn refused(a: &Answer) -> bool {
+    matches!(
+        a,
+        Answer::Busy
+            | Answer::Lost(_)
+            | Answer::Held(_)
+            | Answer::NotReady(_)
+            | Answer::Rule(_)
+            | Answer::MissingEdge
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::history::{Client, Recorder, check};
+
+    const LEASE: SignedDuration = SignedDuration::from_secs(60);
 
     fn call(seconds: i64, op: Op) -> Call {
         Call {
@@ -381,7 +391,7 @@ mod tests {
         let who: AgentId = "mac:worker".parse().unwrap();
         let token = ClaimToken::from_hex("1".repeat(64)).unwrap();
         let client = Client(0);
-        let claim = call(0, Op::Claim(who.clone()));
+        let claim = call(0, Op::Claim(who.clone(), LEASE));
         log.invoke(client, claim.clone()).unknown();
         // A repeat binds the token of the unknown claim and keeps its epoch.
         log.invoke(client, claim).returned(Answer::Granted(
@@ -398,12 +408,12 @@ mod tests {
             .returned(Answer::Kept);
         log.invoke(client, call(60, Op::Expire { all: false }))
             .returned(Answer::Expired(who));
-        log.invoke(client, call(61, Op::Renew(token.clone())))
+        log.invoke(client, call(61, Op::Renew(token.clone(), LEASE)))
             .returned(Answer::Renewed(call(121, Op::Read).now, RenewMode::Revived));
         let h = log.history();
         let model = LeaseLife::observed(&h, false);
         assert!(check(&model, &h).is_ok());
-        log.invoke(client, call(62, Op::Renew(token)))
+        log.invoke(client, call(62, Op::Renew(token, LEASE)))
             .returned(Answer::Lost(LeaseLost::Released));
         assert!(check(&model, &log.history()).is_err());
     }
@@ -427,7 +437,7 @@ mod tests {
             (60, &b, ClaimMode::TakeOverExpired, Repeat::New, end),
             (55, &b, ClaimMode::Fresh, Repeat::AlreadyYours, end),
         ] {
-            log.invoke(Client(0), call(n, Op::Claim(who.agent.clone())))
+            log.invoke(Client(0), call(n, Op::Claim(who.agent.clone(), LEASE)))
                 .returned(Answer::Granted(who.clone(), until, mode, repeat));
         }
         log.invoke(Client(0), call(61, Op::Release(a.token.clone().unwrap())))
@@ -451,6 +461,73 @@ mod tests {
     }
 
     #[test]
+    fn a_short_renewal_keeps_a_long_lease() {
+        let owner = Owner {
+            agent: "mac:worker".parse().unwrap(),
+            epoch: ClaimEpoch::NEVER.next().unwrap(),
+            token: Some(ClaimToken::from_hex("1".repeat(64)).unwrap()),
+        };
+        let longer = SignedDuration::from_secs(300);
+        let end = call(300, Op::Read).now;
+        let claim = call(0, Op::Claim(owner.agent.clone(), longer));
+        let granted = Answer::Granted(owner.clone(), end, ClaimMode::Fresh, Repeat::New);
+        let log = Recorder::new();
+        log.invoke(Client(0), claim.clone())
+            .returned(granted.clone());
+        // The claim's answer binds its token to the epoch.
+        let model = LeaseLife::observed(&log.history(), false);
+        let claimed = model.step(&model.init(), &claim, &granted).unwrap();
+        let renew = call(10, Op::Renew(owner.token.unwrap(), LEASE));
+        let kept = Answer::Renewed(end, RenewMode::Extended);
+        let shortened = Answer::Renewed(call(70, Op::Read).now, RenewMode::Extended);
+        assert!(model.step(&claimed, &renew, &kept).is_some());
+        assert!(model.step(&claimed, &renew, &shortened).is_none());
+    }
+
+    /// A regular pass that leaves a due lease alone is excused only by an overlapping
+    /// write that may have committed, never by a refusal.
+    #[test]
+    fn only_a_committed_write_excuses_a_skipped_due_lease() {
+        let owner = Owner {
+            agent: "mac:worker".parse().unwrap(),
+            epoch: ClaimEpoch::NEVER.next().unwrap(),
+            token: Some(ClaimToken::from_hex("1".repeat(64)).unwrap()),
+        };
+        let wrong = ClaimToken::from_hex("2".repeat(64)).unwrap();
+        for (overlap, answer, excused) in [
+            (
+                Op::Release(wrong),
+                Answer::Lost(LeaseLost::HeldByAnother),
+                false,
+            ),
+            (
+                Op::Claim(owner.agent.clone(), SignedDuration::from_secs(1)),
+                Answer::Granted(
+                    owner.clone(),
+                    Timestamp::UNIX_EPOCH + LEASE,
+                    ClaimMode::Fresh,
+                    Repeat::AlreadyYours,
+                ),
+                true,
+            ),
+        ] {
+            let log = Recorder::new();
+            log.invoke(Client(0), call(0, Op::Claim(owner.agent.clone(), LEASE)))
+                .returned(Answer::Granted(
+                    owner.clone(),
+                    Timestamp::UNIX_EPOCH + LEASE,
+                    ClaimMode::Fresh,
+                    Repeat::New,
+                ));
+            let pass = log.invoke(Client(9), call(60, Op::Expire { all: false }));
+            log.invoke(Client(1), call(1, overlap)).returned(answer);
+            pass.returned(Answer::NotReported);
+            let h = log.history();
+            assert_eq!(check(&LeaseLife::observed(&h, false), &h).is_ok(), excused);
+        }
+    }
+
+    #[test]
     fn a_lost_takeover_cannot_reuse_the_previous_holders_token() {
         let log = Recorder::new();
         let mut owner = Owner {
@@ -458,7 +535,7 @@ mod tests {
             epoch: ClaimEpoch::NEVER.next().unwrap(),
             token: Some(ClaimToken::from_hex("1".repeat(64)).unwrap()),
         };
-        log.invoke(Client(0), call(0, Op::Claim(owner.agent.clone())))
+        log.invoke(Client(0), call(0, Op::Claim(owner.agent.clone(), LEASE)))
             .returned(Answer::Granted(
                 owner.clone(),
                 Timestamp::UNIX_EPOCH + LEASE,
@@ -467,9 +544,9 @@ mod tests {
             ));
         owner.agent = "mac:second".parse().unwrap();
         owner.epoch = owner.epoch.next().unwrap();
-        log.invoke(Client(1), call(60, Op::Claim(owner.agent.clone())))
+        log.invoke(Client(1), call(60, Op::Claim(owner.agent.clone(), LEASE)))
             .unknown();
-        log.invoke(Client(1), call(61, Op::Claim(owner.agent.clone())))
+        log.invoke(Client(1), call(61, Op::Claim(owner.agent.clone(), LEASE)))
             .returned(Answer::Granted(
                 owner,
                 call(121, Op::Read).now,
@@ -494,7 +571,7 @@ mod tests {
             Outcome::Wontfix,
         ] {
             let log = Recorder::new();
-            log.invoke(Client(0), call(0, Op::Claim(owner.agent.clone())))
+            log.invoke(Client(0), call(0, Op::Claim(owner.agent.clone(), LEASE)))
                 .returned(Answer::Granted(
                     owner.clone(),
                     Timestamp::UNIX_EPOCH + LEASE,
@@ -514,7 +591,7 @@ mod tests {
                 call(1, Op::Close(Credential::Token(token.clone()), outcome)),
             )
             .returned(Answer::State(Box::new(closed)));
-            log.invoke(Client(0), call(2, Op::Renew(token)))
+            log.invoke(Client(0), call(2, Op::Renew(token, LEASE)))
                 .returned(Answer::Lost(LeaseLost::Released));
             let h = log.history();
             assert!(check(&LeaseLife::observed(&h, true), &h).is_ok());
