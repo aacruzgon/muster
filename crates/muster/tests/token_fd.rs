@@ -24,7 +24,9 @@ use std::process::Command;
 
 use support::{Muster, Run};
 
-const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+// Non-sequential hex so reading a shared library in full (e.g. libc's hex digit table
+// `0123456789abcdef`) never matches an 8-byte window of the token.
+const TOKEN: &str = "3f9a1c7e4b2d8056a4c2e9170f83b6d5c1e7429a6f083d5b2e74a9c18f36d052";
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// The holder writes, with the flags each needs besides the token's.
@@ -442,17 +444,18 @@ fn an_attacker_in_the_window_never_gets_the_token() {
         eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
         return;
     }
+    let stderr = &run.stderr;
     // The attack got in: it held a copy of the child's socket from the window.
-    assert_eq!(c["stolen"], "0", "{out}");
-    assert_eq!(c["stolen_sockets"], "0", "{out}");
+    assert_eq!(c["stolen"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["stolen_sockets"], "0", "{out}\nstderr: {stderr}");
     // Every socket it sent was refused, and every call got its token.
-    assert_eq!(c["refused"], c["forged_sent"], "{out}");
-    assert_eq!(c["written"], trials, "{out}");
-    assert_eq!(c["unwritten"], "0", "{out}");
+    assert_eq!(c["refused"], c["forged_sent"], "{out}\nstderr: {stderr}");
+    assert_eq!(c["written"], trials, "{out}\nstderr: {stderr}");
+    assert_eq!(c["unwritten"], "0", "{out}\nstderr: {stderr}");
     // No socket or pipe was copied once the child went on: it opens them only once it
     // has hidden itself. (A file its loader or runtime opens read-only before that, a
     // shared library or its own maps, may be: `late_files`.)
-    assert_eq!(c["late_copies"], "0", "{out}");
+    assert_eq!(c["late_copies"], "0", "{out}\nstderr: {stderr}");
     assert!(run.sent(TOKEN), "{out} {run:?}");
 }
 
@@ -787,16 +790,17 @@ fn an_attacker_in_the_window_never_gets_a_claims_token() {
         eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
         return;
     }
-    assert_eq!(c["stolen"], "0", "{out}");
-    assert_eq!(c["stolen_sockets"], "0", "{out}");
-    assert_eq!(c["refused"], c["forged_sent"], "{out}");
-    assert_eq!(c["got"], trials, "{out}");
-    assert_eq!(c["stdout_token"], "0", "{out}");
+    let stderr = &run.stderr;
+    assert_eq!(c["stolen"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["stolen_sockets"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["refused"], c["forged_sent"], "{out}\nstderr: {stderr}");
+    assert_eq!(c["got"], trials, "{out}\nstderr: {stderr}");
+    assert_eq!(c["stdout_token"], "0", "{out}\nstderr: {stderr}");
     // Neither the claim's connection (on `M`'s old number, 3) nor its socket was
     // copied: both are made once the child has hidden itself, and the attacker tries
     // every number on every pass, knowing a copy by its file.
-    assert_eq!(c["late_copies"], "0", "{out}");
-    assert_eq!(c["exits"], "0", "{out}");
+    assert_eq!(c["late_copies"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["exits"], "0", "{out}\nstderr: {stderr}");
 }
 
 /// The control for the test above: the same attacker takes the token of a plain

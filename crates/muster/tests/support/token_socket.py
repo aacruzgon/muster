@@ -40,6 +40,7 @@ usage:
 The child's environment is this process's, which the test sets.
 """
 
+import array
 import ctypes
 import errno
 import fcntl
@@ -47,6 +48,7 @@ import os
 import select
 import signal
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -226,32 +228,77 @@ def startup_file(pid, fd):
     )
 
 
+def recv_fds_nowait(sock, bufsize, maxfds):
+    """Non-blocking recv_fds via recvmsg(..., MSG_DONTWAIT); stdlib socket.recv_fds
+    silently ignores its `flags` argument."""
+    fds = array.array("i")
+    data, ancdata, _flags, _addr = sock.recvmsg(
+        bufsize, socket.CMSG_LEN(maxfds * fds.itemsize), socket.MSG_DONTWAIT
+    )
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+    return data, list(fds)
+
+
+def send_fds_nowait(sock, buffers, fds):
+    """Non-blocking send_fds via sendmsg(..., MSG_DONTWAIT); stdlib socket.send_fds
+    silently ignores its `flags` argument."""
+    return sock.sendmsg(
+        buffers,
+        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))],
+        socket.MSG_DONTWAIT,
+    )
+
+
 def attacker(pid, token, counts, stop):
     """Copies what it can of `pid`'s descriptors, for as long as it lives, and tries
     every socket copy both ways."""
     try:
         pidfd = os.pidfd_open(pid)
     except OSError:
-        os.kill(pid, signal.SIGCONT)
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
         return
     tried = set()
     stolen = bytearray()
     forged = []
     pipes = []
+    files = []
 
-    def use(fd):
-        # Whatever comes over it: data, and any descriptor, read too.
+    def read_pipe(fd):
+        """Reads from a pipe only when ready, without setting O_NONBLOCK on a shared
+        description."""
         try:
-            os.set_blocking(fd, False)
+            p = select.poll()
+            p.register(fd, select.POLLIN)
+            if not any(ev & select.POLLIN for _fd, ev in p.poll(0)):
+                return b""
+            return os.read(fd, 4096)
+        except OSError:
+            return b""
+
+    def use(fd, mode):
+        # Whatever comes over it: data, and any descriptor, read too.
+        # Never call os.set_blocking on a copied descriptor: a pidfd_getfd copy shares
+        # the child's open file description (both flags and file offset).
+        if not stat.S_ISSOCK(mode):
+            if stat.S_ISFIFO(mode):
+                pipes.append(fd)
+            else:
+                files.append([fd, 0])
+            return
+        try:
             s = socket.socket(fileno=fd)
         except OSError:
-            # Not a socket: a pipe (standard output's, say), read for as long as it lives.
-            pipes.append(fd)
+            os.close(fd)
             return
         try:
             for _ in range(3):
                 try:
-                    data, fds, _f, _a = socket.recv_fds(s, 4096, 4, socket.MSG_DONTWAIT)
+                    data, fds = recv_fds_nowait(s, 4096, 4)
                 except (BlockingIOError, OSError):
                     data, fds = b"", []
                 stolen.extend(data)
@@ -261,7 +308,7 @@ def attacker(pid, token, counts, stop):
             # A socket of its own to the caller, whose peer it reads.
             mine, theirs = socket.socketpair()
             try:
-                socket.send_fds(s, [b"\n"], [theirs.fileno()])
+                send_fds_nowait(s, [b"\n"], [theirs.fileno()])
                 counts["forged_sent"] += 1
                 forged.append(mine)
             except OSError:
@@ -271,13 +318,23 @@ def attacker(pid, token, counts, stop):
             s.close()
 
     def use_read(fd):
+        s = None
         try:
-            os.set_blocking(fd, False)
-            stolen.extend(os.read(fd, 4096))
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISSOCK(mode):
+                s = socket.socket(fileno=fd)
+                stolen.extend(s.recv(4096, socket.MSG_DONTWAIT))
+            elif stat.S_ISFIFO(mode):
+                stolen.extend(read_pipe(fd))
+            else:
+                stolen.extend(os.pread(fd, 4096, 0))
         except OSError:
             pass
         finally:
-            os.close(fd)
+            if s is not None:
+                s.close()
+            else:
+                os.close(fd)
 
     first = True
     while not stop.is_set():
@@ -314,19 +371,25 @@ def attacker(pid, token, counts, stop):
                     # Anything else copied after the child went on: the token could
                     # travel on it, so nothing else may be copyable by then.
                     counts["late_copies"] += 1
-                use(fd)
+                use(fd, st.st_mode)
         if first:
             first = False
-            os.kill(pid, signal.SIGCONT)
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
         for mine in forged:
             try:
-                mine.setblocking(False)
-                stolen.extend(mine.recv(4096))
+                stolen.extend(mine.recv(4096, socket.MSG_DONTWAIT))
             except (BlockingIOError, OSError):
                 pass
         for fd in pipes:
+            stolen.extend(read_pipe(fd))
+        for entry in files:
             try:
-                stolen.extend(os.read(fd, 4096))
+                data = os.pread(entry[0], 4096, entry[1])
+                entry[1] += len(data)
+                stolen.extend(data)
             except OSError:
                 pass
         time.sleep(0.001)
@@ -338,11 +401,22 @@ def attacker(pid, token, counts, stop):
             pass
         mine.close()
     for fd in pipes:
+        while chunk := read_pipe(fd):
+            stolen.extend(chunk)
+        os.close(fd)
+    for entry in files:
         try:
-            stolen.extend(os.read(fd, 4096))
+            if stat.S_ISREG(os.fstat(entry[0]).st_mode):
+                while data := os.pread(entry[0], 4096, entry[1]):
+                    entry[1] += len(data)
+                    stolen.extend(data)
+            else:
+                data = os.pread(entry[0], 4096, entry[1])
+                entry[1] += len(data)
+                stolen.extend(data)
         except OSError:
             pass
-        os.close(fd)
+        os.close(entry[0])
     os.close(pidfd)
     # Any 8 bytes of the token in what it took counts as a theft.
     taken = bytes(stolen)
