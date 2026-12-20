@@ -1718,3 +1718,6 @@ fn a_racer_that_gave_up_is_settled_by_what_the_database_holds() {
         assert!(matches!(verdict, Verdict::Other(_)), "{verdict:?}");
     }
 }
+
+#[path = "concurrency/lease_race.rs"]
+mod lease_race;
