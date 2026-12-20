@@ -7,7 +7,11 @@ mod operation;
 mod problem;
 mod response;
 mod schema;
+mod version;
 mod view;
+
+/// Maximum size of one uncompressed Muster import file, in bytes.
+pub const MAX_IMPORT_BYTES: usize = 16 << 20;
 
 pub use body::{
     BlockBody, ClaimBody, CloseBody, CreateProjectBody, CreateTaskBody, DeferBody, EditTaskBody,
@@ -22,11 +26,13 @@ pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     AgentList, AgentsParams, CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport,
-    EventPage, EventsParams, ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage,
-    InboxParams, InboxPosition, ListParams, NoticeBatch, ProjectList, PushView, ReadyParams,
-    RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams,
-    StreamItem, SubscriptionList, TaskDetail, TaskList, UnsubscribeParams,
+    EventPage, EventsParams, ExportLine, Graph, GraphParams, GraphTask, ImportParams, ImportReport,
+    InboxPage, InboxParams, InboxPosition, ListParams, MAX_HISTORY, MAX_TASKS, NoticeBatch,
+    ProjectList, PushView, ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults,
+    ServerStatus, ShowParams, StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded,
+    TaskList, UnsubscribeParams, check_task_limit,
 };
+pub use version::{CliVersion, cli_too_old};
 pub use view::{
     ActorView, AgentView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView,
     NoteView, NoticeView, ProjectView, RepoView, SubscriptionView, TaskShape, TaskView,
@@ -46,7 +52,8 @@ pub const HEADER_SCHEMA_VERSION: &str = "Muster-Schema-Version";
 /// Response header carrying the oldest CLI version the server supports; an older CLI
 /// exits 7.
 pub const HEADER_MIN_CLI_VERSION: &str = "Muster-Min-CLI-Version";
-/// Request header carrying the CLI's version.
+/// Request header carrying the CLI's version. `musterd` refuses one older than its
+/// `Muster-Min-CLI-Version` before it reads or writes anything (426, exit 7).
 pub const HEADER_CLI_VERSION: &str = "Muster-CLI-Version";
 /// Request header carrying a write's idempotency key: a Structured Field String, so
 /// its value is quoted (IETF draft -09).
@@ -125,6 +132,7 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     SearchHitView,
     TaskDetail,
     Graph,
+    GraphTask,
     EventPage,
     StreamItem,
     ClaimResponse,

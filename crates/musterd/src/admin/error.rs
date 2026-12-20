@@ -167,6 +167,13 @@ mod tests {
                 AdminError::Store(StoreError::ArchiveClock),
                 ExitCode::Internal,
             ),
+            (
+                AdminError::Store(StoreError::EventTooLarge {
+                    id: muster_core::EventId::new("e1").unwrap(),
+                    bytes: 1,
+                }),
+                ExitCode::Internal,
+            ),
             (AdminError::ClockBehind, ExitCode::Busy),
             (
                 AdminError::Migrate {

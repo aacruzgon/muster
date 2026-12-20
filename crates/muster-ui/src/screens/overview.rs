@@ -286,12 +286,10 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
         ],
     );
     row += 1;
-    let holding = if item.holding.is_empty() {
-        "no open task waits on it".to_owned()
-    } else {
-        let ids: Vec<String> = item.holding.iter().map(ToString::to_string).collect();
-        format!("{} · {} tasks", ids.join(", "), item.holding.len())
-    };
+    let mut holding = m.holding_words(item, "no open task waits on it");
+    if let Some(ids) = item.holding.as_ref().filter(|ids| !ids.is_empty()) {
+        holding = format!("{holding} · {} tasks", ids.len());
+    }
     let at = c.text(inner, row, "holding   ", Pen::new(Ink::Fg3));
     c.text_in(
         at,
@@ -533,31 +531,29 @@ fn quiet_check(
 ) -> (Option<CheckLevel>, String, String) {
     // A holder whose turn ended with a report waits; its silence isn't counted until
     // the wait is past its limit.
-    let silences: Vec<_> = m
-        .strips
-        .iter()
-        .filter(|s| s.waiting.is_none_or(|w| w.long))
-        .map(|s| {
-            let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
-            m.now.duration_since(last)
-        })
-        .collect();
+    let counted = || m.strips.iter().filter(|s| s.waiting.is_none_or(|w| w.long));
+    let silences: Vec<_> = counted().filter_map(crate::model::Strip::silence).collect();
     let quiet = silences.iter().filter(|d| **d >= QUIET_AFTER).count();
-    (
-        ok_if(quiet == 0),
-        silences.iter().max().map_or_else(
-            || "no claim to be quiet".to_owned(),
-            |d| {
-                let many = if quiet == 0 {
-                    "none".to_owned()
-                } else {
-                    quiet.to_string()
-                };
-                format!("{many} quiet > 30m · max {}", short(*d))
-            },
-        ),
-        "notes per claim".to_owned(),
-    )
+    // Claims this poll didn't read, and can't call quiet by what it has: not "none".
+    let unread = counted()
+        .filter(|s| m.snapshot.busy_notes.contains_key(&s.task))
+        .filter(|s| s.silence().is_none_or(|d| d < QUIET_AFTER))
+        .count();
+    let claims = if unread == 1 { "claim" } else { "claims" };
+    let max = silences.iter().max();
+    let detail = match max {
+        _ if unread > 0 && quiet == 0 => format!("quiet: notes not read for {unread} {claims}"),
+        Some(_) if unread > 0 => format!("{quiet} quiet > 30m · {unread} not read"),
+        Some(d) if quiet > 0 => format!("{quiet} quiet > 30m · max {}", short(*d)),
+        Some(d) => format!("none quiet > 30m · max {}", short(*d)),
+        None => "no claim to be quiet".to_owned(),
+    };
+    let level = if quiet == 0 && unread > 0 {
+        None
+    } else {
+        ok_if(quiet == 0)
+    };
+    (level, detail, "notes per claim".to_owned())
 }
 
 /// The receipt's push line: whether your notices reach you while the UI is closed, as
@@ -1047,7 +1043,7 @@ fn strip(
             c.text(x, row, edge, Pen::new(ink));
         }
     }
-    c.hot(Rect::new(x, y, w, rows), Target::Task(s.task.clone()));
+    c.hot(Rect::new(x, y, w, rows), Target::Agent(s.agent.clone()));
     y + rows
 }
 
@@ -1136,6 +1132,10 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
         phase
     };
     c.text_in(inner + 17, row, &phase, phase_room, Pen::new(ink));
+    // Without its notes read, a timeline would show a silence nobody saw.
+    if s.seen_until.is_none() {
+        return;
+    }
     let span = 60.0;
     let mins = |t: jiff::Timestamp| minutes(m.now.duration_since(t));
     let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
@@ -1147,15 +1147,42 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
             notes: s.notes.iter().map(|n| mins(n.created_at)).collect(),
             claimed: Some(mins(s.claimed_at)).filter(|c| *c <= span),
             quiet_from: quiet.then(|| mins(last).min(span)),
+            // Notes from an earlier poll say nothing of the time since.
+            unread_from: s
+                .seen_until
+                .filter(|until| *until < m.now)
+                .map(|until| mins(until).min(span)),
         },
     );
 }
 
-/// A strip's last rows, at most `most`: its newest note's first sentence, with its
+/// A strip's last rows, at most `most`: [`note_rows`], under or after what says they are
+/// from an earlier poll when this one didn't read them. Returns the rows used.
+fn notes(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
+    let Some(&read_at) = m.snapshot.busy_notes.get(&s.task) else {
+        return note_rows(m, c, s, x, row, w, most);
+    };
+    let short = read_at.is_some() && most < 2;
+    let said = m.busy_notes(&s.task, short).unwrap_or_default();
+    let warn = Pen::new(Ink::Warn);
+    if short {
+        // No row to spare: the newest note follows on the same one.
+        let said = format!("{} · ", said.trim_start_matches("notes "));
+        let at = c.text_in(x, row, &said, w, warn);
+        return note_rows(m, c, s, at, row, (x + w).saturating_sub(at), 1);
+    }
+    c.text_in(x, row, &said, w, warn);
+    if read_at.is_none() {
+        return 1;
+    }
+    1 + note_rows(m, c, s, x, row + 1, w, most - 1)
+}
+
+/// The notes of a strip, in at most `most` rows: its newest note's first sentence, with its
 /// age and kind, in the agent's words with the Markdown markers removed, wrapped
 /// onto the rows it may take; then older notes, a row each, newest first. Returns
 /// the rows used.
-fn notes(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
+fn note_rows(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
     if s.notes.is_empty() {
         c.text(x, row, "no note since the claim", Pen::new(Ink::Fg3));
         return 1;
@@ -1231,13 +1258,10 @@ fn phase(m: &Model<'_>, s: &Strip) -> (String, Ink) {
             ),
             Ink::Warn,
         ),
-        Attention::Quiet => {
-            let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
-            (
-                format!("working · quiet {}", short(m.now.duration_since(last))),
-                Ink::Warn,
-            )
-        }
+        Attention::Quiet => (
+            format!("working · quiet {}", short(s.silence().unwrap_or_default())),
+            Ink::Warn,
+        ),
         Attention::Waiting => {
             let since = s.waiting.map_or(s.claimed_at, |w| w.since);
             (

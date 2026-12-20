@@ -24,7 +24,10 @@ zstd.workspace = true
 # `muster run`: the signals it catches and passes on, with the process that sent each
 # (`extended-siginfo`: a small C shim, built with the `cc` that `ring` already needs).
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
-nix.workspace = true
+# `process`: `prctl(PR_SET_DUMPABLE)` on Linux, before a claim token is read from a
+# descriptor; `socket` and `uio`: the socket pair `--token-socket` sends over `SCM_RIGHTS`
+# (`token_fd.rs`).
+nix = { workspace = true, features = ["process", "socket", "uio"] }
 
 [target.'cfg(unix)'.dependencies]
 socket2.workspace = true

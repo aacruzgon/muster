@@ -26,18 +26,17 @@ StateDirectoryMode=0700
 # sign in as; SurrealDB ignores the two once one exists. Never --password: the command line
 # is readable by every local user in /proc/<pid>/cmdline (docs/security.md).
 LoadCredential=root.pass:/etc/muster/root.pass
-# N9: SurrealDB's share of the server's 2 GB; musterd.service's 752M is the rest of the two
-# units' 1,904 MiB (issue #106). At N4's scale SurrealDB needs about 1.3 GiB that the kernel
-# can't reclaim, so under this limit it runs partly on swap: 315 MiB under N4's mixed load,
-# with no search in one project missing its deadline. This can move to about 1536M once
-# musterd needs less: issue #151, and searches across every project capped or replaced
-# (docs/operations.md, "Memory").
+# N9: SurrealDB's share of the server's 2 GB; musterd.service's 368M is the rest of the two
+# units' 1,904 MiB (issues #106 and #151). At N4's scale SurrealDB needs about 1.3 GiB that the
+# kernel can't reclaim, and its working set reaches 1.7 GiB, so under this limit it still runs
+# a little on swap: 50 to 147 MiB under N4's mixed load (315 MiB under the 1152M before), until
+# the search method is decided (S7; docs/operations.md, "Memory").
 # At the limit the kernel reclaims the unit's page cache and swaps; with no swap left it
 # kills SurrealDB, a crash SurrealKV's log survives (N5), and Restart= starts it again.
 # The cache and the memtable are set on the data path below, so they don't depend on how 4.0
-# derives them from this limit (by the manual's table, at 1152M it would choose a 128 MiB
+# derives them from this limit (by the manual's table, at 1536M it would choose a 128 MiB
 # memtable and a 16 MiB cache).
-MemoryMax=1152M
+MemoryMax=1536M
 # The capability flags (docs/security.md, "SurrealDB credentials"): loopback only, no
 # default namespace or database, no network functions or scripting, arbitrary queries
 # refused to guest and record users only, and the HTTP routes Muster never uses closed. A

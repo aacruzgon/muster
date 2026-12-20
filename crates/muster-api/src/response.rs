@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, NoticeNumber, PushTarget, RenewMode,
-    Repeat, SearchField, SearchText, Status, TaskId,
+    AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, NoticeNumber, PushTarget,
+    RenewMode, Repeat, SearchField, SearchText, Status, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -32,6 +32,26 @@ pub struct ReadyParams {
     /// At most this many; 20 when absent.
     #[param(value_type = Option<u32>, minimum = 1)]
     pub limit: Option<NonZeroU32>,
+}
+
+/// The most tasks `list` or `search` may return in one answer.
+pub const MAX_TASKS: NonZeroU32 = NonZeroU32::new(500).unwrap();
+
+/// A request for more tasks than one answer may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("limit is at most {MAX_TASKS}")]
+pub struct TaskLimitExceeded;
+
+/// Checks the limit for the list route and the search CLI. The search route
+/// accepts larger requests and returns at most [`MAX_TASKS`] hits.
+///
+/// # Errors
+/// [`TaskLimitExceeded`] for a limit above 500.
+pub fn check_task_limit(limit: Option<NonZeroU32>) -> Result<(), TaskLimitExceeded> {
+    if limit.is_some_and(|n| n > MAX_TASKS) {
+        return Err(TaskLimitExceeded);
+    }
+    Ok(())
 }
 
 /// `GET /v1/tasks`.
@@ -66,20 +86,28 @@ pub struct ListParams {
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {
     /// The words to find in titles, bodies and notes: a task matches only when every
-    /// word appears somewhere in it, in any combination of those fields. Empty or
-    /// blank text is refused (exit 1).
+    /// word appears somewhere in it, in any combination of those fields. Stopwords
+    /// such as `the` and `in` are ignored. Empty or blank text, text with no letter or
+    /// digit, text of stopwords alone, and text of more than 64 words or 4,096 bytes are
+    /// refused (exit 1).
     #[param(value_type = String, min_length = 1)]
     pub q: SearchText,
     /// One project, or every project.
     #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
-    /// At most this many; 20 when absent.
+    /// At most this many hits, default 20. The server accepts larger limits but returns at most 500 hits.
     #[param(value_type = Option<u32>, minimum = 1)]
     pub limit: Option<NonZeroU32>,
 }
 
-/// `GET /v1/tasks/{id}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+/// The most notes, or events, one answer of `GET /v1/tasks/{id}` holds, and how many it
+/// holds when the request names no limit.
+pub const MAX_HISTORY: NonZeroU32 = NonZeroU32::new(500).unwrap();
+
+/// `GET /v1/tasks/{id}`. Its notes and events come in pages, each with a limit and a cursor of
+/// its own; a page is cut by its text as well as by its limit, at 4 MiB of characters, and
+/// holds an entry whenever one is left.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ShowParams {
@@ -89,6 +117,16 @@ pub struct ShowParams {
     /// Include the task's notes.
     #[serde(default)]
     pub notes: bool,
+    /// With `events`, at most this many of them; 500 when absent, 500 at most.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    pub events_limit: Option<NonZeroU32>,
+    /// With `events`, continue after this cursor (a previous answer's `events_next`).
+    pub events_after: Option<String>,
+    /// With `notes`, at most this many of them; 500 when absent, 500 at most.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    pub notes_limit: Option<NonZeroU32>,
+    /// With `notes`, continue after this cursor (a previous answer's `notes_next`).
+    pub notes_after: Option<String>,
 }
 
 /// `GET /v1/tasks/{id}/graph`.
@@ -234,12 +272,18 @@ pub struct TaskDetail {
     pub task: TaskView,
     /// Its edges, both directions.
     pub links: Vec<LinkView>,
-    /// Its notes, in commit order, when asked for.
+    /// Its notes, in commit order, when asked for: the page from `notes_after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<NoteView>>,
-    /// Its events, in commit order, when asked for.
+    /// Its events, in commit order, when asked for: the page from `events_after`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<HistoryView>>,
+    /// Only when more notes follow this page: send it as `notes_after` for the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_next: Option<String>,
+    /// Only when more events follow this page: send it as `events_after` for the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_next: Option<String>,
 }
 
 /// `GET /v1/tasks/{id}/graph`.
@@ -248,8 +292,40 @@ pub struct Graph {
     /// The task at the root.
     #[schema(schema_with = schema::task_id)]
     pub root: TaskId,
-    /// The `blocks` and `parent_of` edges within the depth asked for.
+    /// The root and every task a link names, in id order.
+    pub tasks: Vec<GraphTask>,
+    /// The `blocks` and `parent_of` edges within the depth asked for, up from the root (what
+    /// blocks it, its parent, and so on) and down from it (what it blocks, its children, and
+    /// so on).
     pub links: Vec<LinkView>,
+    /// True when the walk omitted edges to stay within 512 tasks (root included) or 2048 links.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// A task of a [`Graph`]: what a tree or a picture needs, without its body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GraphTask {
+    /// The id.
+    #[schema(schema_with = schema::task_id)]
+    pub id: TaskId,
+    /// The title.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// The kind.
+    #[schema(schema_with = schema::kind)]
+    pub kind: Growing<TaskKind>,
+    /// The status.
+    #[schema(schema_with = schema::status)]
+    pub status: Growing<Status>,
+    /// Who holds it, when it is claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::agent_id, required = false)]
+    pub claimed_by: Option<AgentId>,
+    /// What it waits on, when it is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::blocked_on, required = false)]
+    pub blocked_on: Option<Growing<BlockedOn>>,
 }
 
 /// `GET /v1/events`.
@@ -345,7 +421,7 @@ pub struct AgentList {
 }
 
 /// `POST /v1/import`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ImportReport {
     /// Tasks created.
     #[schema(schema_with = schema::count)]
@@ -356,12 +432,15 @@ pub struct ImportReport {
     /// Notes created.
     #[schema(schema_with = schema::count)]
     pub notes: u32,
+    /// Links left out because a task in another project hasn't been imported yet.
+    #[serde(default)]
+    pub skipped_links: Vec<LinkView>,
 }
 
 /// One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
 /// with a `record` field naming which. The view is open, as every view is, so a line from
 /// a newer Muster reads here with the fields this version doesn't know ignored, and a
-/// value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+/// value of a set that grew kept as [`Growing::Unknown`], which an import can't
 /// store and must refuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "record")]
@@ -494,8 +573,8 @@ pub enum DoctorCheck {
     /// hour, naming `oom-kill` where the journal reports it (docs/operations.md,
     /// "Restarts").
     Restarts,
-    /// Hourly failed, timed-out or paused webhook push batches per `webhook:<name>`
-    /// target (docs/operations.md, "Quiet failures").
+    /// Hourly failed, timed-out or paused batches per webhook and sustained `rex`
+    /// push failures per destination machine (docs/operations.md, "Quiet failures").
     PushFailures,
     /// Notices whose push is still owed, and those whose push the notifier gave up in the
     /// last 24 hours, after five tries or a day (docs/operations.md, "Quiet failures").

@@ -6,7 +6,7 @@ use ratatui_core::buffer::{Buffer, CellWidth as _};
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
 
-use muster_core::TaskId;
+use muster_core::{AgentId, TaskId};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::graphic::Graphic;
@@ -138,9 +138,10 @@ pub struct Mark {
 pub enum Target {
     /// The same as pressing this key: a tab, or a key in the key row.
     Key(char),
-    /// Shows this task as `muster show` does, until the detail screens (05, 06) exist:
-    /// a "needs you" card, or an agent's strip.
+    /// Opens this task's detail (05): a "needs you" card, a ranked change, a link.
     Task(TaskId),
+    /// Opens this agent's detail (06): an agent's strip, a claim's holder.
+    Agent(AgentId),
     /// Back from what a click opened.
     Back,
 }

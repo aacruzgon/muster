@@ -7,13 +7,15 @@
 //! poll, as passive reads (`Muster-Agent-Passive`, [`ForYou`]): the server doesn't record
 //! them, so the view's polling doesn't make you look present.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    AgentList, DoctorReport, InboxPage, MachineList, ProjectList, ProjectView, PushView,
-    ServerStatus, TaskDetail, TaskList, TaskView,
+    AgentList, DoctorReport, HistoryView, InboxPage, MachineList, NoticeView, ProjectList,
+    ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
 };
-use muster_core::{AgentId, Status, TaskId};
+use muster_core::{AgentId, ExitCode, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::Scrape;
@@ -52,6 +54,10 @@ pub struct Snapshot {
     /// `GET /v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a
     /// person: their links and notes.
     pub details: Vec<TaskDetail>,
+    /// The tasks among those whose notes and links this poll didn't read, as they stayed
+    /// busy, each with when the ones in `details` were read; none when `details` has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub busy_notes: BTreeMap<TaskId, Option<Timestamp>>,
     /// `GET /v1/doctor`.
     pub doctor: Option<DoctorReport>,
     /// `GET /metrics`, as text.
@@ -71,7 +77,86 @@ pub struct Snapshot {
     /// machines row under the vitals; none in a snapshot taken before the UI read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines: Option<Answer<MachineList>>,
+    /// The events of each task changed since your last look, for the debrief (03); none
+    /// in a snapshot taken before the UI read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Answer<History>>,
+    /// The tasks read in full (every note and event) for the detail screens (05, 06): the
+    /// opened task, or an agent's claims and its record ([`crate::focus`]); none until
+    /// one is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dossiers: Option<Dossiers>,
 }
+
+/// The tasks read in full for a detail screen, `GET /v1/tasks/{id}?notes=true&events=true`
+/// with every page followed, and what they were read for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dossiers {
+    /// What they were read for.
+    pub focus: crate::focus::Focus,
+    /// When.
+    pub at: Timestamp,
+    /// Each task read, with all its notes and events.
+    pub details: Vec<TaskDetail>,
+    /// Why a read failed, when one did: the details read before it, or kept from the
+    /// last read at the same revision, are still here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+impl Dossiers {
+    /// Task `id` as read in full, when it was.
+    pub fn task(&self, id: &TaskId) -> Option<&TaskDetail> {
+        self.details.iter().find(|d| d.task.id == *id)
+    }
+}
+
+/// What changed since your last look: every event of each task updated since then, read
+/// with `GET /v1/tasks/{id}?events=true`, since `/v1` has no events by time yet
+/// (docs/ui/DESIGN.md, section 8, item 4). A task whose revision hasn't moved is not read
+/// again: its events are the last read's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    /// From when: your last look, or [`HISTORY_DEFAULT`] before the read when you have
+    /// read nothing.
+    pub since: Timestamp,
+    /// The tasks read, the most recently changed first, at most [`HISTORY_TASKS`].
+    pub tasks: Vec<TaskEvents>,
+    /// How many more tasks changed since then than were read.
+    #[serde(default)]
+    pub not_read: usize,
+    /// When this was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<Timestamp>,
+}
+
+/// One task's events, as of one revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEvents {
+    /// The task.
+    pub task: TaskId,
+    /// Its revision when they were read.
+    pub rev: Revision,
+    /// Its events, oldest first.
+    pub events: Vec<HistoryView>,
+    /// When they were read, only when they are behind the task: its read stayed busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<Timestamp>,
+}
+
+/// The most tasks the debrief reads the events of: one request each, the first time, so
+/// a long absence doesn't stall a poll. The rest are counted.
+pub const HISTORY_TASKS: usize = 60;
+
+/// How far back the debrief reads when you have no read position: a day.
+pub const HISTORY_DEFAULT: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+
+/// How far back the debrief reads at most, however long ago your last look was: the
+/// change feed's 30 days.
+pub const HISTORY_MOST: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 30);
 
 /// How far back the machines row reads: an hour of samples, one a minute.
 pub const MACHINES_SINCE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
@@ -92,18 +177,128 @@ pub struct ForYou {
     /// `GET /v1/inbox`: the page after your read position, so every notice on it is
     /// unread.
     pub inbox: Answer<InboxPage>,
+    /// The notice at your read position, the last you read, read with
+    /// `GET /v1/inbox?after=<read - 1>`: its time anchors "since you left". None when you
+    /// have read none, or it is gone (the reaper deletes notices after 30 days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read: Option<NoticeView>,
 }
 
 impl ForYou {
     /// Reads your push target and inbox from `client`, which reads as you, passively. A
     /// failure is kept beside the other answer, not raised: neither stops the view.
     pub fn fetch(client: &Client, now: Timestamp) -> Self {
+        let inbox: Answer<InboxPage> = Answer::of(client.read("/inbox", &[]));
+        let last_read = match &inbox {
+            Answer::Answered(page) if page.read.get() > 0 => {
+                let after = (page.read.get() - 1).to_string();
+                client
+                    .read::<InboxPage>("/inbox", &[("after", after.as_str())])
+                    .ok()
+                    .and_then(|p| p.notices.into_iter().next())
+                    .filter(|n| n.number == page.read)
+            }
+            _ => None,
+        };
         Self {
             agent: client.agent().clone(),
             at: now,
             push: Answer::of(client.read("/push", &[])),
-            inbox: Answer::of(client.read("/inbox", &[])),
+            inbox,
+            last_read,
         }
+    }
+
+    /// The time of your last look: the notice at your read position, when it was read.
+    pub fn last_look(&self) -> Option<Timestamp> {
+        self.last_read.as_ref().map(|n| n.created_at)
+    }
+}
+
+impl History {
+    /// Reads the events of each task in `tasks` updated at or after `since`, the most
+    /// recently changed first, at most [`HISTORY_TASKS`]; a task at the revision `previous`
+    /// holds is taken from it, not read again. GET requests only.
+    ///
+    /// A read that stays busy keeps what the others read (GitHub #495): no more tasks are
+    /// asked for, and each one left has the events `previous` holds, marked with when they
+    /// were read ([`TaskEvents::as_of`]) and read again by the next poll, or is counted in
+    /// [`History::not_read`].
+    ///
+    /// # Errors
+    /// The first read that fails other than busy, and a busy one that leaves no task's
+    /// events at all.
+    pub fn fetch(
+        client: &Client,
+        tasks: &[TaskView],
+        since: Timestamp,
+        previous: Option<&Self>,
+    ) -> Result<Self, ClientError> {
+        let mut changed: Vec<&TaskView> = tasks.iter().filter(|t| t.updated_at >= since).collect();
+        changed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        let mut not_read = changed.len().saturating_sub(HISTORY_TASKS);
+        let mut busy = None;
+        let mut out = Vec::with_capacity(changed.len().min(HISTORY_TASKS));
+        for t in changed.into_iter().take(HISTORY_TASKS) {
+            let held = previous.and_then(|p| p.tasks.iter().find(|e| e.task == t.id));
+            if let Some(kept) = held.filter(|e| e.rev == t.rev) {
+                out.push(kept.clone());
+                continue;
+            }
+            if busy.is_none() {
+                match client.task_detail(&t.id, false, true) {
+                    Ok(detail) => {
+                        out.push(TaskEvents {
+                            task: t.id.clone(),
+                            rev: t.rev,
+                            events: detail.events.unwrap_or_default(),
+                            as_of: None,
+                        });
+                        continue;
+                    }
+                    Err(e) if is_busy(&e) => busy = Some(e),
+                    Err(e) => return Err(e),
+                }
+            }
+            // Its older revision stays with it, so the next poll reads it again.
+            match held {
+                Some(held) => out.push(TaskEvents {
+                    as_of: held.as_of.or(previous.and_then(|p| p.read_at)),
+                    ..held.clone()
+                }),
+                None => not_read += 1,
+            }
+        }
+        match busy {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(Self {
+                since,
+                tasks: out,
+                not_read,
+                read_at: None,
+            }),
+        }
+    }
+
+    /// From when the debrief reads, as of `now`: your last look, no further back than
+    /// [`HISTORY_MOST`], or [`HISTORY_DEFAULT`] when you have read nothing.
+    pub fn since(you: Option<&ForYou>, now: Timestamp) -> Timestamp {
+        let most = now.checked_sub(HISTORY_MOST).unwrap_or(Timestamp::MIN);
+        you.and_then(ForYou::last_look).map_or_else(
+            || now.checked_sub(HISTORY_DEFAULT).unwrap_or(Timestamp::MIN),
+            |at| at.max(most),
+        )
+    }
+
+    /// Reads the history of `snapshot` as of its time, keeping what `previous` read; a
+    /// failure is kept as the answer, not raised.
+    pub fn answer(client: &Client, snapshot: &Snapshot, previous: Option<&Self>) -> Answer<Self> {
+        let since = Self::since(snapshot.you.as_ref(), snapshot.taken_at);
+        let read = Self::fetch(client, &snapshot.tasks, since, previous);
+        Answer::of(read.map(|history| Self {
+            read_at: Some(snapshot.taken_at),
+            ..history
+        }))
     }
 }
 
@@ -121,7 +316,7 @@ pub enum Answer<T> {
 
 impl<T> Answer<T> {
     /// The answer a read gave.
-    fn of(read: Result<T, ClientError>) -> Self {
+    pub fn of(read: Result<T, ClientError>) -> Self {
         match read {
             Ok(answer) => Self::Answered(answer),
             Err(e) if no_route(&e) => Self::TooOld,
@@ -129,6 +324,11 @@ impl<T> Answer<T> {
             Err(e) => Self::Failed(e.to_string()),
         }
     }
+}
+
+/// Whether `e` says the server had no turn for the read, even after the client sent it again.
+fn is_busy(e: &ClientError) -> bool {
+    e.exit_code() == ExitCode::Busy
 }
 
 /// Whether `e` is the router's own answer to a path or method it doesn't serve: an
@@ -177,12 +377,15 @@ impl Snapshot {
             tasks: Vec::new(),
             ready: Vec::new(),
             details: Vec::new(),
+            busy_notes: BTreeMap::new(),
             doctor: None,
             metrics: None,
             samples: Vec::new(),
             you: None,
             agents: None,
             machines: None,
+            history: None,
+            dossiers: None,
         }
     }
 
@@ -190,9 +393,14 @@ impl Snapshot {
     /// `/metrics`, `/v1/agents` and `/v1/machines` are optional: a server that refuses
     /// one, or is too old for the agents or machines list, still gives a snapshot.
     ///
+    /// A watched task whose notes stay busy doesn't discard the other reads (GitHub #495):
+    /// no more are asked for in this poll, and each one left keeps the notes and links
+    /// `previous` holds, if any, beside the task as just listed, and is named in
+    /// [`Snapshot::busy_notes`].
+    ///
     /// # Errors
-    /// The first read of `/v1` that fails.
-    pub fn fetch(client: &Client, now: Timestamp) -> Result<Self, ClientError> {
+    /// The first read of `/v1` that fails, other than a busy task's notes.
+    pub fn fetch(client: &Client, now: Timestamp, previous: &Self) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
         let mut tasks: TaskList = client.read("/tasks", &[("limit", LIST_PAGE)])?;
@@ -206,9 +414,32 @@ impl Snapshot {
         let ready: TaskList = client.read("/ready", &[("limit", READY_LIMIT)])?;
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();
+        let mut busy_notes = BTreeMap::new();
+        let mut busy = false;
         for task in tasks.tasks.iter().filter(|t| watched(t)) {
-            let path = format!("/tasks/{}", task.id);
-            details.push(client.read::<TaskDetail>(&path, &[("notes", "true")])?);
+            if !busy {
+                match client.task_detail(&task.id, true, false) {
+                    Ok(detail) => {
+                        details.push(detail);
+                        continue;
+                    }
+                    Err(e) if is_busy(&e) => busy = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut read_at = None;
+            if let Some(held) = previous.details.iter().find(|d| d.task.id == task.id) {
+                let mut held = held.clone();
+                held.task = task.clone();
+                details.push(held);
+                // Still the poll that read them, however many busy ones followed it.
+                read_at = previous
+                    .busy_notes
+                    .get(&task.id)
+                    .copied()
+                    .unwrap_or(previous.answered_at);
+            }
+            busy_notes.insert(task.id.clone(), read_at);
         }
         let metrics = client.read_metrics().ok();
         let agents = Answer::of(client.read("/agents", &[]));
@@ -227,12 +458,15 @@ impl Snapshot {
             tasks: tasks.tasks,
             ready: ready.tasks.into_iter().map(|t| t.id).collect(),
             details,
+            busy_notes,
             doctor: Some(doctor),
             metrics,
             samples: Vec::new(),
             you: None,
             agents: Some(agents),
             machines: Some(machines),
+            history: None,
+            dossiers: None,
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
@@ -252,6 +486,12 @@ impl Snapshot {
     pub fn followed_by(&self, mut next: Self) -> Self {
         if next.you.is_none() {
             next.you.clone_from(&self.you);
+        }
+        if next.history.is_none() {
+            next.history.clone_from(&self.history);
+        }
+        if next.dossiers.is_none() {
+            next.dossiers.clone_from(&self.dossiers);
         }
         let mut samples = self.samples.clone();
         samples.append(&mut next.samples);
@@ -346,6 +586,7 @@ mod audit {
             at: Timestamp::from_second(at).expect("a time"),
             push: Answer::TooOld,
             inbox: Answer::TooOld,
+            last_read: None,
         }
     }
 

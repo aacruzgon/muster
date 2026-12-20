@@ -42,7 +42,8 @@ use serde_json::{Value as Json, json};
 use surrealdb::types::RecordId;
 
 use crate::commit::{
-    Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, state_json, task_record,
+    Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, load_decoded,
+    state_json, task_record,
 };
 use crate::read::BadTask;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
@@ -72,21 +73,27 @@ const REV: Param = Param::new("rev");
 /// each with its facts and its key.
 /// Grouped equality pairs let SurrealDB 4.0.1 seek both columns of `task_status`
 /// (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
+/// A candidate comes without its large fields (`OMIT`), as `ready`'s do, and only the task
+/// claimed is read whole: a page of 50 candidates with 1 MiB bodies was a 50 MiB reply, near the
+/// SDK's 64 MiB limit on one message, past which the SDK resets the connection every request
+/// shares (GitHub #459).
 pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 /// Across every project, each live status is read on its own in `task_status_first`'s order and
 /// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`, which says why
 /// they are two `FROM` targets and not an array function's arguments), so a page reads
-/// `$upto = $start + $page` rows of each status, not every live task (GitHub #102).
-pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT * FROM (SELECT *, \
-    record::id(id) AS key, \
-    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+/// `$upto = $start + $page` rows of each status, not every live task (GitHub #102), and reads the
+/// graph fields for the page's rows only (GitHub #345).
+pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, \
+    id<-blocks<-task.status AS blocker_statuses, \
+    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
+    OMIT body, report, acceptance, files \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, \
-    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
+    OMIT body, report, acceptance, files \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
@@ -99,8 +106,10 @@ const CANDIDATE_PAGE: i64 = 50;
 pub(super) const DUE: &str = "SELECT record::id(id) AS key FROM task \
     WHERE status = 'in_progress' AND claim.lease_until <= $now ORDER BY id";
 
-/// Every task that holds a claim, for expire-all, with its key.
-pub(super) const HELD: &str = "SELECT *, record::id(id) AS key FROM task \
+/// The keys of every task that holds a claim, for expire-all, which reads each whole in turn:
+/// read whole together, a hundred held tasks with 1 MiB bodies were a reply past the SDK's
+/// 64 MiB limit on one message (GitHub #459).
+pub(super) const HELD: &str = "SELECT record::id(id) AS key FROM task \
     WHERE status = 'in_progress' ORDER BY id";
 
 const PROJECT_EXISTS: &str = "SELECT VALUE id FROM ONLY $project";
@@ -294,29 +303,43 @@ pub(crate) async fn expire_leases(
 }
 
 /// [`crate::Store::expire_all`], `musterd admin expire-all`: every task that holds a claim,
-/// decided by [`decide_expire_all`], in one transaction.
+/// decided by [`decide_expire_all`], each in a transaction of its own.
+///
+/// One transaction per task, as the reaper's: one for all of them was one commit, one change
+/// set of `task`'s feed with every held task whole, which past the SDK's 64 MiB limit on a
+/// reply no reader of the feed could read (GitHub #459).
 pub(crate) async fn expire_all(
     store: &SurrealStore,
     now: Timestamp,
 ) -> StoreResult<Vec<ExpiredLease>> {
-    store
-        .write(|tx| async move {
+    let held: Vec<TaskId> = store
+        .read(|tx| async move {
             let result = async {
-                let by = Commit::system(SystemActor::Admin, now)?;
                 let mut res = tx.run(Stmt::new(HELD)).await?;
                 let rows: Vec<Json> = res.take(0)?;
-                let mut ended = Vec::new();
-                for row in rows {
-                    let task = decode_loaded(row)?.task;
-                    let decision = decide_expire_all(&task);
-                    ended.extend(expire(&tx, &by, &task, decision).await?);
-                }
-                Ok(ended)
+                rows.into_iter().map(|row| key_of(&row)).collect()
             }
             .await;
             (tx, result)
         })
-        .await
+        .await?;
+    let mut ended = Vec::new();
+    for id in &held {
+        let one = store
+            .write(|tx| async move {
+                let result = async {
+                    let by = Commit::system(SystemActor::Admin, now)?;
+                    let task = load(&tx, id).await?.task;
+                    let decision = decide_expire_all(&task);
+                    expire(&tx, &by, &task, decision).await
+                }
+                .await;
+                (tx, result)
+            })
+            .await?;
+        ended.extend(one);
+    }
+    Ok(ended)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -626,20 +649,16 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
             let key = row["key"].to_string();
-            let loaded = match decode_loaded(row) {
-                Ok(loaded) => loaded,
-                Err(BadTask::Invariant(violation)) => {
-                    tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
-                    continue;
-                }
-                Err(BadTask::Decode(bad)) => {
-                    let error: &dyn core::error::Error = &bad;
-                    tracing::error!(%key, error, "a task record doesn't decode; not claimable");
-                    continue;
-                }
+            let Some(loaded) = claimable(&key, decode_loaded(without_large_fields(row))) else {
+                continue;
             };
             if matches!(assess(&loaded.facts(now)), Readiness::Ready(_)) {
-                return Ok(loaded);
+                // The same snapshot, read whole: what the claim writes and hands out. A record
+                // that breaks an invariant only in a field the candidates leave out (a report
+                // on an open task) is passed over here, as it was when they were read whole.
+                if let Some(whole) = claimable(&key, load_decoded(tx, &loaded.task.id).await?) {
+                    return Ok(whole);
+                }
             }
         }
         if !full {
@@ -647,6 +666,36 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         }
         start += CANDIDATE_PAGE;
     }
+}
+
+/// A candidate as `decoded`, or `None`, logged, when its record doesn't decode or breaks an
+/// invariant: such a task is never claimable, and passing it over keeps one bad record from
+/// stopping every claim.
+fn claimable(key: &str, decoded: Result<Loaded, BadTask>) -> Option<Loaded> {
+    match decoded {
+        Ok(loaded) => Some(loaded),
+        Err(BadTask::Invariant(violation)) => {
+            tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
+            None
+        }
+        Err(BadTask::Decode(bad)) => {
+            let error: &dyn core::error::Error = &bad;
+            tracing::error!(%key, error, "a task record doesn't decode; not claimable");
+            None
+        }
+    }
+}
+
+/// A candidate row with the fields its query leaves out (`OMIT`) put back empty, so it decodes;
+/// a task read so is judged, never written or handed out.
+fn without_large_fields(mut row: Json) -> Json {
+    if let Json::Object(fields) = &mut row {
+        fields.insert("body".to_owned(), Json::String(String::new()));
+        for omitted in ["acceptance", "files"] {
+            fields.insert(omitted.to_owned(), Json::Array(Vec::new()));
+        }
+    }
+    row
 }
 
 /// A row's task id, from its `key` (`['uwb', 17]`).

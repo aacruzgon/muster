@@ -402,10 +402,15 @@ class WorktreeGuardTest(Base):
         super().setUp()
         self.repo, self.wt = self.worktree()
         self.admin = Path(self.git(self.wt, "rev-parse", "--absolute-git-dir").strip())
-        self.close = argparse.Namespace(name="wt", done=False, blocked=None, remove_worktree=True)
+        self.close = argparse.Namespace(name="wt", done=False, blocked=None, remove_worktree=True,
+                                      force=False)
         pane = mock.patch.object(self.ra, "close_worker_pane", return_value="")
         self.pane = pane.start()
         self.addCleanup(pane.stop)
+        # These test the worktree guards, not the Codex turn stop (test_rex_agent_model_policy).
+        stop = mock.patch.object(self.ra, "codex_stop_turn", return_value=("", True))
+        stop.start()
+        self.addCleanup(stop.stop)
 
     def worker(self, agent):
         d, meta = self.run_dir("wt", agent=agent, repo=self.repo, worktree=self.wt,

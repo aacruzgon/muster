@@ -7,6 +7,9 @@ mod claim;
 mod commit;
 mod export;
 mod feed;
+mod graph;
+mod import;
+mod index_text;
 mod lifecycle;
 mod machine;
 mod meta;
@@ -23,24 +26,28 @@ mod write;
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 
+pub use feed::FeedPaging;
+pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
+pub use import::{ImportError, ImportFile, ImportPlan, Imported};
 pub use surreal::{
-    ClockReading, ConnectOptions, Connection, Credentials, Password, RetryPolicy, SERVER_MACHINE,
-    SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut, migrate,
+    ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
+    RetryPolicy, SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
+    TransactionTimedOut, migrate,
 };
 
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
 pub use muster_core::EditGuard;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
-    EditRefusal, EventId, ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey,
+    EditRefusal, EventId, ExitCode, HistoryEntry, HistoryPosition, HolderRefusal, IdempotencyKey,
     InvariantViolation, Lease, LeaseLost, Link, MachineReading, MachineSample, NewNotice, NotReady,
     Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey,
     ProjectName, PushTarget, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
-    Status, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
+    Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -292,6 +299,19 @@ pub struct PendingPush {
     pub tries: u32,
 }
 
+/// A recipient that owes a push, as [`Store::owing_recipients`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owing {
+    /// The agent the owed notices were written for.
+    pub agent: AgentId,
+    /// The lowest number of its notices whose push is owed. None numbered below it can come to
+    /// be owed later: a notice is owed only from its write, numbered above every one before it.
+    pub first: NoticeNumber,
+    /// The earliest creation time among its owed notices. After a clock step back this
+    /// can belong to a notice numbered above [`Self::first`].
+    pub oldest: Timestamp,
+}
+
 /// How a push of some notices ended, as [`Store::settle_pushes`] records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushSettled {
@@ -306,12 +326,31 @@ pub enum PushSettled {
 }
 
 /// The pushes owed and given up, as `muster doctor` reports them ([`Store::push_backlog`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct PushBacklog {
     /// Notices whose push is still owed.
     pub pending: u64,
-    /// Notices whose push was given up since the instant asked about.
-    pub gave_up: u64,
+    /// Pushes given up at or after the cutoff, grouped by recipient.
+    pub gave_up: Vec<GivenUpPushes>,
+}
+
+impl PushBacklog {
+    /// How many pushes were given up across all recipients.
+    #[must_use]
+    pub fn gave_up_count(&self) -> u64 {
+        self.gave_up.iter().map(|group| group.count).sum()
+    }
+}
+
+/// One recipient's pushes given up in the window of [`Store::push_backlog`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GivenUpPushes {
+    /// The recipient of the notices.
+    pub agent: AgentId,
+    /// How many of their pushes were given up.
+    pub count: u64,
+    /// When the notifier last gave up a push for this recipient.
+    pub latest: Timestamp,
 }
 
 /// The most unread notices [`Store::unread_inboxes`] counts in one inbox, so one that is
@@ -364,6 +403,128 @@ pub struct ChangeSet {
     pub versionstamp: Versionstamp,
     /// The events it recorded.
     pub entries: Vec<HistoryEntry>,
+    /// Projects to index again when following the compact background feed: an import's
+    /// new projects, without its quiet history entries. Empty on the public event feed.
+    pub projects: Vec<ProjectKey>,
+}
+
+/// One page of `list` ([`Store::task_page`]): its tasks, in id order, and whether a task the
+/// filter keeps follows the last of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskPage {
+    /// The page's tasks.
+    pub tasks: Vec<Task>,
+    /// Whether more follow: the next page starts after the last of [`TaskPage::tasks`].
+    pub more: bool,
+}
+
+impl TaskPage {
+    /// The page `tasks` make, cut at `limit` (none: no count) and at `bytes`
+    /// ([`within_bytes`]). `tasks` holds one task more than the page when another follows.
+    pub fn cut(mut tasks: Vec<Task>, limit: Option<NonZeroU32>, bytes: NonZeroU64) -> Self {
+        let limit = limit.map_or(usize::MAX, |n| {
+            usize::try_from(n.get()).unwrap_or(usize::MAX)
+        });
+        let keep = within_bytes(tasks.iter().map(Task::text_len), bytes).min(limit);
+        let more = tasks.len() > keep;
+        tasks.truncate(keep);
+        Self { tasks, more }
+    }
+}
+
+/// The most tasks one page of [`Store::index_texts`] holds.
+pub const INDEX_PAGE: NonZeroU32 = NonZeroU32::new(200).expect("not zero");
+
+/// A task's text for the search index, from its notes newest first: as many as
+/// [`TaskText::add_older_note`] keeps.
+pub fn task_text<'a>(task: &Task, newest_first: impl IntoIterator<Item = &'a str>) -> TaskText {
+    let mut text = TaskText::new(task.id.clone(), task.title.as_str(), task.body.clone());
+    for note in newest_first {
+        if !text.add_older_note(note) {
+            break;
+        }
+    }
+    text
+}
+
+/// The bytes of a task's text the index holds: its title's, its body's and its notes'.
+pub fn text_bytes(text: &TaskText) -> u64 {
+    [text.title.len(), text.body.len(), text.notes().len()]
+        .into_iter()
+        .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add)
+}
+
+/// How many of the leading items of a page with these sizes fit in `bytes`: each item whose
+/// predecessors' sizes add up to less than `bytes`. So the page ends with the item that takes
+/// the total to `bytes` or past it, and it holds its first item however large (GitHub #393).
+pub fn within_bytes(sizes: impl IntoIterator<Item = u64>, bytes: NonZeroU64) -> usize {
+    let mut total = 0_u64;
+    sizes
+        .into_iter()
+        .take_while(|size| {
+            let fits = total < bytes.get();
+            total = total.saturating_add(*size);
+            fits
+        })
+        .count()
+}
+
+/// One list of a task's history, its notes or its events, as [`Store::show`] is asked for
+/// it: a page of at most `limit` of the entries after `after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryRequest {
+    /// The page starts after this position; at the first entry when absent.
+    pub after: Option<HistoryPosition>,
+    /// At most this many.
+    pub limit: NonZeroU32,
+}
+
+impl HistoryRequest {
+    /// Every entry, as far as a count goes.
+    pub const ALL: Self = Self {
+        after: None,
+        limit: NonZeroU32::MAX,
+    };
+}
+
+/// What [`Store::show`] reads with a task and its edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowRequest {
+    /// The page of notes; none are read when absent.
+    pub notes: Option<HistoryRequest>,
+    /// The page of events; none are read when absent.
+    pub events: Option<HistoryRequest>,
+    /// Each of the two pages is cut by its own text as well ([`history_cut`]).
+    pub bytes: NonZeroU64,
+}
+
+impl ShowRequest {
+    /// Every note and event.
+    pub const WHOLE: Self = Self {
+        notes: Some(HistoryRequest::ALL),
+        events: Some(HistoryRequest::ALL),
+        bytes: NonZeroU64::MAX,
+    };
+}
+
+/// How a page of history is cut, for every store. `entries` are each entry's position and
+/// text ([`Note::text_len`], [`HistoryEntry::text_len`]), in commit order, from the first
+/// after the request's cursor, and at least one past `limit` when there are that many. The
+/// page keeps the first of them, at most `limit` and cut by their text ([`within_bytes`]);
+/// answered are how many, and the position the next page starts after when more follow.
+pub fn history_cut(
+    entries: &[(HistoryPosition, u64)],
+    limit: NonZeroU32,
+    bytes: NonZeroU64,
+) -> (usize, Option<HistoryPosition>) {
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+    let keep = within_bytes(entries.iter().map(|(_, size)| *size), bytes).min(limit);
+    let next = (entries.len() > keep)
+        .then(|| entries.get(..keep).and_then(<[_]>::last))
+        .flatten()
+        .map(|(position, _)| *position);
+    (keep, next)
 }
 
 /// One task with everything `muster show` prints, read in one snapshot ([`Store::show`]);
@@ -374,10 +535,14 @@ pub struct TaskSnapshot {
     pub task: Task,
     /// Its edges, both directions, one hop out, in the order [`Store::links`] gives.
     pub links: Vec<Link>,
-    /// Its notes, in commit order, as [`Store::notes`] gives them.
+    /// The page of its notes asked for, in commit order, as [`Store::notes`] gives them.
     pub notes: Vec<Note>,
-    /// Its events, in commit order, as [`Store::events`] gives them.
+    /// Where the next page of notes starts, when more follow this one.
+    pub notes_next: Option<HistoryPosition>,
+    /// The page of its events asked for, in commit order, as [`Store::events`] gives them.
     pub events: Vec<HistoryEntry>,
+    /// Where the next page of events starts, when more follow this one.
+    pub events_next: Option<HistoryPosition>,
 }
 
 /// How long a notice stays in its inbox: 30 days (docs/notices.md, "The inbox"), after
@@ -408,13 +573,14 @@ pub struct ArchivableEvents {
     /// event (its highest `(task_rev, task_seq)`) nor its newest that records its status
     /// ([`muster_core::EventVerb::records_status`]), whatever their age.
     pub events: Vec<HistoryEntry>,
-    /// Whether more such events are left past the limit.
+    /// Whether more eligible events remain after this batch.
     pub has_more: bool,
 }
 
-/// Every project, task, edge and note in the store, read in one read-only snapshot
-/// ([`Store::export`]); `musterd` answers it as `application/x-ndjson` lines of
-/// `muster_api::ExportLine`.
+/// Every project, task, edge and note in the store, from one read-only snapshot: an
+/// export's pages ([`Store::export`]) gathered by [`ExportPages::collect`]. `musterd` never
+/// gathers them; it answers each page as `application/x-ndjson` lines of
+/// `muster_api::ExportLine` as it comes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportSnapshot {
     /// Every project, in key order (`ORDER BY id`).
@@ -424,8 +590,97 @@ pub struct ExportSnapshot {
     /// Every edge across all four link tables, in order of kind, then `from`, then `to`.
     pub links: Vec<Link>,
     /// Every note across all tasks, in task id order, then commit order (`task_rev`,
-    /// `task_seq`, `id`).
+    /// `task_seq`).
     pub notes: Vec<Note>,
+}
+
+/// One page of an export ([`Store::export`]): at most the page size asked for of one kind of
+/// record, except [`ExportPage::Projects`], which holds every project. A page of tasks or of
+/// notes is cut by its text as well ([`within_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportPage {
+    /// Every project, in key order. Always the first page, sent even when there are none.
+    Projects(Vec<Project>),
+    /// The next tasks, in id order.
+    Tasks(Vec<Task>),
+    /// The next edges, in order of kind, then `from`, then `to`.
+    Links(Vec<Link>),
+    /// The next notes, in task id order, then commit order.
+    Notes(Vec<Note>),
+}
+
+/// How many pages an export holds ready ahead of its reader: with the one being written, a
+/// store's export holds at most three pages in memory, however large the database.
+const EXPORT_PAGES_AHEAD: usize = 2;
+
+/// The pages of one export, in order: the projects, then the tasks, the edges and the notes,
+/// from one read-only snapshot ([`Store::export`]). A page that fails ends the export: it is
+/// the last item.
+///
+/// Dropping it ends the export early: the store stops reading and lets the snapshot go.
+#[derive(Debug)]
+pub struct ExportPages {
+    pages: tokio::sync::mpsc::Receiver<StoreResult<ExportPage>>,
+}
+
+/// The sending side of [`ExportPages`], for a [`Store`] that reads its export page by page.
+#[derive(Debug, Clone)]
+pub struct ExportSender {
+    pages: tokio::sync::mpsc::Sender<StoreResult<ExportPage>>,
+}
+
+impl ExportSender {
+    /// Hands `page` to the reader, waiting while it is two pages behind.
+    /// False when the reader has gone: the export should stop.
+    pub async fn send(&self, page: StoreResult<ExportPage>) -> bool {
+        self.pages.send(page).await.is_ok()
+    }
+}
+
+impl ExportPages {
+    /// A reader and its sender, holding at most two pages between them.
+    pub fn channel() -> (ExportSender, Self) {
+        let (tx, rx) = tokio::sync::mpsc::channel(EXPORT_PAGES_AHEAD);
+        (ExportSender { pages: tx }, Self { pages: rx })
+    }
+
+    /// An export whose pages are all read already: a store that holds its data in memory.
+    pub fn ready(pages: Vec<StoreResult<ExportPage>>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(pages.len().max(1));
+        for page in pages {
+            // The channel has room for every page, and its reader is `rx`, held here.
+            let _ = tx.try_send(page);
+        }
+        Self { pages: rx }
+    }
+
+    /// The next page, or `None` once the export has ended.
+    pub async fn next(&mut self) -> Option<StoreResult<ExportPage>> {
+        self.pages.recv().await
+    }
+
+    /// Every page, gathered into one [`ExportSnapshot`]: for tests and small stores, since it
+    /// holds the whole export in memory.
+    ///
+    /// # Errors
+    /// The first page that failed.
+    pub async fn collect(mut self) -> StoreResult<ExportSnapshot> {
+        let mut snapshot = ExportSnapshot {
+            projects: Vec::new(),
+            tasks: Vec::new(),
+            links: Vec::new(),
+            notes: Vec::new(),
+        };
+        while let Some(page) = self.next().await {
+            match page? {
+                ExportPage::Projects(p) => snapshot.projects.extend(p),
+                ExportPage::Tasks(t) => snapshot.tasks.extend(t),
+                ExportPage::Links(l) => snapshot.links.extend(l),
+                ExportPage::Notes(n) => snapshot.notes.extend(n),
+            }
+        }
+        Ok(snapshot)
+    }
 }
 
 /// The schema version: the newest migration applied.
@@ -492,6 +747,15 @@ pub enum Missing {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    /// A refusal inside a file. The whole transaction rolls back.
+    #[error("line {line}: {source}")]
+    Import {
+        /// One-based line in the input file.
+        line: usize,
+        /// The rule the line broke.
+        #[source]
+        source: ImportError,
+    },
     /// Something doesn't exist.
     #[error("not found: {0}")]
     NotFound(Missing),
@@ -576,6 +840,19 @@ pub enum StoreError {
          ahead, and less than a minute behind"
     )]
     ArchiveClock,
+    /// The oldest archivable event is too large for one reply from the database, so the
+    /// archive can't move past it; a person saves it and deletes it by its id (exit 9;
+    /// docs/backup-and-recovery.md, "Event retention").
+    #[error(
+        "event {id} is too large to read in one reply (about {bytes} bytes): the archive can't \
+         move past it; see \"Event retention\" in docs/backup-and-recovery.md"
+    )]
+    EventTooLarge {
+        /// The event.
+        id: EventId,
+        /// Its estimated size in a reply.
+        bytes: u64,
+    },
     /// The inbox's advance named a number no notice has had yet, at or beyond
     /// `counter:notices` ([`Store::mark_inbox_read`]).
     #[error("notice {0} hasn't been written yet")]
@@ -608,8 +885,10 @@ impl StoreError {
             | Self::NotReady(NotReady::Inconsistent)
             | Self::ArchiveMarkerLeft
             | Self::ArchiveClock
+            | Self::EventTooLarge { .. }
             | Self::Notice(_) => ExitCode::Internal,
             Self::Rule(_)
+            | Self::Import { .. }
             | Self::NotReady(_)
             | Self::TokenRequired
             | Self::ForceNotAllowed
@@ -796,6 +1075,12 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
+    /// How long a call may take, including retries. A search shares this budget
+    /// with the reads of the tasks it finds.
+    fn transaction_timeout(&self) -> core::time::Duration {
+        TRANSACTION_TIMEOUT
+    }
+
     /// Compares live database definitions against this binary's schema.
     ///
     /// Stores without live database definitions return `None`.
@@ -833,6 +1118,151 @@ pub trait Store: Send + Sync {
     /// that breaks an invariant, or doesn't decode, fails the whole call, as for
     /// [`Store::task`].
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
+    /// One page of `list`: [`Store::tasks`] for `filter`, at most `filter.limit` tasks (every
+    /// one when absent) and cut by their text ([`Task::text_len`], [`within_bytes`]), so it
+    /// ends with the task that takes the page to `bytes` or past it. It holds a task whenever
+    /// one is left, however large. The SurrealDB store reads the tasks' sizes first and then
+    /// only the page's tasks whole, so a page of large tasks costs about `bytes`, not `limit`
+    /// tasks (GitHub #393).
+    fn task_page(
+        &self,
+        filter: &TaskFilter,
+        bytes: NonZeroU64,
+    ) -> impl Future<Output = StoreResult<TaskPage>> + Send {
+        async move {
+            let one_more = TaskFilter {
+                limit: filter.limit.and_then(|n| n.checked_add(1)),
+                ..filter.clone()
+            };
+            let tasks = self.tasks(&one_more).await?;
+            Ok(TaskPage::cut(tasks, filter.limit, bytes))
+        }
+    }
+    /// [`Store::ready`], cut by the tasks' text as well ([`within_bytes`]), as
+    /// [`Store::task_page`] cuts a page.
+    fn ready_within(
+        &self,
+        query: &ReadyQuery,
+        now: Timestamp,
+        bytes: NonZeroU64,
+    ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send {
+        async move {
+            let mut tasks = self.ready(query, now).await?;
+            tasks.truncate(within_bytes(tasks.iter().map(Task::text_len), bytes));
+            Ok(tasks)
+        }
+    }
+    /// The open tasks [`Store::ready`] lists at `now` in every project, each with its
+    /// revision, in id order: what the notifier's scan at a start with no cursor needs. The
+    /// SurrealDB store reads them without their large fields (body, report, acceptance,
+    /// files), so the reply grows with how many tasks are ready and not with their text:
+    /// hundreds of ready tasks with 1 MiB bodies, read whole, were a reply past the SDK's
+    /// 64 MiB limit, which reset the connection every request shared (GitHub #459).
+    fn ready_revisions(
+        &self,
+        now: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<(TaskId, muster_core::Revision)>>> + Send {
+        async move {
+            let query = ReadyQuery {
+                project: None,
+                labels: BTreeSet::new(),
+                limit: NonZeroU32::MAX,
+            };
+            let mut ready: Vec<_> = self
+                .ready(&query, now)
+                .await?
+                .into_iter()
+                .filter(|t| t.status() == Status::Open)
+                .map(|t| (t.id, t.rev))
+                .collect();
+            ready.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(ready)
+        }
+    }
+    /// Each task's text ([`Task::text_len`]), in the order of `ids`, without handing out the
+    /// tasks. A task that doesn't exist is [`Missing::Task`].
+    fn text_lens(&self, ids: &[TaskId]) -> impl Future<Output = StoreResult<Vec<u64>>> + Send {
+        async move {
+            let mut lens = Vec::with_capacity(ids.len());
+            for id in ids {
+                lens.push(self.task(id).await?.text_len());
+            }
+            Ok(lens)
+        }
+    }
+    /// Each task's text as the search index holds it ([`TaskText`], docs/search-index.md): its
+    /// title, its body and its newest notes up to [`muster_core::NOTES_BYTES`], for each of
+    /// `ids` that exists, in that order, from one snapshot; a task that doesn't exist is left
+    /// out. `musterd`'s indexer reads a task again after each write to it.
+    fn task_texts(
+        &self,
+        ids: &[TaskId],
+    ) -> impl Future<Output = StoreResult<Vec<TaskText>>> + Send {
+        async move {
+            let mut texts = Vec::with_capacity(ids.len());
+            for id in ids {
+                let task = match self.task(id).await {
+                    Ok(task) => task,
+                    Err(StoreError::NotFound(Missing::Task(_))) => continue,
+                    Err(e) => return Err(e),
+                };
+                let notes = self.notes(id).await?;
+                texts.push(task_text(
+                    &task,
+                    notes.iter().rev().map(|n| n.body.as_str()),
+                ));
+            }
+            Ok(texts)
+        }
+    }
+
+    /// A page of one project's tasks' text, as [`Store::task_texts`] reads each, to build the
+    /// search index from: the tasks numbered after `after` (from the project's first when
+    /// absent), in number order, each once, as many as fit in `bytes` of text (title, body
+    /// and the notes kept, as [`within_bytes`] fits them, so at least one), and at most
+    /// [`INDEX_PAGE`]; none once no task is left. A store may count characters for bytes. An
+    /// unknown project is [`Missing::Project`].
+    fn index_texts(
+        &self,
+        project: &ProjectKey,
+        after: Option<TaskNumber>,
+        bytes: NonZeroU64,
+    ) -> impl Future<Output = StoreResult<Vec<TaskText>>> + Send {
+        async move {
+            let filter = TaskFilter {
+                project: Some(project.clone()),
+                after: after.map(|number| TaskId {
+                    project: project.clone(),
+                    number,
+                }),
+                limit: Some(INDEX_PAGE),
+                ..TaskFilter::default()
+            };
+            let mut texts = Vec::new();
+            let mut total = 0_u64;
+            for task in self.tasks(&filter).await? {
+                if total >= bytes.get() {
+                    break;
+                }
+                let notes = self.notes(&task.id).await?;
+                let text = task_text(&task, notes.iter().rev().map(|n| n.body.as_str()));
+                total = total.saturating_add(text_bytes(&text));
+                texts.push(text);
+            }
+            Ok(texts)
+        }
+    }
+
+    /// The stamp of the oldest change the change feed holds, the tables' own definitions
+    /// included; `None` when it holds none, or the store can't tell. A database restored from
+    /// an export has a feed that starts when it was restored: `surreal import` writes no
+    /// change of the records it loads, only each table's definition (tested on 4.0.1). So
+    /// `musterd`'s search index, whose position is older than the start of the feed, knows
+    /// the database isn't the one it was kept from (docs/search-index.md, "The keeper").
+    fn feed_start(&self) -> impl Future<Output = StoreResult<Option<Versionstamp>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Full-text search over titles, bodies and notes, one hit per task. A task is a
     /// hit only when **every word** of `text` appears somewhere in it: in its title,
     /// its body or one of its notes, in any combination, so a task titled "Relay
@@ -840,12 +1270,13 @@ pub trait Store: Send + Sync {
     /// are split at whitespace, a repeated word counts once, and the order of the words
     /// doesn't matter. Each hit says where its words matched ([`SearchHit::matched`]).
     ///
-    /// `text` has at least one letter or digit ([`SearchText`]), so there is always a
-    /// word to look for. Punctuation is dropped by the store, as the `words` analyzer's
-    /// tokenizers split it off (they would keep an ASCII run, such as `?!`, as a term of its
-    /// own, so this is the store's rule): a word of only punctuation among real words is
+    /// `text` has at least one letter or digit and a word that is no stopword
+    /// ([`SearchText`]), so there is always a word to look for. Punctuation is dropped, as
+    /// the `words` analyzer drops it: a word of only punctuation among real words is
     /// dropped, so `relay ?!` searches for `relay` alone, and a word's own punctuation too,
     /// so `fail?` finds "The relay fails". Punctuation never makes a task fail to match.
+    /// Stopwords ([`muster_core::STOPWORDS`], such as `the` and `in`) are neither indexed
+    /// nor looked for, so `restart the relay` searches for `restart` and `relay`.
     ///
     /// Hits are ranked by their summed BM25 score (`search::score`), highest first:
     /// for each word, the scores of its title, its body and its best-scoring note,
@@ -869,6 +1300,16 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         depth: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<Link>>> + Send;
+    /// What blocks a task and what it blocks, in one snapshot: follow only `blocks` and
+    /// `parent_of`, breadth first, for `depth` hops, up from the task (the links that arrive)
+    /// and down from it (the links that leave), never turning round ([`GraphWalk`]). Each
+    /// hop's links are taken by kind, from and to until the next would exceed 512 tasks
+    /// (root included) or 2048 links. An unknown root is [`Missing::Task`].
+    fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<DependencyGraph>> + Send;
     /// A task's notes, in commit order: each note has its `note_added` event's place in
     /// the task's history (`task_rev`, `task_seq`), and notes are read
     /// `ORDER BY task_rev, task_seq, id`, so the order holds when the clock stands still or
@@ -878,23 +1319,50 @@ pub trait Store: Send + Sync {
     /// then by their place in the commit (`ORDER BY task_rev, task_seq`, through the
     /// `event_task` index; [`muster_core::HistoryPosition`]).
     fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<HistoryEntry>>> + Send;
-    /// A task with its edges one hop out, its notes and its events, read in **one
-    /// read-only transaction**, so they are one snapshot: [`Store::task`],
-    /// [`Store::links`] at depth 1, [`Store::notes`] and [`Store::events`] as one read. A
-    /// task that doesn't exist is [`Missing::Task`]; a bad record is reported as by
-    /// [`Store::task`].
-    fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
+    /// A task with its edges one hop out, and the pages of its notes and events that
+    /// `request` asks for, read in **one read-only transaction**, so they are one snapshot:
+    /// [`Store::task`], [`Store::links`] at depth 1, and of [`Store::notes`] and
+    /// [`Store::events`] those after the request's cursor, cut at its limit and by their
+    /// text ([`history_cut`]). So a page holds an entry whenever one is left, however large,
+    /// and a list not asked for is empty and not read. The SurrealDB store reads the
+    /// entries' sizes first and then only the page's whole (GitHub #443). A task that
+    /// doesn't exist is [`Missing::Task`]; a bad record is reported as by [`Store::task`].
+    fn show(
+        &self,
+        id: &TaskId,
+        request: &ShowRequest,
+    ) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
     /// Every project, task, edge and note in the store, read in **one read-only
     /// transaction**, so they are one consistent snapshot for `GET /v1/export` and
-    /// `muster export` (roadmap B1). A record that doesn't decode or breaks a core
-    /// invariant fails the whole call, as for [`Store::tasks`] and [`Store::projects`].
-    fn export(&self) -> impl Future<Output = StoreResult<ExportSnapshot>> + Send;
+    /// `muster export` (roadmap B1), and handed out in pages of at most `page` records as
+    /// they are read ([`ExportPages`]), so memory is bounded by a few pages, not the
+    /// database. A record that doesn't decode or breaks a core invariant fails the export,
+    /// as for [`Store::tasks`] and [`Store::projects`]: its error is the last page.
+    ///
+    /// A page of tasks or notes also ends with the record that takes its text
+    /// ([`Task::text_len`], [`Note::text_len`]) to `bytes` or past it ([`within_bytes`]), so
+    /// large records don't make large pages (GitHub #444). The SurrealDB store reads the
+    /// records' sizes first, then only the next page's records whole.
+    ///
+    /// Called from within a Tokio runtime: a store may read on a task of its own.
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages;
+
+    /// Create the file's projects, tasks, notes and links atomically. Recheck on each
+    /// conflict. Every event carries the importing agent and `after.imported = true`.
+    fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &ImportFile,
+        respond: Respond<'_, Imported>,
+    ) -> impl Future<Output = StoreResult<Written<Imported>>> + Send;
     /// The archive's selection (roadmap B3; docs/backup-and-recovery.md, "Event
     /// retention"): at most `limit` of the oldest events older than
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
     /// leaving out every task's newest event (its highest `(task_rev, task_seq)`) and its
     /// newest that records its status ([`muster_core::EventVerb::records_status`]), whatever
-    /// their age. One read-only snapshot; it changes nothing.
+    /// their age. The SurrealDB store answers at most 1000 events, and fewer to bound its
+    /// reply's size, but never none while one remains: one too large for any reply is
+    /// [`StoreError::EventTooLarge`]. One read-only snapshot; it changes nothing.
     fn archivable_events(
         &self,
         now: Timestamp,
@@ -1095,28 +1563,28 @@ pub trait Store: Send + Sync {
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
     /// Ends every claim, live leases included (`musterd admin expire-all`, after a
-    /// restore: docs/backup-and-recovery.md, step 7), in **one transaction**. It reads
-    /// every `in_progress` task and decides each with
-    /// [`muster_core::decide_expire_all`]. For each task the decision ends, it writes
-    /// what the reaper's expiry writes: `status` back to `open`, the claim removed, the
-    /// `last_claim` the decision carries (the claim, as expired, so a holder still
-    /// alive revives it by renewing), `claim_epoch` unchanged, a bumped `rev`, and an
-    /// `expired` event naming the holder, at `now`, with
-    /// [`muster_core::SystemActor::Admin`] as its actor and `musterd` as its machine
-    /// (`updated_at` is the schema's `VALUE time::now()`, the database's clock, as for
-    /// every write: see "Whose clock" above). A task the decision keeps is not written.
+    /// restore: docs/backup-and-recovery.md, step 7), **one transaction per task**. It
+    /// reads which tasks are `in_progress`, then for each, in its own transaction, reads
+    /// the task again and decides with [`muster_core::decide_expire_all`]. For each task
+    /// the decision ends, it writes what the reaper's expiry writes: `status` back to
+    /// `open`, the claim removed, the `last_claim` the decision carries (the claim, as
+    /// expired, so a holder still alive revives it by renewing), `claim_epoch`
+    /// unchanged, a bumped `rev`, and an `expired` event naming the holder, at `now`,
+    /// with [`muster_core::SystemActor::Admin`] as its actor and `musterd` as its
+    /// machine (`updated_at` is the schema's `VALUE time::now()`, the database's clock,
+    /// as for every write: see "Whose clock" above). A task the decision keeps, such as
+    /// one released since the list was read, is not written.
     ///
-    /// All-or-nothing, unlike [`Store::expire_leases`]: its job is that no claim
-    /// survives, so either every claim the snapshot held ends or none does, and a
-    /// failure ([`StoreError::Busy`], [`StoreError::Unavailable`]) leaves every claim as
-    /// it was, safe to run again. The reaper's reason for a transaction per task, making
-    /// progress under live traffic every 30 seconds, doesn't apply: expire-all runs
-    /// rarely, usually with `musterd` stopped (`--direct`), and writes only the tasks
-    /// that hold a claim, one record and one event each, not the whole table. A
-    /// conflict with a concurrent write to one of those tasks retries the whole
-    /// transaction under the one retry policy. A claim its snapshot didn't see, made
-    /// while it ran on a task that was not `in_progress`, or after it, is a new claim,
-    /// and stays.
+    /// Each task's expiry is atomic, its record and its event together; the whole is not.
+    /// One transaction for every held task was one commit, a change set of `task`'s feed
+    /// holding each of those tasks whole, which past the SDK's 64 MiB limit on a reply
+    /// no reader of the feed could read (GitHub #459). A failure
+    /// ([`StoreError::Busy`], [`StoreError::Unavailable`]) ends the call at the task it
+    /// failed on: the claims ended before it stay ended, the rest are as they were, and
+    /// running it again ends those (a task nobody holds is kept). A claim made while it
+    /// runs, on a task it has passed or that was not `in_progress` when it read the list,
+    /// is a new claim, and stays; with `musterd` stopped (`--direct`), as after a
+    /// restore, there is none.
     ///
     /// Returns the claims it ended, in task id order (`ORDER BY id`); empty when nobody
     /// held a task.
@@ -1144,6 +1612,32 @@ pub trait Store: Send + Sync {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
+    /// [`Store::changes_since`] for a reader that keeps its own [`FeedPaging`] from one read
+    /// to the next: the notifier, each `GET /v1/stream`, the search index's keeper, the clock
+    /// guard. `SHOW CHANGES` returns whole change sets, as many as asked for, so each of its
+    /// pages asks for as many as fit a budget at the size of the largest the reader's last
+    /// page held, and at most twice as many as that page held (GitHub #459).
+    ///
+    /// A page that fails after the read has commits, perhaps because its reply passed the
+    /// SDK's limit, ends the read with those commits, as does a read that has used half its
+    /// time; [`FeedPaging::cut_short`] then says so. So fewer than `limit` commits is the
+    /// feed's end only when the read wasn't cut short: a reader goes on from the last commit
+    /// of a read cut short as after a full one. After a failed page the reader's pages ask
+    /// for one change set each until they are past where it failed, so its next read makes
+    /// progress.
+    ///
+    /// [`Store::changes_since`] reads with paging of its own, which starts small again on
+    /// every call. A store whose replies have no size limit ignores `paging`, as the default
+    /// does, and is never cut short.
+    fn changes_since_paged(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+        paging: &FeedPaging,
+    ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send {
+        let _ = paging;
+        self.changes_since(since, limit)
+    }
     /// Open tasks whose deferral, or whose parent's, ended in `(after, until]`: the
     /// notifier's "became ready" scan, since a deferral ending writes nothing.
     fn deferrals_ended(
@@ -1313,14 +1807,22 @@ pub trait Store: Send + Sync {
     /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
     /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
     fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
-    /// Up to `limit` notices whose push is still owed, in key order (agent, then number),
-    /// after the notice `after` names, or from the first: what the notifier retries when it
-    /// starts (docs/notices.md, "Delivery guarantees"). A notice is owed from its write,
-    /// when its recipient has a push target then ([`Store::write_notices`]), until
+    /// The agents that owe a push, each once, in id order, with the lowest number and
+    /// earliest creation time of their owed notices:
+    /// the recipients of the notices whose push is still owed, which the notifier's sweep
+    /// retries (docs/notices.md, "Delivery guarantees"). One read of the owed notices alone,
+    /// however many notices the inboxes hold. A notice is owed from its write, when its
+    /// recipient has a push target then ([`Store::write_notices`]), until
     /// [`Store::settle_pushes`] records it done or given up.
+    fn owing_recipients(&self) -> impl Future<Output = StoreResult<Vec<Owing>>> + Send;
+    /// Up to `limit` of `agent`'s notices whose push is still owed, numbered after `after`,
+    /// in number order: a page of what the notifier retries ([`Store::owing_recipients`]).
+    /// It reads `agent`'s inbox from `after` on, never another agent's, so a read from just
+    /// before [`Owing::first`] reads what is owed and what was written after it.
     fn pending_pushes(
         &self,
-        after: Option<(AgentId, NoticeNumber)>,
+        agent: &AgentId,
+        after: NoticeNumber,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<PendingPush>>> + Send;
     /// Records how a push of `agent`'s notices `numbers` ended. Only notices still owed
@@ -1331,7 +1833,8 @@ pub trait Store: Send + Sync {
         numbers: &[NoticeNumber],
         settled: PushSettled,
     ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// How many notices' pushes are owed, and how many were given up at or after `since`.
+    /// How many notices' pushes are owed, and the count and latest time per recipient
+    /// of pushes given up at or after `since`.
     fn push_backlog(
         &self,
         since: Timestamp,
@@ -1388,6 +1891,20 @@ pub trait Store: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_ends_with_the_item_that_reaches_the_budget() {
+        let b = |n| NonZeroU64::new(n).unwrap();
+        // Before each item the total is under 10: 0, 4, 8; then 12 is past it.
+        assert_eq!(within_bytes([4, 4, 4, 4], b(10)), 3);
+        // Reaching the budget exactly ends the page there too.
+        assert_eq!(within_bytes([5, 5, 5], b(10)), 2);
+        // The first item always fits, however large.
+        assert_eq!(within_bytes([1000, 1], b(10)), 1);
+        assert_eq!(within_bytes([], b(10)), 0);
+        assert_eq!(within_bytes([0; 7], b(1)), 7);
+        assert_eq!(within_bytes([u64::MAX, u64::MAX], b(u64::MAX)), 1);
+    }
 
     #[test]
     fn errors_read_in_wire_spelling_not_rust_debug() {

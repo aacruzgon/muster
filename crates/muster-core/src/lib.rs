@@ -19,11 +19,14 @@ mod remote;
 mod search;
 mod subscription;
 mod task;
+mod task_text;
 
 pub use agent::{Agent, AgentKind};
 pub use brief::{Brief, BriefNote};
 pub use error::{ExitCode, UnknownExitCode};
-pub use event::{Actor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor};
+pub use event::{
+    Actor, BadCursor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor,
+};
 pub use feed::{ClockCheck, Versionstamp, check_clock};
 pub use ids::{
     AgentId, ClaimEpoch, ClaimToken, EventId, IdError, IdempotencyKey, Machine, ProjectKey, TaskId,
@@ -54,10 +57,14 @@ pub use notify::{
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
 pub use remote::{RemoteError, RepoRemote};
-pub use search::{SearchField, SearchText, SearchTextError};
+pub use search::{
+    MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText, SearchTextError,
+    is_stopword,
+};
 pub use subscription::Subscription;
 pub use task::{
     Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,
     PriorityOutOfRange, Revision, Status, Task, TaskKind, TaskParts, TaskRecord, TaskState, Title,
     TitleError,
 };
+pub use task_text::{NOTES_BYTES, TaskText};

@@ -123,6 +123,21 @@ pub const MIGRATIONS: &[Migration] = &[
         "0008_task_status_order",
         include_str!("../../../schema/migrations/0008_task_status_order.surql"),
     ),
+    Migration::new(
+        SchemaVersion(9),
+        "0009_stopwords",
+        include_str!("../../../schema/migrations/0009_stopwords.surql"),
+    ),
+    Migration::new(
+        SchemaVersion(10),
+        "0010_search_long_text",
+        include_str!("../../../schema/migrations/0010_search_long_text.surql"),
+    ),
+    Migration::new(
+        SchemaVersion(11),
+        "0011_background_change",
+        include_str!("../../../schema/migrations/0011_background_change.surql"),
+    ),
 ];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
@@ -438,7 +453,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(8));
+        assert_eq!(latest(), SchemaVersion(11));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the
@@ -478,6 +493,68 @@ mod tests {
             assert!(line.contains(" IF NOT EXISTS "), "{line}");
         }
         assert_eq!(MIGRATIONS[0].requests().len(), 1);
+    }
+
+    /// The stopwords the `words` analyzer drops (`0009_stopwords`) are the ones `SearchText`
+    /// refuses text of only, and the store drops from a search: `muster_core::STOPWORDS`.
+    #[test]
+    fn the_analyzers_stopwords_are_muster_cores() {
+        let file = MIGRATIONS[8].text();
+        assert_eq!(MIGRATIONS[8].name(), "0009_stopwords");
+        let start = file.find(r"/(?i)\b(?:").unwrap() + r"/(?i)\b(?:".len();
+        let end = start + file[start..].find(r")\b/").unwrap();
+        let listed: Vec<&str> = file[start..end].split('|').collect();
+        assert_eq!(listed, muster_core::STOPWORDS);
+        // Each index is built again in a request of its own, so the runner waits for one
+        // before the next.
+        let requests = MIGRATIONS[8].requests();
+        assert_eq!(requests.len(), 3);
+        for (request, index) in requests
+            .iter()
+            .zip(["task_title", "task_body", "note_text"])
+        {
+            assert_eq!(request.matches("DEFINE INDEX").count(), 1, "{request}");
+            assert!(
+                request.contains(&format!("REMOVE INDEX IF EXISTS {index} ON "))
+                    && request.contains(&format!("DEFINE INDEX OVERWRITE {index} ON "))
+                    && request.contains("FULLTEXT ANALYZER words BM25 CONCURRENTLY;"),
+                "{request}"
+            );
+        }
+    }
+
+    /// `0010_search_long_text` redefines `fn::search_words` with 0009's two regexes, each
+    /// wherever it uses it, so it drops the same punctuation and the same stopwords, and it
+    /// touches no index: one request, which defines the function and nothing else.
+    #[test]
+    fn the_long_text_function_keeps_0009s_regexes_and_builds_nothing() {
+        let regexes = |text: &str, from: &str| -> Vec<String> {
+            text.match_indices(from)
+                .map(|(at, _)| {
+                    let rest = &text[at..];
+                    rest[..=rest[1..].find('/').unwrap() + 1].to_owned()
+                })
+                .collect()
+        };
+        let old = MIGRATIONS[8].text();
+        let new = MIGRATIONS[9].text();
+        assert_eq!(MIGRATIONS[9].name(), "0010_search_long_text");
+        let punctuation = regexes(old, "/[^");
+        let stopwords = regexes(old, "/(?i)");
+        assert_eq!(punctuation.len(), 1);
+        assert_eq!(stopwords.len(), 1);
+        assert_eq!(regexes(new, "/[^"), [punctuation[0].as_str(); 2]);
+        assert_eq!(regexes(new, "/(?i)"), [stopwords[0].as_str(); 3]);
+        let requests = MIGRATIONS[9].requests();
+        assert_eq!(requests.len(), 1);
+        let statements: Vec<&str> = requests[0]
+            .lines()
+            .filter(|l| !l.starts_with([' ', '-', '}']) && !l.is_empty())
+            .collect();
+        assert_eq!(
+            statements,
+            ["DEFINE FUNCTION OVERWRITE fn::search_words($text: string) -> string {"]
+        );
     }
 
     #[test]

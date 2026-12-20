@@ -46,6 +46,41 @@ build_dir_roots = []
 # sonnet = "high"
 # opus = "high"
 
+# Model rules for Codex and agy workers. Empty (the default) is no rule.
+# `spawn --agent codex` with a model or effort outside its list exits with an error naming the
+# allowed values; the first of each list is used when --model / --effort isn't given. `spawn
+# --agent agy` does the same for agy_models. With a list set, --codex-arg and --agy-arg are an
+# allow-list: --codex-arg may carry only sandbox and approval settings (-s, -a, --add-dir,
+# -c sandbox_workspace_write.*, ...), --agy-arg only --mode, --add-dir and a few boolean flags,
+# so no spelling of a model, effort or profile gets past the lists. With agy_models set,
+# --effort is refused for agy too: its model names carry the effort. `resume`
+# keeps the recorded launch; `revive` also checks the pools.
+# codex_models = ["gpt-6.2-astra", "gpt-6.2-sol"]
+# codex_efforts = ["high"]
+# agy_models = ["gemini-4-neon-high", "claude-opus-5-5-high"]
+
+# Pools: at most `max` (default 1) live workers in a pool per provider account, counting this
+# machine and every host in `hosts`. A pool names an agent ("codex" or "agy") and the
+# model-name prefixes that belong to it (`match`; case-insensitive; none: every model of that
+# agent). Different pools run side by side. "Live" means the worker's pane is open (not closed
+# or exited), whatever its turn is doing; a spawn that is starting; or a Codex worker whose pane
+# is gone while its turn still runs on the Codex daemon. A spawn that would exceed `max` exits
+# with an error naming the live workers and their hosts. If a host can't be asked (SSH down, an
+# older rex-agent there, its Rex not answering), the spawn is refused, not guessed. An agy spawn
+# with no model (no --model, no agy_models) is refused while an agy pool has a `match`. A Codex
+# daemon that hangs keeps the Codex pool full until `codex app-server daemon restart`.
+# [pools.codex]
+# agent = "codex"          # the Codex subscription: every Codex worker, whatever its model
+# max = 1
+# [pools.agy-gemini]
+# agent = "agy"
+# match = ["gemini-"]
+# max = 1
+# [pools.agy-claude-gpt]
+# agent = "agy"
+# match = ["claude-", "gpt-"]
+# max = 1
+
 # Other machines running rex-agent, reached over SSH with key auth (BatchMode: no password
 # prompts). None by default. Without a [hosts] table here, ~/.config/rex-agent/hosts.json is
 # read if present ({"self": "mac", "hosts": {"pc": {"ssh": "user@pc"}}}).

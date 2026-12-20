@@ -615,8 +615,10 @@ paths:
         in: query
         description: |-
           The words to find in titles, bodies and notes: a task matches only when every
-          word appears somewhere in it, in any combination of those fields. Empty or
-          blank text is refused (exit 1).
+          word appears somewhere in it, in any combination of those fields. Stopwords
+          such as `the` and `in` are ignored. Empty or blank text, text with no letter or
+          digit, text of stopwords alone, and text of more than 64 words or 4,096 bytes are
+          refused (exit 1).
         required: true
         schema:
           type: string
@@ -631,7 +633,7 @@ paths:
           pattern: ^[a-z][a-z0-9-]{0,15}$
       - name: limit
         in: query
-        description: At most this many; 20 when absent.
+        description: At most this many hits, default 20. The server accepts larger limits but returns at most 500 hits.
         required: false
         schema:
           type: integer
@@ -973,6 +975,36 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: events_limit
+        in: query
+        description: With `events`, at most this many of them; 500 when absent, 500 at most.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      - name: events_after
+        in: query
+        description: With `events`, continue after this cursor (a previous answer's `events_next`).
+        required: false
+        schema:
+          type: string
+      - name: notes_limit
+        in: query
+        description: With `notes`, at most this many of them; 500 when absent, 500 at most.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      - name: notes_after
+        in: query
+        description: With `notes`, continue after this cursor (a previous answer's `notes_next`).
+        required: false
+        schema:
+          type: string
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -1614,8 +1646,10 @@ components:
     AgentView:
       type: object
       description: |-
-        An agent as Muster recorded it (`GET /v1/agents`), and the tasks it holds now. No
-        token, push target or inbox: what it reported about itself on its requests, and when.
+        An agent as Muster recorded it (`GET /v1/agents`), the tasks it holds now and the
+        projects it watches. No token, push target or inbox: what it reported about itself on
+        its requests, and when; and of its subscriptions only which projects they watch,
+        never their notice kinds or when they lapse.
       required:
       - agent
       - machine
@@ -1681,6 +1715,17 @@ components:
           - string
           - 'null'
           description: The launcher's id for its run, such as a `rex-agent` run's name.
+        watching:
+          type: array
+          items:
+            type: string
+            description: A project key, such as uwb
+            pattern: ^[a-z][a-z0-9-]{0,15}$
+          description: The projects named by the agent's live subscriptions that name any notice kind but health, in key order. A server that knows the field always sends it, [] when there are none; absent from an older server
+          uniqueItems: true
+        watching_every_project:
+          type: boolean
+          description: Whether one of the agent's live subscriptions that name any notice kind but health is for every project; sent, and absent, as watching is
     BlockBody:
       type: object
       description: '`POST /v1/tasks/{id}/block`.'
@@ -2123,7 +2168,7 @@ components:
         One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
         with a `record` field naming which. The view is open, as every view is, so a line from
         a newer Muster reads here with the fields this version doesn't know ignored, and a
-        value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+        value of a set that grew kept as [`Growing::Unknown`], which an import can't
         store and must refuse.
     GpuBody:
       type: object
@@ -2178,17 +2223,75 @@ components:
       description: '`GET /v1/tasks/{id}/graph`.'
       required:
       - root
+      - tasks
       - links
       properties:
         links:
           type: array
           items:
             $ref: '#/components/schemas/LinkView'
-          description: The `blocks` and `parent_of` edges within the depth asked for.
+          description: |-
+            The `blocks` and `parent_of` edges within the depth asked for, up from the root (what
+            blocks it, its parent, and so on) and down from it (what it blocks, its children, and
+            so on).
         root:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphTask'
+          description: The root and every task a link names, in id order.
+        truncated:
+          type: boolean
+          description: True when the walk omitted edges to stay within 512 tasks (root included) or 2048 links.
+    GraphTask:
+      type: object
+      description: 'A task of a [`Graph`]: what a tree or a picture needs, without its body.'
+      required:
+      - id
+      - title
+      - kind
+      - status
+      properties:
+        blocked_on:
+          type: string
+          description: What a blocked task waits on
+          enum:
+          - person
+          - task
+          - external
+        claimed_by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: What sort of work a task is
+          enum:
+          - task
+          - bug
+          - epic
+          - chore
+          - question
+        status:
+          type: string
+          description: A task's status
+          enum:
+          - open
+          - in_progress
+          - blocked
+          - closed
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
     HealthView:
       type: object
       description: 'What a `health` notice tells: a server check of `muster doctor` that changed level.'
@@ -2226,7 +2329,9 @@ components:
           type:
           - object
           - 'null'
-          description: The changed fields after.
+          description: |-
+            The changed fields after. The reserved key `imported` is true on import events,
+            which issue no notices.
         at:
           type: string
           format: date-time
@@ -2284,6 +2389,11 @@ components:
           type: integer
           description: A count
           minimum: 0
+        skipped_links:
+          type: array
+          items:
+            $ref: '#/components/schemas/LinkView'
+          description: Links left out because a task in another project hasn't been imported yet.
         tasks:
           type: integer
           description: A count
@@ -3198,7 +3308,12 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/HistoryView'
-          description: Its events, in commit order, when asked for.
+          description: 'Its events, in commit order, when asked for: the page from `events_after`.'
+        events_next:
+          type:
+          - string
+          - 'null'
+          description: 'Only when more events follow this page: send it as `events_after` for the next.'
         links:
           type: array
           items:
@@ -3210,7 +3325,12 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/NoteView'
-          description: Its notes, in commit order, when asked for.
+          description: 'Its notes, in commit order, when asked for: the page from `notes_after`.'
+        notes_next:
+          type:
+          - string
+          - 'null'
+          description: 'Only when more notes follow this page: send it as `notes_after` for the next.'
         task:
           $ref: '#/components/schemas/TaskView'
           description: The task.
@@ -3442,7 +3562,7 @@ components:
     Muster-CLI-Version:
       name: Muster-CLI-Version
       in: header
-      description: The `muster` CLI's version.
+      description: The `muster` CLI's version. One older than `Muster-Min-CLI-Version` is refused before anything is read or written (426, code 7). A client that isn't the CLI sends none.
       required: false
       schema:
         type: string

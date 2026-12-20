@@ -861,6 +861,40 @@ async fn the_duplicates_edge_of_a_task_closed_as_duplicate_stays() {
 }
 
 #[tokio::test]
+async fn graph_follows_only_dependencies_in_both_directions() {
+    let fx = Fx::new().await;
+    fx.tasks(&["a", "b", "c", "d", "e", "f", "g"]).await;
+    let mut edges = Vec::new();
+    for (kind, from, to) in [
+        (LinkKind::Blocks, "pj-1", "pj-2"),
+        (LinkKind::Blocks, "pj-2", "pj-3"),
+        (LinkKind::ParentOf, "pj-4", "pj-2"),
+        // From its parent to what it blocks: neither up nor down from pj-2.
+        (LinkKind::Blocks, "pj-4", "pj-3"),
+        (LinkKind::RelatesTo, "pj-2", "pj-5"),
+        (LinkKind::Duplicates, "pj-2", "pj-6"),
+        (LinkKind::Blocks, "pj-5", "pj-6"),
+        // Another blocker of what pj-2 blocks: neither up nor down from pj-2.
+        (LinkKind::Blocks, "pj-7", "pj-3"),
+        // Two hops down.
+        (LinkKind::Blocks, "pj-3", "pj-5"),
+    ] {
+        edges.push(fx.link("mac:a", kind, from, to).await.unwrap());
+    }
+    let near = fx.store.graph(&id("pj-2"), one()).await.unwrap();
+    assert_eq!(near.links, edges[..3]);
+    assert!(!near.truncated);
+    let all = fx.store.graph(&id("pj-2"), NonZeroU32::MAX).await.unwrap();
+    // Down from pj-3 to pj-5 and on to pj-6; up stays at pj-1 and pj-4.
+    assert_eq!(all.links, [0, 1, 8, 6, 2].map(|i: usize| edges[i].clone()));
+    let titles: Vec<_> = all.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["a", "b", "c", "d", "e", "f"]);
+    assert!(!all.truncated);
+    let err = fx.store.graph(&id("pj-9"), one()).await.unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)));
+}
+
+#[tokio::test]
 async fn links_reads_the_neighbourhood_to_a_depth() {
     let fx = Fx::new().await;
     fx.tasks(&["a", "b", "c", "d"]).await;
@@ -1205,6 +1239,32 @@ async fn a_renewal_extends_the_lease_bumps_rev_and_writes_no_event() {
         matches!(err, StoreError::LeaseLost(LeaseLost::HeldByAnother)),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn a_shorter_renewal_keeps_a_longer_lease() {
+    // The holder renews for 2 hours, then its launcher for 15 minutes: the 2 hours stand
+    // (GitHub #351), and the lease runs out at their end, not before.
+    let fx = Fx::new().await;
+    fx.tasks(&["t"]).await;
+    let g = fx.claim("mac:a", "pj-1", 900).await.unwrap();
+    let long = fx.renew("mac:a", "pj-1", &g.token, 7_200).await.unwrap();
+    assert_eq!(long.lease_until, fx.now() + secs(7_200));
+    fx.advance(60);
+    let r = fx.renew("mac:a", "pj-1", &g.token, 900).await.unwrap();
+    assert_eq!(r.mode, RenewMode::Extended);
+    assert_eq!(r.lease_until, long.lease_until);
+    let task = fx.get("pj-1").await;
+    assert_eq!(task.claim().unwrap().lease_until, long.lease_until);
+    // A repeat claim by the holder renews the same way.
+    let again = fx.claim("mac:a", "pj-1", 900).await.unwrap();
+    assert_eq!(again.lease_until, long.lease_until);
+    // Nobody renews after that: the reaper ends the claim at the long lease's end.
+    fx.advance(7_200 - 60 - 1);
+    assert_eq!(fx.store.expire_leases(fx.now()).await.unwrap().len(), 0);
+    fx.advance(1);
+    assert_eq!(fx.store.expire_leases(fx.now()).await.unwrap().len(), 1);
+    assert_eq!(fx.get("pj-1").await.status(), Status::Open);
 }
 
 fn token_of(c: &str) -> ClaimToken {
@@ -2625,6 +2685,38 @@ async fn text_with_no_word_is_refused_and_a_punctuation_word_among_words_is_drop
 }
 
 #[tokio::test]
+async fn stopwords_are_neither_searched_for_nor_found_and_text_of_only_them_is_refused() {
+    use SearchField::{Body, Title};
+    let fx = Fx::new().await;
+    fx.create("mac:a", mk("Relay restart", "after the outage"))
+        .await
+        .unwrap();
+    fx.create("mac:a", mk("other", "the end")).await.unwrap();
+    // A stopword among real words is dropped, so the real words alone decide.
+    let both = vec![("pj-1".to_owned(), vec![Title, Body])];
+    for text in [
+        "relay outage",
+        "the relay in the outage",
+        "Relay, THE outage!",
+    ] {
+        assert_eq!(found(&fx, text).await, both, "{text:?}");
+    }
+    // A stopword is in neither task's terms, so it doesn't make "other" a hit.
+    assert_eq!(
+        found(&fx, "the end").await,
+        [("pj-2".to_owned(), vec![Body])]
+    );
+    // Text of stopwords alone never reaches the store.
+    for text in ["the", "In the", "(a)"] {
+        assert_eq!(
+            SearchText::new(text),
+            Err(SearchTextError::OnlyStopwords),
+            "{text:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn events_come_back_in_commit_order_whatever_order_they_were_written_in() {
     let fx = Fx::new().await;
     fx.tasks(&["t", "u"]).await;
@@ -3264,8 +3356,125 @@ async fn an_agent_sets_and_clears_its_own_push_target() {
     );
 }
 
+/// A page of `who`'s owed pushes after `after`, as (agent, number, tries).
+async fn owed_page<S: Store>(
+    store: &S,
+    who: &str,
+    after: u64,
+    limit: u32,
+) -> Vec<(String, u64, u32)> {
+    store
+        .pending_pushes(
+            &agent(who),
+            NoticeNumber::new(after),
+            NonZeroU32::new(limit).unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
+        .collect()
+}
+
+/// The recipients that owe a push, as (agent, first owed number).
+async fn owing_now<S: Store>(store: &S) -> Vec<(String, u64)> {
+    store
+        .owing_recipients()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.agent.to_string(), o.first.get()))
+        .collect()
+}
+
+/// Each recipient's owed pushes are its own key range: an id that is a prefix of another's
+/// never reads the other's, the bound is exclusive, and the first owed notice is the lowest
+/// by number (as `muster-store`'s test of the same name).
 #[tokio::test]
-async fn a_push_is_owed_until_it_is_settled() {
+async fn a_recipients_owed_pushes_are_its_own_key_range() {
+    let fx = Fx::new().await;
+    // `mac:w1` is a prefix of the next two ids, and `mac:w`, which has no target, of all.
+    let who = ["mac:w1", "mac:w10", "mac:w1-b", "mac:w"];
+    let rex: PushTarget = "rex".parse().unwrap();
+    for one in &who[..3] {
+        let _ = fresh(
+            fx.store
+                .set_push(&fx.ctx(one), Some(rex.clone()), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+    // Interleaved: w1 gets 1, 5, 9, 13; w10 2, 6, 10, 14; w1-b 3, 7, 11; w 4, 8, 12.
+    let notices: Vec<NewNotice> = (0..14_usize)
+        .map(|i| notice(who[i % 4], NoticeKind::Closed, "pj-1", &format!("s{i}")))
+        .collect();
+    let written = fx.store.write_notices(notices).await.unwrap();
+    assert_eq!(numbers(&written), (1..=14).collect::<Vec<u64>>());
+    let settle = |one: &'static str, ns: &'static [u64]| {
+        let store = &fx.store;
+        async move {
+            let ns: Vec<NoticeNumber> = ns.iter().copied().map(NoticeNumber::new).collect();
+            store
+                .settle_pushes(&agent(one), &ns, PushSettled::Done)
+                .await
+                .unwrap();
+        }
+    };
+    let numbers_of = |one: &str, rows: Vec<(String, u64, u32)>| -> Vec<u64> {
+        assert!(rows.iter().all(|(owner, _, _)| owner == one), "{rows:?}");
+        rows.into_iter().map(|(_, n, _)| n).collect()
+    };
+    settle("mac:w1", &[1]).await;
+    assert_eq!(
+        owing_now(&fx.store).await,
+        [
+            ("mac:w1".to_owned(), 5),
+            ("mac:w1-b".to_owned(), 3),
+            ("mac:w10".to_owned(), 2),
+        ]
+    );
+    for (one, after, limit, want) in [
+        ("mac:w1", 0, 100, &[5, 9, 13][..]),
+        ("mac:w1-b", 0, 100, &[3, 7, 11]),
+        ("mac:w10", 0, 100, &[2, 6, 10, 14]),
+        ("mac:w", 0, 100, &[]),
+        ("mac:w1", 4, 100, &[5, 9, 13]),
+        ("mac:w1", 5, 100, &[9, 13]),
+        ("mac:w1", 9, 1, &[13]),
+        ("mac:w1", 13, 100, &[]),
+        ("mac:w10", 9, 100, &[10, 14]),
+    ] {
+        let got = numbers_of(one, owed_page(&fx.store, one, after, limit).await);
+        assert_eq!(got, want, "{one} after {after}");
+    }
+    settle("mac:w1", &[5]).await;
+    settle("mac:w10", &[2, 6]).await;
+    assert_eq!(
+        owing_now(&fx.store).await,
+        [
+            ("mac:w1".to_owned(), 9),
+            ("mac:w1-b".to_owned(), 3),
+            ("mac:w10".to_owned(), 10),
+        ]
+    );
+}
+
+/// The recipients that owe a push, as (agent, first owed number, earliest owed creation time).
+async fn owing_oldest<S: Store>(store: &S) -> Vec<(String, u64, Timestamp)> {
+    store
+        .owing_recipients()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.agent.to_string(), o.first.get(), o.oldest))
+        .collect()
+}
+
+/// A recipient's earliest owed creation time is the earliest by time, which after a clock
+/// step back is not its first owed notice's, and counts only notices still owed (as
+/// `muster-store`'s test of the same name).
+#[tokio::test]
+async fn the_oldest_owed_notice_is_the_earliest_by_time_among_those_still_owed() {
     let fx = Fx::new().await;
     let rex: PushTarget = "rex".parse().unwrap();
     let _ = fresh(
@@ -3274,6 +3483,49 @@ async fn a_push_is_owed_until_it_is_settled() {
             .await
             .unwrap(),
     );
+    // The clock stepped back after the first: 2 is the oldest, then 3, then 1.
+    let at = |source: &str, hours: i64| NewNotice {
+        created_at: t0() - SignedDuration::from_hours(hours),
+        ..notice("mac:w1", NoticeKind::Closed, "pj-1", source)
+    };
+    let written = fx
+        .store
+        .write_notices(vec![at("a", 0), at("b", 2), at("c", 1)])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&written), [1, 2, 3]);
+    let hours_ago = |h: i64| t0() - SignedDuration::from_hours(h);
+    let w1 = |first: u64, h: i64| vec![("mac:w1".to_owned(), first, hours_ago(h))];
+    let settle = |n: u64| {
+        let store = &fx.store;
+        async move {
+            store
+                .settle_pushes(&agent("mac:w1"), &[NoticeNumber::new(n)], PushSettled::Done)
+                .await
+                .unwrap();
+        }
+    };
+    assert_eq!(owing_oldest(&fx.store).await, w1(1, 2));
+    settle(2).await;
+    assert_eq!(owing_oldest(&fx.store).await, w1(1, 1));
+    settle(1).await;
+    assert_eq!(owing_oldest(&fx.store).await, w1(3, 1));
+    settle(3).await;
+    assert_eq!(owing_oldest(&fx.store).await, []);
+}
+
+#[tokio::test]
+async fn a_push_is_owed_until_it_is_settled() {
+    let fx = Fx::new().await;
+    let rex: PushTarget = "rex".parse().unwrap();
+    for who in ["mac:w1", "mac:w3"] {
+        let _ = fresh(
+            fx.store
+                .set_push(&fx.ctx(who), Some(rex.clone()), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
     let written = fx
         .store
         .write_notices(vec![
@@ -3281,32 +3533,35 @@ async fn a_push_is_owed_until_it_is_settled() {
             notice("mac:w1", NoticeKind::Closed, "pj-1", "b"),
             notice("mac:w2", NoticeKind::Closed, "pj-1", "c"),
             notice("mac:w1", NoticeKind::Closed, "pj-1", "d"),
+            notice("mac:w3", NoticeKind::Closed, "pj-1", "e"),
         ])
         .await
         .unwrap();
-    assert_eq!(numbers(&written), [1, 2, 3, 4]);
-    let owed = |after: Option<(&'static str, u64)>, limit: u32| {
-        let store = &fx.store;
-        async move {
-            store
-                .pending_pushes(
-                    after.map(|(who, n)| (agent(who), NoticeNumber::new(n))),
-                    NonZeroU32::new(limit).unwrap(),
-                )
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
-                .collect::<Vec<_>>()
-        }
-    };
+    assert_eq!(numbers(&written), [1, 2, 3, 4, 5]);
     let w1 = |n: u64, tries: u32| ("mac:w1".to_owned(), n, tries);
-    // Only the notices of an agent with a push target are owed one; w2 has none.
-    assert_eq!(owed(None, 100).await, [w1(1, 0), w1(2, 0), w1(4, 0)]);
-    // A page at a time, in key order, after the last one read.
-    assert_eq!(owed(None, 2).await, [w1(1, 0), w1(2, 0)]);
-    assert_eq!(owed(Some(("mac:w1", 2)), 2).await, [w1(4, 0)]);
-    assert_eq!(owed(Some(("mac:w1", 4)), 2).await, []);
+    let w3 = |n: u64, tries: u32| ("mac:w3".to_owned(), n, tries);
+    // Only the notices of an agent with a push target are owed one; w2 has none. Each
+    // recipient that owes one is listed once, in id order, with its first owed notice.
+    assert_eq!(
+        owing_now(&fx.store).await,
+        [("mac:w1".to_owned(), 1), ("mac:w3".to_owned(), 5)]
+    );
+    assert_eq!(
+        owed_page(&fx.store, "mac:w1", 0, 100).await,
+        [w1(1, 0), w1(2, 0), w1(4, 0)]
+    );
+    assert_eq!(owed_page(&fx.store, "mac:w2", 0, 100).await, []);
+    assert_eq!(owed_page(&fx.store, "mac:w3", 0, 100).await, [w3(5, 0)]);
+    // A page at a time, in number order, after the last one read, and never another
+    // recipient's: w3's follows w1's in key order, but not in w1's pages.
+    assert_eq!(
+        owed_page(&fx.store, "mac:w1", 0, 2).await,
+        [w1(1, 0), w1(2, 0)]
+    );
+    assert_eq!(owed_page(&fx.store, "mac:w1", 2, 2).await, [w1(4, 0)]);
+    assert_eq!(owed_page(&fx.store, "mac:w1", 4, 2).await, []);
+    // Past every number a notice can have is an empty page, not an error.
+    assert_eq!(owed_page(&fx.store, "mac:w1", u64::MAX, 2).await, []);
     let settle = |who: &'static str, ns: &'static [u64], settled: PushSettled| {
         let store = &fx.store;
         async move {
@@ -3318,21 +3573,31 @@ async fn a_push_is_owed_until_it_is_settled() {
         }
     };
     settle("mac:w1", &[1, 2], PushSettled::Failed).await;
-    assert_eq!(owed(None, 100).await, [w1(1, 1), w1(2, 1), w1(4, 0)]);
+    assert_eq!(
+        owed_page(&fx.store, "mac:w1", 0, 100).await,
+        [w1(1, 1), w1(2, 1), w1(4, 0)]
+    );
     settle("mac:w1", &[1], PushSettled::Done).await;
     let gave_up = t0() + SignedDuration::from_hours(1);
     settle("mac:w1", &[2], PushSettled::GaveUp(gave_up)).await;
-    assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+    assert_eq!(owed_page(&fx.store, "mac:w1", 0, 100).await, [w1(4, 0)]);
     // A notice no longer owed, one never owed and one that doesn't exist are passed over.
     settle("mac:w1", &[1, 2, 99], PushSettled::Failed).await;
     settle("mac:w2", &[3], PushSettled::GaveUp(gave_up)).await;
-    assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+    assert_eq!(owed_page(&fx.store, "mac:w1", 0, 100).await, [w1(4, 0)]);
+    // A recipient whose owed pushes are all settled owes none.
+    settle("mac:w3", &[5], PushSettled::Done).await;
+    assert_eq!(owing_now(&fx.store).await, [("mac:w1".to_owned(), 4)]);
     let backlog = fx.store.push_backlog(gave_up).await.unwrap();
     assert_eq!(
         backlog,
         PushBacklog {
             pending: 1,
-            gave_up: 1
+            gave_up: vec![muster_store::GivenUpPushes {
+                agent: agent("mac:w1"),
+                count: 1,
+                latest: gave_up,
+            }]
         }
     );
     let later = fx
@@ -3344,12 +3609,63 @@ async fn a_push_is_owed_until_it_is_settled() {
         later,
         PushBacklog {
             pending: 1,
-            gave_up: 0
+            gave_up: vec![]
         }
     );
     // Every notice stays in its inbox whatever its push did.
     let inbox = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
     assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
+}
+
+/// The case of `muster-store`'s test of the same name: each recipient's count and latest
+/// time, within an inclusive window, whatever order the notices were given up in.
+#[tokio::test]
+async fn push_backlog_counts_each_recipient_and_takes_the_latest_time_within_the_window() {
+    let fx = Fx::new().await;
+    let rex: PushTarget = "rex".parse().unwrap();
+    for who in ["mac:w1", "mac:w2"] {
+        let _ = fresh(
+            fx.store
+                .set_push(&fx.ctx(who), Some(rex.clone()), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+    let since = t0() + SignedDuration::from_hours(1);
+    let at = |seconds| since + SignedDuration::from_secs(seconds);
+    // mac:w1's latest is neither its first nor its last notice.
+    for (who, source, seconds) in [
+        ("mac:w1", "a", -1),
+        ("mac:w1", "b", 10),
+        ("mac:w1", "c", 0),
+        ("mac:w2", "d", 20),
+    ] {
+        let written = fx
+            .store
+            .write_notices(vec![notice(who, NoticeKind::Closed, "pj-1", source)])
+            .await
+            .unwrap();
+        fx.store
+            .settle_pushes(
+                &agent(who),
+                &[written[0].number],
+                PushSettled::GaveUp(at(seconds)),
+            )
+            .await
+            .unwrap();
+    }
+    let mut backlog = fx.store.push_backlog(since).await.unwrap();
+    assert_eq!(backlog.gave_up_count(), 3);
+    backlog.gave_up.sort_by(|a, b| a.agent.cmp(&b.agent));
+    let group = |who, count, latest| muster_store::GivenUpPushes {
+        agent: agent(who),
+        count,
+        latest,
+    };
+    assert_eq!(
+        backlog.gave_up,
+        [group("mac:w1", 2, at(10)), group("mac:w2", 1, at(20))]
+    );
 }
 
 #[tokio::test]

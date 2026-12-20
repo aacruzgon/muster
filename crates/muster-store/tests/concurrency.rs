@@ -20,8 +20,9 @@
 //!   every run, and the same check rejects every one of its histories.
 //! - **A claim against a new blocker**, `link a blocks b` and `reopen a`, each racing a claim
 //!   of `b` with both held after their write until both have: they always conflict, and the
-//!   answers are those of one commit order ([`judge`]). The control writes the change by hand
-//!   without `b`'s `rev` bump, and [`judge`] finds the write skew in every run.
+//!   answers are those of one commit order ([`judge`]), or the loser gives up, busy or past
+//!   the store's deadline, and the database agrees ([`settle`]). The control writes the change
+//!   by hand without `b`'s `rev` bump, and [`judge`] finds the write skew in every run.
 //!
 //! **Why holding inside the transaction proves the race.** A write's `respond` runs after it
 //! has read, decided and written, and before it commits ([`muster_store::Respond`]). A racer
@@ -1243,12 +1244,16 @@ enum ClaimSeen {
     Granted(u32),
     /// Refused because a blocker isn't closed.
     Refused(u32),
+    /// No answer to judge ([`gave_up`]).
+    GaveUp(GaveUp, u32),
 }
 
 /// How the change that makes `b` unready ended, and how many times it decided and wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChangeSeen {
     Committed(u32),
+    /// No answer to judge ([`gave_up`]).
+    GaveUp(GaveUp, u32),
 }
 
 /// The order a race's answers show, or the write skew.
@@ -1263,6 +1268,8 @@ enum Verdict {
     /// commit order explains both. The claim may have committed after the change that made
     /// `b` unready.
     Skew,
+    /// A racer gave up and its write never landed, so there are no two commits to order.
+    Unjudged,
     /// Anything else.
     Other(String),
 }
@@ -1284,6 +1291,32 @@ fn judge(claim: ClaimSeen, change: ChangeSeen) -> Verdict {
     }
 }
 
+/// [`judge`] for a race whose racers may have given up, by what the database holds
+/// afterwards: whether `b` is claimed (`b_claimed`) and whether the change is stored
+/// (`change_stored`). A racer past the store's deadline whose write landed is judged as one
+/// that answered. A busy racer wrote nothing and lost to the other's commit, and a claim is
+/// refused only over a change that committed.
+fn settle(claim: ClaimSeen, change: ChangeSeen, b_claimed: bool, change_stored: bool) -> Verdict {
+    let claim = match claim {
+        ClaimSeen::GaveUp(GaveUp::TimedOut, n) if b_claimed => ClaimSeen::Granted(n),
+        other => other,
+    };
+    let change = match change {
+        ChangeSeen::GaveUp(GaveUp::TimedOut, n) if change_stored => ChangeSeen::Committed(n),
+        other => other,
+    };
+    let wrong = || Verdict::Other(format!("{:?}", (claim, change, b_claimed, change_stored)));
+    match (claim, change) {
+        (ClaimSeen::GaveUp(..), _) if b_claimed => wrong(),
+        (_, ChangeSeen::GaveUp(..)) if change_stored => wrong(),
+        (ClaimSeen::GaveUp(GaveUp::Busy, _), _) if !change_stored => wrong(),
+        (_, ChangeSeen::GaveUp(GaveUp::Busy, _)) if !b_claimed => wrong(),
+        (ClaimSeen::Refused(_), ChangeSeen::GaveUp(..)) => wrong(),
+        (ClaimSeen::GaveUp(..), _) | (_, ChangeSeen::GaveUp(..)) => Verdict::Unjudged,
+        _ => judge(claim, change),
+    }
+}
+
 /// A claim of `b` by the store, holding after its write at `gate`.
 async fn claim_held(store: &SurrealStore, b: &TaskId, gate: &Arc<Gate>) -> ClaimSeen {
     let attempts = Attempts::new(Some(gate));
@@ -1295,6 +1328,7 @@ async fn claim_held(store: &SurrealStore, b: &TaskId, gate: &Arc<Gate>) -> Claim
     let result = store
         .claim(&at("mac:w-build-3", Timestamp::now()), by_id(b), &respond)
         .await;
+    attempts.finished();
     match result {
         Ok(w) => {
             let _ = fresh(w);
@@ -1303,7 +1337,10 @@ async fn claim_held(store: &SurrealStore, b: &TaskId, gate: &Arc<Gate>) -> Claim
         Err(StoreError::NotReady(NotReady::WaitingOnBlockers { open: 1 })) => {
             ClaimSeen::Refused(attempts.calls())
         }
-        Err(e) => panic!("the claim of {b}: {e:?}"),
+        Err(e) => match GaveUp::from_error(&e) {
+            Some(gave_up) => ClaimSeen::GaveUp(gave_up, attempts.calls()),
+            None => panic!("the claim of {b}: {e:?}"),
+        },
     }
 }
 
@@ -1354,7 +1391,7 @@ async fn change_held(
 ) -> ChangeSeen {
     let attempts = Attempts::new(Some(gate));
     let ctx = at("mac:orch", Timestamp::now());
-    match change {
+    let result = match change {
         Change::Link => {
             let edge = Link::new(LinkKind::Blocks, a.clone(), b.clone()).unwrap();
             let at = Arc::clone(&attempts);
@@ -1362,7 +1399,9 @@ async fn change_held(
                 at.wrote();
                 response(l)
             };
-            let _ = fresh(store.link(&ctx, edge, &respond).await.unwrap());
+            store.link(&ctx, edge, &respond).await.map(|w| {
+                let _ = fresh(w);
+            })
         }
         Change::Reopen => {
             let at = Arc::clone(&attempts);
@@ -1370,15 +1409,20 @@ async fn change_held(
                 at.wrote();
                 response(t)
             };
-            let _ = fresh(
-                store
-                    .reopen(&ctx, a, "regressed".to_owned(), &respond)
-                    .await
-                    .unwrap(),
-            );
+            let reason = "regressed".to_owned();
+            store.reopen(&ctx, a, reason, &respond).await.map(|w| {
+                let _ = fresh(w);
+            })
         }
+    };
+    attempts.finished();
+    match result {
+        Ok(()) => ChangeSeen::Committed(attempts.calls()),
+        Err(e) => match GaveUp::from_error(&e) {
+            Some(gave_up) => ChangeSeen::GaveUp(gave_up, attempts.calls()),
+            None => panic!("{change:?} of {a}: {e:?}"),
+        },
     }
-    ChangeSeen::Committed(attempts.calls())
 }
 
 /// The change by hand, without `b`'s `rev` bump, holding after its write at `gate`: what
@@ -1422,7 +1466,8 @@ async fn change_without_the_bump(
 
 /// Races a claim of `b` against `change`, `runs` times, both held after their write until
 /// both have, and returns how often each verdict came. With `bump`, the change is the
-/// store's; without it, the change is written by hand without `b`'s bump.
+/// store's; without it, the change is written by hand without `b`'s bump. A racer may give
+/// up ([`gave_up`]), though not in a quarter of the runs.
 async fn claim_against(
     server: &ScratchServer,
     store: &SurrealStore,
@@ -1433,6 +1478,7 @@ async fn claim_against(
     let claimer = client(server).await;
     let db = by_hand(server).await;
     let mut verdicts = BTreeMap::new();
+    let mut gave_ups = GaveUps::default();
     for run in 0..runs {
         let (a, b) = pair(store, change).await;
         let gate = Gate::new(2);
@@ -1457,28 +1503,48 @@ async fn claim_against(
                 }
             })
         };
-        let verdict = judge(claiming.await.unwrap(), changing.await.unwrap());
-        // The task as stored agrees with the verdict.
+        let (claim, change_seen) = (claiming.await.unwrap(), changing.await.unwrap());
+        // First: after a deadline this waits until no commit can still land.
+        let claim_gave_up = match claim {
+            ClaimSeen::GaveUp(g, _) => Some(g),
+            _ => None,
+        };
+        let change_gave_up = match change_seen {
+            ChangeSeen::GaveUp(g, _) => Some(g),
+            ChangeSeen::Committed(_) => None,
+        };
+        gave_ups
+            .count(claim_gave_up.into_iter().chain(change_gave_up))
+            .await;
         let task = store.task(&b).await.unwrap();
+        let blocker = store.task(&a).await.unwrap();
+        let b_claimed = task.status() == Status::InProgress;
+        let change_stored = match change {
+            Change::Link => blocks_edge(server, &a, &b).await,
+            Change::Reopen => blocker.status() == Status::Open,
+        };
+        let verdict = settle(claim, change_seen, b_claimed, change_stored);
+        // The task as stored agrees with the verdict.
         match verdict {
-            Verdict::ClaimFirst | Verdict::Skew => assert_eq!(task.status(), Status::InProgress),
-            Verdict::ChangeFirst => assert_eq!(task.status(), Status::Open),
+            Verdict::ClaimFirst | Verdict::Skew => {
+                assert!(b_claimed && change_stored, "run {run}: {verdict:?}");
+            }
+            Verdict::ChangeFirst => {
+                assert_eq!(task.status(), Status::Open, "run {run}");
+                assert!(change_stored, "run {run}: the change committed");
+            }
+            Verdict::Unjudged => {}
             Verdict::Other(ref why) => panic!("run {run}, {change:?}, bump {bump}: {why}"),
         }
-        let blocker = store.task(&a).await.unwrap();
-        assert_eq!(
-            blocker.status(),
-            Status::Open,
-            "run {run}: the change committed"
-        );
         *verdicts.entry(verdict).or_default() += 1;
     }
     eprintln!("a claim against {change:?}, bump {bump}: {verdicts:?}");
+    gave_ups.report(&format!("a claim against {change:?}, bump {bump}"));
     verdicts
 }
 
 fn assert_never_skewed(verdicts: &BTreeMap<Verdict, u32>, runs: u32) {
-    let ordered: u32 = [Verdict::ClaimFirst, Verdict::ChangeFirst]
+    let ordered: u32 = [Verdict::ClaimFirst, Verdict::ChangeFirst, Verdict::Unjudged]
         .iter()
         .filter_map(|v| verdicts.get(v))
         .sum();
@@ -1525,10 +1591,12 @@ fn without_the_bump_on_b_a_claim_and_its_new_blocker_both_commit_and_the_judge_s
         };
         let runs = scale().controls;
         for change in [Change::Link, Change::Reopen] {
-            let verdicts = claim_against(&server, &store, change, false, runs).await;
+            let mut verdicts = claim_against(&server, &store, change, false, runs).await;
+            // A claim past its deadline that wrote nothing shows neither order nor skew.
+            let unjudged = verdicts.remove(&Verdict::Unjudged).unwrap_or(0);
             assert_eq!(
                 verdicts,
-                BTreeMap::from([(Verdict::Skew, runs)]),
+                BTreeMap::from([(Verdict::Skew, runs - unjudged)]),
                 "{change:?}"
             );
         }
@@ -1568,4 +1636,85 @@ fn the_judge_names_each_order_and_the_skew() {
         judge(ClaimSeen::Refused(1), ChangeSeen::Committed(2)),
         Verdict::Other(_)
     ));
+}
+
+#[test]
+fn a_racer_that_gave_up_is_settled_by_what_the_database_holds() {
+    const BUSY: GaveUp = GaveUp::Busy;
+    const LATE: GaveUp = GaveUp::TimedOut;
+    // The loser ran out of retries: the winner's write is stored, its own is not.
+    assert_eq!(
+        settle(
+            ClaimSeen::GaveUp(BUSY, 4),
+            ChangeSeen::Committed(1),
+            false,
+            true
+        ),
+        Verdict::Unjudged
+    );
+    assert_eq!(
+        settle(
+            ClaimSeen::Granted(1),
+            ChangeSeen::GaveUp(BUSY, 4),
+            true,
+            false
+        ),
+        Verdict::Unjudged
+    );
+    // Past its deadline with its write stored, a racer is judged: here the skew.
+    assert_eq!(
+        settle(
+            ClaimSeen::GaveUp(LATE, 1),
+            ChangeSeen::Committed(1),
+            true,
+            true
+        ),
+        Verdict::Skew
+    );
+    assert_eq!(
+        settle(
+            ClaimSeen::Granted(1),
+            ChangeSeen::GaveUp(LATE, 2),
+            true,
+            true
+        ),
+        Verdict::ClaimFirst
+    );
+    // A busy racer that wrote, one busy with nothing to lose to, and a claim refused over a
+    // change that never committed.
+    for (claim, change, b_claimed, change_stored) in [
+        (
+            ClaimSeen::GaveUp(BUSY, 4),
+            ChangeSeen::Committed(1),
+            true,
+            true,
+        ),
+        (
+            ClaimSeen::Granted(1),
+            ChangeSeen::GaveUp(BUSY, 4),
+            true,
+            true,
+        ),
+        (
+            ClaimSeen::GaveUp(BUSY, 4),
+            ChangeSeen::GaveUp(LATE, 1),
+            false,
+            false,
+        ),
+        (
+            ClaimSeen::GaveUp(LATE, 1),
+            ChangeSeen::GaveUp(BUSY, 4),
+            false,
+            false,
+        ),
+        (
+            ClaimSeen::Refused(1),
+            ChangeSeen::GaveUp(LATE, 1),
+            false,
+            false,
+        ),
+    ] {
+        let verdict = settle(claim, change, b_claimed, change_stored);
+        assert!(matches!(verdict, Verdict::Other(_)), "{verdict:?}");
+    }
 }

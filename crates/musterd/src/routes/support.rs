@@ -33,10 +33,6 @@ use crate::{AppState, ClockState, compression};
 /// The largest request body a write may carry, once decompressed.
 const MAX_BODY: usize = 4 << 20;
 
-/// The most a compressed body may be as it arrives. Data that doesn't compress comes out a
-/// little longer than it went in, by far less than this allows.
-const MAX_COMPRESSED_BODY: usize = MAX_BODY + MAX_BODY / 64;
-
 /// What a refused request says when a request that passed authentication has no agent. The
 /// authentication layer requires the header on every `/v1` request, so this is a bug.
 const NO_AGENT: &str = "a /v1 request reached a handler without an agent";
@@ -418,62 +414,72 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState<S>) -> Result<Self, ApiError> {
-        // The clock guard (docs/concurrency.md, "Commit order, visibility and the clock"):
-        // while the clock is behind the change feed, no write is accepted.
-        if state.vitals().clock() == ClockState::BehindFeed {
-            return Err(ApiError::new(
-                ExitCode::Busy,
-                "the clock is behind the change feed; writes are refused",
-            ));
-        }
-        let (parts, body) = request.into_parts();
-        let agent = parts
-            .extensions
-            .get::<Caller>()
-            .and_then(|caller| caller.agent.clone())
-            .ok_or_else(|| ApiError::internal(NO_AGENT))?;
-        let idempotency = idempotency_key(&parts.headers)?;
-        let bytes = read_body(&parts.headers, body).await?;
-        let (body, typed) = typed(parse_body(&bytes)?)?;
-        let request_hash = request_hash(&parts.method, &parts.uri, &agent, &typed);
-        Ok(Self {
-            ctx: WriteContext {
-                agent,
-                idempotency,
-                request_hash,
-                now: state.now(),
-            },
-            body,
-        })
+        extract_write(request, state, MAX_BODY, |bytes| typed(parse_body(bytes)?)).await
     }
 }
 
-/// A write's body, decompressed as its `Content-Encoding` says, and at most [`MAX_BODY`]
+/// The JSON and NDJSON extractors differ only in their size limit and decoder.
+pub(super) async fn extract_write<S: Store + 'static, B>(
+    request: Request,
+    state: &AppState<S>,
+    limit: usize,
+    decode: impl FnOnce(&[u8]) -> ApiResult<(B, Value)> + Send,
+) -> ApiResult<Write<B>> {
+    // The clock guard (docs/concurrency.md, "Commit order, visibility and the clock"):
+    // while the clock is behind the change feed, no write is accepted.
+    if state.vitals().clock() == ClockState::BehindFeed {
+        return Err(ApiError::new(
+            ExitCode::Busy,
+            "the clock is behind the change feed; writes are refused",
+        ));
+    }
+    let (parts, body) = request.into_parts();
+    let agent = parts
+        .extensions
+        .get::<Caller>()
+        .and_then(|caller| caller.agent.clone())
+        .ok_or_else(|| ApiError::internal(NO_AGENT))?;
+    let idempotency = idempotency_key(&parts.headers)?;
+    let bytes = read_body(&parts.headers, body, limit).await?;
+    let (body, typed) = decode(&bytes)?;
+    let request_hash = request_hash(&parts.method, &parts.uri, &agent, &typed);
+    Ok(Write {
+        ctx: WriteContext {
+            agent,
+            idempotency,
+            request_hash,
+            now: state.now(),
+        },
+        body,
+    })
+}
+
+/// A write's body, decompressed as its `Content-Encoding` says, and at most `limit`
 /// bytes then.
 ///
 /// # Errors
 /// `too-large` (413) for a body over the cap; `unsupported-encoding` (415) for a coding
 /// `musterd` doesn't take; bad input (422) for one that can't be read or decompressed.
-async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
+async fn read_body(headers: &HeaderMap, body: Body, limit: usize) -> ApiResult<Bytes> {
     let coding = compression::request_coding(headers)?;
     let most = if coding.is_some() {
-        MAX_COMPRESSED_BODY
+        limit + limit / 64
     } else {
-        MAX_BODY
+        limit
     };
     let received = Limited::new(body, most)
         .collect()
         .await
         .map_err(|e| {
             if e.is::<LengthLimitError>() {
-                compression::too_large(format!("the body is over {MAX_BODY} bytes"))
+                compression::too_large(format!("the body is over {limit} bytes"))
             } else {
                 bad_input("the body can't be read")
             }
         })?
         .to_bytes();
     match coding {
-        Some(coding) => compression::decompress(coding, &received, MAX_BODY).map(Bytes::from),
+        Some(coding) => compression::decompress(coding, &received, limit).map(Bytes::from),
         None => Ok(received),
     }
 }

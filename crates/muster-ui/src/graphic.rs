@@ -48,6 +48,12 @@ pub enum Rung {
     /// Muster doesn't record this rung yet (PR, CI, audit and merge evidence come with
     /// close gates): drawn dashed, never as done or not done.
     Unrecorded,
+    /// Only an agent's word stands for it (a pull request its notes name): an ochre
+    /// dotted outline, never a filled rung.
+    Said,
+    /// Done, but it may no longer hold: an audit with work after it, which may not cover
+    /// the head that merged. An ochre outline, hollow.
+    Stale,
 }
 
 /// Where a sparkline's values sit across it.
@@ -94,6 +100,9 @@ pub enum Graphic {
         claimed: Option<f64>,
         /// Since when no note has come, in minutes ago, when that is long: a tinted span.
         quiet_from: Option<f64>,
+        /// Since when nothing written has been read, in minutes ago, when that is some
+        /// time ago: neither notes nor silence is known there.
+        unread_from: Option<f64>,
     },
     /// A line over time, oldest first, with its normal band and target.
     Spark {
@@ -130,7 +139,44 @@ pub enum Graphic {
         /// The parts.
         parts: Vec<(u32, Ink)>,
     },
+    /// One swimlane of the debrief (wireframe 03): spans and marks on a time axis, each
+    /// place a share of the window, 0 its start and 1 now.
+    Lane {
+        /// The spans: from, to and what each is.
+        spans: Vec<(f64, f64, SpanKind)>,
+        /// The marks: where, and which.
+        marks: Vec<(f64, LaneMark)>,
+    },
+    /// How many events fell in each equal slice of a window, oldest first: the
+    /// debrief's density over its lanes.
+    Bars {
+        /// The counts.
+        counts: Vec<u32>,
+    },
+    /// The inbox's funnel (wireframe 07): each stage's count and ink, the widest first,
+    /// drawn as blocks whose height follows the count on a log scale.
+    Funnel {
+        /// The stages.
+        stages: Vec<(f64, Ink)>,
+    },
 }
+
+/// What a lane's span is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpanKind {
+    /// A claim held: a gray bar.
+    Held,
+    /// A lease lapsed until the holder revived it: dashes.
+    Lapsed,
+    /// A check at warn: an ochre bar.
+    Warn,
+    /// A check at fail: a red bar.
+    Fail,
+    /// Part of a held claim whose notes weren't read: a hollow bar, shaded in text.
+    Unread,
+}
+
+pub use crate::debrief::LaneMark;
 
 /// The pixel size of one terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +225,15 @@ pub fn draw(
             notes,
             claimed,
             quiet_from,
-        } => timeline(ctx, theme, area, *span, notes, *claimed, *quiet_from, s),
+            unread_from,
+        } => {
+            let ago = TimelineAgo {
+                claimed: *claimed,
+                quiet_from: *quiet_from,
+                unread_from: *unread_from,
+            };
+            timeline(ctx, theme, area, *span, notes, ago, s);
+        }
         Graphic::Spark {
             values,
             top,
@@ -207,6 +261,199 @@ pub fn draw(
             tone,
         } => bullet(ctx, theme, area, *value, *max, *marker, *tone, s),
         Graphic::Stack { parts } => stack(ctx, theme, area, parts, s),
+        Graphic::Lane { spans, marks } => lane(ctx, theme, area, spans, marks, s),
+        Graphic::Bars { counts } => bars(ctx, theme, area, counts, s),
+        Graphic::Funnel { stages } => funnel(ctx, theme, area, stages, s),
+    }
+}
+
+fn lane(
+    ctx: &mut RenderContext,
+    theme: Theme,
+    area: Rect,
+    spans: &[(f64, f64, SpanKind)],
+    marks: &[(f64, LaneMark)],
+    s: f64,
+) {
+    let mid = area.center().y;
+    let x_of = |share: f64| area.x0 + area.width() * share.clamp(0.0, 1.0);
+    let h = (area.height() * 0.42).min(13.0 * s);
+    for (from, to, kind) in spans {
+        let (x0, x1) = (x_of(*from), x_of(*to).max(x_of(*from) + 2.0 * s));
+        match kind {
+            SpanKind::Lapsed => {
+                let dashed = Stroke::new(1.5 * s).with_dashes(0.0, [4.0 * s, 3.0 * s]);
+                line(
+                    ctx,
+                    theme,
+                    Ink::Fg3,
+                    Point::new(x0, mid),
+                    Point::new(x1, mid),
+                    dashed,
+                );
+            }
+            SpanKind::Held => {
+                let bar = RoundedRect::new(x0, mid - h / 2.0, x1, mid + h / 2.0, h / 2.0);
+                fill(ctx, theme, Ink::Panel2, &bar);
+                outline(ctx, theme, Ink::Line2, &bar, Stroke::new(1.0 * s));
+            }
+            // Over a held bar: hollow and dashed, the claim known and what was
+            // written on it not.
+            SpanKind::Unread => {
+                let bar = RoundedRect::new(x0, mid - h / 2.0, x1, mid + h / 2.0, h / 2.0);
+                fill(ctx, theme, Ink::Pane, &bar);
+                let dashed = Stroke::new(1.2 * s).with_dashes(0.0, [3.0 * s, 3.0 * s]);
+                outline(ctx, theme, Ink::Warn, &bar, dashed);
+            }
+            SpanKind::Warn | SpanKind::Fail => {
+                let ink = if *kind == SpanKind::Fail {
+                    Ink::Alarm
+                } else {
+                    Ink::Warn
+                };
+                ctx.set_paint(color(theme.rgb(ink)));
+                ctx.fill_rect(&Rect::new(x0, mid - h / 2.0, x1, mid + h / 2.0));
+            }
+        }
+    }
+    for (at, mark) in marks {
+        lane_mark(ctx, theme, Point::new(x_of(*at), mid), *mark, s);
+    }
+}
+
+/// One mark on a lane, centred on `p`.
+fn lane_mark(ctx: &mut RenderContext, theme: Theme, at: Point, mark: LaneMark, s: f64) {
+    let r = 4.5 * s;
+    match mark {
+        LaneMark::Note => {
+            ctx.set_paint(color(theme.rgb(Ink::Fg2)));
+            ctx.fill_path(&Circle::new(at, 3.5 * s).to_path(0.1));
+        }
+        LaneMark::Closed => {
+            let mut tick = BezPath::new();
+            tick.move_to(Point::new(at.x - r, at.y));
+            tick.line_to(Point::new(at.x - r * 0.3, at.y + r * 0.8));
+            tick.line_to(Point::new(at.x + r, at.y - r));
+            ctx.set_paint(color(theme.rgb(Ink::Fg)));
+            ctx.set_stroke(Stroke::new(2.2 * s));
+            ctx.stroke_path(&tick);
+        }
+        LaneMark::Expired => {
+            let pen = Stroke::new(2.2 * s);
+            let arm = r * 0.8;
+            line(
+                ctx,
+                theme,
+                Ink::Alarm,
+                Point::new(at.x - arm, at.y - arm),
+                Point::new(at.x + arm, at.y + arm),
+                pen.clone(),
+            );
+            line(
+                ctx,
+                theme,
+                Ink::Alarm,
+                Point::new(at.x - arm, at.y + arm),
+                Point::new(at.x + arm, at.y - arm),
+                pen,
+            );
+        }
+        LaneMark::Revived => {
+            ctx.set_paint(color(theme.rgb(Ink::Pane)));
+            ctx.fill_path(&Circle::new(at, r).to_path(0.1));
+            ctx.set_paint(color(theme.rgb(Ink::Fg)));
+            ctx.set_stroke(Stroke::new(2.0 * s));
+            ctx.stroke_path(&Circle::new(at, r).to_path(0.1));
+        }
+        LaneMark::OnYou | LaneMark::LastLook => {
+            let mut diamond = BezPath::new();
+            diamond.move_to(Point::new(at.x, at.y - r * 1.3));
+            diamond.line_to(Point::new(at.x + r * 1.3, at.y));
+            diamond.line_to(Point::new(at.x, at.y + r * 1.3));
+            diamond.line_to(Point::new(at.x - r * 1.3, at.y));
+            diamond.close_path();
+            ctx.set_paint(color(theme.rgb(Ink::You)));
+            ctx.fill_path(&diamond);
+        }
+        LaneMark::Notice => {
+            ctx.set_paint(color(theme.rgb(Ink::Pane)));
+            ctx.fill_path(&Circle::new(at, r * 0.9).to_path(0.1));
+            ctx.set_paint(color(theme.rgb(Ink::You)));
+            ctx.set_stroke(Stroke::new(1.8 * s));
+            ctx.stroke_path(&Circle::new(at, r * 0.9).to_path(0.1));
+        }
+    }
+}
+
+fn bars(ctx: &mut RenderContext, theme: Theme, area: Rect, counts: &[u32], s: f64) {
+    let top = counts.iter().copied().max().unwrap_or(0);
+    line(
+        ctx,
+        theme,
+        Ink::Line,
+        Point::new(area.x0, area.y1 - 0.5 * s),
+        Point::new(area.x1, area.y1 - 0.5 * s),
+        Stroke::new(1.0 * s),
+    );
+    if top == 0 || counts.is_empty() {
+        return;
+    }
+    let n = f64::from(u32::try_from(counts.len()).unwrap_or(u32::MAX));
+    let pitch = area.width() / n;
+    let room = area.height() - 3.0 * s;
+    ctx.set_paint(color(theme.rgb(Ink::Line2)));
+    for (i, c) in counts.iter().enumerate() {
+        if *c == 0 {
+            continue;
+        }
+        let x = area.x0 + pitch * f64::from(u32::try_from(i).unwrap_or(0));
+        let h = (room * f64::from(*c) / f64::from(top)).max(2.0 * s);
+        ctx.fill_rect(&Rect::new(
+            x + 0.5 * s,
+            area.y1 - h,
+            x + pitch - 0.5 * s,
+            area.y1,
+        ));
+    }
+}
+
+/// A count's share of `top` on a log scale, so a funnel of 1,284 and 2 shows both.
+fn log_share(v: f64, top: f64) -> f64 {
+    if v <= 0.0 || top <= 0.0 {
+        return 0.0;
+    }
+    ((v + 1.0).ln() / (top + 1.0).ln()).clamp(0.0, 1.0)
+}
+
+fn funnel(ctx: &mut RenderContext, theme: Theme, area: Rect, stages: &[(f64, Ink)], s: f64) {
+    if stages.is_empty() {
+        return;
+    }
+    let top = stages.iter().map(|st| st.0).fold(0.0, f64::max);
+    let n = f64::from(u32::try_from(stages.len()).unwrap_or(1));
+    let gap = 10.0 * s;
+    let pitch = area.width() / n;
+    let mid = area.center().y;
+    let mut prev: Option<(f64, f64)> = None;
+    for (i, (v, ink)) in stages.iter().enumerate() {
+        let x0 = area.x0 + pitch * f64::from(u32::try_from(i).unwrap_or(0));
+        let x1 = x0 + pitch - gap;
+        let h = (area.height() * log_share(*v, top)).max(3.0 * s);
+        let (y0, y1) = (mid - h / 2.0, mid + h / 2.0);
+        if let Some((py0, py1)) = prev {
+            // The step from the stage before: what was kept back narrows the funnel.
+            let mut step = BezPath::new();
+            step.move_to(Point::new(x0 - gap, py0));
+            step.line_to(Point::new(x0, y0));
+            step.line_to(Point::new(x0, y1));
+            step.line_to(Point::new(x0 - gap, py1));
+            step.close_path();
+            ctx.set_paint(color(theme.rgb(Ink::Panel2)));
+            ctx.fill_path(&step);
+        }
+        ctx.set_paint(color(theme.rgb(*ink)));
+        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+        prev = Some((y0, y1));
     }
 }
 
@@ -287,6 +534,11 @@ fn ladder(ctx: &mut RenderContext, theme: Theme, area: Rect, rungs: [Rung; 7], c
                 let dashed = Stroke::new(1.2 * s).with_dashes(0.0, [3.0 * s, 3.0 * s]);
                 outline(ctx, theme, Ink::Line, &pill, dashed);
             }
+            Rung::Said => {
+                let dotted = Stroke::new(1.6 * s).with_dashes(0.0, [1.6 * s, 2.4 * s]);
+                outline(ctx, theme, Ink::Warn, &pill, dotted);
+            }
+            Rung::Stale => outline(ctx, theme, Ink::Warn, &pill, edge),
         }
     }
 }
@@ -311,20 +563,28 @@ fn line(ctx: &mut RenderContext, theme: Theme, ink: Ink, from: Point, to: Point,
     ctx.stroke_path(&path);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a timeline's fields, drawn in one place"
-)]
+/// A timeline's times, each in minutes ago.
+#[derive(Clone, Copy)]
+struct TimelineAgo {
+    claimed: Option<f64>,
+    quiet_from: Option<f64>,
+    unread_from: Option<f64>,
+}
+
 fn timeline(
     ctx: &mut RenderContext,
     theme: Theme,
     area: Rect,
     span: f64,
     notes: &[f64],
-    claimed: Option<f64>,
-    quiet_from: Option<f64>,
+    ago: TimelineAgo,
     scale: f64,
 ) {
+    let TimelineAgo {
+        claimed,
+        quiet_from,
+        unread_from,
+    } = ago;
     let mid = area.center().y;
     let x_of = |ago: f64| area.x1 - area.width() * (ago / span).clamp(0.0, 1.0);
     if let Some(q) = quiet_from {
@@ -337,13 +597,33 @@ fn timeline(
             area.y1 - 4.0 * scale,
         ));
     }
+    // Where what was read ends: past it, the line is dashed on a gray ground.
+    let seen = unread_from.map_or(area.x1, x_of);
+    if unread_from.is_some() {
+        ctx.set_paint(color(theme.rgb(Ink::Panel2)));
+        ctx.fill_rect(&Rect::new(
+            seen,
+            area.y0 + 4.0 * scale,
+            area.x1,
+            area.y1 - 4.0 * scale,
+        ));
+        let dashed = Stroke::new(1.5 * scale).with_dashes(0.0, [3.0 * scale, 3.0 * scale]);
+        line(
+            ctx,
+            theme,
+            Ink::Fg3,
+            Point::new(seen, mid),
+            Point::new(area.x1, mid),
+            dashed,
+        );
+    }
     let start = claimed.map_or(area.x0, x_of);
     line(
         ctx,
         theme,
         Ink::Line,
         Point::new(area.x0, mid),
-        Point::new(area.x1, mid),
+        Point::new(seen, mid),
         Stroke::new(1.2 * scale),
     );
     if claimed.is_some() {
@@ -353,7 +633,7 @@ fn timeline(
             theme,
             Ink::Line2,
             Point::new(start, mid),
-            Point::new(area.x1, mid),
+            Point::new(seen.max(start), mid),
             Stroke::new(2.4 * scale),
         );
         line(
@@ -648,10 +928,12 @@ impl Graphic {
                 .take(w)
                 .map(|r| match r {
                     Rung::Done => ('■', Ink::Fg2),
-                    Rung::Current => ('□', Ink::Fg),
+                    Rung::Current => ('◑', Ink::Fg),
                     Rung::Paused => ('◇', Ink::You),
                     Rung::Todo => ('□', Ink::Line2),
-                    Rung::Unrecorded => ('·', Ink::Line2),
+                    Rung::Unrecorded => ('╌', Ink::Line2),
+                    Rung::Said => ('◌', Ink::Warn),
+                    Rung::Stale => ('▲', Ink::Warn),
                 })
                 .collect(),
             Self::Timeline {
@@ -659,6 +941,7 @@ impl Graphic {
                 notes,
                 claimed,
                 quiet_from,
+                unread_from,
             } => {
                 let cell_of = |ago: f64| {
                     let from_end = share_of(ago / span, w.saturating_sub(1));
@@ -668,6 +951,11 @@ impl Graphic {
                 if let Some(q) = quiet_from {
                     for c in out.iter_mut().skip(cell_of(*q)) {
                         *c = ('·', Ink::Warn);
+                    }
+                }
+                if let Some(u) = unread_from {
+                    for c in out.iter_mut().skip(cell_of(*u)) {
+                        *c = ('░', Ink::Fg3);
                     }
                 }
                 if let Some(c) = claimed.filter(|c| *c <= *span) {
@@ -729,6 +1017,72 @@ impl Graphic {
                             ('━', tone.ink())
                         } else {
                             ('─', Ink::Line2)
+                        }
+                    })
+                    .collect()
+            }
+            Self::Lane { spans, marks } => {
+                let cell_of = |share: f64| share_of(share, w.saturating_sub(1));
+                let mut out = vec![(' ', Ink::Fg3); w];
+                for (from, to, kind) in spans {
+                    let (ch, ink) = match kind {
+                        SpanKind::Held => ('─', Ink::Fg3),
+                        SpanKind::Lapsed => ('┄', Ink::Fg3),
+                        SpanKind::Unread => ('░', Ink::Fg3),
+                        SpanKind::Warn => ('━', Ink::Warn),
+                        SpanKind::Fail => ('━', Ink::Alarm),
+                    };
+                    for c in out.iter_mut().take(cell_of(*to) + 1).skip(cell_of(*from)) {
+                        *c = (ch, ink);
+                    }
+                }
+                for (at, mark) in marks {
+                    let ink = match mark {
+                        LaneMark::Expired => Ink::Alarm,
+                        LaneMark::OnYou | LaneMark::LastLook | LaneMark::Notice => Ink::You,
+                        LaneMark::Note => Ink::Fg2,
+                        LaneMark::Closed | LaneMark::Revived => Ink::Fg,
+                    };
+                    if let Some(c) = out.get_mut(cell_of(*at)) {
+                        *c = (mark.glyph(), ink);
+                    }
+                }
+                out
+            }
+            Self::Bars { counts } => {
+                const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+                let top = counts.iter().copied().max().unwrap_or(0);
+                let n = counts.len();
+                (0..w)
+                    .map(|i| {
+                        // The counts that fall in this cell, summed.
+                        let from = i * n / w.max(1);
+                        let to = ((i + 1) * n / w.max(1)).max(from + 1).min(n);
+                        let c: u32 = counts
+                            .get(from..to)
+                            .map_or(0, |s| s.iter().max().copied().unwrap_or(0));
+                        if c == 0 || top == 0 {
+                            (' ', Ink::Fg3)
+                        } else {
+                            (BARS[share_of(f64::from(c) / f64::from(top), 7)], Ink::Fg3)
+                        }
+                    })
+                    .collect()
+            }
+            Self::Funnel { stages } => {
+                const BLOCKS: [char; 4] = ['▂', '▄', '▆', '█'];
+                let top = stages.iter().map(|st| st.0).fold(0.0, f64::max);
+                let n = stages.len().max(1);
+                (0..w)
+                    .map(|i| {
+                        let k = (i * n / w.max(1)).min(n - 1);
+                        let end_of_stage = ((k + 1) * w / n).saturating_sub(1);
+                        match stages.get(k) {
+                            Some(_) if i == end_of_stage && k + 1 < n => (' ', Ink::Fg3),
+                            Some((v, ink)) if *v > 0.0 => {
+                                (BLOCKS[share_of(log_share(*v, top), 3)], *ink)
+                            }
+                            _ => ('·', Ink::Line2),
                         }
                     })
                     .collect()

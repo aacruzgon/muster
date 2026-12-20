@@ -87,6 +87,10 @@ fn two_tasks(r: &Rig) {
 }
 
 cases! {
+    import: "import", "import", 0, |r| {
+        let path = golden::dir().canonicalize().unwrap().join("export.jsonl");
+        r.run(&["--json", "import", path.to_str().unwrap()])
+    }
     ready: "ready", "ready", 0, |r| {
         // No `--project`, and no repo: every project's ready tasks.
         two_tasks(r);
@@ -99,6 +103,13 @@ cases! {
         r.run(&["--json", "link", "uwb-1", "blocks", "uwb-2"]);
         r.run_with(&["--json", "note", "uwb-1", "--kind", "finding"], "It drops frames.", &[]);
         r.run(&["--json", "show", "uwb-1", "--notes", "--events"])
+    }
+    graph: "graph", "graph", 0, |r| {
+        two_tasks(r);
+        r.create("uwb", "Ship the release");
+        r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+        r.json(&["link", "uwb-2", "blocks", "uwb-3"]);
+        r.run(&["--json", "graph", "uwb-2", "--depth", "1"])
     }
     list: "list", "list", 0, |r| {
         two_tasks(r);
@@ -246,9 +257,9 @@ cases! {
         let response = serde_json::json!({
             "api_version": 1,
             "schema_version": 2,
-            "server_version": "0.1.0",
+            "server_version": "0.2.0",
             "surrealdb_version": "4.0.1",
-            "min_cli_version": "0.1.0",
+            "min_cli_version": "0.2.0",
             "now": jiff::Timestamp::now(),
             "checks": [
                 {
@@ -309,6 +320,10 @@ cases! {
     error_bad_input_search_no_word: "errors/1-search-no-word", "problem", 1, |r| {
         r.add_project("uwb");
         r.run(&["--json", "--project", "uwb", "search", "?!"])
+    }
+    error_bad_input_search_only_stopwords: "errors/1-search-only-stopwords", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--project", "uwb", "search", "in the"])
     }
     error_bad_input_command_line: "errors/1-command-line", "problem", 1, |r| {
         r.run(&["--json", "show"])
@@ -432,4 +447,36 @@ fn problem_headers(more: &[(&'static str, &'static str)]) -> Vec<(&'static str, 
 fn problem_body(code: u8, detail: &str) -> String {
     let code = muster_core::ExitCode::try_from(code).unwrap();
     serde_json::to_string(&muster_api::Problem::new(code, detail).unwrap()).unwrap()
+}
+
+#[test]
+fn import_timeout_explains_how_to_check_the_commit_in_both_output_modes() {
+    let rig = Rig::new();
+    let stub = Stub::answering(
+        "503 Service Unavailable",
+        &problem_headers(&[]),
+        &problem_body(6, "database unavailable"),
+    );
+    rig.point_at(&stub.url, MACHINE_TOKEN);
+    let exported = std::fs::read_to_string(golden::dir().join("export.jsonl")).unwrap();
+    let file = rig.work().join("tasks.jsonl");
+    std::fs::write(&file, &exported).unwrap();
+    let run = rig.run(&["--json", "import", "tasks.jsonl"]);
+    assert_eq!(run.code, 6);
+    let problem = run.problem();
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("muster show uwb-1") && detail.contains("retry"),
+        "{detail}"
+    );
+    std::fs::write(&file, exported.lines().next().unwrap()).unwrap();
+    let run = rig.run(&["import", "tasks.jsonl"]);
+    assert_eq!(run.code, 6);
+    assert!(
+        run.stderr.contains("muster project list")
+            && run.stderr.contains("uwb")
+            && run.stderr.contains("retry"),
+        "{run:?}"
+    );
+    assert_eq!(stub.requests(), 2);
 }

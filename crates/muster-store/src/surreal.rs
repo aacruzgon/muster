@@ -36,11 +36,12 @@ pub mod migrate;
 
 use core::fmt;
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 use jiff::Timestamp;
 use muster_core::{
@@ -55,12 +56,13 @@ use surrealdb::opt::auth;
 use surrealdb::types::{AuthError, Datetime, NotAllowedError, QueryError, SurrealValue, Value};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::feed::{ChangeRow, FeedPaging};
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
-    ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
-    TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed, lifecycle,
-    machine, meta, notice, read, request, write,
+    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
+    ReadyQuery, Renewed, Respond, SearchHit, ShowRequest, Store, StoreError, StoreResult,
+    TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive,
+    claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -73,6 +75,19 @@ pub const SERVER_MACHINE: &str = "musterd";
 /// retries and reads included (docs/concurrency.md, "Every store call has a deadline"): under
 /// the CLI's 2.5-second attempt, far above a healthy transaction.
 pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long an export may hold its read-only snapshot open, from its `begin` to its last
+/// page (docs/concurrency.md, "Every store call has a deadline"): each of its pages is still
+/// one read within [`ConnectOptions::transaction_timeout`]. It is a minute under the 5 minutes
+/// of [`SessionPolicy::renew_before`]'s default: the session an export begins on has that long
+/// left, less the few seconds its sign-in and `begin` may take, so its token outlives the
+/// export. At N4's scale an export took 23 to 36 seconds.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(4);
+
+/// How long an import may take, its one transaction and every conflict retry included
+/// (docs/procedures.md, "takes up to 10,000 tasks"): far past [`TRANSACTION_TIMEOUT`], since
+/// one commit writes the whole file.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -101,7 +116,17 @@ pub struct ConnectOptions {
     /// [`TransactionTimedOut`] as its source. Migrations aren't bounded by it: an index build
     /// may take longer.
     pub transaction_timeout: Duration,
+    /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
+    /// own limit on one WebSocket message. A reply past it fails every call in flight on the
+    /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
+    /// with the data are sized to stay far under it (the change feed's pages come to an
+    /// eighth of it). Tests set it low to reach it with a few tasks. An embedded engine has
+    /// no messages and ignores it.
+    pub max_reply: usize,
 }
+
+/// The SDK's limit on one WebSocket message, 64 MiB: [`ConnectOptions::max_reply`]'s default.
+pub const MAX_REPLY: usize = 64 << 20;
 
 impl ConnectOptions {
     /// Options for `endpoint`, namespace and database, signing in with `credentials`, with
@@ -120,7 +145,13 @@ impl ConnectOptions {
             session: SessionPolicy::default(),
             retry: RetryPolicy::default(),
             transaction_timeout: TRANSACTION_TIMEOUT,
+            max_reply: MAX_REPLY,
         }
+    }
+
+    /// The bytes a change-feed page should come to: an eighth of [`Self::max_reply`].
+    pub(crate) fn feed_budget(&self) -> u64 {
+        u64::try_from(self.max_reply / 8).unwrap_or(u64::MAX)
     }
 }
 
@@ -175,8 +206,9 @@ pub struct SessionPolicy {
     /// How long a token lasts: the user's `DURATION FOR TOKEN`, 1 hour by default for a
     /// database user (docs/spikes/p0-5.md, SDK 3).
     pub token_lifetime: Duration,
-    /// How long before the token expires the store opens the new connection. Transactions
-    /// already running on the old one finish on it.
+    /// How long before the token expires the store opens the new connection, by the wall
+    /// clock too, so time the machine slept counts. Transactions already running on the old
+    /// one finish on it.
     pub renew_before: Duration,
 }
 
@@ -515,6 +547,8 @@ pub(crate) enum FeedTable {
     Task,
     /// `event`.
     Event,
+    /// Compact task pointers and normal events for background readers.
+    Background,
 }
 
 impl FeedTable {
@@ -525,6 +559,7 @@ impl FeedTable {
         match self {
             Self::Task => "task",
             Self::Event => "event",
+            Self::Background => "background_change",
         }
     }
 }
@@ -870,6 +905,23 @@ impl Tx {
         Ok(q.await?.check()?)
     }
 
+    /// `work` on this transaction, or [`TransactionTimedOut`] if it takes longer than
+    /// `bound`: a page of a long read ([`SurrealStore::read_snapshot`]). On a timeout the
+    /// transaction is cancelled ([`abandon`]), so nothing more runs on it.
+    pub(crate) async fn within<T>(
+        &self,
+        bound: Duration,
+        work: impl Future<Output = Result<T, Fail>>,
+    ) -> Result<T, Fail> {
+        if let Ok(result) = timeout(bound, work).await {
+            result
+        } else {
+            tracing::warn!(after = ?bound, "a page of a long read ran out of time; cancelling it");
+            abandon(Arc::clone(&self.slot), bound);
+            Err(timed_out(bound))
+        }
+    }
+
     /// The server's version, as its `version` RPC reports it (`4.0.1`): SurrealQL has no
     /// function for it. Asked on the transaction's own session, so [`Store::status`] reads it
     /// beside the schema version, under the call's one deadline.
@@ -977,6 +1029,9 @@ pub struct Connection {
     db: Surreal<Any>,
     /// Whether the session expires: false only for an embedded engine without sign-in.
     expires: bool,
+    /// The bytes a page of the clock guard's read should come to
+    /// ([`ConnectOptions::feed_budget`]).
+    feed_budget: u64,
 }
 
 impl Connection {
@@ -1019,7 +1074,9 @@ impl Connection {
                 Some(token)
             }
         };
-        let db = any::connect(options.endpoint.as_str()).await?;
+        let websocket = surrealdb::opt::WebsocketConfig::new().max_message_size(options.max_reply);
+        let config = surrealdb::opt::Config::new().websocket(websocket)?;
+        let db = any::connect((options.endpoint.as_str(), config)).await?;
         let expires = token.is_some();
         if let Some(token) = token {
             db.authenticate(token.access).await?;
@@ -1027,7 +1084,11 @@ impl Connection {
         db.use_ns(options.namespace.as_str())
             .use_db(options.database.as_str())
             .await?;
-        Ok(Self { db, expires })
+        Ok(Self {
+            db,
+            expires,
+            feed_budget: options.feed_budget(),
+        })
     }
 
     /// Begins a transaction on a clone of this session. A refused token is
@@ -1092,16 +1153,39 @@ impl Connection {
     }
 }
 
+/// When a session is due to be replaced, [`SessionPolicy::renew_after`] its sign-in, on two
+/// clocks, whichever gets there first. Its token expires by the wall clock, which goes on
+/// while the machine sleeps; tokio's clock, `std`'s monotonic one, stops then
+/// (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux). The monotonic deadline is for a
+/// wall clock that is set back.
+#[derive(Debug, Clone, Copy)]
+struct RenewAt {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl RenewAt {
+    fn starting_now(after: Duration) -> Self {
+        Self {
+            monotonic: Instant::now() + after,
+            wall: SystemTime::now() + after,
+        }
+    }
+
+    fn is_due(self) -> bool {
+        Instant::now() >= self.monotonic || SystemTime::now() >= self.wall
+    }
+}
+
 /// The working session, and when to replace it.
 #[derive(Debug)]
 struct Session {
     conn: Connection,
     /// Counts the sessions this store has opened, from 1.
     generation: u64,
-    /// When to open the next one, [`SessionPolicy::renew_after`] the sign-in; `None` for a
-    /// session that never expires (an embedded engine, where a new connection would open a
-    /// new, empty database).
-    renew_at: Option<Instant>,
+    /// When to open the next one; `None` for a session that never expires (an embedded
+    /// engine, where a new connection would open a new, empty database).
+    renew_at: Option<RenewAt>,
 }
 
 /// What the clock guard found on a connection.
@@ -1114,7 +1198,9 @@ pub struct ClockReading {
     /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004), unless
     /// [`ClockReading::lag_is_lower_bound`].
     pub stamp: Option<Versionstamp>,
-    /// Whether the read stopped paging (at 32 pages of 1,000 change sets for each table) before the end of the feed, so
+    /// Whether the read stopped paging (at 32 pages for each table, growing twofold from one
+    /// change set to 1,000: about 23,000 change sets of small commits) before the end of the
+    /// feed, so
     /// `stamp` is the newest it reached, not the newest there is, and the lag is at least
     /// what [`ClockCheck::Behind`] says. The verdict is exact either way: one stamp at or
     /// after the clock is enough to be behind.
@@ -1140,13 +1226,9 @@ pub struct SurrealStore {
     shared: Arc<Shared>,
 }
 
-/// One change set's stamp, as `SHOW CHANGES` returns it; its changes are S6's to read.
-#[derive(Debug, SurrealValue)]
-struct StampRow {
-    versionstamp: u64,
-}
-
-/// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap.
+/// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap. A
+/// page asks for fewer when the change sets are large, and the first pages fewer as they grow
+/// from one, at most twofold a page ([`FeedPaging`]).
 const STAMP_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 
 /// The most pages the clock guard reads of one table's feed. A page costs about 11 ms over a
@@ -1195,6 +1277,7 @@ async fn newest_stamp_at_or_after(
 ) -> Result<NewestStamp, Fail> {
     // An instant before the epoch is behind every stamp: read from the start of the feed.
     let start = Versionstamp::at(at).unwrap_or(Versionstamp::ZERO);
+    let budget = conn.feed_budget;
     conn.once(Access::ReadOnly, deadline, |tx| async move {
         let result = async {
             let mut newest: Option<Versionstamp> = None;
@@ -1203,11 +1286,14 @@ async fn newest_stamp_at_or_after(
             for table in FeedTable::ALL {
                 let mut since = start;
                 let mut pages = 0_u32;
+                // `SHOW CHANGES` returns the whole change sets, `task`'s with every task its
+                // commit wrote: a page asks for as many as fit the budget (GitHub #459).
+                let sizes = FeedPaging::new();
                 loop {
-                    let mut res = tx
-                        .run(Stmt::show_changes(table, since, paging.page))
-                        .await?;
-                    let rows: Vec<StampRow> = res.take(0)?;
+                    let size = sizes.size(budget, paging.page);
+                    let mut res = tx.run(Stmt::show_changes(table, since, size)).await?;
+                    let rows: Vec<ChangeRow> = res.take(0)?;
+                    sizes.read_pages(&[&rows]);
                     pages += 1;
                     read += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:
@@ -1219,7 +1305,7 @@ async fn newest_stamp_at_or_after(
                     if let Some(v) = page {
                         newest = Some(newest.map_or(v, |n| n.max(v)));
                     }
-                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= paging.page.get());
+                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= size.get());
                     match page {
                         Some(v) if full && v.get() < u64::MAX => {
                             if pages >= paging.max_pages {
@@ -1386,6 +1472,32 @@ async fn check_schema_version(conn: &Connection, deadline: Deadline) -> StoreRes
 }
 
 impl SurrealStore {
+    /// [`Store::import`] within `limit`, which a test sets past [`IMPORT_TIMEOUT`] when what it
+    /// checks isn't how long the commit takes: a loaded CI runner took more than 30 seconds to
+    /// commit the largest file, which an idle PC committed in 19 (#570).
+    pub(crate) async fn import_within(
+        &self,
+        ctx: &WriteContext,
+        file: &crate::ImportFile,
+        respond: Respond<'_, crate::Imported>,
+        limit: Duration,
+    ) -> StoreResult<Written<crate::Imported>> {
+        let deadline = Deadline::starting_now(limit);
+        let write = self.write_once_retrying(
+            ctx,
+            respond,
+            self.shared.options.retry.retries,
+            deadline,
+            |tx| async move {
+                let result = crate::import::apply(&tx, ctx, file).await;
+                (tx, result)
+            },
+        );
+        crate::telemetry::observe("import", write).await
+    }
+}
+
+impl SurrealStore {
     /// Connects as `options` says, refuses a database at another schema version than this
     /// binary's, and runs the clock guard's read on the new connection. Each step is bounded by
     /// [`ConnectOptions::transaction_timeout`].
@@ -1431,7 +1543,7 @@ impl SurrealStore {
         .map_err(fail_to_store)?;
         let renew_at = conn
             .expires
-            .then(|| Instant::now() + options.session.renew_after());
+            .then(|| RenewAt::starting_now(options.session.renew_after()));
         Ok(Self {
             shared: Arc::new(Shared {
                 options,
@@ -1467,6 +1579,11 @@ impl SurrealStore {
     /// statement to bound itself on the server too (the search's `TIMEOUT $bound`).
     pub(crate) fn transaction_timeout(&self) -> Duration {
         self.shared.options.transaction_timeout
+    }
+
+    /// The bytes a page of the change feed should come to ([`ConnectOptions::feed_budget`]).
+    pub(crate) fn feed_budget(&self) -> u64 {
+        self.shared.options.feed_budget()
     }
 
     /// A new call's deadline.
@@ -1538,7 +1655,7 @@ impl SurrealStore {
     async fn session(&self, deadline: Deadline) -> StoreResult<Arc<Session>> {
         let current = self.current();
         match current.renew_at {
-            Some(at) if Instant::now() >= at => self.replace(current.generation, deadline).await,
+            Some(at) if at.is_due() => self.replace(current.generation, deadline).await,
             _ => Ok(current),
         }
     }
@@ -1573,7 +1690,7 @@ impl SurrealStore {
         })?;
         let renew_at = conn
             .expires
-            .then(|| Instant::now() + options.session.renew_after());
+            .then(|| RenewAt::starting_now(options.session.renew_after()));
         let generation = stale + 1;
         let clock = read_clock(&conn, generation, deadline)
             .await
@@ -1637,6 +1754,41 @@ impl SurrealStore {
         self.transact(Access::ReadOnly, body).await
     }
 
+    /// Runs `body` on one `BEGIN READ ONLY` transaction held for up to `whole`, for a read
+    /// too large for one call's deadline: the export. Its `begin` is bounded and retried as
+    /// any call's (a refused or expired token opens a new session), but `body` runs once,
+    /// never retried, since it may already have handed out what it read. Each statement
+    /// `body` runs must be bounded by [`ConnectOptions::transaction_timeout`] itself, with
+    /// [`Tx::within`] (the `bound` it is given), so that a SurrealDB that stops answering
+    /// ends the read within that. Past `whole`, the transaction is cancelled and the read
+    /// ends in [`StoreError::Unavailable`].
+    pub(crate) async fn read_snapshot<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
+    where
+        F: FnOnce(Tx, Duration) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        let deadline = self.deadline();
+        let mut retries = Retries::new(self.shared.options.retry);
+        let tx = loop {
+            let session = self.session(deadline).await?;
+            match deadline.bound(session.conn.begin(Access::ReadOnly)).await {
+                Ok(tx) => break tx,
+                Err(e) => retries.after(self, session.generation, e, deadline).await?,
+            }
+        };
+        let bound = deadline.after;
+        let slot = Arc::clone(&tx.slot);
+        if let Ok((tx, result)) = timeout(whole, body(tx, bound)).await {
+            // A cancel that gets no answer is the server's to clean up.
+            let _ = timeout(bound, cancel(tx)).await;
+            result.map_err(fail_to_store)
+        } else {
+            tracing::warn!(after = ?whole, "a long read ran out of time; cancelling it");
+            abandon(slot, bound);
+            Err(fail_to_store(timed_out(whole)))
+        }
+    }
+
     /// Runs one idempotent write (docs/concurrency.md, "Idempotency is stored with the
     /// write"). In one transaction it reads `request:[agent, key]` first: a repeat with the
     /// same hash returns [`Written::Replayed`] and writes nothing, and a different hash is
@@ -1654,7 +1806,8 @@ impl SurrealStore {
         Fut: Future<Output = Step<T>>,
     {
         let retries = self.shared.options.retry.retries;
-        self.write_once_retrying(ctx, respond, retries, body).await
+        self.write_once_retrying(ctx, respond, retries, self.deadline(), body)
+            .await
     }
 
     /// [`Self::write_once`] for a claim of the next ready task, which retries a conflict up to
@@ -1670,7 +1823,8 @@ impl SurrealStore {
         Fut: Future<Output = Step<T>>,
     {
         let retries = self.shared.options.retry.next_ready_retries;
-        self.write_once_retrying(ctx, respond, retries, body).await
+        self.write_once_retrying(ctx, respond, retries, self.deadline(), body)
+            .await
     }
 
     /// [`Self::write_once`], retrying a conflict up to `retries` times.
@@ -1679,13 +1833,13 @@ impl SurrealStore {
         ctx: &WriteContext,
         respond: Respond<'_, T>,
         retries: u32,
+        deadline: Deadline,
         mut body: F,
     ) -> StoreResult<Written<T>>
     where
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        let deadline = self.deadline();
         let mut retries = Retries::up_to(self.shared.options.retry, retries);
         loop {
             let session = self.session(deadline).await?;
@@ -1741,6 +1895,10 @@ fn observe_write_attempt<T>(result: &Result<T, Fail>, retries: &Retries) {
 // ---------------------------------------------------------------------------------------------
 
 impl Store for SurrealStore {
+    fn transaction_timeout(&self) -> Duration {
+        Self::transaction_timeout(self)
+    }
+
     async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {
         crate::telemetry::observe("live_schema_drift", self.schema_drift())
             .await
@@ -1754,7 +1912,23 @@ impl Store for SurrealStore {
     }
 
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
-        crate::telemetry::observe("ready", read::ready(self, query, now)).await
+        crate::telemetry::observe("ready", read::ready(self, query, now, None)).await
+    }
+
+    async fn ready_within(
+        &self,
+        query: &ReadyQuery,
+        now: Timestamp,
+        bytes: NonZeroU64,
+    ) -> StoreResult<Vec<Task>> {
+        crate::telemetry::observe("ready", read::ready(self, query, now, Some(bytes))).await
+    }
+
+    async fn ready_revisions(
+        &self,
+        now: Timestamp,
+    ) -> StoreResult<Vec<(TaskId, muster_core::Revision)>> {
+        crate::telemetry::observe("ready_revisions", read::ready_revisions(self, now)).await
     }
 
     async fn task(&self, id: &TaskId) -> StoreResult<Task> {
@@ -1763,6 +1937,35 @@ impl Store for SurrealStore {
 
     async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         crate::telemetry::observe("tasks", read::tasks(self, filter)).await
+    }
+
+    async fn task_page(&self, filter: &TaskFilter, bytes: NonZeroU64) -> StoreResult<TaskPage> {
+        crate::telemetry::observe("tasks", read::task_page(self, filter, bytes)).await
+    }
+
+    async fn text_lens(&self, ids: &[TaskId]) -> StoreResult<Vec<u64>> {
+        crate::telemetry::observe("text_lens", read::text_lens(self, ids)).await
+    }
+
+    async fn task_texts(&self, ids: &[TaskId]) -> StoreResult<Vec<muster_core::TaskText>> {
+        crate::telemetry::observe("task_texts", crate::index_text::task_texts(self, ids)).await
+    }
+
+    async fn index_texts(
+        &self,
+        project: &ProjectKey,
+        after: Option<muster_core::TaskNumber>,
+        bytes: NonZeroU64,
+    ) -> StoreResult<Vec<muster_core::TaskText>> {
+        crate::telemetry::observe(
+            "index_texts",
+            crate::index_text::index_texts(self, project, after, bytes),
+        )
+        .await
+    }
+
+    async fn feed_start(&self) -> StoreResult<Option<Versionstamp>> {
+        crate::telemetry::observe("feed_start", feed::feed_start(self)).await
     }
 
     async fn search(
@@ -1778,6 +1981,10 @@ impl Store for SurrealStore {
         crate::telemetry::observe("links", read::links(self, id, depth)).await
     }
 
+    async fn graph(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<crate::DependencyGraph> {
+        crate::telemetry::observe("graph", read::graph(self, id, depth)).await
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         crate::telemetry::observe("notes", read::notes(self, id)).await
     }
@@ -1786,12 +1993,21 @@ impl Store for SurrealStore {
         crate::telemetry::observe("events", read::events(self, id)).await
     }
 
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
-        crate::telemetry::observe("show", read::show(self, id)).await
+    async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
+        crate::telemetry::observe("show", read::show(self, id, request)).await
     }
 
-    async fn export(&self) -> StoreResult<ExportSnapshot> {
-        export::export(self).await
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+        export::export(self, page, bytes)
+    }
+
+    async fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &crate::ImportFile,
+        respond: Respond<'_, crate::Imported>,
+    ) -> StoreResult<Written<crate::Imported>> {
+        self.import_within(ctx, file, respond, IMPORT_TIMEOUT).await
     }
 
     async fn archivable_events(
@@ -1968,7 +2184,21 @@ impl Store for SurrealStore {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
-        crate::telemetry::observe("changes_since", feed::changes_since(self, since, limit)).await
+        let paging = FeedPaging::new();
+        self.changes_since_paged(since, limit, &paging).await
+    }
+
+    async fn changes_since_paged(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+        paging: &FeedPaging,
+    ) -> StoreResult<Vec<ChangeSet>> {
+        crate::telemetry::observe(
+            "changes_since",
+            feed::changes_since(self, since, limit, paging),
+        )
+        .await
     }
 
     async fn deferrals_ended(
@@ -2124,13 +2354,21 @@ impl Store for SurrealStore {
         crate::telemetry::observe("purge_notices", notice::purge_notices(self, before)).await
     }
 
+    async fn owing_recipients(&self) -> StoreResult<Vec<crate::Owing>> {
+        crate::telemetry::observe("owing_recipients", notice::owing_recipients(self)).await
+    }
+
     async fn pending_pushes(
         &self,
-        after: Option<(muster_core::AgentId, muster_core::NoticeNumber)>,
+        agent: &muster_core::AgentId,
+        after: muster_core::NoticeNumber,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<crate::PendingPush>> {
-        crate::telemetry::observe("pending_pushes", notice::pending_pushes(self, after, limit))
-            .await
+        crate::telemetry::observe(
+            "pending_pushes",
+            notice::pending_pushes(self, agent, after, limit),
+        )
+        .await
     }
 
     async fn settle_pushes(
@@ -2711,6 +2949,21 @@ pub(crate) mod tests {
         assert_eq!(all.renew_after(), Duration::ZERO);
     }
 
+    /// An export begins on a session with the renewal margin left, less what passed between
+    /// its sign-in and the store starting to count, and less the `begin`. At its longest, on
+    /// the session [`SurrealStore::open`] makes, that is the connect, the schema version's
+    /// read, the clock's read and then the `begin`, each within the call deadline: the bound
+    /// leaves room for all four, so the token outlives the snapshot (GitHub #421).
+    #[test]
+    fn an_export_ends_before_its_token_does() {
+        let margin = SessionPolicy::default().renew_before;
+        assert_eq!(margin, Duration::from_mins(5));
+        assert!(
+            EXPORT_TIMEOUT + 4 * TRANSACTION_TIMEOUT < margin,
+            "{EXPORT_TIMEOUT:?} against {margin:?}"
+        );
+    }
+
     #[test]
     fn a_password_is_never_printed() {
         let p = Password::new("hunter2-secret");
@@ -2869,7 +3122,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:9 SET name = '0009_future', applied_at = time::now()",
+                "CREATE schema_migration:12 SET name = '0012_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2880,14 +3133,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(9),
-                        binary: crate::SchemaVersion(8),
+                        database: crate::SchemaVersion(12),
+                        binary: crate::SchemaVersion(11),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:9; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:12; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -2937,7 +3190,7 @@ pub(crate) mod tests {
                 ))
                 .await
                 .unwrap();
-            let rows: Vec<StampRow> = res.take(0).unwrap();
+            let rows: Vec<ChangeRow> = res.take(0).unwrap();
             let all = rows.len();
             assert_eq!(all, 1000, "more change sets than one page holds");
             let found = newest_stamp_at_or_after(
@@ -2976,7 +3229,9 @@ pub(crate) mod tests {
             let store = mem_store().await;
             let before = Timestamp::now();
             tokio::time::sleep(Duration::from_millis(5)).await;
-            // 2,100 commits: three pages of 1,000 in `event`, and `task` has none.
+            // 2,100 commits in `event`, and `task` has none. The pages grow twofold from one
+            // change set to 512, 1,023 in ten pages, and the rest ask for 1,000 each, these
+            // being small: twelve pages.
             let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
                           verb = 'expired', at = time::now();";
             let raw = raw(&store);
@@ -2989,14 +3244,14 @@ pub(crate) mod tests {
                 page: STAMP_PAGE,
                 max_pages,
             };
-            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(3))
+            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(12))
                 .await
                 .unwrap();
-            assert!(all.complete, "three pages reach the end");
-            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(2))
+            assert!(all.complete, "twelve pages reach the end");
+            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(11))
                 .await
                 .unwrap();
-            assert!(!capped.complete, "two pages stop short");
+            assert!(!capped.complete, "eleven pages stop short");
             let (all, capped) = (all.stamp.unwrap(), capped.stamp.unwrap());
             assert!(capped < all, "{capped:?} is short of {all:?}");
             // Either way the verdict is behind, and the capped lag is the shorter.
@@ -3019,6 +3274,39 @@ pub(crate) mod tests {
                     pages: 2
                 }
             );
+        });
+    }
+
+    /// The guard's pages are as long as fit the feed's budget, an eighth of
+    /// [`ConnectOptions::max_reply`], at the size of the largest change set the last page
+    /// held: `SHOW CHANGES` returns change sets whole, and a page of 1,000 commits of large
+    /// tasks was a reply past the SDK's limit, which failed `open` (GitHub #459). Twelve
+    /// commits of 20 KB each, with a budget of 64 KiB, take several pages of `event`.
+    #[test]
+    fn the_clock_guard_pages_by_the_size_of_the_change_sets() {
+        run(|| async {
+            let mut options = mem_options();
+            options.max_reply = 512 << 10;
+            let store = migrated(options).await;
+            let before = Timestamp::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
+                          verb = 'expired', at = time::now(), \
+                          after = { text: string::repeat('m', 20000) };";
+            let raw = raw(&store);
+            raw.run_text(&create.repeat(12)).await.unwrap();
+            let found = newest_stamp_at_or_after(
+                &raw,
+                before,
+                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                CLOCK_PAGING,
+            )
+            .await
+            .unwrap();
+            assert!(found.complete && found.stamp.is_some(), "{found:?}");
+            // One page of `task`, and more than one of `event`: one change set, then as many
+            // of 20 KB as fit 64 KiB.
+            assert!(found.pages >= 5, "{found:?}");
         });
     }
 
@@ -3093,6 +3381,7 @@ pub(crate) mod tests {
                 ..mem_options()
             };
             let store = migrated(options).await;
+            assert_eq!(Store::transaction_timeout(&store), deadline);
             set_counter(&store, 0).await;
             let attempts = AtomicU32::new(0);
             let attempts = &attempts;
@@ -3377,7 +3666,10 @@ pub(crate) mod tests {
                     "0005_agents",
                     "0006_agy",
                     "0007_machines",
-                    "0008_task_status_order"
+                    "0008_task_status_order",
+                    "0009_stopwords",
+                    "0010_search_long_text",
+                    "0011_background_change"
                 ]
             );
             let denied = conn
@@ -3554,6 +3846,126 @@ pub(crate) mod tests {
             assert_eq!(store.clock().generation, 2);
             assert_eq!(attempts.load(Ordering::SeqCst), 2, "no attempt failed");
             assert_eq!(counter_c(&store).await, 2);
+        });
+    }
+
+    /// Either clock makes a session due: the wall clock after a sleep, the monotonic one
+    /// after the wall clock was set back.
+    #[test]
+    fn a_session_is_due_on_whichever_clock_gets_there_first() {
+        let hour = Duration::from_hours(1);
+        let ahead = RenewAt::starting_now(hour);
+        assert!(!ahead.is_due());
+        let slept = RenewAt {
+            wall: SystemTime::now() - Duration::from_secs(1),
+            ..ahead
+        };
+        assert!(slept.is_due());
+        let set_back = RenewAt {
+            monotonic: Instant::now(),
+            ..ahead
+        };
+        assert!(set_back.is_due());
+        assert!(RenewAt::starting_now(Duration::ZERO).is_due());
+    }
+
+    /// [`run`] on one thread, the only runtime whose clock [`suspend`] can stop.
+    fn run_on_one_thread<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()>,
+    {
+        std::thread::Builder::new()
+            .stack_size(crate::test_runtime::STACK)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a test runtime")
+                    .block_on(f());
+            })
+            .expect("a test thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// The machine sleeps for `slept`: wall time passes, and the monotonic clock, which
+    /// tokio's paused one stands for, doesn't move. Nothing is awaited while it is paused,
+    /// or tokio would move it on by itself.
+    fn suspend(slept: Duration) {
+        tokio::time::pause();
+        std::thread::sleep(slept);
+        tokio::time::resume();
+    }
+
+    /// A sleep longer than the token's life, which the monotonic clock doesn't count: the
+    /// first write after the wake already runs on a new session, with no attempt on the dead
+    /// token. Timed on the monotonic clock alone, it was refused once and retried.
+    #[test]
+    fn a_write_after_a_sleep_never_meets_an_expired_token() {
+        use crate::telemetry::{StoreEvent, with_observer};
+        run_on_one_thread(|| async {
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(4),
+                renew_before: Duration::from_secs(1),
+            };
+            let Some((_server, store)) = server_store("4s", policy).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            suspend(Duration::from_secs(6));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = Arc::clone(&seen);
+            let observer = Arc::new(move |event| {
+                if let StoreEvent::WriteAttempt { conflicted, first } = event {
+                    events.lock().unwrap().push((first, conflicted));
+                }
+            });
+            let attempts = AtomicU32::new(0);
+            with_observer(observer, increment(&store, &attempts, |_| false))
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 2);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(true, false)],
+                "no attempt on the expired token"
+            );
+            // The new session is due from its own sign-in: one replacement per wake.
+            increment(&store, &attempts, |_| false).await.unwrap();
+            assert_eq!(store.generation(), 2, "replaced again at once");
+        });
+    }
+
+    /// The export's case: a sleep leaves the token less time than the read will take, though
+    /// by the monotonic clock the session is new. A long read is never retried once it has
+    /// begun, so it must begin on a new session, whose token outlives it.
+    #[test]
+    fn a_long_read_after_a_sleep_keeps_a_live_token() {
+        run_on_one_thread(|| async {
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(10),
+                renew_before: Duration::from_secs(6),
+            };
+            let Some((_server, store)) = server_store("10s", policy).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            suspend(Duration::from_secs(5));
+            // The old token has under 5 s left, and the read takes 6.
+            store
+                .read_snapshot(Duration::from_secs(20), |tx, bound| async move {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let result = tx
+                        .within(bound, async {
+                            tx.run(Stmt::new("SELECT * FROM counter:c")).await.map(drop)
+                        })
+                        .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 2);
         });
     }
 

@@ -215,6 +215,20 @@ impl Rig {
         self.finish(command, "", &[])
     }
 
+    /// Runs `muster args` with `fd3` on descriptor 3, as a caller hands the claim token
+    /// to `--token-fd 3`: the binary's standard input is empty.
+    pub(crate) fn run_with_fd3(&self, args: &[&str], fd3: &str) -> Run {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "exec \"$0\" \"$@\" 3<&0 0</dev/null",
+                env!("CARGO_BIN_EXE_muster"),
+            ])
+            .args(args);
+        self.finish(command, fd3, &[])
+    }
+
     fn finish(&self, mut command: Command, stdin: &str, env: &[(&str, &str)]) -> Run {
         self.advance(SignedDuration::from_millis(10));
         command
@@ -363,6 +377,113 @@ impl Stub {
     pub(crate) fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
+}
+
+/// A proxy in front of a rig's server that answers busy (503, exit 5, `Retry-After: 1`) to
+/// the requests whose first line contains a text, as `musterd` does to a read that waited too
+/// long for a turn, and forwards every other request. Each connection carries one request:
+/// the proxy asks the server to close it, and closes its own side after the answer.
+pub(crate) struct Busy {
+    /// Its address, `http://127.0.0.1:PORT`.
+    pub(crate) url: String,
+    left: Arc<AtomicUsize>,
+    answered: Arc<AtomicUsize>,
+}
+
+impl Busy {
+    /// Answers busy to the next `times` requests whose first line contains `matching`, and
+    /// forwards everything else to `upstream`, `http://HOST:PORT`.
+    pub(crate) fn before(upstream: &str, matching: &'static str, times: usize) -> Self {
+        let upstream = upstream.trim_start_matches("http://").to_owned();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let left = Arc::new(AtomicUsize::new(times));
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (counted, shared) = (Arc::clone(&answered), Arc::clone(&left));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (upstream, counted, left) =
+                    (upstream.clone(), Arc::clone(&counted), Arc::clone(&shared));
+                std::thread::spawn(move || {
+                    let _ = relay(&stream, &upstream, matching, &left, &counted);
+                });
+            }
+        });
+        Self {
+            url,
+            left,
+            answered,
+        }
+    }
+
+    /// How many requests it has answered busy.
+    pub(crate) fn answered(&self) -> usize {
+        self.answered.load(Ordering::SeqCst)
+    }
+
+    /// How many busy answers it has left to give.
+    pub(crate) fn left(&self) -> usize {
+        self.left.load(Ordering::SeqCst)
+    }
+}
+
+/// One request of `client`'s: answered busy, or sent to `upstream` and its answer back.
+fn relay(
+    client: &TcpStream,
+    upstream: &str,
+    matching: &str,
+    left: &AtomicUsize,
+    answered: &AtomicUsize,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(client);
+    let mut head = String::new();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line.trim_end().is_empty() {
+            break;
+        }
+        let name = line.split_once(':').map(|(k, _)| k.trim());
+        if name.is_some_and(|k| k.eq_ignore_ascii_case("content-length")) {
+            length = line.split_once(':').unwrap().1.trim().parse().unwrap_or(0);
+        }
+        if !name.is_some_and(|k| k.eq_ignore_ascii_case("connection")) {
+            head.push_str(&line);
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let first = head.lines().next().unwrap_or_default();
+    let busy = first.contains(matching)
+        && left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+    let mut client = client;
+    if busy {
+        answered.fetch_add(1, Ordering::SeqCst);
+        let problem = muster_api::Problem::new(
+            muster_core::ExitCode::Busy,
+            "too many task lists or histories at once: try again",
+        )
+        .unwrap();
+        let problem = serde_json::to_string(&problem).unwrap();
+        return write!(
+            client,
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\
+             Content-Type: application/problem+json\r\nMuster-API-Version: 1\r\n\
+             Muster-Min-CLI-Version: 0.1.0\r\nContent-Length: {}\r\n\r\n{problem}",
+            problem.len()
+        );
+    }
+    let mut server = TcpStream::connect(upstream)?;
+    head.push_str("Connection: close\r\n\r\n");
+    server.write_all(head.as_bytes())?;
+    server.write_all(&body)?;
+    std::io::copy(&mut server, &mut client)?;
+    Ok(())
 }
 
 fn read_request(stream: &TcpStream) -> std::io::Result<()> {

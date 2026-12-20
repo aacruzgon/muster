@@ -47,6 +47,7 @@ use crate::error::ApiError;
 mod agents;
 mod claims;
 mod export;
+mod import;
 mod later;
 mod links;
 mod machines;
@@ -57,11 +58,15 @@ mod support;
 mod tasks;
 
 pub(super) use support::validate_query;
+/// The export's encoder and the import's decoder, for the round trip `verify` checks.
+#[cfg(test)]
+pub(crate) use {export::lines as export_lines, import::decode as decode_import};
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use machines::Reports;
+pub(crate) use tasks::{PageGate, SearchGate};
 
 /// The operations of `OPERATIONS` that another task serves, merged beside these routes by
 /// `lib.rs`: `GET /v1/doctor` is O2's (`doctor::router`) and `GET /v1/stream` is R4's
@@ -86,7 +91,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "listTasks" => bind(op.method, tasks::list::<S>),
         "searchTasks" => bind(op.method, tasks::search::<S>),
         "showTask" => bind(op.method, tasks::show::<S>),
-        "graphTask" => bind(op.method, later::graph),
+        "graphTask" => bind(op.method, tasks::graph::<S>),
         "createTask" => bind(op.method, tasks::create::<S>),
         "editTask" => bind(op.method, tasks::edit::<S>),
         "linkTask" => bind(op.method, links::link::<S>),
@@ -116,7 +121,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "listAgents" => bind(op.method, agents::list::<S>),
         "reportMachine" => bind(op.method, machines::report::<S>),
         "listMachines" => bind(op.method, machines::list::<S>),
-        "importTasks" => bind(op.method, later::import),
+        "importTasks" => bind(op.method, import::import::<S>),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),
         _ => bind(op.method, unrouted),

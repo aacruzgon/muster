@@ -1,0 +1,57 @@
+ muster Agent   ◆ 2 need you
+                                    1–54 of 71 · j k
+ ◑ mac:r4-notifier
+ working on mus-88 · R4: notifier, inbox and push
+ adapters
+ lease ■■■□ 11m left of 15m
+ claude · opus 5.5 · role worker · launcher rex-agent
+ · run r4-notifier · machine mac · first seen Dec 06
+ 17:42 · seen 3m ago
+
+ INTENT  from the brief
+ The notifier: change feed → inbox, once; holder
+ notices; subscriptions; push adapters (rex,
+ webhook); the inbox API; lease_expiring scan.
+
+ ITS PLAN  the agent says so
+ ✓ feed reader with overlap and delivered set
+ ✓ notice write once (notice_once), batching
+ ✓ holder notices from the claim
+ ○ push adapters: rex, webhook (HMAC)
+ ○ inbox API: GET /v1/inbox wait, read
+ ○ P0.4 load test port
+ 3 of 6 steps by its own notes
+
+ SUPERVISION  without you
+ since you touched it 2h41m · none since the claim ·
+ tolerance ~2h40m (median run without a person, 6
+ runs)
+ since the orchestrator 2h19m · mac:alancruz-ad last
+ acted at 15:23
+ you = an agent named human · orchestrator = a
+ non-holder with no launcher
+
+ TRACK RECORD  claude · opus 5.5 · worker · 30 days
+ 14 tasks held
+ 6 closed done
+ 0 released · 7 not read
+ 4/5 closes audited
+ 1 missed audit · fail
+ 2 lease expiries · 7 not read
+ 2h00m median claim · 7 not read
+ 0 taken back · 7 not read
+ audits are linked audit tasks; a missed audit counts
+ as a fail · 1 from before audit tasks began: no
+ audit recorded, not counted · 7 of 14 read in full
+
+ NOTES  newest first
+ 17:39 progress Plan:
+ 16:30 finding Stamps can arrive 0.6 s late (P0.4
+ agrees).
+ 15:23 progress Yes: 5 s per recipient.
+ 15:22 question Batch window 5 s per recipient?
+ 15:02 progress Read ADR 0004 and 0006; starting the
+ reader.
+
+ HEARTBEAT  turns and tokens: not recorded
+  esc      j k      o      q   @agent/mac:r4-notifier

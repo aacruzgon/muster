@@ -20,7 +20,7 @@ use tokio::time::{error::Elapsed, timeout};
 
 use crate::AppState;
 use crate::config::{Config, HealthConfig};
-use crate::metrics::{Counter, Hour, Timing};
+use crate::metrics::{Counter, Hour, RexFailures, Timing};
 
 pub(crate) mod host;
 mod receipt;
@@ -35,6 +35,8 @@ const CURSOR_FAIL_AGE: Duration = Duration::from_mins(5);
 const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// The batches in the hour below which a webhook's failures aren't judged.
 const MIN_BATCHES: u64 = 10;
+const MIN_REX_FAILURES: u64 = 5;
+const MIN_REX_SPAN: Duration = Duration::from_hours(1);
 /// The machines `machine_pressure` names: those with a sample in the last hour. One silent
 /// for longer has stopped reporting, or sleeps, and drops out.
 const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
@@ -53,7 +55,7 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     Json(DoctorReport {
-        checks: checks(&state, read_unread(&state)).await,
+        checks: checks(&state, read_unread(&state), Audience::Doctor).await,
     })
 }
 
@@ -75,12 +77,20 @@ pub(crate) async fn read_unread<S: Store>(state: &AppState<S>) -> Unread {
     timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
 }
 
+/// Health notices can leave the server by webhook. Keep command output in doctor.
+#[derive(Clone, Copy)]
+pub(crate) enum Audience {
+    Doctor,
+    Health,
+}
+
 /// Runs the server's checks now: those this host has, in the order they are listed.
 /// `unread` is the caller's [`read_unread`], so the health timer reads the inboxes once a
 /// pass.
 pub(crate) async fn checks<S: Store>(
     state: &AppState<S>,
     unread: impl Future<Output = Unread>,
+    audience: Audience,
 ) -> Vec<CheckResult> {
     let now = state.now();
     let store = state.store();
@@ -171,7 +181,12 @@ pub(crate) async fn checks<S: Store>(
     checks.push(deadline_check(&hour));
     checks.extend(memory_check(&memory));
     checks.extend(restart_check(&restarts, now));
-    checks.push(push_failures_check(&hour));
+    checks.push(push_failures_check(
+        &hour,
+        &mut state.metrics().rex(),
+        std::time::Instant::now(),
+        audience,
+    ));
     checks.push(health_watch_check(subscriptions, now));
     checks.push(machine_pressure_check(machines, now));
     checks
@@ -374,33 +389,41 @@ fn stale_claims_check(result: TimedRead<Option<Vec<muster_core::TaskId>>>) -> Op
 const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// `pending_pushes`: `warn` when the notifier gave a push up in the last 24 hours, after five
-/// tries or a day (docs/notices.md, "Delivery guarantees"), or when this start couldn't read
-/// the owed pushes (`unread`, the failed reads since it started), which then wait for the
-/// next start; the pushes still owed are in the detail.
+/// tries or a day (docs/notices.md, "Delivery guarantees"), or when the notifier couldn't read
+/// the owed pushes (`unread`, the failed reads since its last sweep that read them all), which
+/// then wait for the next sweep; the pushes still owed are in the detail.
 fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u64) -> CheckResult {
     let (level, detail) = match result {
-        Ok(Ok(backlog)) if unread > 0 => (
-            CheckLevel::Warn,
-            format!(
-                "the owed pushes couldn't be read at this start ({unread} failed reads); \
-                 {} owed wait for the next start; {} given up in the last 24 h",
-                pushes(backlog.pending),
-                pushes(backlog.gave_up)
-            ),
-        ),
-        Ok(Ok(backlog)) if backlog.gave_up == 0 => (
+        Ok(Ok(mut backlog)) if unread > 0 => {
+            let reads = if unread == 1 { "read" } else { "reads" };
+            let wait = if backlog.pending == 1 {
+                "waits"
+            } else {
+                "wait"
+            };
+            (
+                CheckLevel::Warn,
+                format!(
+                    "the owed pushes couldn't be read ({unread} failed {reads}); \
+                     {} owed {wait} for the next sweep; {}",
+                    pushes(backlog.pending),
+                    given_up_detail(&mut backlog)
+                ),
+            )
+        }
+        Ok(Ok(backlog)) if backlog.gave_up.is_empty() => (
             CheckLevel::Ok,
             format!(
                 "{} owed; none given up in the last 24 h",
                 pushes(backlog.pending)
             ),
         ),
-        Ok(Ok(backlog)) => (
+        Ok(Ok(mut backlog)) => (
             CheckLevel::Warn,
             format!(
-                "{} given up in the last 24 h, after 5 tries or a day; their notices are in \
-                 the inbox; {} owed",
-                pushes(backlog.gave_up),
+                "{}. By default the notifier gives up after 5 tries or a day. \
+                 Notices stay in the inbox. {} owed",
+                given_up_detail(&mut backlog),
                 pushes(backlog.pending)
             ),
         ),
@@ -411,6 +434,32 @@ fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u6
         Err(_) => (CheckLevel::Fail, no_answer("read the owed pushes")),
     };
     check(DoctorCheck::PendingPushes, level, detail)
+}
+
+fn given_up_detail(backlog: &mut muster_store::PushBacklog) -> String {
+    let total = pushes(backlog.gave_up_count());
+    let Some(latest) = backlog.gave_up.iter().map(|group| group.latest).max() else {
+        return format!("{total} given up in the last 24 h");
+    };
+    backlog
+        .gave_up
+        .sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.agent.cmp(&b.agent)));
+    let (shown, rest) = backlog.gave_up.split_at(backlog.gave_up.len().min(3));
+    let mut recipients = shown
+        .iter()
+        .map(|group| format!("{} ({})", group.agent, group.count))
+        .collect::<Vec<_>>();
+    if !rest.is_empty() {
+        let n = rest.len();
+        let noun = if n == 1 { "recipient" } else { "recipients" };
+        let missed = pushes(rest.iter().map(|group| group.count).sum());
+        recipients.push(format!("and {n} more {noun} ({missed})"));
+    }
+    format!(
+        "{total} given up in the last 24 h, the latest at {} UTC; most for {}",
+        latest.strftime("%Y-%m-%d %H:%M"),
+        recipients.join(", ")
+    )
 }
 
 fn pushes(n: u64) -> String {
@@ -619,10 +668,52 @@ fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
     Some(check(DoctorCheck::UnreadInboxes, level, detail))
 }
 
-/// `push_failures`: `warn` when over 10% of a webhook's batches in the hour were `failed`,
-/// `timeout` or `paused`, with at least 10 batches. `rex` isn't judged: a push to a sleeping
-/// Mac fails by design.
-fn push_failures_check(hour: &Hour) -> CheckResult {
+/// One level for both adapters so the health timer observes the check once per pass.
+fn push_failures_check(
+    hour: &Hour,
+    rex: &mut RexFailures,
+    now: std::time::Instant,
+    audience: Audience,
+) -> CheckResult {
+    let mut failing = Vec::new();
+    if let Some(webhooks) = failing_webhooks(hour) {
+        failing.push(format!("{webhooks} ({})", hour.coverage()));
+    }
+    for (machine, streak) in rex.active(now) {
+        if streak.attempts < MIN_REX_FAILURES || streak.span() < MIN_REX_SPAN {
+            continue;
+        }
+        let why = match audience {
+            Audience::Doctor => format!("latest failure: {}", streak.reason),
+            Audience::Health => "run muster doctor for the latest reason".to_owned(),
+        };
+        failing.push(format!(
+            "rex to {machine}: all {} batches failed over {} min, {why}",
+            streak.attempts,
+            streak.span().as_secs() / 60,
+        ));
+    }
+    if failing.is_empty() {
+        check(
+            DoctorCheck::PushFailures,
+            CheckLevel::Ok,
+            format!(
+                "no webhook with 10 or more batches missed over 10% of them ({}); \
+                 no sustained rex failures",
+                hour.coverage()
+            ),
+        )
+    } else {
+        check(
+            DoctorCheck::PushFailures,
+            CheckLevel::Warn,
+            failing.join("; "),
+        )
+    }
+}
+
+/// Webhooks with at least 10 batches and over 10% failed, timed out or paused.
+fn failing_webhooks(hour: &Hour) -> Option<String> {
     // Each webhook's batches that didn't arrive, of all its batches.
     let mut webhooks: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for (key, count) in &hour.counts.counters {
@@ -647,19 +738,7 @@ fn push_failures_check(hour: &Hour) -> CheckResult {
             format!("{target}: {missed} of {all} batches failed, timed out or were paused")
         })
         .collect();
-    let (level, detail) = if failing.is_empty() {
-        (
-            CheckLevel::Ok,
-            "no webhook with 10 or more batches missed over 10% of them".to_owned(),
-        )
-    } else {
-        (CheckLevel::Warn, failing.join("; "))
-    };
-    check(
-        DoctorCheck::PushFailures,
-        level,
-        format!("{detail} ({})", hour.coverage()),
-    )
+    (!failing.is_empty()).then(|| failing.join("; "))
 }
 
 /// `health_watch`: `warn` when no live subscription names `health`, so a change of level

@@ -216,8 +216,15 @@ fn header<'a>(got: &'a Got, name: &str) -> Option<&'a str> {
 
 async fn push_one(p: &Pusher, metrics: &Metrics, hook: &str, items: &[Outgoing]) -> Outcome {
     let target = PushTarget::Webhook(name(hook));
-    p.push(metrics, &agent("mac:w-build-3"), &target, items, noon())
-        .await
+    p.push(
+        metrics,
+        &agent("mac:w-build-3"),
+        &target,
+        items,
+        noon(),
+        Attempt::First,
+    )
+    .await
 }
 
 // ---- Formats ------------------------------------------------------------------------
@@ -675,8 +682,15 @@ async fn recipients_sharing_a_slack_name_send_in_parallel() {
         let (p, metrics) = (Arc::clone(&p), Arc::clone(&metrics));
         pushes.spawn(async move {
             let target = PushTarget::Webhook(name("team"));
-            p.push(&metrics, &agent(who), &target, &[lease(1)], noon())
-                .await
+            p.push(
+                &metrics,
+                &agent(who),
+                &target,
+                &[lease(1)],
+                noon(),
+                Attempt::First,
+            )
+            .await
         });
     }
     while let Some(outcome) = pushes.join_next().await {
@@ -849,6 +863,7 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
             &PushTarget::Rex,
             &items,
             noon(),
+            Attempt::First,
         )
         .await;
     assert_eq!(outcome, Outcome::Ok);
@@ -863,8 +878,15 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
     muster_testkit::script::write_executable(&failing, "#!/bin/sh\nexit 3\n");
     let p = Pusher::new(BTreeMap::new(), failing.into_os_string(), PUSH_TIMEOUT).unwrap();
     assert_eq!(
-        p.push(&metrics, &agent("mac:x"), &PushTarget::Rex, &items, noon())
-            .await,
+        p.push(
+            &metrics,
+            &agent("mac:x"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            Attempt::First
+        )
+        .await,
         Outcome::Failed
     );
     let p = Pusher::new(
@@ -874,8 +896,15 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
     )
     .unwrap();
     assert_eq!(
-        p.push(&metrics, &agent("mac:x"), &PushTarget::Rex, &items, noon())
-            .await,
+        p.push(
+            &metrics,
+            &agent("mac:x"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            Attempt::First
+        )
+        .await,
         Outcome::Failed
     );
     assert_eq!(metrics.count(Counter::Push("rex", "failed")), 2);
@@ -908,6 +937,7 @@ async fn a_hanging_rex_agent_times_out() {
             &PushTarget::Rex,
             &[lease(1843)],
             noon(),
+            Attempt::First,
         )
         .await;
     assert_eq!(outcome, Outcome::Timeout);
@@ -930,4 +960,239 @@ async fn a_hanging_rex_agent_times_out() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(gone, "the hanging rex-agent was killed");
+}
+
+/// A `rex-agent` stand-in in `dir` that runs `body`.
+fn stand_in(dir: &std::path::Path, file: &str, body: &str) -> Pusher {
+    let program = dir.join(file);
+    muster_testkit::script::write_executable(&program, &format!("#!/bin/sh\n{body}\n"));
+    Pusher::new(BTreeMap::new(), program.into_os_string(), PUSH_TIMEOUT).unwrap()
+}
+
+#[tokio::test]
+async fn rex_failures_follow_the_machine_across_recipients() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = stand_in(
+        dir.path(),
+        "failed",
+        "echo warning >&2\necho refused >&2\nexit 1",
+    );
+    let ok = stand_in(dir.path(), "ok", "exit 0");
+    let metrics = Metrics::new();
+    let items = [lease(1843)];
+    for who in ["mac:w1", "mac:w2", "debian:w1"] {
+        assert_eq!(
+            failed
+                .push(
+                    &metrics,
+                    &agent(who),
+                    &PushTarget::Rex,
+                    &items,
+                    noon(),
+                    Attempt::First
+                )
+                .await,
+            Outcome::Failed
+        );
+    }
+    let streaks = || {
+        metrics
+            .rex()
+            .active(std::time::Instant::now())
+            .map(|(m, s)| (m.to_string(), s.attempts, s.reason.clone()))
+            .collect::<Vec<_>>()
+    };
+    let pc = ("debian".to_owned(), 1, "refused".to_owned());
+    assert_eq!(
+        streaks(),
+        [pc.clone(), ("mac".to_owned(), 2, "refused".to_owned())]
+    );
+    assert_eq!(
+        ok.push(
+            &metrics,
+            &agent("mac:w3"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            Attempt::First
+        )
+        .await,
+        Outcome::Ok
+    );
+    assert_eq!(streaks(), [pc]);
+}
+
+/// A retry that fails again (#314) adds nothing to its machine's run of failures, which the
+/// batch's first failure already counted, so a sleeping Mac's retries at 1 and 15 minutes
+/// don't bridge the hour between its sparse pushes; a retry that goes ends the run.
+#[tokio::test]
+async fn a_repeat_that_fails_is_not_counted_again_and_one_that_goes_clears() {
+    async fn push(p: &Pusher, metrics: &Metrics, attempt: Attempt) -> Outcome {
+        let items = [lease(1843)];
+        p.push(
+            metrics,
+            &agent("mac:w1"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            attempt,
+        )
+        .await
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let failed = stand_in(dir.path(), "failed", "echo asleep >&2\nexit 1");
+    let ok = stand_in(dir.path(), "ok", "exit 0");
+    let metrics = Metrics::new();
+    let attempts = || {
+        metrics
+            .rex()
+            .active(std::time::Instant::now())
+            .map(|(m, s)| (m.to_string(), s.attempts))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        push(&failed, &metrics, Attempt::First).await,
+        Outcome::Failed
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            push(&failed, &metrics, Attempt::Repeat).await,
+            Outcome::Failed
+        );
+    }
+    assert_eq!(attempts(), [("mac".to_owned(), 1)]);
+    assert_eq!(metrics.count(Counter::Push("rex", "failed")), 4);
+    assert_eq!(
+        push(&failed, &metrics, Attempt::First).await,
+        Outcome::Failed
+    );
+    assert_eq!(attempts(), [("mac".to_owned(), 2)]);
+    assert_eq!(push(&ok, &metrics, Attempt::Repeat).await, Outcome::Ok);
+    assert_eq!(attempts(), []);
+}
+
+/// A failed `rex` push says why: the last line `rex-agent` wrote to standard error, made one
+/// line and cut short; how it exited when it wrote nothing; that it couldn't run (#354, where
+/// SSH's refusal was nowhere in the log).
+#[tokio::test]
+async fn a_failed_rex_push_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = [lease(1843)];
+    let ssh = stand_in(
+        dir.path(),
+        "ssh",
+        "echo 'Warning: first' >&2\n\
+         printf 'rex-agent: can\\047t reach w1 on mac: Bad owner or permissions on \
+         /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf\\n\\n  \\n' >&2\nexit 1",
+    );
+    assert_eq!(
+        ssh.rex(&agent("mac:w1"), &items).await,
+        (
+            Outcome::Failed,
+            Some(
+                "rex-agent: can't reach w1 on mac: Bad owner or permissions on \
+                 /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf"
+                    .to_owned()
+            )
+        )
+    );
+    let silent = stand_in(dir.path(), "silent", "exit 3");
+    assert_eq!(
+        silent.rex(&agent("mac:w1"), &items).await,
+        (
+            Outcome::Failed,
+            Some("rex-agent exited with exit status: 3".to_owned())
+        )
+    );
+    let long = stand_in(
+        dir.path(),
+        "long",
+        "head -c 9000 /dev/zero | tr '\\0' x >&2\nexit 1",
+    );
+    let (outcome, reason) = long.rex(&agent("mac:w1"), &items).await;
+    assert_eq!(outcome, Outcome::Failed);
+    let reason = reason.unwrap();
+    assert_eq!(reason.chars().count(), REASON_MOST);
+    assert!(reason.ends_with("x…"), "{reason}");
+    let missing = Pusher::new(
+        BTreeMap::new(),
+        dir.path().join("nope").into_os_string(),
+        PUSH_TIMEOUT,
+    )
+    .unwrap();
+    let (outcome, reason) = missing.rex(&agent("mac:w1"), &items).await;
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(
+        reason.unwrap().starts_with("can't run rex-agent: "),
+        "names the spawn's error"
+    );
+}
+
+/// Standard error that something `rex-agent` started keeps open holds back neither a push
+/// that worked nor, past [`STDERR_GRACE`], one that failed, which takes what was read by
+/// then, including what was written after the exit within the grace; and a `rex-agent` that writes more than a pipe holds before it exits isn't held up.
+#[tokio::test]
+async fn rex_agents_standard_error_holds_no_push_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = [lease(1843)];
+    // The pipe stays open for 8 s, far past the grace, so a wait for its end shows.
+    let ok = stand_in(dir.path(), "ok", "sleep 8 &\nexit 0");
+    let started = std::time::Instant::now();
+    assert_eq!(ok.rex(&agent("mac:w1"), &items).await, (Outcome::Ok, None));
+    let took = started.elapsed();
+    assert!(took < STDERR_GRACE, "a push that worked waited {took:?}");
+    let failed = stand_in(
+        dir.path(),
+        "failed",
+        "echo 'gone away' >&2\nsleep 8 &\nexit 1",
+    );
+    let started = std::time::Instant::now();
+    // What was read by the end of the grace is the reason.
+    assert_eq!(
+        failed.rex(&agent("mac:w1"), &items).await,
+        (Outcome::Failed, Some("gone away".to_owned()))
+    );
+    let took = started.elapsed();
+    assert!(
+        took < STDERR_GRACE + Duration::from_secs(3),
+        "a failed push waited {took:?}"
+    );
+    // What is written just after the exit, within the grace, is read.
+    let late = stand_in(
+        dir.path(),
+        "late",
+        "(sleep 0.3; echo 'said late' >&2) &\nexit 1",
+    );
+    assert_eq!(
+        late.rex(&agent("mac:w1"), &items).await,
+        (Outcome::Failed, Some("said late".to_owned()))
+    );
+    let loud = stand_in(
+        dir.path(),
+        "loud",
+        "head -c 200000 /dev/zero | tr '\\0' y >&2\necho >&2\necho 'the end' >&2\nexit 2",
+    );
+    assert_eq!(
+        loud.rex(&agent("mac:w1"), &items).await,
+        (Outcome::Failed, Some("the end".to_owned()))
+    );
+}
+
+/// The last line with text, cleaned; the exit when there is none.
+#[test]
+fn rex_failure_takes_the_last_line_with_text() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let status = std::process::ExitStatus::from_raw(1 << 8);
+    assert_eq!(
+        rex_failure(status, b"one\ntwo\tthree\x07 \n \n"),
+        "two three"
+    );
+    assert_eq!(
+        rex_failure(status, b""),
+        "rex-agent exited with exit status: 1"
+    );
+    assert_eq!(
+        rex_failure(status, b"\xff\xfe bad\n"),
+        "\u{fffd}\u{fffd} bad"
+    );
 }

@@ -13,6 +13,18 @@
 //! different stamps, only what lies at or below the end of every full page is complete, so the
 //! read goes on from there until it has the commits asked for or both feeds end.
 //!
+//! **A page's size** ([`FeedPaging`]). `SHOW CHANGES` takes a `LIMIT` of change sets and
+//! nothing else: no projection, and 4.0.1 parses it in no subquery. A change set of `task`'s
+//! feed holds every task its commit wrote, whole, so a page of 102 commits of tasks with 1 MiB
+//! bodies was a reply over 100 MiB, past the SDK's 64 MiB limit on one WebSocket message, and
+//! the SDK answers that by resetting the connection and failing every call in flight on it
+//! (GitHub #459). So each page asks for as many change sets as fit a byte budget at the size
+//! of the largest change set the reader's last page held, and at most twice as many as that
+//! page held. A page that fails anyway leaves the read with the commits it had, and the
+//! reader's pages ask for one change set each until they are past where it failed. Each reader
+//! keeps its own sizes, so that one reading small commits never sizes another's read of large
+//! ones.
+//!
 //! **Search** (docs/data-model.md, "Search"). Each word is asked of `task_title`, `task_body`
 //! and `note_text` in a statement of its own, one per field and one request each, whose rows
 //! are compact (a task's project key, its number and the field's score). Each response is
@@ -29,6 +41,8 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use jiff::Timestamp;
@@ -53,6 +67,9 @@ use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod search_tests;
+
+#[path = "background_feed.rs"]
+mod background;
 
 /// A record this module reads that doesn't decode: a bug, reported loudly as the source of
 /// [`StoreError::Unavailable`], except in the change feed, which skips and logs it.
@@ -124,7 +141,8 @@ const BOUND: Param = Param::new("bound");
 /// `TIMEOUT` (which SurrealDB refuses at once) and never one of zero.
 const LEAST_BOUND: Duration = Duration::from_millis(1);
 
-/// The store call's deadline as a search's field statements see it.
+/// The store call's deadline as a search's field statements, and a read of the change feed,
+/// see it.
 #[derive(Debug, Clone, Copy)]
 struct CallDeadline {
     /// No later than the store's own deadline for the call.
@@ -148,6 +166,11 @@ impl CallDeadline {
         self.until
             .saturating_duration_since(Instant::now())
             .max(LEAST_BOUND)
+    }
+
+    /// Whether less than half the call's time is left.
+    fn half_gone(self) -> bool {
+        self.until.saturating_duration_since(Instant::now()) < self.after / 2
     }
 
     /// A statement the server stopped at its `TIMEOUT` ends the call as the store's own
@@ -364,17 +387,16 @@ async fn ranked(
 }
 
 /// The words to search `text` for: split at whitespace, each word's punctuation dropped, a word
-/// left with no letter or digit dropped, and a word the analyzer reads as an earlier one, such
-/// as `Relays` after `relay`, counted once. In the order of their terms, so that a query's words
-/// in any order sum their scores alike.
+/// left with no term dropped (no letter or digit, or only stopwords, such as `the`), and a word
+/// the analyzer reads as an earlier one, such as `Relays` after `relay`, counted once. In the
+/// order of their terms, so that a query's words in any order sum their scores alike.
 ///
-/// The punctuation goes as the `words` analyzer's tokenizers would split it off: `blank` and
-/// `class` make a term of each run of letters, of digits and of ASCII punctuation, and drop
-/// whitespace and every other character, so each character that is neither a letter nor a digit
-/// becomes a space. What the analyzer then reads is the word's terms without its punctuation
-/// terms, so `fail?` asks for `fail`, and `p0-2` for `p`, `0` and `2`, all in one field (the
-/// store's rule, as in the in-memory store: a punctuation term would match only text with the
-/// same punctuation in the same field).
+/// The punctuation goes as the `words` analyzer's function drops it (`0009_stopwords`): each
+/// character that is neither a letter nor a digit becomes a space, so `fail?` asks for `fail`,
+/// and `p0-2` for `p`, `0` and `2`, all in one field. A word is split here, at whitespace, before
+/// the analyzer reads it, because each word must match as a whole in one field. The analyzer
+/// gives a stopword no term ([`muster_core::STOPWORDS`]), so `restart the relay` asks for
+/// `restart` and `relay`; `SearchText` refuses text of stopwords alone, so a word is left.
 async fn words(tx: &Tx, text: &SearchText) -> Result<Vec<String>, Fail> {
     let split: Vec<String> = text
         .as_str()
@@ -442,14 +464,275 @@ const MAX_CHANGE_SETS: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 /// start of the feed don't cost a second round for a small limit.
 const DEFINITIONS: u32 = 2;
 
+/// How many change sets a reader's first page asks for, before it has seen a commit: one,
+/// since an import's commit, which can't be split, can be a change set of tens of MiB (each
+/// imported task whole in `task`'s feed, up to 30,000 events in `event`'s), and a few of them
+/// on one page would pass the SDK's limit.
+const FIRST_PAGE: u32 = 1;
+
+/// How many times as many change sets as the reader's last page held the next may ask for.
+/// A page sized at the budget for the small commits its last page held can still meet large
+/// ones, and its reply pass the limit only if they average eight times (the limit over the
+/// budget) the largest it was sized for; growing by at most two at a time, a reader that
+/// moves from small commits to large ones meets them in a page about as long as the last.
+const GROWTH: u32 = 2;
+
+/// A reader's paging of the change feed: how many change sets its next `SHOW CHANGES` asks
+/// for, and where its last read stopped.
+///
+/// A page asks for as many change sets as fit the store's budget (an eighth of the SDK's
+/// limit) at the size of the largest the reader's last page held, at most twice as
+/// many as that page held, from one to `SHOW CHANGES`' cap of 1,000; one for the reader's
+/// first page. A page can still meet a burst of commits far larger than those it was sized
+/// for and pass the limit, which resets the connection. Then:
+///
+/// - the read keeps the commits it had already read and returns them, and
+///   [`FeedPaging::cut_short`] says it stopped short, so the reader goes on from the last of
+///   them instead of reading them again;
+/// - the reader's pages ask for one change set each until it has read, from the stamp where
+///   the failed page began, as many as that page asked for, so its next read gets through
+///   the commits that failed one at a time, wherever it starts from; the page after them is
+///   sized at the largest of them.
+///
+/// So each read after a failed page makes progress, and a burst of large commits costs a
+/// reader at most one reply past the limit, unless a single change set is past it.
+///
+/// Each reader keeps its own ([`crate::Store::changes_since_paged`]): the notifier, each
+/// `GET /v1/stream`, the search index's keeper, the clock guard. Shared, a reader of small
+/// commits would make the next read of another ask for a thousand of the large ones it is
+/// about to read, and fail (GitHub #459).
+#[derive(Debug)]
+pub struct FeedPaging {
+    /// Which reader this is, for logs and tests.
+    reader: u64,
+    state: Mutex<PagingState>,
+    /// Background readers need project markers and normal events, rather than imported history.
+    background: bool,
+}
+
+/// The span of a page that failed, which the reader reads one change set a page.
+#[derive(Debug, Clone, Copy)]
+struct Careful {
+    /// The stamp where the failed page began.
+    from: u64,
+    /// How many change sets at or past `from` are still to be read: at first as many as the
+    /// failed page asked for.
+    left: u32,
+    /// The largest commit read so far at or past `from`, in bytes.
+    largest: Option<u64>,
+}
+
+/// What a [`FeedPaging`] knows of the reader's last pages.
+#[derive(Debug, Clone, Copy, Default)]
+struct PagingState {
+    /// Cached migrated-prefix end: not read yet, absent, or past its last source stamp.
+    background_start: Prefix,
+    /// The largest change set of a commit the last page that held one held, in bytes
+    /// ([`wire_size`]); `None` before the first.
+    largest: Option<u64>,
+    /// How many change sets the last page held, of the table that gave more.
+    held: u32,
+    /// After a page that failed, the change sets left to read one a page.
+    careful: Option<Careful>,
+    /// Whether the last read stopped before it had the commits asked for or the feed's end.
+    cut_short: bool,
+}
+
+/// A background reader's knowledge of the migrated prefix.
+#[derive(Debug, Clone, Copy, Default)]
+enum Prefix {
+    #[default]
+    Unread,
+    Empty,
+    End(u64),
+}
+
+impl Default for FeedPaging {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeedPaging {
+    /// Paging for a reader that has read nothing yet.
+    #[must_use]
+    pub fn new() -> Self {
+        static READERS: AtomicU64 = AtomicU64::new(1);
+        Self {
+            reader: READERS.fetch_add(1, Ordering::Relaxed),
+            state: Mutex::new(PagingState::default()),
+            background: false,
+        }
+    }
+
+    /// Paging for the notifier or search keeper: imports carry project keys and no events.
+    /// The public stream continues to use [`Self::new`], which includes imported history.
+    #[must_use]
+    pub fn background() -> Self {
+        Self {
+            background: true,
+            ..Self::new()
+        }
+    }
+
+    /// A number that tells this reader's paging from every other's in this process.
+    #[must_use]
+    pub fn reader(&self) -> u64 {
+        self.reader
+    }
+
+    /// Whether the reader's last read stopped before it had the commits it asked for or the
+    /// feed's end: a page failed, perhaps because its reply passed the limit, or the read ran
+    /// short of time, after it had read the commits it returned. The reader should go on from
+    /// the last of them as it would after a full page, not take the read for the feed's end.
+    #[must_use]
+    pub fn cut_short(&self) -> bool {
+        self.lock().cut_short
+    }
+
+    /// Whether this is a background reader's paging ([`Self::background`]): its pages hold an
+    /// import's project marker instead of its history.
+    #[must_use]
+    pub fn is_background(&self) -> bool {
+        self.background
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PagingState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The change sets the next page asks for, to come to about `budget` bytes, at most `cap`.
+    pub(crate) fn size(&self, budget: u64, cap: NonZeroU32) -> NonZeroU32 {
+        let state = *self.lock();
+        let next = match (state.careful, state.largest) {
+            (Some(_), _) => 1,
+            (None, None) => FIRST_PAGE,
+            (None, Some(largest)) => u32::try_from(budget / largest.max(1))
+                .unwrap_or(u32::MAX)
+                .clamp(1, MAX_CHANGE_SETS.get())
+                .min(state.held.max(1).saturating_mul(GROWTH)),
+        };
+        NonZeroU32::new(next).unwrap_or(NonZeroU32::MIN).min(cap)
+    }
+
+    /// A read begins.
+    pub(crate) fn begin(&self) {
+        self.lock().cut_short = false;
+    }
+
+    /// The read stopped short, after it had read the commits it returns.
+    pub(crate) fn stopped_short(&self) {
+        self.lock().cut_short = true;
+    }
+
+    /// Pages were read at once from one stamp, one of each table's feed: `pages`. Only
+    /// commits size the next: a table's definition, the first change set of its feed, is a
+    /// few bytes, and a first page that held only the two would have sized the next for a
+    /// thousand of the commits after them.
+    pub(crate) fn read_pages(&self, pages: &[&[ChangeRow]]) {
+        let commits = |past: u64| {
+            pages
+                .iter()
+                .flat_map(|page| page.iter())
+                .filter(move |row| row.versionstamp >= past && !row.only_defines())
+        };
+        let largest = |past: u64| commits(past).map(ChangeRow::size).max();
+        let held = |past: u64| {
+            pages
+                .iter()
+                .map(|page| page.iter().filter(|row| row.versionstamp >= past).count())
+                .max()
+                .unwrap_or(0)
+        };
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let past = self.lock().careful.map(|careful| careful.from);
+        self.read(
+            largest(0),
+            count(held(0)),
+            past.map(|past| (count(held(past)), largest(past))),
+        );
+    }
+
+    /// A page was read that held `held` change sets, the largest commit among them `largest`
+    /// bytes (`None`: no commit, which says nothing about sizes); `past`, while the reader
+    /// reads a failed page's span, is how many of them were at or past where it began, and
+    /// the largest of those.
+    fn read(&self, largest: Option<u64>, held: u32, past: Option<(u32, Option<u64>)>) {
+        let mut state = self.lock();
+        state.held = held;
+        let Some(mut careful) = state.careful else {
+            if largest.is_some() {
+                state.largest = largest;
+            }
+            return;
+        };
+        let (read, past_largest) = past.unwrap_or((0, None));
+        careful.left = careful.left.saturating_sub(read);
+        careful.largest = careful.largest.max(past_largest);
+        // Through the span, or at the feed's end with nothing more in it.
+        if careful.left == 0 || held == 0 {
+            state.careful = None;
+            if careful.largest.is_some() {
+                state.largest = careful.largest;
+            }
+        } else {
+            state.careful = Some(careful);
+        }
+    }
+
+    /// A page of `size` change sets from stamp `from` failed: the reader reads that many from
+    /// `from` one change set a page.
+    pub(crate) fn failed(&self, from: Versionstamp, size: NonZeroU32) {
+        let mut state = self.lock();
+        state.careful = Some(Careful {
+            from: from.get(),
+            left: size.get(),
+            largest: None,
+        });
+        state.held = 0;
+    }
+}
+
+/// About how many bytes `value` takes on the wire: its strings' and bytes' lengths, its keys',
+/// and a few bytes for anything else. Only for choosing a page's size.
+pub(crate) fn wire_size(value: &Value) -> u64 {
+    const SCALAR: u64 = 9;
+    let len = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    match value {
+        Value::String(s) => len(s.len()).saturating_add(SCALAR),
+        Value::Bytes(b) => len(b.len()).saturating_add(SCALAR),
+        Value::Array(a) => a
+            .iter()
+            .fold(SCALAR, |sum, v| sum.saturating_add(wire_size(v))),
+        Value::Set(s) => s
+            .iter()
+            .fold(SCALAR, |sum, v| sum.saturating_add(wire_size(v))),
+        Value::Object(o) => o.iter().fold(SCALAR, |sum, (k, v)| {
+            sum.saturating_add(len(k.len()))
+                .saturating_add(wire_size(v))
+        }),
+        // A record id, a range, a geometry: small next to the text a change set can carry.
+        _ => 4 * SCALAR,
+    }
+}
+
 /// One change set as `SHOW CHANGES` returns it, for one table.
 #[derive(Debug, SurrealValue)]
-struct ChangeRow {
-    versionstamp: u64,
-    changes: Vec<Value>,
+pub(crate) struct ChangeRow {
+    pub(crate) versionstamp: u64,
+    pub(crate) changes: Vec<Value>,
 }
 
 impl ChangeRow {
+    /// About how many bytes the change set took on the wire ([`wire_size`]).
+    pub(crate) fn size(&self) -> u64 {
+        self.changes
+            .iter()
+            .fold(0, |sum, v| sum.saturating_add(wire_size(v)))
+    }
+
     /// Whether the change set only defines the table, which is no commit of Muster's.
     fn only_defines(&self) -> bool {
         self.changes
@@ -558,21 +841,60 @@ async fn page(
     Ok(res.take(0)?)
 }
 
-/// The first `limit` commits at or after `since` in the `task` and `event` feeds together.
+/// The first `limit` commits at or after `since` in the `task` and `event` feeds together, each
+/// page of both as long as `paging` says for `budget` bytes.
+///
+/// A page that fails after the read has commits ends it with those commits, and
+/// [`FeedPaging::cut_short`] says so: they are whole, and a reply that passed the limit, which
+/// fails the page and resets the connection, must not cost the reader what it had already read
+/// (GitHub #459). So does a read that has used half its time, so that its deadline, which
+/// would drop them, never comes.
 async fn change_sets(
     tx: &Tx,
+    paging: &FeedPaging,
+    budget: u64,
+    deadline: CallDeadline,
     since: Versionstamp,
     limit: NonZeroU32,
 ) -> Result<Vec<ChangeSet>, Fail> {
     let limit = limit.min(MAX_CHANGE_SETS);
-    let size = limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS);
+    let cap = limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS);
     let wanted = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-    let full = usize::try_from(size.get()).unwrap_or(usize::MAX);
     let mut found = Vec::new();
     let mut from = since;
+    paging.begin();
     loop {
-        let events = page(tx, FeedTable::Event, from, size).await?;
-        let tasks = page(tx, FeedTable::Task, from, size).await?;
+        if !found.is_empty() && deadline.half_gone() {
+            paging.stopped_short();
+            return Ok(found);
+        }
+        let size = paging.size(budget, cap);
+        let full = usize::try_from(size.get()).unwrap_or(usize::MAX);
+        let read = async {
+            let events = page(tx, FeedTable::Event, from, size).await?;
+            let tasks = page(tx, FeedTable::Task, from, size).await?;
+            Ok::<_, Fail>((events, tasks))
+        };
+        let (events, tasks) = match read.await {
+            Ok(pages) => pages,
+            Err(e) => {
+                paging.failed(from, size);
+                if found.is_empty() {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    reader = paging.reader(),
+                    from = from.get(),
+                    change_sets = size.get(),
+                    kept = found.len(),
+                    error = ?e,
+                    "a page of the change feed failed; returning the commits read before it"
+                );
+                paging.stopped_short();
+                return Ok(found);
+            }
+        };
+        paging.read_pages(&[&events, &tasks]);
         // A full page says nothing past its last stamp: a commit above it may be in either
         // table's feed without being in this read. Only what is at or below the end of every
         // full page is complete.
@@ -602,6 +924,7 @@ async fn change_sets(
             found.push(ChangeSet {
                 versionstamp: Versionstamp::from_raw(stamp),
                 entries: entries(stamp, changes),
+                projects: Vec::new(),
             });
             if found.len() >= wanted {
                 return Ok(found);
@@ -614,15 +937,38 @@ async fn change_sets(
     }
 }
 
-/// [`crate::Store::changes_since`].
+/// [`crate::Store::changes_since_paged`].
 pub(crate) async fn changes_since(
     store: &SurrealStore,
     since: Versionstamp,
     limit: NonZeroU32,
+    paging: &FeedPaging,
 ) -> StoreResult<Vec<ChangeSet>> {
+    let budget = store.feed_budget();
+    let deadline = CallDeadline::starting_now(store.transaction_timeout());
     store
         .read(|tx| async move {
-            let result = change_sets(&tx, since, limit).await;
+            let result = if paging.background {
+                background::read(&tx, paging, budget, deadline, since, limit).await
+            } else {
+                change_sets(&tx, paging, budget, deadline, since, limit).await
+            };
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::feed_start`]: the first change set of `task`'s feed, its own definition
+/// included, which `change_sets` leaves out. `task` and `event` are defined together, by the
+/// first migration or by the import of a restore.
+pub(crate) async fn feed_start(store: &SurrealStore) -> StoreResult<Option<Versionstamp>> {
+    store
+        .read(|tx| async move {
+            let first = page(&tx, FeedTable::Task, Versionstamp::ZERO, NonZeroU32::MIN).await;
+            let result = first.map(|rows| {
+                rows.first()
+                    .map(|row| Versionstamp::from_raw(row.versionstamp))
+            });
             (tx, result)
         })
         .await
@@ -685,4 +1031,128 @@ pub(crate) async fn deferrals_ended(
             (tx, result)
         })
         .await
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use core::num::NonZeroU32;
+
+    use muster_core::Versionstamp;
+
+    use super::{FIRST_PAGE, FeedPaging, GROWTH, MAX_CHANGE_SETS};
+
+    fn n(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).unwrap()
+    }
+
+    /// The first page asks for one change set; each next one for as many of the last page's
+    /// largest as fit the budget, at most twice as many as the last page held, at least one
+    /// and at most `SHOW CHANGES`' cap; a page with no commit leaves the sizes as they were.
+    #[test]
+    fn pages_fit_the_budget_and_grow_at_most_twofold() {
+        let budget = 1000;
+        let paging = FeedPaging::new();
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS).get(), FIRST_PAGE);
+        assert_eq!(FIRST_PAGE, 1, "an import's commit fills a page alone");
+        assert_eq!(GROWTH, 2);
+        paging.read(Some(10), 1, None);
+        assert_eq!(
+            paging.size(budget, MAX_CHANGE_SETS),
+            n(2),
+            "twice what it held"
+        );
+        paging.read(Some(10), 2, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(4));
+        paging.read(Some(10), 60, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(100), "the budget's");
+        assert_eq!(
+            paging.size(budget, n(2)),
+            n(2),
+            "never past the cap asked for"
+        );
+        paging.read(None, 60, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(100));
+        paging.read(Some(5000), 60, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(1));
+        paging.read(Some(0), 1000, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), MAX_CHANGE_SETS);
+        paging.read(Some(u64::MAX), 1, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(1));
+        paging.read(Some(1), 0, None);
+        assert_eq!(
+            paging.size(budget, MAX_CHANGE_SETS),
+            n(2),
+            "an empty page: twice one"
+        );
+    }
+
+    /// After a page of 3 change sets from stamp 100 fails, every page asks for one until 3 at
+    /// or past 100 are read, wherever the pages start; the next is sized at the largest of
+    /// them and grows again from one.
+    #[test]
+    fn after_a_failed_page_its_span_is_read_one_change_set_a_page() {
+        let budget = 1000;
+        let paging = FeedPaging::new();
+        paging.read(Some(1), 500, None);
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), MAX_CHANGE_SETS);
+        paging.failed(Versionstamp::from_raw(100), n(3));
+        assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(1));
+        paging.read(Some(1), 1, Some((0, None)));
+        assert_eq!(
+            paging.size(budget, MAX_CHANGE_SETS),
+            n(1),
+            "before the span"
+        );
+        paging.read(Some(1), 1, Some((1, Some(1))));
+        paging.read(Some(400), 1, Some((1, Some(400))));
+        assert_eq!(
+            paging.size(budget, MAX_CHANGE_SETS),
+            n(1),
+            "one still to read"
+        );
+        paging.read(Some(1), 1, Some((1, Some(1))));
+        assert_eq!(
+            paging.size(budget, MAX_CHANGE_SETS),
+            n(2),
+            "the span's largest, 400, fits two; and twice one"
+        );
+
+        paging.failed(Versionstamp::from_raw(200), n(50));
+        paging.read(None, 0, Some((0, None)));
+        assert_eq!(
+            paging.size(budget, MAX_CHANGE_SETS),
+            n(2),
+            "the feed ended: nothing left of the span"
+        );
+    }
+
+    /// A read that stops short says so until the next read begins.
+    #[test]
+    fn a_read_cut_short_says_so_until_the_next() {
+        let paging = FeedPaging::new();
+        assert!(!paging.cut_short());
+        paging.begin();
+        paging.stopped_short();
+        assert!(paging.cut_short());
+        paging.begin();
+        assert!(!paging.cut_short());
+    }
+
+    /// Two readers' pages are sized apart: one that read small change sets doesn't make the
+    /// other, which has read only large ones, ask for more of them.
+    #[test]
+    fn each_reader_sizes_its_own_pages() {
+        let budget = 1000;
+        let small = FeedPaging::new();
+        let large = FeedPaging::new();
+        large.read(Some(500), 1000, None);
+        small.read(Some(10), 1000, None);
+        assert_eq!(small.size(budget, MAX_CHANGE_SETS), n(100));
+        assert_eq!(large.size(budget, MAX_CHANGE_SETS), n(2));
+        assert_eq!(
+            FeedPaging::new().size(budget, MAX_CHANGE_SETS),
+            n(FIRST_PAGE)
+        );
+        assert_ne!(small.reader(), large.reader());
+    }
 }

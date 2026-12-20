@@ -27,8 +27,11 @@ mod alloperations;
 mod compression;
 mod errors;
 mod idempotency;
+mod import;
+mod indexed;
 mod reads;
 mod validation;
+mod versions;
 mod writes;
 
 const OWNER: UserId = UserId(1001);
@@ -37,8 +40,14 @@ const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
 const MAC: Ipv4Addr = Ipv4Addr::new(100, 120, 115, 53);
 
 fn config() -> Config {
+    config_with("")
+}
+
+/// The tests' config, with `extra` lines at its top level.
+fn config_with(extra: &str) -> Config {
     Config::parse(
-        r#"
+        &(extra.to_owned()
+            + r#"
 bind = "100.99.23.103:7070"
 allowed_peers = ["alans-macbook-pro", "acruzdebian"]
 machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
@@ -48,7 +57,7 @@ database_user = "musterd"
 [push.webhook.ops]
 url = "https://hooks.example.net/muster"
 secret = "replace-with-a-long-random-string"
-"#,
+"#),
         std::path::Path::new("musterd.toml"),
         None,
     )
@@ -70,9 +79,12 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        Self::with_config(config())
+    }
+
+    fn with_config(config: Config) -> Self {
         let clock = MemClock::new(t0());
         let store = Arc::new(MemStore::new(clock.clone()));
-        let config = config();
         let auth = Arc::new(Auth::for_config(
             FixedPeers::new()
                 .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))

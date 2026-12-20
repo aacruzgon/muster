@@ -34,6 +34,7 @@ what to do and links to them.
 ## What exists today (2026-12-11)
 
 - **Built:** every command in `muster --help` except as below; `muster show ID --brief`;
+  `muster graph ID [--depth 3]` (what blocks a task and what it blocks, as a tree),
   `rex-agent spawn --task` and `--next`, with the lease renewed by the worker's hooks and a lease
   keeper, and `rex-agent close NAME [--done | --blocked REASON]`. The notifier (R4): notices are
   written into each agent's inbox (`muster inbox`), `muster watch` subscribes, and `muster push
@@ -41,8 +42,8 @@ what to do and links to them.
 - **Coming with R5's `rex-agent`:** workers pushed to by Rex and reading their inbox at every
   prompt, the orchestrator subscribed at each spawn, and a task column in `rex-agent status`.
   Until it is installed, run `muster inbox` yourself.
-- **Not built yet.** `muster run` (C4) isn't in the CLI yet.
-  `muster graph` and `muster import` exit 6 until Phase 4. Check `muster --help` and the
+- **Not built yet.**
+  `muster import` takes only Muster's own export (`--from beads` isn't built). Check `muster --help` and the
   [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
   these; the docs describe them as designed.
 
@@ -70,9 +71,12 @@ the CLI sends `MUSTER_TOKEN` only for the task `MUSTER_TASK` names.
 1. **Read the task:** the brief you were started with, or `muster show "$MUSTER_TASK" --notes`.
 2. **Record as you go**, the text on standard input:
    `muster note "$MUSTER_TASK" --kind progress` (or `finding`, `question`).
-3. **Renew.** Under `rex-agent`, the hooks and the lease keeper renew for you; under
-   `muster run`, its timer does. Holding a task by hand, run `muster renew "$MUSTER_TASK"`
-   every third of the lease (5 minutes for the default 15).
+3. **Renew.** Under `rex-agent`, the hooks and the lease keeper renew for you, idle or not,
+   and rex-agent answers a `lease_expiring` notice by renewing, so don't spend turns on the
+   lease: a finished worker waiting for its audit and merge just stays idle. Under `muster run`,
+   its timer renews. Holding a task by hand, run `muster renew "$MUSTER_TASK"` every third of
+   the lease (5 minutes for the default 15). A renewal never shortens a lease, so a longer one
+   (`--lease 2h`) isn't undone by a launcher's 15-minute renewals.
 4. **Finish one of three ways:**
    - done, every acceptance criterion passing: `muster close "$MUSTER_TASK" --report - < report.md`;
    - can't go on without a person: `muster block "$MUSTER_TASK" --on person --reason "<why>"`
@@ -89,8 +93,12 @@ number on the task and leaves it open, and the orchestrator closes it after the 
 
 **Run under your own name.** Set `MUSTER_AGENT` in the orchestrator's session, to the name
 `rex-agent` subscribes you under (your Claude or Antigravity session's name, your
-`rex-agent tell` address). Without it your `muster` calls are `<machine>:human`, the name
-Muster gives the person at the terminal, so your notes and closes read as the user's.
+`rex-agent tell` address). In Claude Code, a variable you `export` in one shell command is gone
+in the next, so start the session with it (`MUSTER_AGENT=<name> claude --name <name>`); in a
+session already running, put `--agent <name>` on every `muster` command instead. Don't put it in
+a project's settings `env`: every session there reads that, workers included. Without it your
+`muster` calls are `<machine>:human`, the name Muster gives the person at the terminal, so your
+notes and closes read as the user's.
 Procedures ([ADR 0010](https://github.com/aacruzgon/muster/blob/main/docs/decisions/0010-procedures.md),
 accepted, not built yet) will let only an agent named `human` that names no launcher answer a decision for the user, so an
 orchestrator without `MUSTER_AGENT` would pass as the user there.
@@ -124,7 +132,7 @@ orchestrator without `MUSTER_AGENT` would pass as the user there.
    Text on standard input (`- < extra.md`) is appended under "From the orchestrator", for a
    one-off line that doesn't belong on the task. `rex-agent spawn --next --project P` takes
    the top ready task. Exit 3 from spawn: someone holds it; exit 2: no such task, or nothing ready.
-   Without Rex: `muster run --task ID --agent NAME -- COMMAND` once C4 lands, or claim by hand
+   Without Rex: `muster run --task ID --agent NAME -- COMMAND`, or claim by hand
    ([reference.md](reference.md#without-rex)).
 4. **Check the result:** read the worker's report and its pull request; have it audited if
    the project audits. **An audit is a task too** ([audit tasks](#audit-tasks)).

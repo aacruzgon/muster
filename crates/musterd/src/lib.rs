@@ -23,7 +23,9 @@
 //!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route; with
 //!   them [`inbox`], the inbox's long poll, and [`push`], the push adapters;
 //! - `compression`, D7: its two layers in [`router`];
-//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier.
+//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier;
+//! - [`search_index`], the search index's keeper (GitHub #455), which [`serve_with_store`]
+//!   runs beside the notifier, and which the routes hand their writes to.
 //!
 //! # The request path
 //!
@@ -31,8 +33,9 @@
 //! line per request, the version headers (`Muster-API-Version`, `Muster-Schema-Version`,
 //! `Muster-Min-CLI-Version`) on every response, the metrics, compression of the answer when
 //! the request asks, [`auth::authenticate`] (the peer check in Tailscale mode and the machine
-//! token off the health checks), and the refusal of a body in an encoding `musterd` doesn't
-//! take. Every error is `application/problem+json` ([`error::ApiError`]).
+//! token off the health checks), the refusal of a `muster` CLI older than [`MIN_CLI_VERSION`]
+//! before anything is read or written, and the refusal of a body in an encoding `musterd`
+//! doesn't take. Every error is `application/problem+json` ([`error::ApiError`]).
 
 pub mod admin;
 pub mod auth;
@@ -49,6 +52,7 @@ pub mod notifier;
 pub mod push;
 pub mod reaper;
 pub mod routes;
+pub mod search_index;
 pub mod stream;
 
 use std::future::Future;
@@ -64,17 +68,21 @@ use anyhow::Context;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
-use muster_api::{API_VERSION, HEADER_API_VERSION, HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION};
+use muster_api::{
+    API_VERSION, CliVersion, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_MIN_CLI_VERSION,
+    HEADER_SCHEMA_VERSION, cli_too_old,
+};
 use muster_core::ExitCode as Exit;
 use muster_store::migrate::WrongSchemaVersion;
 use muster_store::schema::SchemaDifference;
 use muster_store::{
-    ConnectOptions, Credentials, Password, SchemaVersion, Store, StoreError, SurrealStore,
+    ConnectOptions, Credentials, FeedPaging, Password, SchemaVersion, Store, StoreError,
+    SurrealStore,
 };
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -88,8 +96,11 @@ use crate::config::{BindAddressError, Config, check_bind_address};
 use crate::error::{ApiError, ApiResult};
 
 /// The oldest `muster` CLI this server supports, sent as `Muster-Min-CLI-Version` on every
-/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API").
-pub const MIN_CLI_VERSION: &str = "0.1.0";
+/// response: a request from an older one is refused before it does anything, and the CLI
+/// exits 7 (docs/cli-and-api.md, "The HTTP API"). 0.2.0 is the first
+/// that follows `show`'s cursors: an older one would take the first page of a task's notes or
+/// events for all of them (GitHub #463).
+pub const MIN_CLI_VERSION: &str = "0.2.0";
 
 /// How long `/readyz` waits for the database before it fails (docs/operations.md).
 pub const READYZ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -180,7 +191,7 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
         }
     };
     let store = tokio::select! {
-        opened = start_store(options, Backoff::DEFAULT) => opened,
+        opened = start_store(options.clone(), Backoff::DEFAULT) => opened,
         never = admin.serve_starting() => match never {},
         () = shutdown_signal() => {
             tracing::info!("stopped while waiting for SurrealDB");
@@ -201,9 +212,37 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
             return Ok(ExitCode::from(error.exit_code()));
         }
     };
+    // The change feed's connection, apart from the one the requests share: the notifier's, and
+    // every read of the feed (the stream's, the search index keeper's and the clock guard's). The SDK answers a reply past
+    // its limit by resetting the connection it came on, failing every call in flight there, so
+    // the feed's reads, whose change sets grow with the data, can't fail requests (GitHub
+    // #459). The schema was checked on the first.
+    let feed_store = tokio::select! {
+        opened = open_store(options, Backoff::DEFAULT) => opened,
+        never = admin.serve_starting() => match never {},
+        () = shutdown_signal() => {
+            tracing::info!("stopped while waiting for SurrealDB");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let feed_store = match feed_store {
+        Ok(store) => store,
+        Err(error) => {
+            log_startup_failure(&error);
+            return Ok(ExitCode::from(error.exit_code()));
+        }
+    };
     // Once serving, a store call that times out fails its request with exit 6 and is tried
     // again by the reaper's and the cleanup's next pass; it never stops the server.
-    serve_with_admin_socket(Arc::new(store), config, auth::local_whois(), tokens, admin).await?;
+    serve_with_admin_socket(
+        Arc::new(store),
+        Arc::new(feed_store),
+        config,
+        auth::local_whois(),
+        tokens,
+        admin,
+    )
+    .await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -597,6 +636,8 @@ pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 /// What every handler shares: the store, the configuration, the clock and the vitals.
 pub struct AppState<S> {
     store: Arc<S>,
+    feed_store: Arc<S>,
+    guard_paging: Arc<FeedPaging>,
     config: Arc<Config>,
     clock: Clock,
     vitals: Arc<Vitals>,
@@ -604,6 +645,9 @@ pub struct AppState<S> {
     metrics: Arc<metrics::Metrics>,
     notices: Arc<notifier::Hub>,
     reports: Arc<routes::Reports>,
+    searches: Arc<routes::SearchGate>,
+    pages: Arc<routes::PageGate>,
+    search: Arc<search_index::Indexer>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -611,6 +655,8 @@ impl<S> Clone for AppState<S> {
     fn clone(&self) -> Self {
         Self {
             store: Arc::clone(&self.store),
+            feed_store: Arc::clone(&self.feed_store),
+            guard_paging: Arc::clone(&self.guard_paging),
             config: Arc::clone(&self.config),
             clock: Arc::clone(&self.clock),
             vitals: Arc::clone(&self.vitals),
@@ -618,6 +664,9 @@ impl<S> Clone for AppState<S> {
             metrics: Arc::clone(&self.metrics),
             notices: Arc::clone(&self.notices),
             reports: Arc::clone(&self.reports),
+            searches: Arc::clone(&self.searches),
+            pages: Arc::clone(&self.pages),
+            search: Arc::clone(&self.search),
             stopping: Arc::clone(&self.stopping),
         }
     }
@@ -635,7 +684,10 @@ impl<S> std::fmt::Debug for AppState<S> {
 impl<S> AppState<S> {
     /// State over a store, with the system clock.
     pub fn new(store: Arc<S>, config: Config) -> Self {
+        let search = Arc::new(search_index::Indexer::for_config(&config));
         Self {
+            feed_store: Arc::clone(&store),
+            guard_paging: Arc::default(),
             store,
             config: Arc::new(config),
             clock: Arc::new(Timestamp::now),
@@ -644,8 +696,21 @@ impl<S> AppState<S> {
             metrics: Arc::new(metrics::Metrics::new()),
             notices: Arc::new(notifier::Hub::new()),
             reports: Arc::default(),
+            searches: Arc::default(),
+            pages: Arc::default(),
+            search,
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
+    }
+
+    /// The same state with the change feed's readers on `store`: the notifier, the stream, the
+    /// search index's keeper and the clock guard. In `musterd serve` it is a connection of their own, so that a reply too
+    /// large for the SDK, which resets the connection it came on and fails every call in
+    /// flight there, can't fail the requests' calls (GitHub #459).
+    #[must_use]
+    pub fn with_feed_store(mut self, store: Arc<S>) -> Self {
+        self.feed_store = store;
+        self
     }
 
     /// The same state with another clock, for tests that need a time they control.
@@ -671,6 +736,19 @@ impl<S> AppState<S> {
         &self.store
     }
 
+    /// The store the notifier reads and writes through, and the stream, the search index's
+    /// keeper and the clock guard read the change feed through: [`AppState::store`] unless [`AppState::with_feed_store`]
+    /// gave it another.
+    pub fn feed_store(&self) -> &S {
+        &self.feed_store
+    }
+
+    /// The clock guard's paging of the change feed, its own as each reader's is
+    /// ([`Store::changes_since_paged`]).
+    pub(crate) fn guard_paging(&self) -> &FeedPaging {
+        &self.guard_paging
+    }
+
     /// The configuration.
     pub fn config(&self) -> &Config {
         &self.config
@@ -687,6 +765,22 @@ impl<S> AppState<S> {
     /// When each machine last had a load sample kept.
     pub(crate) fn reports(&self) -> &routes::Reports {
         &self.reports
+    }
+
+    /// The search index's keeper, which the routes hand their writes to and a search asks for
+    /// the index ([`search_index::Indexer`]).
+    pub fn search(&self) -> &Arc<search_index::Indexer> {
+        &self.search
+    }
+
+    /// The cap on searches across every project at once ([`routes::SearchGate`]).
+    pub(crate) fn searches(&self) -> &routes::SearchGate {
+        &self.searches
+    }
+
+    /// The shared cap on task lists and task histories.
+    pub(crate) fn pages(&self) -> &routes::PageGate {
+        &self.pages
     }
 
     /// The shared vitals.
@@ -738,6 +832,7 @@ where
         .method_not_allowed_fallback(method_not_allowed)
         // Inside authentication, so an unauthorized caller is told only that.
         .layer(middleware::from_fn(compression::refuse_unknown_codings))
+        .layer(middleware::from_fn(refuse_old_cli))
         .layer(middleware::from_fn_with_state(
             auth,
             auth::authenticate::<W>,
@@ -808,7 +903,8 @@ where
 }
 
 /// Like [`serve_with_store`], using an [`admin::AdminSocket`] already bound before the
-/// store connected. While startup preparation sets the cautious clock state and reads the
+/// store connected, with the change feed's readers on `feed_store`
+/// ([`AppState::with_feed_store`]). While startup preparation sets the cautious clock state and reads the
 /// initial schema version, the socket keeps answering `"starting"`; once ready, it serves
 /// full requests on the same listener with no gap.
 ///
@@ -816,6 +912,7 @@ where
 /// When the address can't be bound, the server fails, or a background task fails or stops.
 pub async fn serve_with_admin_socket<S, W>(
     store: Arc<S>,
+    feed_store: Arc<S>,
     config: Config,
     whois: W,
     tokens: MachineTokens,
@@ -826,7 +923,7 @@ where
     W: WhoIs + 'static,
 {
     let auth = Arc::new(Auth::for_config(whois, &config, Arc::new(tokens)));
-    let state = AppState::new(store, config);
+    let state = AppState::new(store, config).with_feed_store(feed_store);
     tokio::select! {
         () = prepare_to_serve(&state) => {}
         never = admin.serve_starting() => match never {},
@@ -846,6 +943,7 @@ where
     let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
     let notifier = Box::pin(metrics.observe_store(notifier::run(state.clone())));
     let health = Box::pin(metrics.observe_store(health::run(state.clone())));
+    let search = Box::pin(metrics.observe_store(search_index::run(state.clone())));
     let admin = Box::pin(metrics.observe_store(admin));
     let api = Box::pin(serve_api(state, auth, shutdown_signal()));
     tokio::select! {
@@ -856,6 +954,7 @@ where
         ended = cleanup => return Err(stopped("the cleanup", ended)),
         ended = notifier => return Err(stopped("the notifier", ended)),
         ended = health => return Err(stopped("the health timer", ended)),
+        ended = search => return Err(stopped("the search index's keeper", ended)),
     }
     tracing::info!("stopped");
     Ok(())
@@ -1029,6 +1128,27 @@ async fn access_log(request: Request, next: Next) -> Response {
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// The most of a refused request's body that is read: a `/v1` body's own cap.
+const REFUSED_BODY: usize = 4 << 20;
+
+/// Refuses a `muster` CLI older than [`MIN_CLI_VERSION`] before anything is read or written
+/// (426, exit 7). The CLI checks the minimum itself only once it has the answer, which is
+/// too late for a claim or a create. Only a request whose `Muster-CLI-Version` is a version
+/// is judged: one without the header (curl, a script, a generated client) or with something
+/// else in it is served.
+async fn refuse_old_cli(request: Request, next: Next) -> Response {
+    let theirs = header_text(request.headers(), HEADER_CLI_VERSION).and_then(CliVersion::parse);
+    match (theirs, CliVersion::parse(MIN_CLI_VERSION)) {
+        (Some(theirs), Some(min)) if theirs < min => {
+            // Read before the answer: a client still sending a large body would otherwise
+            // see the connection close instead of the refusal.
+            let _ = axum::body::to_bytes(request.into_body(), REFUSED_BODY).await;
+            ApiError::new(Exit::VersionMismatch, cli_too_old(&min, &theirs)).into_response()
+        }
+        _ => next.run(request).await,
+    }
 }
 
 /// `Muster-API-Version`, `Muster-Schema-Version` (once the database has been read) and

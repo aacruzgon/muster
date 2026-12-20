@@ -49,7 +49,7 @@ Before the migration, with `task_status_first` on `(status, project, priority)`:
 With the new definition, `WHERE status = 'open' AND kind != 'epic' AND ... ORDER BY priority, created_at, id LIMIT 200` plans as `SelectProject` over `Limit` over `Filter` over an `IndexScan` of `task_status_first` at `['open']`, with no `Sort`. That holds with the `id` tie-break or without it. `status IN ['open', 'in_progress']` still plans a `UnionIndexScan` and a `Sort`, since the union of two prefixes is not in order. So the store reads the two statuses apart:
 
 ```sql
-SELECT * FROM
+SELECT * FROM  -- the graph fields moved up here in #345, below
   (SELECT ... FROM task WHERE status = 'open' AND ... ORDER BY priority, created_at, id LIMIT $upto),
   (SELECT ... FROM task WHERE status = 'in_progress' AND ... ORDER BY priority, created_at, id LIMIT $upto)
 ORDER BY priority, created_at, id LIMIT $page START $start
@@ -80,8 +80,31 @@ After the migration, under load 9 to 10, each row the median of 11:
 - **A deep page or a rare label reads further.** Each page now reads `$start + $page` rows of each status, so the hundredth page of `ready` costs what the old query cost on every page. A label filter is applied after the index, so `ready --label docs --label ops` reads about 50 rows for each one it keeps. Both stay under 60 ms here, and both were slower before.
 - **The migration's cost.** The `OVERWRITE` rebuilds the index, in under 3 s for 500,000 tasks on the PC, while `musterd` is stopped for the deploy.
 
+## The graph fields, for the page only (#345)
+
+Measured on 2026-12-12 on the PC for [#345](https://github.com/aacruzgon/muster/issues/345), from the audit of PR #335. The two status pages computed `<-blocks<-task.status` and `<-parent_of<-task.defer_until` for each of their `$upto` rows, up to twice `$start + $page` rows for a page of `$page`. Both queries across every project now name the graph fields in the outer `SELECT` (`id<-blocks<-task.status`, `id<-parent_of<-task.defer_until`), which 4.0.1 projects above the `Limit`: `SelectProject` over `Limit` over `Sort` over `Union`, and each status page projects `*, key` alone.
+
+The paged reads with one `SELECT` (`READY_IN_PROJECT`, `CANDIDATES_IN_PROJECT`) already project above their `Limit`, so they read the graph fields for the returned rows only and are unchanged. `tasks`' queries read none.
+
+The data is N4's, seeded as above, on a scratch SurrealDB 4.0.1 (`127.0.0.1:21747`, a transient user unit, the deployment unit's flags and limits), load 12 to 15. Each row is the median and p95 of 21 runs of SurrealDB's own time, the old and the new query one after the other:
+
+| Query | Rows | Inside the status pages | Outer `SELECT` |
+| --- | --- | --- | --- |
+| `READY_EVERYWHERE`, `START 0` | 200 | 11.3 ms (p95 58.7) | 11.0 ms (p95 13.9) |
+| `READY_EVERYWHERE`, `START 200` | 200 | 15.1 ms (p95 22.2) | 8.9 ms (p95 10.3) |
+| `READY_EVERYWHERE`, `START 2000` | 200 | 53.1 ms (p95 57.8) | 20.6 ms (p95 22.1) |
+| `READY_EVERYWHERE`, `START 10000` | 200 | 224.2 ms (p95 234.4) | 78.3 ms (p95 83.8) |
+| `READY_EVERYWHERE`, labels `docs` and `ops` | 200 | 43.1 ms (p95 47.8) | 42.2 ms (p95 53.0) |
+| `CANDIDATES_EVERYWHERE`, `START 0` | 50 | 2.9 ms (p95 4.8) | 2.2 ms (p95 2.6) |
+| `CANDIDATES_EVERYWHERE`, `START 2000` | 50 | 56.7 ms (p95 130.1) | 33.5 ms (p95 37.4) |
+| `READY_IN_PROJECT` (`lt20`), `START 0`, unchanged | 200 | | 8.4 ms (p95 11.6) |
+
+Old and new answered the same rows on 335 pages compared across labels and offsets, and the tests compare them at every offset on a small seed. A very deep page still reads `$start + $page` records of each status, and a rare label reads many for each it keeps, so neither is flat.
+
+The same server settled `0008`'s rerun: changing the definition rebuilt the index over 500,000 tasks in 1.7 s, and the same `DEFINE INDEX OVERWRITE` sent again answered `ready` at once, with no rebuild. The migration's comment now says so.
+
 ## In the code
 
 - `schema/migrations/0008_task_status_order.surql`, and `schema/expected.json` regenerated.
-- `READY_EVERYWHERE` in `crates/muster-store/src/read.rs` and `CANDIDATES_EVERYWHERE` in `crates/muster-store/src/claim.rs`, each binding `$upto`.
-- `status_index_tests.rs` checks that each status page plans with no `Sort` and seeks its prefix, and that both queries answer the old queries' pages at every offset of three, with and without labels. The `ORDER BY id` source check in `tests/read.rs` now checks a query's subqueries as statements of their own.
+- `READY_EVERYWHERE` in `crates/muster-store/src/read.rs` and `CANDIDATES_EVERYWHERE` in `crates/muster-store/src/claim.rs`, each binding `$upto`, with the graph fields in the outer `SELECT`.
+- `status_index_tests.rs` checks that each status page plans with no `Sort` and seeks its prefix, that both queries answer the old queries' pages at every offset, with and without labels, and (#345) that the graph fields are projected once, above the merge's `Limit`. The `ORDER BY id` source check in `tests/read.rs` now checks a query's subqueries as statements of their own.

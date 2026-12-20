@@ -24,7 +24,9 @@ use muster_core::{
     Link, LinkKind, Note, NoteKind, Outcome, Priority, ProjectKey, Readiness, ReadinessFacts,
     Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskState, Title, assess,
 };
-use muster_store::{Missing, ReadyQuery, SchemaVersion, Store, StoreError, TaskFilter};
+use muster_store::{
+    DependencyTask, Missing, ReadyQuery, SchemaVersion, ShowRequest, Store, StoreError, TaskFilter,
+};
 use muster_testkit::surreal::Storage;
 use runtime::run;
 use seed::{env, env_on, note, project, put, relate};
@@ -1060,27 +1062,73 @@ mod query_text {
                 }
                 '"' => {
                     let mut text = String::new();
-                    i += 1;
-                    while i < chars.len() && chars[i] != '"' {
-                        if chars[i] == '\\' {
-                            i += 1;
-                            if chars.get(i) == Some(&'\n') {
-                                while chars.get(i).is_some_and(|c| c.is_whitespace()) {
-                                    i += 1;
-                                }
-                                continue;
-                            }
-                        }
-                        text.push(chars[i]);
+                    loop {
                         i += 1;
+                        while i < chars.len() && chars[i] != '"' {
+                            if chars[i] == '\\' {
+                                i += 1;
+                                if chars.get(i) == Some(&'\n') {
+                                    while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                                        i += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                            text.push(chars[i]);
+                            i += 1;
+                        }
+                        i += 1;
+                        // `concat!("...", text_len!(), "...")`: the literal goes on after the
+                        // spliced expression, which holds no `FROM` or `ORDER BY`.
+                        match spliced(&chars, i) {
+                            Some(next) => i = next,
+                            None => break,
+                        }
                     }
                     out.push(text);
-                    i += 1;
                 }
                 _ => i += 1,
             }
         }
         out
+    }
+
+    /// Where the next literal starts when the text at `i` is `, name!(), "`, a macro spliced
+    /// between two literals of one `concat!`.
+    fn spliced(chars: &[char], mut i: usize) -> Option<usize> {
+        let skip = |i: &mut usize| {
+            while chars.get(*i).is_some_and(|c| c.is_whitespace()) {
+                *i += 1;
+            }
+        };
+        let expect = |i: &mut usize, text: &str| {
+            text.chars().all(|c| {
+                let ok = chars.get(*i) == Some(&c);
+                *i += 1;
+                ok
+            })
+        };
+        skip(&mut i);
+        if !expect(&mut i, ",") {
+            return None;
+        }
+        skip(&mut i);
+        let name = i;
+        while chars
+            .get(i)
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+        {
+            i += 1;
+        }
+        if i == name || !expect(&mut i, "!()") {
+            return None;
+        }
+        skip(&mut i);
+        if !expect(&mut i, ",") {
+            return None;
+        }
+        skip(&mut i);
+        (chars.get(i) == Some(&'"')).then_some(i)
     }
 
     /// The tables whose rows come back in id order.
@@ -1211,6 +1259,16 @@ mod query_text {
         range && !ordered && paged
     }
 
+    /// Whether `stmt` is the other shape allowed without `ORDER BY id` (docs/testing.md, "Id
+    /// order is asked for"): a page of one task's notes, ordered by their place in its history,
+    /// `task_rev, task_seq`, which `note_task` holds `UNIQUE`, so `id` would break no tie.
+    pub(super) fn history_page(stmt: &str) -> bool {
+        let words = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let order = "ORDER BY task_rev, task_seq";
+        words.contains(" FROM note WHERE task = $id AND ")
+            && (words.ends_with(order) || words.ends_with(&format!("{order} LIMIT $page")))
+    }
+
     #[test]
     fn every_task_link_and_note_query_says_order_by_id() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
@@ -1233,16 +1291,26 @@ mod query_text {
         let (excepted, bad): (Vec<String>, Vec<String>) = queries
             .iter()
             .flat_map(|q| unordered(q))
-            .partition(|stmt| paged_range(stmt));
+            .partition(|stmt| paged_range(stmt) || history_page(stmt));
         assert!(
             bad.is_empty(),
             "queries that don't end their order in `id`: {bad:#?}"
         );
-        // The exception is one query, a project's page of `tasks`, and no other.
-        assert_eq!(excepted.len(), 1, "{excepted:#?}");
+        // The exceptions are two queries, a project's page of `tasks` and a page of `show`'s
+        // notes, each in its two projections (whole rows and sizes, GitHub #393 and #443), and
+        // no other.
+        let (ranges, notes): (Vec<String>, Vec<String>) =
+            excepted.into_iter().partition(|q| paged_range(q));
+        assert_eq!(
+            (ranges.len(), notes.len()),
+            (2, 2),
+            "{ranges:#?} {notes:#?}"
+        );
         assert!(
-            excepted[0].contains("FROM task:[$project_key, $from_number]>..[$project_key, ..]"),
-            "{excepted:#?}"
+            ranges
+                .iter()
+                .all(|q| q.contains("FROM task:[$project_key, $from_number]>..[$project_key, ..]")),
+            "{ranges:#?}"
         );
     }
 
@@ -1287,6 +1355,18 @@ mod query_text {
             "SELECT * FROM task:[$p, $n]>..[$p, ..] ORDER BY priority LIMIT $page",
         ] {
             assert!(!paged_range(not_excepted), "{not_excepted}");
+        }
+        assert!(history_page(
+            "SELECT * FROM note WHERE task = $id AND a = 1 ORDER BY task_rev, task_seq LIMIT $page"
+        ));
+        for not_excepted in [
+            "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq",
+            "SELECT * FROM note WHERE task >= $id AND a = 1 ORDER BY task_rev, task_seq",
+            "SELECT * FROM note WHERE task = $id AND a = 1 ORDER BY task_rev",
+            "SELECT * FROM note WHERE task = $id AND a = 1 ORDER BY created_at",
+            "SELECT * FROM task WHERE task = $id AND a = 1 ORDER BY task_rev, task_seq",
+        ] {
+            assert!(!history_page(not_excepted), "{not_excepted}");
         }
         for good in [
             "SELECT * FROM task ORDER BY id",
@@ -1820,6 +1900,219 @@ fn ready_agrees_with_the_cores_readiness_over_random_graphs() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn graph_walks_both_ways_only_through_dependencies_and_stops_at_cycles() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        project(&server, "other").await;
+        for id in [
+            "uwb-1", "uwb-2", "uwb-3", "uwb-4", "uwb-5", "uwb-6", "other-1",
+        ] {
+            put(&server, &task_of(parts(id))).await;
+        }
+        let root = tid("uwb-1");
+        let empty = store.graph(&root, limit(3)).await.unwrap();
+        assert!(empty.links.is_empty() && !empty.truncated);
+        let edges = [
+            link(LinkKind::Blocks, "other-1", "uwb-1"),
+            link(LinkKind::Blocks, "uwb-1", "uwb-2"),
+            // A cycle across kinds. Neither a repeated task nor a second path loses an edge.
+            link(LinkKind::Blocks, "uwb-2", "uwb-3"),
+            link(LinkKind::ParentOf, "uwb-3", "uwb-1"),
+            link(LinkKind::RelatesTo, "uwb-1", "uwb-4"),
+            link(LinkKind::Duplicates, "uwb-1", "uwb-5"),
+            link(LinkKind::Blocks, "uwb-4", "uwb-5"),
+            // Another blocker of uwb-2. It blocks the root only the long way round the cycle:
+            // uwb-6, uwb-2, uwb-3, then uwb-3's child, so three hops up.
+            link(LinkKind::Blocks, "uwb-6", "uwb-2"),
+        ];
+        for edge in &edges {
+            relate(
+                &server,
+                edge.kind(),
+                &edge.from().to_string(),
+                &edge.to().to_string(),
+            )
+            .await;
+        }
+        let one = store.graph(&root, limit(1)).await.unwrap();
+        assert_eq!(
+            one.links,
+            [edges[0].clone(), edges[1].clone(), edges[3].clone()]
+        );
+        assert!(!one.truncated);
+        let ids: Vec<_> = one.tasks.iter().map(|t| t.id.to_string()).collect();
+        assert_eq!(ids, ["other-1", "uwb-1", "uwb-2", "uwb-3"]);
+        let two = store.graph(&root, limit(2)).await.unwrap();
+        assert_eq!(two.links, edges[..4]);
+        assert!(!two.truncated);
+        for depth in [3, u32::MAX] {
+            let all = store.graph(&root, limit(depth)).await.unwrap();
+            assert_eq!(all.links, [0, 1, 2, 7, 3].map(|i: usize| edges[i].clone()));
+            assert!(!all.truncated);
+        }
+        let err = store.graph(&tid("uwb-99"), limit(1)).await.unwrap_err();
+        assert!(matches!(err, StoreError::NotFound(Missing::Task(_))));
+    });
+}
+
+#[test]
+fn graph_says_what_each_task_is_without_its_body() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        let mut held = claimed(parts("uwb-1"), "mac:w-1", now());
+        held.kind = TaskKind::Epic;
+        let mut waiting = parts("uwb-2");
+        waiting.body = "long".repeat(1000);
+        waiting.state = TaskState::Blocked(Blocked {
+            reason: "asked".to_owned(),
+            on: BlockedOn::Person,
+            since: now(),
+        });
+        put(&server, &task_of(held)).await;
+        put(&server, &task_of(waiting)).await;
+        relate(&server, LinkKind::Blocks, "uwb-1", "uwb-2").await;
+        let graph = store.graph(&tid("uwb-2"), limit(1)).await.unwrap();
+        assert_eq!(
+            graph.tasks,
+            [
+                DependencyTask {
+                    id: tid("uwb-1"),
+                    title: Title::new("task uwb-1").unwrap(),
+                    kind: TaskKind::Epic,
+                    status: Status::InProgress,
+                    claimed_by: Some("mac:w-1".parse().unwrap()),
+                    blocked_on: None,
+                },
+                DependencyTask {
+                    id: tid("uwb-2"),
+                    title: Title::new("task uwb-2").unwrap(),
+                    kind: TaskKind::Task,
+                    status: Status::Blocked,
+                    claimed_by: None,
+                    blocked_on: Some(BlockedOn::Person),
+                },
+            ]
+        );
+    });
+}
+
+#[test]
+fn graph_flags_the_first_omitted_task_or_link() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "big").await;
+        let wide_seed = "
+            FOR $n IN 1..514 {
+                CREATE type::record('task', ['big', $n]) SET project = project:big, title = 'task';
+            };
+            FOR $n IN 2..513 {
+                RELATE task:['big', 1]->blocks->(type::record('task', ['big', $n]));
+            };
+        ";
+        server.sql(wide_seed).await.unwrap();
+        let root = tid("big-1");
+        let exact = store.graph(&root, limit(1)).await.unwrap();
+        assert_eq!(exact.links.len(), 511);
+        assert!(!exact.truncated);
+        relate(&server, LinkKind::Blocks, "big-1", "big-513").await;
+        let wide = store.graph(&root, limit(1)).await.unwrap();
+        assert_eq!(wide.links, exact.links);
+        assert!(wide.truncated);
+
+        // A separate dense neighbourhood at depth two: the second hop alone has more
+        // than 2048 edges leaving its frontier. Their endpoints still fit comfortably.
+        project(&server, "dense").await;
+        let dense_seed = "
+            FOR $n IN 2..100 {
+                CREATE type::record('task', ['dense', $n]) SET project = project:dense, title = 'task';
+            };
+            FOR $n IN 3..68 {
+                RELATE task:['dense', 2]->blocks->(type::record('task', ['dense', $n]));
+                LET $from = type::record('task', ['dense', $n]);
+                FOR $m IN 68..100 {
+                    RELATE $from->blocks->(type::record('task', ['dense', $m]));
+                };
+            };
+        ";
+        server.sql(dense_seed).await.unwrap();
+        let dense = store.graph(&tid("dense-2"), limit(2)).await.unwrap();
+        assert_eq!(dense.links.len(), 2048);
+        assert!(dense.truncated);
+        assert_eq!(
+            dense.links.last().unwrap(),
+            &link(LinkKind::Blocks, "dense-64", "dense-98")
+        );
+    });
+}
+
+/// A hop's statements are limited to 2049 rows, so each must be ordered before it is cut:
+/// otherwise the walk keeps whichever links the database gave first. Each case here is one
+/// task's links, which the database gives in no id order: the blocks that arrive, the blocks
+/// that leave and the children. A task has one parent, so that statement is never cut.
+#[test]
+fn graph_keeps_the_first_links_by_id_when_a_statement_is_cut() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "a1").await;
+        project(&server, "epic").await;
+        let seed = "
+            CREATE type::record('project', 'a-b') SET name = 'a-b', next_number = 1000;
+            FOR $n IN 1..1101 {
+                CREATE type::record('task', ['a-b', $n]) SET project = type::record('project', 'a-b'), title = 'task';
+                CREATE type::record('task', ['a1', $n]) SET project = project:a1, title = 'task';
+            };
+            FOR $n IN 1..2102 {
+                CREATE type::record('task', ['epic', $n]) SET project = project:epic, title = 'task';
+            };
+            LET $root = type::record('task', ['epic', 1]);
+            LET $blocked = type::record('task', ['epic', 2]);
+            FOR $n IN 1..1101 {
+                RELATE (type::record('task', ['a-b', $n]))->blocks->$blocked;
+                RELATE (type::record('task', ['a1', $n]))->blocks->$blocked;
+            };
+            FOR $n IN 3..2102 {
+                RELATE $root->parent_of->(type::record('task', ['epic', $n]));
+                RELATE (type::record('task', ['a1', 1]))->blocks->(type::record('task', ['epic', $n]));
+            };
+        ";
+        server.sql(seed).await.unwrap();
+
+        // `-` sorts before `1`, so every kept blocker is in `a-b`, in number order.
+        let up = store.graph(&tid("epic-2"), limit(1)).await.unwrap();
+        let first: Vec<_> = (1..=511)
+            .map(|n| link(LinkKind::Blocks, &format!("a-b-{n}"), "epic-2"))
+            .collect();
+        assert_eq!(up.links, first);
+        assert!(up.truncated);
+
+        let down = store.graph(&tid("epic-1"), limit(1)).await.unwrap();
+        let first: Vec<_> = (3..=513)
+            .map(|n| link(LinkKind::ParentOf, "epic-1", &format!("epic-{n}")))
+            .collect();
+        assert_eq!(down.links, first);
+        assert!(down.truncated);
+
+        // `epic-2` sorts first of what `a1-1` blocks.
+        let blocked = store.graph(&tid("a1-1"), limit(1)).await.unwrap();
+        let first: Vec<_> = (2..=512)
+            .map(|n| link(LinkKind::Blocks, "a1-1", &format!("epic-{n}")))
+            .collect();
+        assert_eq!(blocked.links, first);
+        assert!(blocked.truncated);
+    });
+}
+
+#[test]
 fn links_reach_depth_hops_around_a_task_in_both_directions() {
     run(|| async {
         let Some((server, store)) = env().await else {
@@ -2046,7 +2339,7 @@ fn status_reports_the_servers_version_and_the_newest_schema_version() {
         let status = store.status().await.unwrap();
         let want = std::env::var("MUSTER_SURREAL_VERSION").unwrap_or_else(|_| "4.0.1".to_owned());
         assert_eq!(status.surrealdb_version, want);
-        assert_eq!(status.schema_version, SchemaVersion(8));
+        assert_eq!(status.schema_version, SchemaVersion(11));
     });
 }
 
@@ -2100,7 +2393,14 @@ fn notes_come_back_in_commit_order_within_a_commit_and_whatever_the_clock_did() 
         }
         let want: Vec<Note> = wanted.iter().map(|(_, n, _)| n.clone()).collect();
         assert_eq!(store.notes(&tid("uwb-1")).await.unwrap(), want);
-        assert_eq!(store.show(&tid("uwb-1")).await.unwrap().notes, want);
+        assert_eq!(
+            store
+                .show(&tid("uwb-1"), &ShowRequest::WHOLE)
+                .await
+                .unwrap()
+                .notes,
+            want
+        );
         // The schema keeps two notes from one place, as it does for events.
         let e = server
             .sql(&format!(
@@ -2150,7 +2450,7 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
         )
         .await;
         let id = tid("uwb-1");
-        let detail = store.show(&id).await.unwrap();
+        let detail = store.show(&id, &ShowRequest::WHOLE).await.unwrap();
         assert_eq!(detail.task, store.task(&id).await.unwrap());
         assert_eq!(detail.links, store.links(&id, limit(1)).await.unwrap());
         assert_eq!(detail.links.len(), 2);
@@ -2158,7 +2458,10 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
         assert_eq!(detail.events, store.events(&id).await.unwrap());
         assert_eq!(detail.events.len(), 1);
 
-        let e = store.show(&tid("uwb-9")).await.unwrap_err();
+        let e = store
+            .show(&tid("uwb-9"), &ShowRequest::WHOLE)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&e, StoreError::NotFound(Missing::Task(t)) if t.to_string() == "uwb-9"),
             "{e:?}"
@@ -2170,7 +2473,10 @@ fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
             )
             .await
             .unwrap();
-        let e = store.show(&tid("uwb-5")).await.unwrap_err();
+        let e = store
+            .show(&tid("uwb-5"), &ShowRequest::WHOLE)
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 e,
@@ -2243,7 +2549,7 @@ fn show_is_one_snapshot_while_writes_land() {
         };
         let mut seen = BTreeSet::new();
         while !writer.is_finished() {
-            let d = store.show(&id).await.unwrap();
+            let d = store.show(&id, &ShowRequest::WHOLE).await.unwrap();
             let last = d.events.last().unwrap().task.as_ref().unwrap().position;
             assert_eq!(last.task_rev, d.task.rev, "events past the task's rev");
             assert_eq!(
@@ -2293,7 +2599,10 @@ fn a_row_that_doesnt_decode_is_skipped_by_ready_and_refused_by_task() {
         for bad in ["uwb-1", "uwb-2"] {
             for e in [
                 store.task(&tid(bad)).await.unwrap_err(),
-                store.show(&tid(bad)).await.unwrap_err(),
+                store
+                    .show(&tid(bad), &ShowRequest::WHOLE)
+                    .await
+                    .unwrap_err(),
             ] {
                 assert!(matches!(e, StoreError::Unavailable(_)), "{bad}: {e:?}");
                 assert_eq!(e.exit_code(), ExitCode::Unreachable);

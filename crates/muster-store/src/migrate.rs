@@ -406,6 +406,9 @@ async fn apply(
         // After the last request this is the wait before the record.
         settle(conn, m.version(), &before, options).await?;
     }
+    if m.name() == "0011_background_change" {
+        background_prefix(conn).await?;
+    }
     let id = RecordId::new("schema_migration", i64::from(m.version().0));
     conn.run(
         Stmt::new("CREATE $id SET name = $name, applied_at = $applied_at RETURN NONE")
@@ -418,6 +421,75 @@ async fn apply(
             ),
     )
     .await?;
+    Ok(())
+}
+
+/// Preserve the retained event feed's original stamps before switching background readers.
+/// A legacy import is decoded here, in the offline admin process, never by `musterd`. Each
+/// commit is copied separately so the migration holds at most one, and INSERT IGNORE makes
+/// a retry after a partial migration safe. The admin guard excludes a running server.
+async fn background_prefix(conn: &Connection) -> Result<(), MigrateError> {
+    use crate::feed::ChangeRow;
+    use crate::surreal::FeedTable;
+    use core::num::NonZeroU32;
+    use muster_core::{ProjectKey, Versionstamp};
+    use surrealdb::types::{Object, RecordIdKey, SurrealValue};
+
+    let mut since = Versionstamp::ZERO;
+    let mut prefix_end = None;
+    loop {
+        let mut result = conn
+            .run(Stmt::show_changes(FeedTable::Event, since, NonZeroU32::MIN))
+            .await?;
+        let rows: Vec<ChangeRow> = result.take(0)?;
+        let Some(row) = rows.into_iter().next() else {
+            break;
+        };
+        let mut changes = Vec::new();
+        let mut projects = BTreeSet::new();
+        for change in row.changes {
+            let Value::Object(object) = &change else {
+                continue;
+            };
+            let Some(Value::Object(event)) = object.get("update") else {
+                continue;
+            };
+            let imported = matches!(event.get("after"), Some(Value::Object(after)) if after.get("imported") == Some(&Value::Bool(true)));
+            if !imported {
+                changes.push(change);
+            } else if event.get("verb") == Some(&Value::String("created".into()))
+                && let Some(Value::RecordId(task)) = event.get("task")
+                && let RecordIdKey::Array(key) = &task.key
+                && let Some(Value::String(project)) = key.first()
+            {
+                let key = ProjectKey::new(project.clone())
+                    .map_err(|e| MigrateError::Unavailable(Box::new(e)))?;
+                projects.insert(key.to_string());
+            }
+        }
+        if !changes.is_empty() || !projects.is_empty() {
+            let stamp = i64::try_from(row.versionstamp)
+                .map_err(|e| MigrateError::Unavailable(Box::new(e)))?;
+            let mut record = Object::new();
+            record.insert("id", RecordId::new("background_legacy", stamp));
+            record.insert("stamp", stamp);
+            record.insert("changes", changes);
+            record.insert("projects", projects.into_iter().collect::<Vec<_>>());
+            conn.run(
+                Stmt::new("INSERT IGNORE INTO background_legacy $rows RETURN NONE")
+                    .bind(Param::new("rows"), vec![record].into_value()),
+            )
+            .await?;
+            prefix_end = Some(stamp.saturating_add(1));
+        }
+        let Some(next) = Versionstamp::from_raw(row.versionstamp).next() else {
+            break;
+        };
+        since = next;
+    }
+    conn.run(Stmt::new("UPSERT background_change:legacy SET legacy = $legacy, prefix_end = $prefix_end RETURN NONE")
+        .bind(Param::new("legacy"), prefix_end.is_some())
+        .bind(Param::new("prefix_end"), prefix_end)).await?;
     Ok(())
 }
 
@@ -1520,21 +1592,21 @@ mod tests {
         run(|| async {
             let conn = conn().await;
             let mut future = schema::MIGRATIONS.to_vec();
-            future.push(Migration::new(SchemaVersion(9), "0009_future", ""));
+            future.push(Migration::new(SchemaVersion(12), "0012_future", ""));
             let _ = migrate_with(&conn, &future, quick()).await.unwrap();
             let e = migrate(&conn).await.unwrap_err();
             assert!(
                 matches!(
                     e,
                     MigrateError::DatabaseNewer {
-                        database: SchemaVersion(9),
-                        binary: SchemaVersion(8),
+                        database: SchemaVersion(12),
+                        binary: SchemaVersion(11),
                     }
                 ),
                 "{e:?}"
             );
             // Nothing was applied or recorded on the way.
-            assert_eq!(applied(&conn).await.unwrap().len(), 9);
+            assert_eq!(applied(&conn).await.unwrap().len(), 12);
         });
     }
 
@@ -2163,7 +2235,7 @@ mod tests {
             assert_eq!(SchemaSnapshot::expected(), &found);
             assert_eq!(schema_drift(&conn).await.unwrap(), []);
             // Every table the schema defines is in it, with its fields, and the guards.
-            assert_eq!(SchemaSnapshot::expected().table_names().count(), 16);
+            assert_eq!(SchemaSnapshot::expected().table_names().count(), 18);
         });
     }
 

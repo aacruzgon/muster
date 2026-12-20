@@ -25,7 +25,7 @@ use muster_core::{
 };
 use muster_store::{
     BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ReadyQuery,
-    RequestHash, Store, StoredResponse, TaskFilter, WriteContext, Written,
+    RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use runtime::run;
@@ -484,6 +484,15 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 "{}",
                 t.id
             );
+            for depth in [1, 2, 3, u32::MAX] {
+                let d = NonZeroU32::new(depth).unwrap();
+                assert_eq!(
+                    store.graph(&t.id, d).await.unwrap(),
+                    mem.store.graph(&t.id, d).await.unwrap(),
+                    "{} graph, depth {depth}",
+                    t.id
+                );
+            }
             assert_eq!(
                 store.links(&t.id, NonZeroU32::MIN).await.unwrap(),
                 mem.store.links(&t.id, NonZeroU32::MIN).await.unwrap(),
@@ -512,8 +521,8 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 t.id
             );
             let (mut got, mut want) = (
-                store.show(&t.id).await.unwrap(),
-                mem.store.show(&t.id).await.unwrap(),
+                store.show(&t.id, &ShowRequest::WHOLE).await.unwrap(),
+                mem.store.show(&t.id, &ShowRequest::WHOLE).await.unwrap(),
             );
             got.task = timeless(&got.task);
             want.task = timeless(&want.task);
@@ -534,8 +543,16 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 mem.store.events(&id).await.unwrap_err().to_string()
             );
             assert_eq!(
-                store.show(&id).await.unwrap_err().to_string(),
-                mem.store.show(&id).await.unwrap_err().to_string()
+                store
+                    .show(&id, &ShowRequest::WHOLE)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                mem.store
+                    .show(&id, &ShowRequest::WHOLE)
+                    .await
+                    .unwrap_err()
+                    .to_string()
             );
             assert_eq!(
                 store

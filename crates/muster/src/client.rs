@@ -12,30 +12,39 @@
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
 //!   deadline is 5 s, two such attempts. While no attempt has reached the server
 //!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
-//!   (requirement N7). Those 3 s bound only resolving and connecting: an attempt that
+//!   (requirement N7). Import adds 30 s to the attempt and overall deadline.
+//!   The 3 s bound only resolving and connecting: an attempt that
 //!   connects within them has until the 5 s deadline for its answer. A write carries
 //!   one idempotency key, made when the write starts and sent again with every retry,
 //!   so a request the server did see is never applied twice. An answer from the server,
-//!   a problem included, ends the loop: `musterd` retries its own conflicts, and "busy"
-//!   (exit 5) is the caller's to repeat.
+//!   a problem included, ends the loop: `musterd` retries its own conflicts.
+//! - **A busy read is sent again.** `musterd` answers busy (exit 5) to a task list or
+//!   history that waited too long for a turn, so a `GET` answered busy is sent again, up to
+//!   twice, a second apart, each time as a request of its own with its own deadline. One
+//!   busy page then doesn't fail a command that reads several. A busy write is the caller's
+//!   to repeat.
 //! - **zstd both ways** (docs/cli-and-api.md, "Compression"). Every request asks for a zstd
 //!   answer, and a body over 1 KiB is sent compressed, unless it carries a claim token: no
 //!   compressed length may depend on a token. A server that answers 415 gets the request
 //!   once more as it is, under the same key, and every later one uncompressed.
 //! - **Problems become errors.** An error response's `application/problem+json`
 //!   body is a `muster_api::Problem`; its code is the exit code.
+//! - **A streamed answer is read as it comes** ([`Client::stream_ndjson`], `muster export`):
+//!   its request is retried as any other until the answer's headers arrive, then its body
+//!   is given 6 minutes and never retried, since its lines are already passed on. An
+//!   answer that breaks off is [`ClientError::Broken`] (exit 6), never a whole one.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::io::{ErrorKind, Read as _};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, Read};
 use std::time::Instant;
 
 use muster_api::{
-    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_PASSIVE,
-    HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY,
-    HEADER_MIN_CLI_VERSION, Method, Problem,
+    API_VERSION, CliVersion, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER,
+    HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION,
+    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem, TaskDetail, cli_too_old,
 };
-use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
+use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, TaskId};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ureq::http;
@@ -56,8 +65,18 @@ const COMPRESS_OVER: usize = 1024;
 /// The content coding the CLI sends and asks for.
 const ZSTD: &str = "zstd";
 
-/// The largest answer once decompressed: what ureq reads of one at most.
-const MAX_ANSWER: u64 = 10 * 1024 * 1024;
+/// The largest answer once decompressed: what ureq reads of one at most. For a streamed
+/// answer, the largest line. The largest answer this CLI asks `musterd` for is a task with one
+/// page of its notes or of its events ([`Client::task_detail`]). A page ends with the entry
+/// that takes it to 4 Mi characters or past it, so it holds up to 16 MiB in four-byte text,
+/// and its last entry is a note of at most one request body (4 MiB) or an event that holds a
+/// body before and after an edit (8 MiB).
+const MAX_ANSWER: u64 = 32 * 1024 * 1024;
+
+/// How long a streamed answer's body may take once its headers have arrived: the server's
+/// bound on an export, 4 minutes (`muster_store::EXPORT_TIMEOUT`), and two minutes more for
+/// the network and the last pages in flight.
+const STREAMED_BODY: Duration = Duration::from_mins(6);
 
 /// How long a request may take, and how it is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +96,11 @@ pub struct Policy {
     pub unreachable: Duration,
     /// The pause between attempts, jittered by half either way.
     pub backoff: Duration,
+    /// How many more times a read the server answers busy (exit 5) is sent. A write is
+    /// never sent again for a busy answer.
+    pub busy_retries: u32,
+    /// The pause before a busy read is sent again: the busy answer's `Retry-After`.
+    pub busy_pause: Duration,
 }
 
 impl Default for Policy {
@@ -87,6 +111,8 @@ impl Default for Policy {
             deadline: Duration::from_secs(5),
             unreachable: Duration::from_secs(3),
             backoff: Duration::from_millis(100),
+            busy_retries: 2,
+            busy_pause: Duration::from_secs(1),
         }
     }
 }
@@ -209,6 +235,15 @@ impl Client {
         self
     }
 
+    /// This client, sending a read the server answers busy again `retries` times instead of
+    /// the policy's. `muster run` asks for none: it counts its own repeats of the one read
+    /// it can't do without.
+    #[must_use]
+    pub const fn with_busy_retries(mut self, retries: u32) -> Self {
+        self.policy.busy_retries = retries;
+        self
+    }
+
     /// The agent this client acts as.
     pub const fn agent(&self) -> &AgentId {
         &self.identity
@@ -251,27 +286,144 @@ impl Client {
         self.send(Method::Get, path, query, None)
     }
 
-    /// `GET /v1{path}?{query}` returning `application/x-ndjson`: validates each line as
-    /// `T` and returns the raw JSON lines (without their trailing newlines), preserving
-    /// any extra fields a newer server sends. An empty body returns an empty list.
+    /// `GET /v1/tasks/{id}`: the task and its links, with every one of its notes and events
+    /// when asked for. `musterd` sends them in pages, so this follows `notes_next` and
+    /// `events_next` to the end, a list at a time; the task and links are the first
+    /// answer's. A note or event written between two pages comes with a later one. A server
+    /// from before the pages sends everything at once and no cursor.
     ///
     /// # Errors
-    /// [`ClientError`]: a problem from the server, an unreadable line, or no answer
-    /// before the deadline.
-    pub fn read_ndjson<T: DeserializeOwned>(
+    /// As [`Client::read`], for any of the pages.
+    pub fn task_detail(
+        &self,
+        id: &TaskId,
+        notes: bool,
+        events: bool,
+    ) -> Result<TaskDetail, ClientError> {
+        let path = format!("/tasks/{id}");
+        // One list an answer, so it holds one page and stays under `MAX_ANSWER`: the server
+        // cuts a page by characters, and text of three or four bytes each is that much larger.
+        let first: &[_] = match (notes, events) {
+            (true, _) => &[("notes", "true")],
+            (false, true) => &[("events", "true")],
+            (false, false) => &[],
+        };
+        let mut detail: TaskDetail = self.read(&path, first)?;
+        if notes && events {
+            let page: TaskDetail = self.read(&path, &[("events", "true")])?;
+            detail.events = page.events;
+            detail.events_next = page.events_next;
+        }
+        while let Some(after) = detail.notes_next.take() {
+            let query = [("notes", "true"), ("notes_after", after.as_str())];
+            let page: TaskDetail = self.read(&path, &query)?;
+            detail
+                .notes
+                .get_or_insert_default()
+                .extend(page.notes.unwrap_or_default());
+            detail.notes_next = page.notes_next;
+        }
+        while let Some(after) = detail.events_next.take() {
+            let query = [("events", "true"), ("events_after", after.as_str())];
+            let page: TaskDetail = self.read(&path, &query)?;
+            detail
+                .events
+                .get_or_insert_default()
+                .extend(page.events.unwrap_or_default());
+            detail.events_next = page.events_next;
+        }
+        Ok(detail)
+    }
+
+    /// `GET /v1{path}?{query}` returning `application/x-ndjson`, read as it arrives: each line
+    /// is validated as `T` and handed to `each` as raw JSON (without its newline), so extra
+    /// fields a newer server sends are kept, and only one line is held at a time. An empty
+    /// body hands over nothing.
+    ///
+    /// The request is retried as any other until the answer's headers arrive; then the body
+    /// has 6 minutes and is never retried, since `each` has seen its first lines.
+    ///
+    /// # Errors
+    /// [`NdjsonError::Client`]: a problem from the server, no answer before the deadline, an
+    /// unreadable or oversized line, or an answer that broke off ([`ClientError::Broken`]),
+    /// any of them possibly after `each` has had some lines; [`NdjsonError::Each`]: what
+    /// `each` failed with, which ends the read.
+    pub fn stream_ndjson<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
-    ) -> Result<Vec<String>, ClientError> {
+        mut each: impl FnMut(&str) -> io::Result<()>,
+    ) -> Result<(), NdjsonError> {
         debug_assert!(path.starts_with('/'), "{path}");
         let request = Prepared {
+            content_type: "application/json",
             method: Method::Get,
             uri: format!("{}/v1{path}{}", self.origin(), query_string(query)),
             accept: "application/x-ndjson",
             body: None,
             key: None,
         };
-        interpret_ndjson::<T>(&self.exchange(&request)?)
+        let response = self.retrying_with(|limits| self.open(&request, limits))?;
+        let (status, versions, zstd) = head(&response);
+        check_versions(&versions).map_err(ClientError::from)?;
+        let body = response.into_body();
+        if !(200..300).contains(&status) {
+            let body = body
+                .into_with_config()
+                .limit(MAX_ANSWER)
+                .read_to_vec()
+                .map_err(|e| self.broken(e.into_io()))?;
+            let reply = Reply {
+                status,
+                versions,
+                zstd,
+                body,
+            }
+            .decompressed()?;
+            return Err(error_reply::<()>(&reply).unwrap_err().into());
+        }
+        let reader = body.into_reader();
+        let reader: Box<dyn Read> = if zstd {
+            Box::new(
+                zstd::stream::read::Decoder::new(reader)
+                    .map_err(ResponseError::Undecompressible)
+                    .map_err(ClientError::from)?,
+            )
+        } else {
+            Box::new(reader)
+        };
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = (&mut reader)
+                .take(MAX_ANSWER + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(|e| self.broken(e))?;
+            if read == 0 {
+                return Ok(());
+            }
+            if line.last() != Some(&b'\n')
+                && u64::try_from(line.len()).map_or(true, |length| length > MAX_ANSWER)
+            {
+                return Err(ClientError::from(ResponseError::TooLarge).into());
+            }
+            let raw = line.strip_suffix(b"\n").unwrap_or(&line);
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let unreadable = |e| ClientError::from(ResponseError::Unreadable(e));
+            let text = core::str::from_utf8(raw)
+                .map_err(|e| unreadable(<serde_json::Error as serde::de::Error>::custom(e)))?;
+            let _: T = serde_json::from_str(text).map_err(unreadable)?;
+            each(text).map_err(NdjsonError::Each)?;
+        }
+    }
+
+    /// A streamed answer that broke off while it was read.
+    fn broken(&self, source: io::Error) -> ClientError {
+        ClientError::Broken {
+            server: self.server.clone(),
+            source,
+        }
     }
 
     /// `GET /metrics`: the Prometheus text `musterd` serves outside `/v1` and its
@@ -284,6 +436,7 @@ impl Client {
     /// deadline.
     pub fn read_metrics(&self) -> Result<String, ClientError> {
         let request = Prepared {
+            content_type: "application/json",
             method: Method::Get,
             uri: format!("{}/metrics", self.origin()),
             accept: "text/plain",
@@ -339,6 +492,20 @@ impl Client {
         self.send(method, path, query, None)
     }
 
+    /// One Muster JSONL file, with one key across retries. The server gets 30 s for
+    /// the transaction alone, in addition to receiving and decoding the file.
+    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ClientError> {
+        let request = Prepared {
+            method: Method::Post,
+            uri: format!("{}/v1/import?from=muster", self.origin()),
+            content_type: "application/x-ndjson",
+            accept: "application/json",
+            body: Some(body),
+            key: Some(new_key().map_err(ClientError::Key)?),
+        };
+        interpret(&self.waiting(Duration::from_secs(30)).exchange(&request)?)
+    }
+
     fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -352,13 +519,26 @@ impl Client {
             _ => Some(new_key().map_err(ClientError::Key)?),
         };
         let request = Prepared {
+            content_type: "application/json",
             method,
             uri: format!("{}/v1{path}{}", self.origin(), query_string(query)),
             accept: "application/json",
             body,
             key,
         };
-        interpret(&self.exchange(&request)?)
+        let mut retries = match method {
+            Method::Get => self.policy.busy_retries,
+            _ => 0,
+        };
+        loop {
+            match interpret(&self.exchange(&request)?) {
+                Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
+                    retries -= 1;
+                    std::thread::sleep(self.policy.busy_pause);
+                }
+                answer => return answer,
+            }
+        }
     }
 
     fn origin(&self) -> &str {
@@ -379,7 +559,11 @@ impl Client {
             && let Some(body) = request
                 .body
                 .as_ref()
-                .filter(|b| b.len() > COMPRESS_OVER && !carries_token(b))
+                .filter(|b| {
+                    // Export lines contain only tokenless views.
+                    b.len() > COMPRESS_OVER
+                        && (request.content_type == "application/x-ndjson" || !carries_token(b))
+                })
             // Compressing in memory doesn't fail, and the body can go as it is if it did.
             && let Ok(compressed) = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)
         {
@@ -405,12 +589,20 @@ impl Client {
         request: &Prepared,
         compressed: Option<&[u8]>,
     ) -> Result<Reply, ClientError> {
+        self.retrying_with(|limits| self.attempt(request, compressed, limits))
+    }
+
+    /// [`Self::retrying`] with any `attempt`, given the [`Limits`] of each.
+    fn retrying_with<R>(
+        &self,
+        mut attempt: impl FnMut(Limits) -> Result<R, ureq::Error>,
+    ) -> Result<R, ClientError> {
         let start = Instant::now();
         let mut cause = None;
         let mut reached = false;
         loop {
             let limits = self.policy.limits(reached, start.elapsed());
-            let failure = match self.attempt(request, compressed, limits) {
+            let failure = match attempt(limits) {
                 Ok(reply) => return Ok(reply),
                 Err(e) if is_transport(&e) => e,
                 Err(e) => return Err(ClientError::Request(e)),
@@ -453,6 +645,65 @@ impl Client {
         compressed: Option<&[u8]>,
         limits: Limits,
     ) -> Result<Reply, ureq::Error> {
+        let mut builder = self.builder(request);
+        if compressed.is_some() {
+            builder = builder.header(http::header::CONTENT_ENCODING, ZSTD);
+        }
+        let mut response = if let Some(body) = compressed.or(request.body.as_deref()) {
+            let http = builder
+                .header(http::header::CONTENT_TYPE, request.content_type)
+                .body(body)?;
+            self.agent.run(
+                self.agent
+                    .configure_request(http)
+                    .timeout_global(Some(limits.whole))
+                    .timeout_resolve(Some(limits.connect))
+                    .timeout_connect(Some(limits.connect))
+                    .build(),
+            )?
+        } else {
+            let http = builder.body(())?;
+            self.agent.run(
+                self.agent
+                    .configure_request(http)
+                    .timeout_global(Some(limits.whole))
+                    .timeout_resolve(Some(limits.connect))
+                    .timeout_connect(Some(limits.connect))
+                    .build(),
+            )?
+        };
+        let (status, versions, zstd) = head(&response);
+        let body = response.body_mut().read_to_vec()?;
+        Ok(Reply {
+            status,
+            versions,
+            zstd,
+            body,
+        })
+    }
+
+    /// One attempt at a streamed answer, a `GET` with no body: the request out and the
+    /// answer's headers in, within `limits`; its body then has [`STREAMED_BODY`].
+    fn open(
+        &self,
+        request: &Prepared,
+        limits: Limits,
+    ) -> Result<http::Response<ureq::Body>, ureq::Error> {
+        let http = self.builder(request).body(())?;
+        self.agent.run(
+            self.agent
+                .configure_request(http)
+                .timeout_resolve(Some(limits.connect))
+                .timeout_connect(Some(limits.connect))
+                .timeout_send_request(Some(limits.whole))
+                .timeout_recv_response(Some(limits.whole))
+                .timeout_recv_body(Some(STREAMED_BODY))
+                .build(),
+        )
+    }
+
+    /// `request`'s method, address and headers: the token, the agent and what it asks for.
+    fn builder(&self, request: &Prepared) -> http::request::Builder {
         let mut builder = http::Request::builder()
             .method(http_method(request.method))
             .uri(&request.uri)
@@ -480,53 +731,25 @@ impl Client {
             // A Structured Field String, so quoted (IETF draft -09).
             builder = builder.header(HEADER_IDEMPOTENCY_KEY, format!("\"{key}\""));
         }
-        if compressed.is_some() {
-            builder = builder.header(http::header::CONTENT_ENCODING, ZSTD);
-        }
-        let mut response = if let Some(body) = compressed.or(request.body.as_deref()) {
-            let http = builder
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(body)?;
-            self.agent.run(
-                self.agent
-                    .configure_request(http)
-                    .timeout_global(Some(limits.whole))
-                    .timeout_resolve(Some(limits.connect))
-                    .timeout_connect(Some(limits.connect))
-                    .build(),
-            )?
-        } else {
-            let http = builder.body(())?;
-            self.agent.run(
-                self.agent
-                    .configure_request(http)
-                    .timeout_global(Some(limits.whole))
-                    .timeout_resolve(Some(limits.connect))
-                    .timeout_connect(Some(limits.connect))
-                    .build(),
-            )?
-        };
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-        };
-        let versions = Versions {
-            api: header(HEADER_API_VERSION),
-            min_cli: header(HEADER_MIN_CLI_VERSION),
-        };
-        let zstd = header(http::header::CONTENT_ENCODING.as_str())
-            .is_some_and(|coding| coding.trim().eq_ignore_ascii_case(ZSTD));
-        let status = response.status().as_u16();
-        let body = response.body_mut().read_to_vec()?;
-        Ok(Reply {
-            status,
-            versions,
-            zstd,
-            body,
-        })
+        builder
     }
+}
+
+/// An answer's status, version headers, and whether its body is zstd.
+fn head(response: &http::Response<ureq::Body>) -> (u16, Versions, bool) {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+    };
+    let versions = Versions {
+        api: header(HEADER_API_VERSION),
+        min_cli: header(HEADER_MIN_CLI_VERSION),
+    };
+    let zstd = header(http::header::CONTENT_ENCODING.as_str())
+        .is_some_and(|coding| coding.trim().eq_ignore_ascii_case(ZSTD));
+    (response.status().as_u16(), versions, zstd)
 }
 
 /// Whether a request body carries a claim token, as `renew`'s and `release`'s do, and
@@ -544,6 +767,7 @@ fn carries_token(body: &[u8]) -> bool {
 /// A request ready to send: the same bytes, headers and key on every attempt.
 #[derive(Debug)]
 struct Prepared {
+    content_type: &'static str,
     method: Method,
     uri: String,
     accept: &'static str,
@@ -861,28 +1085,6 @@ fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
     error_reply(reply)
 }
 
-/// Turns an NDJSON answer into validated JSON lines, or the error it ends in.
-fn interpret_ndjson<T: DeserializeOwned>(reply: &Reply) -> Result<Vec<String>, ClientError> {
-    check_versions(&reply.versions)?;
-    if !(200..300).contains(&reply.status) {
-        return error_reply(reply);
-    }
-    if reply.body.is_empty() {
-        return Ok(Vec::new());
-    }
-    let body = reply.body.strip_suffix(b"\n").unwrap_or(&reply.body);
-    let mut lines = Vec::new();
-    for raw in body.split(|b| *b == b'\n') {
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let _: T = serde_json::from_slice(raw).map_err(ResponseError::Unreadable)?;
-        // `serde_json::from_slice` accepted `raw`, so it is valid UTF-8.
-        let text = String::from_utf8(raw.to_vec())
-            .expect("bytes accepted by serde_json::from_slice are UTF-8");
-        lines.push(text);
-    }
-    Ok(lines)
-}
-
 fn error_reply<T>(reply: &Reply) -> Result<T, ClientError> {
     match serde_json::from_slice::<Problem>(&reply.body) {
         Ok(problem) => Err(ClientError::Server(problem)),
@@ -909,39 +1111,16 @@ fn check_versions(v: &Versions) -> Result<(), VersionError> {
     if api > API_VERSION {
         return Err(VersionError::ServerNewer { server: api });
     }
-    let min = SemVer::parse(min).ok_or(VersionError::Unreadable {
+    let min = CliVersion::parse(min).ok_or(VersionError::Unreadable {
         header: HEADER_MIN_CLI_VERSION,
     })?;
-    let ours = SemVer::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
+    let ours = CliVersion::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
     if min > ours {
         return Err(VersionError::CliTooOld {
             min: min.to_string(),
         });
     }
     Ok(())
-}
-
-/// `major.minor.patch`; a pre-release or build suffix is ignored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SemVer(u64, u64, u64);
-
-impl SemVer {
-    fn parse(s: &str) -> Option<Self> {
-        let core = s.trim().split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let version = Self(
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        );
-        parts.next().is_none().then_some(version)
-    }
-}
-
-impl core::fmt::Display for SemVer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
-    }
 }
 
 /// Why a request failed.
@@ -977,6 +1156,27 @@ pub enum ClientError {
     /// No idempotency key could be made.
     #[error("no idempotency key")]
     Key(#[source] KeyError),
+    /// A streamed answer broke off before its end: the server cut it off, the connection
+    /// dropped, or its time ran out ([`Client::stream_ndjson`]).
+    #[error("the answer from {server} broke off")]
+    Broken {
+        /// The server.
+        server: ServerUrl,
+        /// What reading it failed with.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Why [`Client::stream_ndjson`] ended early.
+#[derive(Debug, thiserror::Error)]
+pub enum NdjsonError {
+    /// The request or its answer failed.
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    /// The caller's handling of a line failed.
+    #[error("a line couldn't be handed on")]
+    Each(#[source] io::Error),
 }
 
 impl ClientError {
@@ -985,7 +1185,9 @@ impl ClientError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Server(p) => p.code(),
-            Self::Unreachable { .. } | Self::Status(502..=504) => ExitCode::Unreachable,
+            Self::Unreachable { .. } | Self::Broken { .. } | Self::Status(502..=504) => {
+                ExitCode::Unreachable
+            }
             Self::Version(_) | Self::Status(426) => ExitCode::VersionMismatch,
             Self::Status(401 | 403) => ExitCode::Unauthorized,
             Self::Status(_) | Self::Response(_) | Self::Request(_) | Self::Key(_) => {
@@ -1005,7 +1207,7 @@ pub enum VersionError {
         server: u16,
     },
     /// The server no longer supports this CLI.
-    #[error("the server needs CLI {min} or newer, and this is {CLI_VERSION}")]
+    #[error("{}", cli_too_old(min, &CLI_VERSION))]
     CliTooOld {
         /// The oldest CLI the server supports.
         min: String,
@@ -1033,7 +1235,7 @@ pub enum ResponseError {
     /// The answer says it is zstd and doesn't decompress.
     #[error("the server's compressed answer couldn't be read")]
     Undecompressible(#[source] std::io::Error),
-    /// The answer is over 10 MiB once decompressed.
+    /// The answer is over 32 MiB once decompressed.
     #[error("the server's answer is over {MAX_ANSWER} bytes")]
     TooLarge,
     /// The answer isn't the type the operation returns.
@@ -1085,6 +1287,19 @@ mod tests {
         After(Duration, Box<Self>),
         /// Reads the request, then answers 200 with this body in zstd.
         Zstd(&'static str),
+        /// Reads the request, then answers 200 in chunks, each after `pause`, and ends the
+        /// answer properly only if `end`: otherwise it closes the connection, as `musterd`
+        /// cuts off an export whose page failed.
+        Chunked {
+            chunks: Vec<String>,
+            pause: Duration,
+            end: bool,
+        },
+        /// Reads the request, then answers 200 with these lines in zstd, flushed but with
+        /// the frame never finished, and a `Content-Length` that matches: the HTTP answer
+        /// is whole, its zstd stream cut off, as a proxy that ended a cut-off chunked
+        /// answer cleanly would pass it on.
+        ZstdUnfinished(&'static str),
     }
 
     fn ok(body: &str) -> Act {
@@ -1237,6 +1452,37 @@ mod tests {
                 )?;
                 out.write_all(&body)
             }
+            Act::ZstdUnfinished(lines) => {
+                let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0)?;
+                encoder.write_all(lines.as_bytes())?;
+                encoder.flush()?;
+                let body = encoder.get_ref().clone();
+                write!(
+                    out,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     Content-Encoding: zstd\r\n{HEADER_API_VERSION}: {API_VERSION}\r\n\
+                     {HEADER_MIN_CLI_VERSION}: {CLI_VERSION}\r\n\r\n",
+                    body.len()
+                )?;
+                out.write_all(&body)
+            }
+            Act::Chunked { chunks, pause, end } => {
+                write!(
+                    out,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\
+                     {HEADER_API_VERSION}: {API_VERSION}\r\n\
+                     {HEADER_MIN_CLI_VERSION}: {CLI_VERSION}\r\n\r\n"
+                )?;
+                for chunk in chunks {
+                    std::thread::sleep(*pause);
+                    write!(out, "{:x}\r\n{chunk}\r\n", chunk.len())?;
+                    out.flush()?;
+                }
+                if *end {
+                    out.write_all(b"0\r\n\r\n")?;
+                }
+                Ok(())
+            }
             Act::Unversioned(body) => write!(
                 out,
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1274,6 +1520,8 @@ mod tests {
             deadline: Duration::from_millis(900),
             unreachable: Duration::from_millis(900),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         }
     }
 
@@ -1293,6 +1541,8 @@ mod tests {
             deadline: Duration::from_secs(10),
             unreachable: Duration::from_secs(10),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         }
     }
 
@@ -1442,11 +1692,115 @@ mod tests {
         let c = client(&server);
         let got: serde_json::Value = c.read("/ready", &[]).unwrap();
         assert_eq!(value(&got), r#"{"a":1}"#);
-        let lines = c.read_ndjson::<serde_json::Value>("/export", &[]).unwrap();
+        let mut lines = Vec::new();
+        c.stream_ndjson::<serde_json::Value>("/export", &[], |line| {
+            lines.push(line.to_owned());
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(lines, [r#"{"a":1}"#, r#"{"a":2}"#]);
         for s in server.seen() {
             assert_eq!(s.headers["accept-encoding"], "zstd");
         }
+    }
+
+    /// Every line [`Client::stream_ndjson`] hands over, and how it ended.
+    fn streamed(c: &Client) -> (Vec<String>, Result<(), NdjsonError>) {
+        let mut lines = Vec::new();
+        let end = c.stream_ndjson::<serde_json::Value>("/export", &[], |line| {
+            lines.push(line.to_owned());
+            Ok(())
+        });
+        (lines, end)
+    }
+
+    #[test]
+    fn a_streamed_answer_outlasts_the_request_deadline_and_the_answer_cap() {
+        // 34 chunks of 1 MiB of lines, 40 ms apart: 34 MiB in 1.36 s, against a deadline of
+        // 0.9 s and the 32 MiB cap of an answer read whole.
+        let line = format!("{{\"a\":\"{}\"}}\n", "x".repeat(1017));
+        assert_eq!(line.len(), 1026);
+        let chunk = line.repeat(1022);
+        let server = TestServer::start(vec![Act::Chunked {
+            chunks: vec![chunk; 34],
+            pause: Duration::from_millis(40),
+            end: true,
+        }]);
+        let (lines, end) = streamed(&client_with(&server, fast()));
+        end.unwrap();
+        assert_eq!(lines.len(), 34 * 1022);
+        assert!(lines.iter().all(|l| l.len() == 1025));
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_streamed_answer_that_breaks_off_is_exit_6_after_the_lines_it_had() {
+        let server = TestServer::start(vec![Act::Chunked {
+            chunks: vec!["{\"a\":1}\n".to_owned(), "{\"a\":2}\n".to_owned()],
+            pause: Duration::ZERO,
+            end: false,
+        }]);
+        let (lines, end) = streamed(&client(&server));
+        assert_eq!(lines, [r#"{"a":1}"#, r#"{"a":2}"#]);
+        let Err(NdjsonError::Client(e)) = end else {
+            panic!("{end:?}");
+        };
+        assert!(matches!(e, ClientError::Broken { .. }), "{e:?}");
+        assert_eq!(e.exit_code(), ExitCode::Unreachable);
+        // Never sent again: its lines were already handed on.
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_streamed_zstd_answer_whose_frame_never_ends_is_broken_not_whole() {
+        let server = TestServer::start(vec![Act::ZstdUnfinished("{\"a\":1}\n{\"a\":2}\n")]);
+        let (lines, end) = streamed(&client(&server));
+        assert_eq!(lines, [r#"{"a":1}"#, r#"{"a":2}"#]);
+        let Err(NdjsonError::Client(e)) = end else {
+            panic!("an unfinished zstd frame must not pass for a whole answer: {end:?}");
+        };
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e:?}");
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_streamed_request_is_retried_until_its_answer_starts_and_a_problem_is_an_error() {
+        let busy = Act::Answer {
+            status: 503,
+            headers: Vec::new(),
+            body: serde_json::to_string(
+                &Problem::new(ExitCode::Unreachable, "the database is down").unwrap(),
+            )
+            .unwrap(),
+        };
+        let server = TestServer::start(vec![Act::Hang, busy]);
+        let (lines, end) = streamed(&client(&server));
+        assert_eq!(lines, Vec::<String>::new());
+        let Err(NdjsonError::Client(e)) = end else {
+            panic!("{end:?}");
+        };
+        assert!(matches!(e, ClientError::Server(_)), "{e:?}");
+        assert_eq!(e.exit_code(), ExitCode::Unreachable);
+        assert_eq!(server.seen().len(), 2);
+
+        // A line over the cap is refused, not held.
+        let over = format!("\"{}\"\n", "a".repeat(usize::try_from(MAX_ANSWER).unwrap()));
+        let server = TestServer::start(vec![Act::Chunked {
+            chunks: vec![over],
+            pause: Duration::ZERO,
+            end: true,
+        }]);
+        let (lines, end) = streamed(&client(&server));
+        assert_eq!(lines, Vec::<String>::new());
+        assert!(
+            matches!(
+                end,
+                Err(NdjsonError::Client(ClientError::Response(
+                    ResponseError::TooLarge
+                )))
+            ),
+            "{end:?}"
+        );
     }
 
     #[test]
@@ -1472,6 +1826,29 @@ mod tests {
         let body = serde_json::json!({"t": "a".repeat(length - r#"{"t":""}"#.len())});
         assert_eq!(body.to_string().len(), length);
         body
+    }
+
+    #[test]
+    fn import_sends_zstd_ndjson_under_the_same_key_on_retry() {
+        let server = TestServer::start(vec![Act::Hang, ok(r#"{"tasks":2,"links":1,"notes":1}"#)]);
+        let body = include_bytes!("../../../tests/golden/export.jsonl");
+        let report = client(&server).import(body.to_vec()).unwrap();
+        assert_eq!(report.tasks, 2);
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        for s in &seen {
+            assert_eq!(s.target, "/v1/import?from=muster");
+            assert_eq!(s.headers["content-type"], "application/x-ndjson");
+            assert_eq!(s.headers["content-encoding"], "zstd");
+            assert_eq!(
+                s.headers["idempotency-key"],
+                seen[0].headers["idempotency-key"]
+            );
+            assert_eq!(
+                zstd::stream::decode_all(&s.body[..]).unwrap(),
+                body.as_slice()
+            );
+        }
     }
 
     #[test]
@@ -1940,6 +2317,8 @@ mod tests {
             deadline: Duration::from_millis(2500),
             unreachable: Duration::from_secs(2),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -2011,6 +2390,8 @@ mod tests {
             deadline: Duration::from_secs(4),
             unreachable: Duration::from_millis(600),
             backoff: Duration::from_millis(20),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         };
         let start = Instant::now();
         let e = call(addr, policy);
@@ -2225,6 +2606,8 @@ mod tests {
             deadline: Duration::from_secs(1),
             unreachable: Duration::from_secs(1),
             backoff: Duration::from_millis(4),
+            busy_retries: 2,
+            busy_pause: Duration::from_millis(20),
         };
         let ends: Vec<ClientError> = std::thread::scope(|s| {
             let runs: Vec<_> = (0..30)
@@ -2280,23 +2663,48 @@ mod tests {
         }
     }
 
+    /// The answer to a request that waited too long for a turn.
+    fn answered_busy() -> Act {
+        Act::Answer {
+            status: 503,
+            headers: vec![
+                ("Content-Type", "application/problem+json".into()),
+                ("Retry-After", "1".into()),
+            ],
+            body: serde_json::to_string(&Problem::new(ExitCode::Busy, "busy").unwrap()).unwrap(),
+        }
+    }
+
     #[test]
-    fn busy_with_retry_after_is_the_callers_to_repeat_not_retried_here() {
-        // docs/concurrency.md: `musterd` has already retried its conflict; the CLI
-        // retries only a transport error or a timeout, and exit 5 tells the agent to
-        // try again after a second.
-        let busy = serde_json::to_string(&Problem::new(ExitCode::Busy, "busy").unwrap()).unwrap();
+    fn a_busy_read_is_sent_again_twice_at_most() {
+        let server = TestServer::start(vec![answered_busy(), answered_busy(), ok("{}")]);
+        let _: serde_json::Value = client(&server).read("/tasks", &[]).unwrap();
+        assert_eq!(server.seen().len(), 3);
+
         let server = TestServer::start(vec![
-            Act::Answer {
-                status: 503,
-                headers: vec![
-                    ("Content-Type", "application/problem+json".into()),
-                    ("Retry-After", "1".into()),
-                ],
-                body: busy,
-            },
+            answered_busy(),
+            answered_busy(),
+            answered_busy(),
             ok("{}"),
         ]);
+        let e = client(&server)
+            .read::<serde_json::Value>("/tasks", &[])
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
+        assert_eq!(server.seen().len(), 3);
+
+        let server = TestServer::start(vec![answered_busy(), ok("{}")]);
+        let c = client(&server).with_busy_retries(0);
+        let e = c.read::<serde_json::Value>("/tasks", &[]).unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_busy_write_is_the_callers_to_repeat_not_retried_here() {
+        // docs/concurrency.md: `musterd` has already retried its conflict, and exit 5
+        // tells the agent to try again after a second.
+        let server = TestServer::start(vec![answered_busy(), ok("{}")]);
         let start = Instant::now();
         let e = client(&server)
             .write::<_, serde_json::Value>(
@@ -2478,16 +2886,6 @@ mod tests {
         );
         assert_eq!(e.exit_code(), ExitCode::VersionMismatch);
         assert_eq!(server.seen().len(), 1);
-    }
-
-    #[test]
-    fn versions_compare_by_number_not_by_text() {
-        let v = |s| SemVer::parse(s).unwrap();
-        assert!(v("0.10.0") > v("0.9.0"));
-        assert_eq!(v("1.0.0-rc.1"), v("1.0.0"));
-        assert!(SemVer::parse("1.2").is_none());
-        assert!(SemVer::parse("1.2.3.4").is_none());
-        assert!(SemVer::parse("a.b.c").is_none());
     }
 
     #[test]

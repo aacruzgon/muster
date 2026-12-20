@@ -33,6 +33,20 @@ const CUTOFF: Param = Param::new("cutoff");
 const IDS: Param = Param::new("ids");
 const LIMIT: Param = Param::new("limit");
 
+/// The most events one batch takes, whatever larger limit was asked for.
+const SELECT_BATCH: u32 = 1000;
+/// Size only a few candidates at a time, since sizing reads both snapshots whole.
+const SIZE_BATCH: usize = 16;
+// Both budgets are under the SDK's 64 MiB message limit. Once `ConnectOptions::max_reply`
+// is here (pull request #462), derive them from it, so that they follow the connection's.
+/// The budget for a batch: far under the limit.
+const PAGE_BYTES: u64 = 8 << 20;
+/// The largest event, which goes in a batch of its own: the limit less headroom for the CBOR
+/// envelope and the extra tags the SDK's CBOR variant can use for typed numbers.
+const SINGLE_EVENT_BYTES: u64 = 60 << 20;
+/// Covers the columns outside the snapshots, including the projected event and task keys.
+const ROW_OVERHEAD: u64 = 1024;
+
 /// How many events one delete transaction takes, well inside the transaction timeout.
 const DELETE_BATCH: usize = 500;
 
@@ -88,14 +102,21 @@ macro_rules! superseded {
 const MARKER: &str = "RETURN [record::exists(event_archive:run), \
     $cutoff <= time::now() - 365d AND $cutoff > time::now() - 365d - 1m];";
 
-/// The oldest archivable events, one more than the limit to tell whether more are left.
-const SELECT: &str = concat!(
-    "SELECT *, record::id(id) AS key, \
-     IF task != NONE { record::id(task) } ELSE { NONE } AS task_key \
-     FROM event WHERE at < $cutoff AND (task = NONE OR (",
+/// The oldest eligible ids, one extra so a full batch knows whether another follows.
+const CANDIDATES: &str = concat!(
+    "SELECT id, at FROM event WHERE at < $cutoff AND (task = NONE OR (",
     superseded!(),
     ")) ORDER BY at, id LIMIT $limit"
 );
+
+/// The two snapshots account for most of each row's size on the SDK's CBOR connection.
+const SIZES: &str = "SELECT id, record::id(id) AS key, at, \
+     bytes::len(encoding::cbor::encode([before, after])) AS size FROM $ids ORDER BY at, id";
+
+/// Only the whole rows that fit the reply budget, in the candidates' order.
+const SELECT: &str = "SELECT *, record::id(id) AS key, \
+     IF task != NONE { record::id(task) } ELSE { NONE } AS task_key \
+     FROM $ids ORDER BY at, id";
 
 /// The first of `$ids` the archive may not delete: one no older than the cut-off, or its
 /// task's newest event or newest status-recording event. An id no longer there isn't
@@ -106,11 +127,13 @@ const RETAINED: &str = concat!(
     ")) LIMIT 1"
 );
 
-/// The archive's delete: the only `DELETE` of an event in the store. The guard reads the
+/// The archive's delete: the only `DELETE` of an event in the store. It answers each deleted
+/// event's id and not the event, so that no list of ids, however large the events it names,
+/// outgrows a reply. The guard reads the
 /// cut-off from `event_archive:run`, which never outlives the transaction: a `CREATE`, so a
 /// marker some other write left behind fails the archive loudly instead of being reused.
 const DELETE: &str = "CREATE event_archive:run SET cutoff = $cutoff RETURN NONE; \
-    DELETE $ids RETURN BEFORE; \
+    DELETE $ids RETURN VALUE record::id($before.id); \
     DELETE event_archive:run RETURN NONE;";
 
 #[derive(Debug, Deserialize)]
@@ -169,25 +192,33 @@ pub(crate) async fn archivable_events(
 ) -> StoreResult<ArchivableEvents> {
     let cutoff = event_archive_cutoff(now);
     let at = datetime(cutoff)?;
-    let wanted = usize::try_from(limit.get())
-        .map_err(|_| StoreError::Unavailable(Box::new(CountOverflow)))?;
-    let fetch = i64::from(limit.get()) + 1;
+    let limit = limit.get().min(SELECT_BATCH);
+    let wanted =
+        usize::try_from(limit).map_err(|_| StoreError::Unavailable(Box::new(CountOverflow)))?;
+    let fetch = i64::from(limit) + 1;
     store
         .read(|tx| async move {
             let result = async {
                 let mut res = tx
-                    .run(Stmt::new(SELECT).bind(CUTOFF, at).bind(LIMIT, fetch))
+                    .run(Stmt::new(CANDIDATES).bind(CUTOFF, at).bind(LIMIT, fetch))
                     .await?;
-                let mut events = rows(&mut res, 0)?
-                    .into_iter()
-                    .map(|row| {
-                        let row: EventRow =
-                            serde_json::from_value(row).map_err(BadRecord::Fields)?;
-                        row.entry()
-                    })
-                    .collect::<Result<Vec<_>, Fail>>()?;
-                let has_more = events.len() > wanted;
-                events.truncate(wanted);
+                let mut ids: Vec<RecordId> = res.take((0, "id"))?;
+                let keep = sized_prefix(&tx, &ids[..ids.len().min(wanted)]).await?;
+                let has_more = keep < ids.len();
+                ids.truncate(keep);
+                let events = if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut res = tx.run(Stmt::new(SELECT).bind(IDS, ids)).await?;
+                    rows(&mut res, 0)?
+                        .into_iter()
+                        .map(|row| {
+                            let row: EventRow =
+                                serde_json::from_value(row).map_err(BadRecord::Fields)?;
+                            row.entry()
+                        })
+                        .collect::<Result<Vec<_>, Fail>>()?
+                };
                 Ok(ArchivableEvents {
                     cutoff,
                     events,
@@ -198,6 +229,31 @@ pub(crate) async fn archivable_events(
             (tx, result)
         })
         .await
+}
+
+/// Count the oldest candidates that fit, in the same snapshot as their full read.
+async fn sized_prefix(tx: &Tx, ids: &[RecordId]) -> Result<usize, Fail> {
+    let mut used = 0_u64;
+    let mut keep = 0;
+    for batch in ids.chunks(SIZE_BATCH) {
+        let mut res = tx.run(Stmt::new(SIZES).bind(IDS, batch.to_vec())).await?;
+        let sizes: Vec<u64> = res.take((0, "size"))?;
+        let keys: Vec<String> = res.take((0, "key"))?;
+        for (size, key) in sizes.into_iter().zip(keys) {
+            let bytes = size.saturating_add(ROW_OVERHEAD);
+            let next = used.saturating_add(bytes);
+            if keep != 0 && next > PAGE_BYTES {
+                return Ok(keep);
+            }
+            if bytes > SINGLE_EVENT_BYTES {
+                let id = EventId::new(key).map_err(|_| BadRecord::Key("event"))?;
+                return Err(StoreError::EventTooLarge { id, bytes }.into());
+            }
+            used = next;
+            keep += 1;
+        }
+    }
+    Ok(keep)
 }
 
 /// [`crate::Store::delete_archived_events`]: checks every id in one read-only snapshot, then

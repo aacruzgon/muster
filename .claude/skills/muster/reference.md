@@ -1,12 +1,13 @@
 # Muster CLI reference
 
-A summary of what an agent uses most, checked against `muster --help` (CLI 0.1.0) and the docs
-on 2026-12-10. [CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands) is the full reference;
+A summary of what an agent uses most, checked against `muster --help` (CLI 0.2.0) and the docs
+on 2026-12-14. [CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands) is the full reference;
 `muster <command> --help` is the installed CLI's own.
 
 ## Who you are, which project, which token
 
-Every command takes `--json`, `--project P` and `--agent NAME`
+Every command takes `--json` and `--agent NAME`. `--project P` is also available except on
+`import` and `export`, which refuse it
 ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands)).
 
 - **Agent:** `<machine>:<name>`. The machine comes from `~/.config/muster/config.toml`
@@ -19,6 +20,28 @@ Every command takes `--json`, `--project P` and `--agent NAME`
   `MUSTER_TASK` names. So a worker that closes or blocks *another* task (a duplicate it found)
   gets that task's own answer, not exit 4. `--force` ignores the environment's token, and
   `--force` with `--token` is refused (exit 1).
+- **Token on a descriptor:** `renew`, `release`, `close` and `block` also take `--token-fd N`
+  (the read end of a pipe the token was written into) or `--token-socket M` (the CLI's end of
+  a Unix socket pair: it sends back a socket of its own, and the caller writes the token into
+  it only after checking its peer is the child). Either keeps the token out of the command line
+  and the environment; each descriptor serves one call. The three token flags exclude each
+  other and `--force`, and win over `MUSTER_TOKEN`. A descriptor that isn't open or gives no
+  claim token is exit 1, with no fall back. On Linux the CLI makes itself non-dumpable before
+  it reads, but a process of the same user that gets in between its `exec` and that call keeps
+  what it took. `--token-socket` closes the descriptor-copy path, which `--token-fd` leaves
+  open; neither stops a process that opened the CLI's memory or attached to it then (any
+  process of the user under `ptrace_scope` 0, only an ancestor under 1)
+  ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands)).
+- **A claim's token on a socket:** `muster claim [ID] --token-socket M` keeps a new claim's
+  token off standard output, which another process of the user can read through
+  `/proc/<pid>/fd/1` when it is a pipe. The CLI hides itself and hands over its socket as above
+  before it connects to the server; the caller checks the peer and writes one newline into the
+  socket to say it took it; only then is the claim made, and the token is written there, one
+  line, never on stdout, which shows `<on socket>` in its place (`--json`: in `token`). A socket
+  that can't be used, or no newline within 30 seconds, is exit 1 with nothing claimed. A token
+  that can't be delivered once claimed is exit 1, never printed, and a new claim is released.
+  The same window is left: a process that opened the CLI's memory or attached to it before it
+  hid itself can read the token from memory.
 
 ## Commands
 
@@ -30,16 +53,17 @@ Reads:
 | `muster show ID [--notes] [--events]` | One task, with its links, claim, notes and history |
 | `muster show ID --brief` | The Markdown brief a worker is started with (not with `--json`) |
 | `muster list [--status S] [--mine] [--label L] [--limit N] [--after ID]` | Tasks by status: `open`, `in_progress`, `blocked`, `closed`, in id order; every page unless `--limit` or `--after` asks for one, which then ends `more: --after ID` (JSON `next`) |
+| `muster graph ID [--depth 3]` | What blocks the task and what it blocks, with its parent and children, as a tree. JSON has `truncated: true` if the server omitted edges at its size limit |
 | `muster search TEXT [--limit 20]` | Full-text search; every word must appear somewhere in the task or its notes |
 | `muster status` / `muster doctor` | Reachability and versions / health checks |
 | `muster schema NAME` | The JSON Schema of a command's `--json` output (`muster schema problem` for errors) |
 
-The holder's writes (token from the environment or `--token`):
+The holder's writes (token from the environment, `--token`, `--token-fd` or `--token-socket`):
 
 | Command | Does |
 | --- | --- |
-| `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready one; prints the token (`--json`: `ClaimResponse`, token in `token`) |
-| `muster renew ID [--lease 15m]` | Extend the lease, or revive an expired one if nobody took the task since |
+| `muster claim [ID] [--lease 15m] [--token-socket M]` | Claim the task, or the top ready one; prints the token (`--json`: `ClaimResponse`, token in `token`), or with `--token-socket` writes it to a socket and prints `<on socket>` |
+| `muster renew ID [--lease 15m]` | Extend the lease (never to before its current end), or revive an expired one if nobody took the task since |
 | `muster note ID [--kind progress\|finding\|question\|report]` | Add a note from stdin (anyone may note any task) |
 | `muster release ID [--note - [--note-kind K]]` | Give the task back to ready |
 | `muster close ID [--outcome done\|wontfix\|duplicate\|superseded] [--report -]` | Close it |
@@ -78,12 +102,12 @@ the server checks only the machine token, the claim token and `--force`.
 
 Nothing in Muster's guarantees depends on Rex ([Muster without Rex](https://github.com/aacruzgon/muster/blob/main/docs/without-rex.md)).
 
-- **`muster run`** (roadmap C4, not in the CLI yet) will do for one command what
+- **`muster run --task ID|--next -- COMMAND`** does for one command what
   `rex-agent spawn --task` does: claim, run the command with `MUSTER_AGENT`, `MUSTER_TASK`,
   `MUSTER_TOKEN`, `MUSTER_PROJECT` and a `MUSTER_REPORT` file, renew on a timer, and close
   (`--close-on-success`), block (`--block-on CODE`) or release when it exits
   ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#muster-run)).
-- **By hand, today:**
+- **By hand:**
 
   ```sh
   export MUSTER_AGENT=build-1

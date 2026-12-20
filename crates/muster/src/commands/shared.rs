@@ -73,6 +73,11 @@ pub enum CommandError {
     /// itself is `show`'s JSON.
     #[error("--brief prints Markdown, not JSON: leave out --json, or --brief for the task's JSON")]
     BriefIsText,
+    /// An explicit `--project` would silently export every project.
+    #[error(
+        "per-project export isn't built yet. Without --project, export writes the whole database"
+    )]
+    ProjectExportUnsupported,
     /// A `muster schema` name that names no output.
     #[error("`{name}` names no output; the names are: {}", super::schema::names().join(", "))]
     UnknownSchema {
@@ -80,7 +85,10 @@ pub enum CommandError {
         name: String,
     },
     /// A command that needs a claim token and has none.
-    #[error("`{verb}` needs a claim token: --token, or MUSTER_TOKEN with MUSTER_TASK set")]
+    #[error(
+        "`{verb}` needs a claim token: --token, --token-fd or --token-socket, or \
+         MUSTER_TOKEN with MUSTER_TASK set"
+    )]
     NoToken {
         /// The command.
         verb: &'static str,

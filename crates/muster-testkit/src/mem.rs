@@ -6,7 +6,8 @@
 //!
 //! Every call is one atomic step behind one [`Mutex`]: a write works on a copy of the
 //! state and replaces the state only when it succeeds, so a refused write leaves nothing
-//! behind, and `expire_all` really is all or nothing. Every state change goes through
+//! behind; `expire_all` ends every claim in one step, which the SurrealDB store does a task
+//! at a time. Every state change goes through
 //! `muster-core`'s decisions ([`decide_claim`], [`decide_renewal`],
 //! [`decide_holder_action`], [`decide_edit`], [`decide_expiry`], [`decide_expire_all`],
 //! [`assess`] and [`transition`]); the store holds no lifecycle rule of its own, so it
@@ -49,9 +50,10 @@
 //!   (docs/data-model.md).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -67,11 +69,11 @@ use muster_core::{
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
-    InboxQuery, Missing, NewNote, NewTask, PendingPush, PushBacklog, PushSettled, ReadyQuery,
-    Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
-    TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
-    event_archive_cutoff,
+    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPage, ExportPages,
+    HistoryRequest, Inbox, InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog,
+    PushSettled, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, ShowRequest, Store,
+    StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED,
+    UnreadInbox, WriteContext, Written, event_archive_cutoff, history_cut, within_bytes,
 };
 use serde_json::{Map, Value, json};
 
@@ -152,6 +154,23 @@ fn policy(lease: Lease) -> LeasePolicy {
 struct StoredEvent {
     entry: HistoryEntry,
     machine: Machine,
+}
+
+/// The page `page` asks for of a task's `entries`, in commit order, cut as every store cuts it
+/// ([`history_cut`]).
+fn history_page<T>(
+    mut entries: Vec<(HistoryPosition, T)>,
+    page: HistoryRequest,
+    bytes: NonZeroU64,
+    size: fn(&T) -> u64,
+) -> (Vec<T>, Option<HistoryPosition>) {
+    entries.retain(|(at, _)| page.after.is_none_or(|after| *at > after));
+    let sizes: Vec<_> = entries.iter().map(|(at, e)| (*at, size(e))).collect();
+    let (keep, next) = history_cut(&sizes, page.limit, bytes);
+    (
+        entries.into_iter().take(keep).map(|(_, e)| e).collect(),
+        next,
+    )
 }
 
 /// A note with its `note_added` event's place in the task's history, and the order it
@@ -374,10 +393,21 @@ impl State {
     /// A task's notes in commit order: by their `note_added` event's place, then the order
     /// they were written in (SurrealDB's `ORDER BY task_rev, task_seq, id`).
     fn notes_of(&self, id: &TaskId) -> Vec<Note> {
+        self.places_of(id)
+            .into_iter()
+            .map(|(_, note)| note)
+            .collect()
+    }
+
+    /// [`State::notes_of`], each note with its place in the task's history.
+    fn places_of(&self, id: &TaskId) -> Vec<(HistoryPosition, Note)> {
         let mut found: Vec<&StoredNote> =
             self.notes.iter().filter(|n| n.note.task == *id).collect();
         found.sort_by_key(|n| (n.place, n.seq));
-        found.into_iter().map(|n| n.note.clone()).collect()
+        found
+            .into_iter()
+            .map(|n| (n.place, n.note.clone()))
+            .collect()
     }
 
     /// A task's events in commit order.
@@ -631,6 +661,7 @@ struct Tx<'a> {
     stamp_base: Timestamp,
     bumped: BTreeSet<TaskId>,
     seqs: BTreeMap<TaskId, u16>,
+    importing: bool,
     wrote_task: bool,
     entries: Vec<HistoryEntry>,
 }
@@ -651,6 +682,7 @@ impl<'a> Tx<'a> {
             stamp_base,
             bumped: BTreeSet::new(),
             seqs: BTreeMap::new(),
+            importing: false,
             wrote_task: false,
             entries: Vec::new(),
         }
@@ -740,6 +772,12 @@ impl<'a> Tx<'a> {
         self.st.next_event = number
             .checked_add(1)
             .ok_or(Internal::Exhausted("event ids"))?;
+        let mut after = after;
+        if self.importing
+            && let Some(fields) = &mut after
+        {
+            fields["imported"] = true.into();
+        }
         let entry = HistoryEntry {
             id: EventId::new(format!("e{number:016x}")).map_err(Internal::from)?,
             task: Some(EventTask {
@@ -775,6 +813,7 @@ impl<'a> Tx<'a> {
         self.st.feed.push(ChangeSet {
             versionstamp: stamp,
             entries: self.entries,
+            projects: Vec::new(),
         });
         Ok(())
     }
@@ -1172,12 +1211,13 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
     }
 }
 
-/// The words of `text`, lowercased, with a plural `s` dropped: a stand-in for the
-/// SurrealDB analyzer (`blank` and `class` tokenizers, `lowercase`, `snowball(english)`)
-/// that gets the common cases right.
+/// The words of `text`, lowercased, with a plural `s` dropped and stopwords left out
+/// ([`muster_core::STOPWORDS`]): a stand-in for the SurrealDB analyzer (`fn::search_words`,
+/// the `blank` and `class` tokenizers, `lowercase`, `snowball(english)`) that gets the common
+/// cases right.
 fn terms(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+        .filter(|w| !w.is_empty() && !muster_core::is_stopword(w))
         .map(|w| {
             let w = w.to_lowercase();
             match w.strip_suffix('s') {
@@ -1198,8 +1238,8 @@ fn widen(n: usize) -> u64 {
 }
 
 /// The query's words: split at whitespace, each into its terms, a repeated word once.
-/// A word with no term in it (punctuation alone) is dropped, which is the store's rule;
-/// [`SearchText`] guarantees that some word is left.
+/// A word with no term in it (punctuation or a stopword alone) is dropped, which is the
+/// store's rule; [`SearchText`] guarantees that some word is left.
 fn words(text: &str) -> Vec<Vec<String>> {
     text.split_whitespace()
         .map(terms)
@@ -1299,6 +1339,25 @@ impl<'a> Anchors<'a> {
     }
 }
 
+/// An export's pages of `items`, as the SurrealDB store cuts them: runs of at most `page`
+/// items, each ending with the item that takes its text to `bytes` or past it.
+fn cut<T>(
+    mut left: &[T],
+    page: usize,
+    bytes: NonZeroU64,
+    len: fn(&T) -> u64,
+) -> impl Iterator<Item = &[T]> {
+    core::iter::from_fn(move || {
+        if left.is_empty() {
+            return None;
+        }
+        let run = within_bytes(left.iter().take(page).map(len), bytes);
+        let (head, tail) = left.split_at(run);
+        left = tail;
+        Some(head)
+    })
+}
+
 #[expect(
     clippy::unused_async_trait_impl,
     reason = "MemStore does no I/O: every method finishes at once, but the trait's methods are async (rust-style rule 15)"
@@ -1395,6 +1454,45 @@ impl Store for MemStore {
         Ok(st.links_around(id, depth))
     }
 
+    async fn graph(
+        &self,
+        id: &TaskId,
+        depth: NonZeroU32,
+    ) -> StoreResult<muster_store::DependencyGraph> {
+        let st = self.lock();
+        if !st.tasks.contains_key(id) {
+            return Err(not_found_task(id));
+        }
+        let mut walk = muster_store::GraphWalk::new(id);
+        for _ in 0..depth.get() {
+            for link in &st.links {
+                walk.visit(link);
+            }
+            if !walk.advance() {
+                break;
+            }
+        }
+        let walked = walk.finish();
+        let tasks = walked
+            .tasks
+            .iter()
+            .filter_map(|id| st.tasks.get(id))
+            .map(|task| muster_store::DependencyTask {
+                id: task.id.clone(),
+                title: task.title.clone(),
+                kind: task.kind,
+                status: task.status(),
+                claimed_by: task.claim().map(|c| c.agent.clone()),
+                blocked_on: task.state().blocked().map(|b| b.on),
+            })
+            .collect();
+        Ok(muster_store::DependencyGraph {
+            tasks,
+            links: walked.links,
+            truncated: walked.truncated,
+        })
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         let st = self.lock();
         if !st.tasks.contains_key(id) {
@@ -1411,38 +1509,69 @@ impl Store for MemStore {
         Ok(st.events_of(id))
     }
 
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
+    async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
         // One lock: the four parts are one snapshot.
         let st = self.lock();
+        let task = st.read_task(id)?.clone();
+        let (notes, notes_next) = request.notes.map_or_else(Default::default, |page| {
+            history_page(st.places_of(id), page, request.bytes, Note::text_len)
+        });
+        let (events, events_next) = request.events.map_or_else(Default::default, |page| {
+            let events = st
+                .events_of(id)
+                .into_iter()
+                .filter_map(|e| Some((e.task.as_ref()?.position, e)))
+                .collect();
+            history_page(events, page, request.bytes, HistoryEntry::text_len)
+        });
         Ok(TaskSnapshot {
-            task: st.read_task(id)?.clone(),
+            task,
             links: st.links_around(id, NonZeroU32::MIN),
-            notes: st.notes_of(id),
-            events: st.events_of(id),
+            notes,
+            notes_next,
+            events,
+            events_next,
         })
     }
 
-    async fn export(&self) -> StoreResult<ExportSnapshot> {
-        // One lock: every project, task, edge and note in one snapshot.
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+        // One lock: every project, task, edge and note in one snapshot, cut into pages as
+        // the SurrealDB store's are. A bad record ends the export, as there.
         let st = self.lock();
-        let projects = st.projects.values().cloned().collect();
-        let tasks = st
-            .tasks
-            .keys()
-            .map(|id| st.read_task(id).cloned())
-            .collect::<StoreResult<Vec<_>>>()?;
+        let size = usize::try_from(page.get()).unwrap_or(usize::MAX);
+        let mut pages = vec![Ok(ExportPage::Projects(
+            st.projects.values().cloned().collect(),
+        ))];
+        let mut tasks = Vec::new();
+        for id in st.tasks.keys() {
+            match st.read_task(id) {
+                Ok(task) => tasks.push(task.clone()),
+                Err(e) => {
+                    pages.extend(
+                        cut(&tasks, size, bytes, Task::text_len)
+                            .map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
+                    );
+                    pages.push(Err(e));
+                    return ExportPages::ready(pages);
+                }
+            }
+        }
+        pages.extend(
+            cut(&tasks, size, bytes, Task::text_len).map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
+        );
         let mut links = st.links.clone();
         links.sort_by(|a, b| (a.kind(), a.from(), a.to()).cmp(&(b.kind(), b.from(), b.to())));
+        for kind in links.chunk_by(|a, b| a.kind() == b.kind()) {
+            pages.extend(kind.chunks(size).map(|c| Ok(ExportPage::Links(c.to_vec()))));
+        }
         let mut stored_notes: Vec<&StoredNote> = st.notes.iter().collect();
         stored_notes
             .sort_by(|a, b| (&a.note.task, a.place, a.seq).cmp(&(&b.note.task, b.place, b.seq)));
-        let notes = stored_notes.into_iter().map(|n| n.note.clone()).collect();
-        Ok(ExportSnapshot {
-            projects,
-            tasks,
-            links,
-            notes,
-        })
+        let notes: Vec<Note> = stored_notes.into_iter().map(|n| n.note.clone()).collect();
+        pages.extend(
+            cut(&notes, size, bytes, Note::text_len).map(|c| Ok(ExportPage::Notes(c.to_vec()))),
+        );
+        ExportPages::ready(pages)
     }
 
     async fn archivable_events(
@@ -1487,6 +1616,71 @@ impl Store for MemStore {
         let before = st.events.len();
         st.events.retain(|e| !targets.contains(&e.entry.id));
         u64::try_from(before - st.events.len()).map_err(|_| Internal::Exhausted("a count").into())
+    }
+
+    async fn import(
+        &self,
+        ctx: &WriteContext,
+        file: &muster_store::ImportFile,
+        respond: Respond<'_, muster_store::Imported>,
+    ) -> StoreResult<Written<muster_store::Imported>> {
+        use muster_store::ImportError;
+        self.write(ctx, respond, |tx| {
+            let outside = file
+                .external()
+                .into_iter()
+                .filter(|id| tx.st.tasks.contains_key(*id))
+                .cloned()
+                .collect();
+            let existing: Vec<_> = tx.st.projects.values().cloned().collect();
+            let mut plan = file.plan(&existing, &outside)?;
+            if !plan.result.skipped_links.is_empty() {
+                tx.bump_graph()?;
+            }
+            tx.importing = true;
+            for (_, p) in &file.projects {
+                tx.st.projects.insert(
+                    p.key.clone(),
+                    Project {
+                        created_at: tx.now,
+                        ..p.clone()
+                    },
+                );
+            }
+            for (line, task) in &file.tasks {
+                let mut t = task.clone();
+                t.created_at = tx.now;
+                t.updated_at = tx.now;
+                if plan.bump.contains(&t.id) {
+                    t.rev = t
+                        .rev
+                        .next()
+                        .ok_or_else(|| ImportError::Exhausted(t.id.clone()).at(*line))?;
+                }
+                tx.insert_new(t);
+                tx.event(
+                    &task.id,
+                    EventVerb::Created,
+                    None,
+                    Some(json!({
+                        "status": task.status(), "claim_epoch": task.claim_epoch()
+                    })),
+                )?;
+            }
+            for (_, note) in &file.notes {
+                record_note(tx, note)?;
+            }
+            for (line, link) in plan.links.into_iter().chain(plan.crossing) {
+                match tx.add_link(link.clone()) {
+                    Ok(()) => plan.result.links += 1,
+                    Err(e @ (StoreError::Cycle | StoreError::SecondParent)) => {
+                        return Err(ImportError::Graph(Box::new(e)).at(line));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(plan.result)
+        })
     }
 
     async fn create_task(
@@ -2224,17 +2418,37 @@ impl Store for MemStore {
         u64::try_from(kept - st.notices.len()).map_err(|_| Internal::Exhausted("a count").into())
     }
 
+    async fn owing_recipients(&self) -> StoreResult<Vec<Owing>> {
+        let st = self.lock();
+        let mut owing: Vec<Owing> = Vec::new();
+        // In key order, so each agent's first key is its first owed notice.
+        for key @ (agent, number) in st.push_owed.keys() {
+            let created_at = st.notices[key].created_at;
+            if let Some(last) = owing.last_mut().filter(|last| last.agent == *agent) {
+                last.oldest = last.oldest.min(created_at);
+            } else {
+                owing.push(Owing {
+                    agent: agent.clone(),
+                    first: *number,
+                    oldest: created_at,
+                });
+            }
+        }
+        Ok(owing)
+    }
+
     async fn pending_pushes(
         &self,
-        after: Option<(AgentId, NoticeNumber)>,
+        agent: &AgentId,
+        after: NoticeNumber,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<PendingPush>> {
         let st = self.lock();
         let limit = count(limit.get())?;
         Ok(st
             .push_owed
-            .iter()
-            .filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after))
+            .range((Bound::Excluded((agent.clone(), after)), Bound::Unbounded))
+            .take_while(|((owner, _), _)| owner == agent)
             .filter_map(|(key, tries)| {
                 st.notices.get(key).map(|notice| PendingPush {
                     notice: notice.clone(),
@@ -2276,10 +2490,26 @@ impl Store for MemStore {
     async fn push_backlog(&self, since: Timestamp) -> StoreResult<PushBacklog> {
         let st = self.lock();
         let pending = st.push_owed.len();
-        let gave_up = st.push_gave_up.values().filter(|at| **at >= since).count();
+        let mut gave_up: Vec<muster_store::GivenUpPushes> = Vec::new();
+        // Like the owed pushes, these are in recipient order.
+        for ((agent, _), &at) in &st.push_gave_up {
+            if at < since {
+                continue;
+            }
+            if let Some(last) = gave_up.last_mut().filter(|last| last.agent == *agent) {
+                last.count += 1;
+                last.latest = last.latest.max(at);
+            } else {
+                gave_up.push(muster_store::GivenUpPushes {
+                    agent: agent.clone(),
+                    count: 1,
+                    latest: at,
+                });
+            }
+        }
         Ok(PushBacklog {
             pending: u64::try_from(pending).map_err(|_| Internal::Exhausted("a count"))?,
-            gave_up: u64::try_from(gave_up).map_err(|_| Internal::Exhausted("a count"))?,
+            gave_up,
         })
     }
 
@@ -2420,11 +2650,16 @@ fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> Sto
         body,
         created_at: tx.now,
     };
+    record_note(tx, &note)?;
+    Ok(note)
+}
+
+fn record_note(tx: &mut Tx<'_>, note: &Note) -> StoreResult<()> {
     tx.event(
-        task,
+        &note.task,
         EventVerb::NoteAdded,
         None,
-        Some(json!({"kind": kind, "author": note.author})),
+        Some(json!({"kind": note.kind, "author": note.author})),
     )?;
     // The note takes its `note_added` event's place, so notes read back in commit order
     // whatever the clock did (docs/data-model.md).
@@ -2440,5 +2675,5 @@ fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> Sto
         place,
         seq,
     });
-    Ok(note)
+    Ok(())
 }

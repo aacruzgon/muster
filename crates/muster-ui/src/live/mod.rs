@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use muster::client::Client;
-use muster_core::TaskId;
+use muster_core::{AgentId, TaskId};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 
@@ -33,10 +33,11 @@ use self::kitty::Images;
 pub use self::kitty::Medium;
 use self::term::{Input, Pane, PaneSize};
 use crate::canvas::{Canvas, Frame, List, Pixels, Target};
+use crate::focus::Focus;
 use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
-use crate::snapshot::{ForYou, Snapshot};
+use crate::snapshot::{Answer, Dossiers, ForYou, History, Snapshot};
 use crate::state::Reads;
 use crate::theme::{Ink, Mode, Style, Theme};
 
@@ -46,15 +47,18 @@ pub enum Source {
     /// A running `musterd`, read every `every`.
     Server {
         /// The client, reading as the viewer (`<machine>:muster-ui`).
-        client: Client,
+        client: Box<Client>,
         /// The client reading as you (`<machine>:human`), passively: your push target
         /// and inbox, with every read.
-        you: Client,
+        you: Box<Client>,
         /// How often to read.
         every: Duration,
+        /// A third client, reading as the viewer: the detail screens' full reads, on
+        /// their own thread, so a long one never holds up the poll.
+        focus: Box<Client>,
     },
     /// A snapshot file: a still view, for review.
-    File(Snapshot),
+    File(Box<Snapshot>),
 }
 
 /// Whether to draw images.
@@ -208,8 +212,16 @@ struct View {
     hover: Option<(u16, u16)>,
     /// Mouse reports come in pixels (mode 1016 is set).
     pixel_mouse: bool,
-    /// The task a click opened, and how far it is scrolled.
+    /// The task shown as `muster show` prints it (`b` on a task's detail), and how far
+    /// it is scrolled.
     opened: Option<(TaskId, u16)>,
+    /// The detail screens a click or a key opened (05, 06), the last on top, each with
+    /// how far its text form is scrolled; Escape closes the top one.
+    details: Vec<(Focus, u16)>,
+    /// Asks the focus reader to read what a detail screen shows in full.
+    focus_ask: Option<mpsc::Sender<FocusAsk>>,
+    /// What the focus reader read.
+    focus_read: Option<Receiver<Dossiers>>,
     /// The first strip the agents' list shows, kept while the screen is elsewhere.
     agents_from: u16,
     /// The agents' list in the frame on screen, for the keys and the wheel.
@@ -323,13 +335,7 @@ impl View {
             None => (Medium::TempFile, "default"),
         };
         let now = Timestamp::now();
-        let (snapshot, fresh, read_now) = match source {
-            Source::File(s) => (s, None, None),
-            Source::Server { client, you, every } => {
-                let (rx, ask_tx) = spawn_reads(client, you, every);
-                (Snapshot::empty(now), Some(rx), Some(ask_tx))
-            }
-        };
+        let r = readers(source, now);
         let mut view = Self {
             screen: options.screen,
             text_form: false,
@@ -342,9 +348,9 @@ impl View {
                 asked: Instant::now(),
             },
             tz: options.tz,
-            snapshot,
-            fresh,
-            read_now,
+            snapshot: r.snapshot,
+            fresh: r.fresh,
+            read_now: r.read_now,
             size,
             resizing: None,
             shown: None,
@@ -352,6 +358,9 @@ impl View {
             hover: None,
             pixel_mouse,
             opened: None,
+            details: Vec::new(),
+            focus_ask: r.focus_ask,
+            focus_read: r.focus_read,
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -408,9 +417,22 @@ impl View {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            let mut polled = false;
             if let Some(rx) = &self.fresh {
                 while let Ok(next) = rx.try_recv() {
                     self.snapshot = self.snapshot.followed_by(next);
+                    dirty = true;
+                    polled = true;
+                }
+            }
+            if polled {
+                // A detail screen's tasks are read again; those whose revision hasn't
+                // moved are kept, so this costs nothing on a still board.
+                self.ask_focus();
+            }
+            if let Some(rx) = &self.focus_read {
+                while let Ok(read) = rx.try_recv() {
+                    self.snapshot.dossiers = Some(read);
                     dirty = true;
                 }
             }
@@ -622,6 +644,9 @@ impl View {
     fn back(&mut self) -> Step {
         if self.opened.take().is_some() {
             Step::Redraw
+        } else if self.details.pop().is_some() {
+            self.ask_focus();
+            Step::Redraw
         } else if self.screen == Screen::Overview {
             Step::Stay
         } else {
@@ -697,14 +722,9 @@ impl View {
                 match target {
                     Some(Target::Key('q')) => Step::Quit,
                     Some(Target::Key(k)) => self.key(k),
-                    Some(Target::Task(id)) => {
-                        self.opened = Some((id, 0));
-                        Step::Redraw
-                    }
-                    Some(Target::Back) => {
-                        self.opened = None;
-                        Step::Redraw
-                    }
+                    Some(Target::Task(id)) => self.open(Focus::Task(id)),
+                    Some(Target::Agent(agent)) => self.open(Focus::Agent(agent)),
+                    Some(Target::Back) => self.back(),
                     None => Step::Stay,
                 }
             }
@@ -735,7 +755,7 @@ impl View {
     /// A turn of the wheel over `(col, row)`, `way` -1 up and 1 down: an opened task
     /// scrolls wherever the pointer is, the agents' list only under it.
     fn wheel(&mut self, way: i32, col: u16, row: u16) -> Step {
-        if self.opened.is_some() {
+        if self.opened.is_some() || !self.details.is_empty() {
             self.scroll(way * WHEEL_LINES)
         } else if self
             .agents
@@ -750,7 +770,11 @@ impl View {
     /// Scrolls the opened task by `lines`; with none open, the agents' list, which
     /// then has the keys, by that many strips.
     fn scroll(&mut self, lines: i32) -> Step {
-        let Some((_, scroll)) = &mut self.opened else {
+        let top = match &mut self.opened {
+            Some((_, scroll)) => Some(scroll),
+            None => self.details.last_mut().map(|(_, scroll)| scroll),
+        };
+        let Some(scroll) = top else {
             let Some(list) = self.agents else {
                 return Step::Stay;
             };
@@ -785,33 +809,92 @@ impl View {
 
     /// Acts on a key.
     fn key(&mut self, k: char) -> Step {
+        let on_detail = self.opened.is_none();
+        match (k, self.details.last().map(|(f, _)| f.clone())) {
+            ('b', Some(Focus::Task(id))) if on_detail => {
+                self.opened = Some((id, 0));
+                return Step::Redraw;
+            }
+            ('a', Some(Focus::Task(id))) if on_detail => {
+                let holder = self
+                    .snapshot
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| crate::focus::holder(t).cloned());
+                return holder.map_or(Step::Stay, |a| self.open(Focus::Agent(a)));
+            }
+            ('o', Some(Focus::Agent(agent))) if on_detail => {
+                let task = crate::focus::claims(&self.snapshot, &agent)
+                    .first()
+                    .map(|t| t.id.clone());
+                return task.map_or(Step::Stay, |id| self.open(Focus::Task(id)));
+            }
+            _ => {}
+        }
         match k {
-            ' ' if self.opened.is_some() => return self.scroll(1),
+            ' ' if self.opened.is_some() || !self.details.is_empty() => return self.scroll(1),
             'j' => return self.scroll(1),
             'k' => return self.scroll(-1),
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
             '1' => self.screen = Screen::Overview,
+            '4' => self.screen = Screen::Inbox,
             '5' => self.screen = Screen::Health,
-            't' => self.text_form = !self.text_form,
+            '6' => self.screen = Screen::Debrief,
             'r' => {
                 if let Some(tx) = &self.read_now {
                     // The reader is gone only when the loop is ending.
                     let _ = tx.send(());
                 }
+                self.ask_focus();
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
+                // Reading again leaves what is open as it is.
+                return Step::Redraw;
             }
-            '2' | '3' | '4' | '6' => {
+            't' => {
+                self.text_form = !self.text_form;
+                return Step::Redraw;
+            }
+            '2' | '3' => {
                 self.note = Some((
-                    "that view comes later (Phase 4); 1 and 5 are built".to_owned(),
+                    "that view comes later (Phase 4); 1, 4, 5 and 6 are built".to_owned(),
                     Instant::now() + NOTE_FOR,
                 ));
             }
             _ => return Step::Stay,
         }
-        // A view's key leaves the task a click opened.
+        // A view's key leaves the task and the details a click opened.
         self.opened = None;
+        self.details.clear();
         Step::Redraw
+    }
+
+    /// Opens `focus`'s detail screen over what is shown, and asks for its full read.
+    fn open(&mut self, focus: Focus) -> Step {
+        self.opened = None;
+        if self.details.last().is_some_and(|(f, _)| *f == focus) {
+            return Step::Stay;
+        }
+        // Opening what is already open further down goes back to it.
+        if let Some(at) = self.details.iter().position(|(f, _)| *f == focus) {
+            self.details.truncate(at + 1);
+        } else {
+            self.details.push((focus, 0));
+        }
+        self.ask_focus();
+        Step::Redraw
+    }
+
+    /// Asks the focus reader for the detail screen on top: its tasks, each at its
+    /// revision now. Nothing when none is open or there is no server.
+    fn ask_focus(&self) {
+        let (Some(tx), Some((focus, _))) = (&self.focus_ask, self.details.last()) else {
+            return;
+        };
+        let wanted = crate::focus::wanted(&self.snapshot, focus, Timestamp::now());
+        // The reader is gone only when the loop is ending.
+        let _ = tx.send((focus.clone(), wanted));
     }
 
     /// One cell's size in pixels, when the pane says.
@@ -853,6 +936,10 @@ impl View {
 
     /// The escapes of the next frame, and what the trace says of it; the frame is
     /// then the one shown.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one frame, from what is on top to the escapes, in the order it is drawn"
+    )]
     fn compose(&mut self) -> anyhow::Result<Composed> {
         let size = self.size;
         let cell = self.cell();
@@ -860,9 +947,10 @@ impl View {
             Some(_) if self.graphics && !self.text_form && size.cols >= 60 => Pixels::Drawn,
             _ => Pixels::TextOnly,
         };
-        let screen = match (self.screen, self.text_form) {
-            (Screen::Overview, true) => Screen::Narrow,
-            (s, _) => s,
+        let screen = if self.text_form {
+            self.screen.text_form()
+        } else {
+            self.screen
         };
         // A snapshot file is a still view, shown at its own time; the server's answers
         // are shown against the clock, so their ages keep counting.
@@ -874,6 +962,11 @@ impl View {
         if let Some((id, _)) = &self.opened {
             let id = id.clone();
             self.read_task(&id, now);
+        } else if let Some((focus, _)) = self.details.last() {
+            match focus.clone() {
+                Focus::Task(id) => self.read_task(&id, now),
+                Focus::Agent(agent) => self.read_agent(&agent, now),
+            }
         }
         let mut model = Model::new(&self.snapshot, now, self.tz.clone());
         model.mark_unread(|agent| self.reads.reads.get(agent));
@@ -889,13 +982,34 @@ impl View {
                 &mut self.layout,
             );
             *scroll = (*scroll).min(most);
+        } else if let Some((focus, scroll)) = self.details.last_mut() {
+            let most = match focus {
+                Focus::Task(id) => screens::task::draw(
+                    &model,
+                    &mut canvas,
+                    self.screen,
+                    id,
+                    self.text_form,
+                    *scroll,
+                ),
+                Focus::Agent(agent) => screens::agent::draw(
+                    &model,
+                    &mut canvas,
+                    self.screen,
+                    agent,
+                    self.text_form,
+                    *scroll,
+                ),
+            };
+            *scroll = (*scroll).min(most);
         } else {
             screens::draw(screen, &model, &mut canvas);
         }
         if let Some((note, _)) = &self.note {
-            let address = match &self.opened {
-                Some((id, _)) => format!("@task/{id}"),
-                None => screen.address().to_owned(),
+            let address = match (&self.opened, self.details.last()) {
+                (Some((id, _)), _) => format!("@task/{id}"),
+                (None, Some((focus, _))) => focus.address(),
+                (None, None) => screen.address().to_owned(),
             };
             draw_note(&mut canvas, note, &address);
         }
@@ -954,14 +1068,33 @@ impl View {
         else {
             return;
         };
-        let newest = self
-            .snapshot
-            .details
-            .iter()
-            .find(|d| d.task.id == *id)
-            .and_then(|d| d.notes.as_ref())
+        // Only notes this poll read move the position: not an earlier poll's, which may
+        // not be all there is, nor those of a task whose notes weren't read at all.
+        let detail = self.snapshot.details.iter().find(|d| d.task.id == *id);
+        let Some(detail) = detail.filter(|_| !self.snapshot.busy_notes.contains_key(id)) else {
+            return;
+        };
+        let newest = detail
+            .notes
+            .as_ref()
             .and_then(|notes| notes.iter().map(|n| n.created_at).max());
         if let Some(why) = self.reads.mark(&claim.agent, newest.unwrap_or(now), now) {
+            self.note = Some((
+                format!("read positions not kept: {why}"),
+                Instant::now() + NOTE_FOR,
+            ));
+        }
+    }
+
+    /// Reads agent `agent` up to its task's newest note (or `now`, with none): its detail
+    /// shows them all.
+    fn read_agent(&mut self, agent: &AgentId, now: Timestamp) {
+        let newest = crate::focus::claims(&self.snapshot, agent)
+            .first()
+            .and_then(|t| self.snapshot.details.iter().find(|d| d.task.id == t.id))
+            .and_then(|d| d.notes.as_ref())
+            .and_then(|notes| notes.iter().map(|n| n.created_at).max());
+        if let Some(why) = self.reads.mark(agent, newest.unwrap_or(now), now) {
             self.note = Some((
                 format!("read positions not kept: {why}"),
                 Instant::now() + NOTE_FOR,
@@ -1118,8 +1251,9 @@ fn spawn_reads(
     let (ask_tx, ask_rx) = mpsc::channel();
     thread::spawn(move || {
         reads(
-            |now| Snapshot::fetch(&client, now),
+            |now, previous| Snapshot::fetch(&client, now, previous),
             |now| ForYou::fetch(&you, now),
+            |snapshot, previous| History::answer(&client, snapshot, previous),
             every,
             &tx,
             &ask_rx,
@@ -1128,23 +1262,97 @@ fn spawn_reads(
     (rx, ask_tx)
 }
 
+/// What the focus reader is asked: a detail screen, and its tasks at their revisions.
+type FocusAsk = (Focus, Vec<(TaskId, muster_core::Revision)>);
+
+/// Where the view's answers come from, once started.
+struct Readers {
+    snapshot: Snapshot,
+    fresh: Option<Receiver<Snapshot>>,
+    read_now: Option<mpsc::Sender<()>>,
+    focus_ask: Option<mpsc::Sender<FocusAsk>>,
+    focus_read: Option<Receiver<Dossiers>>,
+}
+
+/// Starts the readers of `source`: none for a file, which is the snapshot; for a server,
+/// the poll and the focus reader, each on its own thread.
+fn readers(source: Source, now: Timestamp) -> Readers {
+    match source {
+        Source::File(s) => Readers {
+            snapshot: *s,
+            fresh: None,
+            read_now: None,
+            focus_ask: None,
+            focus_read: None,
+        },
+        Source::Server {
+            client,
+            you,
+            every,
+            focus,
+        } => {
+            let (rx, ask_tx) = spawn_reads(*client, *you, every);
+            let (focus_tx, focus_rx) = spawn_focus(*focus);
+            Readers {
+                snapshot: Snapshot::empty(now),
+                fresh: Some(rx),
+                read_now: Some(ask_tx),
+                focus_ask: Some(focus_tx),
+                focus_read: Some(focus_rx),
+            }
+        }
+    }
+}
+
+/// Starts the focus reader on its own thread: it reads, as the viewer, what a detail
+/// screen asks for in full (every note and event of each task), keeping each task whose
+/// revision hasn't moved since its last read ([`crate::focus::read`]). It reads only
+/// when asked, the newest ask first, so a closed detail screen costs nothing.
+fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
+    let (ask_tx, ask_rx) = mpsc::channel::<FocusAsk>();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut kept: Option<Dossiers> = None;
+        while let Ok(mut ask) = ask_rx.recv() {
+            while let Ok(newer) = ask_rx.try_recv() {
+                ask = newer;
+            }
+            let (focus, wanted) = ask;
+            let read =
+                crate::focus::read(&client, &focus, &wanted, kept.as_ref(), Timestamp::now());
+            kept = Some(read.clone());
+            if tx.send(read).is_err() {
+                return;
+            }
+        }
+    });
+    (ask_tx, rx)
+}
+
 /// The reader thread: a snapshot every `every`, or at once when asked (`r`), sent to the
 /// loop. GET requests only. A failed read sends the last answers marked stale. Your push
 /// target and inbox are read as you (`you`) with every good read: `you` reads passively
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
-/// [`ForYou::fetch`]).
+/// [`ForYou::fetch`]); `fetch` is given the last good snapshot, whose notes and links it
+/// keeps for a task that stays busy. Then `history` reads, as the viewer, the events of the tasks changed
+/// since your last look, keeping those of the last read answered whose revision hasn't
+/// moved ([`History::answer`]); a failed history read leaves that one as the cache.
 fn reads(
-    mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
+    mut fetch: impl FnMut(Timestamp, &Snapshot) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
+    mut history: impl FnMut(&Snapshot, Option<&History>) -> Answer<History>,
     every: Duration,
     tx: &mpsc::Sender<Snapshot>,
     ask: &Receiver<()>,
 ) {
     let mut last = Snapshot::empty(Timestamp::now());
+    // The last history answered: a failed one (one busy task read is enough) is no cache,
+    // and dropping this would read every changed task again on the next poll.
+    let mut kept: Option<History> = None;
     loop {
         let now = Timestamp::now();
-        let mut next = match fetch(now) {
+        let mut next = match fetch(now, &last) {
             Ok(s) => s,
             Err(e) => {
                 let mut stale = last.clone().failed(now, e.to_string());
@@ -1154,6 +1362,11 @@ fn reads(
         };
         if next.failure.is_none() {
             next.you = Some(fetch_you(now));
+            let answer = history(&next, kept.as_ref());
+            if let Answer::Answered(h) = &answer {
+                kept = Some(h.clone());
+            }
+            next.history = Some(answer);
             last = next.clone();
             last.samples.clear();
         }
@@ -1192,7 +1405,9 @@ mod tests {
     const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
 
     fn hostile_snapshot() -> Snapshot {
-        let text = include_str!("../../tests/fixtures/needs-you.json");
+        // The debrief's world: needs-you, with notices and events, which the inbox and
+        // the debrief show.
+        let text = include_str!("../../tests/fixtures/since-you-left.json");
         let mut s: Value = serde_json::from_str(text).unwrap();
         for t in s["tasks"].as_array_mut().unwrap() {
             t["title"] = Value::from(HOSTILE);
@@ -1218,6 +1433,16 @@ mod tests {
         s["metrics"] = Value::from(format!(
             "{metrics}\nmuster_memory_working_set_bytes{{process=\"{label}\"}} 5\nmuster_notices_total{{kind=\"{label}\"}} 2\n"
         ));
+        for n in s["you"]["inbox"]["answered"]["notices"]
+            .as_array_mut()
+            .unwrap()
+        {
+            n["summary"] = Value::from(HOSTILE);
+            if let Some(h) = n.get_mut("health").and_then(Value::as_object_mut) {
+                h.insert("detail".to_owned(), Value::from(HOSTILE));
+                h.insert("check".to_owned(), Value::from(HOSTILE));
+            }
+        }
         s["failure"] = Value::from(HOSTILE);
         serde_json::from_value(s).unwrap()
     }
@@ -1252,7 +1477,15 @@ mod tests {
         let s = hostile_snapshot();
         for now in [s.taken_at, s.taken_at + jiff::SignedDuration::from_mins(5)] {
             let model = Model::new(&s, now, TimeZone::UTC);
-            for screen in [Screen::Overview, Screen::Health, Screen::Narrow] {
+            for screen in [
+                Screen::Overview,
+                Screen::Health,
+                Screen::Narrow,
+                Screen::Inbox,
+                Screen::InboxText,
+                Screen::Debrief,
+                Screen::DebriefText,
+            ] {
                 for (cols, rows, pixels) in [
                     (200, 60, Pixels::Drawn),
                     (120, 50, Pixels::TextOnly),
@@ -1296,7 +1529,9 @@ mod tests {
 
     #[test]
     fn hostile_markdown_in_an_opened_task_is_set_as_text_only() {
-        let text = include_str!("../../tests/fixtures/needs-you.json");
+        // The debrief's world: needs-you, with notices and events, which the inbox and
+        // the debrief show.
+        let text = include_str!("../../tests/fixtures/since-you-left.json");
         let mut s: Value = serde_json::from_str(text).unwrap();
         for d in s["details"].as_array_mut().unwrap() {
             d["task"]["body"] = Value::from(HOSTILE_MD);
@@ -1405,6 +1640,9 @@ mod tests {
             hover: None,
             pixel_mouse: false,
             opened: None,
+            details: Vec::new(),
+            focus_ask: None,
+            focus_read: None,
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -1448,6 +1686,29 @@ mod tests {
             crate::config::style(&path).expect("kept"),
             Some(Style::Vivid)
         );
+    }
+
+    /// Opening a task whose notes this poll didn't read, as they stayed busy, moves no read
+    /// position: neither with none to show nor with an earlier poll's (GitHub #495).
+    #[test]
+    fn opening_a_task_whose_notes_werent_read_marks_nothing() {
+        let id: muster_core::TaskId = "mus-88".parse().expect("an id");
+        let agent: muster_core::AgentId = "mac:r4-notifier".parse().expect("an agent");
+        for held in [false, true] {
+            let mut view = still(None, None);
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+                    .expect("the fixture");
+            if held {
+                v["busy_notes"] = serde_json::json!({ "mus-88": "2026-12-08T17:41:08Z" });
+            } else {
+                let details = v["details"].as_array_mut().expect("details");
+                details.retain(|d| d["task"]["id"] != "mus-88");
+            }
+            view.snapshot = serde_json::from_value(v).expect("a snapshot");
+            view.read_task(&id, view.snapshot.taken_at);
+            assert_eq!(view.reads.reads.get(&agent), None, "held: {held}");
+        }
     }
 
     #[test]
@@ -1557,6 +1818,35 @@ mod tests {
         assert_eq!(
             view.input(super::Input::Interrupt).expect("handled"),
             Step::Quit
+        );
+    }
+
+    #[test]
+    fn four_and_six_show_the_inbox_and_the_debrief_and_t_their_text_forms() {
+        let mut view = still(None, None);
+        for (key, screen, text) in [
+            ('4', Screen::Inbox, Screen::InboxText),
+            ('6', Screen::Debrief, Screen::DebriefText),
+        ] {
+            assert_eq!(view.key(key), Step::Redraw);
+            assert_eq!(view.screen, screen);
+            assert_eq!(view.screen.text_form(), text);
+            assert_eq!(text.view(), screen, "the tab stays underlined");
+            assert_eq!(text.address(), screen.address());
+            // Escape returns to the overview.
+            assert_eq!(
+                view.input(super::Input::Escape).expect("handled"),
+                Step::Redraw
+            );
+            assert_eq!(view.screen, Screen::Overview);
+        }
+        // The views still to come say so, and change nothing.
+        assert_eq!(view.key('2'), Step::Redraw);
+        assert_eq!(view.screen, Screen::Overview);
+        assert!(
+            view.note
+                .as_ref()
+                .is_some_and(|(n, _)| n.contains("1, 4, 5 and 6"))
         );
     }
 
@@ -1836,7 +2126,7 @@ mod tests {
             let (polls, yours) = (Arc::clone(&polls), Arc::clone(&yours));
             thread::spawn(move || {
                 super::reads(
-                    |now| {
+                    |now, _| {
                         // The first read fails: nothing is read as you with it.
                         if polls.fetch_add(1, Ordering::SeqCst) == 0 {
                             Err(muster::client::ClientError::Status(503))
@@ -1851,7 +2141,13 @@ mod tests {
                             at: now,
                             push: crate::snapshot::Answer::TooOld,
                             inbox: crate::snapshot::Answer::TooOld,
+                            last_read: None,
                         }
+                    },
+                    |snapshot, _| {
+                        // The history is read after you, with each good read.
+                        assert!(snapshot.you.is_some());
+                        crate::snapshot::Answer::TooOld
                     },
                     // Long enough that only an ask reads again within the test.
                     Duration::from_secs(600),
@@ -1878,6 +2174,75 @@ mod tests {
         reader.join().expect("the reader ends");
     }
 
+    /// A history read that fails (one busy task read, under the server's read gate, #472)
+    /// keeps what the last good one read: the next poll reads again only the tasks whose
+    /// revision moved, not every changed task.
+    #[test]
+    fn a_failed_history_read_keeps_the_last_good_one_for_the_next() {
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        use crate::snapshot::{Answer, History};
+
+        let good = History {
+            since: jiff::Timestamp::UNIX_EPOCH,
+            tasks: Vec::new(),
+            not_read: 7,
+            read_at: None,
+        };
+        let given: Arc<Mutex<Vec<Option<History>>>> = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel();
+        let reader = {
+            let (given, good) = (Arc::clone(&given), good.clone());
+            thread::spawn(move || {
+                super::reads(
+                    |now, _| Ok(Snapshot::empty(now)),
+                    |now| super::ForYou {
+                        agent: "mac:human".parse().expect("an agent"),
+                        at: now,
+                        push: Answer::TooOld,
+                        inbox: Answer::TooOld,
+                        last_read: None,
+                    },
+                    |_, previous| {
+                        let mut given = given.lock().expect("not poisoned");
+                        given.push(previous.cloned());
+                        // Good, then busy, then good again.
+                        if given.len() == 2 {
+                            Answer::Failed("busy".to_owned())
+                        } else {
+                            Answer::Answered(good.clone())
+                        }
+                    },
+                    Duration::from_secs(600),
+                    &tx,
+                    &ask_rx,
+                );
+            })
+        };
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("a snapshot")
+        };
+        next();
+        for _ in 0..2 {
+            ask_tx.send(()).expect("the reader is there");
+            next();
+        }
+        drop(ask_tx);
+        drop(rx);
+        reader.join().expect("the reader ends");
+        let given = given.lock().expect("not poisoned");
+        assert_eq!(
+            *given,
+            vec![None, Some(good.clone()), Some(good)],
+            "the busy read's poll is not the cache"
+        );
+    }
+
     #[test]
     fn a_broken_ui_toml_is_a_note_and_c_mends_it() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1897,6 +2262,87 @@ mod tests {
             crate::config::chosen(None, Some(&path)),
             (Style::Quiet, None)
         ));
+    }
+
+    #[test]
+    fn a_detail_opens_over_the_screen_and_escape_steps_back_through_them() {
+        use crate::focus::Focus;
+        let mut view = still(None, None);
+        view.snapshot =
+            serde_json::from_str(include_str!("../../tests/fixtures/agent-detail.json"))
+                .expect("the fixture");
+        let task = Focus::Task("mus-74".parse().expect("an id"));
+        let top = |view: &View| view.details.last().map(|(f, _)| f.clone());
+        assert_eq!(view.open(task.clone()), Step::Redraw);
+        // Opening what is on top again changes nothing.
+        assert_eq!(view.open(task.clone()), Step::Stay);
+        // `b` shows the whole task over its detail; Escape closes that first.
+        assert_eq!(view.key('b'), Step::Redraw);
+        assert!(view.opened.is_some());
+        assert_eq!(view.back(), Step::Redraw);
+        assert!(view.opened.is_none());
+        assert_eq!(top(&view), Some(task.clone()));
+        // `a` opens the agent that held it, `o` there its claim.
+        assert_eq!(view.key('a'), Step::Redraw);
+        assert_eq!(
+            top(&view),
+            Some(Focus::Agent("mac:k11-contract".parse().expect("an agent")))
+        );
+        // It holds no claim now: `o` does nothing.
+        assert_eq!(view.key('o'), Step::Stay);
+        // Opening a detail already in the stack goes back to it.
+        assert_eq!(view.open(task.clone()), Step::Redraw);
+        assert_eq!(view.details.len(), 1);
+        let r4 = Focus::Agent("mac:r4-notifier".parse().expect("an agent"));
+        view.open(r4.clone());
+        assert_eq!(view.key('o'), Step::Redraw);
+        assert_eq!(
+            top(&view),
+            Some(Focus::Task("mus-88".parse().expect("an id")))
+        );
+        // `j` scrolls the one on top; `t` and `r` leave the stack as it is.
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(view.details.last().map(|(_, s)| *s), Some(1));
+        view.key('t');
+        view.key('r');
+        assert_eq!(view.details.len(), 3);
+        // Escape steps back one at a time, and the screen under them stays.
+        view.screen = Screen::Health;
+        for _ in 0..3 {
+            assert_eq!(view.back(), Step::Redraw);
+        }
+        assert_eq!(view.details, []);
+        assert_eq!(view.screen, Screen::Health);
+        // A view's key closes every detail.
+        view.open(r4);
+        assert_eq!(view.key('1'), Step::Redraw);
+        assert_eq!(view.details, []);
+    }
+
+    #[test]
+    fn a_click_on_a_strip_opens_its_agent_and_on_a_card_its_task() {
+        use crate::focus::Focus;
+        let mut view = still(None, None);
+        view.hot = vec![
+            (
+                ratatui_core::layout::Rect::new(0, 0, 10, 1),
+                Target::Agent("mac:r4-notifier".parse().expect("an agent")),
+            ),
+            (
+                ratatui_core::layout::Rect::new(0, 1, 10, 1),
+                Target::Task("mus-61".parse().expect("an id")),
+            ),
+        ];
+        assert_eq!(view.mouse(0, 2, 1, true), Step::Redraw);
+        assert_eq!(
+            view.details.last().map(|(f, _)| f.clone()),
+            Some(Focus::Agent("mac:r4-notifier".parse().expect("an agent")))
+        );
+        assert_eq!(view.mouse(0, 2, 2, true), Step::Redraw);
+        assert_eq!(
+            view.details.last().map(|(f, _)| f.clone()),
+            Some(Focus::Task("mus-61".parse().expect("an id")))
+        );
     }
 }
 

@@ -15,7 +15,7 @@ mod runtime;
 mod s6;
 
 use core::fmt::Write as _;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,14 +26,19 @@ use jiff::Timestamp;
 use muster_core::{
     NoteKind, Priority, ProjectKey, ProjectName, SearchField, SearchText, TaskId, TaskKind, Title,
 };
-use muster_store::{ConnectOptions, Missing, NewTask, SearchHit, Store, StoreError, SurrealStore};
+use muster_store::migrate::{self, MigrateOptions};
+use muster_store::schema::MIGRATIONS;
+use muster_store::{
+    ConnectOptions, Connection, EditGuard, Missing, NewTask, SchemaVersion, SearchHit, Store,
+    StoreError, SurrealStore, TaskPatch,
+};
 use muster_testkit::mem::{MemClock, MemStore};
-use muster_testkit::surreal::ScratchServer;
+use muster_testkit::surreal::{ScratchServer, Storage};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use runtime::run;
-use s6::{as_user, ctx, fresh, response, setup};
+use s6::{as_user, ctx, fresh, response, setup, store_on};
 use serde_json::Value;
 
 async fn project<S: Store>(store: &S, key: &str) -> ProjectKey {
@@ -247,6 +252,7 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
         let Some((server, _store)) = setup().await else {
             return;
         };
+        // Punctuation and stopwords are no terms (`0009_stopwords`).
         let texts = [
             "?!",
             "-",
@@ -255,23 +261,27 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
             "relay?!",
             "p0-2",
             "Relays",
+            "x\u{2014}b",
             "a\u{2014}b",
+            "The relay, in the end",
         ]
         .map(str::to_owned);
-        let want: [&[&str]; 8] = [
-            &["?!"],
-            &["-"],
+        let want: [&[&str]; 10] = [
             &[],
             &[],
-            &["relay", "?!"],
-            &["p", "0", "-", "2"],
+            &[],
+            &[],
             &["relay"],
-            &["a", "b"],
+            &["p", "0", "2"],
+            &["relay"],
+            &["x", "b"],
+            &["b"],
+            &["relay", "end"],
         ];
         assert_eq!(analyze(&server, &texts).await, want);
 
-        // Every word with a letter or digit, the words the store searches for, has a term, in
-        // any script and mixed with symbols (fixed seed).
+        // Every word `SearchText` takes, the words the store searches for, has a term, in any
+        // script and mixed with symbols (fixed seed).
         let mut runner = TestRunner::new(Config {
             rng_seed: RngSeed::Fixed(0x5_6002),
             ..Config::default()
@@ -312,28 +322,28 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
             .current()
             .into_iter()
             .map(|parts| parts.concat())
-            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .filter(|w| SearchText::new(w.as_str()).is_ok())
             .collect();
-        assert!(words.len() > 300);
+        assert!(words.len() > 250, "{}", words.len());
         let terms = analyze(&server, &words).await;
         for (word, terms) in words.iter().zip(&terms) {
             assert!(!terms.is_empty(), "{word:?} has no term");
         }
 
         // The store drops a word's punctuation by making each character that is neither a
-        // letter nor a digit a space: what the analyzer reads then is exactly the word's terms,
-        // less those with no letter or digit, in any script and mixed with symbols.
+        // letter nor a digit a space, as the analyzer's function does: what the analyzer reads
+        // then is exactly the word's terms, in any script and mixed with symbols.
         let spaced: Vec<String> = words
             .iter()
             .map(|word| word.replace(|c: char| !c.is_alphanumeric(), " "))
             .collect();
         for ((word, terms), without) in words.iter().zip(terms).zip(analyze(&server, &spaced).await)
         {
-            let kept: Vec<String> = terms
-                .into_iter()
-                .filter(|t| t.chars().any(char::is_alphanumeric))
-                .collect();
-            assert_eq!(without, kept, "{word:?}");
+            assert!(
+                terms.iter().all(|t| t.chars().all(char::is_alphanumeric)),
+                "{word:?}: {terms:?}"
+            );
+            assert_eq!(without, terms, "{word:?}");
         }
     });
 }
@@ -747,6 +757,184 @@ fn plain_words_find_what_the_in_memory_store_finds() {
     });
 }
 
+/// About `bytes` bytes of plain text with stopwords and punctuation, `word` in its middle and at
+/// its end.
+fn long_text(bytes: usize, word: &str) -> String {
+    const LINE: &str = "The relay fails in the reaper, and the outage is over. ";
+    let half = LINE.repeat(bytes / 2 / LINE.len());
+    format!("{half}{word} {half}{word}.")
+}
+
+/// Bodies and notes over 1 MiB, up to the request limit of 4 MiB: two tasks created with them,
+/// a third edited to one, a note on two of them. Their ids.
+async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
+    const MIB: usize = 1 << 20;
+    let one = task(store, key, "one", &long_text(MIB + MIB / 2, "zebra")).await;
+    let two = task(store, key, "two", &long_text(4 * MIB - 1024, "yak")).await;
+    let three = task(store, key, "three", "short").await;
+    let patch = TaskPatch {
+        body: Some(long_text(MIB + MIB / 2, "walrus")),
+        ..TaskPatch::default()
+    };
+    let _ = fresh(
+        store
+            .edit_task(&ctx(), &three, patch, EditGuard::RespectClaim, &response)
+            .await
+            .unwrap(),
+    );
+    for (id, text) in [
+        (&three, long_text(MIB + MIB / 2, "otter")),
+        (&one, long_text(4 * MIB - 1024, "lynx")),
+    ] {
+        let _ = fresh(
+            store
+                .add_note(&ctx(), id, NoteKind::Progress, text, &response)
+                .await
+                .unwrap(),
+        );
+    }
+    [one, two, three]
+}
+
+/// A body or a note over 1 MiB is stored and found, on SurrealDB 4.0.1 as in `MemStore`, up to
+/// the request limit of 4 MiB (GitHub #429): 0009's analyzer function refused text over 1 MiB,
+/// so the write failed as unavailable (exit 6) until 0010.
+#[test]
+fn bodies_and_notes_over_1_mib_are_stored_and_found() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let mem = MemStore::new(MemClock::new(Timestamp::now()));
+        let key = project(&store, "uwb").await;
+        project(&mem, "uwb").await;
+        let ids = write_long_text(&store, &key).await;
+        assert_eq!(write_long_text(&mem, &key).await, ids);
+        let [one, two, three] = ids;
+        let both = |id: &TaskId| hit(id, &[Body, Notes]);
+        for (text, want) in [
+            ("zebra", vec![hit(&one, &[Body])]),
+            ("yak", vec![hit(&two, &[Body])]),
+            ("walrus", vec![hit(&three, &[Body])]),
+            ("otter", vec![hit(&three, &[Notes])]),
+            ("lynx", vec![hit(&one, &[Notes])]),
+            ("the reaper zebra lynx", vec![both(&one)]),
+            (
+                "relay outage",
+                vec![both(&one), hit(&two, &[Body]), both(&three)],
+            ),
+        ] {
+            let want = by_task(&want);
+            assert_eq!(
+                by_task(&search(&store, Some(&key), text).await),
+                want,
+                "{text}"
+            );
+            assert_eq!(
+                by_task(&search(&mem, Some(&key), text).await),
+                want,
+                "{text}"
+            );
+        }
+    });
+}
+
+/// The `relay`, `outage` and `relay` scores of tasks 1 and 2's title, body and note, as root
+/// reads them through the three full-text indexes.
+async fn scores_by_task(server: &ScratchServer) -> [BTreeMap<i64, f64>; 3] {
+    let replies = server
+        .sql(
+            "SELECT VALUE [record::id(id)[1], search::score(1)] FROM task WHERE title @1@ 'relay';
+             SELECT VALUE [record::id(id)[1], search::score(1)] FROM task WHERE body @1@ 'outage';
+             SELECT VALUE [record::id(task)[1], search::score(1)] FROM note WHERE body @1@ 'relay';",
+        )
+        .await
+        .unwrap();
+    let scores: Vec<BTreeMap<i64, f64>> = replies
+        .into_iter()
+        .map(|reply| {
+            serde_json::from_value::<Vec<(i64, f64)>>(reply)
+                .unwrap()
+                .into_iter()
+                .collect()
+        })
+        .collect();
+    scores.try_into().unwrap()
+}
+
+/// `0009_stopwords` builds `task_title`, `task_body` and `note_text` again over the rows written
+/// before it: redefining the analyzer alone would leave those rows' stopword and punctuation
+/// terms in the indexes, counted in each field's length. So after it, a field of `relay` and
+/// one of `The relay?! It is in the ...` score alike for `relay`, as they didn't at schema 8.
+/// The run is a second one, after a first that stopped once its first request had applied
+/// (`task_title` built again, nothing recorded), as a crash or a killed `migrate` leaves it.
+#[test]
+fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a_second_run() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let before = migrate::migrate_with(&admin, &MIGRATIONS[..8], MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(before.after, SchemaVersion(8));
+        server
+            .sql(
+                "CREATE project:`p` SET name = 'p';
+                 CREATE task CONTENT { id: ['p', 1], project: project:`p`, title: 'relay',
+                     body: 'outage' };
+                 CREATE task CONTENT { id: ['p', 2], project: project:`p`,
+                     title: 'The relay?! It is in the', body: 'Then the outage, as it is.' };
+                 CREATE note CONTENT { task: task:['p', 1], author: 'mac:w-build-3',
+                     kind: 'progress', body: 'relay', created_at: time::now(), task_rev: 2,
+                     task_seq: 0 };
+                 CREATE note CONTENT { task: task:['p', 2], author: 'mac:w-build-3',
+                     kind: 'progress', body: 'It is the relay, not that...',
+                     created_at: time::now(), task_rev: 2, task_seq: 0 };",
+            )
+            .await
+            .unwrap();
+        // At schema 8 the second task's stopwords and punctuation are terms of its fields.
+        for (field, scores) in scores_by_task(&server).await.iter().enumerate() {
+            assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
+            assert!(scores[&1] > scores[&2], "field {field}: {scores:?}");
+        }
+
+        // A first run that stopped after its first request: nothing recorded.
+        let first = MIGRATIONS[8].requests()[0];
+        assert!(
+            first.contains("DEFINE INDEX OVERWRITE task_title"),
+            "{first}"
+        );
+        let _ = server.sql(first).await.unwrap();
+        let report = migrate::migrate_with(&admin, &MIGRATIONS[..9], MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.before, Some(SchemaVersion(8)));
+        assert_eq!(report.applied, [SchemaVersion(9)]);
+
+        let after_0009 = scores_by_task(&server).await;
+        for (field, scores) in after_0009.iter().enumerate() {
+            assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
+            assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
+        }
+        // 0010 redefines the function only, and the indexes read as they did.
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.applied, [SchemaVersion(10), SchemaVersion(11)]);
+        assert_eq!(scores_by_task(&server).await, after_0009);
+        // And musterd's store, which checks the schema, opens on it and searches it.
+        let store = store_on(&server).await;
+        let key: ProjectKey = "p".parse().unwrap();
+        assert_eq!(
+            by_task(&search(&store, Some(&key), "the relay, in the outage").await).len(),
+            2
+        );
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Cost
 // ---------------------------------------------------------------------------------------------
@@ -921,5 +1109,155 @@ fn search_cost_within_a_project_and_across_all() {
             .unwrap();
         assert_eq!(every.len(), usize::try_from(PER_PROJECT).unwrap());
         assert!(every[0].matched.contains(&Body));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tantivy index (`muster-search`, GitHub #455)
+// ---------------------------------------------------------------------------------------------
+
+/// Words where the two analyzers could differ: letters next to digits (`p0`, `IPv6`, `the1`),
+/// stopwords alone, inside words and in any case, case folding (`ſuch`), other scripts, numbers
+/// that are no word characters for the regex (`²`), stems, and punctuation.
+const INDEX_VOCABULARY: [&str; 24] = [
+    "relay",
+    "Relays",
+    "outage",
+    "restarting",
+    "p0-2",
+    "p0",
+    "2",
+    "IPv6",
+    "ipv",
+    "6",
+    "the1",
+    "The",
+    "in",
+    "x_the_y",
+    "\u{17f}uch",
+    "\u{b2}the\u{b2}",
+    "caf\u{e9}",
+    "CAF\u{c9}",
+    "\u{4e2d}\u{6587}",
+    "fail?",
+    "-",
+    "\u{2014}",
+    "there's",
+    "s",
+];
+
+/// The index finds what the store's search finds in SurrealDB, matched in the same fields, in
+/// every project and in one: tasks, their notes and the index built from the store's export,
+/// over random corpora (fixed seed) of words where the analyzers could differ.
+#[test]
+fn the_index_finds_what_the_store_finds() {
+    run(|| async {
+        let mut runner = TestRunner::new(Config {
+            rng_seed: RngSeed::Fixed(0x4_5500),
+            ..Config::default()
+        });
+        let strategy = corpus(INDEX_VOCABULARY.len());
+        let mut hits_seen = 0;
+        let mut queries_run = 0;
+        for case in 0..6 {
+            let (texts, queries) = strategy.new_tree(&mut runner).unwrap().current();
+            let Some((server, store)) = setup().await else {
+                return;
+            };
+            let keys = [project(&store, "uwb").await, project(&store, "web").await];
+            for (n, text) in texts.iter().enumerate() {
+                let title = format!("t{n} {}", sentence(&text.title, &INDEX_VOCABULARY));
+                let body = sentence(&text.body, &INDEX_VOCABULARY);
+                let id = task(&store, &keys[n % 2], &title, &body).await;
+                for words in &text.notes {
+                    note(&server, &id, &sentence(words, &INDEX_VOCABULARY)).await;
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let index = index_of(&store, dir.path()).await;
+
+            for query in &queries {
+                let text = sentence(query, &INDEX_VOCABULARY);
+                let Ok(search_text) = SearchText::new(text.as_str()) else {
+                    continue;
+                };
+                for project in [None, Some(&keys[0]), Some(&keys[1])] {
+                    let want = by_task(&search(&store, project, &text).await);
+                    let got: BTreeMap<TaskId, BTreeSet<SearchField>> = index
+                        .search(project, &search_text, NonZeroU32::MAX)
+                        .unwrap()
+                        .into_iter()
+                        .map(|h| (h.task, h.matched))
+                        .collect();
+                    assert_eq!(got, want, "case {case}, {project:?}, {text:?}");
+                    hits_seen += got.len();
+                    queries_run += 1;
+                }
+            }
+        }
+        assert!(queries_run > 100, "{queries_run}");
+        assert!(hits_seen > 50, "{hits_seen}");
+    });
+}
+
+/// The index of every task in `store`, built as `musterd` builds it: each project's pages of
+/// text (`Store::index_texts`), a small budget so that a project takes several.
+async fn index_of(store: &SurrealStore, dir: &std::path::Path) -> muster_search::SearchIndex {
+    let mut build = muster_search::Builder::start(dir).unwrap();
+    for project in store.projects().await.unwrap() {
+        let mut after = None;
+        loop {
+            let page = store
+                .index_texts(&project.key, after, NonZeroU64::new(64).unwrap())
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.task.number);
+            for text in &page {
+                build.add(text).unwrap();
+            }
+        }
+    }
+    build.finish(None).unwrap()
+}
+
+/// A word whose terms are in two notes of one task (`p0` in one, `2` in the next, a search for
+/// `p0-2`): SurrealDB's `note_text` holds each note apart, so the store doesn't find the task;
+/// the index holds a task's notes as one field, so it does. The one difference in what matches
+/// besides the note cap and the term cut (the audit of #456; docs/search-index.md, "Notes").
+#[test]
+fn a_word_split_over_two_notes_matches_in_the_index_only() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let uwb = project(&store, "uwb").await;
+        let split = task(&store, &uwb, "Power", "nothing").await;
+        note(&server, &split, "p0 first").await;
+        note(&server, &split, "then 2").await;
+        let whole = task(&store, &uwb, "Radio", "nothing").await;
+        note(&server, &whole, "p0-2").await;
+        let dir = tempfile::tempdir().unwrap();
+        let index = index_of(&store, dir.path()).await;
+        let text = SearchText::new("p0-2").unwrap();
+        let found: BTreeMap<TaskId, BTreeSet<SearchField>> = index
+            .search(None, &text, NonZeroU32::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.task, h.matched))
+            .collect();
+        assert_eq!(
+            by_task(&search(&store, None, "p0-2").await),
+            BTreeMap::from([(whole.clone(), BTreeSet::from([Notes]))])
+        );
+        assert_eq!(
+            found,
+            BTreeMap::from([
+                (split, BTreeSet::from([Notes])),
+                (whole, BTreeSet::from([Notes]))
+            ])
+        );
     });
 }

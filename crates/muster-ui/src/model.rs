@@ -123,8 +123,9 @@ pub struct NeedsYou {
     pub asked_by: Option<AgentId>,
     /// Since when.
     pub since: Timestamp,
-    /// The open tasks it blocks.
-    pub holding: Vec<TaskId>,
+    /// The open tasks it blocks; none when its links were never read, which says
+    /// nothing about what it holds ([`Model::holding_words`]).
+    pub holding: Option<Vec<TaskId>>,
 }
 
 /// One agent's flight strip: its claim and what it has said.
@@ -142,6 +143,10 @@ pub struct Strip {
     pub lease_until: Timestamp,
     /// The task's notes since the claim began, oldest first.
     pub notes: Vec<NoteView>,
+    /// Up to when its notes were read: this view's now, or the earlier poll the ones
+    /// shown are from; none when they were never read. Past it, nothing is known of
+    /// what the holder wrote, so no silence is counted.
+    pub seen_until: Option<Timestamp>,
     /// What needs a look, if anything.
     pub attention: Attention,
     /// Since when the holder waits, and on what, when its newest note is a report.
@@ -208,6 +213,17 @@ impl Waiting {
                 format!("{long} ago"),
             ],
         }
+    }
+}
+
+impl Strip {
+    /// How long the holder had written nothing, as far as its notes were read: none when
+    /// they never were.
+    pub fn silence(&self) -> Option<SignedDuration> {
+        let last = self.notes.last().map_or(self.claimed_at, |n| n.created_at);
+        self.seen_until
+            .map(|until| until.duration_since(last.max(self.claimed_at)))
+            .map(|d| d.max(SignedDuration::ZERO))
     }
 }
 
@@ -453,10 +469,7 @@ impl<'a> Model<'a> {
             .filter(|t| display(t) == Display::OnYou)
             .filter_map(|t| {
                 let blocked = t.blocked.as_ref()?;
-                let holding = details
-                    .get(&t.id)
-                    .map(|d| holds(&d.links, &t.id, &open))
-                    .unwrap_or_default();
+                let holding = details.get(&t.id).map(|d| holds(&d.links, &t.id, &open));
                 Some(NeedsYou {
                     id: t.id.clone(),
                     title: t.title.as_str().to_owned(),
@@ -467,12 +480,9 @@ impl<'a> Model<'a> {
                 })
             })
             .collect();
-        needs_you.sort_by(|a, b| {
-            b.holding
-                .len()
-                .cmp(&a.holding.len())
-                .then(a.since.cmp(&b.since))
-        });
+        // One whose links weren't read may hold the most: it goes first, not last.
+        let held = |n: &NeedsYou| n.holding.as_ref().map_or(usize::MAX, Vec::len);
+        needs_you.sort_by(|a, b| held(b).cmp(&held(a)).then(a.since.cmp(&b.since)));
 
         let strips = strips(snapshot, &details, now);
 
@@ -567,6 +577,46 @@ impl<'a> Model<'a> {
         at.to_zoned_datetime(self.tz.clone())
             .strftime("%H:%M:%S")
             .to_string()
+    }
+
+    /// What a screen says of task `id`'s notes when this poll didn't read them, as they
+    /// stayed busy: when the ones shown were read, or that there are none. The `short`
+    /// form is for a line that says more.
+    pub fn busy_notes(&self, id: &TaskId, short: bool) -> Option<String> {
+        let what = self.snapshot.busy_notes.get(id)?.map_or_else(
+            || "notes not read".to_owned(),
+            |at| format!("notes as of {}", self.clock(at)),
+        );
+        Some(if short {
+            format!("{what}, server busy")
+        } else {
+            format!("{what} (the server was busy)")
+        })
+    }
+
+    /// What a card says task `item` holds: the open tasks it blocks, with when its links
+    /// were read if that was an earlier poll, or that they weren't read. `none` is said
+    /// when they were read and it blocks nothing.
+    pub fn holding_words(&self, item: &NeedsYou, none: &str) -> String {
+        let busy = self.snapshot.busy_notes.get(&item.id);
+        let Some(holding) = &item.holding else {
+            return if busy.is_some() {
+                "not read (server busy)".to_owned()
+            } else {
+                "not read".to_owned()
+            };
+        };
+        let words = if holding.is_empty() {
+            none.to_owned()
+        } else {
+            let ids: Vec<String> = holding.iter().map(ToString::to_string).collect();
+            ids.join(", ")
+        };
+        match busy {
+            // Said first, so a narrow card never cuts it off.
+            Some(Some(at)) => format!("as of {}, server busy: {words}", self.clock(*at)),
+            _ => words,
+        }
     }
 
     /// How long ago `at` was, short: `26m`, `1h04m`.
@@ -782,17 +832,22 @@ fn strips(
                 .into_iter()
                 .filter(|n| n.created_at >= claim.claimed_at)
                 .collect::<Vec<_>>();
+            let seen_until = match snapshot.busy_notes.get(&t.id) {
+                Some(read_at) => *read_at,
+                None => details.contains_key(&t.id).then_some(now),
+            };
             let last = notes
                 .last()
                 .map_or(claim.claimed_at, |n| n.created_at.max(claim.claimed_at));
-            let waiting = waiting(&notes, now);
+            let waiting = seen_until.and_then(|until| waiting(&notes, until));
+            let quiet = seen_until.is_some_and(|until| until.duration_since(last) >= QUIET_AFTER);
             let attention = if claim.lease_until <= now {
                 Attention::Expired
             } else if claim.lease_until.duration_since(now) < LEASE_WARN {
                 Attention::LeaseEnding
             } else if waiting.is_some_and(|w| !w.long) {
                 Attention::Waiting
-            } else if waiting.is_some() || now.duration_since(last) >= QUIET_AFTER {
+            } else if waiting.is_some() || quiet {
                 Attention::Quiet
             } else {
                 Attention::None
@@ -804,6 +859,7 @@ fn strips(
                 claimed_at: claim.claimed_at,
                 lease_until: claim.lease_until,
                 notes,
+                seen_until,
                 attention,
                 waiting,
                 unread: false,
@@ -835,8 +891,13 @@ fn waiting(notes: &[NoteView], now: Timestamp) -> Option<Waiting> {
 /// `pull/N`, any case: a number needs the `#` or the `pull/` before it, so `PR 2
 /// days` names none, and neither does an issue's bare `#N`.
 pub fn pr_named(text: &str) -> Option<u64> {
+    prs_named(text).last().copied()
+}
+
+/// Every pull request `text` names, by [`pr_named`]'s rule, in the order they appear.
+pub fn prs_named(text: &str) -> Vec<u64> {
     let lower = text.to_lowercase();
-    let mut found = None;
+    let mut found: Vec<(usize, u64)> = Vec::new();
     for (lead, hash) in [("pr", true), ("pull request", true), ("pull/", false)] {
         for (at, _) in lower.match_indices(lead) {
             let before = lower[..at].chars().next_back();
@@ -855,14 +916,13 @@ pub fn pr_named(text: &str) -> Option<u64> {
             if digits.is_empty() || rest[digits.len()..].starts_with(char::is_alphanumeric) {
                 continue;
             }
-            if let Ok(n) = digits.parse()
-                && found.is_none_or(|(f, _)| at > f)
-            {
-                found = Some((at, n));
+            if let Ok(n) = digits.parse() {
+                found.push((at, n));
             }
         }
     }
-    found.map(|(_, n)| n)
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, n)| n).collect()
 }
 
 /// A task's display status.
@@ -1143,7 +1203,7 @@ pub fn short(d: SignedDuration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pr_named, short};
+    use super::{pr_named, prs_named, short};
     use jiff::SignedDuration;
 
     #[test]
@@ -1163,6 +1223,10 @@ mod tests {
         assert_eq!(pr_named("PR #12abc"), None);
         assert_eq!(pr_named("PR #"), None);
         assert_eq!(pr_named("ünïcödé PR #5"), Some(5));
+        assert_eq!(
+            prs_named("PR #462 is ready; it waits on pull/471 and PR #462's CI"),
+            [462, 471, 462]
+        );
     }
 
     #[test]

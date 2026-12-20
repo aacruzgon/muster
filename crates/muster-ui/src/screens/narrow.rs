@@ -45,8 +45,8 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     y = agents(m, c, col, y, rows);
     y = under_agents(m, c, col, y);
     y = watching(m, c, col, y);
-    since_you_left(m, c, col, y);
-    board(m, c, col, y + 3);
+    let rows = since_you_left(m, c, col, y);
+    board(m, c, col, y + 2 + rows);
     key_row(c, Screen::Narrow);
 }
 
@@ -168,11 +168,13 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         c.text_right(col.end().max(at + 6), y, &age, Pen::new(Ink::You));
         let question = crate::markdown::flat(&item.question);
         c.text_in(x + 2, y + 1, &question, room - 2, Pen::new(Ink::Fg));
-        let holds = if item.holding.is_empty() {
+        // One that holds nothing, as read in this poll, shows its title instead.
+        let nothing = item.holding.as_ref().is_some_and(Vec::is_empty)
+            && !m.snapshot.busy_notes.contains_key(&item.id);
+        let holds = if nothing {
             item.title.clone()
         } else {
-            let ids: Vec<String> = item.holding.iter().map(ToString::to_string).collect();
-            format!("holds {}", ids.join(", "))
+            format!("holds {}", m.holding_words(item, "none"))
         };
         c.text_in(x + 2, y + 2, &holds, room - 2, Pen::new(Ink::Fg2));
         c.hot(Rect::new(x, y, room, 3), Target::Task(item.id.clone()));
@@ -290,31 +292,44 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
             format!("{} · {}", w.words(), m.ago(w.since))
         }
         Attention::Waiting => String::new(),
-        Attention::Quiet => {
-            let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
-            format!("quiet {}", short(m.now.duration_since(last)))
-        }
+        Attention::Quiet => format!("quiet {}", short(s.silence().unwrap_or_default())),
         Attention::None => s.notes.last().map_or_else(
             || format!("working {held}"),
             |n| format!("working {held} · note {}", m.ago(n.created_at)),
         ),
     };
-    let second_ink = if matches!(s.attention, Attention::None | Attention::Waiting) {
-        Ink::Fg2
+    // Notes from an earlier poll, or none read: said first, so it is never cut.
+    let busy = m.busy_notes(&s.task, true);
+    // Beside those words, a lease about to end drops how long it has worked, to stay in.
+    let second = if busy.is_some() && s.attention == Attention::LeaseEnding {
+        "lease ending".to_owned()
     } else {
-        ink
+        second
+    };
+    let second_ink = match s.attention {
+        // The alarm outranks the warning that the notes are old.
+        Attention::Expired => Ink::Alarm,
+        _ if busy.is_some() => Ink::Warn,
+        Attention::None | Attention::Waiting => Ink::Fg2,
+        _ => ink,
+    };
+    let second = match busy {
+        Some(said) if second.is_empty() => said,
+        Some(said) => format!("{said} · {second}"),
+        None => second,
     };
     c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
-    c.hot(Rect::new(x, y, room, 2), Target::Task(s.task.clone()));
+    c.hot(Rect::new(x, y, room, 2), Target::Agent(s.agent.clone()));
 }
 
 /// Which agents wrote since the human last read them, by this machine's read
-/// positions; a PNG has none, and says so.
-fn since_you_left(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
+/// positions; a PNG has none, and says so. The claims this poll didn't read the notes of
+/// are counted, never called read. Returns the rows under the heading.
+fn since_you_left(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     section(c, col.x, y, col.room, "SINCE YOU LEFT", &[]);
     if !m.reads_known {
         not_yet(c, col.x, y + 1, col.room, "kept by the live view");
-        return;
+        return 1;
     }
     let unread: Vec<&str> = m
         .strips
@@ -322,15 +337,20 @@ fn since_you_left(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
         .filter(|s| s.unread)
         .map(|s| s.agent.name())
         .collect();
+    let skipped = m
+        .strips
+        .iter()
+        .filter(|s| !s.unread && m.snapshot.busy_notes.contains_key(&s.task))
+        .count();
+    let skipped_words = format!("notes: {skipped} not read (server busy)");
     if unread.is_empty() {
-        c.text_in(
-            col.x,
-            y + 1,
-            "no note you haven't read",
-            col.room,
-            Pen::new(Ink::Fg3),
-        );
-        return;
+        let (words, ink) = if skipped > 0 {
+            (skipped_words.as_str(), Ink::Warn)
+        } else {
+            ("no note you haven't read", Ink::Fg3)
+        };
+        c.text_in(col.x, y + 1, words, col.room, Pen::new(ink));
+        return 1;
     }
     let at = c.text_in(
         col.x,
@@ -346,6 +366,11 @@ fn since_you_left(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
         col.end().saturating_sub(at),
         Pen::new(Ink::Fg2),
     );
+    if skipped == 0 {
+        return 1;
+    }
+    c.text_in(col.x, y + 2, &skipped_words, col.room, Pen::new(Ink::Warn));
+    2
 }
 
 fn horizon(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {

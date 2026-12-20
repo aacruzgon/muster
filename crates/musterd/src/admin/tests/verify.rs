@@ -301,11 +301,11 @@ async fn a_database_the_store_wrote_passes() {
         return;
     };
     everything(&store(&rig, &server).await).await;
-    // The rows really are there: every table has at least one, but the event archive's
-    // marker, which is never committed.
+    // Every live table has a row, except the uncommitted archive marker. A fresh database
+    // also has no migrated legacy prefix; only an upgrade populates that table.
     let info = rows(&server, "INFO FOR DB").await;
     for table in info["tables"].as_object().unwrap().keys() {
-        if table == "event_archive" {
+        if matches!(table.as_str(), "event_archive" | "background_legacy") {
             continue;
         }
         let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
@@ -738,7 +738,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 8\n"
+         verify: the database records no schema migration, the manifest 11\n"
     );
     assert!(ran.result.is_err());
 }
@@ -751,7 +751,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 9, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 12, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -760,7 +760,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
-    assert!(chain(error).contains("this binary checks schema 8"));
+    assert!(chain(error).contains("this binary checks schema 11"));
 }
 
 #[tokio::test]
@@ -789,7 +789,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 8"), "{shown}");
+    assert!(shown.contains("this binary checks schema 11"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's
@@ -1383,5 +1383,97 @@ async fn a_torn_claim_takeover_or_release_is_a_finding() {
     assert!(
         matches!(error, AdminError::ChecksFailed { findings: 1 }),
         "{error}"
+    );
+}
+
+/// A database with every state the store makes, exported and imported into an empty one
+/// through the export's encoder and the import's decoder: the copy holds the same projects,
+/// tasks (but for their claims and the database's clocks), links and notes, and passes
+/// `verify` (docs/procedures.md, "Export, import and restore").
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
+    let Some((source_server, source_rig)) = migrated().await else {
+        return;
+    };
+    let source = store(&source_rig, &source_server).await;
+    everything(&source).await;
+    every_change_of_state(&source, &"uwb".parse().unwrap()).await;
+    let page = core::num::NonZeroU32::new(1000).unwrap();
+    let mut pages = source.export(page, core::num::NonZeroU64::MAX);
+    let mut file = Vec::new();
+    while let Some(next) = pages.next().await {
+        file.extend_from_slice(&crate::routes::export_lines(&next.unwrap()).unwrap());
+    }
+    let before = source
+        .export(page, core::num::NonZeroU64::MAX)
+        .collect()
+        .await
+        .unwrap();
+
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let copy = store(&rig, &server).await;
+    let (lines, _) = crate::routes::decode_import(&file).unwrap();
+    let report = fresh(
+        copy.import(&by("mac:orch"), &lines, &answered)
+            .await
+            .unwrap(),
+    );
+    assert!(report.skipped_links.is_empty(), "{report:?}");
+    assert_eq!(usize::try_from(report.links).unwrap(), before.links.len());
+
+    let after = copy
+        .export(page, core::num::NonZeroU64::MAX)
+        .collect()
+        .await
+        .unwrap();
+    let held = before
+        .tasks
+        .iter()
+        .filter(|t| t.status() == muster_core::Status::InProgress)
+        .count();
+    assert!(held > 0, "the file has a held task to import as open");
+    let carried = |tasks: &[muster_core::Task]| -> Vec<serde_json::Value> {
+        tasks
+            .iter()
+            .map(|task| {
+                let mut view = serde_json::to_value(muster_api::TaskView::from(task)).unwrap();
+                let fields = view.as_object_mut().unwrap();
+                for key in ["claim", "last_claim", "created_at", "updated_at"] {
+                    fields.remove(key);
+                }
+                if fields["status"] == "in_progress" {
+                    fields["status"] = "open".into();
+                }
+                view
+            })
+            .collect()
+    };
+    assert_eq!(carried(&after.tasks), carried(&before.tasks));
+    assert!(
+        after
+            .tasks
+            .iter()
+            .all(|t| t.claim().is_none() && t.last_claim().is_none())
+    );
+    let projects = |projects: &[muster_core::Project]| -> Vec<muster_core::Project> {
+        projects
+            .iter()
+            .map(|p| muster_core::Project {
+                created_at: Timestamp::UNIX_EPOCH,
+                ..p.clone()
+            })
+            .collect()
+    };
+    assert_eq!(projects(&after.projects), projects(&before.projects));
+    assert_eq!(after.links, before.links);
+    assert_eq!(after.notes, before.notes);
+
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
     );
 }

@@ -12,7 +12,10 @@
 //!   renewal and signals.
 //! - `requests` checks every request the cases send, and the export's lines, against
 //!   `muster-api`'s document.
+//! - `token_fd` checks that every holder write gives with `--token-fd` what it gives with
+//!   `--token`.
 
+mod busy;
 mod cases;
 mod coverage;
 mod follow_ups;
@@ -21,4 +24,5 @@ mod launcher;
 mod requests;
 mod rig;
 mod schemas;
+mod token_fd;
 mod validate;

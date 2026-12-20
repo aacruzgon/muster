@@ -7,7 +7,9 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes three snapshot
   lease is ending (wireframe 01);
 - all-clear.json: the same day with nothing blocked on a person (02);
 - cannot-vouch.json: the all-clear whose last read failed 41 s after the last good one
-  (02's inset).
+  (02's inset);
+- since-you-left.json: needs-you after 4 h 37 m away, with the notices you haven't read
+  and the events of each task changed since your last look (03 and 07).
 
 Each also holds the agents list (`GET /v1/agents`): the orchestrator, seen a minute ago,
 and the workers, each holding its claim, so no worker is idle.
@@ -338,14 +340,321 @@ def task_view(needs):
     return snap
 
 
+# Since you left (wireframes 03 and 07): you last read notice #1870 at 13:05:08, 4 h 37 m
+# before now. Closed work is claimed by these agents in turn.
+LAST_LOOK = ago(hours=4, minutes=37)
+CLOSERS = ["mac:k11-contract", "debian:pr66-audit", "debian:k13-problems", "mac:o3-health"]
+
+
+def since_you_left(needs):
+    snap = json.loads(json.dumps(needs))
+    tasks = {t["id"]: t for t in snap["tasks"]}
+    serial = iter(range(1, 10_000))
+    history = {}
+
+    def event(tid, actor, verb, at, before=None, after=None):
+        e = {"id": f"e{next(serial):05d}", "task": tid, "actor": actor, "verb": verb, "at": ts(at)}
+        if before is not None:
+            e["before"] = before
+        if after is not None:
+            e["after"] = after
+        history.setdefault(tid, []).append(e)
+
+    def agent(a):
+        return {"agent": a}
+
+    reaper = {"system": "reaper"}
+    claimed = {"status": "in_progress"}
+    # The closes while you were away, each claimed 40 minutes before by one of CLOSERS.
+    closed = [t for t in snap["tasks"] if t["status"] == "closed"
+              and LAST_LOOK < datetime.strptime(t["updated_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)]
+    for i, t in enumerate(sorted(closed, key=lambda t: t["updated_at"])):
+        done = datetime.strptime(t["updated_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        who = CLOSERS[i % len(CLOSERS)]
+        event(t["id"], agent(who), "claimed", done - timedelta(minutes=40), {"status": "open"}, claimed)
+        event(t["id"], agent(who), "note_added", done - timedelta(minutes=18))
+        event(t["id"], agent("mac:alancruz-ad"), "closed", done, claimed, {"status": "closed"})
+        if i % 3 == 0:
+            t["report"] = f"Merged as PR #{60 + i}; CI green, audit clean."
+    # The claims held now: each claimed, and its notes; mus-88's lease lapsed while the
+    # Mac's lid was closed, and its holder revived it.
+    for tid, _title, who, since, _left, notes in CLAIMS:
+        start = ago(minutes=since)
+        if tid == "gfs-208":
+            # Claimed first by another agent, whose lease expired: re-run later.
+            event(tid, agent("mac:o3-health"), "claimed", LAST_LOOK + timedelta(minutes=20),
+                  {"status": "open"}, claimed)
+            event(tid, reaper, "expired", LAST_LOOK + timedelta(minutes=75), claimed, {"status": "open"})
+        event(tid, agent(who), "claimed", start, {"status": "open"}, claimed)
+        if tid == "mus-88":
+            event(tid, reaper, "expired", start + timedelta(minutes=39), claimed, {"status": "open"})
+            event(tid, agent(who), "revived", start + timedelta(minutes=57), {"status": "open"}, claimed)
+        for m, _k, _b in notes:
+            event(tid, agent(who), "note_added", ago(minutes=m))
+    # The two that now wait on you: claimed, then blocked on a person.
+    for tid, _title, who, since, _question, _holds in ON_YOU:
+        start = ago(minutes=since + 50) if tid == "mus-61" else ago(minutes=300)
+        event(tid, agent(who), "claimed", max(start, ago(minutes=300)), {"status": "open"}, claimed)
+        event(tid, agent(who), "note_added", ago(minutes=since + 12))
+        event(tid, agent(who), "blocked", ago(minutes=since), claimed,
+              {"status": "blocked", "blocked": {"on": "person", "since": ts(ago(minutes=since))}})
+    # Three tasks created by agents while you were away.
+    for i, tid in enumerate(["mus-120", "mus-121", "uwb-200"]):
+        at = LAST_LOOK + timedelta(minutes=57 + i * 3)
+        t = tasks[tid]
+        t["created_at"] = ts(at)
+        t["updated_at"] = ts(at)
+        event(tid, agent("mac:alancruz-ad"), "created", at, None, {"status": "open"})
+    for tid in history:
+        last = max(e["at"] for e in history[tid])
+        if tid in tasks and tasks[tid]["updated_at"] < last:
+            tasks[tid]["updated_at"] = last
+    snap["history"] = {"answered": {
+        "since": ts(LAST_LOOK),
+        "tasks": [{"task": tid, "rev": 3 + len(ev), "events": ev}
+                  for tid, ev in sorted(history.items(), key=lambda kv: max(e["at"] for e in kv[1]), reverse=True)],
+        "not_read": 0,
+    }}
+    for t in snap["tasks"]:
+        if t["id"] in history:
+            t["rev"] = 3 + len(history[t["id"]])
+    for d in snap["details"]:
+        d["task"] = tasks[d["task"]["id"]]
+
+    # Your inbox: the notices after your read position, #1870.
+    numbers = iter(range(1871, 100_000, 7))
+    notices = []
+
+    def notice(kind, at, summary, task=None, health=None):
+        n = {"agent": "mac:human", "number": next(numbers), "kind": kind, "created_at": ts(at), "summary": summary}
+        if task:
+            n["task"] = task
+        if health:
+            n["health"] = health
+        notices.append(n)
+
+    def check(name, level, was, detail):
+        return {"check": name, "level": level, "was": was, "detail": detail}
+
+    notice("expired", LAST_LOOK + timedelta(minutes=75), "gfs-208: the lease expired", "gfs-208")
+    notice("health", LAST_LOOK + timedelta(minutes=125), "health notifier_lag: warn (was ok): p95 22 s",
+           health=check("notifier_lag", "warn", "ok", "p95 22 s (120 notices)"))
+    notice("health", LAST_LOOK + timedelta(minutes=139), "health notifier_lag: ok (was warn): p95 9 s",
+           health=check("notifier_lag", "ok", "warn", "p95 9 s (131 notices)"))
+    # A flood: an epic closed and twelve tasks became ready within six minutes.
+    for i in range(12):
+        tid = f"gfs-{301 + i}"
+        notice("ready", LAST_LOOK + timedelta(minutes=170, seconds=30 * i), f"{tid}: ready", tid)
+    # Chatter: notifier_cursor warn, ok, warn within eight minutes.
+    for i, (level, was) in enumerate([("warn", "ok"), ("ok", "warn"), ("warn", "ok")]):
+        notice("health", LAST_LOOK + timedelta(minutes=190 + 4 * i), f"health notifier_cursor: {level} (was {was})",
+               health=check("notifier_cursor", level, was, "cursor 48 s behind"))
+    for tid, _title, _who, since, _question, _holds in reversed(ON_YOU):
+        notice("blocked", ago(minutes=since), f"{tid}: blocked on a person", tid)
+    notice("health", ago(minutes=11), "health push_failures: fail (was ok)",
+           health=check("push_failures", "fail", "ok", "webhook:phone 3 of 4 batches failed"))
+    snap["you"]["inbox"] = {"answered": {"notices": notices, "read": 1870, "more": False}}
+    snap["you"]["last_read"] = {"agent": "mac:human", "number": 1870, "kind": "closed", "task": "mus-60",
+                                "created_at": ts(LAST_LOOK), "summary": "mus-60: closed"}
+    snap["metrics"] += "\n".join([
+        "# TYPE muster_notices_total counter",
+        'muster_notices_total{kind="ready"} 512',
+        'muster_notices_total{kind="closed"} 388',
+        'muster_notices_total{kind="lease_expiring"} 141',
+        'muster_notices_total{kind="note_added"} 203',
+        'muster_notices_total{kind="health"} 24',
+        "# TYPE muster_inbox_unread gauge",
+        'muster_inbox_unread{agent="mac:human"} 21',
+        'muster_inbox_unread{agent="mac:uwb-fw-ota"} 2',
+        'muster_inbox_unread{agent="debian:codex-c4-run"} 1',
+        'muster_inbox_unread{agent="mac:alancruz-ad"} 0',
+        'muster_inbox_unread{agent="mac:r4-notifier"} 0',
+    ]) + "\n"
+    return snap
+
+
+# Task and agent detail (wireframes 05 and 06), on top of since-you-left: mus-74, K11's
+# notices contract, closed with evidence at 16:12 after a lapse while the Mac's lid was
+# closed, its PR #66 audited as mus-80; and mac:r4-notifier, 2 h 41 m into mus-88, with
+# its plan, a question the orchestrator answered, and a record of closes by Claude
+# Opus 5.5 workers over the last days (one audit missed, one lease expired, one closed
+# before audit tasks began). Every audit task links `relates_to` to the task it audits.
+def at_clock(h, m):
+    return NOW.replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+def detail_world(base, focus):
+    snap = json.loads(json.dumps(base))
+    # The world numbers its open work over the claims' ids (mus-88, mus-91 …): here each
+    # id is one task, the claim's, as a server's list has it.
+    claimed = {t["id"] for t in snap["tasks"] if t["status"] != "open"}
+    snap["tasks"] = [t for t in snap["tasks"] if t["status"] != "open" or t["id"] not in claimed]
+    snap["ready"] = [r for r in snap["ready"] if r not in claimed]
+    tasks = {t["id"]: t for t in snap["tasks"]}
+    serial = iter(range(50_000, 60_000))
+    details = {}
+
+    def actor(a):
+        return {"system": "reaper"} if a == "reaper" else {"agent": a}
+
+    def event(tid, who, verb, at, before=None, after=None):
+        e = {"id": f"e{next(serial):05d}", "task": tid, "actor": actor(who), "verb": verb, "at": ts(at)}
+        if before is not None:
+            e["before"] = before
+        if after is not None:
+            e["after"] = after
+        details.setdefault(tid, {"notes": [], "events": []})["events"].append(e)
+
+    def held(agent, epoch):
+        return {"status": "in_progress", "claim": {"agent": agent, "epoch": epoch}}
+
+    def add_note(tid, author, kind, body, at):
+        details.setdefault(tid, {"notes": [], "events": []})["notes"].append(
+            {"task": tid, "author": author, "kind": kind, "body": body, "created_at": ts(at)})
+        event(tid, author, "note_added", at)
+
+    def close(tid, agent, at, report, outcome="done"):
+        t = tasks[tid]
+        t.update(status="closed", outcome=outcome, report=report, updated_at=ts(at),
+                 last_claim={"agent": agent, "epoch": 1, "ended": "released"})
+        t.pop("claim", None)
+
+    # The epic, the audit, and the tasks mus-74 links.
+    tasks["mus-70"].update(title="Phase 3", kind="epic", status="open", outcome=None, report=None)
+    tasks["mus-70"].pop("outcome"); tasks["mus-70"].pop("report")
+    tasks["mus-77"].update(title="ADR 0006: notices and inboxes", status="closed", outcome="done")
+    tasks["mus-93"].update(title="O3: health notices to mac:human")
+    k11 = tasks["mus-74"]
+    k11.update(title="K11: the notices contract", priority=1, labels=["contract", "lane:core", "phase:3"],
+               body="The notices contract (docs/notices.md, ADR 0006): in muster-core, NoticeKind with the holder "
+                    "kinds, a Subscription keyed by agent, Notice and PushTarget; the inbox Store methods; the /v1 "
+                    "operations and views; openapi.yaml regenerated. Label: contract.",
+               acceptance=["NoticeKind: holder kinds", "Subscription keyed by agent",
+                           "inbox Store methods, MemStore", "listInbox, markInboxRead, push",
+                           "openapi.yaml regenerated"],
+               created_at=ts(at_clock(11, 2)), claim_epoch=1)
+    close("mus-74", "mac:k11-contract", at_clock(16, 12),
+          "K11 done. NoticeKind, Notice, PushTarget in core; Store notice methods declared, MemStore follows "
+          "them; 4 /v1 ops with views; openapi.yaml regenerated; muster schema inbox and push. 212 tests pass. "
+          "PR #66.")
+    audit = tasks["mus-80"]
+    audit.update(title="Audit PR #66: K11: the notices contract", labels=["audit"], priority=1,
+                 created_at=ts(at_clock(15, 24)))
+    close("mus-80", "debian:pr66-audit", at_clock(16, 5), "No must-fix left after the re-audit.")
+    k11_links = [{"kind": "parent_of", "from": "mus-70", "to": "mus-74"},
+                 {"kind": "relates_to", "from": "mus-80", "to": "mus-74"},
+                 {"kind": "blocks", "from": "mus-74", "to": "mus-88"},
+                 {"kind": "blocks", "from": "mus-74", "to": "mus-93"},
+                 {"kind": "relates_to", "from": "mus-74", "to": "mus-77"}]
+    w = "mac:k11-contract"
+    event("mus-74", "mac:alancruz-ad", "created", at_clock(11, 2), None, {"status": "open"})
+    event("mus-74", "mac:alancruz-ad", "linked", at_clock(11, 3))
+    event("mus-74", w, "claimed", at_clock(12, 40), {"status": "open"}, held(w, 1))
+    add_note("mus-74", w, "progress", "core types done, store next", at_clock(13, 40))
+    event("mus-74", "reaper", "expired", at_clock(14, 31), held(w, 1), {"status": "open"})
+    event("mus-74", w, "revived", at_clock(14, 48), {"status": "open"}, held(w, 1))
+    add_note("mus-74", w, "progress", "revived after the lid; resuming", at_clock(14, 49))
+    add_note("mus-74", w, "report", "PR #66 opened: 4 commits on agent/k11", at_clock(15, 20))
+    add_note("mus-74", "debian:pr66-audit", "finding", "F1 must-fix: Subscription key. Fixed on the branch.",
+             at_clock(15, 41))
+    add_note("mus-74", "debian:pr66-audit", "finding", "Re-audit: no must-fix left.", at_clock(15, 58))
+    event("mus-74", "mac:alancruz-ad", "closed", at_clock(16, 12), held(w, 1), {"status": "closed", "outcome": "done"})
+    # The audit task: claimed, closed at 16:05, and a note 20 s later moves its last change.
+    a80 = "debian:pr66-audit"
+    event("mus-80", "mac:alancruz-ad", "created", at_clock(15, 24), None, {"status": "open"})
+    event("mus-80", a80, "claimed", at_clock(15, 26), {"status": "open"}, held(a80, 1))
+    event("mus-80", a80, "closed", at_clock(16, 5), held(a80, 1), {"status": "closed", "outcome": "done"})
+    add_note("mus-80", a80, "report", "No must-fix left after the re-audit.", at_clock(16, 5) + timedelta(seconds=20))
+    tasks["mus-80"]["updated_at"] = ts(at_clock(16, 5) + timedelta(seconds=20))
+
+    # mac:r4-notifier on mus-88: its plan, its notes and a question answered.
+    r4 = "mac:r4-notifier"
+    tasks["mus-88"]["body"] = ("The notifier: change feed → inbox, once; holder notices; subscriptions; push "
+                               "adapters (rex, webhook); the inbox API; lease_expiring scan.")
+    start = ago(minutes=161)
+    event("mus-88", r4, "claimed", start, {"status": "open"}, held(r4, 1))
+    add_note("mus-88", r4, "progress", "Read ADR 0004 and 0006; starting the reader.", start + timedelta(minutes=1))
+    add_note("mus-88", r4, "question", "Batch window 5 s per recipient?", at_clock(15, 22))
+    add_note("mus-88", "mac:alancruz-ad", "progress", "Yes: 5 s per recipient.", at_clock(15, 23))
+    add_note("mus-88", r4, "progress",
+             "Plan:\n\n- [x] feed reader with overlap and delivered set\n- [x] notice write once (notice_once), "
+             "batching\n- [x] holder notices from the claim\n- [ ] push adapters: rex, webhook (HMAC)\n"
+             "- [ ] inbox API: GET /v1/inbox wait, read\n- [ ] P0.4 load test port", at_clock(17, 39))
+    add_note("mus-88", r4, "finding", "Stamps can arrive 0.6 s late (P0.4 agrees).", at_clock(16, 30))
+    details["mus-88"]["notes"].sort(key=lambda n: n["created_at"])
+    details["mus-88"]["events"].sort(key=lambda e: e["at"])
+
+    # The record: closes by Opus 5.5 workers in the last days, and one from before audit
+    # tasks began (the first was created on 2 December).
+    record_links = {}
+    for i, (tid, who, pr, audited, expired, human) in enumerate([
+            ("mus-60", "mac:k12-old", 60, True, False, False),
+            ("mus-61x", None, None, False, False, False),
+            ("mus-62", "mac:k11-contract", 62, True, True, False),
+            ("mus-63", "debian:k13-problems", 63, False, False, True),
+            ("mus-64", "mac:k11-contract", 64, True, False, False),
+            ("mus-19", "mac:k11-contract", 19, False, False, False)]):
+        if who is None:
+            continue
+        t = tasks[tid]
+        claimed = ago(days=10, hours=4) if tid == "mus-19" else ago(days=2 + i, hours=4)
+        done = claimed + timedelta(hours=2 + i)
+        t.update(title=f"closed work by {who}", created_at=ts(claimed - timedelta(hours=1)))
+        close(tid, who, done, f"Merged as PR #{pr}; CI green.")
+        event(tid, who, "claimed", claimed, {"status": "open"}, held(who, 1))
+        if human:
+            add_note(tid, "mac:human", "progress", "Use the second fixture.", claimed + timedelta(minutes=50))
+        if expired:
+            event(tid, "reaper", "expired", claimed + timedelta(minutes=70), held(who, 1), {"status": "open"})
+            event(tid, who, "revived", claimed + timedelta(minutes=80), {"status": "open"}, held(who, 1))
+        add_note(tid, who, "report", f"PR #{pr} ready", done - timedelta(minutes=30))
+        event(tid, "mac:alancruz-ad", "closed", done, held(who, 1), {"status": "closed", "outcome": "done"})
+        if audited:
+            a = tasks[f"mus-{21 + i}"]
+            a.update(title=f"Audit PR #{pr}: closed work", labels=["audit"])
+            close(a["id"], "debian:pr66-audit", done - timedelta(minutes=10), "Audit passed.")
+            record_links[tid] = [{"kind": "relates_to", "from": a["id"], "to": tid}]
+
+    for a, model in [("mac:k11-contract", "opus 5.5"), ("mac:k12-old", "opus 5.5"),
+                     ("debian:k13-problems", "opus 5.5"), ("debian:pr66-audit", "opus 5.5")]:
+        snap["agents"]["answered"]["agents"].append(
+            agent(a, "claude", 60 * 30, launcher="rex-agent", model=model, first_days=6))
+    snap["agents"]["answered"]["agents"].sort(key=lambda v: (v["machine"], v["name"]))
+    # Your notice of mus-74's close, unread.
+    snap["you"]["inbox"]["answered"]["notices"].append(
+        {"agent": "mac:human", "number": 1990, "kind": "closed", "task": "mus-74",
+         "created_at": ts(at_clock(16, 12)), "summary": "mus-74: closed (done)"})
+    snap["you"]["inbox"]["answered"]["notices"].sort(key=lambda n: n["number"])
+
+    read = ({"mus-74", "mus-88", "mus-60", "mus-62", "mus-63", "mus-64", "mus-19"} if focus[0] == "agent"
+            else {"mus-74", "mus-80"})
+    out = []
+    for tid in sorted(read):
+        d = details[tid]
+        links = k11_links if tid == "mus-74" else record_links.get(tid, [])
+        if tid == "mus-80":
+            links = [{"kind": "relates_to", "from": "mus-80", "to": "mus-74"}]
+        tasks[tid]["rev"] = 3 + len(d["events"])
+        out.append({"task": tasks[tid], "links": links, "notes": d["notes"], "events": d["events"]})
+    for d in snap["details"]:
+        d["task"] = tasks[d["task"]["id"]]
+        if d["task"]["id"] in details:
+            d["notes"] = details[d["task"]["id"]]["notes"]
+    snap["dossiers"] = {"focus": {focus[0]: focus[1]}, "at": ts(ago(seconds=2)), "details": out}
+    return snap
+
+
 def main():
     needs = world(on_you=True)
     clear = world(on_you=False)
     stale = json.loads(json.dumps(clear))
     stale["answered_at"] = ts(ago(seconds=41))
     stale["failure"] = "musterd unreachable: connection refused"
+    syl = since_you_left(needs)
     for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale),
-                       ("task-view", task_view(needs))]:
+                       ("task-view", task_view(needs)), ("since-you-left", syl),
+                       ("task-detail", detail_world(syl, ("task", "mus-74"))),
+                       ("agent-detail", detail_world(syl, ("agent", "mac:r4-notifier")))]:
         with open(f"{name}.json", "w") as f:
             json.dump(snap, f, separators=(",", ":"))
             f.write("\n")

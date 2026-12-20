@@ -29,7 +29,11 @@ workspace = true
 
 [dev-dependencies]
 muster-testkit = { workspace = true, features = ["embedded"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+# The search index's analyzer and results, checked against SurrealDB's (GitHub #455).
+muster-search.workspace = true
+# `test-util`: a paused clock stands for a machine asleep (`surreal.rs`, `suspend`).
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs", "test-util"] }
 proptest.workspace = true
+regex.workspace = true
 insta.workspace = true
 tempfile.workspace = true

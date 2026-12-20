@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- "Muster Backup.app", the P7 job's launcher, built by build-launcher.sh. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>local.muster.p7-backup-launcher</string>
+  <key>CFBundleName</key>
+  <string>Muster Backup</string>
+  <key>CFBundleExecutable</key>
+  <string>muster-p7-backup</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Muster keeps its backup copies on the external disk P7, and checks them there.</string>
+</dict>
+</plist>

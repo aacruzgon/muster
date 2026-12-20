@@ -56,19 +56,8 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 3] = [
-    (
-        "graphTask",
-        503,
-        "stub in routes/later.rs (roadmap Phase 4)",
-    ),
-    (
-        "importTasks",
-        503,
-        "stub in routes/later.rs (roadmap Phase 4)",
-    ),
-    ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
-];
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 1] =
+    [("listEvents", 503, "stub in routes/later.rs (roadmap R4)")];
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in
 /// `components.responses.Problem` and `docs/cli-and-api.md`.
@@ -1878,8 +1867,11 @@ async fn exercise_renew_and_takeover(
     assert_eq!(extended["mode"], "extended");
 
     // Advance past lease and run the reaper so `last_claim.ended == "expired"` and a
-    // `{"system": "reaper"}` event exist in history, then revive the claim.
-    srv.advance(SignedDuration::from_mins(5));
+    // `{"system": "reaper"}` event exist in history, then revive the claim. The 2-minute
+    // renewal kept the claim's longer lease, since a renewal never shortens one.
+    let until: Timestamp = extended["lease_until"].as_str().unwrap().parse().unwrap();
+    assert!(until > srv.clock.now() + SignedDuration::from_mins(2));
+    srv.advance(until.duration_since(srv.clock.now()) + SignedDuration::from_secs(1));
     let expired = srv.store.expire_leases(srv.clock.now()).await.unwrap();
     assert_eq!(expired.len(), 1);
     let revived = srv
@@ -2540,29 +2532,48 @@ async fn exercise_unimplemented_error_paths(
     )
     .await;
 
-    // 25–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
-    // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
-    // `#[ignore = "not built yet (roadmap …)"]` tests below.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 3] = [
-        (
-            "graphTask",
-            Req::get(format!("/v1/tasks/{main_id}/graph")),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "importTasks",
-            Req::post("/v1/import")
-                .key(srv.fresh_key())
-                .header("content-type", "application/x-ndjson")
-                .raw(b"".to_vec()),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "listEvents",
-            Req::get("/v1/events"),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-    ];
+    let graph = Req::get(format!("/v1/tasks/{main_id}/graph"));
+    srv.check(
+        "graphTask",
+        graph.clone().no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check("graphTask", graph, StatusCode::OK, Some(rec))
+        .await;
+
+    let import = Req::post("/v1/import")
+        .key(srv.fresh_key())
+        .header("content-type", "application/x-ndjson");
+    srv.check(
+        "importTasks",
+        import.clone().no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "importTasks",
+        import.clone().raw(b"{}".to_vec()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "importTasks",
+        import.raw(Vec::new()),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+
+    // The remaining stubs still validate authentication and their Problem responses.
+    let unimplemented_reqs: [(&str, Req, StatusCode); 1] = [(
+        "listEvents",
+        Req::get("/v1/events"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )];
     for (op_id, req, current_status) in unimplemented_reqs {
         srv.check(
             op_id,
@@ -2895,7 +2906,7 @@ async fn auth_and_agent_header_errors_conform_to_problem_contract() {
             .header("muster-agent-kind", "claude")
             .header("muster-agent-model", "opus")
             .header("muster-agent-run", "run-1")
-            .header("muster-cli-version", "0.1.0"),
+            .header("muster-cli-version", musterd::MIN_CLI_VERSION),
         StatusCode::OK,
         None,
     )
@@ -3721,9 +3732,7 @@ async fn export_tasks_returns_200_ndjson() {
     assert_eq!(text.lines().count(), 5, "{text}");
 }
 
-// The Phase 4 import task turns this case on when it builds the endpoint.
 #[tokio::test]
-#[ignore = "not built yet (roadmap Phase 4)"]
 async fn import_tasks_returns_200_import_report() {
     let srv = LiveServer::start().await;
     srv.check(
@@ -3844,9 +3853,7 @@ async fn set_and_clear_push_return_200_push_view_and_204() {
     .await;
 }
 
-// The Phase 4 graph task turns this case on when it builds the endpoint.
 #[tokio::test]
-#[ignore = "not built yet (roadmap Phase 4)"]
 async fn graph_task_returns_200_graph() {
     let srv = LiveServer::start().await;
     srv.check(

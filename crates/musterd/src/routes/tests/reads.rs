@@ -6,6 +6,7 @@ use muster_core::ExitCode;
 use serde_json::{Value, json};
 
 use super::{App, t0};
+use crate::routes::tasks::PAGES_AT_ONCE;
 
 fn ids(list: &Value) -> Vec<&str> {
     list["tasks"]
@@ -75,6 +76,54 @@ async fn list_filters_by_status_label_and_holder() {
 }
 
 #[tokio::test]
+async fn lists_and_histories_share_a_cap_but_plain_show_and_search_stay_free() {
+    let app = App::new();
+    app.project().await;
+    app.task("antenna").await;
+    // Occupy every turn on the same state the router clones for each request.
+    let mut running = Vec::new();
+    for _ in 0..PAGES_AT_ONCE {
+        running.push(app.state.pages().page().await.unwrap());
+    }
+    let (list, notes, events, both) = tokio::join!(
+        app.get("/tasks?limit=1&after=uwb-1"),
+        app.get("/tasks/uwb-1?notes=true&notes_limit=1"),
+        app.get("/tasks/uwb-1?events=true&events_after=1.0"),
+        app.get("/tasks/uwb-1?notes=true&events=true"),
+    );
+    for busy in [list, notes, events, both] {
+        busy.expect_problem(ExitCode::Busy);
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers["retry-after"], "1");
+    }
+    app.get("/tasks/uwb-1").await.expect(StatusCode::OK);
+    app.get("/search?q=antenna").await.expect(StatusCode::OK);
+    // Validation still precedes the wait.
+    for path in [
+        "/tasks?limit=501",
+        "/tasks/uwb-1?notes=true&notes_limit=501",
+    ] {
+        app.get(path).await.expect_problem(ExitCode::BadInput);
+    }
+
+    // A queued list waits past a search's 400 ms and gets the next turn. With only that
+    // turn free, both routes must give it back on success and on a store error.
+    let mut waiting = std::pin::pin!(app.get("/tasks?project=nope"));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(600), &mut waiting).await;
+    assert!(early.is_err(), "answered before a turn came free");
+    drop(running.pop().unwrap());
+    waiting.await.expect_problem(ExitCode::NotFound);
+    app.get("/tasks/uwb-2?notes=true")
+        .await
+        .expect_problem(ExitCode::NotFound);
+    app.get("/tasks/uwb-1?notes=true&events=true")
+        .await
+        .expect(StatusCode::OK);
+    app.get("/tasks").await.expect(StatusCode::OK);
+    drop(app.state.pages().page().await.unwrap());
+}
+
+#[tokio::test]
 async fn search_finds_a_task_once_and_says_where() {
     let app = App::new();
     app.project().await;
@@ -105,7 +154,7 @@ async fn search_finds_a_task_once_and_says_where() {
 }
 
 #[tokio::test]
-async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
+async fn search_refuses_blank_wordless_or_stopword_text_and_a_missing_project() {
     let app = App::new();
     app.project().await;
     for path in [
@@ -114,14 +163,78 @@ async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
         // Text with no letter or digit has no word to look for.
         "/search?q=%3F%21",
         "/search?q=...%20--",
+        // Text of stopwords alone has no word that search looks for.
+        "/search?q=the",
+        "/search?q=In%20the",
         "/search",
-        "/search?q=a&limit=0",
+        "/search?q=x&limit=0",
     ] {
         app.get(path).await.expect_problem(ExitCode::BadInput);
     }
-    app.get("/search?q=a&project=nope")
+    app.get("/search?q=x&project=nope")
         .await
         .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn search_accepts_large_limits_and_returns_at_most_500_hits() {
+    let app = App::new();
+    app.project().await;
+    for n in 1..=501 {
+        app.task(&format!("antenna {n}")).await;
+    }
+    for (query, expected) in [
+        ("", 20),
+        ("&limit=499", 499),
+        ("&limit=500", 500),
+        ("&limit=501", 500),
+        ("&project=uwb&limit=4294967295", 500),
+    ] {
+        let response = app.get(&format!("/search?q=antenna{query}")).await;
+        response.expect(StatusCode::OK);
+        assert_eq!(
+            response.json()["hits"].as_array().unwrap().len(),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn searches_across_every_project_past_the_cap_are_busy_but_one_project_is_not_held() {
+    let app = App::new();
+    app.project().await;
+    app.task("Calibrate the antenna").await;
+    // The turn taken, as by a search across every project still running (#151).
+    let _running = app.state.searches().across().await.unwrap();
+    let found = app.get("/search?q=antenna&project=uwb").await;
+    found.expect(StatusCode::OK);
+    assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1);
+    let busy = app.get("/search?q=antenna").await;
+    busy.expect_problem(ExitCode::Busy);
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(busy.headers.contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn a_search_across_every_project_gives_its_turn_back_when_it_answers() {
+    let app = App::new();
+    app.project().await;
+    app.task("Calibrate the antenna").await;
+    for _ in 0..3 {
+        let found = app.get("/search?q=antenna").await;
+        found.expect(StatusCode::OK);
+        assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1);
+    }
+    let refused = app.get("/search?q=").await;
+    refused.expect_problem(ExitCode::BadInput);
+    // Every answer gave its turn back, and a refused one took none: the next is taken at once.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        app.state.searches().across(),
+    )
+    .await;
+    assert!(matches!(next, Ok(Ok(_))), "the turn was free");
 }
 
 #[tokio::test]
@@ -132,6 +245,96 @@ async fn a_punctuation_word_among_real_words_is_dropped_by_the_search() {
     for path in ["/search?q=antenna%20%3F%21", "/search?q=%3F%21%20antenna"] {
         let found = app.get(path).await;
         assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn graph_defaults_to_three_hops_and_checks_depth_and_root() {
+    let app = App::new();
+    app.project().await;
+    for title in ["first", "second", "third", "fourth", "fifth"] {
+        app.task(title).await;
+    }
+    for n in 1..=4 {
+        app.post(
+            &format!("/tasks/uwb-{n}/links"),
+            &json!({"kind":"blocks", "to":format!("uwb-{}", n+1)}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let path = "/tasks/uwb-1/graph";
+    let graph = app.get(path).await.json();
+    assert_eq!(graph["root"], "uwb-1");
+    assert_eq!(graph["links"].as_array().unwrap().len(), 3);
+    assert!(graph.get("truncated").is_none());
+    let short = app.get(&format!("{path}?depth=1")).await.json();
+    assert_eq!(
+        short["links"],
+        json!([{"from":"uwb-1","kind":"blocks","to":"uwb-2"}])
+    );
+    for query in [
+        "depth=0",
+        "depth=-1",
+        "depth=1&depth=2",
+        "depth=4294967296",
+        "hops=2",
+    ] {
+        app.get(&format!("{path}?{query}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+    app.get("/tasks/uwb-99/graph")
+        .await
+        .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn graph_names_each_task_and_says_when_it_left_links_out() {
+    let app = App::new();
+    app.project().await;
+    let root = app.task("root").await;
+    let blocker = app.task("blocker").await;
+    app.post(
+        &format!("/tasks/{blocker}/links"),
+        &json!({"kind":"blocks", "to":"uwb-1"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    app.post(&format!("/tasks/{blocker}/claim"), &json!({"lease": "10m"}))
+        .await
+        .expect(StatusCode::OK);
+    app.post(
+        &format!("/tasks/{root}/block"),
+        &json!({"on": "person", "reason": "asked"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let graph = app.get("/tasks/uwb-1/graph").await.json();
+    assert_eq!(
+        graph["tasks"],
+        json!([
+            {"id":"uwb-1", "title":"root", "kind":"task", "status":"blocked",
+             "blocked_on":"person"},
+            {"id":"uwb-2", "title":"blocker", "kind":"task", "status":"in_progress",
+             "claimed_by": graph["tasks"][1]["claimed_by"]},
+        ])
+    );
+    assert!(graph["tasks"][1]["claimed_by"].is_string(), "{graph}");
+
+    // 510 more blockers make 512 tasks, the limit; the next one is left out.
+    for n in 3..=513 {
+        app.post(
+            "/tasks",
+            &json!({"project": "uwb", "title": format!("blocker {n}"), "blocks": ["uwb-1"]}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+        if n >= 512 {
+            let graph = app.get("/tasks/uwb-1/graph").await.json();
+            assert_eq!(graph["links"].as_array().unwrap().len(), 511, "{n}");
+            assert_eq!(graph.get("truncated"), (n == 513).then_some(&json!(true)));
+        }
     }
 }
 
@@ -273,6 +476,49 @@ async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens(
     app.get("/export?project=uwb")
         .await
         .expect_problem(ExitCode::BadInput);
+}
+
+#[tokio::test]
+async fn an_export_whose_page_fails_after_it_started_is_cut_off_not_ended() {
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt as _;
+    use muster_core::TaskRecord;
+    use muster_store::Store as _;
+    use tower::ServiceExt as _;
+
+    let app = App::new();
+    app.project().await;
+    let a = app.task("first").await;
+    // A task the schema would refuse: in progress with no claim. The projects, the first
+    // page, are read before the answer starts; the tasks' page then fails.
+    let mut raw =
+        serde_json::to_value(TaskRecord::from(app.store.task(&a).await.unwrap())).unwrap();
+    raw["status"] = json!("in_progress");
+    app.store.plant_record(raw).unwrap();
+
+    let mut request = Request::builder()
+        .uri("/v1/export")
+        .header(header::AUTHORIZATION, "Bearer mac-token")
+        .header("muster-agent", "mac:w1")
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(super::MAC), 40000)));
+    let response = app.routes.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let line: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(line["record"], "project");
+    assert!(
+        body.frame().await.unwrap().is_err(),
+        "a failed page must break the answer, not end it"
+    );
 }
 
 #[tokio::test]
@@ -781,4 +1027,132 @@ async fn a_report_with_a_figure_that_cant_be_one_or_an_unknown_field_is_refused(
     // Nothing was kept.
     let list = app.get("/machines").await.json();
     assert_eq!(list["machines"], json!([]));
+}
+
+/// Pages are cut by their tasks' text as well as by a count (GitHub #393): four tasks of
+/// 1.5 MiB make a page of three (the third takes it past 4 MiB), with `next`, then one; `ready`
+/// and `search` list the same three of their limit of 20.
+#[tokio::test]
+async fn large_tasks_make_shorter_pages() {
+    let app = App::new();
+    app.project().await;
+    let body = "relay ".repeat(1536 * 1024 / 6);
+    for n in 1..=4 {
+        app.post(
+            "/tasks",
+            &json!({"project": "uwb", "title": format!("big {n}"), "body": body}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let first = app.get("/tasks").await.json();
+    assert_eq!(ids(&first), ["uwb-1", "uwb-2", "uwb-3"]);
+    assert_eq!(first["next"], "uwb-3");
+    let rest = app.get("/tasks?after=uwb-3").await.json();
+    assert_eq!(ids(&rest), ["uwb-4"]);
+    assert_eq!(rest.get("next"), None);
+    // A limit under the cut is still the limit, with `next`.
+    let two = app.get("/tasks?limit=2").await.json();
+    assert_eq!(ids(&two), ["uwb-1", "uwb-2"]);
+    assert_eq!(two["next"], "uwb-2");
+    assert_eq!(ids(&app.get("/ready").await.json()).len(), 3);
+    let hits = app.get("/search?q=relay&project=uwb").await.json();
+    assert_eq!(hits["hits"].as_array().unwrap().len(), 3);
+}
+
+/// `show`'s notes and events come in pages (GitHub #443): each is cut at its own limit and at
+/// 4 MiB of its own text, and its `next` continues it until there is none.
+#[tokio::test]
+async fn show_pages_a_tasks_notes_and_events() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("noted").await;
+    let body = "relay ".repeat(1536 * 1024 / 6);
+    for n in 1..=4 {
+        app.post(
+            &format!("/tasks/{task}/notes"),
+            &json!({"kind": "progress", "body": format!("{n} {body}")}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let numbers = |page: &Value| -> Vec<String> {
+        page["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["body"].as_str().unwrap()[..1].to_owned())
+            .collect()
+    };
+    // Three notes of 1.5 MiB take a page past 4 MiB. The events, small, all fit in one.
+    let first = app
+        .get(&format!("/tasks/{task}?notes=true&events=true"))
+        .await
+        .json();
+    assert_eq!(numbers(&first), ["1", "2", "3"]);
+    assert_eq!(first["events"].as_array().unwrap().len(), 5);
+    assert_eq!(first.get("events_next"), None);
+    let next = first["notes_next"].as_str().unwrap();
+    let rest = app
+        .get(&format!("/tasks/{task}?notes=true&notes_after={next}"))
+        .await
+        .json();
+    assert_eq!(numbers(&rest), ["4"]);
+    assert_eq!(rest.get("notes_next"), None);
+    assert!(rest.get("events").is_none());
+
+    // Events by count, two a page, to the end.
+    let mut verbs = Vec::new();
+    let mut after = String::new();
+    for size in [2, 2, 1] {
+        let page = app
+            .get(&format!("/tasks/{task}?events=true&events_limit=2{after}"))
+            .await
+            .json();
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), size);
+        verbs.extend(
+            events
+                .iter()
+                .map(|e| e["verb"].as_str().unwrap().to_owned()),
+        );
+        match page.get("events_next") {
+            Some(next) => after = format!("&events_after={}", next.as_str().unwrap()),
+            None => assert_eq!(size, 1, "only the last page has no next"),
+        }
+    }
+    assert_eq!(
+        verbs,
+        [
+            "created",
+            "note_added",
+            "note_added",
+            "note_added",
+            "note_added"
+        ]
+    );
+    let one = app
+        .get(&format!("/tasks/{task}?notes=true&notes_limit=1"))
+        .await
+        .json();
+    assert_eq!(numbers(&one), ["1"]);
+    assert!(one["notes_next"].is_string());
+    app.get(&format!("/tasks/{task}?notes=true&notes_limit=500"))
+        .await
+        .expect(StatusCode::OK);
+
+    for bad in [
+        "notes=true&notes_limit=501",
+        "events=true&events_limit=501",
+        "notes=true&notes_limit=0",
+        "notes=true&notes_after=x",
+        "events=true&events_after=1",
+        "notes_limit=1",
+        "events_after=1.0",
+        "notes=true&events_limit=1",
+    ] {
+        app.get(&format!("/tasks/{task}?{bad}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
 }

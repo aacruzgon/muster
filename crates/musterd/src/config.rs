@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use jiff::SignedDuration;
 use jiff::civil::Time;
@@ -33,8 +34,30 @@ const P7_RECEIPT: &str = ".local/state/musterd/p7-receipt.json";
 /// (ADR 0004).
 pub const DEFAULT_NOTIFIER_CURSOR: &str = "~/.local/state/musterd/notifier-cursor";
 
+/// The search index's directory when the file doesn't name one: `musterd`'s state directory,
+/// which the hardened unit lets it write (docs/search-index.md).
+pub const DEFAULT_SEARCH_INDEX: &str = "~/.local/state/musterd/search";
+
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
+
+/// How long after a notice was made its push is still tried: the notifier gives up a push
+/// of an older one (docs/notices.md, "Delivery guarantees").
+pub const PUSH_RETRY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
+
+/// How often the notifier sweeps the owed pushes by default (`push.retry_every`).
+pub const DEFAULT_RETRY_EVERY: SignedDuration = SignedDuration::from_mins(1);
+
+/// The waits before each retry of a push that didn't go, by default (`push.retry_backoff`):
+/// two soon, for a blip such as a webhook's restart or a Mac waking, then two that stretch
+/// the five tries across the day, the last about 22 hours after the first, with time to
+/// spare before [`PUSH_RETRY_WINDOW`] for a late sweep or a provider's pause.
+pub const DEFAULT_RETRY_BACKOFF: [SignedDuration; 4] = [
+    SignedDuration::from_mins(1),
+    SignedDuration::from_mins(15),
+    SignedDuration::from_hours(4),
+    SignedDuration::from_hours(18),
+];
 
 /// Validated `musterd.toml`.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +78,9 @@ pub struct Config {
     /// default can't be expanded for want of a home directory, and the notifier then refuses
     /// to start.
     pub notifier_cursor: Option<PathBuf>,
+    /// The search index's directory, by default [`DEFAULT_SEARCH_INDEX`]; none when the default
+    /// can't be expanded for want of a home directory, and `musterd` then keeps no index.
+    pub search_index: Option<PathBuf>,
     /// Host health probes.
     pub health: HealthConfig,
     /// Push adapter configuration (`[push]`).
@@ -139,17 +165,111 @@ struct FileConfig {
     #[serde(default = "default_notifier_batch")]
     notifier_batch: SignedDuration,
     notifier_cursor: Option<PathBuf>,
+    search_index: Option<PathBuf>,
     #[serde(default)]
     health: HealthConfig,
     #[serde(default)]
     push: FilePushConfig,
 }
 
-/// `[push]` in `musterd.toml`: named webhook destinations (docs/operations.md, "Configuration").
+/// `[push]` in `musterd.toml`: named webhook destinations, and when the owed pushes are
+/// retried (docs/operations.md, "Configuration").
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PushConfig {
     /// Configured webhooks, keyed by their validated name (`[push.webhook.<name>]`).
     pub webhook: BTreeMap<WebhookName, WebhookConfig>,
+    /// When the owed pushes are retried (`retry_every`, `retry_backoff`).
+    pub retry: RetrySchedule,
+}
+
+/// When the notifier retries the owed pushes (docs/notices.md, "Delivery guarantees"): a
+/// sweep every [`Self::every`], and after a push that didn't go, the wait before each retry,
+/// one try after another. A push is given up after [`Self::tries`] tries: the first and one
+/// retry for each wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrySchedule {
+    every: Duration,
+    backoff: Vec<Duration>,
+}
+
+impl Default for RetrySchedule {
+    fn default() -> Self {
+        let positive = |d: SignedDuration| Duration::try_from(d).unwrap_or(Duration::ZERO);
+        Self {
+            every: positive(DEFAULT_RETRY_EVERY),
+            backoff: DEFAULT_RETRY_BACKOFF
+                .iter()
+                .copied()
+                .map(positive)
+                .collect(),
+        }
+    }
+}
+
+impl RetrySchedule {
+    /// A sweep every `every`, and `backoff`, the wait before each retry.
+    ///
+    /// # Errors
+    /// [`ConfigError::NoRetryWait`] when there is no wait, and [`ConfigError::Duration`] when
+    /// `every` or a wait isn't longer than zero, or when the waits, each with one sweep's
+    /// interval, reach [`PUSH_RETRY_WINDOW`]: each retry can come an interval after its wait,
+    /// and the next wait starts from it, so the last retry would find its push given up.
+    pub fn new(every: SignedDuration, backoff: &[SignedDuration]) -> Result<Self, ConfigError> {
+        let positive = |key, value: SignedDuration| {
+            Duration::try_from(value)
+                .ok()
+                .filter(|d| !d.is_zero())
+                .ok_or(ConfigError::Duration {
+                    key,
+                    value,
+                    rule: DurationRule::NotPositive,
+                })
+        };
+        let interval = positive("push.retry_every", every)?;
+        if backoff.is_empty() {
+            return Err(ConfigError::NoRetryWait);
+        }
+        let mut waits = Vec::with_capacity(backoff.len());
+        let mut total = SignedDuration::ZERO;
+        for wait in backoff {
+            waits.push(positive("push.retry_backoff", *wait)?);
+            total = total.saturating_add(*wait).saturating_add(every);
+        }
+        if total >= PUSH_RETRY_WINDOW {
+            return Err(ConfigError::Duration {
+                key: "push.retry_backoff",
+                value: total,
+                rule: DurationRule::PastRetryWindow,
+            });
+        }
+        Ok(Self {
+            every: interval,
+            backoff: waits,
+        })
+    }
+
+    /// How often the owed pushes are swept.
+    pub const fn every(&self) -> Duration {
+        self.every
+    }
+
+    /// The tries after which a push is given up: the first push and one retry per wait.
+    pub fn tries(&self) -> u32 {
+        u32::try_from(self.backoff.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    }
+
+    /// How long a recipient's owed pushes wait after a push of them that didn't go, the one
+    /// tried most now having had `tries` tries: the wait before its next try, or the sweep's
+    /// interval once it has had [`Self::tries`], when the next sweep gives it up.
+    pub fn wait(&self, tries: u32) -> Duration {
+        usize::try_from(tries.saturating_sub(1))
+            .ok()
+            .and_then(|i| self.backoff.get(i))
+            .copied()
+            .unwrap_or(self.every)
+    }
 }
 
 /// The payload format of a configured webhook (`[push.webhook.<name>]`, docs/notices.md).
@@ -382,10 +502,22 @@ impl WebhookConfig {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FilePushConfig {
     webhook: BTreeMap<String, FileWebhookConfig>,
+    retry_every: SignedDuration,
+    retry_backoff: Vec<SignedDuration>,
+}
+
+impl Default for FilePushConfig {
+    fn default() -> Self {
+        Self {
+            webhook: BTreeMap::new(),
+            retry_every: DEFAULT_RETRY_EVERY,
+            retry_backoff: DEFAULT_RETRY_BACKOFF.to_vec(),
+        }
+    }
 }
 
 /// The raw table, before validation. It holds the URL and secret as plain strings, so it has
@@ -593,6 +725,9 @@ pub enum ConfigError {
         /// The rule it breaks.
         rule: DurationRule,
     },
+    /// `push.retry_backoff` names no wait: a push that didn't go must be tried again.
+    #[error("push.retry_backoff is empty: it must name at least one wait")]
+    NoRetryWait,
     /// A `[push.webhook.<name>]` table name isn't a valid [`WebhookName`].
     #[error("invalid webhook name: must be 1 to 64 ASCII letters, digits, - and _")]
     InvalidWebhookName,
@@ -629,6 +764,11 @@ pub enum DurationRule {
     /// warns before it fails (docs/operations.md, "Configuration").
     #[error("it must be more than four times leases.reaper_interval")]
     NotOverFourReaperIntervals,
+    /// `push.retry_backoff`'s waits, each with one `push.retry_every`, must add up to less
+    /// than a day, [`PUSH_RETRY_WINDOW`]: each retry can come an interval after its wait, so
+    /// otherwise the last retry would find its push given up.
+    #[error("the waits, each with one push.retry_every, must add up to less than 24h")]
+    PastRetryWindow,
 }
 
 impl FilePushConfig {
@@ -644,7 +784,10 @@ impl FilePushConfig {
             })?;
             webhook.insert(name, validated);
         }
-        Ok(PushConfig { webhook })
+        Ok(PushConfig {
+            webhook,
+            retry: RetrySchedule::new(self.retry_every, &self.retry_backoff)?,
+        })
     }
 }
 
@@ -1081,6 +1224,10 @@ impl Config {
                 Some(path) => Some(expand_home(path, home)?),
                 None => expand_home(Path::new(DEFAULT_NOTIFIER_CURSOR), home).ok(),
             },
+            search_index: match &file.search_index {
+                Some(path) => Some(expand_home(path, home)?),
+                None => expand_home(Path::new(DEFAULT_SEARCH_INDEX), home).ok(),
+            },
             health: HealthConfig {
                 surreal_cgroup: expand_home(&file.health.surreal_cgroup, home)?,
                 ..file.health
@@ -1226,6 +1373,128 @@ lease = "PT20M"
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse(text, Path::new("musterd.toml"), Some(Path::new("/home/me")))
+    }
+
+    /// The retry's defaults: a sweep a minute, and waits of 1 and 15 minutes, 4 and 18 hours,
+    /// so the fifth and last try comes about 22 hours after the first, inside the day's
+    /// window with an interval to spare.
+    #[test]
+    fn the_retry_schedule_defaults_to_five_tries_across_the_day() {
+        let retry = parse(FULL).unwrap().push.retry;
+        assert_eq!(retry, RetrySchedule::default());
+        let minute = Duration::from_secs(60);
+        assert_eq!(retry.every(), minute);
+        assert_eq!(retry.tries(), 5);
+        let waits: Vec<Duration> = (1..=5).map(|tries| retry.wait(tries)).collect();
+        assert_eq!(
+            waits,
+            [minute, minute * 15, minute * 240, minute * 1080, minute]
+        );
+        let last: Duration = (1..retry.tries()).map(|tries| retry.wait(tries)).sum();
+        assert_eq!(last, minute * (1 + 15 + 240 + 1080));
+        assert!(last + retry.every() < PUSH_RETRY_WINDOW.unsigned_abs());
+        // Each retry can come a sweep late: the last still comes inside the day.
+        let late = retry.every() * (retry.tries() - 1);
+        assert!(last + late < PUSH_RETRY_WINDOW.unsigned_abs());
+        // The defaults pass the checks a file's values do.
+        assert_eq!(
+            RetrySchedule::new(DEFAULT_RETRY_EVERY, &DEFAULT_RETRY_BACKOFF).unwrap(),
+            retry
+        );
+    }
+
+    /// `[push]` sets the interval and the waits, and the number of waits sets the tries.
+    #[test]
+    fn the_retry_schedule_is_read_from_push() {
+        let text = format!(
+            "{FULL}\n[push]\nretry_every = \"PT30S\"\nretry_backoff = [\"PT2M\", \"PT1H\"]\n"
+        );
+        let retry = parse(&text).unwrap().push.retry;
+        assert_eq!(retry.every(), Duration::from_secs(30));
+        assert_eq!(retry.tries(), 3);
+        assert_eq!(retry.wait(1), Duration::from_secs(120));
+        assert_eq!(retry.wait(2), Duration::from_secs(3600));
+        assert_eq!(retry.wait(3), Duration::from_secs(30));
+    }
+
+    /// A schedule that can't work is refused at startup: an interval or a wait that isn't
+    /// longer than zero, no wait at all, or waits that with one interval each reach the day
+    /// after which a push is given up.
+    #[test]
+    fn a_retry_schedule_that_cant_work_is_refused() {
+        for (lines, key, want) in [
+            (
+                "retry_every = \"PT0S\"",
+                "push.retry_every",
+                DurationRule::NotPositive,
+            ),
+            (
+                "retry_every = \"-PT1M\"",
+                "push.retry_every",
+                DurationRule::NotPositive,
+            ),
+            (
+                "retry_backoff = [\"PT1M\", \"PT0S\"]",
+                "push.retry_backoff",
+                DurationRule::NotPositive,
+            ),
+            (
+                "retry_backoff = [\"PT12H\", \"PT12H\"]",
+                "push.retry_backoff",
+                DurationRule::PastRetryWindow,
+            ),
+            (
+                "retry_backoff = [\"PT23H59M\"]",
+                "push.retry_backoff",
+                DurationRule::PastRetryWindow,
+            ),
+            (
+                "retry_every = \"PT2H\"\nretry_backoff = [\"PT1M\", \"PT22H\"]",
+                "push.retry_backoff",
+                DurationRule::PastRetryWindow,
+            ),
+            // Each retry comes at the first sweep after its wait, up to an interval late, and
+            // the next wait starts from it: four retries can come four intervals late, so the
+            // last would find its push given up (19 h 3 min of waits and 8 h of sweeps).
+            (
+                "retry_every = \"PT2H\"\nretry_backoff = [\"PT1M\", \"PT1M\", \"PT1M\", \"PT19H\"]",
+                "push.retry_backoff",
+                DurationRule::PastRetryWindow,
+            ),
+        ] {
+            let err = parse(&format!("{FULL}\n[push]\n{lines}\n")).unwrap_err();
+            let ConfigError::Duration { key: got, rule, .. } = &err else {
+                panic!("{lines}: {err:?}");
+            };
+            assert_eq!((*got, *rule), (key, want), "{lines}");
+            assert!(err.to_string().starts_with(&format!("{key} is ")), "{err}");
+        }
+        // The messages docs/operations.md quotes.
+        let message = |lines: &str| {
+            parse(&format!("{FULL}\n[push]\n{lines}\n"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(matches!(
+            parse(&format!("{FULL}\n[push]\nretry_backoff = []\n")),
+            Err(ConfigError::NoRetryWait)
+        ));
+        assert_eq!(
+            message("retry_backoff = []"),
+            "push.retry_backoff is empty: it must name at least one wait"
+        );
+        assert_eq!(
+            message("retry_every = \"PT0S\""),
+            "push.retry_every is PT0S: it must be longer than zero"
+        );
+        assert_eq!(
+            message("retry_backoff = [\"PT1M\", \"PT15M\", \"PT4H\", \"PT19H40M\"]"),
+            "push.retry_backoff is PT24H: the waits, each with one push.retry_every, must add up \
+             to less than 24h"
+        );
+        // Just short of the day is allowed.
+        let text = format!("{FULL}\n[push]\nretry_backoff = [\"PT23H58M\"]\n");
+        assert_eq!(parse(&text).unwrap().push.retry.tries(), 2);
     }
 
     #[test]
@@ -1776,6 +2045,25 @@ lease = "PT20M"
         assert_eq!(homeless.notifier_cursor, None);
     }
 
+    /// `search_index` is the state directory's `search` by default, or where the file says;
+    /// with no home directory, the default has nowhere to be, and there is no index.
+    #[test]
+    fn the_search_index_defaults_to_the_state_directory() {
+        let c = parse(FULL).unwrap();
+        assert_eq!(
+            c.search_index.as_deref(),
+            Some(Path::new("/home/me/.local/state/musterd/search"))
+        );
+        let c = parse(&FULL.replace(
+            "notifier_batch = \"PT10S\"",
+            "notifier_batch = \"PT10S\"\nsearch_index = \"~/index\"",
+        ))
+        .unwrap();
+        assert_eq!(c.search_index.as_deref(), Some(Path::new("/home/me/index")));
+        let homeless = Config::parse(FULL, Path::new("musterd.toml"), None).unwrap();
+        assert_eq!(homeless.search_index, None);
+    }
+
     #[test]
     fn a_file_is_read_from_disk_and_a_missing_one_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -1787,6 +2075,8 @@ lease = "PT20M"
         expected.p7_receipt = home_dir().map(|home| home.join(P7_RECEIPT));
         expected.notifier_cursor =
             home_dir().map(|home| home.join(DEFAULT_NOTIFIER_CURSOR.strip_prefix("~/").unwrap()));
+        expected.search_index =
+            home_dir().map(|home| home.join(DEFAULT_SEARCH_INDEX.strip_prefix("~/").unwrap()));
         assert_eq!(Config::load(&path).unwrap(), expected);
 
         let missing = dir.path().join("absent.toml");

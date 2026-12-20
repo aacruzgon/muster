@@ -18,6 +18,7 @@ pub mod client;
 pub mod commands;
 pub mod config;
 pub mod error;
+mod token_fd;
 
 use std::ffi::OsString;
 use std::io::Write as _;

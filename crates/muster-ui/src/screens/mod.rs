@@ -3,11 +3,16 @@
 //! and health (08). Each draws a [`Model`] on a [`Canvas`]; the persistent chrome (the
 //! tab row, the attention line and the key row) is shared.
 
+pub mod agent;
+mod debrief;
 pub mod detail;
 mod health;
+mod inbox;
 mod machines;
 mod narrow;
 mod overview;
+mod sheet;
+pub mod task;
 
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
@@ -28,6 +33,14 @@ pub enum Screen {
     /// The overview's narrow text form at any width (11): also the text twin of
     /// `@overview`.
     Narrow,
+    /// 4, the inbox and the attention model (07).
+    Inbox,
+    /// The inbox's narrow text form at any width.
+    InboxText,
+    /// 6, the debrief: since you left (03).
+    Debrief,
+    /// The debrief's narrow text form at any width.
+    DebriefText,
 }
 
 impl Screen {
@@ -36,7 +49,36 @@ impl Screen {
         match self {
             Self::Overview | Self::Narrow => "@overview",
             Self::Health => "@health",
+            Self::Inbox | Self::InboxText => "@inbox",
+            Self::Debrief | Self::DebriefText => "@debrief",
         }
+    }
+
+    /// The view the screen is a form of: its tab.
+    #[must_use]
+    pub const fn view(self) -> Self {
+        match self {
+            Self::Narrow => Self::Overview,
+            Self::InboxText => Self::Inbox,
+            Self::DebriefText => Self::Debrief,
+            other => other,
+        }
+    }
+
+    /// Its narrow text form (`t`), where it has one: health has none of its own.
+    #[must_use]
+    pub const fn text_form(self) -> Self {
+        match self {
+            Self::Overview => Self::Narrow,
+            Self::Inbox => Self::InboxText,
+            Self::Debrief => Self::DebriefText,
+            other => other,
+        }
+    }
+
+    /// Whether it is a narrow text form, drawn without pixels at any width.
+    pub const fn is_text(self) -> bool {
+        matches!(self, Self::Narrow | Self::InboxText | Self::DebriefText)
     }
 }
 
@@ -52,7 +94,22 @@ pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
         Screen::Overview => overview::draw(model, canvas),
         Screen::Narrow => narrow::draw(model, canvas),
         Screen::Health => health::draw(model, canvas),
+        Screen::Inbox if canvas.width() < NARROW_BELOW => inbox::draw_narrow(model, canvas),
+        Screen::Inbox => inbox::draw(model, canvas),
+        Screen::InboxText => inbox::draw_narrow(model, canvas),
+        Screen::Debrief if canvas.width() < NARROW_BELOW => debrief::draw_narrow(model, canvas),
+        Screen::Debrief => debrief::draw(model, canvas),
+        Screen::DebriefText => debrief::draw_narrow(model, canvas),
     }
+}
+
+/// The cell of `n` that `share` (0 to 1) of the way across falls in.
+fn share_cell(share: f64, n: usize) -> usize {
+    let last = n.saturating_sub(1);
+    let n32 = u32::try_from(last).unwrap_or(u32::MAX);
+    let v = (share.clamp(0.0, 1.0) * f64::from(n32)).round();
+    let whole = (0..=n32).find(|k| f64::from(*k) >= v).unwrap_or(n32);
+    usize::try_from(whole).unwrap_or(last).min(last)
 }
 
 /// Which of `n` strips, each `each` rows tall, `room` rows show: all of them when they
@@ -88,14 +145,14 @@ fn more_marker(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize, up: bool) 
     c.hot(Rect::new(x, y, end.saturating_sub(x), 1), Target::Key(key));
 }
 
-/// The six views of the design, by key; only 1 and 5 are built.
+/// The six views of the design, by key; 1, 4, 5 and 6 are built.
 const TABS: [(&str, Option<Screen>); 6] = [
     ("1 Overview", Some(Screen::Overview)),
     ("2 Graph", None),
     ("3 Agents", None),
-    ("4 Inbox", None),
+    ("4 Inbox", Some(Screen::Inbox)),
     ("5 Health", Some(Screen::Health)),
-    ("6 Debrief", None),
+    ("6 Debrief", Some(Screen::Debrief)),
 ];
 
 /// The tab row: the views, the answers' liveness and the clock.
@@ -119,9 +176,7 @@ fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
     );
     for (label, screen) in TABS {
         let pen = match screen {
-            Some(s) if s == current || (current == Screen::Narrow && s == Screen::Overview) => {
-                Pen::bold(Ink::Fg)
-            }
+            Some(s) if s == current.view() => Pen::bold(Ink::Fg),
             Some(_) => Pen::new(Ink::Fg2),
             None => Pen::new(Ink::Fg3),
         };
@@ -310,7 +365,9 @@ fn key_row(c: &mut Canvas, screen: Screen) {
     } else {
         &[
             ("1", "overview"),
+            ("4", "inbox"),
             ("5", "health"),
+            ("6", "debrief"),
             ("t", "text form"),
             ("r", "read now"),
             ("q", "quit"),
@@ -354,8 +411,23 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
         }
         at += 3;
     }
-    let at = c.text_right(width.saturating_sub(1), row, address, Pen::new(Ink::Agent));
-    c.text_right(at.saturating_sub(1), row, "at", Pen::new(Ink::Fg3));
+    // The address never writes over a key: "at" goes first when there is no room, then
+    // the keys' last cells.
+    let keys_end = at.saturating_sub(2);
+    let room = width.saturating_sub(1);
+    let address_w = u16::try_from(crate::canvas::width(address)).unwrap_or(u16::MAX);
+    let start = room.saturating_sub(address_w);
+    if start >= keys_end + 4 {
+        c.text_right(start.saturating_sub(1), row, "at", Pen::new(Ink::Fg3));
+    }
+    let from = start.max(keys_end.min(room)).max(1);
+    c.text_in(
+        from,
+        row,
+        address,
+        room.saturating_sub(from),
+        Pen::new(Ink::Agent),
+    );
 }
 
 /// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.

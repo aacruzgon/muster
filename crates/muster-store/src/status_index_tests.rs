@@ -68,6 +68,10 @@ const SEED_CANDIDATES: &str = "
         RELATE $epic->parent_of->$parented;
         RELATE $blocker->blocks->$blocked;
         RELATE $closed_blocker->blocks->$blocked;
+        -- An open task with both, so each status's page has graph fields to read.
+        LET $open_child = type::record('task', [$name, 45]);
+        RELATE $epic->parent_of->$open_child;
+        RELATE $blocker->blocks->$open_child;
     };
 ";
 
@@ -81,27 +85,35 @@ const CLOSE_OLD_TASKS: &str = "
     };
 ";
 
-const READY_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const READY_WITH_IN: &str = concat!(
+    "SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 const CANDIDATES_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 // The everywhere queries before GitHub #102: every live task of every project, sorted.
-const READY_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const READY_EVERYWHERE_WITH_IN: &str = concat!(
+    "SELECT *, record::id(id) AS key, ",
+    text_len!(),
+    " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 const CANDIDATES_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 // What each status page of the everywhere queries seeks.
@@ -176,7 +188,9 @@ fn candidate_page(
 }
 
 /// What `tasks` reads across projects: every status in one query, then one query per status.
-fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
+/// The cases of the `tasks` queries across projects, in the projection `rows`: both read the
+/// same rows by the same plan.
+fn everywhere_cases(labels: &[String], all: usize, rows: Rows) -> Vec<Case> {
     let bind = |stmt: Stmt| {
         stmt.bind(LABELS, labels.to_vec())
             .bind(CLAIMED_BY, Option::<String>::None)
@@ -185,7 +199,7 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
     };
     let mut cases = vec![Case {
         name: "tasks everywhere",
-        stmt: bind(everywhere_stmts(&[]).remove(0)),
+        stmt: bind(everywhere_stmts(&[], rows).remove(0)),
         rows: all * 2,
         index_accesses: &[],
     }];
@@ -214,7 +228,7 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
             .count();
         cases.push(Case {
             name: "tasks everywhere with a status",
-            stmt: bind(everywhere_stmts(&[status.to_owned()]).remove(0)),
+            stmt: bind(everywhere_stmts(&[status.to_owned()], rows).remove(0)),
             rows: per_project * 2,
             index_accesses: access,
         });
@@ -222,7 +236,7 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
         // has at least three tasks of each status left, with `x` or without it.
         cases.push(Case {
             name: "tasks everywhere with a status, a cursor and a limit",
-            stmt: everywhere_stmts(&[status.to_owned()])
+            stmt: everywhere_stmts(&[status.to_owned()], rows)
                 .remove(0)
                 .bind(LABELS, labels.to_vec())
                 .bind(CLAIMED_BY, Option::<String>::None)
@@ -277,17 +291,21 @@ fn cases() -> Vec<Case> {
             ),
         ] {
             // A record range, no index: `tasks_in_project_is_a_paged_range_scan` checks its plan.
-            cases.push(Case {
-                name: "tasks in project",
-                stmt: in_project_stmt(&key("first"), 0, &statuses)
-                    .bind(LABELS, labels.clone())
-                    .bind(CLAIMED_BY, Option::<String>::None)
-                    .bind(PAGE, i64::from(u32::MAX)),
-                rows: count,
-                index_accesses: &[],
-            });
+            for rows in [Rows::Whole, Rows::Sized] {
+                cases.push(Case {
+                    name: "tasks in project",
+                    stmt: in_project_stmt(&key("first"), 0, &statuses, rows)
+                        .bind(LABELS, labels.clone())
+                        .bind(CLAIMED_BY, Option::<String>::None)
+                        .bind(PAGE, i64::from(u32::MAX)),
+                    rows: count,
+                    index_accesses: &[],
+                });
+            }
         }
-        cases.extend(everywhere_cases(&labels, all));
+        for rows in [Rows::Whole, Rows::Sized] {
+            cases.extend(everywhere_cases(&labels, all, rows));
+        }
     }
     cases.extend([
         Case {
@@ -316,7 +334,7 @@ fn project_candidate_pages_match_the_status_in_queries() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(11));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -351,7 +369,9 @@ fn project_candidate_pages_match_the_status_in_queries() {
 
 /// Across every project, `ready` and `claim --next` answer the pages the sorted read of every
 /// live task answered, at every offset, with each label filter: the merge of each status's
-/// first `$upto` loses no row and keeps the order (GitHub #102).
+/// first `$upto` loses no row and keeps the order (GitHub #102). The sorted read computes each
+/// row's graph fields itself, so this also checks that the outer `SELECT`'s are the same
+/// (GitHub #345).
 #[test]
 fn everywhere_candidate_pages_match_the_sorted_read() {
     run(|| async {
@@ -362,7 +382,7 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(11));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -383,18 +403,32 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             for labels in [&[][..], &["x"], &["y"], &["x", "y"]] {
                 let labels: Vec<_> = labels.iter().map(ToString::to_string).collect();
                 let mut seen = 0;
-                // Every page of three to past the end, as the store's loop reads them.
-                for start in (0..=live).step_by(3) {
+                let mut rows: Vec<Json> = Vec::new();
+                // A page of three at every offset to past the end.
+                for start in 0..=live {
                     let page = |sql| candidate_page(sql, &project, now, &labels, start);
                     let actual = select_rows(&conn, page(sql)).await;
                     let expected = select_rows(&conn, page(old_sql)).await;
                     assert_eq!(actual, expected, "{name}, labels {labels:?}, START {start}");
-                    seen += expected.len();
+                    if start % 3 == 0 {
+                        seen += expected.len();
+                        rows.extend(expected);
+                    }
                 }
                 // Three projects of twenty live tasks, less each one's epic, and for `ready`
                 // less the one deferred past now too.
                 if labels.is_empty() {
                     assert_eq!(i64::try_from(seen).unwrap(), live - 3, "{name}");
+                    // The graph fields compared are not all empty, in either status.
+                    for status in ["open", "in_progress"] {
+                        for field in ["blocker_statuses", "parent_defer"] {
+                            assert!(
+                                rows.iter().any(|row| row["status"] == status
+                                    && row[field].as_array().is_some_and(|a| !a.is_empty())),
+                                "{name}: no {status} row with {field}"
+                            );
+                        }
+                    }
                 } else {
                     assert!(seen > 0, "{name}, labels {labels:?}");
                 }
@@ -403,9 +437,89 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
     });
 }
 
+/// Across every project, a page's graph fields are its rows' links when the page is read, not
+/// when an earlier page was: before each page every `blocks` and `parent_of` edge is deleted,
+/// and a closed blocker and the deferred epic are linked to the page's first and last rows. Each
+/// page answers what the sorted read answers, with those two rows' links and no other's
+/// (GitHub #345).
+#[test]
+fn everywhere_graph_fields_follow_links_changed_between_pages() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.after, SchemaVersion(11));
+        server.sql(SEED_CANDIDATES).await.unwrap();
+        server.sql(CLOSE_OLD_TASKS).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        let project = RecordId::new("project", "first");
+        let epic_defer = Json::from(["2026-12-10T00:00:00Z"]);
+        for (name, sql, old_sql, live) in [
+            ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN, 57),
+            (
+                "claim",
+                CANDIDATES_EVERYWHERE,
+                CANDIDATES_EVERYWHERE_WITH_IN,
+                60,
+            ),
+        ] {
+            let mut linked = 0;
+            for start in (0..live).step_by(3) {
+                let page = |sql| candidate_page(sql, &project, now, &[], start);
+                // The order doesn't depend on links, so the keys read here are the page's.
+                let keys: Vec<Json> = select_rows(&conn, page(old_sql))
+                    .await
+                    .into_iter()
+                    .map(|row| row["key"].clone())
+                    .collect();
+                let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+                    continue;
+                };
+                server
+                    .sql(&format!(
+                        "DELETE blocks; DELETE parent_of; \
+                         RELATE task:['first', 1]->blocks->task:{first}; \
+                         RELATE task:['first', 37]->parent_of->task:{last};"
+                    ))
+                    .await
+                    .unwrap();
+                let actual = select_rows(&conn, page(sql)).await;
+                let expected = select_rows(&conn, page(old_sql)).await;
+                assert_eq!(actual, expected, "{name}, START {start}");
+                for row in &actual {
+                    let blockers = if row["key"] == *first {
+                        Json::from(["closed"])
+                    } else {
+                        Json::from(Vec::<Json>::new())
+                    };
+                    let parents = if row["key"] == *last {
+                        epic_defer.clone()
+                    } else {
+                        Json::from(Vec::<Json>::new())
+                    };
+                    assert_eq!(row["blocker_statuses"], blockers, "{name}, START {start}");
+                    assert_eq!(row["parent_defer"], parents, "{name}, START {start}");
+                }
+                linked += 1;
+            }
+            assert_eq!(linked, (live - 3 + 2) / 3, "{name}");
+        }
+    });
+}
+
 /// Each status page of the everywhere queries reads `task_status_first`'s prefix for its status
 /// in the index's order and stops at `$upto`: a `Limit` over a `Filter` over the `IndexScan`,
 /// with no `Sort`, which would read and sort every live task of the status first (GitHub #102).
+/// The graph fields are projected once, above the merge's `LIMIT $page START $start`, so they are
+/// read for the page's rows and not for each status page's `$upto` (GitHub #345).
 #[test]
 fn everywhere_status_pages_are_read_in_index_order() {
     run(|| async {
@@ -416,7 +530,7 @@ fn everywhere_status_pages_are_read_in_index_order() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(11));
         server.sql(SEED_CANDIDATES).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -439,6 +553,31 @@ fn everywhere_status_pages_are_read_in_index_order() {
             );
             let scan = plan.lines().last().unwrap_or_default();
             assert!(scan.contains(access[0]), "{name}:\n{plan}");
+        }
+        for (name, sql) in [
+            ("ready everywhere", READY_EVERYWHERE),
+            ("claim everywhere", CANDIDATES_EVERYWHERE),
+        ] {
+            let plan = conn
+                .explain(candidate_page(sql, &project, now, &["x".to_owned()], 6))
+                .await;
+            let mut lines = plan.lines();
+            let top = lines.next().unwrap_or_default();
+            let under = lines.next().unwrap_or_default().trim_start();
+            assert!(
+                top.starts_with("SelectProject ") && top.contains("blocker_statuses, parent_defer"),
+                "{name}:\n{plan}"
+            );
+            assert!(
+                under.starts_with("Limit ") && under.contains("offset: $start"),
+                "{name}:\n{plan}"
+            );
+            assert_eq!(
+                plan.matches("blocker_statuses").count(),
+                1,
+                "{name}:\n{plan}"
+            );
+            assert_eq!(plan.matches("parent_defer").count(), 1, "{name}:\n{plan}");
         }
     });
 }
@@ -488,7 +627,7 @@ fn everywhere_pages_read_past_the_array_function_cap() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(11));
         server.sql(SEED_DEEP).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -704,13 +843,16 @@ fn tasks_in_project_is_a_paged_range_scan() {
                 for labels in [&[][..], &["x"]] {
                     let labels: Vec<String> = labels.iter().map(ToString::to_string).collect();
                     for claimed_by in [None, Some("mac:worker")] {
-                        for page in [3_i64, i64::from(u32::MAX)] {
-                            let stmt = in_project_stmt(&project, from, &statuses)
+                        for (page, rows) in [3_i64, i64::from(u32::MAX)]
+                            .into_iter()
+                            .flat_map(|page| [(page, Rows::Whole), (page, Rows::Sized)])
+                        {
+                            let stmt = in_project_stmt(&project, from, &statuses, rows)
                                 .bind(LABELS, labels.clone())
                                 .bind(CLAIMED_BY, claimed_by.map(ToOwned::to_owned))
                                 .bind(PAGE, page);
                             let context = format!(
-                                "from {from}, {statuses:?}, {labels:?}, {claimed_by:?}, {page}"
+                                "from {from}, {statuses:?}, {labels:?}, {claimed_by:?}, {page}, {rows:?}"
                             );
                             let plan = conn.explain(stmt.clone()).await;
                             paged_range_scan(&plan, &range)
@@ -769,4 +911,21 @@ fn tasks_in_project_is_a_paged_range_scan() {
             );
         }
     });
+}
+
+/// Each `SIZED_` query is its whole-row twin but for the projection, so `task_page` chooses its
+/// page from the rows `tasks` would read (GitHub #393).
+#[test]
+fn sized_queries_are_twins() {
+    let whole = "SELECT *, record::id(id) AS key ";
+    let sized = concat!("SELECT record::id(id) AS key, ", text_len!(), " AS size ");
+    for (rows, sizes) in [
+        (TASKS_IN_PROJECT, SIZED_IN_PROJECT),
+        (TASKS_EVERYWHERE, SIZED_EVERYWHERE),
+        (TASKS_EVERYWHERE_WITH_STATUS, SIZED_EVERYWHERE_WITH_STATUS),
+        (TASKS_BY_ID, SIZED_BY_ID),
+    ] {
+        let rest = rows.strip_prefix(whole).expect(rows);
+        assert_eq!(sizes.strip_prefix(sized), Some(rest), "{sizes}");
+    }
 }

@@ -23,7 +23,7 @@ use muster_core::{BlockedOn, NoteKind, Outcome, Status};
 use nix::sys::signal::{SigSet, Signal, kill, killpg};
 use nix::unistd::Pid;
 
-use super::rig::Rig;
+use super::rig::{Busy, MACHINE_TOKEN, Rig};
 
 const MUSTER: &str = env!("CARGO_BIN_EXE_muster");
 
@@ -551,6 +551,31 @@ fn a_command_that_closed_its_own_task_keeps_its_exit_status() {
     assert_eq!(bench.left_in_tmp(), 0);
 }
 
+/// `muster run` finds the command's own close on any page of the task's events (GitHub #443):
+/// four edits of a 1.5 MiB body fill two pages at 4 MiB each, so the claim and the close
+/// come on a third.
+#[test]
+fn a_command_that_closed_its_own_task_is_found_past_the_first_page_of_events() {
+    let bench = Bench::with_tasks(1);
+    let large = "relay ".repeat(1536 * 1024 / 6);
+    for n in 1..=4 {
+        let edit = bench.rig.run_with(
+            &["edit", "uwb-1", "--body", "-"],
+            &format!("{n} {large}"),
+            &[],
+        );
+        assert_eq!(edit.code, 0, "{}", edit.stderr);
+    }
+    let close = r#""$MUSTER" close "$MUSTER_TASK" >/dev/null"#;
+    let ran = bench.run(&["--task", "uwb-1", "--close-on-success"], close);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.stderr.contains("closed or blocked uwb-1 itself"),
+        "{ran:?}"
+    );
+    assert_eq!(bench.task().status, Status::Closed);
+}
+
 #[test]
 fn a_command_that_closed_its_own_task_is_not_signalled_by_the_next_renewal() {
     let bench = Bench::with_tasks(1);
@@ -570,6 +595,75 @@ fn a_command_that_closed_its_own_task_is_not_signalled_by_the_next_renewal() {
         ran.stderr.contains("closed or blocked uwb-1 itself"),
         "{ran:?}"
     );
+}
+
+/// A history read that `musterd` answers busy, as it does when every turn for pages is taken
+/// for a second (GitHub #464), is asked again: it says nothing about who ended the claim.
+#[test]
+fn a_command_that_closed_its_own_task_is_told_apart_through_a_busy_history() {
+    let bench = Bench::with_tasks(1);
+    let busy = Busy::before(bench.rig.server(), "events=true", 2);
+    bench.rig.point_at(&busy.url, MACHINE_TOKEN);
+    let close = r#""$MUSTER" close "$MUSTER_TASK" >/dev/null"#;
+    let ran = bench.run(&["--task", "uwb-1", "--close-on-success"], close);
+    assert_eq!(busy.answered(), 2, "{ran:?}");
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.stderr.contains("closed or blocked uwb-1 itself"),
+        "{ran:?}"
+    );
+    bench.rig.point_at(bench.rig.server(), MACHINE_TOKEN);
+    assert_eq!(bench.task().status, Status::Closed);
+}
+
+/// The same for the renewal that finds the claim gone while the command still runs: a
+/// history busy through all five of its reads is no reason to signal the command, and the
+/// next renewal looks again.
+#[test]
+fn a_busy_history_after_a_renewal_is_no_reason_to_signal_the_command() {
+    let bench = Bench::with_tasks(1);
+    let busy = Busy::before(bench.rig.server(), "events=true", 5);
+    bench.rig.point_at(&busy.url, MACHINE_TOKEN);
+    // A renewal every second, and the command stays for eight more after closing: the
+    // renewal's five reads, a second apart, and the next renewal's end before it does.
+    let script = format!(
+        r#"{LOG_SIGNALS}
+        "$MUSTER" close "$MUSTER_TASK" >/dev/null
+        sleep 8
+        touch "$OUT/outlived"
+        exit 5"#
+    );
+    let ran = bench.run(&["--task", "uwb-1", "--lease", "3s"], &script);
+    assert_eq!(busy.answered(), 5, "{ran:?}");
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert!(bench.file("outlived").exists());
+    assert_eq!(bench.read("signals"), "");
+    assert!(
+        ran.stderr.contains("closed or blocked uwb-1 itself"),
+        "{ran:?}"
+    );
+}
+
+/// A history that stays busy leaves the question open: exit 5, not a lost lease, and the
+/// report is kept.
+#[test]
+fn a_history_that_stays_busy_is_exit_5_not_a_lost_lease() {
+    let bench = Bench::with_tasks(1);
+    let busy = Busy::before(bench.rig.server(), "events=true", usize::MAX);
+    bench.rig.point_at(&busy.url, MACHINE_TOKEN);
+    let ran = bench.run(
+        &["--task", "uwb-1", "--close-on-success"],
+        r#"echo 'kept' > "$MUSTER_REPORT"; "$MUSTER" close "$MUSTER_TASK" >/dev/null"#,
+    );
+    // `muster run`'s own five reads: the client's retries are off, or each would be three.
+    assert_eq!(busy.answered(), 5, "{ran:?}");
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert!(ran.stderr.contains("muster show uwb-1 --events"), "{ran:?}");
+    assert!(ran.stderr.contains("the report wasn't recorded"), "{ran:?}");
+    assert_eq!(bench.left_in_tmp(), 1);
+    assert!(busy.left() > 0);
+    bench.rig.point_at(bench.rig.server(), MACHINE_TOKEN);
+    assert_eq!(bench.task().status, Status::Closed);
 }
 
 #[test]
@@ -854,6 +948,7 @@ for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 #[cfg(target_os = "linux")]
 const WITNESS: &str = r#"my $out = $ENV{OUT};
 $SIG{HUP} = sub { open my $f, '>>', "$out/witness"; print $f "HUP\n"; close $f };
+open my $ready, '>', "$out/witness-ready"; close $ready;
 for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 "#;
 
@@ -942,6 +1037,8 @@ fn a_hangup_that_reached_the_whole_group_is_not_passed_on_again() {
     let terminal = bench.start(bench.under_a_terminal(&shell));
     bench.ticking(|| {
         bench.wait_for("ready");
+        // The detached command can be ready before the witness installs its HUP handler.
+        bench.wait_for("witness-ready");
         terminal.signal(Signal::SIGKILL);
         wait_until("the hangup of the group", || {
             bench.read("witness") == "HUP\n"

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -13,6 +13,7 @@ muster-core = { path = "crates/muster-core" }
 muster-store = { path = "crates/muster-store" }
 muster-api = { path = "crates/muster-api" }
 muster-testkit = { path = "crates/muster-testkit" }
+muster-search = { path = "crates/muster-search" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
@@ -76,6 +77,15 @@ futures-util = { version = "0.3.34", default-features = false }
 zstd = { version = "0.14.4", default-features = false }
 flate2 = "1.1.11"
 
+# Search (muster-search, GitHub #455; docs/spikes/s7.md): the full-text index musterd keeps,
+# with no default features, so no compressor for stored fields (the index stores none) and no
+# stopword lists of its own. The analyzer runs `fn::search_words`' two regexes with `regex`, the
+# engine SurrealDB runs them with, and stems with `rust-stemmers`, the crate SurrealDB's
+# `snowball` filter calls (both already in the tree through surrealdb).
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }
+regex = "1.13.2"
+rust-stemmers = "1.2.0"
+
 # CLI: blocking HTTP (N9: under 20 ms), with rustls (ring) and the platform verifier for an
 # HTTPS reverse proxy in front of `token` mode; no native-tls or OpenSSL.
 ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls", "platform-verifier"] }
@@ -125,3 +135,10 @@ use_self = "warn"
 # longer fires is reported.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+
+# Debug info for the workspace's crates only; `test` inherits this. On the Mac, kache makes a dSYM
+# bundle for each binary it caches, and with SurrealDB's debug info a test binary's was about
+# 400 MB, nearly half of `target/` (#460). Without the dependencies' debug info, their frames in a
+# backtrace have no file and line.
+[profile.dev.package."*"]
+debug = false
