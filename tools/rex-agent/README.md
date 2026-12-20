@@ -47,6 +47,8 @@ To change them, write `~/.config/rex-agent/config.toml` from [`config.example.to
 | `seed_builds` | `false` | Copy a sibling worktree's build output into a new one with Worktrunk (`wt step copy-ignored`; `brew install worktrunk`). It copies every ignored file, `.env` files included |
 | `model_effort` | `{}` | Effort when `--effort` isn't given and the preset has none, by part of the model's name |
 | `roles` | the three presets | `[roles.NAME]` changes a preset's `model`, `effort` or `use`, or adds one |
+| `codex_models`, `codex_efforts`, `agy_models` | `[]` (any) | The models and efforts a Codex worker may run, and the models an agy worker may run; the first of each is the default. A spawn outside a list is refused |
+| `pools` | `{}` | `[pools.NAME]` (`agent`, `match`, `max`): at most `max` live workers per pool and account, across every host. Pools run side by side |
 | `self`, `hosts` | the hostname, none | This machine's name and the others', reached over SSH with key auth, for `HOST:NAME` addresses and `--host`. Without `hosts`, `~/.config/rex-agent/hosts.json` is read if present |
 | `agents_session` | `"agents"` | The Rex session a spawn over SSH opens its worker in |
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs`: a Cargo `build-dir` folder and the folders whose projects use it |

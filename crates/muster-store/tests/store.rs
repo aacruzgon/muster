@@ -36,7 +36,8 @@ async fn store() -> SurrealStore {
             SchemaVersion(7),
             SchemaVersion(8),
             SchemaVersion(9),
-            SchemaVersion(10)
+            SchemaVersion(10),
+            SchemaVersion(11)
         ]
     );
     assert_eq!(report.after, schema::latest());
@@ -66,7 +67,7 @@ fn a_new_store_reads_the_clock_guard() {
 
 #[test]
 fn the_binary_carries_the_migrations_in_order() {
-    assert_eq!(MIGRATIONS.len(), 10);
+    assert_eq!(MIGRATIONS.len(), 11);
     assert_eq!(MIGRATIONS[0].name(), "0001_init");
     assert_eq!(MIGRATIONS[1].name(), "0002_task_status_first");
     assert_eq!(MIGRATIONS[2].name(), "0003_event_archive");
@@ -77,5 +78,6 @@ fn the_binary_carries_the_migrations_in_order() {
     assert_eq!(MIGRATIONS[7].name(), "0008_task_status_order");
     assert_eq!(MIGRATIONS[8].name(), "0009_stopwords");
     assert_eq!(MIGRATIONS[9].name(), "0010_search_long_text");
-    assert_eq!(schema::latest(), SchemaVersion(10));
+    assert_eq!(MIGRATIONS[10].name(), "0011_background_change");
+    assert_eq!(schema::latest(), SchemaVersion(11));
 }

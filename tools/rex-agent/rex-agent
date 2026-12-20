@@ -36,6 +36,7 @@ to get around usage limits).
 
 import argparse
 import contextlib
+import errno
 
 import json
 import os
@@ -46,6 +47,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 
 HOME = os.environ.get("REX_AGENT_HOME") or os.path.expanduser("~/.claude/rex-agent")
 RUNS = os.path.join(HOME, "runs")
@@ -121,6 +123,10 @@ CONFIG_DEFAULTS = {
     "build_dir_roots": [],   # ... and the folders whose Cargo projects use it
     "self": "",              # this machine's host name for HOST:NAME ("": hosts.json, else hostname)
     "hosts": None,           # {"NAME": {"ssh": "user@host"}} (None: hosts.json's)
+    "codex_models": [],      # the models a Codex worker may run; the first is the default ([]: any)
+    "codex_efforts": [],     # the efforts a Codex worker may run; the first is the default ([]: any)
+    "agy_models": [],        # the models an agy worker may run; the first is the default ([]: any)
+    "pools": {},             # {"NAME": {"agent", "match": [model prefix], "max"}}: live workers per account
 }
 _CONFIG = []  # (path or None, the settings in force, the file's unknown keys), once read
 
@@ -167,6 +173,24 @@ def _config_errors(raw):
     if hosts is not None and not (isinstance(hosts, dict) and all(
             isinstance(h, dict) and isinstance(h.get("ssh"), str) and h["ssh"] for h in hosts.values())):
         errs.append('hosts maps a host name to a table with ssh = "user@host"')
+    for k in ("codex_models", "codex_efforts", "agy_models"):
+        v = raw.get(k, [])
+        if not (isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)):
+            errs.append("%s must be a list of non-empty strings" % k)
+        elif k == "codex_efforts" and any(x not in EFFORTS for x in v):
+            errs.append("codex_efforts holds efforts from %s" % ", ".join(EFFORTS))
+    pools = raw.get("pools", {})
+    if not isinstance(pools, dict):
+        errs.append("pools must be a table of pools")
+    else:
+        for n, p in pools.items():
+            if not isinstance(p, dict) or p.get("agent") not in ("codex", "agy") \
+                    or not isinstance(p.get("match", []), list) \
+                    or not all(isinstance(x, str) and x for x in p.get("match", [])) \
+                    or isinstance(p.get("max", 1), bool) or not isinstance(p.get("max", 1), int) \
+                    or p.get("max", 1) < 1:
+                errs.append('pools.%s is a table with agent = "codex" or "agy", match = a list of '
+                            "model-name prefixes (empty: every model) and max = a number from 1" % n)
     return errs
 
 
@@ -229,6 +253,456 @@ def default_effort(model):
     key that is part of the model's name, else None (Claude Code's own default)."""
     m = (model or "").lower()
     return next((e for key, e in config()["model_effort"].items() if key.lower() in m), None)
+
+
+# ---------------------------------------------------------------- model policy (#596)
+#
+# The user's rules for Codex and agy workers live in the config, not in an orchestrator's notes:
+# an orchestrator that forgot them started a Codex worker at xhigh on Codex's own default model,
+# and an agy worker on a Claude model, which used up agy's Claude+GPT window in minutes.
+
+# What --codex-arg and --agy-arg may carry once a model list is set: an allow-list, not a list
+# of spellings to refuse (#597 audit: `-cmodel_reasoning_effort=xhigh`, `-pNAME`, agy's `-model`
+# and `plan_mode_reasoning_effort` each got past a deny-list). Anything not named here is
+# refused, whatever its spelling: sandbox and approval settings, extra folders, the daemon.
+CODEX_BOOL_FLAGS = ("--approve-for-me", "--dangerously-bypass-approvals-and-sandbox", "--search",
+                    "--no-alt-screen", "--no-daemon")
+# --remote is not here: it could point a worker at another account's daemon, which the pools
+# would then count under the wrong account.
+CODEX_VALUE_FLAGS = ("-s", "--sandbox", "-a", "--ask-for-approval", "--add-dir")
+CODEX_CONFIG_KEYS = ("approval_policy", "sandbox_mode")
+CODEX_CONFIG_PREFIXES = ("sandbox_workspace_write.", "permissions.", "shell_environment_policy.")
+AGY_BOOL_FLAGS = ("sandbox", "dangerously-skip-permissions", "disable-slash-commands")
+AGY_VALUE_FLAGS = ("mode", "add-dir")
+
+
+def codex_arg_refusal(cargs):
+    """The first --codex-arg that isn't on the allow-list (a boolean flag, or a value flag with
+    its value in any spelling clap takes, or a `-c KEY=VALUE` whose key is a sandbox or approval
+    setting), else None."""
+    args, i = list(cargs or []), 0
+    while i < len(args):
+        x = args[i]
+        i += 1
+        if x in CODEX_BOOL_FLAGS:
+            continue
+        if x in CODEX_VALUE_FLAGS and i < len(args):
+            i += 1
+            continue
+        if x.startswith("--") and x.split("=", 1)[0] in CODEX_VALUE_FLAGS and "=" in x:
+            continue
+        val = None
+        if x in ("-c", "--config") and i < len(args):
+            val, i = args[i], i + 1
+        elif x.startswith("--config="):
+            val = x[len("--config="):]
+        elif x.startswith("-c") and not x.startswith("--"):
+            val = x[2:]  # -cKEY=VALUE
+        if val is not None:
+            key = val.split("=", 1)[0].strip()
+            if key in CODEX_CONFIG_KEYS or key.startswith(CODEX_CONFIG_PREFIXES):
+                continue
+            return "%s %s" % (x if x.startswith("--") or x == "-c" else "-c", key or val)
+        if len(x) > 2 and x[:2] in ("-s", "-a") and not x.startswith("--"):
+            continue  # -sVALUE
+        return x
+    return None
+
+
+def codex_policy(model, effort, cargs):
+    """(model, effort) for a Codex worker under the config's codex_models and codex_efforts: the
+    first of each when it isn't given, and a die() naming the allowed values when it is given
+    outside the list. With either list set, --codex-arg may carry only what is on the allow-list.
+    Both lists empty: no policy, MODEL and EFFORT as given."""
+    c = config()
+    models, efforts = c["codex_models"], c["codex_efforts"]
+    if models or efforts:
+        bad = codex_arg_refusal(cargs)
+        if bad:
+            die("codex_models or codex_efforts is set, so --codex-arg may carry only sandbox and "
+                "approval settings (-s, -a, --add-dir, --remote, -c sandbox_workspace_write.*, "
+                "...), not %r: pass the model with --model (allowed: %s) and the effort with "
+                "--effort (allowed: %s)" % (bad, ", ".join(models) or "any",
+                                            ", ".join(efforts) or "any"))
+    if models:
+        model = model or models[0]
+        if model not in models:
+            die("Codex model %r isn't allowed: codex_models in %s allows %s" % (
+                model, config_file() or "the config", ", ".join(models)))
+    if efforts:
+        effort = effort or efforts[0]
+        if effort not in efforts:
+            die("Codex effort %r isn't allowed: codex_efforts in %s allows %s" % (
+                effort, config_file() or "the config", ", ".join(efforts)))
+    return model, effort
+
+
+def agy_flag(x):
+    """(name, has_value) of an agy argument as Go's flag package reads it: one or two dashes,
+    NAME or NAME=VALUE; (None, False) for anything else."""
+    if not x.startswith("-") or x in ("-", "--") or x.startswith("---"):
+        return None, False
+    name, eq, _ = x[2:].partition("=") if x.startswith("--") else x[1:].partition("=")
+    return name, bool(eq)
+
+
+def agy_arg_model(aargs):
+    """The model an --agy-arg sets (`--model X`, `-model X`, `-model=X`; the last wins), else None."""
+    args, out, i = list(aargs or []), None, 0
+    while i < len(args):
+        name, has = agy_flag(args[i])
+        i += 1
+        if name == "model":
+            out = args[i - 1].partition("=")[2] if has else (args[i] if i < len(args) else None)
+    return out
+
+
+def agy_arg_refusal(aargs):
+    """The first --agy-arg that isn't on the allow-list (--mode, --add-dir and a few boolean
+    flags, in either dash spelling), else None."""
+    args, i = list(aargs or []), 0
+    while i < len(args):
+        x = args[i]
+        i += 1
+        name, has = agy_flag(x)
+        if name in AGY_BOOL_FLAGS:
+            continue
+        if name in AGY_VALUE_FLAGS and (has or i < len(args)):
+            i += 0 if has else 1
+            continue
+        return x
+    return None
+
+
+def agy_policy(model, aargs):
+    """An agy worker's model under the config's agy_models: --model, else the first of the list,
+    and a die() naming the allowed models for any other; --agy-arg may then carry only what is
+    on the allow-list. With no list, the model an --agy-arg sets (agy takes the last), else
+    --model (None: agy's own default)."""
+    models = config()["agy_models"]
+    if not models:
+        return agy_arg_model(aargs) or model
+    bad = agy_arg_refusal(aargs)
+    if bad:
+        die("agy_models is set, so --agy-arg may carry only --mode, --add-dir and a few boolean "
+            "flags, not %r: pass the model with --model (allowed: %s)" % (bad, ", ".join(models)))
+    model = model or models[0]
+    if model not in models:
+        die("agy model %r isn't allowed: agy_models in %s allows %s" % (
+            model, config_file() or "the config", ", ".join(models)))
+    return model
+
+
+def pools_of(agent, model):
+    """The names of the pools a worker of AGENT on MODEL counts in: the pool's agent is the
+    worker's, and the model starts with one of its `match` names (case-insensitive; no `match`:
+    every model, even an unknown one)."""
+    m = (model or "").lower()
+    return sorted(n for n, p in config()["pools"].items() if p["agent"] == agent and (
+        not p.get("match") or (m and any(m.startswith(x.lower()) for x in p["match"]))))
+
+
+def agy_model_unknown_in_pools(model):
+    """Whether an agy worker on MODEL (None: agy's own default) could be in a pool it can't be
+    classified for: no model, and an agy pool that names models."""
+    return not model and any(p["agent"] == "agy" and p.get("match") for p in config()["pools"].values())
+
+
+# ---- pools: who is live, and a reservation for a spawn that is starting
+#
+# A spawn writes the run's meta.json only after its worktree, seed copy and Rex tab (seconds),
+# so two spawns into one pool could both pass the check. The check and a reservation file are
+# written under a lock, before the other hosts are asked; `live` counts a reservation while its
+# spawn process runs and its run has no meta.json yet. Two spawns on two machines at once can
+# each see the other's reservation: both refuse, neither starts both.
+
+POOL_TURN_DAYS = 7      # a Codex run older than this is not asked whether its turn still runs
+POOL_RESERVATION_SECONDS = 3600  # a reservation older than this is dropped, its pid reused or not
+POOL_ASK_SECONDS = 6    # all of `live`'s questions to a Codex daemon, together, slow answers too
+POOL_REMOTE_SECONDS = 12  # what a spawn waits for another host's `live` (which must fit in it)
+
+
+def pools_dir():
+    return os.path.join(HOME, "pool-reservations")
+
+
+@contextlib.contextmanager
+def pools_lock():
+    import fcntl
+    os.makedirs(HOME, exist_ok=True)
+    with open(os.path.join(HOME, "pools.lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def pool_reservations(agent, account, own=None):
+    """The spawns and revives of AGENT on ACCOUNT that are starting: a reservation whose process
+    still runs and, for a spawn, whose run has no meta.json yet. One whose process is gone, or
+    that is older than an hour, is dropped. OWN is the caller's own reservation (its token)."""
+    out = []
+    try:
+        names = os.listdir(pools_dir())
+    except OSError:
+        return out
+    for f in names:
+        path = os.path.join(pools_dir(), f)
+        r = read_json(path)
+        if not isinstance(r, dict) or not pid_alive(r.get("pid")) \
+                or time.time() - (r.get("created") or 0) > POOL_RESERVATION_SECONDS:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if r.get("agent") == agent and r.get("account") == account and f != own and (
+                r.get("revive") or not os.path.isfile(
+                    os.path.join(run_dir(r.get("name") or ""), "meta.json"))):
+            out.append({k: r.get(k) for k in ("name", "agent", "model", "account")})
+    return out
+
+
+def rex_answers():
+    """Whether Rex answers on this machine: without it a worker's pane can't be told open."""
+    return rex("ls", "--json", check=False, timeout=10).returncode == 0
+
+
+def codex_thread_of(d, meta):
+    return meta.get("codex_thread") or (read_json(os.path.join(d, "codex.json"), {}) or {}).get("thread")
+
+
+def codex_turns_running(runs):
+    """({name: unsure}) for the names among RUNS ([(name, dir, meta)] of Codex workers) whose
+    thread has a turn in progress on its daemon; unsure is True when the daemon couldn't say
+    (hung, an error). A daemon that isn't there means none. All the questions share one
+    deadline (POOL_ASK_SECONDS): after the first failure or when it runs out, every worker not
+    yet asked of that daemon counts as running, unsure: the pool is not guessed free, and a
+    hung daemon costs seconds, not seconds per thread."""
+    by_sock, out = {}, {}
+    end = time.time() + POOL_ASK_SECONDS
+    for n, d, meta in runs:
+        th = codex_thread_of(d, meta)
+        if th:
+            by_sock.setdefault(meta.get("codex_sock"), []).append((n, th))
+    for sock, items in by_sock.items():
+        left = max(0.5, end - time.time())
+        try:
+            c = Codex(timeout=left, sock=sock, call_timeout=left)
+        except CodexError as e:
+            if not e.no_daemon:
+                out.update((n, True) for n, _ in items)
+            continue
+        except (OSError, EOFError):
+            out.update((n, True) for n, _ in items)
+            continue
+        done = 0  # the threads answered so far; the rest count as running if the daemon fails
+        try:
+            for n, th in items:
+                if time.time() >= end:
+                    break
+                try:
+                    # Each call gets what is left of the deadline, so slow answers can't run over it.
+                    st = (c.result("thread/read", {"threadId": th, "includeTurns": False},
+                                   timeout=max(0.1, end - time.time()))
+                          .get("thread") or {}).get("status") or {}
+                    if st.get("type") == "active":
+                        turns = c.result("thread/turns/list", {"threadId": th, "limit": 1,
+                                                               "itemsView": "notLoaded"},
+                                         timeout=max(0.1, end - time.time())).get("data") or []
+                        if turns and turns[0].get("status") == "inProgress":
+                            out[n] = False
+                except CodexTimeout:
+                    break
+                except CodexError:
+                    pass  # the daemon doesn't know the thread
+                done += 1
+            else:
+                continue
+        except (OSError, EOFError):
+            pass
+        finally:
+            c.close()
+        out.update((n, True) for n, _ in items[done:])
+    return out
+
+
+def live_workers(agent, account, exclude=None, own=None):
+    """[{name, agent, model, account}]: this machine's workers of AGENT on ACCOUNT that are
+    live: their pane is open (not closed or exited), whatever their turn is doing; a spawn
+    that is starting; and a Codex worker whose pane is gone while its thread still has a turn
+    in progress on the daemon (it keeps working, and still uses the subscription), or that its
+    daemon couldn't say anything about (marked `unsure`). EXCLUDE is a run's name to leave out,
+    OWN the caller's own reservation. Dies when Rex can't be asked about a pane: the pool is
+    not guessed empty."""
+    rows, pending = [], []
+    for n in all_runs():
+        d = run_dir(n)
+        meta = read_json(os.path.join(d, "meta.json"))
+        if n == exclude or not isinstance(meta, dict) or meta.get("agent") != agent:
+            continue
+        if (meta.get("account") or "default") != account:
+            continue
+        st = load_status(d)
+        row = {"name": n, "agent": agent, "model": meta.get("model") or "", "account": account}
+        if st.get("state") not in ENDED and not meta.get("block"):
+            rows.append(row)
+        elif st.get("state") not in ENDED and pane_alive_checked(meta):
+            rows.append(row)
+        elif agent == "codex" and not meta.get("turn_stopped") \
+                and time.time() - (st.get("updated") or 0) < POOL_TURN_DAYS * 86400:
+            pending.append((row, d, meta))
+    if any(load_status(d).get("state") not in ENDED for _, d, _ in pending):
+        # A pane that looks gone gets one grace period for all of them (a revive is opening it).
+        time.sleep(PANE_GRACE)
+    still = []
+    for row, d, meta in pending:
+        meta = read_json(os.path.join(d, "meta.json"), {}) or meta
+        if load_status(d).get("state") not in ENDED and meta.get("block") and pane_alive_checked(meta):
+            rows.append(row)
+        else:
+            still.append((row, d, meta))
+    running = codex_turns_running([(row["name"], d, meta) for row, d, meta in still])
+    rows += [dict(row, unsure=True) if running[row["name"]] else row
+             for row, _, _ in still if row["name"] in running]
+    return rows + pool_reservations(agent, account, own)
+
+
+def pane_alive_checked(meta):
+    """pane_alive, but dies when Rex doesn't answer instead of reporting every pane gone."""
+    if pane_alive(meta):
+        return True
+    if not rex_answers():
+        die("Rex doesn't answer here, so which workers have an open pane can't be told")
+    return False
+
+
+def cmd_live(a):
+    """The workers of an agent that are live on this machine, as JSON (exit 1, nothing on
+    stdout, when Rex can't be asked): what another host's spawn asks to check the pools."""
+    print(json.dumps(live_workers(a.agent, a.account)))
+
+
+def pool_full(mine, agent, account, live):
+    """The refusal message if any pool in MINE already has `max` of the LIVE [(host, worker)]
+    workers, else None. A worker named twice on one host counts once."""
+    seen, once = set(), []
+    for h, w in live:
+        if (h, w.get("name")) not in seen:
+            seen.add((h, w.get("name")))
+            once.append((h, w))
+    live = once
+    for pool in mine:
+        inside = [(h, w) for h, w in live if pool in pools_of(agent, w.get("model"))]
+        mx = config()["pools"][pool].get("max", 1)
+        if len(inside) >= mx:
+            msg = ("the %s pool allows %d live worker%s per account, and has %d (account %s): "
+                   "%s; close one first" % (
+                       pool, mx, "" if mx == 1 else "s", len(inside), account,
+                       ", ".join("%s on %s (%s)" % (w.get("name"), h, w.get("model") or "default model")
+                                 for h, w in inside)))
+            if any(w.get("unsure") for _, w in inside):
+                msg += (". Its Codex daemon doesn't answer, so a pane-less worker can't be told "
+                        "finished: restart the daemon (`codex app-server daemon restart`, with "
+                        "the account's CODEX_HOME for an account other than the default), then "
+                        "try again. The restart also stops any turn still running on it")
+            return msg
+    return None
+
+
+def ask_hosts(agent, account, mine):
+    """([(host, worker)], None) for the live workers on the other hosts, or (None, why) when one
+    can't be asked."""
+    me, hosts = hosts_config()
+    live = []
+    for h in sorted(hosts):
+        if h == me:
+            continue
+        r = remote(h, ["live", "--agent", agent, "--account", account], timeout=POOL_REMOTE_SECONDS)
+        try:
+            ws = json.loads(r.stdout) if r.returncode == 0 else None
+        except ValueError:
+            ws = None
+        if not isinstance(ws, list):
+            return None, ("can't ask %s which %s workers run on account %r (%s), so the %s pool "
+                          "can't be checked: refusing (install the same rex-agent there, and "
+                          "check its SSH and its Rex)" % (
+                              h, agent, account, remote_error(r) if r.returncode != 0 else
+                              "unreadable answer", "/".join(mine)))
+        live += [(h, w) for w in ws if isinstance(w, dict)]
+    return live, None
+
+
+def try_reserve_pool(agent, model, account, name, revive=False, extra=()):
+    """(reservation path or None, why, transient): check the pools a new worker of AGENT on
+    MODEL would join, on this machine and on every host in `hosts`, and reserve its place in
+    them under the lock, before the other hosts are asked. WHY is the refusal (None: reserved,
+    or no pool applies); TRANSIENT when it is only that another host couldn't be asked. The
+    reservation is one per spawn process (a token), not per name, and a name another live
+    reservation holds is refused. REVIVE: the run exists already (its worker is the one
+    coming back), and its own record is left out of the count. EXTRA: [(host, worker)] to
+    count as live as well."""
+    mine = pools_of(agent, model)
+    if not mine:
+        return None, None, False
+    me, _ = hosts_config()
+    token = "%s.json" % uuid.uuid4().hex
+    path = os.path.join(pools_dir(), token)
+    with pools_lock():
+        for r in pool_reservations(agent, account):
+            if r.get("name") == name:
+                return None, "a spawn or revive named %s is already starting" % name, False
+        if not revive and os.path.isfile(os.path.join(run_dir(name), "meta.json")):
+            # Another spawn of this name has opened its pane since this one began: a second
+            # would open another and overwrite the run folder.
+            return None, "a worker named %s exists already; pick another name" % name, False
+        why = pool_full(mine, agent, account,
+                        [(me, w) for w in live_workers(agent, account, name)] + list(extra))
+        if why:
+            return None, why, False
+        os.makedirs(pools_dir(), exist_ok=True)
+        write_json(path, {"name": name, "agent": agent, "model": model or "", "account": account,
+                          "pid": os.getpid(), "created": time.time(), "revive": revive})
+    try:
+        there, why = ask_hosts(agent, account, mine)
+        transient = bool(why)
+        why = why or pool_full(mine, agent, account, [
+            (me, w) for w in live_workers(agent, account, name, own=token)] + list(extra) + there)
+    except BaseException:
+        release_pool(path)
+        raise
+    if why:
+        release_pool(path)
+        return None, why, transient
+    return path, None, False
+
+
+def reserve_pool(agent, model, account, name):
+    """try_reserve_pool for a spawn: the reservation's path (None: no pool applies); die()
+    names the live workers and hosts when a pool is full, or when a host can't be asked."""
+    path, why, _ = try_reserve_pool(agent, model, account, name)
+    if why:
+        die(why)
+    return path
+
+
+def release_pool(path):
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def revive_pool_reserve(name, meta, revived):
+    """(reservation path or None, why, transient) for a worker `revive` would bring back: it is
+    not counted live now, so reviving it adds one. REVIVED: the workers this `revive` already
+    restarted (their meta.json still says gone until their `resume` records the new pane)."""
+    agent = meta.get("agent")
+    if agent not in ("codex", "agy"):
+        return None, None, False
+    account, me = meta.get("account") or "default", hosts_config()[0]
+    extra = [(me, w) for w in revived if w["agent"] == agent and w["account"] == account]
+    return try_reserve_pool(agent, meta.get("model"), account, name, revive=True, extra=extra)
+
 
 MODEL_GUIDE = """\
 Presets (rex-agent spawn --role R; --model/--effort override either part):
@@ -2411,6 +2885,32 @@ def proc_command(pid):
         return ""
 
 
+PROC = "/proc"
+
+
+def proc_start(pid):
+    """When PID started, as a string that is the same wherever it is read ('' when it can't be
+    told): with the pid, who it is. On Linux, the ticks since boot in /proc/PID/stat (field 22),
+    which no locale, time zone or clock step changes. Elsewhere `ps -o lstart=`, which writes it
+    in the caller's locale and time zone, and `close` (in a Rex pane) and `tell` (from a launchd
+    job) run in different ones: always the C locale and UTC."""
+    if os.path.isdir(PROC):
+        try:
+            with open(os.path.join(PROC, str(pid), "stat")) as f:
+                # "PID (comm) STATE ...": comm may hold spaces and parentheses, so cut after the
+                # last ")"; STATE is field 3, so field 22 is the 20th after it.
+                return f.read().rpartition(")")[2].split()[19]
+        except (OSError, IndexError):
+            return ""
+    try:
+        with subprocess.Popen(["ps", "-p", str(pid), "-o", "lstart="], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True,
+                              env=dict(os.environ, LC_ALL="C", TZ="UTC0")) as ps:
+            return ps.communicate()[0].strip()
+    except OSError:
+        return ""
+
+
 def cmd_lease_keep(a):
     """Background, one per worker with a claim: every 5 minutes (a third of a shorter lease),
     renew the claim while the worker's pane runs it; give it back once the worker is dead; stop
@@ -2687,13 +3187,25 @@ def cmd_spawn(a):
     role = roles().get(a.role) if a.role else {}
     model = a.model or role.get("model")
     effort = a.effort or role.get("effort") or (default_effort(model) if agent == "claude" else None)
+    if agent == "codex":
+        model, effort = codex_policy(model, effort, a.codex_arg)
+    if agent == "agy":
+        model = agy_policy(model, a.agy_arg)
+        if config()["agy_models"] and effort:
+            die("agy_models is set, and its model names carry the effort (claude-opus-5-5-high): "
+                "don't pass --effort (%s) with it; pick the model with --model (allowed: %s)"
+                % (effort, ", ".join(config()["agy_models"])))
     if agent == "codex" and effort == "max":
         die("Codex's reasoning effort goes up to xhigh, not max")
+    if agent == "agy" and agy_model_unknown_in_pools(model):
+        die("an agy pool names models, and this spawn has none (no --model, no agy_models): "
+            "agy's own default could be any of them. Pass --model, or set agy_models")
     quota_guard(agent, acct, model, a.require_quota)
     if a.split and not (a.block or os.environ.get("REX_BLOCK")):
         die("--split needs a pane to split beside: run inside Rex or pass --block")
     if from_muster and a.worktree:
         worktree_refusal(a, cwd, name)
+    reservation = reserve_pool(agent, model, label, name) if agent in ("codex", "agy") else None
     claim = None
     _IDENT[name] = worker_ident(name, agent)  # the claim and every call as the worker carry it
     if from_muster and agent == "agy" and muster_takes_agy(name, _IDENT[name]):
@@ -2717,6 +3229,8 @@ def cmd_spawn(a):
             why = (_last_die[0] if isinstance(e, SystemExit) and _last_die else repr(e))
             muster_release(claim, why)
         raise
+    finally:
+        release_pool(reservation)
 
 
 def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort, claim,
@@ -2863,7 +3377,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         meta["agy_workspace_config"] = agy_workspace_config(cwd)
         agy_settings = agy_worker_settings(d, cwd, hooks_dir, share)
         cmd = [agy_bin(), "--add-dir", hooks_dir, "--settings", agy_settings]
-        if model:
+        if model and not agy_arg_model(a.agy_arg):  # the --agy-arg's own is the one agy takes
             cmd += ["--model", model]
         if effort:
             cmd += ["--effort", effort]
@@ -4930,7 +5444,17 @@ def strip_codex_remote(cmd, meta):
 
 
 class CodexError(Exception):
-    pass
+    errno = None  # of the failed connect, when it was one
+
+    @property
+    def no_daemon(self):
+        """Whether the daemon isn't there (no socket, or nothing listening), as against one that
+        is there and didn't answer."""
+        return self.errno in (errno.ENOENT, errno.ECONNREFUSED)
+
+
+class CodexTimeout(CodexError):
+    """The daemon accepted the call and didn't answer in time."""
 
 
 def start_codex_daemon(home=None, codex=None):
@@ -4974,7 +5498,16 @@ class Codex:
     """A minimal client for the Codex app-server daemon: JSON-RPC over a WebSocket on its
     unix control socket (the transport `codex app-server proxy` and the Codex TUI use)."""
 
-    def __init__(self, timeout=10, sock=None):
+    def __init__(self, timeout=10, sock=None, call_timeout=20):
+        self.call_timeout = call_timeout
+        self._socket = None
+        try:
+            self._connect(timeout, sock)
+        except BaseException:
+            self.close()
+            raise
+
+    def _connect(self, timeout, sock):
         import base64
         import socket
         self._socket = socket
@@ -4985,8 +5518,10 @@ class Codex:
         try:
             self.s.connect(path)
         except OSError as e:
-            raise CodexError("can't reach the Codex app-server daemon at %s: %s (start it with "
+            err = CodexError("can't reach the Codex app-server daemon at %s: %s (start it with "
                              "`codex app-server daemon start`)" % (sock, e))
+            err.errno = e.errno
+            raise err
         self.buf = b""
         self.n = 0
         self.backlog = []
@@ -5062,7 +5597,8 @@ class Codex:
         except self._socket.timeout:
             return None
 
-    def call(self, method, params=None, timeout=20):
+    def call(self, method, params=None, timeout=None):
+        timeout = timeout or self.call_timeout
         self.n += 1
         i = self.n
         self.send({"id": i, "method": method, "params": params or {}})
@@ -5074,10 +5610,10 @@ class Codex:
             if m.get("id") == i and ("result" in m or "error" in m):
                 return m
             self.backlog.append(m)
-        raise CodexError("%s: no answer from the Codex daemon in %ds" % (method, timeout))
+        raise CodexTimeout("%s: no answer from the Codex daemon in %ds" % (method, timeout))
 
-    def result(self, method, params=None):
-        r = self.call(method, params)
+    def result(self, method, params=None, timeout=None):
+        r = self.call(method, params, timeout)
         if "error" in r:
             raise CodexError("%s: %s" % (method, (r["error"] or {}).get("message") or r["error"]))
         return r["result"]
@@ -5085,7 +5621,7 @@ class Codex:
     def close(self):
         try:
             self.s.close()
-        except OSError:
+        except (OSError, AttributeError):
             pass
 
 
@@ -5201,6 +5737,8 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
                 os.path.join(run_dir(target), "codex.json"), {}) or {}).get("thread")
             if thread:
                 try:
+                    if closing_in_progress(run_dir(target)):
+                        fail("worker %r is being closed" % target)
                     note = codex_deliver(thread, body, sock=meta.get("codex_sock"))
                     # Codex can't send, so its watcher brings the reply back to the sender.
                     me = own_claude_session()
@@ -6188,12 +6726,16 @@ def revive_release(name, d, a):
     return ""
 
 
+REVIVE_SETTLE = 5  # seconds `revive` holds a worker's pool place for its new pane to record itself
+
+
 def cmd_revive(a):
     """Restart workers whose pane or program is gone (a Rex server restart kills every shell),
     resuming each one's conversation in a tab with its name."""
     names = a.names or [n for n in all_runs()
                         if load_status(run_dir(n)).get("state") not in ("closed",)]
     did = 0
+    revived = []  # (restarted by this call: counted live for the pools, whose meta.json says gone)
     for name in names:
         d = need_run(name)
         meta = read_json(os.path.join(d, "meta.json"))
@@ -6220,39 +6762,55 @@ def cmd_revive(a):
         if not cmd:
             print("%s: can't revive: %s%s" % (name, why, revive_release(name, d, a)))
             continue
-        session = meta.get("session")
-        layout = session_layout(session) if session else None
-        if layout is None:
-            session = a.session or os.environ.get("REX_SESSION")
+        rsv, why, transient = revive_pool_reserve(name, meta, revived)
+        if why:
+            # Not giving its Muster task back when the only trouble is a host that couldn't be
+            # asked: the worker held its place, and SSH may be back in a minute.
+            print("%s: can't revive%s: %s%s" % (
+                name, " now" if transient else "", why, "" if transient else revive_release(name, d, a)))
+            continue
+        try:
+            session = meta.get("session")
             layout = session_layout(session) if session else None
             if layout is None:
-                print("%s: can't revive: its Rex session is gone; pass --session%s"
-                      % (name, revive_release(name, d, a)))
+                session = a.session or os.environ.get("REX_SESSION")
+                layout = session_layout(session) if session else None
+                if layout is None:
+                    print("%s: can't revive: its Rex session is gone; pass --session%s"
+                          % (name, revive_release(name, d, a)))
+                    continue
+            windows, blocks = layout
+            # After a restart Rex reopens the worker's tab as a plain shell with new IDs and the
+            # same label: close it, but only if all it runs is a shell.
+            own = os.environ.get("REX_BLOCK")
+            for w in windows:
+                if w.get("label") != name or w.get("window_id") == meta.get("window") and pane_alive(meta):
+                    continue
+                wblocks = [b for b in blocks if b.get("window_id") == w.get("window_id")]
+                if any(b.get("block_id") == own for b in wblocks):
+                    continue
+                if all(is_plain_shell(pane_process(session, b["block_id"])) for b in wblocks):
+                    rex("window", "close", "-s", session, w["window_id"], check=False)
+            if a.dry_run:
+                print("%s: would run in a new tab: %s" % (name, " ".join(shlex.quote(x) for x in cmd)))
                 continue
-        windows, blocks = layout
-        # After a restart Rex reopens the worker's tab as a plain shell with new IDs and the
-        # same label: close it, but only if all it runs is a shell.
-        own = os.environ.get("REX_BLOCK")
-        for w in windows:
-            if w.get("label") != name or w.get("window_id") == meta.get("window") and pane_alive(meta):
-                continue
-            wblocks = [b for b in blocks if b.get("window_id") == w.get("window_id")]
-            if any(b.get("block_id") == own for b in wblocks):
-                continue
-            if all(is_plain_shell(pane_process(session, b["block_id"])) for b in wblocks):
-                rex("window", "close", "-s", session, w["window_id"], check=False)
-        if a.dry_run:
-            print("%s: would run in a new tab: %s" % (name, " ".join(shlex.quote(x) for x in cmd)))
-            continue
-        # `rex-agent resume NAME` points meta.json at the new pane, restarts the helpers and
-        # registers itself with Rex, so the next restart brings the worker back on its own.
-        meta.update(session=session, placement="tab")
-        write_json(os.path.join(d, "meta.json"), meta)
-        out = rex("window", "new", "-s", session, name, "-c", meta["cwd"], "--focus=false",
-                  "--json", "--", SELF, "resume", name)
-        res = json.loads(out.stdout)
-        print("%s: revived in tab %s (%s)" % (name, res.get("window_id"), meta.get("agent", "claude")))
-        did += 1
+            # `rex-agent resume NAME` points meta.json at the new pane, restarts the helpers and
+            # registers itself with Rex, so the next restart brings the worker back on its own.
+            meta.update(session=session, placement="tab")
+            write_json(os.path.join(d, "meta.json"), meta)
+            out = rex("window", "new", "-s", session, name, "-c", meta["cwd"], "--focus=false",
+                      "--json", "--", SELF, "resume", name)
+            res = json.loads(out.stdout)
+            print("%s: revived in tab %s (%s)" % (name, res.get("window_id"), meta.get("agent", "claude")))
+            did += 1
+            revived.append({"name": name, "agent": meta.get("agent"), "model": meta.get("model") or "",
+                            "account": meta.get("account") or "default"})
+            # Hold the place until the new pane has recorded itself (`resume`, 0.1-0.3 s).
+            old_block, end = meta.get("block"), time.time() + REVIVE_SETTLE
+            while time.time() < end and (read_json(os.path.join(d, "meta.json"), {}) or {}).get("block") == old_block:
+                time.sleep(0.2)
+        finally:
+            release_pool(rsv)
     if not did and not a.dry_run:
         print("nothing to revive" if not a.names else "", end="\n" if not a.names else "")
 
@@ -6298,6 +6856,7 @@ def cmd_resume(a):
                     block=ids.get("block_id") or os.environ.get("REX_BLOCK"),
                     window=ids.get("window_id") or meta.get("window"))
     meta["revived"] = int(meta.get("revived", 0)) + 1
+    meta.pop("turn_stopped", None)  # it may run turns again
     # Its hooks' files from before don't say it is past its trust prompts this time (#242).
     meta["resumed_at"] = time.time()
     meta.pop("claude_pid", None)
@@ -6336,6 +6895,94 @@ def cmd_resume(a):
     exec_worker(a.name, cmd, meta.get("cwd"))
 
 
+def closing_in_progress(d):
+    """Whether a `close` is stopping this Codex worker's turn now: the marker names a process
+    that is alive. A marker whose process is gone (a close interrupted midway) is removed."""
+    mark = os.path.join(d, CLOSING_MARK)
+    try:
+        with open(mark) as f:
+            pid, _, started = f.read().strip().partition("\n")
+    except OSError:
+        return False
+    # The process must be the one that wrote it, by start time: a reused pid doesn't hold it.
+    # A start time that can't be read (`ps` won't run in a macOS sandbox, where a `tell` from a
+    # worker does) leaves a live pid holding: a stale marker then refuses, which is safe, and
+    # an unwatched turn started mid-close is not.
+    if pid_alive(pid):
+        now = proc_start(pid) if started else ""
+        if not started or not now or now == started:
+            return True
+    with contextlib.suppress(OSError):
+        os.unlink(mark)
+    return False
+
+
+def stop_codex_watcher(meta, name):
+    """Stop a Codex worker's watcher: only the recorded pid, and only if it is still this
+    worker's watcher."""
+    wpid = meta.get("watcher_pid")
+    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
+        os.kill(int(wpid), 15)
+
+
+CODEX_INTERRUPT_WAIT = 15  # seconds `close` waits for an interrupted turn to stop
+CODEX_STOP_TIMEOUT = 5     # seconds `close` gives the daemon to answer each call
+CLOSE_SETTLE = 0.3         # seconds before `close` looks a second time for a turn
+CLOSING_MARK = "closing"   # in a run dir while `close` stops a Codex worker: `tell` is refused
+
+
+def codex_stop_turn(meta, d):
+    """Interrupt the turn in progress on a Codex worker's thread and confirm it stopped:
+    (note for close's message, whether no turn is left running). Nothing to stop when the
+    worker has no thread recorded or the daemon doesn't answer (nothing there can be running)."""
+    thread = codex_thread_of(d, meta)
+    if not thread:
+        return " (no Codex thread recorded: no turn to stop)", True
+    try:
+        c = Codex(timeout=CODEX_STOP_TIMEOUT, sock=meta.get("codex_sock"),
+                  call_timeout=CODEX_STOP_TIMEOUT)
+    except CodexError as e:
+        if e.no_daemon:  # nothing listens, so nothing there can be running
+            return " (the Codex daemon isn't running (%s): no turn to stop there)" % e, True
+        return " (couldn't reach its Codex daemon to stop its turn: %s)" % e, False
+    except (OSError, EOFError) as e:  # there, and hung or hanging up: it may be running
+        return " (its Codex daemon didn't answer (%s): can't tell whether its turn runs)" % e, False
+
+    def turn_of(tid=None):
+        turns = c.result("thread/turns/list", {"threadId": thread, "limit": 5,
+                                               "itemsView": "notLoaded"}).get("data") or []
+        return next((t for t in turns if t.get("id") == tid), None) if tid else (
+            turns[0] if turns else None)
+
+    try:
+        th = c.result("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
+        kind = (th.get("status") or {}).get("type")
+        if kind != "active":
+            return " (its Codex thread is %s: no turn running)" % kind, True
+        turn = turn_of()
+        if not turn or turn.get("status") != "inProgress":
+            return " (its Codex thread has no turn in progress)", True
+        tid = turn["id"]
+        r = c.call("turn/interrupt", {"threadId": thread, "turnId": tid})
+        why = ""
+        if "error" in r:
+            why = " (turn/interrupt: %s)" % ((r["error"] or {}).get("message") or r["error"])
+        end = time.time() + CODEX_INTERRUPT_WAIT
+        while True:
+            status = (turn_of(tid) or {}).get("status")
+            if status != "inProgress":
+                return " (interrupted its Codex turn %s; confirmed: it is now %s)" % (
+                    tid, status or "gone"), True
+            if time.time() > end:
+                return " (asked its Codex turn %s to stop, but it is still inProgress after %ds%s)" % (
+                    tid, CODEX_INTERRUPT_WAIT, why), False
+            time.sleep(0.5)
+    except (CodexError, OSError, EOFError, KeyError) as e:
+        return " (couldn't confirm its Codex turn stopped: %s)" % e, False
+    finally:
+        c.close()
+
+
 def cmd_close(a):
     d = need_run(a.name)
     meta = read_json(os.path.join(d, "meta.json"))
@@ -6348,16 +6995,43 @@ def cmd_close(a):
         die("--blocked needs the reason")
     if a.remove_worktree and meta.get("worktree"):
         worker_git_env(meta["worktree"], meta["repo"])
-    note = close_worker_pane(meta, a.name)
+    turn_note = ""
+    if meta.get("agent") == "codex":
+        # A Codex turn runs on the daemon, not in the pane: closing the pane alone leaves it
+        # editing the worktree (#596). The watcher goes first, so the interrupted turn isn't
+        # reported as the worker's last result, and a `tell` meanwhile is refused (it would
+        # start a turn nobody watches). The marker holds this process's pid: a close that is
+        # interrupted leaves a marker `tell` ignores once the pid is gone.
+        closing = os.path.join(d, CLOSING_MARK)
+        write_atomic(closing, "%d\n%s" % (os.getpid(), proc_start(os.getpid())))
+        try:
+            stop_codex_watcher(meta, a.name)
+            turn_note, stopped = codex_stop_turn(meta, d)
+            if stopped:
+                # A `tell` that passed its check just before the marker may have started a turn
+                # since: look once more, so nothing is left running.
+                time.sleep(CLOSE_SETTLE)
+                again, stopped = codex_stop_turn(meta, d)
+                if "interrupted" in again or not stopped:
+                    turn_note += again
+            if not stopped and not a.force:
+                die("%s: not closed: %s (close --force closes the pane anyway)" % (
+                    a.name, turn_note.strip(" ()")))
+        except BaseException:
+            ensure_codex_watcher(d, a.name, meta)
+            with contextlib.suppress(OSError):
+                os.unlink(closing)
+            raise
+        if stopped:
+            meta["turn_stopped"] = time.time()  # no turn runs: the pools needn't ask the daemon
+            write_json(os.path.join(d, "meta.json"), meta)
+    note = close_worker_pane(meta, a.name) + turn_note
     set_status(d, "closed")
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(d, CLOSING_MARK))
     kpid = keeper_pid(d, a.name)
     if kpid:
         os.kill(kpid, 15)  # only the recorded pid, checked to be this worker's keeper
-    wpid = meta.get("watcher_pid")
-    if wpid and pid_alive(wpid):
-        # Only the recorded pid, and only if it is still this worker's watcher.
-        if ("codex-watch %s" % a.name) in proc_command(wpid):
-            os.kill(int(wpid), 15)
     hdir = meta.get("agy_hooks_dir")
     if hdir and "zzz-rex-agent-hooks-" in hdir and os.path.isdir(hdir):
         shutil.rmtree(hdir, ignore_errors=True)
@@ -7403,6 +8077,11 @@ def main():
     af.add_argument("name")
     af.set_defaults(fn=cmd_agy_flush)
 
+    lv = sub.add_parser("live", help=argparse.SUPPRESS)  # JSON: an agent's workers with an open pane
+    lv.add_argument("--agent", required=True, choices=["codex", "agy"])
+    lv.add_argument("--account", default="default")
+    lv.set_defaults(fn=cmd_live)
+
     apr = sub.add_parser("agy-peers-refresh", help=argparse.SUPPRESS)  # refresh worker peers cache
     apr.add_argument("hooks_dir")
     apr.set_defaults(fn=cmd_agy_peers_refresh)
@@ -7445,6 +8124,9 @@ def main():
                         "the task, its last report as a note)")
     c.add_argument("--blocked", metavar="REASON",
                    help="block the worker's Muster task on a person, with REASON")
+    c.add_argument("--force", action="store_true",
+                   help="close the pane even when a Codex worker's running turn can't be "
+                        "confirmed stopped (default: refuse, and leave the worker as it was)")
     c.set_defaults(fn=cmd_close)
 
     wc = sub.add_parser("wt-create", help=argparse.SUPPRESS)  # Claude Code WorktreeCreate hook

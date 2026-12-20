@@ -49,7 +49,7 @@ rex-agent tell TARGET "<message>" [--from NAME] [--no-paste]  # worker, Claude/A
 rex-agent peers [--json] [--local]                            # who `tell` can reach (both machines)
 rex-agent status [--all] [--json]                             # alias: ls; with each worker's task
 rex-agent result NAME
-rex-agent close NAME [--remove-worktree] [--done | --blocked REASON]  # releases its Muster task (see Muster)
+rex-agent close NAME [--remove-worktree] [--done | --blocked REASON] [--force]  # releases its Muster task (see Muster)
 rex-agent quota [--json] [--provider P] [--account A] [--refresh]   # capacity per account (see Quota)
 rex-agent --host HOST COMMAND ...                             # run on another machine (see Across machines)
 rex-agent config                                              # the settings in force, as JSON
@@ -132,6 +132,17 @@ rex-agent config                                              # the settings in 
   Codex thread, so it arrives even mid-turn; it pastes into the pane only if that fails
   (`--paste` forces the paste). Then `wait` again, or let the report be pushed.
 - **close** closes the worker's tab or pane (and a Codex worker's watcher, by its recorded pid).
+  A Codex worker's turn runs on the Codex daemon, not in the pane, so `close` first stops the
+  watcher, interrupts the turn in progress on the worker's thread (`turn/interrupt`) and
+  checks that it is no longer `inProgress`; its output says so (`interrupted its Codex turn ...;
+  confirmed`). If the turn can't be confirmed stopped, `close` refuses and leaves the worker
+  as it was (also when the daemon accepts the connection and doesn't answer; a daemon that isn't
+  running means no turn); `close --force` closes the pane anyway. While it stops the turn, a
+  `tell` to the worker is refused (the marker names the closing process, so one left by an
+  interrupted or killed close is ignored, by pid and start time: `/proc` ticks on Linux, `ps` in
+  the C locale and UTC elsewhere; a live pid whose start time can't be read, as in a macOS
+  sandbox, still holds), so it can't start a turn nobody watches; a second look after the
+  stop catches a turn started in between.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
 Run files live in `~/.claude/rex-agent/runs/<name>/`: `task.md`, `status.json`, `result.md`
@@ -679,9 +690,51 @@ another file (a spawn passes it on to the worker).
 | `seed_builds` | `false` | warm builds with Worktrunk |
 | `model_effort` | `{}` | default effort per model (`haiku = "xhigh"`) |
 | `roles` | the three presets | `[roles.NAME]` changes or adds a preset |
+| `codex_models` | `[]` (any) | the models a Codex worker may run; the first is the default when `--model` isn't given. A spawn outside the list exits with the allowed values |
+| `codex_efforts` | `[]` (any) | the same for `--effort` (`["high"]`: no worker at xhigh by accident) |
+| `agy_models` | `[]` (any) | the same for an agy worker's `--model` |
+| `pools` | `{}` | `[pools.NAME]` with `agent` (`codex` or `agy`), `match` (model-name prefixes; none: every model) and `max` (default 1): at most `max` live workers in the pool per account across this machine and every host in `hosts`, else the spawn exits naming the live workers and their hosts |
 | `self`, `hosts` | hostname, none | other machines (see above) |
 | `agents_session` | `"agents"` | the Rex session an SSH spawn opens its worker in |
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
+
+The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's memory.
+
+- **Lists.** With `codex_models` or `codex_efforts` set, `--codex-arg` is an **allow-list**, not a
+  list of refused spellings (clap and agy's Go flag parser each have spellings a deny-list
+  missed): only `-s`/`--sandbox`, `-a`/`--ask-for-approval`, `--add-dir`,
+  `--approve-for-me`, `--dangerously-bypass-approvals-and-sandbox`, `--search`, `--no-alt-screen`,
+  `--no-daemon`, and `-c`/`--config` with a `sandbox_workspace_write.`, `permissions.` or
+  `shell_environment_policy.` key (or `approval_policy`, `sandbox_mode`) get through, joined
+  (`-cKEY=V`, `-sVALUE`) or not. Any other argument is refused, whatever it sets. With `agy_models`
+  set, `--agy-arg` may carry only `--mode`, `--add-dir`, `--sandbox`,
+  `--dangerously-skip-permissions` and `--disable-slash-commands`, with one or two dashes. The
+  model and effort go through `--model` and `--effort` (`--remote` is refused too: it could
+  point a worker at another account's daemon). With `agy_models` set, `--effort` is refused for
+  agy as well: its model names carry the effort (`claude-opus-5-5-high`). `resume` keeps a
+  worker's recorded launch.
+- **Pools** are checked per account (`--account`) and run side by side: one Codex worker, one agy
+  Gemini worker and one agy Claude+GPT worker at once, say. Workers on this machine are counted
+  first; then each host in `hosts` is asked over SSH (`rex-agent live`, an internal command, so
+  every machine needs the same install and a running Rex). A host that can't answer, or a Rex
+  that can't say which panes are open, **refuses** the spawn: the pool is never guessed empty.
+- **Live** means the pane is open (close the worker, or let it exit, to free its pool), a spawn
+  that is starting (it reserves its place under a lock, one reservation per spawn process, before
+  it asks the other hosts, and releases it when it fails; two spawns at once, even one on each
+  machine or under one name, can't both start),
+  or a Codex worker whose pane is gone while its thread still has a turn in progress on the
+  daemon (a pane closed by hand doesn't stop the turn). That last one is only counted: nothing
+  interrupts it, so `revive` still works. The daemon is asked once, under one deadline (6 s, slow answers included);
+  a worker `close` confirmed stopped isn't asked. **A Codex daemon that hangs keeps the Codex
+  pool full** ("its Codex daemon doesn't answer" in the refusal): restart it with
+  `codex app-server daemon restart` (with the account's `CODEX_HOME` for an account other than the
+  default; the restart also stops any turn still running there), then spawn again.
+- **`revive`** takes the same lock and reservation for a worker that isn't live (a closed or
+  exited one), holds it until the new pane has recorded itself, counts what the same call has
+  already restarted, and refuses what would go over `max`. When only another host can't be asked,
+  it says "can't revive now" and keeps the worker's Muster task; a full pool gives the task back.
+- An agy spawn with no model (no `--model`, no `agy_models`) is refused while an agy pool names
+  models: agy's own default could be any of them.
 
 A file that doesn't parse, or a setting of the wrong type, stops every command with what to
 fix (the worker guard hook still refuses what it refuses). A key the script doesn't know is

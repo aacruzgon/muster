@@ -82,7 +82,7 @@ flate2 = "1.1.11"
 # stopword lists of its own. The analyzer runs `fn::search_words`' two regexes with `regex`, the
 # engine SurrealDB runs them with, and stems with `rust-stemmers`, the crate SurrealDB's
 # `snowball` filter calls (both already in the tree through surrealdb).
-tantivy = { version = "0.24.2", default-features = false, features = ["mmap"] }
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }
 regex = "1.13.2"
 rust-stemmers = "1.2.0"
 
