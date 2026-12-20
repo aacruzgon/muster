@@ -11,6 +11,12 @@
 //! `the_token_is_in_no_file_another_process_can_read` (`--token-fd`, its command line,
 //! environment and memory) and `an_attacker_in_the_window_never_gets_the_token`
 //! (`--token-socket`, against copies of its descriptors taken while it is dumpable).
+//!
+//! `claim --token-socket` sends the token the other way, against a server that answers
+//! a claim with [`TOKEN`]: it reaches the caller over the socket and never standard
+//! output, a token the caller drops is released, and on Linux the claim's connection is
+//! made once the binary is hidden, and the same attacker, reading standard output's pipe
+//! too, never gets it (`an_attacker_in_the_window_never_gets_a_claims_token`).
 
 mod support;
 
@@ -275,10 +281,13 @@ fn may_open_a_childs_memory() -> bool {
 /// can't be opened, and its command line, which anyone may read, holds `flag` and not the
 /// token.
 ///
-/// Where `/proc` is mounted with `hidepid=invisible` (systemd's `ProtectProc=invisible`,
-/// as on the CI runners), a process this one may not trace, which a non-dumpable one is,
-/// has no folder there at all: that is the same refusal, made stronger. A process that has
-/// exited has none either, so `connection`, the binary's one to the server, must still be
+/// Where `/proc` is mounted with `hidepid=invisible` or `ptraceable` (systemd's
+/// `ProtectProc=invisible`, as on the CI runners), a process this one may not trace, which
+/// a non-dumpable one is, has no folder there to be seen: that is the same refusal, made
+/// stronger. Opening a file in it is refused with `NotFound` under `invisible`, and with
+/// `PermissionDenied` under `ptraceable` (Linux's `proc_pid_permission` says `ENOENT` for
+/// `invisible` alone); a visible folder's is `PermissionDenied`. A process that has exited
+/// has no folder either, so `connection`, the binary's one to the server, must still be
 /// open after the checks: it is closed when the binary exits.
 #[cfg(target_os = "linux")]
 fn assert_hidden(pid: u32, connection: &std::net::TcpStream, flag: &str) {
@@ -292,18 +301,22 @@ fn assert_hidden(pid: u32, connection: &std::net::TcpStream, flag: &str) {
     };
     for file in ["mem", "environ"] {
         let e = std::fs::File::open(format!("{folder}/{file}")).unwrap_err();
-        let refused = if invisible {
-            ErrorKind::NotFound
-        } else {
-            ErrorKind::PermissionDenied
-        };
-        assert_eq!(e.kind(), refused, "{flag} {file}: {e}");
+        let refused = e.kind() == ErrorKind::PermissionDenied
+            || (invisible && e.kind() == ErrorKind::NotFound);
+        assert!(refused, "{flag} {file}: {e}");
     }
     if !invisible {
-        let cmdline = std::fs::read(format!("{folder}/cmdline")).unwrap();
-        let cmdline = String::from_utf8_lossy(&cmdline);
-        assert!(cmdline.contains(flag), "{cmdline:?}");
-        assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+        // Under `hidepid=noaccess` (`1`) the folder is there, but none of its files,
+        // the command line too, is this process's to read unless it may trace the binary.
+        match std::fs::read(format!("{folder}/cmdline")) {
+            Ok(cmdline) => {
+                let cmdline = String::from_utf8_lossy(&cmdline);
+                assert!(cmdline.contains(flag), "{cmdline:?}");
+                assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && proc_hidepid().is_some() => {}
+            Err(e) => panic!("{flag} cmdline: {e}"),
+        }
     }
     // Its request is read and dropped: then the end of the stream, not data, is what
     // a closed connection gives.
@@ -456,6 +469,354 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
         python,
         &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "5"],
         &["renew", "uwb-1"],
+    );
+    let c = counts(&run, &out);
+    eprintln!("{out}");
+    if c["window_copies"] == "0" {
+        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
+        return;
+    }
+    assert_ne!(c["stolen"], "0", "{out}");
+}
+
+/// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
+fn claim_answer() -> String {
+    serde_json::json!({
+        "task": "uwb-1",
+        "token": TOKEN,
+        "epoch": 1,
+        "lease_until": "2026-11-24T00:15:00Z",
+        "mode": "fresh",
+        "repeat": "new",
+    })
+    .to_string()
+}
+
+/// Whether `request` is a claim, of `uwb-1` or of the top ready task.
+fn is_claim(request: &str) -> bool {
+    let line = request.lines().next().unwrap_or_default();
+    line.contains("/tasks/uwb-1/claim ") || line.contains("/claims ")
+}
+
+/// A binary whose server answers a claim with [`TOKEN`], after `before` returns, and a
+/// release of `uwb-1` with the task released.
+fn claiming(before: impl Fn() + Send + Sync + 'static) -> Muster {
+    Muster::answering(std::sync::Arc::new(move |request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if is_claim(request) {
+            before();
+            Some((200, claim_answer()))
+        } else if line.contains("/tasks/uwb-1/release ") {
+            Some((
+                200,
+                include_str!("../../../tests/golden/release.json").to_owned(),
+            ))
+        } else {
+            None
+        }
+    }))
+}
+
+/// Runs `muster args --token-socket 3` through the claim caller's script in `mode`
+/// (`claim` or `claim-drop`): the run, the script's counts, and the binary's standard
+/// output. `out` is where that output is written.
+fn claim_over_socket(
+    m: &Muster,
+    python: &str,
+    mode: &str,
+    out: &std::path::Path,
+    args: &[&str],
+) -> (Run, std::collections::BTreeMap<String, String>, String) {
+    let out_path = out.to_str().unwrap();
+    let words = [mode, env!("CARGO_BIN_EXE_muster"), TOKEN, out_path];
+    let (run, text) = socket_caller(m, python, &words, args);
+    let c = counts(&run, &text);
+    let printed = std::fs::read_to_string(out).unwrap_or_default();
+    (run, c, printed)
+}
+
+#[test]
+fn a_claims_token_goes_over_the_socket_and_never_to_standard_output() {
+    let Some(python) = python() else { return };
+    let m = claiming(|| {});
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    for args in [
+        &["--json", "claim", "uwb-1"][..],
+        &["claim", "uwb-1"],
+        &["--json", "--project", "uwb", "claim"],
+    ] {
+        let (run, c, printed) = claim_over_socket(&m, python, "claim", &out, args);
+        assert_eq!(c["exit"], "0", "{args:?}: {c:?} {run:?}");
+        assert_eq!(c["got"], "1", "{args:?}: {c:?} {run:?}");
+        assert_eq!(c["stdout_token"], "0", "{args:?}: {printed}");
+        assert!(!printed.contains(TOKEN), "{args:?}: {printed}");
+        assert!(!run.stderr.contains(TOKEN), "{args:?}: {run:?}");
+        if args[0] == "--json" {
+            let shown: serde_json::Value = serde_json::from_str(&printed).unwrap();
+            assert_eq!(shown["token"], "<on socket>", "{printed}");
+            assert_eq!(shown["task"], "uwb-1", "{printed}");
+        } else {
+            assert!(printed.contains("\ntoken: <on socket>\n"), "{printed}");
+        }
+    }
+}
+
+/// The caller takes the socket and closes it before the claim's answer comes: the
+/// token can't be delivered, so the claim is released, with the token, and the command
+/// fails without printing it.
+#[test]
+fn a_claims_token_the_caller_drops_is_released_not_printed() {
+    let Some(python) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let dropped = dir.path().join("out.dropped");
+    let m = claiming(move || {
+        let start = std::time::Instant::now();
+        while !dropped.exists() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let (run, c, printed) = claim_over_socket(
+        &m,
+        python,
+        "claim-drop",
+        &out,
+        &["--json", "claim", "uwb-1"],
+    );
+    assert_eq!(c["exit"], "1", "{c:?} {run:?}");
+    assert_eq!(c["stdout_token"], "0", "{printed}");
+    assert_eq!(printed, "");
+    assert!(run.stderr.contains("so the claim was released"), "{run:?}");
+    assert!(!run.stderr.contains(TOKEN), "{run:?}");
+    let release = run
+        .requests
+        .iter()
+        .find(|r| r.contains("/tasks/uwb-1/release "))
+        .unwrap_or_else(|| panic!("no release: {run:?}"));
+    assert!(release.contains(TOKEN), "{release}");
+}
+
+#[test]
+fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
+    let m = claiming(|| {});
+    let run = through_sh(
+        &m,
+        r#"exec "$0" "$@" 9<&-"#,
+        &["claim", "uwb-1", "--token-socket", "9"],
+        &[],
+        "",
+    );
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(run.stderr.contains("descriptor 9 isn't open"), "{run:?}");
+    assert!(run.requests.is_empty(), "{run:?}");
+    for (fd, name) in [("0", "input"), ("1", "output"), ("2", "error")] {
+        let run = m.run(&["claim", "uwb-1", "--token-socket", fd], &[]);
+        assert_eq!(run.code, Some(1), "{fd}: {run:?}");
+        assert!(run.stderr.contains(&format!("standard {name}")), "{run:?}");
+        assert!(run.requests.is_empty(), "{run:?}");
+    }
+    let run = with_fd3(&m, &["claim", "uwb-1", "--token-socket", "3"], &[], "");
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr
+            .contains("descriptor 3 can't be sent the token's socket"),
+        "{run:?}"
+    );
+    assert!(run.requests.is_empty(), "{run:?}");
+}
+
+/// Whether this process's `/proc` is mounted with `hidepid` set to hide a process it
+/// may not trace (`invisible` or `2`, or `ptraceable` or `4`, which hides the same
+/// ones): there, such a process has no folder to be seen. Opening a file in it is
+/// refused with `NotFound` under `invisible`, and with `PermissionDenied` under
+/// `ptraceable` (Linux's `proc_pid_permission` says `ENOENT` for `invisible` alone).
+#[cfg(target_os = "linux")]
+fn proc_hides_processes() -> bool {
+    proc_hidepid()
+        .is_some_and(|mode| matches!(mode.as_str(), "invisible" | "2" | "ptraceable" | "4"))
+}
+
+/// The `hidepid` mode this process's `/proc` is mounted with, `None` if it has none
+/// (`off`, `0`): `noaccess` (`1`), `invisible` (`2`) or `ptraceable` (`4`).
+#[cfg(target_os = "linux")]
+fn proc_hidepid() -> Option<String> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // `ID PARENT MAJOR:MINOR ROOT POINT OPTIONS [OPTIONAL...] - TYPE SOURCE SUPER`: the
+    // last mount on `/proc` is the one seen.
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let point = mount.split(' ').nth(4)?;
+            let mut filesystem = filesystem.split(' ');
+            let kind = filesystem.next()?;
+            let options = filesystem.nth(1)?;
+            (point == "/proc" && kind == "proc").then_some(options.to_owned())
+        })
+        .next_back()?
+        .split(',')
+        .find_map(|o| o.strip_prefix("hidepid="))
+        .filter(|mode| !matches!(*mode, "off" | "0"))
+        .map(str::to_owned)
+}
+
+/// The claim's connection, which brings the token, is opened by a process that has
+/// already hidden itself: when the server has the claim's request, and before it
+/// answers, the binary's memory can't be opened (or, under hidepid, its /proc folder
+/// isn't there), and the binary then gets that answer, so it was alive when looked at.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_claim_is_made_by_a_process_already_hidden() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let Some(python) = python() else { return };
+    if !may_open_a_childs_memory() {
+        return;
+    }
+    let (arrived, has_arrived) = channel::<()>();
+    let (go, wait_for_go) = channel::<()>();
+    let (arrived, wait_for_go) = (Mutex::new(arrived), Mutex::new(wait_for_go));
+    // How the server's hold on the claim's answer ended, once it has: `true` if by `go`.
+    let held = Arc::new(Mutex::new(None::<bool>));
+    let m = claiming({
+        let held = Arc::clone(&held);
+        move || {
+            arrived.lock().unwrap().send(()).unwrap();
+            let went = wait_for_go
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+            *held.lock().unwrap() = Some(went.is_ok());
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let script = script();
+    let mut caller = m
+        .command_of(
+            python,
+            &[
+                "-I",
+                &script,
+                "claim",
+                env!("CARGO_BIN_EXE_muster"),
+                TOKEN,
+                out.to_str().unwrap(),
+                "--json",
+                "claim",
+                "uwb-1",
+            ],
+            &[("PATH", "/usr/bin:/bin")],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(caller.stdout.take().unwrap()).lines();
+    let pid: u32 = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|l| l.strip_prefix("pid=").map(|p| p.parse().unwrap()))
+        .expect("the caller started no child");
+    has_arrived
+        .recv_timeout(Duration::from_secs(20))
+        .expect("no claim came");
+    // The binary waits for the answer, holding the connection it made. Where /proc
+    // is mounted hidepid (ProtectProc=invisible, as on CI's runners), a process this
+    // one may not trace has no folder at all: the same refusal, made stronger. Anywhere
+    // else a missing folder is a binary already gone, which proves nothing.
+    let folder = format!("/proc/{pid}");
+    let invisible = match std::fs::metadata(&folder) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && proc_hides_processes() => true,
+        Err(e) => panic!("{folder}: {e}: the binary is gone, so this proves nothing"),
+    };
+    let mem = std::fs::File::open(format!("{folder}/mem"));
+    // That it was still there when looked at: the server hadn't answered it yet, and
+    // it gets that answer below (`got=1`), so it was alive, and its pid its own.
+    assert_eq!(
+        *held.lock().unwrap(),
+        None,
+        "the claim was answered before the binary was looked at"
+    );
+    go.send(()).unwrap();
+    let rest: Vec<String> = lines.map_while(Result::ok).collect();
+    caller.wait().unwrap();
+    assert_eq!(
+        *held.lock().unwrap(),
+        Some(true),
+        "the server's hold on the answer ended without `go`"
+    );
+    let e = mem.expect_err("the claim's connection was made while the binary was dumpable");
+    // Either refusal is the one tested, that the binary can't be traced: a hidden
+    // folder's file is `NotFound` under `hidepid=invisible`, `PermissionDenied` under
+    // `ptraceable` ([`proc_hides_processes`]); a visible one's is `PermissionDenied`.
+    let refused = e.kind() == std::io::ErrorKind::PermissionDenied
+        || (invisible && e.kind() == std::io::ErrorKind::NotFound);
+    assert!(refused, "{e}");
+    let last = rest.last().cloned().unwrap_or_default();
+    assert!(
+        last.contains("got=1") && last.contains("exit=0"),
+        "{rest:?}"
+    );
+}
+
+/// `claim --token-socket` against the attacker of
+/// [`an_attacker_in_the_window_never_gets_the_token`], which here also reads standard
+/// output's pipe through every copy it took of it: it gets everything the claim prints,
+/// and never the token.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_attacker_in_the_window_never_gets_a_claims_token() {
+    let Some(python) = python() else { return };
+    let m = claiming(|| {});
+    let trials = "20";
+    let (run, out) = socket_caller(
+        &m,
+        python,
+        &["race-claim", env!("CARGO_BIN_EXE_muster"), TOKEN, trials],
+        &["--json", "claim", "uwb-1"],
+    );
+    let c = counts(&run, &out);
+    eprintln!("{out}");
+    if c["window_copies"] == "0" {
+        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
+        return;
+    }
+    assert_eq!(c["stolen"], "0", "{out}");
+    assert_eq!(c["stolen_sockets"], "0", "{out}");
+    assert_eq!(c["refused"], c["forged_sent"], "{out}");
+    assert_eq!(c["got"], trials, "{out}");
+    assert_eq!(c["stdout_token"], "0", "{out}");
+    // Neither the claim's connection (on `M`'s old number, 3) nor its socket was
+    // copied: both are made once the child has hidden itself, and the attacker tries
+    // every number on every pass, knowing a copy by its file.
+    assert_eq!(c["late_copies"], "0", "{out}");
+    assert_eq!(c["exits"], "0", "{out}");
+}
+
+/// The control for the test above: the same attacker takes the token of a plain
+/// `claim`, which prints it on standard output. So the attacker is able, and keeping the
+/// token off standard output is what stops it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
+    let Some(python) = python() else { return };
+    let m = claiming(|| {});
+    let (run, out) = socket_caller(
+        &m,
+        python,
+        &[
+            "race-claim-stdout",
+            env!("CARGO_BIN_EXE_muster"),
+            TOKEN,
+            "5",
+        ],
+        &["--json", "claim", "uwb-1"],
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
