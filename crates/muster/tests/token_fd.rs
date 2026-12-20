@@ -306,10 +306,17 @@ fn assert_hidden(pid: u32, connection: &std::net::TcpStream, flag: &str) {
         assert!(refused, "{flag} {file}: {e}");
     }
     if !invisible {
-        let cmdline = std::fs::read(format!("{folder}/cmdline")).unwrap();
-        let cmdline = String::from_utf8_lossy(&cmdline);
-        assert!(cmdline.contains(flag), "{cmdline:?}");
-        assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+        // Under `hidepid=noaccess` (`1`) the folder is there, but none of its files,
+        // the command line too, is this process's to read unless it may trace the binary.
+        match std::fs::read(format!("{folder}/cmdline")) {
+            Ok(cmdline) => {
+                let cmdline = String::from_utf8_lossy(&cmdline);
+                assert!(cmdline.contains(flag), "{cmdline:?}");
+                assert!(!cmdline.contains(TOKEN), "{cmdline:?}");
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && proc_hidepid().is_some() => {}
+            Err(e) => panic!("{flag} cmdline: {e}"),
+        }
     }
     // Its request is read and dropped: then the end of the stream, not data, is what
     // a closed connection gives.
@@ -626,6 +633,14 @@ fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
 /// `ptraceable` (Linux's `proc_pid_permission` says `ENOENT` for `invisible` alone).
 #[cfg(target_os = "linux")]
 fn proc_hides_processes() -> bool {
+    proc_hidepid()
+        .is_some_and(|mode| matches!(mode.as_str(), "invisible" | "2" | "ptraceable" | "4"))
+}
+
+/// The `hidepid` mode this process's `/proc` is mounted with, `None` if it has none
+/// (`off`, `0`): `noaccess` (`1`), `invisible` (`2`) or `ptraceable` (`4`).
+#[cfg(target_os = "linux")]
+fn proc_hidepid() -> Option<String> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     // `ID PARENT MAJOR:MINOR ROOT POINT OPTIONS [OPTIONAL...] - TYPE SOURCE SUPER`: the
     // last mount on `/proc` is the one seen.
@@ -639,15 +654,11 @@ fn proc_hides_processes() -> bool {
             let options = filesystem.nth(1)?;
             (point == "/proc" && kind == "proc").then_some(options.to_owned())
         })
-        .next_back()
-        .is_some_and(|options| {
-            options.split(',').any(|o| {
-                matches!(
-                    o,
-                    "hidepid=invisible" | "hidepid=2" | "hidepid=ptraceable" | "hidepid=4"
-                )
-            })
-        })
+        .next_back()?
+        .split(',')
+        .find_map(|o| o.strip_prefix("hidepid="))
+        .filter(|mode| !matches!(*mode, "off" | "0"))
+        .map(str::to_owned)
 }
 
 /// The claim's connection, which brings the token, is opened by a process that has
