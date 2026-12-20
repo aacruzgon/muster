@@ -1,8 +1,6 @@
 //! Records and requests for the procedure transactions.
 use jiff::Timestamp;
-use muster_core::{
-    AgentId, Decision, DecisionAddressee, ProcedureDef, ProjectKey, Run, Serves, Task,
-};
+use muster_core::{AgentId, DecisionAddressee, ProcedureDef, ProjectKey};
 
 use crate::{NotImplemented, PendingTask, StoreError, StoreResult};
 
@@ -19,19 +17,6 @@ pub struct ProcedureVersion {
     pub defined_by: AgentId,
     /// When the definition was recorded.
     pub defined_at: Timestamp,
-}
-
-/// A task with its procedure fields from one database snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcedureTask {
-    /// The task.
-    pub task: Task,
-    /// Its pinned run, when present.
-    pub procedure: Option<Run>,
-    /// The round this task serves, when spawned.
-    pub serves: Option<Serves>,
-    /// Questions raised on this task.
-    pub decisions: Vec<Decision>,
 }
 
 /// Filter for the live run board.

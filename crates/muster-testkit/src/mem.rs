@@ -903,27 +903,30 @@ impl<'a> Tx<'a> {
         id: &TaskId,
         decision: ExpiryDecision,
     ) -> StoreResult<Option<ExpiredLease>> {
-        let ExpiryDecision::Expire {
-            to,
-            holder,
-            last_claim,
-        } = decision
-        else {
-            return Ok(None);
-        };
         let old = self.task(id)?.clone();
-        let state = open_state(to)?;
-        self.modify(id, |p| {
-            p.state = state;
-            p.last_claim = Some(last_claim);
-        })?;
-        let new = self.task(id)?.clone();
-        self.event(
-            id,
-            EventVerb::Expired,
-            Some(state_json(&old)),
-            Some(state_json(&new)),
-        )?;
+        let round = self.st.facts(&old, &[], self.now).spawn_round;
+        let (holder, last_claim, state, verb) = match muster_core::expiry_for_round(decision, round)
+        {
+            ExpiryDecision::Keep => return Ok(None),
+            ExpiryDecision::Expire {
+                to,
+                holder,
+                last_claim,
+            } => (holder, last_claim, open_state(to)?, EventVerb::Expired),
+            ExpiryDecision::Supersede { holder, last_claim } => {
+                self.touch_dependants(id)?;
+                (
+                    holder,
+                    last_claim,
+                    TaskState::Closed(Closure {
+                        outcome: Outcome::Superseded,
+                        report: None,
+                    }),
+                    EventVerb::Closed,
+                )
+            }
+        };
+        settle(self, id, state_json(&old), state, Some(last_claim), verb)?;
         Ok(Some(ExpiredLease {
             task: id.clone(),
             holder,
@@ -1727,6 +1730,9 @@ impl Store for MemStore {
                 "labels": task.labels,
             });
             tx.insert_new(Task::new(TaskParts {
+                procedure: None,
+                serves: None,
+                decisions: Vec::new(),
                 id: id.clone(),
                 title: task.title,
                 body: task.body,

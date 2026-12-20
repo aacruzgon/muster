@@ -16,6 +16,9 @@ fn held(id: &str, holder: &str, token: char) -> Task {
         lease_until: "2026-12-13T00:00:00Z".parse().unwrap(),
     };
     Task::new(TaskParts {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
         id: id.parse().unwrap(),
         title: Title::new("Review").unwrap(),
         body: String::new(),

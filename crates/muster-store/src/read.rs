@@ -440,6 +440,21 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
     let id = task_id(serde_json::from_value(key).map_err(BadRecord::Fields)?)?;
     fields.remove("project");
     fields.insert("id".to_owned(), serde_json::Value::String(id.to_string()));
+    // The SDK renders a record link as SQL in JSON. A task key contains only a
+    // project slug (which needs no string escapes) and a positive integer.
+    if let Some(parent) = fields.get_mut("serves").and_then(|v| v.get_mut("task")) {
+        let (project, number) = parent
+            .as_str()
+            .and_then(|id| id.strip_prefix("task:['"))
+            .and_then(|id| id.strip_suffix(']'))
+            .and_then(|id| id.split_once("',"))
+            .ok_or(BadRecord::Key("serves.task"))?;
+        let number = number
+            .trim()
+            .parse()
+            .map_err(|_| BadRecord::Key("serves.task"))?;
+        *parent = serde_json::Value::String(task_id((project.to_owned(), number))?.to_string());
+    }
     let record: TaskRecord =
         serde_json::from_value(serde_json::Value::Object(fields)).map_err(BadRecord::Fields)?;
     Task::try_from(record).map_err(BadTask::Invariant)

@@ -331,7 +331,14 @@ impl Run {
         actor: &AgentId,
         now: Timestamp,
     ) -> Result<StepChange, GateError> {
-        if version == 0 || task.status() == Status::Closed || task.kind == TaskKind::Epic {
+        if task
+            .procedure
+            .as_ref()
+            .is_some_and(|run| run.ended.is_none())
+            || version == 0
+            || task.status() == Status::Closed
+            || task.kind == TaskKind::Epic
+        {
             return Err(GateError::CannotStart);
         }
         definition.validate()?;

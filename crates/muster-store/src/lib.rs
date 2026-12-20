@@ -15,7 +15,7 @@ mod machine;
 mod meta;
 mod notice;
 mod procedure;
-pub use procedure::{DecisionQuestion, ProcedureTask, ProcedureVersion, RunFilter};
+pub use procedure::{DecisionQuestion, ProcedureVersion, RunFilter};
 mod read;
 mod request;
 pub mod schema;
@@ -1116,8 +1116,8 @@ pub trait Store: Send + Sync {
         _task: &TaskId,
         _name: &str,
         _evidence: &muster_core::Evidence,
-        _respond: Respond<'_, ProcedureTask>,
-    ) -> impl Future<Output = StoreResult<Written<ProcedureTask>>> + Send {
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
         procedure::pending("start_procedure")
     }
 
@@ -1127,8 +1127,8 @@ pub trait Store: Send + Sync {
         _ctx: &WriteContext,
         _task: &TaskId,
         _reason: &str,
-        _respond: Respond<'_, ProcedureTask>,
-    ) -> impl Future<Output = StoreResult<Written<ProcedureTask>>> + Send {
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
         procedure::pending("detach_procedure")
     }
 
@@ -1140,8 +1140,8 @@ pub trait Store: Send + Sync {
         _action: muster_core::StepAction<'_>,
         _credential: &Credential,
         _launcher: Option<&str>,
-        _respond: Respond<'_, ProcedureTask>,
-    ) -> impl Future<Output = StoreResult<Written<ProcedureTask>>> + Send {
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
         procedure::pending("report_step")
     }
 
@@ -1183,7 +1183,7 @@ pub trait Store: Send + Sync {
     fn list_runs(
         &self,
         _filter: &RunFilter,
-    ) -> impl Future<Output = StoreResult<Vec<ProcedureTask>>> + Send {
+    ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send {
         procedure::pending("list_runs")
     }
 

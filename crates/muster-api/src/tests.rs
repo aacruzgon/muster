@@ -17,6 +17,9 @@ fn held_task() -> Task {
     let e1 = ClaimEpoch::NEVER.next().unwrap();
     let e2 = e1.next().unwrap();
     Task::new(TaskParts {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
         id: "uwb-17".parse().unwrap(),
         title: Title::new("Fix the parser").unwrap(),
         body: String::new(),

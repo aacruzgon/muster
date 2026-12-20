@@ -279,7 +279,10 @@ pub(crate) async fn expire_leases(
                 let result = async {
                     let by = Commit::system(SystemActor::Reaper, now)?;
                     let loaded = load(&tx, id).await?;
-                    let decision = decide_expiry(&loaded.task, now);
+                    let decision = muster_core::expiry_for_round(
+                        decide_expiry(&loaded.task, now),
+                        loaded.facts(now).spawn_round,
+                    );
                     expire(&tx, &by, &loaded.task, decision).await
                 }
                 .await;
@@ -329,9 +332,12 @@ pub(crate) async fn expire_all(
             .write(|tx| async move {
                 let result = async {
                     let by = Commit::system(SystemActor::Admin, now)?;
-                    let task = load(&tx, id).await?.task;
-                    let decision = decide_expire_all(&task);
-                    expire(&tx, &by, &task, decision).await
+                    let loaded = load(&tx, id).await?;
+                    let decision = muster_core::expiry_for_round(
+                        decide_expire_all(&loaded.task),
+                        loaded.facts(now).spawn_round,
+                    );
+                    expire(&tx, &by, &loaded.task, decision).await
                 }
                 .await;
                 (tx, result)
@@ -517,11 +523,6 @@ async fn release_one(
     let credential = Credential::Token(token.clone());
     let decision = decide_holder_action(HolderAction::Release, &credential, old, readiness, by.now)
         .map_err(StoreError::from)?;
-    let verb = if matches!(decision, HolderDecision::Supersede { .. }) {
-        EventVerb::Closed
-    } else {
-        EventVerb::Released
-    };
     let (before, state, last_claim, revived) = match decision {
         HolderDecision::Apply { to, last_claim } => {
             (state_json(old), released(to)?, last_claim, None)
@@ -541,15 +542,9 @@ async fn release_one(
             });
             (revived.clone(), released(to)?, last_claim, Some(revived))
         }
-        HolderDecision::Supersede { last_claim } => (
-            state_json(old),
-            TaskState::Closed(muster_core::Closure {
-                outcome: muster_core::Outcome::Superseded,
-                report: None,
-            }),
-            last_claim,
-            None,
-        ),
+        HolderDecision::Supersede { last_claim } => {
+            return crate::lifecycle::supersede(tx, by, old, last_claim).await;
+        }
         HolderDecision::ReleaseExpired { last_claim } => {
             (state_json(old), old.state().clone(), Some(last_claim), None)
         }
@@ -570,8 +565,14 @@ async fn release_one(
         )
         .await?;
     }
-    by.event(tx, &mut place, verb, Some(before), Some(state_json(&new)))
-        .await?;
+    by.event(
+        tx,
+        &mut place,
+        EventVerb::Released,
+        Some(before),
+        Some(state_json(&new)),
+    )
+    .await?;
     Ok(place)
 }
 
@@ -592,13 +593,20 @@ async fn expire(
     old: &Task,
     decision: ExpiryDecision,
 ) -> Result<Option<ExpiredLease>, Fail> {
-    let ExpiryDecision::Expire {
-        to,
-        holder,
-        last_claim,
-    } = decision
-    else {
-        return Ok(None);
+    let (to, holder, last_claim) = match decision {
+        ExpiryDecision::Keep => return Ok(None),
+        ExpiryDecision::Supersede { holder, last_claim } => {
+            crate::lifecycle::supersede(tx, by, old, Some(last_claim)).await?;
+            return Ok(Some(ExpiredLease {
+                task: old.id.clone(),
+                holder,
+            }));
+        }
+        ExpiryDecision::Expire {
+            to,
+            holder,
+            last_claim,
+        } => (to, holder, last_claim),
     };
     let state = released(to)?;
     let new = changed(old, |p| {

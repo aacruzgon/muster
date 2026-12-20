@@ -162,6 +162,9 @@ fn task(t: TaskView) -> Result<Task, String> {
         None => None,
     };
     Task::try_from(TaskRecord {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
         id: t.id,
         title: t.title,
         body: t.body,

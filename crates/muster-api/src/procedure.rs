@@ -320,6 +320,22 @@ pub struct DecisionView {
     pub answered_at: Option<Timestamp>,
 }
 
+impl From<&muster_core::Decision> for DecisionView {
+    fn from(v: &muster_core::Decision) -> Self {
+        Self {
+            n: v.n,
+            question: v.question.clone(),
+            options: v.options.clone(),
+            to: v.to.clone(),
+            by: v.by.clone(),
+            at: v.at,
+            answer: v.answer.clone(),
+            answered_by: v.answered_by.clone(),
+            answered_at: v.answered_at,
+        }
+    }
+}
+
 /// One accepted report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EvidenceView {
@@ -334,6 +350,17 @@ pub struct EvidenceView {
     pub at: Timestamp,
     /// The round in which it was accepted.
     pub round: u32,
+}
+
+impl From<&muster_core::StepEvidence> for EvidenceView {
+    fn from(v: &muster_core::StepEvidence) -> Self {
+        Self {
+            fields: v.fields.clone(),
+            by: v.by.clone(),
+            at: v.at,
+            round: v.round,
+        }
+    }
 }
 
 /// One pinned run.
@@ -380,6 +407,32 @@ pub struct RunView {
     pub ended: Option<Growing<RunEnd>>,
 }
 
+impl From<&muster_core::Run> for RunView {
+    fn from(v: &muster_core::Run) -> Self {
+        Self {
+            name: v.name.clone(),
+            step: v.step.clone(),
+            rounds: v.rounds.clone(),
+            head: v.head.clone(),
+            heads: v.heads.clone(),
+            start: v.start.clone(),
+            report: v.report.clone(),
+            authors: v.authors.clone(),
+            awaits: v.awaits.clone(),
+            version: v.version,
+            since: v.since,
+            round: v.round,
+            breaches: v.breaches,
+            ended: v.ended.map(Into::into),
+            evidence: v
+                .evidence
+                .iter()
+                .map(|(k, e)| (k.clone(), e.into()))
+                .collect(),
+        }
+    }
+}
+
 /// A spawned task’s parent and round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ServesView {
@@ -390,6 +443,16 @@ pub struct ServesView {
     pub step: String,
     /// The spawning round.
     pub round: u32,
+}
+
+impl From<&muster_core::Serves> for ServesView {
+    fn from(v: &muster_core::Serves) -> Self {
+        Self {
+            task: v.task.clone(),
+            step: v.step.clone(),
+            round: v.round,
+        }
+    }
 }
 
 /// Read-only verdict for a gate.

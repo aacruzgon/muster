@@ -151,9 +151,9 @@ impl From<&Task> for TaskView {
     fn from(t: &Task) -> Self {
         let state = t.state();
         Self {
-            procedure: None,
-            serves: None,
-            decisions: Vec::new(),
+            procedure: t.procedure.as_deref().map(Into::into),
+            serves: t.serves.as_ref().map(Into::into),
+            decisions: t.decisions.iter().map(Into::into).collect(),
             schema: TaskShape::V1,
             id: t.id.clone(),
             title: t.title.clone(),

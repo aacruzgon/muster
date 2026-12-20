@@ -35,6 +35,9 @@ use seed::{env, env_on, note, project, put, relate};
 fn parts(id: &str) -> muster_core::TaskParts {
     let t: Timestamp = "2026-11-24T00:00:00Z".parse().unwrap();
     muster_core::TaskParts {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
         id: id.parse().unwrap(),
         title: Title::new(format!("task {id}")).unwrap(),
         body: String::new(),

@@ -168,6 +168,9 @@ impl World {
     fn new() -> Self {
         let t0: Timestamp = "2026-11-24T00:00:00Z".parse().unwrap();
         let task = Task::new(TaskParts {
+            procedure: None,
+            serves: None,
+            decisions: Vec::new(),
             id: "uwb-17".parse().unwrap(),
             title: Title::new("t").unwrap(),
             body: String::new(),

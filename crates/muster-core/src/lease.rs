@@ -703,7 +703,6 @@ pub fn decide_expire_all(task: &Task) -> ExpiryDecision {
 }
 
 /// Applies the spawned-round rule to an expiration or expire-all decision.
-#[must_use]
 pub fn expiry_for_round(decision: ExpiryDecision, round: SpawnRound<'_>) -> ExpiryDecision {
     match (decision, round) {
         (
@@ -770,6 +769,9 @@ mod tests {
     }
     fn task(state: TaskState, e: u32, last_claim: Option<LastClaim>) -> Task {
         Task::new(TaskParts {
+            procedure: None,
+            serves: None,
+            decisions: Vec::new(),
             id: "uwb-17".parse().unwrap(),
             title: Title::new("t").unwrap(),
             body: String::new(),

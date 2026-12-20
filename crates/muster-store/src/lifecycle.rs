@@ -376,7 +376,10 @@ async fn holder_action(
             (revived.clone(), to, last_claim, Some(revived))
         }
         // Only a release ends a claim the reaper already ended without acting.
-        HolderDecision::ReleaseExpired { .. } | HolderDecision::Supersede { .. } => {
+        HolderDecision::Supersede { last_claim } => {
+            return supersede(tx, by, old, last_claim).await;
+        }
+        HolderDecision::ReleaseExpired { .. } => {
             return Err(LifecycleFailure::Decision.into());
         }
     };
@@ -406,6 +409,34 @@ async fn holder_action(
     )
     .await?;
     op.bump().run(tx, &old.id).await?;
+    Ok(place)
+}
+
+/// Closes a spawned task when its void round's claim ends.
+pub(crate) async fn supersede(
+    tx: &Tx,
+    by: &Commit,
+    old: &Task,
+    last: Option<muster_core::LastClaim>,
+) -> Result<Place, Fail> {
+    let new = changed(old, |p| {
+        p.state = TaskState::Closed(Closure {
+            outcome: Outcome::Superseded,
+            report: None,
+        });
+        p.last_claim = last;
+    })?;
+    settle(tx, &new).await?;
+    let mut place = Place::of(&new);
+    by.event(
+        tx,
+        &mut place,
+        EventVerb::Closed,
+        Some(state_json(old)),
+        Some(state_json(&new)),
+    )
+    .await?;
+    Bump::Dependants.run(tx, &old.id).await?;
     Ok(place)
 }
 

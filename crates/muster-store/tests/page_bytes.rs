@@ -36,6 +36,9 @@ fn at() -> Timestamp {
 /// A task with `body`, and every other field at its default: open, unclaimed, priority 2.
 fn parts(id: &str, body: &str) -> muster_core::TaskParts {
     muster_core::TaskParts {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
         id: id.parse().unwrap(),
         title: Title::new(format!("task {id}")).unwrap(),
         body: body.to_owned(),
