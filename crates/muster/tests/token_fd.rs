@@ -621,7 +621,9 @@ fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
 
 /// Whether this process's `/proc` is mounted with `hidepid` set to hide a process it
 /// may not trace (`invisible` or `2`, or `ptraceable` or `4`, which hides the same
-/// ones): there, such a process has no folder at all.
+/// ones): there, such a process has no folder to be seen. Opening a file in it is
+/// refused with `NotFound` under `invisible`, and with `PermissionDenied` under
+/// `ptraceable` (Linux's `proc_pid_permission` says `ENOENT` for `invisible` alone).
 #[cfg(target_os = "linux")]
 fn proc_hides_processes() -> bool {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
@@ -739,12 +741,12 @@ fn a_claim_is_made_by_a_process_already_hidden() {
         "the server's hold on the answer ended without `go`"
     );
     let e = mem.expect_err("the claim's connection was made while the binary was dumpable");
-    let refused = if invisible {
-        std::io::ErrorKind::NotFound
-    } else {
-        std::io::ErrorKind::PermissionDenied
-    };
-    assert_eq!(e.kind(), refused, "{e}");
+    // Either refusal is the one tested, that the binary can't be traced: a hidden
+    // folder's file is `NotFound` under `hidepid=invisible`, `PermissionDenied` under
+    // `ptraceable` ([`proc_hides_processes`]); a visible one's is `PermissionDenied`.
+    let refused = e.kind() == std::io::ErrorKind::PermissionDenied
+        || (invisible && e.kind() == std::io::ErrorKind::NotFound);
+    assert!(refused, "{e}");
     let last = rest.last().cloned().unwrap_or_default();
     assert!(
         last.contains("got=1") && last.contains("exit=0"),
