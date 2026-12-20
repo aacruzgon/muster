@@ -508,8 +508,10 @@ impl From<&Project> for ProjectView {
     }
 }
 
-/// An agent as Muster recorded it (`GET /v1/agents`), and the tasks it holds now. No
-/// token, push target or inbox: what it reported about itself on its requests, and when.
+/// An agent as Muster recorded it (`GET /v1/agents`), the tasks it holds now and the
+/// projects it watches. No token, push target or inbox: what it reported about itself on
+/// its requests, and when; and of its subscriptions only which projects they watch,
+/// never their notice kinds or when they lapse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AgentView {
     /// `machine:name`.
@@ -552,10 +554,23 @@ pub struct AgentView {
     /// The tasks it holds a claim on now, in id order; empty when it holds none.
     #[schema(schema_with = schema::task_ids)]
     pub claims: Vec<TaskId>,
+    /// The projects named by its live subscriptions that name any notice kind but
+    /// `health` ([`NoticeKind::names_a_task`]), in key order; a subscription to every
+    /// project adds none. A server that knows the field always sends it, empty when the
+    /// agent watches no project by name; `None` is an older server's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::watching, required = false)]
+    pub watching: Option<BTreeSet<ProjectKey>>,
+    /// Whether one of those subscriptions is for every project. Sent, and absent,
+    /// as `watching` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::watching_every_project, required = false)]
+    pub watching_every_project: Option<bool>,
 }
 
 impl AgentView {
-    /// `agent` as shown, holding `claims`.
+    /// `agent` as shown, holding `claims`, with nothing said of what it watches
+    /// ([`AgentView::with_watching`]).
     pub fn new(agent: &Agent, claims: Vec<TaskId>) -> Self {
         Self {
             agent: agent.id.clone(),
@@ -569,7 +584,18 @@ impl AgentView {
             last_seen: agent.last_seen,
             retired_at: agent.retired_at,
             claims,
+            watching: None,
+            watching_every_project: None,
         }
+    }
+
+    /// The same, saying what the agent watches: the `projects` its live task-notice
+    /// subscriptions name, and whether one is for `every` project.
+    #[must_use]
+    pub fn with_watching(mut self, projects: BTreeSet<ProjectKey>, every: bool) -> Self {
+        self.watching = Some(projects);
+        self.watching_every_project = Some(every);
+        self
     }
 }
 

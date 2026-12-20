@@ -614,7 +614,8 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             retired_at: None,
         },
         vec!["uwb-17".parse().unwrap()],
-    );
+    )
+    .with_watching(["uwb".parse().unwrap()].into(), true);
     let human = AgentView::new(
         &muster_core::Agent {
             id: "mac:human".parse().unwrap(),
@@ -1895,4 +1896,39 @@ fn a_subscription_names_no_address_its_agent_is_the_caller() {
     assert!(s["SubscribeBody"]["properties"].get("address").is_none());
     assert!(s["SubscriptionView"]["properties"].get("address").is_none());
     assert_eq!(s["SubscriptionView"]["required"][0], "agent");
+}
+
+#[test]
+fn an_agent_view_tells_an_older_answer_from_an_agent_that_watches_nothing() {
+    let seen: jiff::Timestamp = "2026-11-24T00:00:00Z".parse().unwrap();
+    let agent = muster_core::Agent {
+        id: "mac:orchestrator".parse().unwrap(),
+        kind: muster_core::AgentKind::Claude,
+        model: None,
+        launcher: None,
+        run: None,
+        first_seen: seen,
+        last_seen: seen,
+        retired_at: None,
+    };
+
+    // Unfilled, as an older server answers: neither field, read back as not known.
+    let older = serde_json::to_value(AgentView::new(&agent, Vec::new())).unwrap();
+    assert!(older.get("watching").is_none() && older.get("watching_every_project").is_none());
+    let older: AgentView = serde_json::from_value(older).unwrap();
+    assert_eq!((older.watching, older.watching_every_project), (None, None));
+
+    // An agent that watches nothing still sends both.
+    let nothing = AgentView::new(&agent, Vec::new()).with_watching(BTreeSet::new(), false);
+    let sent = serde_json::to_value(&nothing).unwrap();
+    assert_eq!(sent["watching"], json!([]));
+    assert_eq!(sent["watching_every_project"], json!(false));
+    assert_eq!(serde_json::from_value::<AgentView>(sent).unwrap(), nothing);
+
+    // Project keys only, in key order, and no key stands for every project.
+    let projects = ["web", "app", "ops"].map(|key| key.parse().unwrap());
+    let watching = AgentView::new(&agent, Vec::new()).with_watching(projects.into(), true);
+    let sent = serde_json::to_value(&watching).unwrap();
+    assert_eq!(sent["watching"], json!(["app", "ops", "web"]));
+    assert_eq!(sent["watching_every_project"], json!(true));
 }
