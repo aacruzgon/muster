@@ -10,7 +10,9 @@ use muster_testkit::surreal::{ScratchServer, Storage};
 use super::*;
 use crate::surreal::tests::{as_user, ctx, mem_store};
 use crate::test_runtime::run;
-use crate::{ConnectOptions, Connection, Store, StoredResponse, SurrealStore, Written, migrate};
+use crate::{
+    ChangeSet, ConnectOptions, Connection, Store, StoredResponse, SurrealStore, Written, migrate,
+};
 
 fn file(key: &str, count: u32) -> ImportFile {
     let now = Timestamp::now();
@@ -227,6 +229,21 @@ fn background_upgrade_preserves_the_prefix_without_reading_old_imports() {
                 break;
             }
         }
+        // The migration's marker is a boundary of its own, stamped past the prefix, so a
+        // reader on an idle upgraded server leaves the old feed: a follower reading again from
+        // before its cursor would otherwise read the prefix again at every poll.
+        let prefix_end = server
+            .sql("RETURN background_change:legacy.prefix_end")
+            .await
+            .unwrap()[0]
+            .as_u64()
+            .unwrap();
+        assert!(
+            compact
+                .iter()
+                .any(|set| set.versionstamp.get() >= prefix_end),
+            "the reader is told of the migration's boundary"
+        );
         compact.retain(|set| !set.entries.is_empty() || !set.projects.is_empty());
         assert_eq!(
             compact.len(),
@@ -246,7 +263,39 @@ fn background_upgrade_preserves_the_prefix_without_reading_old_imports() {
                 []
             );
         }
+        the_prefix_keeps_the_feeds_30_days(&server, &tiny, compact.first()).await;
     });
+}
+
+/// The prefix keeps the old feed's 30 days: a copied commit older than that isn't read,
+/// however old the cursor. `first` is the oldest set a read from the start brings.
+async fn the_prefix_keeps_the_feeds_30_days(
+    server: &ScratchServer,
+    store: &SurrealStore,
+    first: Option<&ChangeSet>,
+) {
+    server
+        .sql(
+            "CREATE background_legacy SET stamp = time::millis(time::now() - 40d) * 65536, \
+             changes = [], projects = ['stale'] RETURN NONE",
+        )
+        .await
+        .unwrap();
+    let again = store
+        .changes_since_paged(
+            Versionstamp::ZERO,
+            NonZeroU32::new(100).unwrap(),
+            &crate::FeedPaging::background(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        again
+            .iter()
+            .all(|set| set.projects != vec!["stale".parse().unwrap()]),
+        "{again:?}"
+    );
+    assert_eq!(again.first(), first);
 }
 
 #[test]
