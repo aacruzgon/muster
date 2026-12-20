@@ -248,6 +248,82 @@ fn a_stop_right_after_start_never_leaves_the_command_running() {
     }
 }
 
+/// A command stopped after startup (well past the fork-to-exec window) that takes several
+/// seconds to drain must receive only one `SIGTERM` so services such as SurrealDB — which
+/// abort graceful shutdown on a second `SIGTERM` — can finish draining cleanly.
+#[test]
+fn a_late_stop_sends_only_one_term_while_the_command_shuts_down() {
+    let shells: Vec<_> = available_shells().collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = shells
+            .into_iter()
+            .map(|shell| {
+                scope.spawn(move || {
+                    let (mut shim, command) = start_under(
+                        shell,
+                        "n=0; trap 'n=$((n+1)); [ \"$n\" -gt 1 ] && exit 9' TERM; echo $$; while [ \"$n\" -eq 0 ]; do sleep 1 & wait; done; sleep 3 & wait; exit 4",
+                        &[],
+                    );
+                    // Wait past the ~2 s early-stop window before stopping.
+                    sleep(Duration::from_millis(2500));
+                    let stopped_at = Instant::now();
+                    let status = stop(&mut shim, &command);
+                    let elapsed = stopped_at.elapsed();
+                    assert_eq!(
+                        status.code(),
+                        Some(4),
+                        "under {shell}: expected graceful exit 4 (9 means a second SIGTERM arrived), got {status:?} after {elapsed:?}"
+                    );
+                    assert!(
+                        elapsed >= Duration::from_secs(2),
+                        "under {shell}: command exited too early ({elapsed:?})"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+}
+
+/// When an early stop's initial `SIGTERM` is missed (as in the POSIX `sh` fork-to-exec
+/// window), the shim re-sends `SIGTERM` once about a second later so the command still
+/// stops cleanly well before the 28 s `SIGKILL`.
+#[test]
+fn an_early_swallowed_stop_is_resent_after_about_a_second() {
+    let shells: Vec<_> = available_shells().collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = shells
+            .into_iter()
+            .map(|shell| {
+                scope.spawn(move || {
+                    let (mut shim, command) = start_under(
+                        shell,
+                        "n=0; trap 'n=$((n+1)); [ \"$n\" -ge 2 ] && exit 7' TERM; echo $$; while :; do sleep 1 & wait; done",
+                        &[],
+                    );
+                    let stopped_at = Instant::now();
+                    let status = stop(&mut shim, &command);
+                    let elapsed = stopped_at.elapsed();
+                    assert_eq!(
+                        status.code(),
+                        Some(7),
+                        "under {shell}: expected exit 7 from the 1 s re-sent SIGTERM, got {status:?} after {elapsed:?}"
+                    );
+                    assert!(
+                        elapsed < Duration::from_secs(5),
+                        "under {shell}: command took {elapsed:?} to stop"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+}
+
 /// The deadline is the clock's, not a count of `sleep 1`s. A job that launchd isn't itself
 /// stopping can have each second stretched: 28 of them took 31.9 s on macOS 27.2 after a
 /// `launchctl kill SIGTERM`, and past `ExitTimeOut` launchd's `SIGKILL` reaches only the
