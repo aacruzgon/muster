@@ -2,7 +2,20 @@
 
 Trial of [Verus](https://github.com/verus-lang/verus) (SMT-based formal verification for Rust, backed by Z3) on Muster's lease decision functions ([`crates/muster-core/src/lease.rs`](../../crates/muster-core/src/lease.rs) and [`crates/muster-core/src/readiness.rs`](../../crates/muster-core/src/readiness.rs)), conducted on 2026-12-20 on macOS 27.2.1 (arm64) against `muster-core` without modifying any existing crate.
 
-The trial crate lives at `crates/muster-verified` and is checked for behavioral equivalence against `muster-core` by [`tests/equivalence.rs`](../../crates/muster-verified/tests/equivalence.rs).
+## Decision (2026-12-20)
+
+**Dropped the trial crate (`crates/muster-verified`) and restored `Cargo.lock`; kept this report.**
+
+The trial crate and its proptest equivalence suite remain in git history at commit [`1fdb3470`](https://github.com/aacruzgon/muster/commit/1fdb3470f41c124e844680df6a8222bcd451143e) (preserved through the merge of this pull request). To check out the trial crate in a detached worktree and re-run Verus or the equivalence tests:
+
+```sh
+git worktree add --detach /tmp/muster-verus-trial 1fdb3470f41c124e844680df6a8222bcd451143e
+cd /tmp/muster-verus-trial
+cargo verus verify -p muster-verified
+cargo test -p muster-verified --locked
+```
+
+Remove the worktree afterwards with `git worktree remove /tmp/muster-verus-trial`.
 
 ## Recommendation
 
@@ -14,7 +27,7 @@ All four target lease properties verified cleanly (`137 verified, 0 errors`) wit
 2. **Dual-toolchain and pre-release pin churn.** Verus `release/0.2026.12.13.c2ee748` pins Rust `1.100.1` and `vstd = "=0.0.0-2026-12-13-1030"`, while Muster pins Rust `1.99.1` ([`rust-toolchain.toml`](../../rust-toolchain.toml)). Every Verus upgrade tracks a new pinned `rustc` and pre-release `vstd` stamp, and sharing `target/` across the two toolchains invalidates Cargo caches unless Verus runs with a separate `--target-dir`.
 3. **Muster's real risk surface is outside Verus's reach.** The pure lease functions in `muster-core` are already small, straightforward, property-tested, and mutation-tested weekly. The subtle bugs Muster actually faces live in SurrealQL queries, snapshot-isolation write-skew `rev` bumps, async reaper/notifier coordination, and SurrealDB SDK session handling — none of which Verus can verify.
 
-**Alternative (Keep as a side check):** If the team wants ongoing machine-checked proofs of the lease spec without touching `muster-core`, `crates/muster-verified` can be kept as a side check: `equivalence.rs` runs in normal `cargo test` (catching any drift in `muster-core` immediately), `cargo deny` passes with zero exceptions, and direct `verus --crate-type=lib crates/muster-verified/src/lib.rs` verifies all 137 items in **1.54 s** using the prebuilt `vstd.vir`. Revisit Verus only if a future state machine — such as [ADR 0010](../decisions/0010-procedures.md)'s procedure step-graph evaluator — grows complex enough that exhaustive and property testing leave real blind spots.
+**Alternative considered (Keep as a side check):** `crates/muster-verified` could have been kept as a side check: [`tests/equivalence.rs`](https://github.com/aacruzgon/muster/blob/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified/tests/equivalence.rs) ran in normal `cargo test` (catching any drift in `muster-core` immediately), `cargo deny` passed with zero exceptions, and direct `verus --crate-type=lib crates/muster-verified/src/lib.rs` verified all 137 items in **1.54 s** using the prebuilt `vstd.vir`. Revisit Verus only if a future state machine — such as [ADR 0010](../decisions/0010-procedures.md)'s procedure step-graph evaluator — grows complex enough that exhaustive and property testing leave real blind spots.
 
 ## Install steps
 
@@ -80,14 +93,14 @@ If added to CI later, run Verus in its own `--target-dir` (separate from the `1.
 
 ### Target functions ported
 
-All five requested lease rules (plus their supporting pure functions) were ported into `verus! { }` in `crates/muster-verified`:
+All five requested lease rules (plus their supporting pure functions) were ported into `verus! { }` in `crates/muster-verified` (preserved at commit [`1fdb3470`](https://github.com/aacruzgon/muster/tree/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified)):
 
-- [`types.rs`](../../crates/muster-verified/src/types.rs): opaque `AgentId(u64)`, `ClaimToken(u64)`, `ClaimEpoch(u32)`, `TimestampMs(i64)`, `DurationMs(i64)`, `Status`, `TaskKind`, `Outcome`, `ClaimMode`, `Action`, `RuleViolation`, `Claim`, `LastClaim`, `TaskSnapshot`, and `transition`.
-- [`readiness.rs`](../../crates/muster-verified/src/readiness.rs): `ReadinessFacts`, `NotReady`, `Readiness`, and `assess` (loop-invariant proof of blocker count).
-- [`lease.rs`](../../crates/muster-verified/src/lease.rs): `check_holder`, `decide_renewal`, `decide_holder_action`, `decide_claim`, `decide_expiry`, and `decide_expire_all`.
-- [`proofs.rs`](../../crates/muster-verified/src/proofs.rs): multi-step relational proof lemmas (`#[cfg(verus_only)]`).
+- [`types.rs`](https://github.com/aacruzgon/muster/blob/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified/src/types.rs): opaque `AgentId(u64)`, `ClaimToken(u64)`, `ClaimEpoch(u32)`, `TimestampMs(i64)`, `DurationMs(i64)`, `Status`, `TaskKind`, `Outcome`, `ClaimMode`, `Action`, `RuleViolation`, `Claim`, `LastClaim`, `TaskSnapshot`, and `transition`.
+- [`readiness.rs`](https://github.com/aacruzgon/muster/blob/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified/src/readiness.rs): `ReadinessFacts`, `NotReady`, `Readiness`, and `assess` (loop-invariant proof of blocker count).
+- [`lease.rs`](https://github.com/aacruzgon/muster/blob/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified/src/lease.rs): `check_holder`, `decide_renewal`, `decide_holder_action`, `decide_claim`, `decide_expiry`, and `decide_expire_all`.
+- [`proofs.rs`](https://github.com/aacruzgon/muster/blob/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified/src/proofs.rs): multi-step relational proof lemmas (`#[cfg(verus_only)]`).
 
-Every executable function proves exact equality with a pure `open spec fn` mirror (`ensures out == spec_...(...)`), so all multi-step lemmas proved over the spec functions hold directly for the executable Rust code.
+Every executable function proved exact equality with a pure `open spec fn` mirror (`ensures out == spec_...(...)`), so all multi-step lemmas proved over the spec functions held directly for the executable Rust code.
 
 ### Properties proved
 
@@ -102,18 +115,18 @@ All four requested properties hold in `muster-core`'s rules (no breaking cases w
 
 ### Explicit assumptions and subtleties surfaced by Verus
 
-- **Zero `external_body`, zero `assume_specification`, zero `admit()` / `assume()`** anywhere in `crates/muster-verified`.
-- **Preconditions made explicit by Verus:**
-  1. **`ReadinessFacts::well_formed()`:** In `muster-core`, `Task` ties `status` and `claim` together via `TaskState`, so `status == InProgress` iff `claim.is_some()`. However, `ReadinessFacts` exposes `status` and `claim` as independent public fields, and `assess` matches `(Status::Open, _) => ClaimMode::Fresh` without inspecting `claim`. Property 1 therefore requires `facts.well_formed()`; on an ill-formed `ReadinessFacts` with `status == Open` and a live `claim`, both `muster-core` and `muster-verified` return `Take { mode: Fresh, .. }`.
-  2. **Timestamp arithmetic bounds:** `decide_renewal` requires `i64::MIN <= now.0 + policy.lease.0 <= i64::MAX`. In `muster-core`, `now + policy.lease` uses `jiff`'s checked `+` operator, which panics if the result exceeds `jiff::Timestamp`'s range.
-  3. **Replacement claim already expired:** `decide_expiry(task, now)` inspects the current claim's `lease_until` rather than pinning an expected epoch from an earlier reaper scan. If claim A expired and was replaced by claim B whose *own* short lease also passed before `now`, `decide_expiry` expires claim B (naming B's agent and epoch). As long as B's lease is still live (`now < B.lease_until`), `decide_expiry` returns `Keep`.
-  4. **Trusted representation boundary:** The proofs operate on `u64` opaque IDs/tokens and `i64` Unix milliseconds rather than `String` and `jiff::Timestamp`. Equivalence with `muster-core` is checked empirically by [`tests/equivalence.rs`](../../crates/muster-verified/tests/equivalence.rs) (8 proptests × 512 cases = 4,096 random cases plus deterministic boundary tests at `lease_until - 1 ms`, `lease_until`, and `lease_until + 1 ms`), not formally verified across `jiff` or `String` parsing. Note that `jiff::Timestamp` has nanosecond resolution, so a real integration would need `i128` nanoseconds rather than `i64` milliseconds to avoid truncation.
+- **Zero `external_body`, zero `assume_specification`, zero `admit()` / `assume()`** anywhere in the trial crate.
+- **Preconditions made explicit by Verus** (and verdicts checked against `origin/main`):
+  1. **`ReadinessFacts::well_formed()`:** In `muster-core`, `ReadinessFacts` exposes `status` and `claim` as independent public fields, and `assess` matches `(Status::Open, _) => ClaimMode::Fresh` without inspecting `claim`. Property 1 therefore requires `facts.well_formed()` (`(status == InProgress) == claim.is_some()`). **Verdict on `origin/main` — not reachable:** `TaskState` is a single enum tying status and claim together ([`task.rs`](../../crates/muster-core/src/task.rs), lines 243–271), decoding rejects any status/claim mismatch ([`task.rs`](../../crates/muster-core/src/task.rs), lines 655–669), and the store loads and writes the task inside one transaction.
+  2. **Timestamp arithmetic bounds:** `decide_renewal` requires `i64::MIN <= now.0 + policy.lease.0 <= i64::MAX`. **Verdict on `origin/main` — not reachable:** `Lease` is bounded to 1 s–24 h ([`lease.rs`](../../crates/muster-core/src/lease.rs), lines 73–89) and `now` comes from `musterd`'s clock. Worth noting as an implementation asymmetry: the claim take path computes the lease end with a checked add ([`claim.rs`](../../crates/muster-store/src/claim.rs), lines 773–776), whereas `decide_renewal` uses unchecked `+` ([`lease.rs`](../../crates/muster-core/src/lease.rs), line 238).
+  3. **Expiry without an epoch pin:** `decide_expiry(task, now)` inspects the current claim's `lease_until` rather than pinning an expected epoch from an earlier reaper scan. If claim A expired and was replaced by claim B whose *own* short lease also passed before `now`, `decide_expiry` expires claim B (naming B's agent and epoch); as long as B's lease is live (`now < B.lease_until`), `decide_expiry` returns `Keep`. **Verdict on `origin/main` — by design, safe:** the reaper reads, decides, and writes inside one per-task transaction ([`claim.rs`](../../crates/muster-store/src/claim.rs), lines 264–304), and a replacement claim that is already past its own `lease_until` really has expired.
+  4. **Trusted representation boundary:** The proofs operated on `u64` opaque IDs/tokens and `i64` Unix milliseconds rather than `String` and `jiff::Timestamp`. Equivalence with `muster-core` was checked empirically by [`tests/equivalence.rs`](https://github.com/aacruzgon/muster/blob/1fdb3470f41c124e844680df6a8222bcd451143e/crates/muster-verified/tests/equivalence.rs) (8 proptests × 512 cases = 4,096 random cases plus deterministic boundary tests at `lease_until - 1 ms`, `lease_until`, and `lease_until + 1 ms`), not formally verified across `jiff` or `String` parsing. Note that `jiff::Timestamp` has nanosecond resolution, so a real integration would need `i128` nanoseconds rather than `i64` milliseconds to avoid truncation.
 
 ## Measurements
 
 ### Code lines vs proof lines
 
-Non-blank, non-comment lines in `crates/muster-verified/src/` compared with the corresponding non-test code in `crates/muster-core`:
+Non-blank, non-comment lines in `crates/muster-verified/src/` (at commit `1fdb3470`) compared with the corresponding non-test code in `muster-core`:
 
 | File | Exec lines | Spec + proof lines | Total non-comment lines |
 | --- | ---: | ---: | ---: |
@@ -126,7 +139,7 @@ Non-blank, non-comment lines in `crates/muster-verified/src/` compared with the 
 
 - **Proof-to-code ratio:** **1.41×** overall (`911 / 646`), or **0.74×** (`478 / 646`) for inline specs and function contracts without the standalone multi-step lemmas in `proofs.rs`.
 - **Reference size in `muster-core` (non-test, non-comment):** `lease.rs` (431) + `readiness.rs` (89) + `lifecycle.rs` (88) = **608 lines**.
-- **Equivalence test suite (`tests/equivalence.rs`):** 920 total lines (converters, proptest strategies, 8 property tests, and boundary tests).
+- **Equivalence test suite (`tests/equivalence.rs`):** 915 total lines (converters, proptest strategies, 8 property tests, and boundary tests).
 
 ### Verification time
 
@@ -143,18 +156,18 @@ Measured on the Mac (Apple Silicon, arm64) with `mac-cargo-lock` (`CARGO_BUILD_J
 
 **Key finding:** `cargo verus verify` re-verifies all 2,408 obligations of `vstd` from crates.io source on every invocation (~20–25 s even warm). `cargo verus focus` skips verifying `vstd`'s proofs but still compiles `vstd` to VIR (~15 s warm). Invoking `verus` directly against the release's prebuilt `vstd.vir` verifies `muster-verified` in **1.54 s** (only **221 ms** in Z3).
 
-### Checks under both toolchains
+### Checks under both toolchains (at commit `1fdb3470`)
 
-All checks passed on this branch:
+All checks passed against the trial crate before it was dropped:
 
 - Verus toolchain (`1.100.1-aarch64-apple-darwin`): `cargo verus verify -p muster-verified` → `verification results:: 137 verified, 0 errors` (plus `vstd`'s `2408 verified, 0 errors`).
 - Muster toolchain (`1.99.1-aarch64-apple-darwin`):
   - `mac-cargo-lock cargo build --workspace` → pass
-  - `mac-cargo-lock cargo test -p muster-verified` → 9/9 tests pass (8 proptests × 512 cases + deterministic boundary test)
-  - `mac-cargo-lock cargo clippy -p muster-verified --all-targets -- -D warnings` → pass (0 warnings)
+  - `mac-cargo-lock cargo test -p muster-verified --locked` → 9/9 tests pass (8 proptests × 512 cases + deterministic boundary test)
+  - `mac-cargo-lock cargo clippy -p muster-verified --all-targets --locked -- -D warnings` → pass (0 warnings)
   - `cargo fmt --all --check` → pass
-  - `RUSTDOCFLAGS="-D warnings" mac-cargo-lock cargo doc -p muster-verified --no-deps` → pass
-  - `cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok` (adds 8 MIT-licensed crates to `Cargo.lock`: `vstd`, `verus_builtin`, `verus_builtin_macros`, `verus_state_machines_macros`, `verus_syn`, `verus_prettyplease`, `synstructure`, `convert_case`; zero `deny.toml` exceptions needed).
+  - `RUSTDOCFLAGS="-D warnings" mac-cargo-lock cargo doc -p muster-verified --no-deps --locked` → pass
+  - `cargo deny check` → `advisories ok, bans ok, licenses ok, sources ok` (added 8 MIT-licensed crates to `Cargo.lock`: `vstd`, `verus_builtin`, `verus_builtin_macros`, `verus_state_machines_macros`, `verus_syn`, `verus_prettyplease`, `synstructure`, `convert_case`; zero `deny.toml` exceptions needed).
 
 ## Friction points
 
