@@ -305,7 +305,10 @@ async fn a_database_the_store_wrote_passes() {
     // also has no migrated legacy prefix; only an upgrade populates that table. This fixture defines no procedures.
     let info = rows(&server, "INFO FOR DB").await;
     for table in info["tables"].as_object().unwrap().keys() {
-        if matches!(table.as_str(), "event_archive" | "background_legacy" | "procedure") {
+        if matches!(
+            table.as_str(),
+            "event_archive" | "background_legacy" | "procedure"
+        ) {
             continue;
         }
         let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
