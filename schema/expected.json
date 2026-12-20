@@ -26,6 +26,7 @@
       "note": "DEFINE TABLE note TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "notice": "DEFINE TABLE notice TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
+      "procedure": "DEFINE TABLE procedure TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "project": "DEFINE TABLE project TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "relates_to": "DEFINE TABLE relates_to TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "request": "DEFINE TABLE request TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
@@ -113,7 +114,7 @@
     },
     "event": {
       "events": {
-        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND !($before.at < (event_archive:run).cutoff AND (event_archive:run).cutoff <= time::now() - 1y AND (event_archive:run).cutoff > time::now() - 1y - 1m AND ($before.task = NONE OR (SELECT VALUE id FROM event WHERE task = $before.task AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != [] AND ($before.verb NOTINSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] OR (SELECT VALUE id FROM event WHERE task = $before.task AND verb INSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != []))) THEN { THROW 'events are append-only' }",
+        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND !($before.at < (event_archive:run).cutoff AND (event_archive:run).cutoff <= time::now() - 1y AND (event_archive:run).cutoff > time::now() - 1y - 1m AND ($before.task = NONE OR (SELECT VALUE id FROM event WHERE task = $before.task AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != [] AND ($before.verb NOTINSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] OR (SELECT VALUE id FROM event WHERE task = $before.task AND verb INSIDE ['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', 'unblocked', 'reopened'] AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != []) AND ($before.verb NOTINSIDE ['procedure_started', 'step_reported', 'step_passed', 'step_failed', 'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended'] OR (SELECT VALUE id FROM event WHERE task = $before.task AND verb INSIDE ['procedure_started', 'step_reported', 'step_passed', 'step_failed', 'step_reset', 'step_breached', 'procedure_detached', 'procedure_ended'] AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != []) AND ($before.verb NOTINSIDE ['decision_raised', 'decision_answered'] OR (SELECT VALUE id FROM event WHERE task = $before.task AND verb INSIDE ['decision_raised', 'decision_answered'] AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != []))) THEN { THROW 'events are append-only' }",
         "background_archive": "DEFINE EVENT background_archive ON event WHEN $event = 'DELETE' THEN { DELETE type::record('background_change', ['event', record::id($before.id)]) RETURN NONE }",
         "background_event": "DEFINE EVENT background_event ON event WHEN $event = 'CREATE' AND $after.after.imported != true THEN { CREATE type::record('background_change', ['event', record::id($after.id)]) SET entry = $after RETURN NONE }"
       },
@@ -126,7 +127,7 @@
         "task": "DEFINE FIELD task ON event TYPE none | record<task> PERMISSIONS FULL",
         "task_rev": "DEFINE FIELD task_rev ON event TYPE none | u32 PERMISSIONS FULL",
         "task_seq": "DEFINE FIELD task_seq ON event TYPE none | u16 PERMISSIONS FULL",
-        "verb": "DEFINE FIELD verb ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added' PERMISSIONS FULL"
+        "verb": "DEFINE FIELD verb ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added' | 'procedure_started' | 'step_reported' | 'step_passed' | 'step_failed' | 'step_reset' | 'step_breached' | 'procedure_detached' | 'procedure_ended' | 'decision_raised' | 'decision_answered' PERMISSIONS FULL"
       },
       "indexes": {
         "event_task": "DEFINE INDEX event_task ON event FIELDS task, task_rev, task_seq UNIQUE"
@@ -196,7 +197,7 @@
         "health.detail": "DEFINE FIELD health.detail ON notice TYPE string PERMISSIONS FULL",
         "health.level": "DEFINE FIELD health.level ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
         "health.was": "DEFINE FIELD health.was ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
-        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' | 'step' | 'decision' | 'answered' | 'sent_back' PERMISSIONS FULL",
         "push_gave_up": "DEFINE FIELD push_gave_up ON notice TYPE none | datetime PERMISSIONS FULL",
         "push_pending": "DEFINE FIELD push_pending ON notice TYPE bool DEFAULT false PERMISSIONS FULL",
         "push_tries": "DEFINE FIELD push_tries ON notice TYPE int DEFAULT 0 PERMISSIONS FULL",
@@ -221,6 +222,21 @@
         "one_parent": "DEFINE INDEX one_parent ON parent_of FIELDS out UNIQUE",
         "parent_pair": "DEFINE INDEX parent_pair ON parent_of FIELDS in, out UNIQUE"
       },
+      "tables": {}
+    },
+    "procedure": {
+      "events": {
+        "procedure_immutable": "DEFINE EVENT procedure_immutable ON procedure WHEN $event = 'UPDATE' OR $event = 'DELETE' THEN { THROW 'procedures are never changed' }"
+      },
+      "fields": {
+        "defined_at": "DEFINE FIELD defined_at ON procedure TYPE datetime PERMISSIONS FULL",
+        "defined_by": "DEFINE FIELD defined_by ON procedure TYPE string PERMISSIONS FULL",
+        "definition": "DEFINE FIELD definition ON procedure TYPE object FLEXIBLE PERMISSIONS FULL",
+        "name": "DEFINE FIELD name ON procedure TYPE string PERMISSIONS FULL",
+        "project": "DEFINE FIELD project ON procedure TYPE record<project> PERMISSIONS FULL",
+        "version": "DEFINE FIELD version ON procedure TYPE int ASSERT $value >= 1 PERMISSIONS FULL"
+      },
+      "indexes": {},
       "tables": {}
     },
     "project": {
@@ -279,8 +295,8 @@
       "fields": {
         "agent": "DEFINE FIELD agent ON subscription TYPE string PERMISSIONS FULL",
         "expires_at": "DEFINE FIELD expires_at ON subscription TYPE none | datetime PERMISSIONS FULL",
-        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health'> PERMISSIONS FULL",
-        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' PERMISSIONS FULL",
+        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision'> PERMISSIONS FULL",
+        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' | 'step' | 'decision' PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON subscription TYPE none | record<project> PERMISSIONS FULL"
       },
       "indexes": {},
@@ -307,6 +323,8 @@
         "claim.token": "DEFINE FIELD claim.token ON task TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
         "claim_epoch": "DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0 PERMISSIONS FULL",
         "created_at": "DEFINE FIELD created_at ON task TYPE datetime READONLY VALUE time::now() PERMISSIONS FULL",
+        "decisions": "DEFINE FIELD decisions ON task TYPE none | array<{ answer: none | string, answered_at: none | datetime, answered_by: none | string, at: datetime, by: string, n: int, options: array<string>, question: string, to: string }> ASSERT $value = NONE OR array::len($value) <= 20 PERMISSIONS FULL",
+        "decisions.*": "DEFINE FIELD decisions.* ON task TYPE { answer: none | string, answered_at: none | datetime, answered_by: none | string, at: datetime, by: string, n: int, options: array<string>, question: string, to: string } PERMISSIONS FULL",
         "defer_until": "DEFINE FIELD defer_until ON task TYPE none | datetime PERMISSIONS FULL",
         "files": "DEFINE FIELD files ON task TYPE array<string> DEFAULT [] PERMISSIONS FULL",
         "files.*": "DEFINE FIELD files.* ON task TYPE string PERMISSIONS FULL",
@@ -320,15 +338,18 @@
         "last_claim.token": "DEFINE FIELD last_claim.token ON task TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
         "outcome": "DEFINE FIELD outcome ON task TYPE none | 'done' | 'wontfix' | 'duplicate' | 'superseded' PERMISSIONS FULL",
         "priority": "DEFINE FIELD priority ON task TYPE u8 DEFAULT 2 ASSERT $value <= 4 PERMISSIONS FULL",
+        "procedure": "DEFINE FIELD procedure ON task TYPE none | object FLEXIBLE PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON task TYPE record<project> PERMISSIONS FULL",
         "report": "DEFINE FIELD report ON task TYPE none | string PERMISSIONS FULL",
         "rev": "DEFINE FIELD rev ON task TYPE u32 DEFAULT 1 PERMISSIONS FULL",
+        "serves": "DEFINE FIELD serves ON task TYPE none | { round: int, step: string, task: record<task> } PERMISSIONS FULL",
         "status": "DEFINE FIELD status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open' PERMISSIONS FULL",
         "title": "DEFINE FIELD title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200 PERMISSIONS FULL",
         "updated_at": "DEFINE FIELD updated_at ON task TYPE datetime VALUE time::now() PERMISSIONS FULL"
       },
       "indexes": {
         "task_body": "DEFINE INDEX task_body ON task FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)",
+        "task_run": "DEFINE INDEX task_run ON task FIELDS project, procedure.name, procedure.step",
         "task_status": "DEFINE INDEX task_status ON task FIELDS project, status, priority",
         "task_status_first": "DEFINE INDEX task_status_first ON task FIELDS status, priority, created_at",
         "task_title": "DEFINE INDEX task_title ON task FIELDS title FULLTEXT ANALYZER words BM25(1.2,0.75)"

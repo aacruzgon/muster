@@ -14,6 +14,8 @@ mod lifecycle;
 mod machine;
 mod meta;
 mod notice;
+mod procedure;
+pub use procedure::{DecisionQuestion, ProcedureTask, ProcedureVersion, RunFilter};
 mod read;
 mod request;
 pub mod schema;
@@ -952,6 +954,8 @@ pub enum PendingTask {
     S6,
     /// The notifier, the inbox and push targets (Phase 3).
     R4,
+    /// Procedure transactions (muster-288).
+    Procedures,
 }
 
 impl core::fmt::Display for PendingTask {
@@ -963,6 +967,7 @@ impl core::fmt::Display for PendingTask {
             Self::S5 => "S5",
             Self::S6 => "S6",
             Self::R4 => "R4",
+            Self::Procedures => "muster-288",
         })
     }
 }
@@ -1075,6 +1080,113 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
+    /// Append an immutable definition version within a project.
+    fn define_procedure(
+        &self,
+        _ctx: &WriteContext,
+        _project: &ProjectKey,
+        _definition: &muster_core::ProcedureDef,
+        _respond: Respond<'_, ProcedureVersion>,
+    ) -> impl Future<Output = StoreResult<Written<ProcedureVersion>>> + Send {
+        procedure::pending("define_procedure")
+    }
+
+    /// List the latest definitions for one project.
+    fn list_procedures(
+        &self,
+        _project: &ProjectKey,
+    ) -> impl Future<Output = StoreResult<Vec<ProcedureVersion>>> + Send {
+        procedure::pending("list_procedures")
+    }
+
+    /// Read a pinned definition or the latest version.
+    fn get_procedure(
+        &self,
+        _project: &ProjectKey,
+        _name: &str,
+        _version: Option<NonZeroU32>,
+    ) -> impl Future<Output = StoreResult<ProcedureVersion>> + Send {
+        procedure::pending("get_procedure")
+    }
+
+    /// Start a procedure in the task transaction.
+    fn start_procedure(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _name: &str,
+        _evidence: &muster_core::Evidence,
+        _respond: Respond<'_, ProcedureTask>,
+    ) -> impl Future<Output = StoreResult<Written<ProcedureTask>>> + Send {
+        procedure::pending("start_procedure")
+    }
+
+    /// Detach the run and void its awaited round.
+    fn detach_procedure(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _reason: &str,
+        _respond: Respond<'_, ProcedureTask>,
+    ) -> impl Future<Output = StoreResult<Written<ProcedureTask>>> + Send {
+        procedure::pending("detach_procedure")
+    }
+
+    /// Evaluate a report and commit its events and spawned task together.
+    fn report_step(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _action: muster_core::StepAction<'_>,
+        _credential: &Credential,
+        _launcher: Option<&str>,
+        _respond: Respond<'_, ProcedureTask>,
+    ) -> impl Future<Output = StoreResult<Written<ProcedureTask>>> + Send {
+        procedure::pending("report_step")
+    }
+
+    /// Check the gate against one consistent snapshot.
+    fn check_gate(
+        &self,
+        _task: &TaskId,
+        _step: &str,
+    ) -> impl Future<Output = StoreResult<Result<(), muster_core::GateError>>> + Send {
+        procedure::pending("check_gate")
+    }
+
+    /// Add a question to a task.
+    fn raise_decision(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _question: &DecisionQuestion,
+        _respond: Respond<'_, muster_core::Decision>,
+    ) -> impl Future<Output = StoreResult<Written<muster_core::Decision>>> + Send {
+        procedure::pending("raise_decision")
+    }
+
+    /// Record an answer and advance or send back a waiting run atomically.
+    fn answer_decision(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _number: u32,
+        _answer: &str,
+        _send_back: bool,
+        _launcher: Option<&str>,
+        _respond: Respond<'_, muster_core::Decision>,
+    ) -> impl Future<Output = StoreResult<Written<muster_core::Decision>>> + Send {
+        procedure::pending("answer_decision")
+    }
+
+    /// Read the live runs matching the board filters.
+    fn list_runs(
+        &self,
+        _filter: &RunFilter,
+    ) -> impl Future<Output = StoreResult<Vec<ProcedureTask>>> + Send {
+        procedure::pending("list_runs")
+    }
+
     /// How long a call may take, including retries. A search shares this budget
     /// with the reads of the tasks it finds.
     fn transaction_timeout(&self) -> core::time::Duration {

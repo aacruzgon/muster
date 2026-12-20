@@ -64,11 +64,11 @@ fn stopword_analyzer() -> String {
 }
 
 /// The `words` analyzer as the migrations leave it: 0009's, with the function
-/// `0010_search_long_text` redefines. `0011_background_change` leaves both alone.
+/// `0010_search_long_text` redefines. `0011_background_change` and `0012_procedures` leave both alone.
 fn current_analyzer() -> String {
     assert_eq!(
         MIGRATIONS.len(),
-        11,
+        12,
         "a later migration may change the analyzer"
     );
     stopword_analyzer() + MIGRATIONS[9].text()
