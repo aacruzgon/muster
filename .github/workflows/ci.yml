@@ -264,7 +264,13 @@ jobs:
           cp openapi.yaml "$dir/revision.yaml"
           cp .github/oasdiff-levels.txt "$dir/levels.txt"
           cd "$dir" || exit 1
-          set -- breaking base.yaml revision.yaml --severity-levels levels.txt \
+          # OpenAPI has one itemSchema per status and media type, even when a
+          # query opts into extra records. Compare the stream main could ask for.
+          for spec in base revision; do
+            ./oasdiff upgrade --allow-external-refs=false -f json "$spec.yaml" > "$spec.json"
+          done
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/compare-export-records.py" base.json revision.json
+          set -- breaking base.json revision.json --severity-levels levels.txt \
             --match-path '^/v1/' --allow-external-refs=false
           ./oasdiff "$@" --fail-on WARN
 
