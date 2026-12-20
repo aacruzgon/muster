@@ -35,7 +35,7 @@ fn compact(row: ChangeRow) -> Option<ChangeSet> {
     for change in row.changes {
         // As `entries` does for the public feed: a change that doesn't decode is a bug,
         // logged and skipped, so it can't stop both readers at its commit for 30 days.
-        if let Err(e) = compact_change(change, &mut set, &mut boundary) {
+        if let Err(e) = compact_change(stamp, change, &mut set, &mut boundary) {
             boundary = true;
             tracing::error!(
                 versionstamp = stamp,
@@ -49,14 +49,27 @@ fn compact(row: ChangeRow) -> Option<ChangeSet> {
     (boundary || !set.entries.is_empty() || !set.projects.is_empty()).then_some(set)
 }
 
-fn compact_change(change: Value, set: &mut ChangeSet, boundary: &mut bool) -> Result<(), BadFeed> {
+fn compact_change(
+    stamp: u64,
+    change: Value,
+    set: &mut ChangeSet,
+    boundary: &mut bool,
+) -> Result<(), BadFeed> {
     let Value::Object(mut change) = change else {
         return Err(BadFeed::Change);
     };
     let Some(record) = change.remove("update") else {
-        // An archived event's mirror is deleted too, and records no new event.
-        *boundary |= change.contains_key("delete");
-        return Ok(());
+        // An archived event's mirror is deleted too, and records no new event. Anything else
+        // but a table's definition is a change of a kind the feed doesn't write.
+        if change.contains_key("delete") {
+            *boundary = true;
+            return Ok(());
+        }
+        return if change.contains_key("define_table") {
+            Ok(())
+        } else {
+            Err(BadFeed::Change)
+        };
     };
     let record =
         BackgroundRecord::from_value(record).map_err(|_| BadFeed::Event("background record"))?;
@@ -65,9 +78,16 @@ fn compact_change(change: Value, set: &mut ChangeSet, boundary: &mut bool) -> Re
     if let Some(event) = record.entry {
         set.entries.push(event.entry()?);
     }
+    // A key that doesn't decode costs only itself, as in the migrated prefix.
     for project in record.projects {
-        set.projects
-            .push(ProjectKey::new(project).map_err(|_| BadFeed::TaskKey)?);
+        match ProjectKey::new(project) {
+            Ok(key) => set.projects.push(key),
+            Err(e) => tracing::error!(
+                versionstamp = stamp,
+                error = %e,
+                "a project in the compact feed doesn't decode; skipped"
+            ),
+        }
     }
     Ok(())
 }
