@@ -84,6 +84,11 @@ pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 /// export. At N4's scale an export took 23 to 36 seconds.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(4);
 
+/// How long an import may take, its one transaction and every conflict retry included
+/// (docs/procedures.md, "takes up to 10,000 tasks"): far past [`TRANSACTION_TIMEOUT`], since
+/// one commit writes the whole file.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
 // ---------------------------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------------------------
@@ -542,6 +547,8 @@ pub(crate) enum FeedTable {
     Task,
     /// `event`.
     Event,
+    /// Compact task pointers and normal events for background readers.
+    Background,
 }
 
 impl FeedTable {
@@ -552,6 +559,7 @@ impl FeedTable {
         match self {
             Self::Task => "task",
             Self::Event => "event",
+            Self::Background => "background_change",
         }
     }
 }
@@ -1464,6 +1472,32 @@ async fn check_schema_version(conn: &Connection, deadline: Deadline) -> StoreRes
 }
 
 impl SurrealStore {
+    /// [`Store::import`] within `limit`, which a test sets past [`IMPORT_TIMEOUT`] when what it
+    /// checks isn't how long the commit takes: a loaded CI runner took more than 30 seconds to
+    /// commit the largest file, which an idle PC committed in 19 (#570).
+    pub(crate) async fn import_within(
+        &self,
+        ctx: &WriteContext,
+        file: &crate::ImportFile,
+        respond: Respond<'_, crate::Imported>,
+        limit: Duration,
+    ) -> StoreResult<Written<crate::Imported>> {
+        let deadline = Deadline::starting_now(limit);
+        let write = self.write_once_retrying(
+            ctx,
+            respond,
+            self.shared.options.retry.retries,
+            deadline,
+            |tx| async move {
+                let result = crate::import::apply(&tx, ctx, file).await;
+                (tx, result)
+            },
+        );
+        crate::telemetry::observe("import", write).await
+    }
+}
+
+impl SurrealStore {
     /// Connects as `options` says, refuses a database at another schema version than this
     /// binary's, and runs the clock guard's read on the new connection. Each step is bounded by
     /// [`ConnectOptions::transaction_timeout`].
@@ -1973,18 +2007,7 @@ impl Store for SurrealStore {
         file: &crate::ImportFile,
         respond: Respond<'_, crate::Imported>,
     ) -> StoreResult<Written<crate::Imported>> {
-        let deadline = Deadline::starting_now(Duration::from_secs(30));
-        let write = self.write_once_retrying(
-            ctx,
-            respond,
-            self.shared.options.retry.retries,
-            deadline,
-            |tx| async move {
-                let result = crate::import::apply(&tx, ctx, file).await;
-                (tx, result)
-            },
-        );
-        crate::telemetry::observe("import", write).await
+        self.import_within(ctx, file, respond, IMPORT_TIMEOUT).await
     }
 
     async fn archivable_events(
@@ -3099,7 +3122,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:11 SET name = '0011_future', applied_at = time::now()",
+                "CREATE schema_migration:12 SET name = '0012_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3110,14 +3133,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(11),
-                        binary: crate::SchemaVersion(10),
+                        database: crate::SchemaVersion(12),
+                        binary: crate::SchemaVersion(11),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:11; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:12; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3645,7 +3668,8 @@ pub(crate) mod tests {
                     "0007_machines",
                     "0008_task_status_order",
                     "0009_stopwords",
-                    "0010_search_long_text"
+                    "0010_search_long_text",
+                    "0011_background_change"
                 ]
             );
             let denied = conn

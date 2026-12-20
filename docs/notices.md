@@ -4,7 +4,7 @@ A notice tells an agent that something happened to a task it cares about: its le
 
 Notices are a convenience. The task state is always in the database, and `muster ready` is the source of truth for what can be started.
 
-An [import](procedures.md#export-import-and-restore) sends no notices. Its events remain in the history and on the stream with `after.imported` set to `true`. Later changes to those tasks, including the end of a deferral, notify as usual.
+An [import](procedures.md#export-import-and-restore) sends no notices. Its events remain in the history and on the stream with `after.imported` set to `true`. Later changes to those tasks, including the end of a deferral, notify as usual. The notifier follows the [compact background feed](data-model.md#the-background-change-feed): an import contributes one small project marker, which advances its cursor without reading the imported events or task records. Idle overlap reads revisit only that marker. Migration 0011 copies retained legacy commits into a compact prefix with their original stamps and event ids, so recovery from an older cursor also avoids decoding imported history. The offline admin process reads each old import once while migrating.
 
 ## Who is told
 

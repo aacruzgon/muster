@@ -45,8 +45,10 @@
 //! the index couldn't tell: the export would carry it, and the restore bring it back.
 //!
 //! **Imports.** An import writes its tasks' and notes' history in one commit, marked
-//! `imported`. The import route asks for a build once it commits ([`Indexer::rebuild`]); a
-//! keeper that meets such a commit in the feed, stamped after its index's build began, builds
+//! `imported`, and in the same commit one marker of the compact feed the keeper reads, naming
+//! the import's new projects; the keeper never reads the imported history itself (GitHub
+//! #497). The import route asks for a build once it commits ([`Indexer::rebuild`]); a
+//! keeper that meets such a marker in the feed, stamped after its index's build began, builds
 //! again too, so a crash between the import's commit and the route's ask loses nothing. An
 //! imported commit stamped before the build began is skipped: the build read it, or it
 //! committed during the build, and its route's ask then has the build made again. Should
@@ -380,7 +382,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
             root,
             asks,
             pending: BTreeSet::new(),
-            paging: FeedPaging::new(),
+            paging: FeedPaging::background(),
         }
         .run()
         .await
@@ -862,17 +864,11 @@ struct FeedRead {
     imported: Option<Versionstamp>,
 }
 
-/// Whether `entry` is history an import wrote (`after.imported`).
-fn imported(entry: &muster_core::HistoryEntry) -> bool {
-    entry
-        .after
-        .as_ref()
-        .is_some_and(|after| after["imported"] == true)
-}
-
 /// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is. It reads through the
 /// feed's store ([`AppState::feed_store`]), with the keeper's own `paging`, as each reader of the
-/// feed does (GitHub #459).
+/// feed does (GitHub #459). That paging is the compact background feed's
+/// ([`FeedPaging::background`], GitHub #497): an import's commit brings no history, only a
+/// marker naming its new projects, and the marker is how the keeper knows an import committed.
 async fn read_feed<S: Store>(
     store: &S,
     feed: &mut Follower,
@@ -885,10 +881,10 @@ async fn read_feed<S: Store>(
         let Page { fresh, end } = feed.sort_read(page, paging.cut_short());
         for set in fresh {
             feed.delivered(set.versionstamp);
+            if !set.projects.is_empty() {
+                read.imported = Some(set.versionstamp);
+            }
             for entry in &set.entries {
-                if imported(entry) {
-                    read.imported = Some(set.versionstamp);
-                }
                 if matches!(
                     entry.verb,
                     EventVerb::Created | EventVerb::Edited | EventVerb::NoteAdded
