@@ -176,9 +176,9 @@ impl LeaseLife {
             .map(|pass| pass.input.now)
             .collect();
         Self {
-            contested_passes,
             duplicate_edge,
             tokens,
+            contested_passes,
         }
     }
 
