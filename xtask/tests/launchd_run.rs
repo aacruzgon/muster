@@ -128,8 +128,8 @@ fn read_pidfile(path: &Path, wait: Duration) -> Option<String> {
     }
 }
 
-fn wait_for_exit(shim: &mut Child, pidfile: &Path) -> ExitStatus {
-    let deadline = Instant::now() + Duration::from_secs(15);
+fn wait_for_exit(shim: &mut Child, pidfile: &Path, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(status) = shim.try_wait().unwrap() {
             return status;
@@ -141,7 +141,10 @@ fn wait_for_exit(shim: &mut Child, pidfile: &Path) -> ExitStatus {
     if let Some(pid) = read_pidfile(pidfile, Duration::ZERO) {
         signal("-KILL", &pid);
     }
-    panic!("launchd-run is still running 15 s after SIGTERM");
+    panic!(
+        "launchd-run is still running {} s after SIGTERM",
+        timeout.as_secs()
+    );
 }
 
 fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64) -> bool {
@@ -154,18 +157,19 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
             "_",
         ])
         .arg(pidfile)
-        // Short watchdog deadline: if SIGTERM hits the child between the shim's fork and
-        // exec while the child still holds the shim's trap handler, that first TERM can be
-        // dropped before exec, and the shim's watchdog still kills the child at the deadline.
-        .env("LAUNCHD_RUN_KILL_AFTER", "1")
+        // Use the default 28 s deadline so a swallowed fork-to-exec SIGTERM can't hide
+        // behind a 1 s SIGKILL; the 1 s TERM re-send must stop the command well before then.
+        .env_remove("LAUNCHD_RUN_KILL_AFTER")
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     if delay_ms > 0 {
         sleep(Duration::from_millis(delay_ms));
     }
+    let stopped_at = Instant::now();
     let _ = signal("-TERM", &shim.id().to_string());
-    let status = wait_for_exit(&mut shim, pidfile);
+    let status = wait_for_exit(&mut shim, pidfile, Duration::from_secs(8));
+    let elapsed = stopped_at.elapsed();
 
     if let Some(code) = status.code() {
         let pid = read_pidfile(pidfile, Duration::ZERO);
@@ -174,8 +178,8 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
             signal("-KILL", p);
         }
         assert!(
-            matches!(code, 3 | 143 | 137),
-            "under {shell} (delay {delay_ms} ms): unexpected shim exit {code}"
+            matches!(code, 3 | 143),
+            "under {shell} (delay {delay_ms} ms): expected clean stop (3 or 143), got {code} after {elapsed:?}"
         );
         assert!(
             !alive,
@@ -197,7 +201,9 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
 }
 
 /// `SIGTERM` arriving right after the shim starts must never kill the shim after it has
-/// spawned its command and leave the command running unsupervised (#612).
+/// spawned its command and leave the command running unsupervised (#612), and must stop the
+/// command cleanly well before the 28 s `SIGKILL` even if the first `SIGTERM` lands in the
+/// child's fork-to-exec window.
 #[test]
 fn a_stop_right_after_start_never_leaves_the_command_running() {
     let delays_ms = [0, 0, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
@@ -215,16 +221,22 @@ fn a_stop_right_after_start_never_leaves_the_command_running() {
             let (mut shim, command) = start_under(
                 shell,
                 "echo $$; trap 'exit 3' TERM; while :; do sleep 1 & wait; done",
-                &[("LAUNCHD_RUN_KILL_AFTER", "1")],
+                &[],
             );
+            let stopped_at = Instant::now();
             let status = stop(&mut shim, &command);
+            let elapsed = stopped_at.elapsed();
             let alive = signal("-0", &command);
             if alive {
                 signal("-KILL", &command);
             }
             assert!(
                 matches!(status.code(), Some(3 | 143)),
-                "under {shell}: shim exited with {status:?} (command alive={alive})"
+                "under {shell}: shim exited with {status:?} after {elapsed:?} (command alive={alive})"
+            );
+            assert!(
+                elapsed < Duration::from_secs(8),
+                "under {shell}: command took {elapsed:?} to stop"
             );
             assert!(!alive, "under {shell}: command {command} is still running");
             started += 1;

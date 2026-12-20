@@ -17,6 +17,13 @@
 # ExitTimeOut of 30, this shell sends the command SIGKILL itself.
 # LAUNCHD_RUN_KILL_AFTER changes the 28, in seconds, for the tests (xtask/tests/launchd_run.rs).
 #
+# Signal traps are installed before the command starts. A stop that arrives before the
+# command starts exits 128 + signal (143 TERM, 130 INT, 129 HUP) without starting it. If
+# the command is still running about a second after the first stop (before the deadline),
+# SIGTERM is re-sent once in case the initial signal was swallowed between fork and exec
+# while the child still held this shell's trap handler; musterd and SurrealDB ignore a
+# second SIGTERM once already shutting down.
+#
 # Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
 set -u
 
@@ -51,9 +58,16 @@ stop() {
   # kill comes between 27 and 29 s after the stop.
   (
     deadline=$(($(date +%s) + kill_after))
+    resent=
     while [ "$(date +%s)" -lt "$deadline" ]; do
       sleep 1
       kill -0 "$child" 2>/dev/null || exit 0
+      # A SIGTERM sent right after fork can be swallowed by the child before exec while
+      # it still holds this shell's trap handler: re-send once while time remains.
+      if [ -z "$resent" ] && [ "$(date +%s)" -lt "$deadline" ]; then
+        resent=1
+        kill -TERM "$child" 2>/dev/null
+      fi
     done
     echo "launchd-run: $name is still running ${kill_after}s after the stop: SIGKILL" >&2
     kill -KILL "$child"
