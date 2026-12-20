@@ -241,6 +241,10 @@ pub fn summary(notice: &Notice) -> String {
         NoticeKind::Blocked => "blocked".to_owned(),
         NoticeKind::Closed => "closed".to_owned(),
         NoticeKind::Claimed => "claimed".to_owned(),
+        NoticeKind::Step => "the procedure advanced".to_owned(),
+        NoticeKind::Decision => "a decision is waiting".to_owned(),
+        NoticeKind::Answered => "the decision was answered".to_owned(),
+        NoticeKind::SentBack => "the run was sent back".to_owned(),
         NoticeKind::Health => "health".to_owned(),
     };
     match &notice.task {

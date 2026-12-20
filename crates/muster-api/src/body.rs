@@ -18,6 +18,13 @@ use crate::view::RepoView;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTaskBody {
+    /// Procedure to start atomically with creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure: Option<String>,
+    /// Initial evidence for the procedure.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schema(value_type = std::collections::BTreeMap<String, crate::FieldValue>)]
+    pub evidence: muster_core::Evidence,
     /// The project's key.
     #[schema(schema_with = schema::project_key)]
     pub project: ProjectKey,

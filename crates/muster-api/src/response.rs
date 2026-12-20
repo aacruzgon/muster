@@ -442,7 +442,7 @@ pub struct ImportReport {
 /// a newer Muster reads here with the fields this version doesn't know ignored, and a
 /// value of a set that grew kept as [`Growing::Unknown`], which an import can't
 /// store and must refuse.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "record")]
 pub enum ExportLine {
     /// A project.
@@ -453,6 +453,31 @@ pub enum ExportLine {
     Link(LinkView),
     /// A note.
     Note(NoteView),
+    /// A versioned procedure definition, opt-in for older clients.
+    Procedure(Box<crate::ProcedureView>),
+    /// A record added by a newer server, retained for export.
+    #[serde(untagged, skip_deserializing)]
+    Unknown(serde_json::Map<String, serde_json::Value>),
+}
+
+impl<'de> Deserialize<'de> for ExportLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let tag = fields
+            .get("record")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| D::Error::custom("expected an export record name"))?;
+        match tag {
+            "project" => serde_json::from_value(fields.into()).map(Self::Project),
+            "task" => serde_json::from_value(fields.into()).map(Self::Task),
+            "link" => serde_json::from_value(fields.into()).map(Self::Link),
+            "note" => serde_json::from_value(fields.into()).map(Self::Note),
+            "procedure" => serde_json::from_value(fields.into()).map(Self::Procedure),
+            _ => return Ok(Self::Unknown(fields)),
+        }
+        .map_err(D::Error::custom)
+    }
 }
 
 /// `GET /v1/status`.

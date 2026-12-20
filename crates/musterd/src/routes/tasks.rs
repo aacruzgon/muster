@@ -621,6 +621,12 @@ pub(super) async fn create<S: Store + 'static>(
     _: Seen,
     Write { ctx, body }: Write<CreateTaskBody>,
 ) -> ApiResult<Response> {
+    if body.procedure.is_some() || !body.evidence.is_empty() {
+        return Err(ApiError::new(
+            muster_core::ExitCode::Unreachable,
+            "procedure operations await muster-288",
+        ));
+    }
     let new = NewTask {
         project: body.project,
         title: body.title,

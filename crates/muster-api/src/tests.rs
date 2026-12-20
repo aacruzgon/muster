@@ -712,6 +712,23 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         }],
     };
     vec![
+        (
+            "ProcedureView",
+            json!({"project":"uwb","name":"pr","version":1,"definition":{"name":"pr","description":"","step":[]},"defined_by":"mac:orch","defined_at":t0()}),
+            reread::<ProcedureView>,
+        ),
+        (
+            "ProcedureList",
+            json!({"procedures":[]}),
+            reread::<ProcedureList>,
+        ),
+        (
+            "DecisionView",
+            json!({"n":1,"question":"why?","options":[],"to":"person","by":"mac:orch","at":t0()}),
+            reread::<DecisionView>,
+        ),
+        ("GateView", json!({"allowed":true}), reread::<GateView>),
+        ("RunList", json!({"runs":[]}), reread::<RunList>),
         ("TaskView", v(&held), reread::<TaskView>),
         ("TaskView", v(&closed), reread::<TaskView>),
         ("TaskView", v(&blocked), reread::<TaskView>),
@@ -995,6 +1012,36 @@ fn every_request_body() -> Vec<(&'static str, Value, Reader)> {
             "CreateTaskBody",
             json!({"project": "uwb", "title": "Fix it"}),
             reread::<CreateTaskBody>,
+        ),
+        (
+            "ProcedureBody",
+            json!({"name":"pr","step":[]}),
+            reread::<ProcedureBody>,
+        ),
+        (
+            "StartProcedureBody",
+            json!({"name":"pr"}),
+            reread::<StartProcedureBody>,
+        ),
+        (
+            "DetachProcedureBody",
+            json!({"reason":"test"}),
+            reread::<DetachProcedureBody>,
+        ),
+        (
+            "ReportStepBody",
+            json!({"outcome":"retry"}),
+            reread::<ReportStepBody>,
+        ),
+        (
+            "RaiseDecisionBody",
+            json!({"question":"why?"}),
+            reread::<RaiseDecisionBody>,
+        ),
+        (
+            "AnswerDecisionBody",
+            json!({"answer":"ok"}),
+            reread::<AnswerDecisionBody>,
         ),
         ("EditTaskBody", json!({}), reread::<EditTaskBody>),
         ("ClaimBody", json!({}), reread::<ClaimBody>),
@@ -1601,7 +1648,7 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
 /// The places in `/v1` responses of the growing sets, after checking that
 /// `docs/versioning.md` still lists exactly these sets, each as worded here.
 fn growing_places() -> BTreeSet<&'static str> {
-    let declared: [(&str, &[&str]); 11] = [
+    let declared: [(&str, &[&str]); 13] = [
         (
             "a task's status, kind and outcome",
             &[
@@ -1644,8 +1691,28 @@ fn growing_places() -> BTreeSet<&'static str> {
         ),
         ("a doctor check", &["DoctorCheck"]),
         (
-            "and an agent's kind (in `GET /v1/agents`)",
+            "an agent's kind (in `GET /v1/agents`)",
             &["AgentView/properties/kind"],
+        ),
+        (
+            "procedure step kinds, reporters, evidence types, run endings and report outcomes",
+            &[
+                "StepView/properties/kind",
+                "StepView/properties/by",
+                "StepView/properties/evidence/additionalProperties",
+                "StartView/properties/evidence/additionalProperties",
+                "RunView/properties/ended",
+            ],
+        ),
+        (
+            "and an export line's `record`",
+            &[
+                "ExportLine/oneOf/0/allOf/1/properties/record",
+                "ExportLine/oneOf/1/allOf/1/properties/record",
+                "ExportLine/oneOf/2/allOf/1/properties/record",
+                "ExportLine/oneOf/3/allOf/1/properties/record",
+                "ExportLine/oneOf/4/allOf/1/properties/record",
+            ],
         ),
     ];
     let listed = include_str!("../../../docs/versioning.md")
@@ -1696,10 +1763,6 @@ fn closed_response_enums_are_pinned_and_growing_sets_match_versioning() {
             &["fresh", "take_over_expired"],
         ),
         ("ClaimResponse/properties/repeat", &["new", "already_yours"]),
-        ("ExportLine/oneOf/0/allOf/1/properties/record", &["project"]),
-        ("ExportLine/oneOf/1/allOf/1/properties/record", &["task"]),
-        ("ExportLine/oneOf/2/allOf/1/properties/record", &["link"]),
-        ("ExportLine/oneOf/3/allOf/1/properties/record", &["note"]),
         ("LastClaimView/properties/ended", &["expired", "released"]),
         ("RenewResponse/properties/mode", &["extended", "revived"]),
         ("RepoView/oneOf/0/properties/by", &["remote"]),
@@ -1931,4 +1994,20 @@ fn an_agent_view_tells_an_older_answer_from_an_agent_that_watches_nothing() {
     let sent = serde_json::to_value(&watching).unwrap();
     assert_eq!(sent["watching"], json!(["app", "ops", "web"]));
     assert_eq!(sent["watching_every_project"], json!(true));
+}
+
+#[test]
+fn future_export_records_round_trip_but_malformed_known_records_fail() {
+    let line = json!({"record":"future","new":{"fields":["stay"]}});
+    assert_eq!(
+        v(&serde_json::from_value::<ExportLine>(line.clone()).unwrap()),
+        line
+    );
+    for malformed in [
+        json!({"record":"task","id":"uwb-1"}),
+        json!({"record":5}),
+        json!({}),
+    ] {
+        assert!(serde_json::from_value::<ExportLine>(malformed).is_err());
+    }
 }

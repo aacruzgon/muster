@@ -83,26 +83,11 @@ pub(crate) const NOTE_KINDS: [NoteKind; 4] = [
     NoteKind::Report,
 ];
 /// Every notice kind.
-pub(crate) const NOTICE_KINDS: [NoticeKind; 9] = NoticeKind::ALL;
+pub(crate) const NOTICE_KINDS: [NoticeKind; 13] = NoticeKind::ALL;
 /// The notice kinds a subscription may name.
-pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 6] = NoticeKind::SUBSCRIBER;
+pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 8] = NoticeKind::SUBSCRIBER;
 /// Every event verb.
-pub(crate) const EVENT_VERBS: [EventVerb; 14] = [
-    EventVerb::Created,
-    EventVerb::Edited,
-    EventVerb::Claimed,
-    EventVerb::Revived,
-    EventVerb::Released,
-    EventVerb::Expired,
-    EventVerb::Closed,
-    EventVerb::Blocked,
-    EventVerb::Unblocked,
-    EventVerb::Reopened,
-    EventVerb::Deferred,
-    EventVerb::Linked,
-    EventVerb::Unlinked,
-    EventVerb::NoteAdded,
-];
+pub(crate) const EVENT_VERBS: [EventVerb; 24] = EventVerb::ALL;
 /// Everywhere a search can match, in the order `matched` lists them.
 pub(crate) const SEARCH_FIELDS: [SearchField; 3] =
     [SearchField::Title, SearchField::Body, SearchField::Notes];
@@ -423,4 +408,35 @@ param_schemas! {
     InboxWaitParam => inbox_wait;
     /// An instant's schema.
     TimestampParam => timestamp;
+}
+
+pub(crate) fn step_kind() -> Object {
+    use muster_core::StepKind::{Check, Decision, Record, Task, Work};
+    one_of(&[Work, Check, Task, Decision, Record], "The gate's kind")
+}
+
+pub(crate) fn reporter() -> Object {
+    use muster_core::StepBy::{Anyone, Holder, NotAuthor, Person, TaskHolder};
+    or_null(one_of(
+        &[Holder, Anyone, NotAuthor, TaskHolder, Person],
+        "Who may report this step",
+    ))
+}
+
+pub(crate) fn run_end() -> Object {
+    use muster_core::RunEnd::{Abandoned, Breached, Detached, Done};
+    or_null(one_of(
+        &[Done, Abandoned, Detached, Breached],
+        "How the run ended",
+    ))
+}
+
+pub(crate) fn evidence_rules() -> Object {
+    use muster_core::EvidenceKind::{Int, Sha, Task, Text};
+    ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .additional_properties(Some(utoipa::openapi::schema::AdditionalProperties::RefOr(
+            one_of(&[Int, Sha, Text, Task], "Type of the required field").into(),
+        )))
+        .build()
 }

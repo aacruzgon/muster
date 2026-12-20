@@ -150,6 +150,20 @@ paths:
       summary: '`muster export`'
       operationId: exportTasks
       parameters:
+      - name: project
+        in: query
+        description: Limit the result to this project.
+        required: false
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - name: procedures
+        in: query
+        description: Include procedure definition records.
+        required: false
+        schema:
+          type: boolean
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -428,6 +442,134 @@ paths:
                 $ref: '#/components/schemas/ProjectView'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/projects/{key}/procedures:
+    get:
+      summary: '`muster procedure list`'
+      operationId: listProcedures
+      parameters:
+      - name: key
+        in: path
+        description: The project.
+        required: true
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProcedureList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      summary: '`muster procedure define`'
+      operationId: defineProcedure
+      parameters:
+      - name: key
+        in: path
+        description: The project.
+        required: true
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProcedureBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProcedureView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/projects/{key}/procedures/{name}:
+    get:
+      summary: '`muster procedure show`'
+      operationId: getProcedure
+      parameters:
+      - name: key
+        in: path
+        description: The project.
+        required: true
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - name: name
+        in: path
+        description: Procedure name.
+        required: true
+        schema:
+          type: string
+          description: Procedure name.
+      - name: version
+        in: query
+        description: Version, latest when absent.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 1
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProcedureView'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/projects/{key}/repos:
     post:
       summary: '`muster project map`'
@@ -604,6 +746,54 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/runs:
+    get:
+      summary: '`muster procedure list --runs`'
+      operationId: listRuns
+      parameters:
+      - name: project
+        in: query
+        description: Limit the result to this project.
+        required: false
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - name: procedure
+        in: query
+        description: Procedure name.
+        required: false
+        schema:
+          type: string
+      - name: step
+        in: query
+        description: Current step.
+        required: false
+        schema:
+          type: string
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunList'
         default:
           $ref: '#/components/responses/Problem'
   /v1/search:
@@ -1195,6 +1385,99 @@ paths:
                 $ref: '#/components/schemas/TaskView'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/tasks/{id}/decisions:
+    post:
+      summary: '`muster decision raise`'
+      operationId: raiseDecision
+      parameters:
+      - name: id
+        in: path
+        description: The task.
+        required: true
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RaiseDecisionBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/tasks/{id}/decisions/{n}:
+    post:
+      summary: '`muster decision answer`'
+      operationId: answerDecision
+      parameters:
+      - name: id
+        in: path
+        description: The task.
+        required: true
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - name: n
+        in: path
+        description: Decision number.
+        required: true
+        schema:
+          type: integer
+          format: int32
+          description: Number within the task, never reused.
+          minimum: 0
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnswerDecisionBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionView'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/tasks/{id}/defer:
     post:
       summary: '`muster defer`'
@@ -1415,6 +1698,182 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NoteView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/tasks/{id}/procedure:
+    post:
+      summary: '`muster procedure start`'
+      operationId: startProcedure
+      parameters:
+      - name: id
+        in: path
+        description: The task.
+        required: true
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartProcedureBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/tasks/{id}/procedure/detach:
+    post:
+      summary: '`muster procedure detach`'
+      operationId: detachProcedure
+      parameters:
+      - name: id
+        in: path
+        description: The task.
+        required: true
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DetachProcedureBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/tasks/{id}/procedure/gate/{step}:
+    get:
+      summary: '`muster procedure gate`'
+      operationId: checkGate
+      parameters:
+      - name: id
+        in: path
+        description: The task.
+        required: true
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - name: step
+        in: path
+        description: Step name.
+        required: true
+        schema:
+          type: string
+          description: Current step.
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GateView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/tasks/{id}/procedure/steps/{step}:
+    post:
+      summary: '`muster step`'
+      operationId: reportStep
+      parameters:
+      - name: id
+        in: path
+        description: The task.
+        required: true
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+      - name: step
+        in: path
+        description: Step name.
+        required: true
+        schema:
+          type: string
+          description: Current step.
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportStepBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskView'
         default:
           $ref: '#/components/responses/Problem'
   /v1/tasks/{id}/release:
@@ -1726,6 +2185,19 @@ components:
         watching_every_project:
           type: boolean
           description: Whether one of the agent's live subscriptions that name any notice kind but health is for every project; sent, and absent, as watching is
+    AnswerDecisionBody:
+      type: object
+      description: Answer a question.
+      required:
+      - answer
+      properties:
+        answer:
+          type: string
+          description: The answer.
+        send_back:
+          type: boolean
+          description: Fail the current decision step.
+      additionalProperties: false
     BlockBody:
       type: object
       description: '`POST /v1/tasks/{id}/block`.'
@@ -1945,6 +2417,13 @@ components:
         body:
           type: string
           description: The brief.
+        evidence:
+          type: object
+          description: Initial evidence for the procedure.
+          additionalProperties:
+            $ref: '#/components/schemas/FieldValue'
+          propertyNames:
+            type: string
         files:
           type: array
           items:
@@ -1976,6 +2455,11 @@ components:
           description: Priority, 0 (urgent) to 4
           maximum: 4
           minimum: 0
+        procedure:
+          type:
+          - string
+          - 'null'
+          description: Procedure to start atomically with creation.
         project:
           type: string
           description: A project key, such as uwb
@@ -1986,6 +2470,57 @@ components:
           maxLength: 200
           minLength: 1
       additionalProperties: false
+    DecisionView:
+      type: object
+      description: A question on a task.
+      required:
+      - n
+      - question
+      - options
+      - to
+      - by
+      - at
+      properties:
+        answer:
+          type:
+          - string
+          - 'null'
+          description: The answer.
+        answered_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        answered_by:
+          type:
+          - string
+          - 'null'
+          description: Who answered.
+        at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        n:
+          type: integer
+          format: int32
+          description: Number within the task, never reused.
+          minimum: 0
+        options:
+          type: array
+          items:
+            type: string
+          description: Choices suggested by the asker.
+        question:
+          type: string
+          description: The question.
+        to:
+          type: string
+          description: Who must answer.
     DeferBody:
       type: object
       description: '`POST /v1/tasks/{id}/defer`.'
@@ -1996,6 +2531,49 @@ components:
           - 'null'
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
+      additionalProperties: false
+    DefinitionView:
+      type: object
+      description: The immutable contents of a procedure version.
+      required:
+      - name
+      - step
+      properties:
+        description:
+          type: string
+          description: What this procedure does.
+        head:
+          type:
+          - string
+          - 'null'
+          description: Evidence key holding the head.
+        name:
+          type: string
+          description: Procedure name.
+        on_new_head:
+          type:
+          - string
+          - 'null'
+          description: Earliest gate to reset on a new head.
+        start:
+          oneOf:
+          - $ref: '#/components/schemas/StartView'
+            description: Required initial evidence.
+          - type: 'null'
+        step:
+          type: array
+          items:
+            $ref: '#/components/schemas/StepView'
+          description: The steps, entry step first.
+    DetachProcedureBody:
+      type: object
+      description: Detach a live run.
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          description: Why this run is being detached.
       additionalProperties: false
     DoctorCheck:
       type: string
@@ -2114,6 +2692,35 @@ components:
           - string
           - 'null'
           description: The cursor to continue from, when there may be more.
+    EvidenceView:
+      type: object
+      description: One accepted report.
+      required:
+      - fields
+      - by
+      - at
+      - round
+      properties:
+        at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        fields:
+          type: object
+          description: The reported fields.
+          additionalProperties:
+            $ref: '#/components/schemas/FieldValue'
+          propertyNames:
+            type: string
+        round:
+          type: integer
+          format: int32
+          description: The round in which it was accepted.
+          minimum: 0
     ExportLine:
       oneOf:
       - allOf:
@@ -2164,12 +2771,46 @@ components:
               enum:
               - note
         description: A note.
+      - allOf:
+        - $ref: '#/components/schemas/ProcedureView'
+          description: A versioned procedure definition, opt-in for older clients.
+        - type: object
+          required:
+          - record
+          properties:
+            record:
+              type: string
+              enum:
+              - procedure
+        description: A versioned procedure definition, opt-in for older clients.
       description: |-
         One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
         with a `record` field naming which. The view is open, as every view is, so a line from
         a newer Muster reads here with the fields this version doesn't know ignored, and a
         value of a set that grew kept as [`Growing::Unknown`], which an import can't
         store and must refuse.
+    FieldValue:
+      oneOf:
+      - type: integer
+        format: int64
+        description: Signed integer.
+      - type: string
+        description: Text, task id or head, as required by the definition.
+      description: A reported evidence field.
+    GateView:
+      type: object
+      description: Read-only verdict for a gate.
+      required:
+      - allowed
+      properties:
+        allowed:
+          type: boolean
+          description: Whether the earlier gates have passed and this gate is current.
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Reason the gate is unavailable.
     GpuBody:
       type: object
       description: One GPU in a reading, as `nvidia-smi` gives it.
@@ -2367,6 +3008,16 @@ components:
           - linked
           - unlinked
           - note_added
+          - procedure_started
+          - step_reported
+          - step_passed
+          - step_failed
+          - step_reset
+          - step_breached
+          - procedure_detached
+          - procedure_ended
+          - decision_raised
+          - decision_answered
     ImportFormat:
       type: string
       description: The formats `POST /v1/import` reads.
@@ -2890,6 +3541,10 @@ components:
           - closed
           - claimed
           - health
+          - step
+          - decision
+          - answered
+          - sent_back
         number:
           type: integer
           description: A notice's number, from counter:notices; as a read position, 0 is nothing read
@@ -2937,6 +3592,85 @@ components:
         type:
           type: string
           description: A URI naming the problem type, such as `https://muster.local/errors/already-claimed`.
+    ProcedureBody:
+      type: object
+      description: The immutable contents of a procedure version.
+      required:
+      - name
+      - step
+      properties:
+        description:
+          type: string
+          description: What this procedure does.
+        head:
+          type:
+          - string
+          - 'null'
+          description: Evidence key holding the head.
+        name:
+          type: string
+          description: Procedure name.
+        on_new_head:
+          type:
+          - string
+          - 'null'
+          description: Earliest gate to reset on a new head.
+        start:
+          oneOf:
+          - $ref: '#/components/schemas/StartBody'
+            description: Required initial evidence.
+          - type: 'null'
+        step:
+          type: array
+          items:
+            $ref: '#/components/schemas/StepBody'
+          description: The steps, entry step first.
+      additionalProperties: false
+    ProcedureList:
+      type: object
+      description: Procedures in one project.
+      required:
+      - procedures
+      properties:
+        procedures:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProcedureView'
+          description: Procedure definitions.
+    ProcedureView:
+      type: object
+      description: One version of a project procedure.
+      required:
+      - project
+      - name
+      - version
+      - definition
+      - defined_by
+      - defined_at
+      properties:
+        defined_at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        defined_by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        definition:
+          $ref: '#/components/schemas/DefinitionView'
+          description: Immutable definition.
+        name:
+          type: string
+          description: Procedure name.
+        project:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+        version:
+          type: integer
+          format: int32
+          description: Version pinned by a run.
+          minimum: 0
     ProjectList:
       type: object
       description: '`GET /v1/projects`.'
@@ -3017,6 +3751,24 @@ components:
         target:
           type: string
           description: 'A push target: rex or webhook:<name>; a set of adapters that grows in /v1'
+    RaiseDecisionBody:
+      type: object
+      description: Raise a question on a task.
+      required:
+      - question
+      properties:
+        options:
+          type: array
+          items:
+            type: string
+          description: Possible answers.
+        question:
+          type: string
+          description: The question.
+        to:
+          type: string
+          description: Addressee, defaulting to person.
+      additionalProperties: false
     ReleaseBody:
       type: object
       description: '`POST /v1/tasks/{id}/release`.'
@@ -3119,6 +3871,192 @@ components:
             type: string
             description: The absolute path.
       description: 'How a repository maps to a project: by its `origin` remote, or by a checkout''s path on one machine. `by` says which; the other fields follow it.'
+    ReportOutcome:
+      type: string
+      description: The action requested on a step.
+      enum:
+      - pass
+      - fail
+      - head
+      - retry
+    ReportStepBody:
+      type: object
+      description: Report evidence or re-enter a step.
+      required:
+      - outcome
+      properties:
+        evidence:
+          type: object
+          description: Reported fields, including the head.
+          additionalProperties:
+            $ref: '#/components/schemas/FieldValue'
+          propertyNames:
+            type: string
+        force:
+          type: boolean
+          description: Force a work pass or return to a seen head.
+        outcome:
+          $ref: '#/components/schemas/ReportOutcome'
+          description: Requested action.
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Reason for a failure.
+        report:
+          type:
+          - string
+          - 'null'
+          description: Work report.
+        token:
+          type:
+          - string
+          - 'null'
+          description: 'A claim token: 64 lowercase hex digits'
+          pattern: ^[0-9a-f]{64}$
+      additionalProperties: false
+    RunList:
+      type: object
+      description: Live runs matching the filters.
+      required:
+      - runs
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: '#/components/schemas/RunSummary'
+          description: The runs.
+    RunSummary:
+      type: object
+      description: A live run on the board.
+      required:
+      - task
+      - name
+      - step
+      - round
+      - since
+      properties:
+        name:
+          type: string
+          description: Procedure name.
+        round:
+          type: integer
+          format: int32
+          description: Current round.
+          minimum: 0
+        since:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        step:
+          type: string
+          description: Current step.
+        task:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    RunView:
+      type: object
+      description: One pinned run.
+      required:
+      - name
+      - version
+      - step
+      - since
+      - round
+      - rounds
+      - heads
+      - start
+      - evidence
+      - authors
+      - breaches
+      properties:
+        authors:
+          type: array
+          items:
+            type: string
+          description: The authors of the work.
+        awaits:
+          type:
+          - string
+          - 'null'
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        breaches:
+          type: integer
+          format: int32
+          description: How many breaches were recorded.
+          minimum: 0
+        ended:
+          type:
+          - string
+          - 'null'
+          description: How the run ended
+          enum:
+          - done
+          - abandoned
+          - detached
+          - breached
+          - null
+        evidence:
+          type: object
+          description: The latest gate evidence by step.
+          additionalProperties:
+            $ref: '#/components/schemas/EvidenceView'
+          propertyNames:
+            type: string
+        head:
+          type:
+          - string
+          - 'null'
+          description: Current head.
+        heads:
+          type: array
+          items:
+            type: string
+          description: Every distinct head accepted so far.
+          uniqueItems: true
+        name:
+          type: string
+          description: Procedure name.
+        report:
+          type:
+          - string
+          - 'null'
+          description: Report of the last work pass.
+        round:
+          type: integer
+          format: int32
+          description: Current step's round.
+          minimum: 0
+        rounds:
+          type: object
+          description: Rounds entered by step, including the current round.
+          additionalProperties:
+            type: integer
+            format: int32
+            minimum: 0
+          propertyNames:
+            type: string
+        since:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        start:
+          type: object
+          description: Evidence accepted when starting.
+          additionalProperties:
+            $ref: '#/components/schemas/FieldValue'
+          propertyNames:
+            type: string
+        step:
+          type: string
+          description: Current step.
+        version:
+          type: integer
+          format: int32
+          description: Pinned definition version.
+          minimum: 0
     SearchHitView:
       type: object
       description: |-
@@ -3192,6 +4130,240 @@ components:
         surrealdb_version:
           type: string
           description: SurrealDB's version.
+    ServesView:
+      type: object
+      description: A spawned task’s parent and round.
+      required:
+      - task
+      - step
+      - round
+      properties:
+        round:
+          type: integer
+          format: int32
+          description: The spawning round.
+          minimum: 0
+        step:
+          type: string
+          description: The spawning step.
+        task:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    SpawnBody:
+      type: object
+      description: Template for a spawned task.
+      required:
+      - title
+      - body
+      properties:
+        body:
+          type: string
+          description: Inline body template.
+        exclude:
+          type:
+          - string
+          - 'null'
+          description: Optional claim exclusion.
+        labels:
+          type: array
+          items:
+            type: string
+          description: Labels on the spawned task.
+          uniqueItems: true
+        title:
+          type: string
+          description: Title template.
+      additionalProperties: false
+    SpawnView:
+      type: object
+      description: Template for a spawned task.
+      required:
+      - title
+      - body
+      properties:
+        body:
+          type: string
+          description: Inline body template.
+        exclude:
+          type:
+          - string
+          - 'null'
+          description: Optional claim exclusion.
+        labels:
+          type: array
+          items:
+            type: string
+          description: Labels on the spawned task.
+          uniqueItems: true
+        title:
+          type: string
+          description: Title template.
+    StartBody:
+      type: object
+      description: Evidence required when starting the procedure.
+      properties:
+        evidence:
+          type: object
+          additionalProperties:
+            type: string
+            description: Type of the required field
+            enum:
+            - int
+            - sha
+            - text
+            - task
+      additionalProperties: false
+    StartProcedureBody:
+      type: object
+      description: Start a pinned procedure run.
+      required:
+      - name
+      properties:
+        evidence:
+          type: object
+          description: Initial evidence.
+          additionalProperties:
+            $ref: '#/components/schemas/FieldValue'
+          propertyNames:
+            type: string
+        name:
+          type: string
+          description: Procedure name.
+      additionalProperties: false
+    StartView:
+      type: object
+      description: Evidence required when starting the procedure.
+      properties:
+        evidence:
+          type: object
+          additionalProperties:
+            type: string
+            description: Type of the required field
+            enum:
+            - int
+            - sha
+            - text
+            - task
+    StepBody:
+      type: object
+      description: One gate in the procedure.
+      required:
+      - name
+      - kind
+      properties:
+        breach:
+          type: boolean
+          description: Record an out-of-order report as a breach.
+        by:
+          type:
+          - string
+          - 'null'
+          description: Who may report this step
+          enum:
+          - holder
+          - anyone
+          - not_author
+          - task_holder
+          - person
+          - null
+        evidence:
+          type: object
+          additionalProperties:
+            type: string
+            description: Type of the required field
+            enum:
+            - int
+            - sha
+            - text
+            - task
+        kind:
+          type: string
+          description: The gate's kind
+          enum:
+          - work
+          - check
+          - task
+          - decision
+          - record
+        name:
+          type: string
+          description: Step name.
+        next:
+          type:
+          - string
+          - 'null'
+          description: Step after a pass.
+        on_fail:
+          type:
+          - string
+          - 'null'
+          description: Step after a failure.
+        task:
+          oneOf:
+          - $ref: '#/components/schemas/SpawnBody'
+            description: Task to create on entry.
+          - type: 'null'
+      additionalProperties: false
+    StepView:
+      type: object
+      description: One gate in the procedure.
+      required:
+      - name
+      - kind
+      properties:
+        breach:
+          type: boolean
+          description: Record an out-of-order report as a breach.
+        by:
+          type:
+          - string
+          - 'null'
+          description: Who may report this step
+          enum:
+          - holder
+          - anyone
+          - not_author
+          - task_holder
+          - person
+          - null
+        evidence:
+          type: object
+          additionalProperties:
+            type: string
+            description: Type of the required field
+            enum:
+            - int
+            - sha
+            - text
+            - task
+        kind:
+          type: string
+          description: The gate's kind
+          enum:
+          - work
+          - check
+          - task
+          - decision
+          - record
+        name:
+          type: string
+          description: Step name.
+        next:
+          type:
+          - string
+          - 'null'
+          description: Step after a pass.
+        on_fail:
+          type:
+          - string
+          - 'null'
+          description: Step after a failure.
+        task:
+          oneOf:
+          - $ref: '#/components/schemas/SpawnView'
+            description: Task to create on entry.
+          - type: 'null'
     StreamItem:
       type: object
       description: |-
@@ -3235,6 +4407,8 @@ components:
             - expired
             - claimed
             - health
+            - step
+            - decision
           description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
@@ -3287,6 +4461,8 @@ components:
             - expired
             - claimed
             - health
+            - step
+            - decision
           description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
@@ -3402,6 +4578,11 @@ components:
           type: string
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
+        decisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionView'
+          description: Questions raised on the task.
         defer_until:
           type: string
           format: date-time
@@ -3448,6 +4629,11 @@ components:
           description: Priority, 0 (urgent) to 4
           maximum: 4
           minimum: 0
+        procedure:
+          oneOf:
+          - $ref: '#/components/schemas/RunView'
+            description: The pinned procedure run.
+          - type: 'null'
         report:
           type:
           - string
@@ -3461,6 +4647,11 @@ components:
         schema:
           $ref: '#/components/schemas/TaskShape'
           description: '`muster.task/1`.'
+        serves:
+          oneOf:
+          - $ref: '#/components/schemas/ServesView'
+            description: The round served by a spawned task.
+          - type: 'null'
         status:
           type: string
           description: A task's status

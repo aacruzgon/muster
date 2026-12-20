@@ -28,6 +28,8 @@ pub(super) fn execute(
     let priority = Priority::try_from(args.priority).map_err(CommandError::Priority)?;
     let body = host.text(args.body.as_deref())?.unwrap_or_default();
     let body = CreateTaskBody {
+        procedure: None,
+        evidence: Default::default(),
         project: shared::project(ctx, host)?,
         title,
         body,
