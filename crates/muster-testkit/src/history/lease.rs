@@ -1,5 +1,5 @@
 //! Sequential specification for an isolated task, with a fixed duplicates edge (or none).
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::history::{Completion, History, Model};
 use jiff::{SignedDuration, Timestamp};
@@ -157,6 +157,11 @@ impl LeaseLife {
                 }
             }
         }
+        // A token can name only one generation. In epoch order, keep its first
+        // binding. An observation reusing it in a later generation then mismatches,
+        // even if that generation began with a claim whose reply was lost.
+        let mut issued = HashSet::new();
+        tokens.retain(|_, token| issued.insert(token.clone()));
         let contested_passes = history
             .operations()
             .iter()
@@ -333,14 +338,6 @@ impl Model for LeaseLife {
             }
             return self.step(s, c, &Answer::Kept);
         }
-        if let Answer::Granted(owner, _, _, Repeat::New) = a
-            && self
-                .tokens
-                .range(..owner.epoch)
-                .any(|(_, t)| Some(t) == owner.token.as_ref())
-        {
-            return None;
-        }
         let mut after = s.clone();
         let expected = self.apply(&mut after, c).unwrap_or_else(|refusal| refusal);
         (expected == *a).then_some(after)
@@ -449,6 +446,36 @@ mod tests {
         state.last = None;
         log.invoke(Client(0), call(62, Op::Read))
             .returned(Answer::State(Box::new(state)));
+        let h = log.history();
+        assert!(check(&LeaseLife::observed(&h, false), &h).is_err());
+    }
+
+    #[test]
+    fn a_lost_takeover_cannot_reuse_the_previous_holders_token() {
+        let log = Recorder::new();
+        let mut owner = Owner {
+            agent: "mac:first".parse().unwrap(),
+            epoch: ClaimEpoch::NEVER.next().unwrap(),
+            token: Some(ClaimToken::from_hex("1".repeat(64)).unwrap()),
+        };
+        log.invoke(Client(0), call(0, Op::Claim(owner.agent.clone())))
+            .returned(Answer::Granted(
+                owner.clone(),
+                Timestamp::UNIX_EPOCH + LEASE,
+                ClaimMode::Fresh,
+                Repeat::New,
+            ));
+        owner.agent = "mac:second".parse().unwrap();
+        owner.epoch = owner.epoch.next().unwrap();
+        log.invoke(Client(1), call(60, Op::Claim(owner.agent.clone())))
+            .unknown();
+        log.invoke(Client(1), call(61, Op::Claim(owner.agent.clone())))
+            .returned(Answer::Granted(
+                owner,
+                call(121, Op::Read).now,
+                ClaimMode::Fresh,
+                Repeat::AlreadyYours,
+            ));
         let h = log.history();
         assert!(check(&LeaseLife::observed(&h, false), &h).is_err());
     }
