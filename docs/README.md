@@ -57,6 +57,8 @@ Nine checks run against SurrealDB 4.0.1, systemd and Tailscale before any code, 
 
 [The Rex pane graphics spike](spikes/ui-kitty-pane.md), for the UI's first option: a native Rust app drawing in a Rex pane with the kitty graphics protocol, measured against Rex's server at 60 Hz and 120 Hz (2026-11-26; its code was throwaway and lives outside the repository).
 
+[The Verus formal verification trial](spikes/verus-trial.md), porting Muster's lease rules into a standalone Verus crate with proptest equivalence against `muster-core` (2026-12-20; dropped the trial crate and kept the report, with the code preserved at commit `1fdb3470`).
+
 ## Reviews
 
 | Review | Covers |
