@@ -128,7 +128,13 @@ fn read_pidfile(path: &Path, wait: Duration) -> Option<String> {
     }
 }
 
-fn wait_for_exit(shim: &mut Child, pidfile: &Path, timeout: Duration) -> ExitStatus {
+fn wait_for_exit(
+    shim: &mut Child,
+    pidfile: &Path,
+    timeout: Duration,
+    shell: &str,
+    delay_ms: u64,
+) -> ExitStatus {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(status) = shim.try_wait().unwrap() {
@@ -138,20 +144,29 @@ fn wait_for_exit(shim: &mut Child, pidfile: &Path, timeout: Duration) -> ExitSta
     }
     shim.kill().unwrap();
     shim.wait().unwrap();
-    if let Some(pid) = read_pidfile(pidfile, Duration::ZERO) {
-        signal("-KILL", &pid);
+    let pid = read_pidfile(pidfile, Duration::ZERO);
+    if let Some(p) = pid.as_deref() {
+        signal("-KILL", p);
     }
     panic!(
-        "launchd-run is still running {} s after SIGTERM",
+        "under {shell} (delay {delay_ms} ms): launchd-run is still running {} s after SIGTERM (pidfile={pid:?})",
         timeout.as_secs()
     );
 }
 
 fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64) -> bool {
+    // Use dash as the child command when present (async-signal-safe trap handler; macOS
+    // /bin/sh is bash 3.2, which can occasionally SIGSEGV when SIGTERM hits mid-init).
+    // launchd-run itself is still tested under every `shell`.
+    let child_sh = if Path::new("/bin/dash").exists() {
+        "/bin/dash"
+    } else {
+        "/bin/sh"
+    };
     let mut shim = Command::new(shell)
         .arg(deploy("launchd/launchd-run"))
         .args([
-            "/bin/sh",
+            child_sh,
             "-c",
             r#"printf '%s\n' "$$" > "$1"; trap 'exit 3' TERM; while :; do sleep 1 & wait; done"#,
             "_",
@@ -168,7 +183,7 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
     }
     let stopped_at = Instant::now();
     let _ = signal("-TERM", &shim.id().to_string());
-    let status = wait_for_exit(&mut shim, pidfile, Duration::from_secs(8));
+    let status = wait_for_exit(&mut shim, pidfile, Duration::from_secs(8), shell, delay_ms);
     let elapsed = stopped_at.elapsed();
 
     if let Some(code) = status.code() {
@@ -264,8 +279,8 @@ fn a_late_stop_sends_only_one_term_while_the_command_shuts_down() {
                         "n=0; trap 'n=$((n+1)); [ \"$n\" -gt 1 ] && exit 9' TERM; echo $$; while [ \"$n\" -eq 0 ]; do sleep 1 & wait; done; sleep 3 & wait; exit 4",
                         &[],
                     );
-                    // Wait past the ~2 s early-stop window before stopping.
-                    sleep(Duration::from_millis(2500));
+                    // Wait past the ~2 s (whole-second 2..3 s) early-stop window before stopping.
+                    sleep(Duration::from_millis(3200));
                     let stopped_at = Instant::now();
                     let status = stop(&mut shim, &command);
                     let elapsed = stopped_at.elapsed();
