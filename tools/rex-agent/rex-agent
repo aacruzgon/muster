@@ -374,11 +374,43 @@ def agy_arg_refusal(aargs):
     return None
 
 
+def agy_arg_widening(aargs):
+    """Why an --agy-arg may not be passed, whether or not agy_models is set (#349): what widens
+    the worker beyond what write_agy_settings gives it, else None. `--settings` (agy reads the
+    last one) would swap the worker's file for the user's own, with their broad allow rules,
+    their trustedWorkspaces and none of the deny rules; an `--add-dir` naming the user's home, or
+    a folder holding it (`/`, `/Users`), trusts it as a workspace, which those rules never
+    inherit. A folder below the home, such as a second repository, is the orchestrator's call."""
+    args, i = list(aargs or []), 0
+    home = os.path.realpath(os.path.expanduser("~"))
+    while i < len(args):
+        x = args[i]
+        i += 1
+        name, has = agy_flag(x)
+        if name == "settings":
+            return "%s (agy would run on the user's own settings, with their broad rules, not " \
+                   "the worker's)" % x
+        if name != "add-dir":
+            continue
+        dirs = [x.partition("=")[2]] if has else []
+        while not has and i < len(args) and not args[i].startswith("-"):
+            dirs.append(args[i])  # --add-dir takes several values
+            i += 1
+        for d in dirs:
+            p = os.path.realpath(os.path.expanduser(d))
+            if home == p or home.startswith(p.rstrip(os.sep) + os.sep):
+                return "%s %s (it trusts the user's home, which a worker doesn't inherit)" % (x, d)
+    return None
+
+
 def agy_policy(model, aargs):
     """An agy worker's model under the config's agy_models: --model, else the first of the list,
     and a die() naming the allowed models for any other; --agy-arg may then carry only what is
     on the allow-list. With no list, the model an --agy-arg sets (agy takes the last), else
     --model (None: agy's own default)."""
+    bad = agy_arg_widening(aargs)
+    if bad:
+        die("--agy-arg may not carry %s" % bad)
     models = config()["agy_models"]
     if not models:
         return agy_arg_model(aargs) or model

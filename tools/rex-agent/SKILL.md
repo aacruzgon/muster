@@ -291,6 +291,12 @@ other and the orchestrator.
     `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
     <outside>`). Your other rules (`read_file(...)`, ...) and all your deny rules are kept.
     Needed a dropped rule in a worker? Add its subcommand form to your settings.
+    The same file is written at spawn, `resume` and `revive`, whatever `agy_models` says, and
+    no `--agy-arg` gets around it: a `--settings` is refused (agy reads the last one, so it
+    would put your own file, broad rules and all, in the worker's place), and so is an
+    `--add-dir` naming your home or a folder that holds it (`/`, `/Users`), which would trust it
+    as a workspace. A folder below your home, a second repository, is accepted, with or without
+    `agy_models`.
   - **Rules aren't the only way out in `--mode auto`:** with no rule matching, agy's own
     auto-run reviewer decides whether a command the worker runs with `BypassSandbox` may run
     outside the sandbox. In a live check (agy 1.5.30, 2026-12-13) it refused `muster run --
