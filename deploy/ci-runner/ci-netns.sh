@@ -29,15 +29,38 @@ set -euo pipefail
 
 state="$(mktemp -d)"
 mkfifo "$state/ready"
-inner="" slirp="" command_pid=""
+inner="" slirp="" command_pid="" stopping="" sent_stop="" started="" stop_status=143
 # unshare does not pass signals on to its child, so stop the child itself.
 # shellcheck disable=SC2317,SC2329 # called by the EXIT trap
 cleanup() {
   [[ -z "$slirp" ]] || kill "$slirp" 2>/dev/null || true
   [[ -z "$command_pid" ]] || kill "$command_pid" 2>/dev/null || true
+  [[ -z "$inner" ]] || kill "$inner" 2>/dev/null || true
   rm -rf "$state"
 }
 trap cleanup EXIT
+
+# systemd stops the unit with SIGTERM to this script. Pass it on to COMMAND and
+# keep the network up while COMMAND shuts down. Only the first stop is passed
+# on: runsvc.sh traps one TERM, and a second would kill it before the runner's
+# listener has shut down. Installed before anything starts so a stop during
+# startup still runs cleanup and never leaves COMMAND unsupervised.
+deliver_stop() {
+  [[ -z "$sent_stop" && -n "$started" && -n "$command_pid" ]] || return 0
+  sent_stop=1
+  kill -TERM "$command_pid" 2>/dev/null || true
+}
+# shellcheck disable=SC2317,SC2329 # called by the TERM/INT trap and on slirp exit
+stop_command() {
+  [[ -z "$stopping" ]] || return 0
+  stopping=1
+  stop_status="${1:-143}"
+  deliver_stop
+}
+trap 'stop_command 143' TERM
+trap 'stop_command 130' INT
+
+[[ -z "$stopping" ]] || exit "$stop_status"
 
 # The inner shell writes its PID (which exec keeps for COMMAND), then waits
 # until the network is up, or gives up once cleanup has removed the folder.
@@ -51,10 +74,13 @@ unshare --user --map-current-user --net --fork --kill-child=SIGTERM -- bash -c '
 inner=$!
 
 until [[ -s "$state/pid" ]]; do
+  [[ -z "$stopping" ]] || exit "$stop_status"
   kill -0 "$inner" 2>/dev/null || { echo "ci-netns: the namespace did not start" >&2; exit 1; }
   sleep 0.05
 done
 command_pid="$(<"$state/pid")"
+
+[[ -z "$stopping" ]] || exit "$stop_status"
 
 # Its messages go to stderr, so that stdout is COMMAND's alone.
 slirp4netns --configure --mtu=65520 --disable-host-loopback \
@@ -62,22 +88,14 @@ slirp4netns --configure --mtu=65520 --disable-host-loopback \
   "$command_pid" tap0 3>"$state/ready" >&2 &
 slirp=$!
 if ! read -r -n1 _ < "$state/ready"; then
+  [[ -z "$stopping" ]] || exit "$stop_status"
   echo "ci-netns: slirp4netns did not start" >&2
   exit 1
 fi
+[[ -z "$stopping" ]] || exit "$stop_status"
 touch "$state/up"
-
-# systemd stops the unit with SIGTERM to this script. Pass it on to COMMAND and
-# keep the network up while COMMAND shuts down. Only the first stop is passed
-# on: runsvc.sh traps one TERM, and a second would kill it before the runner's
-# listener has shut down.
-stopping=""
-stop_command() {
-  [[ -z "$stopping" ]] || return 0
-  stopping=1
-  kill -TERM "$command_pid" 2>/dev/null || true
-}
-trap stop_command TERM INT
+started=1
+[[ -z "$stopping" ]] || deliver_stop
 
 # Waits until one of the given processes has exited, and leaves its PID in
 # done_pid and its status in status. A signal interrupts wait, which then
