@@ -87,13 +87,18 @@ fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+fn available_shells() -> impl Iterator<Item = &'static str> {
+    ["/bin/sh", "/bin/dash", "/bin/bash"]
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+}
+
 /// A command that exits the moment it gets `SIGTERM` can be gone, reaped by the shell, before
 /// the interrupted `wait` returns; the shim still passes on its status, not the 143 of the
 /// interrupted `wait`. Under every `sh` at hand: macOS's is bash, the PC's (and CI's) dash.
 #[test]
 fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh() {
-    let shells = ["/bin/sh", "/bin/dash", "/bin/bash"];
-    for shell in shells.into_iter().filter(|shell| Path::new(shell).exists()) {
+    for shell in available_shells() {
         for _ in 0..3 {
             // `wait`, unlike a foreground `sleep`, lets the trap run at once.
             let (mut shim, command) = start_under(
@@ -104,6 +109,130 @@ fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh(
             let status = stop(&mut shim, &command);
             assert_eq!(status.code(), Some(3), "under {shell}");
         }
+    }
+}
+
+fn read_pidfile(path: &Path, wait: Duration) -> Option<String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && text.ends_with('\n')
+            && !text.trim().is_empty()
+        {
+            return Some(text.trim().to_owned());
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_exit(shim: &mut Child, pidfile: &Path) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(status) = shim.try_wait().unwrap() {
+            return status;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    shim.kill().unwrap();
+    shim.wait().unwrap();
+    if let Some(pid) = read_pidfile(pidfile, Duration::ZERO) {
+        signal("-KILL", &pid);
+    }
+    panic!("launchd-run is still running 15 s after SIGTERM");
+}
+
+fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64) -> bool {
+    let mut shim = Command::new(shell)
+        .arg(deploy("launchd/launchd-run"))
+        .args([
+            "/bin/sh",
+            "-c",
+            r#"printf '%s\n' "$$" > "$1"; trap 'exit 3' TERM; while :; do sleep 1 & wait; done"#,
+            "_",
+        ])
+        .arg(pidfile)
+        // Short watchdog deadline: if SIGTERM hits the child between the shim's fork and
+        // exec while the child still holds the shim's trap handler, that first TERM can be
+        // dropped before exec, and the shim's watchdog still kills the child at the deadline.
+        .env("LAUNCHD_RUN_KILL_AFTER", "1")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    if delay_ms > 0 {
+        sleep(Duration::from_millis(delay_ms));
+    }
+    let _ = signal("-TERM", &shim.id().to_string());
+    let status = wait_for_exit(&mut shim, pidfile);
+
+    if let Some(code) = status.code() {
+        let pid = read_pidfile(pidfile, Duration::ZERO);
+        let alive = pid.as_deref().is_some_and(|p| signal("-0", p));
+        if alive && let Some(p) = pid.as_deref() {
+            signal("-KILL", p);
+        }
+        assert!(
+            matches!(code, 3 | 143 | 137),
+            "under {shell} (delay {delay_ms} ms): unexpected shim exit {code}"
+        );
+        assert!(
+            !alive,
+            "under {shell} (delay {delay_ms} ms): command {pid:?} is still running after shim exited {code}"
+        );
+        return pid.is_some();
+    }
+
+    // The shim died by signal before installing its trap: the command must never have started.
+    let pid = read_pidfile(pidfile, Duration::from_millis(80));
+    if let Some(p) = pid.as_deref() {
+        signal("-KILL", p);
+    }
+    assert!(
+        pid.is_none() && !pidfile.exists(),
+        "under {shell} (delay {delay_ms} ms): shim died by signal ({status}) after starting command {pid:?}"
+    );
+    false
+}
+
+/// `SIGTERM` arriving right after the shim starts must never kill the shim after it has
+/// spawned its command and leave the command running unsupervised (#612).
+#[test]
+fn a_stop_right_after_start_never_leaves_the_command_running() {
+    let delays_ms = [0, 0, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
+    let dir = tempfile::tempdir().unwrap();
+    for shell in available_shells() {
+        let tag = shell.trim_start_matches('/').replace('/', "_");
+        let mut started = 0usize;
+        for (i, &delay_ms) in delays_ms.iter().enumerate() {
+            let pidfile = dir.path().join(format!("{tag}-{i}.pid"));
+            if assert_immediate_stop_after_spawn(shell, &pidfile, delay_ms) {
+                started += 1;
+            }
+        }
+        for _ in 0..10 {
+            let (mut shim, command) = start_under(
+                shell,
+                "echo $$; trap 'exit 3' TERM; while :; do sleep 1 & wait; done",
+                &[("LAUNCHD_RUN_KILL_AFTER", "1")],
+            );
+            let status = stop(&mut shim, &command);
+            let alive = signal("-0", &command);
+            if alive {
+                signal("-KILL", &command);
+            }
+            assert!(
+                matches!(status.code(), Some(3 | 143)),
+                "under {shell}: shim exited with {status:?} (command alive={alive})"
+            );
+            assert!(!alive, "under {shell}: command {command} is still running");
+            started += 1;
+        }
+        assert!(
+            started > 0,
+            "under {shell}: no iteration started the command"
+        );
     }
 }
 
