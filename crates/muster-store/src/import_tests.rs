@@ -660,3 +660,47 @@ fn import_at_its_limits_reads_back_from_the_feed() {
         assert_eq!(sizes.iter().max(), Some(&60_000), "{sizes:?}");
     });
 }
+
+/// Audit of #570: the feed's contract (`BadFeed`: "except in the change feed, which skips
+/// and logs it") holds for the compact feed too. One undecodable event mustn't stop the
+/// notifier and keeper at its commit for the feed's 30 days.
+#[test]
+fn background_feed_skips_an_undecodable_event_as_the_public_feed_does() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        // An event whose id isn't a string: the public feed logs and skips it.
+        server
+            .sql("CREATE event:1 SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now(); \
+                  CREATE event:fine SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();")
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let public = store
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        let public: Vec<_> = public
+            .into_iter()
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+        assert_eq!(public.len(), 1, "{public:?}");
+        let compact = store
+            .changes_since_paged(Versionstamp::ZERO, limit, &crate::FeedPaging::background())
+            .await;
+        let compact: Vec<_> = compact
+            .expect("the compact feed skips an undecodable event too")
+            .into_iter()
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+        assert_eq!(compact, public);
+    });
+}

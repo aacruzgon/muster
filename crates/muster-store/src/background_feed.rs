@@ -24,37 +24,52 @@ struct BackgroundRecord {
     task: Option<RecordId>,
 }
 
-fn compact(row: ChangeRow) -> Result<Option<ChangeSet>, Fail> {
+fn compact(row: ChangeRow) -> Option<ChangeSet> {
+    let stamp = row.versionstamp;
     let mut set = ChangeSet {
-        versionstamp: Versionstamp::from_raw(row.versionstamp),
+        versionstamp: Versionstamp::from_raw(stamp),
         entries: Vec::new(),
         projects: Vec::new(),
     };
     let mut boundary = false;
     for change in row.changes {
-        let Value::Object(mut change) = change else {
-            return Err(BadFeed::Change.into());
-        };
-        let Some(record) = change.remove("update") else {
-            // An archived event's mirror is deleted too, and records no new event.
-            boundary |= change.contains_key("delete");
-            continue;
-        };
-        let record = BackgroundRecord::from_value(record)
-            .map_err(|_| BadFeed::Event("background record"))?;
-        boundary |= record.legacy == Some(true);
-        boundary |= record.task.is_some();
-        if let Some(event) = record.entry {
-            set.entries.push(event.entry()?);
-        }
-        for project in record.projects {
-            set.projects
-                .push(ProjectKey::new(project).map_err(|_| BadFeed::TaskKey)?);
+        // As `entries` does for the public feed: a change that doesn't decode is a bug,
+        // logged and skipped, so it can't stop both readers at its commit for 30 days.
+        if let Err(e) = compact_change(change, &mut set, &mut boundary) {
+            boundary = true;
+            tracing::error!(
+                versionstamp = stamp,
+                error = %e,
+                "a change in the compact feed doesn't decode; skipped"
+            );
         }
     }
     // The migration boundary lets a legacy cursor leave the old feed even when no new
     // event follows it. Otherwise an idle upgraded server would reread its legacy prefix.
-    Ok((boundary || !set.entries.is_empty() || !set.projects.is_empty()).then_some(set))
+    (boundary || !set.entries.is_empty() || !set.projects.is_empty()).then_some(set)
+}
+
+fn compact_change(change: Value, set: &mut ChangeSet, boundary: &mut bool) -> Result<(), BadFeed> {
+    let Value::Object(mut change) = change else {
+        return Err(BadFeed::Change);
+    };
+    let Some(record) = change.remove("update") else {
+        // An archived event's mirror is deleted too, and records no new event.
+        *boundary |= change.contains_key("delete");
+        return Ok(());
+    };
+    let record =
+        BackgroundRecord::from_value(record).map_err(|_| BadFeed::Event("background record"))?;
+    *boundary |= record.legacy == Some(true);
+    *boundary |= record.task.is_some();
+    if let Some(event) = record.entry {
+        set.entries.push(event.entry()?);
+    }
+    for project in record.projects {
+        set.projects
+            .push(ProjectKey::new(project).map_err(|_| BadFeed::TaskKey)?);
+    }
+    Ok(())
 }
 
 /// The end of the migrated prefix, retaining its source stamps even if the clock stepped
@@ -128,7 +143,7 @@ pub(super) async fn read(
             .map(|row| Versionstamp::from_raw(row.versionstamp));
         for row in rows {
             if !row.only_defines() {
-                if let Some(set) = compact(row)? {
+                if let Some(set) = compact(row) {
                     found.push(set);
                 }
                 if found.len() == wanted {
@@ -203,17 +218,28 @@ async fn legacy(
         count(0),
         past.map(|past| (count(past), largest(past))),
     );
-    rows.into_iter()
-        .map(|row| {
-            Ok(ChangeSet {
-                versionstamp: Versionstamp::from_raw(row.stamp),
-                entries: entries(row.stamp, row.changes),
-                projects: row
-                    .projects
-                    .into_iter()
-                    .map(|project| ProjectKey::new(project).map_err(|_| BadFeed::TaskKey.into()))
-                    .collect::<Result<_, Fail>>()?,
-            })
+    Ok(rows
+        .into_iter()
+        .map(|row| ChangeSet {
+            versionstamp: Versionstamp::from_raw(row.stamp),
+            entries: entries(row.stamp, row.changes),
+            // As `entries` does with a change: a key that doesn't decode is logged and
+            // skipped, so it can't stop the readers at this commit.
+            projects: row
+                .projects
+                .into_iter()
+                .filter_map(|project| {
+                    ProjectKey::new(project)
+                        .inspect_err(|e| {
+                            tracing::error!(
+                                versionstamp = row.stamp,
+                                error = %e,
+                                "a project in the migrated feed doesn't decode; skipped"
+                            );
+                        })
+                        .ok()
+                })
+                .collect(),
         })
-        .collect()
+        .collect())
 }
