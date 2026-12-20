@@ -90,6 +90,9 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
         .await
         .unwrap();
     let _ = migrate::migrate(&admin).await.unwrap();
+    // Past the overlap, so the keeper's start doesn't build again for a database younger
+    // than it (search_index's identity check): only the import's marker may rebuild.
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let store = Arc::new(
         SurrealStore::open(options(server.musterd().unwrap()))
             .await
