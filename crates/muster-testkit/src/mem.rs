@@ -815,6 +815,7 @@ impl<'a> Tx<'a> {
         self.st.feed.push(ChangeSet {
             versionstamp: stamp,
             entries: self.entries,
+            projects: Vec::new(),
         });
         Ok(())
     }

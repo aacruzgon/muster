@@ -80,7 +80,9 @@ pub(crate) struct Hooked {
     /// Where the change feed starts, as `Store::feed_start` tells it: a restored database's
     /// starts when it was restored. `None` leaves it to the store.
     pub(crate) feed_start: Mutex<Option<Versionstamp>>,
-    /// The tasks whose history the feed carries as an import's (`after.imported`).
+    /// The tasks whose history the feed carries as an import's (`after.imported`). A
+    /// background reader's page ([`FeedPaging::background`]) holds, as the store's compact feed
+    /// does, their project's marker in place of that history.
     pub(crate) imported: Mutex<BTreeSet<TaskId>>,
     /// When set, a build's read of a project's page after its first waits for a permit of
     /// this, once: the build has read the project's tasks, and a test writes behind it.
@@ -432,7 +434,27 @@ impl Store for Hooked {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(paging.reader());
-        self.changes_since(since, limit).await
+        let mut page = self.changes_since(since, limit).await?;
+        if paging.is_background() {
+            for set in &mut page {
+                let mut projects = Vec::new();
+                set.entries.retain(|entry| {
+                    let imported = entry
+                        .after
+                        .as_ref()
+                        .is_some_and(|after| after["imported"] == true);
+                    if imported
+                        && let Some(task) = &entry.task
+                        && !projects.contains(&task.id.project)
+                    {
+                        projects.push(task.id.project.clone());
+                    }
+                    !imported
+                });
+                set.projects.extend(projects);
+            }
+        }
+        Ok(page)
     }
     async fn changes_since(
         &self,

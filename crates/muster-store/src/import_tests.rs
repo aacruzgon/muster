@@ -10,7 +10,9 @@ use muster_testkit::surreal::{ScratchServer, Storage};
 use super::*;
 use crate::surreal::tests::{as_user, ctx, mem_store};
 use crate::test_runtime::run;
-use crate::{ConnectOptions, Connection, Store, StoredResponse, SurrealStore, Written, migrate};
+use crate::{
+    ChangeSet, ConnectOptions, Connection, Store, StoredResponse, SurrealStore, Written, migrate,
+};
 
 fn file(key: &str, count: u32) -> ImportFile {
     let now = Timestamp::now();
@@ -45,6 +47,255 @@ fn respond(_: &Imported) -> StoredResponse {
 
 fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
+}
+
+/// A background read must not decode an import's history, including repeated overlap reads.
+/// The stream still gets that history, and adjacent normal commits keep their stamps/events.
+#[test]
+fn background_import_reads_only_projects_and_keeps_adjacent_events() {
+    run(|| async {
+        let store = mem_store().await;
+        let now = Timestamp::now();
+        let source = file("compact", 2);
+        let _ = store
+            .import(&ctx("mac:x", "import", 1, now), &source, &respond)
+            .await
+            .unwrap();
+        let id = &source.tasks[0].1.id;
+        let _ = store
+            .add_note(
+                &ctx("mac:x", "note", 2, now),
+                id,
+                muster_core::NoteKind::Finding,
+                "ordinary".into(),
+                &|_| respond(&Imported::default()),
+            )
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let full = store
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].entries.len(), 2, "import history is still public");
+        let paging = crate::FeedPaging::background();
+        for _ in 0..3 {
+            let compact = store
+                .changes_since_paged(Versionstamp::ZERO, limit, &paging)
+                .await
+                .unwrap();
+            assert_eq!(compact.len(), 2);
+            assert_eq!(compact[0].versionstamp, full[0].versionstamp);
+            assert!(
+                compact[0].entries.is_empty(),
+                "quiet history must never be fetched"
+            );
+            assert_eq!(compact[0].projects, vec![source.projects[0].1.key.clone()]);
+            assert_eq!(
+                compact[1].entries, full[1].entries,
+                "the normal commit is intact"
+            );
+        }
+    });
+}
+
+/// The reply limit is deliberately below one imported task, not just below a whole import.
+/// Repeated idle overlap reads must fit it without asking for either original table's feed.
+#[test]
+fn background_import_and_idle_rereads_fit_a_tiny_reply_limit() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let options = as_user(&server, server.musterd().unwrap());
+        let writer = SurrealStore::open(options.clone()).await.unwrap();
+        let mut source = file("tiny", 2);
+        for (_, task) in &mut source.tasks {
+            task.body = "x".repeat(16_000);
+        }
+        let _ = writer
+            .import(
+                &ctx("mac:x", "import", 1, Timestamp::now()),
+                &source,
+                &respond,
+            )
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let full = writer
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].entries.len(), 2);
+        let tiny = SurrealStore::open(ConnectOptions {
+            max_reply: 4096,
+            ..options
+        })
+        .await
+        .unwrap();
+        let paging = crate::FeedPaging::background();
+        for _ in 0..3 {
+            let sets = tiny
+                .changes_since_paged(Versionstamp::ZERO, limit, &paging)
+                .await
+                .unwrap();
+            assert_eq!(sets.len(), 1);
+            assert_eq!(sets[0].versionstamp, full[0].versionstamp);
+            assert_eq!(sets[0].entries, []);
+            assert_eq!(sets[0].projects, vec!["tiny".parse().unwrap()]);
+            assert!(!paging.cut_short());
+        }
+        // Task-only commits, such as renewals, must still advance the cursor and settle
+        // the notifier's lag accounting, without bringing a whole task record along.
+        server
+            .sql("UPDATE task:['tiny', 1] SET rev += 1")
+            .await
+            .unwrap();
+        let since = full[0].versionstamp.next().unwrap();
+        let ordinary = writer.changes_since(since, limit).await.unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].entries, []);
+        let compact = tiny
+            .changes_since_paged(since, limit, &paging)
+            .await
+            .unwrap();
+        assert_eq!(compact, ordinary);
+    });
+}
+
+/// An upgrade must preserve old event ids/stamps and compact old imports too. The offline
+/// migration may read the old import once; the server's reader must fit a 4 KiB reply limit.
+#[test]
+fn background_upgrade_preserves_the_prefix_without_reading_old_imports() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate_with(
+            &admin,
+            &crate::schema::MIGRATIONS[..10],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server.sql("CREATE project:old SET name = 'Old'; \
+            CREATE event:earlier SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now(); \
+            BEGIN; \
+            CREATE task:['old', 1] SET project = project:old, title = 'Legacy', body = string::repeat('x', 16000); \
+            CREATE event:imported SET task = task:['old', 1], task_rev = 1, task_seq = 0, \
+              actor = 'admin', machine = 'musterd', verb = 'created', at = time::now(), \
+              after = { imported: true, status: 'open', body: string::repeat('x', 16000) }; \
+            COMMIT; \
+            CREATE event:later SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();").await.unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        // Resume the same migration after its data writes but before its version record.
+        server.sql("DELETE schema_migration:11").await.unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let options = as_user(&server, server.musterd().unwrap());
+        let full = SurrealStore::open(options.clone())
+            .await
+            .unwrap()
+            .changes_since(Versionstamp::ZERO, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 3);
+        let tiny = SurrealStore::open(ConnectOptions {
+            max_reply: 4096,
+            ..options
+        })
+        .await
+        .unwrap();
+        let paging = crate::FeedPaging::background();
+        let mut since = Versionstamp::ZERO;
+        let mut compact = Vec::new();
+        loop {
+            let sets = tiny
+                .changes_since_paged(since, NonZeroU32::new(100).unwrap(), &paging)
+                .await
+                .unwrap();
+            let Some(last) = sets.last() else { break };
+            since = last.versionstamp.next().unwrap();
+            compact.extend(sets);
+            if !paging.cut_short() {
+                break;
+            }
+        }
+        // The migration's marker is a boundary of its own, stamped past the prefix, so a
+        // reader on an idle upgraded server leaves the old feed: a follower reading again from
+        // before its cursor would otherwise read the prefix again at every poll.
+        let prefix_end = server
+            .sql("RETURN background_change:legacy.prefix_end")
+            .await
+            .unwrap()[0]
+            .as_u64()
+            .unwrap();
+        assert!(
+            compact
+                .iter()
+                .any(|set| set.versionstamp.get() >= prefix_end),
+            "the reader is told of the migration's boundary"
+        );
+        compact.retain(|set| !set.entries.is_empty() || !set.projects.is_empty());
+        assert_eq!(
+            compact.len(),
+            3,
+            "each original commit once after a resumed migration"
+        );
+        assert_eq!(compact[0], full[0]);
+        assert_eq!(compact[1].versionstamp, full[1].versionstamp);
+        assert_eq!(compact[1].entries, []);
+        assert_eq!(compact[1].projects, vec!["old".parse().unwrap()]);
+        assert_eq!(compact[2], full[2]);
+        for _ in 0..3 {
+            assert_eq!(
+                tiny.changes_since_paged(since, NonZeroU32::new(100).unwrap(), &paging)
+                    .await
+                    .unwrap(),
+                []
+            );
+        }
+        the_prefix_keeps_the_feeds_30_days(&server, &tiny, compact.first()).await;
+    });
+}
+
+/// The prefix keeps the old feed's 30 days: a copied commit older than that isn't read,
+/// however old the cursor. `first` is the oldest set a read from the start brings.
+async fn the_prefix_keeps_the_feeds_30_days(
+    server: &ScratchServer,
+    store: &SurrealStore,
+    first: Option<&ChangeSet>,
+) {
+    server
+        .sql(
+            "CREATE background_legacy SET stamp = time::millis(time::now() - 40d) * 65536, \
+             changes = [], projects = ['stale'] RETURN NONE",
+        )
+        .await
+        .unwrap();
+    let again = store
+        .changes_since_paged(
+            Versionstamp::ZERO,
+            NonZeroU32::new(100).unwrap(),
+            &crate::FeedPaging::background(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        again
+            .iter()
+            .all(|set| set.projects != vec!["stale".parse().unwrap()]),
+        "{again:?}"
+    );
+    assert_eq!(again.first(), first);
 }
 
 #[test]
@@ -388,7 +639,7 @@ fn import_writes_the_links_between_its_own_tasks_in_pages() {
 #[test]
 fn import_at_its_limits_reads_back_from_the_feed() {
     const TASKS: u32 = 10_000;
-    const NOTES: u32 = 20_000;
+    const NOTES: u32 = 50_000;
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
@@ -400,10 +651,10 @@ fn import_at_its_limits_reads_back_from_the_feed() {
         let options = as_user(&server, server.musterd().unwrap());
         let store = SurrealStore::open(options.clone()).await.unwrap();
 
-        // musterd's limits: 10,000 tasks, 30,000 history entries and 16 MiB a file.
+        // musterd's limits: 10,000 tasks, 60,000 history entries and 16 MiB a file.
         let mut big = file("big", TASKS);
         for (_, task) in &mut big.tasks {
-            task.body = "t".repeat(800);
+            task.body = "t".repeat(100);
         }
         let now = Timestamp::now();
         for i in 0..NOTES {
@@ -429,8 +680,14 @@ fn import_at_its_limits_reads_back_from_the_feed() {
             )
             .sum();
         assert!((15 << 20..16 << 20).contains(&text), "{text} bytes");
+        // What this checks is the read, so a loaded test machine's slow commit mustn't fail it.
         let _ = store
-            .import(&ctx("mac:x", "big", 1, now), &big, &respond)
+            .import_within(
+                &ctx("mac:x", "big", 1, now),
+                &big,
+                &respond,
+                Duration::from_mins(2),
+            )
             .await
             .unwrap();
 
@@ -449,6 +706,222 @@ fn import_at_its_limits_reads_back_from_the_feed() {
             .await
             .unwrap();
         let sizes: Vec<usize> = changes.iter().map(|c| c.entries.len()).collect();
-        assert_eq!(sizes.iter().max(), Some(&30_000), "{sizes:?}");
+        assert_eq!(sizes.iter().max(), Some(&60_000), "{sizes:?}");
+    });
+}
+
+/// Audit of #570: the feed's contract (`BadFeed`: "except in the change feed, which skips
+/// and logs it") holds for the compact feed too. One undecodable event mustn't stop the
+/// notifier and keeper at its commit for the feed's 30 days.
+#[test]
+fn background_feed_skips_an_undecodable_event_as_the_public_feed_does() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        // An event whose id isn't a string: the public feed logs and skips it.
+        server
+            .sql("CREATE event:1 SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now(); \
+                  CREATE event:fine SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();")
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let public = store
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        let public: Vec<_> = public
+            .into_iter()
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+        assert_eq!(public.len(), 1, "{public:?}");
+        let compact = store
+            .changes_since_paged(Versionstamp::ZERO, limit, &crate::FeedPaging::background())
+            .await;
+        let compact: Vec<_> = compact
+            .expect("the compact feed skips an undecodable event too")
+            .into_iter()
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+        assert_eq!(compact, public);
+    });
+}
+
+/// Re-audit of #570: a skipped change costs only itself. An undecodable event in the same
+/// commit as a good one leaves the good one in the compact feed, as in the public feed.
+#[test]
+fn audit_background_feed_keeps_a_good_event_beside_a_bad_one_in_one_commit() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        server
+            .sql("BEGIN; \
+                  CREATE event:1 SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now(); \
+                  CREATE event:fine SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now(); \
+                  COMMIT;")
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let public: Vec<_> = store
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+        assert_eq!(public.len(), 1, "{public:?}");
+        assert_eq!(public[0].entries.len(), 1, "{public:?}");
+        let compact: Vec<_> = store
+            .changes_since_paged(Versionstamp::ZERO, limit, &crate::FeedPaging::background())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| !s.entries.is_empty())
+            .collect();
+        assert_eq!(compact, public);
+    });
+}
+
+/// Re-audit of #570: the migrated prefix skips a project key that doesn't decode and keeps
+/// the read and the commit's other keys, those after it too, as the compact feed does.
+#[test]
+fn audit_legacy_prefix_skips_an_undecodable_project_key() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate_with(
+            &admin,
+            &crate::schema::MIGRATIONS[..10],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server
+            .sql("CREATE event:earlier SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();")
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        server
+            .sql(
+                "CREATE background_legacy SET stamp = background_change:legacy.prefix_end - 2, \
+                 changes = [], projects = ['good', 'NOT A KEY', 'also'] RETURN NONE",
+            )
+            .await
+            .unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let sets = store
+            .changes_since_paged(
+                Versionstamp::ZERO,
+                NonZeroU32::new(100).unwrap(),
+                &crate::FeedPaging::background(),
+            )
+            .await
+            .expect("a bad key in the prefix doesn't stop the read");
+        assert!(
+            sets.iter()
+                .any(|set| set.projects == ["good".parse().unwrap(), "also".parse().unwrap()]),
+            "{sets:?}"
+        );
+    });
+}
+
+/// Re-audit of #570: a commit whose only change doesn't decode still moves a follower's
+/// cursor past it, so the reader doesn't read it (and log it) again at every poll.
+#[test]
+fn audit_background_feed_moves_past_a_commit_with_only_a_bad_change() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        server
+            .sql("CREATE event:1 SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();")
+            .await
+            .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let public = store
+            .changes_since(Versionstamp::ZERO, limit)
+            .await
+            .unwrap();
+        let bad = public
+            .last()
+            .expect("the public feed has the bad commit")
+            .versionstamp;
+        let paging = crate::FeedPaging::background();
+        let compact = store
+            .changes_since_paged(Versionstamp::ZERO, limit, &paging)
+            .await
+            .unwrap();
+        assert_eq!(
+            compact.last().map(|set| set.versionstamp),
+            Some(bad),
+            "{compact:?}"
+        );
+        assert_eq!(compact.last().unwrap().entries, []);
+    });
+}
+
+/// Re-audit of #570: an import marker's key that doesn't decode costs only itself. The keys
+/// after it stay in the commit's set, as in the migrated prefix.
+#[test]
+fn a_bad_key_in_an_import_marker_skips_only_itself() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        server
+            .sql(
+                "CREATE background_change SET projects = ['good', 'NOT A KEY', 'also'] RETURN NONE",
+            )
+            .await
+            .unwrap();
+        let sets = store
+            .changes_since_paged(
+                Versionstamp::ZERO,
+                NonZeroU32::new(100).unwrap(),
+                &crate::FeedPaging::background(),
+            )
+            .await
+            .unwrap();
+        let marked: Vec<_> = sets.iter().filter(|set| !set.projects.is_empty()).collect();
+        assert_eq!(marked.len(), 1, "{sets:?}");
+        assert_eq!(
+            marked[0].projects,
+            ["good".parse().unwrap(), "also".parse().unwrap()]
+        );
     });
 }

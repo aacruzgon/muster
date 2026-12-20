@@ -505,7 +505,7 @@ impl<S: Store + 'static> Notifier<S> {
             pusher,
             cursor_path,
             feed: Follower::new(first, seen),
-            paging: FeedPaging::new(),
+            paging: FeedPaging::background(),
             deferrals_since,
             batch: PushBatch::new(window),
             overflow: BTreeMap::new(),

@@ -17,6 +17,15 @@
 # ExitTimeOut of 30, this shell sends the command SIGKILL itself.
 # LAUNCHD_RUN_KILL_AFTER changes the 28, in seconds, for the tests (xtask/tests/launchd_run.rs).
 #
+# Signal traps are installed before the command starts. A stop that arrives before the
+# command starts exits 128 + signal (143 TERM, 130 INT, 129 HUP) without starting it. If
+# a stop arrives within ~2 s of the command's start and the command is still running ~1 s
+# later (before the deadline), SIGTERM is re-sent once in case the initial signal was
+# swallowed between fork and exec while the child still held this shell's trap handler.
+# A command stopped later gets only one SIGTERM and the full deadline: musterd ignores a
+# second SIGTERM once shutting down, whereas SurrealDB 4.0.1 aborts graceful shutdown on
+# one.
+#
 # Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
 set -u
 
@@ -27,30 +36,63 @@ set -u
 
 kill_after=${LAUNCHD_RUN_KILL_AFTER:-28}
 name=$1
-"$@" &
-child=$!
-watchdog=
+started=$(date +%s)
+child=
+stopping=
+pending_stop=
 # launchd stops a job with SIGTERM to its main process, this shell: pass it on, and give
-# the command until the deadline to finish its own shutdown.
-stop() {
+# the command until the deadline to finish its own shutdown. Installed before the command
+# starts so a stop arriving during startup never kills the shim and leaves the command
+# unsupervised. Named pass_stop rather than stop, which is a predefined alias in ksh93.
+pass_stop() {
+  if [ -z "$child" ]; then
+    pending_stop=${1:-143}
+    return 0
+  fi
+  if [ -n "$stopping" ]; then
+    kill -TERM "$child" 2>/dev/null
+    return 0
+  fi
+  stopping=1
   kill -TERM "$child" 2>/dev/null
-  [ -z "$watchdog" ] || return 0
   # In the background, a second at a time, so that it ends soon after the command does.
   # The deadline is the clock's, not a count of sleeps: a job launchd isn't itself stopping
   # can have each second stretched (28 took 31.9 s on macOS 27.2). In whole seconds, so the
   # kill comes between 27 and 29 s after the stop.
+  # Re-send TERM once after ~1 s only when the stop arrived within ~2 s of start (whole
+  # seconds: age 0..2, i.e. 2 to 3 s), the only time a TERM can be swallowed between fork
+  # and exec. A command stopped later gets only one TERM and the full deadline.
   (
-    deadline=$(($(date +%s) + kill_after))
+    now=$(date +%s)
+    deadline=$((now + kill_after))
+    resend=
+    age=$((now - started))
+    if [ "$age" -ge 0 ] && [ "$age" -le 2 ]; then
+      resend=1
+    fi
     while [ "$(date +%s)" -lt "$deadline" ]; do
       sleep 1
       kill -0 "$child" 2>/dev/null || exit 0
+      if [ -n "$resend" ] && [ "$(date +%s)" -lt "$deadline" ]; then
+        resend=
+        kill -TERM "$child" 2>/dev/null
+      fi
     done
     echo "launchd-run: $name is still running ${kill_after}s after the stop: SIGKILL" >&2
     kill -KILL "$child"
   ) </dev/null >/dev/null &
-  watchdog=$!
 }
-trap stop TERM INT HUP
+trap 'pass_stop 143' TERM
+trap 'pass_stop 130' INT
+trap 'pass_stop 129' HUP
+
+# If a stop arrived before the command started, exit without starting it.
+[ -z "$pending_stop" ] || exit "$pending_stop"
+
+"$@" &
+child=$!
+# If a stop arrived after the check above and before `child` was set, deliver it now.
+[ -z "$pending_stop" ] || pass_stop
 while :; do
   wait "$child"
   status=$?

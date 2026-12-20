@@ -215,6 +215,20 @@ impl Rig {
         self.finish(command, "", &[])
     }
 
+    /// Runs `muster args` with `fd3` on descriptor 3, as a caller hands the claim token
+    /// to `--token-fd 3`: the binary's standard input is empty.
+    pub(crate) fn run_with_fd3(&self, args: &[&str], fd3: &str) -> Run {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "exec \"$0\" \"$@\" 3<&0 0</dev/null",
+                env!("CARGO_BIN_EXE_muster"),
+            ])
+            .args(args);
+        self.finish(command, fd3, &[])
+    }
+
     fn finish(&self, mut command: Command, stdin: &str, env: &[(&str, &str)]) -> Run {
         self.advance(SignedDuration::from_millis(10));
         command

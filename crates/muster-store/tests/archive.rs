@@ -679,6 +679,44 @@ fn the_archives_delete_answers_no_whole_events() {
     });
 }
 
+/// The compact feed's copy of an event goes with it: archiving an event deletes its mirror in
+/// `background_change`, in the same transaction, and leaves the others' (migration 0011).
+#[test]
+fn archiving_an_event_deletes_its_compact_feed_copy() {
+    run(|| async {
+        let Some((server, _proxy, store)) = proxied_store().await else {
+            return;
+        };
+        seed_large_event(&server, "gone", 0, 1).await;
+        seed_large_event(&server, "kept", 1, 1).await;
+        let mirrors = || async {
+            let rows = server
+                .sql(
+                    "SELECT VALUE entry.id FROM background_change WHERE entry != NONE \
+                     ORDER BY entry.at",
+                )
+                .await
+                .unwrap();
+            serde_json::to_string(&rows[0]).unwrap()
+        };
+        let before = mirrors().await;
+        assert!(
+            before.contains("gone") && before.contains("kept"),
+            "{before}"
+        );
+
+        let now = Timestamp::now();
+        let gone = EventId::new("gone").unwrap();
+        let deleted = store
+            .delete_archived_events(now, core::slice::from_ref(&gone))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let after = mirrors().await;
+        assert!(!after.contains("gone") && after.contains("kept"), "{after}");
+    });
+}
+
 /// Use a 12 MiB cap on the observed WebSocket traffic, well below the SDK's 64 MiB cap.
 /// Ten events with two 900 kB snapshots each would exceed it in one reply.
 #[test]
