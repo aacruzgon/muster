@@ -487,7 +487,7 @@ fn lease_life_rechecks_after_same_token_renewals() {
             reaper_gate.release(2);
         };
         tokio::join!(pass, renew_both);
-        assert_eq!(reaper_gate.forwarded(), 2, "reaper checked both candidates");
+        assert_eq!(reaper_gate.arrived(), 2, "reaper checked both candidates");
         assert_eq!(race.timed_out.load(Ordering::Relaxed), 0);
         assert_eq!(race.busy.load(Ordering::Relaxed), 0);
         for id in race.tasks.iter() {
