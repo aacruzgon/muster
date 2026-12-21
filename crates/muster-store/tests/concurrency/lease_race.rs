@@ -7,6 +7,7 @@ use super::{
 use muster_core::{AgentId, BlockedOn, ClaimEnd, ClaimToken};
 use muster_store::{BlockRequest, CloseRequest, WriteContext, Written};
 use muster_testkit::history::lease::{Answer, Call, LeaseLife, Op, Owner, State};
+use muster_testkit::proxy::{FaultProxy, Request, RequestGate};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -437,6 +438,92 @@ fn lease_life_is_linearizable_through_expiry_passes() {
             verify(&parts[id], n % 2 == 0, id, seed);
         }
     });
+}
+
+/// Hold the first reaper commit after the ordered candidate read. Both tasks were
+/// due at that read, but the holder and launcher extend the second before its re-check.
+#[test]
+fn lease_life_rechecks_after_same_token_renewals() {
+    run(|| async {
+        let Some((server, direct)) = setup().await else {
+            return;
+        };
+        let first = create(&direct, "first due").await;
+        let second = create(&direct, "renew during pass").await;
+        assert!(first < second);
+        let race = Race::new(vec![first.clone(), second.clone()]);
+        let claim = Op::Claim(agent_of(0), LEASES[0]);
+        assert!(matches!(
+            race.call(0, &direct, &first, claim.clone()).await,
+            Some(Answer::Granted(..))
+        ));
+        let Some(Answer::Granted(owner, deadline, ..)) =
+            race.call(0, &direct, &second, claim).await
+        else {
+            panic!("second task must be held")
+        };
+        let renew = Op::Renew(owner.token.unwrap(), LEASES[0]);
+
+        let (_reaper_proxy, reaper_gate, reaper) = gated_client(&server).await;
+        let (_holder_proxy, holder_gate, holder) = gated_client(&server).await;
+        let pass = race.pass(&reaper, false, deadline);
+        let renew_both = async {
+            wait_for_commit(&reaper_gate).await;
+            let renew_holder = race.call(0, &holder, &second, renew.clone());
+            let renew_launcher = async {
+                wait_for_commit(&holder_gate).await;
+                let answer = race.call(1, &direct, &second, renew.clone()).await;
+                // The holder can now conflict and retry against the launcher's write.
+                holder_gate.release(2);
+                answer
+            };
+            let (holder, launcher) = tokio::join!(renew_holder, renew_launcher);
+            for answer in [holder, launcher] {
+                let Some(Answer::Renewed(until, muster_core::RenewMode::Extended)) = answer else {
+                    panic!("both renewals must extend the live claim")
+                };
+                assert!(deadline < until && until <= deadline + SignedDuration::from_secs(10));
+            }
+            reaper_gate.release(2);
+        };
+        tokio::join!(pass, renew_both);
+        assert_eq!(reaper_gate.forwarded(), 2, "reaper checked both candidates");
+        assert_eq!(race.timed_out.load(Ordering::Relaxed), 0);
+        assert_eq!(race.busy.load(Ordering::Relaxed), 0);
+        for id in race.tasks.iter() {
+            assert!(matches!(
+                race.call(0, &direct, id, Op::Read).await,
+                Some(Answer::State(_))
+            ));
+        }
+        for (id, history) in race.log.history().split_by(|id| id) {
+            check(&LeaseLife::observed(&history, false), &history)
+                .unwrap_or_else(|e| panic!("{id}: {}", e.explain(&history)));
+        }
+    });
+}
+
+async fn gated_client(
+    server: &super::ScratchServer,
+) -> (FaultProxy, Arc<RequestGate>, SurrealStore) {
+    let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_rpc("commit"))
+        .await
+        .unwrap();
+    let mut options = super::as_user(server, server.musterd().unwrap());
+    options.transaction_timeout = super::Duration::from_secs(30);
+    options.endpoint = format!("ws://{}", proxy.address());
+    let client = SurrealStore::open(options).await.unwrap();
+    (proxy, gate, client)
+}
+
+async fn wait_for_commit(gate: &RequestGate) {
+    tokio::time::timeout(super::Duration::from_secs(10), async {
+        while gate.arrived() == 0 {
+            tokio::time::sleep(super::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("client reached commit");
 }
 
 /// Both writers end a live lease in the database. One reaps before its deadline;
