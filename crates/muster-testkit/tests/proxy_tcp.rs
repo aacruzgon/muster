@@ -818,6 +818,7 @@ async fn a_gated_request_is_held_until_released_and_other_traffic_passes() {
     let mut after = before;
     after.extend(&commit);
     assert_eq!(*seen.lock().unwrap(), after);
+    eventually("the commit to be forwarded", || gate.forwarded() >= 1).await;
     assert_eq!((gate.arrived(), gate.forwarded()), (1, 1));
     assert_eq!(proxy.cuts(), 0);
 }

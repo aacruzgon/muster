@@ -575,6 +575,11 @@ async fn replay_after_cut(
     proxy.lose_answer(ProxyRequest::surreal_rpc("commit"));
     gate.release(1);
     let lost = first.await.unwrap();
+    wait_for(
+        || gate.forwarded() >= 1,
+        "the write's idempotency insert to be forwarded",
+    )
+    .await;
     assert_eq!(gate.forwarded(), 1);
     assert_eq!(proxy.cuts(), 1);
     assert_eq!(proxy.lost_answers().len(), 1, "the commit's answer was cut");
