@@ -290,8 +290,9 @@ other and the orchestrator.
     your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
     can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). Of your
     allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
-    all your deny rules: an allowlist of one kind, so a kind agy adds later is dropped too. It
-    inherits **no `command(...)` rule**, whatever its shape: a matched
+    all your deny rules, and no other key of `permissions` (an `ask` rule stays yours): an
+    allowlist of one kind, so a kind agy adds later is dropped too. It inherits **no `command(...)`
+    rule**, whatever its shape: a matched
     command runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches
     any command whose first words are X, with any arguments after them (`command(cp)` allowed
     `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
