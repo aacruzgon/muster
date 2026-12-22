@@ -3886,6 +3886,10 @@ AGY_COMMAND_RUNNERS = frozenset((
     "xcrun", "sandbox-exec"))
 # The same, spelled as a program and its subcommand: `npm exec` is npx, `uv tool run` is uvx.
 AGY_RUNNER_SUBCOMMANDS = (("npm", "exec"), ("npm", "x"), ("uv", "tool", "run"))
+# agy's rule is `kind(target)`, with nothing around it. The kinds a worker keeps from the user
+# beside `command`; `unsandboxed(...)` isn't one, as it names what runs outside the sandbox.
+_AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
+AGY_OTHER_RULE_KINDS = ("read_file", "write_file", "read_url", "execute_url", "mcp")
 _AGY_SUBCOMMAND_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
@@ -3900,8 +3904,9 @@ def agy_prog_names(prog):
 
 
 def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
-    """Whether an agy worker keeps this allow rule of the user's own settings (#349). Every rule
-    that isn't `command(...)` is kept. agy's `command(X)` matches a command whose first words are
+    """Whether an agy worker keeps this allow rule of the user's own settings (#349). A rule of
+    another kind (AGY_OTHER_RULE_KINDS) is kept, and one that doesn't parse as `kind(target)`
+    with a known kind is dropped (`Command(x)`, `command (x)`, a stray space). agy's `command(X)` matches a command whose first words are
     X with any arguments after them, and reads `*` as a literal word (AGY_ALLOWED_COMMANDS), so
     the user's rule names the start of a command, not a command, and the program runs outside the
     worker's sandbox with no review. So a worker keeps only a subcommand form, such as
@@ -3912,9 +3917,13 @@ def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
     arguments), a command with an option or a path, approved for one concrete call
     (`command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but the
     worker's own `commands` (`command(muster)` allows `muster run -- <anything>`)."""
-    if not (rule.startswith("command(") and rule.endswith(")")):
-        return True
-    words = rule[len("command("):-1].split()
+    parsed = _AGY_RULE.match(rule)
+    if not parsed:
+        return False
+    kind, target = parsed.groups()
+    if kind != "command":
+        return kind in AGY_OTHER_RULE_KINDS
+    words = target.split()
     names = agy_prog_names(words[0]) if words else set()
     if "muster" in names:
         return " ".join(words) in commands
@@ -4044,7 +4053,7 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
         settings["allowNonWorkspaceAccess"] = bool(non_workspace)
     perms = user_cfg.get("permissions") if isinstance(user_cfg.get("permissions"), dict) else {}
     allow = [r for r in perms.get("allow") or []
-             if not isinstance(r, str) or agy_user_rule_kept(r, commands)]
+             if isinstance(r, str) and agy_user_rule_kept(r, commands)]
     for kind, paths in (("read_file", read_only), ("write_file", writable)):
         for path in paths:
             for p in (path, os.path.realpath(path)):

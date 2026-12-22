@@ -527,6 +527,17 @@ class UsersBroadRulesTest(Base):
         self.assertNotIn("/Users/me", got["trustedWorkspaces"])
         self.assertIs(got["allowNonWorkspaceAccess"], False)
 
+    def test_a_rule_that_doesnt_parse_is_dropped(self):
+        odd = ["Command(cp a b)", "COMMAND(git status)", "command (git status)",
+               " command(git status)", "command(git status) ", "command(git status)\n",
+               "command(git status", "git status", "", "unsandboxed(git status)",
+               "Read_file(/x)", "run_command(git status)", None, 7, ["command(cp)"]]
+        kept = ["read_file(/x)", "write_file(/x)", "read_url(example.com)",
+                "execute_url(example.com)", "mcp(github/list_issues)"]
+        allow = self.allow(odd + kept)["allow"]
+        self.assertEqual([r for r in allow if r in odd], [])
+        self.assertEqual(allow[:len(kept)], kept)
+
     def test_the_users_own_file_is_left_alone(self):
         self.allow(self.USERS)
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json")) as f:

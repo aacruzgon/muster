@@ -291,7 +291,9 @@ other and the orchestrator.
     <outside>`), a rule with an option, a path, a quote or a `*` (approved for one call:
     `command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but its own
     `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
-    <outside>`). Your other rules (`read_file(...)`, ...) and all your deny rules are kept.
+    <outside>`). Of your other rules it keeps `read_file`, `write_file`, `read_url`, `execute_url` and `mcp`,
+    and all your deny rules; a rule that doesn't parse as `kind(target)` of one of these kinds
+    (`Command(x)`, `command (x)`, `unsandboxed(x)`) is dropped.
     Needed a dropped rule in a worker? Add its subcommand form to your settings.
     The same file is written at spawn, `resume` and `revive`, whatever `agy_models` says, and
     no `--agy-arg` gets around it: a `--settings` is refused (agy reads the last one, so it
