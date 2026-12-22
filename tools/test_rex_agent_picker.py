@@ -1419,6 +1419,29 @@ class AgentsLuaTest(unittest.TestCase):
                 self.assertEqual([i["id"] for i in out["pick_calls"][0]["items"]], ["1", "2"])
                 self.assertEqual(out["log_calls"], [])
 
+    def test_a_long_error_from_rex_is_capped_at_200_characters(self):
+        stderr = "Error: " + "é" * 400
+        down = dict(self.mac_server(), debian="debian",
+                    rex_exec={"debian do": {"ok": False, "code": 1, "stdout": "", "stderr": stderr}})
+        why = self.go(down)["pick_calls"][0]["items"][-1]["subtitle"]
+        self.assertEqual(why, stderr[:199] + "…")
+
+    def test_debians_rows_without_their_string_ids_are_dropped(self):
+        good = self.debian_pane("d1", "good")
+        bad = []
+        for key in ("session_id", "window_id", "block_id"):
+            for value in (7, None):
+                pane = self.debian_pane("d2", "bad")
+                if value is None:
+                    del pane[key]
+                else:
+                    pane[key] = value
+                bad.append(pane)
+        scenario = self.debian_up()
+        scenario["rex_exec"]["debian do"] = self.ok(bad + ["junk", good])
+        titles = [i["title"] for i in self.go(scenario)["pick_calls"][0]["items"]]
+        self.assertEqual(titles[2:], ["… working · Claude · Debian › agents › good"])
+
     def test_no_agents_anywhere_but_an_unreached_debian_says_so(self):
         out = self.go({"debian": "debian", "rex_exec": {"debian do": {"ok": False, "timed_out": True}}})
         self.assertEqual(out["result"], "no agents; Debian wasn't reached: no answer in 5 s")
@@ -1447,7 +1470,8 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(out["pick_calls"][0]["items"][2]["detail"], "uwb-5")
 
     def test_debians_text_loses_its_control_characters(self):
-        pane = self.debian_pane("d1", "w\x1b[31m", msg="a\x07b\u202ec", session="s\nt")
+        pane = self.debian_pane("d1", "w\x1b[31m", msg="a\x07b\u202ec", session="s\nt",
+                                app="Cl\u202eaude\x07")
         scenario = self.debian_up()
         scenario["rex_exec"]["debian do"] = self.ok([pane])
         item = self.go(scenario)["pick_calls"][0]["items"][2]
@@ -1465,6 +1489,9 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(titles[0], "… working · Claude · agents › mac-tab")
         self.assertEqual(len(titles), 4)
         self.assertEqual(out["api_calls"], [])
+        # The Mac's read is time-boxed too: with Debian's two calls it fits an action's 30 s.
+        local = next(c for c in out["exec_calls"] if c["argv"][1:2] == ["do"])
+        self.assertLessEqual(local["opts"]["timeout"], 5)
         focus = out["exec_calls"][-1]["argv"]
         self.assertEqual(focus[1:4], ["api", "call", "session.focus_block"])
         self.assertEqual(json.loads(focus[4]), {"session_id": "m-s", "block_id": "b9"})
