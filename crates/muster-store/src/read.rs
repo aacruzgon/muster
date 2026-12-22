@@ -681,11 +681,11 @@ async fn tasks_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Task>, Fail> {
         .collect()
 }
 
+/// A task found by its id, or why its record isn't one.
+type Decoded = (TaskId, Result<Task, BadTask>);
+
 /// As [`tasks_by_id`], a record that doesn't decode or breaks an invariant in its place.
-async fn decoded_by_id(
-    tx: &Tx,
-    ids: &[TaskId],
-) -> Result<Vec<(TaskId, Result<Task, BadTask>)>, Fail> {
+async fn decoded_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Decoded>, Fail> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }

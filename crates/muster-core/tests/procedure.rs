@@ -803,12 +803,15 @@ fn a_decision_step_waits_for_every_answer() {
     assert_eq!(answered.run.step, "merge");
 }
 
+/// A change to a run that no request makes.
+type Damage = fn(&mut Run);
+
 /// A gate needs each earlier step's pass, of its current round and of the current head: a run
 /// that lacks one, however it came to, neither passes nor is reported as reached.
 #[test]
 fn a_gate_needs_every_earlier_pass_of_this_round_and_head() {
     let head = sha(1);
-    let damage: [(&str, fn(&mut Run)); 3] = [
+    let damage: [(&str, Damage); 3] = [
         ("missing", |run| {
             run.evidence.remove("ci");
         }),
