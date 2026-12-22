@@ -307,10 +307,9 @@ DEFINE INDEX machine_sample_age ON machine_sample FIELDS at;
 
 ## The procedures migration
 
-Migration `0012_procedures.surql` adds what [Procedures](procedures.md#contract-and-schema) stores, whose definitions are given there: the `procedure` table, whose guard refuses an update or a delete, and a task's optional `procedure` (its run), `serves` and `decisions`. It widens the event verbs, the notice kinds and a subscription's notices, and extends the [`append_only` guard](#database-guards). Two definitions go beyond that sketch:
+Migration `0012_procedures.surql` adds what [Procedures](procedures.md#contract-and-schema) stores, whose definitions are given there: the `procedure` table, whose guard refuses an update or a delete, and a task's optional `procedure` (its run), `serves` and `decisions`. It widens the event verbs, the notice kinds and a subscription's notices, and extends the [`append_only` guard](#database-guards).
 
-- **`void_spawn_round`, an event on `task`,** adds 1 to the `rev` of a run's spawned task in the transaction that moves the run off its round (its step, round or `awaits` changes, or it ends). A release, a reap or a claim of the spawned task writes that task's record, so it conflicts with the write that voids the round, and its retry reads the round as void ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)). The schema does it, so no query that moves a run can leave it out.
-- **`task_serves`,** an index on `serves.task`, `serves.step` and `serves.round`, finds that spawned task.
+No event on `task` writes another task. On 4.0.1 such an event costs about 2 ms on every write of a task, whether or not its `WHEN` holds: with one, 1,000 creates in one transaction took 3.5 seconds instead of 1.0, and at that rate an import of 10,000 tasks would pass its 30-second deadline. So the transaction that voids a run's round writes the spawned task itself ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)).
 
 `task_run` on `(project, procedure.name, procedure.step)` serves the board of live runs. On 4.0.1 with 500,000 tasks in 50 projects (N4), 10,000 of them with a run, it was built in 1.4 seconds, and the planner sought it by project, name and step, by project and name, and by project alone. A read of the live runs of every project has no prefix to seek and scans the whole table: 122 ms in the same run, on the Mac, with only the fields and indexes the read could use.
 

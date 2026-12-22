@@ -111,7 +111,10 @@ pub struct StepChange {
     pub events: Vec<StepEvent>,
     /// A task to create, with its backlink.
     pub spawn: Option<SpawnTask>,
-    /// A spawned task whose round is void.
+    /// A spawned task whose round is void. The transaction that writes the run must write
+    /// this task too, by closing it or by bumping its `rev`: a claim, a release or an expiry
+    /// of it that read the round as live then conflicts, and its retry sees the round void
+    /// (docs/concurrency.md, "Write skew, and how each rule avoids it").
     pub void: Option<TaskId>,
     /// The task whose expired claim to revive, if any.
     pub revive: Option<TaskId>,

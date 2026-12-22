@@ -2636,10 +2636,11 @@ fn a_claim_of_the_next_ready_task_tries_up_to_five() {
     });
 }
 
-/// The writer of a round and a lease ending both write the spawned task. A
-/// lease ending after the round moved must close the task as superseded.
+/// The write that voids a round bumps the spawned task's `rev` (`StepChange::void`), so a
+/// release that read the round as live conflicts with it, and its retry closes the task as
+/// superseded, as any lease ending after the round moved does.
 #[test]
-fn void_spawn_round_bumps_the_child_and_changes_lease_endings() {
+fn a_lease_ending_that_meets_a_voided_round_closes_the_spawned_task() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
@@ -2703,8 +2704,10 @@ fn void_spawn_round_bumps_the_child_and_changes_lease_endings() {
             };
             server
                 .sql(&format!(
-                    "UPDATE {} SET procedure.ended='detached'",
-                    record(&parent)
+                    "BEGIN; UPDATE {} SET procedure.ended='detached'; \
+                     UPDATE {} SET rev += 1; COMMIT;",
+                    record(&parent),
+                    record(&child)
                 ))
                 .await
                 .unwrap();
