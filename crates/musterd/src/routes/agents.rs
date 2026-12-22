@@ -18,8 +18,10 @@
 //! into any answer.
 //!
 //! It is three reads, not one snapshot: the agents, then the tasks in progress, then the live
-//! subscriptions. A claim or a subscription made between them is shown on an agent already
-//! listed, since a claimer and a subscriber are recorded before they claim or subscribe.
+//! subscriptions. The answer lists the agents of the first read only. An agent first recorded
+//! after that read is missing from this answer, with its claim and subscription, until the next
+//! read; a subscription of an agent the first read did not see is dropped, so it makes no
+//! phantom entry.
 
 use std::collections::{BTreeMap, BTreeSet};
 
