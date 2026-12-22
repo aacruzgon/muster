@@ -6,7 +6,7 @@ use crate::TaskId;
 
 /// Fields supplied in a report or at the start of a run.
 pub type Evidence = BTreeMap<String, EvidenceValue>;
-/// Required fields and their types.
+/// Required fields and their types: at most 32 in a valid definition.
 pub type EvidenceRules = BTreeMap<String, EvidenceKind>;
 
 /// A value supplied as evidence. The definition distinguishes the string types.
@@ -198,6 +198,9 @@ pub enum ProcedureError {
     /// A name is empty, too long, or not a path segment.
     #[error("invalid name {0:?}")]
     Name(String),
+    /// A step, or `[start]`, requires more than 32 evidence fields.
+    #[error("{0} needs more than 32 evidence fields")]
+    EvidenceCount(String),
     /// Two steps have the same name.
     #[error("step {0} is defined twice")]
     DuplicateStep(String),
@@ -257,6 +260,19 @@ fn check_name(name: &str) -> Result<(), ProcedureError> {
     }
 }
 
+/// The most evidence fields a step, or the start, may require. A value is at most 200
+/// characters, so this bounds the evidence a run holds, and with it every reply and change set
+/// that carries the run whole (docs/procedures.md, "The run").
+const EVIDENCE_FIELDS: usize = 32;
+
+/// Checks how many fields `at` requires, and their names, which reports and templates use.
+fn check_evidence(at: &str, rules: &EvidenceRules) -> Result<(), ProcedureError> {
+    if rules.len() > EVIDENCE_FIELDS {
+        return Err(ProcedureError::EvidenceCount(at.to_owned()));
+    }
+    rules.keys().try_for_each(|name| check_name(name))
+}
+
 impl ProcedureDef {
     /// The pass path, in execution order. Every valid step appears exactly once.
     pub(super) fn path(&self) -> Result<Vec<&StepDefinition>, ProcedureError> {
@@ -289,13 +305,15 @@ impl ProcedureDef {
         Ok(path)
     }
 
-    /// Checks the pass path, failure edges, gate configuration and template fields.
+    /// Checks the pass path, failure edges, evidence fields, gate configuration and template
+    /// fields.
     ///
     /// # Errors
     /// Returns the first invalid part of the definition.
     pub fn validate(&self) -> Result<(), ProcedureError> {
         check_name(&self.name)?;
         let path = self.path()?;
+        check_evidence("[start]", &self.start.evidence)?;
         let mut available: BTreeSet<_> = self.start.evidence.keys().map(String::as_str).collect();
         for (index, step) in path.iter().enumerate() {
             if let Some(fail) = &step.on_fail {
@@ -304,6 +322,7 @@ impl ProcedureDef {
                     return Err(ProcedureError::FailurePath(step.name.clone()));
                 }
             }
+            check_evidence(&step.name, &step.evidence)?;
             step.validate_gate()?;
             if let Some(task) = &step.task {
                 let value = |name: &str| {

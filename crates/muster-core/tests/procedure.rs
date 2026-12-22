@@ -994,6 +994,110 @@ fn a_definitions_gates_heads_and_templates_are_checked() {
     }
 }
 
+/// `n` evidence fields of type `text`, each name as long as a name may be.
+fn text_fields(n: usize) -> Value {
+    let fields = (0..n).map(|i| (format!("{i:0>64}"), json!("text")));
+    Value::Object(fields.collect())
+}
+
+/// 16 `record` steps, `s0` to `s15`, that each need `fields` of evidence, as the start does.
+fn wide_definition(fields: usize) -> Value {
+    let step = |n: usize| {
+        let mut step = json!({"name": format!("s{n}"), "kind": "record", "by": "anyone",
+            "evidence": text_fields(fields)});
+        if n < 15 {
+            step["next"] = json!(format!("s{}", n + 1));
+        }
+        step
+    };
+    let steps: Vec<Value> = (0..16).map(step).collect();
+    json!({"name": "wide", "start": {"evidence": text_fields(fields)}, "step": steps})
+}
+
+/// A step and the start each need at most 32 evidence fields, with names as steps have.
+#[test]
+fn a_definitions_evidence_fields_are_limited_and_named() {
+    let long = "n".repeat(65);
+    for (at, step) in [("[start]", None), ("ci", Some(1))] {
+        let with = |evidence: Value| {
+            validated(|d| match step {
+                Some(n) => d["step"][n]["evidence"] = evidence,
+                None => d["start"] = json!({"evidence": evidence}),
+            })
+        };
+        let refused = Err(ProcedureError::EvidenceCount(at.into()));
+        assert_eq!(with(text_fields(33)), refused, "{at}");
+        for name in ["", "a b", "a/b", "{x}", "ñ", long.as_str()] {
+            let refused = Err(ProcedureError::Name(name.into()));
+            assert_eq!(with(json!({ name: "text" })), refused, "{at}");
+        }
+    }
+    // Every step and the start at the limit, and past it. The last is the audit's case: 17
+    // blocks of 6,800 fields, which let one run hold about 67 MiB.
+    for (fields, valid) in [(32, true), (33, false), (6_800, false)] {
+        let wide: ProcedureDef = serde_json::from_value(wide_definition(fields)).unwrap();
+        assert_eq!(wide.validate().is_ok(), valid, "{fields}");
+    }
+}
+
+/// The largest evidence a valid definition lets a run hold, every value 200 four-byte
+/// characters and each pass naming the head beside its own fields, and with it 64 heads and 64
+/// authors: under 500 KB (docs/procedures.md, "The run").
+#[test]
+fn a_runs_evidence_is_bounded_by_its_definition() {
+    let mut wide = wide_definition(32);
+    wide["head"] = json!("head");
+    wide["on_new_head"] = json!("s0");
+    let first = wide["step"][0]["evidence"].as_object_mut().unwrap();
+    first.remove(&format!("{:0>64}", 31));
+    first.insert("head".into(), json!("sha"));
+    let definition: ProcedureDef = serde_json::from_value(wide).unwrap();
+    let head = format!("{:064x}", 64);
+    let full = |fields: usize| -> Evidence {
+        let value = "\u{1f980}".repeat(200);
+        let fields = (0..fields).map(|i| (format!("{i:0>64}"), json!(value)));
+        serde_json::from_value(Value::Object(fields.collect())).unwrap()
+    };
+    let mut world = World::new();
+    world.definition = definition;
+    let (parent, reporter) = (&world.parent, agent(REPORTER));
+    let started = Run::start(
+        parent,
+        &world.definition,
+        1,
+        full(32),
+        &[],
+        &reporter,
+        parent.created_at,
+    );
+    world.run = started.unwrap().run;
+    for n in 1..=64 {
+        let action = StepAction::Head(&format!("{n:064x}"));
+        world.run = world
+            .decide(REPORTER, &Credential::NoToken, None, action)
+            .unwrap()
+            .run;
+    }
+    for n in 0..64 {
+        let name = format!("m{n:0>31}:{n:0>48}");
+        world.run.add_author(&agent(&name)).unwrap();
+    }
+    for n in 0..16 {
+        let mut fields = full(if n == 0 { 31 } else { 32 });
+        fields.insert("head".into(), serde_json::from_value(json!(head)).unwrap());
+        let step = format!("s{n}");
+        let action = passing(&step, &fields);
+        world.run = world
+            .decide(REPORTER, &Credential::NoToken, None, action)
+            .unwrap()
+            .run;
+    }
+    assert_eq!(world.run.ended, Some(RunEnd::Done));
+    assert_eq!(world.run.evidence.len(), 16);
+    let bytes = serde_json::to_vec(&world.run).unwrap().len();
+    assert!((470_000..500_000).contains(&bytes), "{bytes}");
+}
+
 /// A run takes 64 authors and no more: a 65th agent's claim, pass or head is refused, while
 /// one recorded already is still taken.
 #[test]

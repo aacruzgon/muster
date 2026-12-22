@@ -95,7 +95,10 @@ pub struct SpawnTask {
 pub struct StepEvent {
     /// The event verb.
     pub verb: EventVerb,
-    /// The accepted state after this event.
+    /// The accepted state after this event. The run is whole here, and one change may have an
+    /// event for each `decision` step it passes: the store must not write the run's `report` in
+    /// each, or a commit with a large one is a change set no reader of the feed can take
+    /// (docs/concurrency.md, "No reply past the SDK's limit").
     pub after: Run,
     /// The supplied reason, when there is one.
     pub reason: Option<String>,

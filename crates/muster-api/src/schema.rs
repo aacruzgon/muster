@@ -447,6 +447,17 @@ pub(crate) fn run_end() -> Object {
     ))
 }
 
+/// The evidence fields a definition sent to the server may require: their number and names are
+/// `muster_core::ProcedureDef::validate`'s rules. An answer's ([`evidence_rules`]) names no
+/// limit, so a later release may raise it.
+pub(crate) fn evidence_rules_body() -> Object {
+    let name = text("The field's name", Some("^[A-Za-z0-9_-]{1,64}$"));
+    ObjectBuilder::from(evidence_rules())
+        .max_properties(Some(32))
+        .property_names(Some(name))
+        .description(Some("Required evidence fields and their types, at most 32"))
+        .build()
+}
 pub(crate) fn evidence_rules() -> Object {
     use muster_core::EvidenceKind::{Int, Sha, Task, Text};
     ObjectBuilder::new()

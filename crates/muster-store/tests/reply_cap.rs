@@ -31,6 +31,7 @@ use muster_store::{
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
+use serde_json::json;
 
 /// The tests' limit on one reply.
 const CAP: usize = 1 << 20;
@@ -1254,6 +1255,87 @@ fn a_runs_text_never_makes_a_reply_past_the_limit() {
             follow_runs(&server, large).await;
             reads_fit(&store, &ids, large).await;
         }
+    });
+}
+
+/// A run as large as a valid definition lets one be, but for its report: the evidence of 16
+/// steps and the start, 32 fields each of 200 four-byte characters and the head beside a step's
+/// own, 64 heads and 64 authors. (`a_runs_evidence_is_bounded_by_its_definition`, in
+/// `muster-core`, reaches the same size through `decide_step`.)
+fn largest_run() -> serde_json::Value {
+    let text = "\u{1f980}".repeat(200);
+    let block = |head: Option<&str>| {
+        let mut fields: serde_json::Map<_, _> = (0..32)
+            .map(|n| (format!("{n:0>64}"), json!(text)))
+            .collect();
+        if let Some(head) = head {
+            fields.insert("head".to_owned(), json!(head));
+        }
+        fields
+    };
+    let heads: Vec<String> = (0..64).map(|n| format!("{n:064x}")).collect();
+    let authors: Vec<String> = (0..64).map(|n| format!("m{n:0>31}:{n:0>48}")).collect();
+    let mut evidence = serde_json::Map::new();
+    let mut rounds = serde_json::Map::new();
+    for (n, author) in authors.iter().take(16).enumerate() {
+        let step = format!("{n:0>64}");
+        evidence.insert(
+            step.clone(),
+            json!({"fields": block(Some(&heads[63])), "by": author, "round": 1,
+                "at": "2026-11-24T12:00:00Z"}),
+        );
+        rounds.insert(step, json!(1));
+    }
+    json!({"name": "pr", "version": 1, "step": format!("{:0>64}", 15), "round": 1,
+        "since": "2026-11-24T12:00:00Z", "rounds": rounds, "head": heads[63], "heads": heads,
+        "start": block(None), "evidence": evidence, "authors": authors, "breaches": 0,
+        "ended": "done"})
+}
+
+/// The largest run a valid definition allows is read whole by every read, at a 64th of
+/// production's limit; and a commit that writes it beside the most events one step request
+/// makes, 17, each with the run before and after, is a change set the feed reads at half of
+/// that limit (docs/concurrency.md). The run has no report, which is as large as a request:
+/// step 2 must not copy that into each event. (The re-audit of PR #595: with no limit on the
+/// evidence fields one run could hold about 67 MiB, and each read of it reset the connection.)
+#[test]
+fn the_largest_run_and_its_commit_stay_under_the_limit() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let ids = small_tasks(&store).await;
+        let run = largest_run().to_string();
+        assert!((470_000..500_000).contains(&run.len()), "{}", run.len());
+        server
+            .sql(&format!("UPDATE task:['uwb', 1] SET procedure = {run};"))
+            .await
+            .unwrap();
+        reads_fit(&store, &ids, LargeText::Nothing).await;
+        let task = store.task(&ids[0]).await.unwrap();
+        assert_eq!(task.procedure.unwrap().evidence.len(), 16);
+
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.max_reply = 32 << 20;
+        options.transaction_timeout = PATIENT;
+        let half = SurrealStore::open(options).await.unwrap();
+        let all = NonZeroU32::new(1000).unwrap();
+        let sets = half.changes_since(Versionstamp::ZERO, all).await.unwrap();
+        let after = sets.last().unwrap().versionstamp.next().unwrap();
+        server
+            .sql(&format!(
+                "BEGIN; LET $run = {run}; \
+                 LET $rev = (UPDATE ONLY task:['uwb', 1] SET procedure = $run, rev += 1).rev; \
+                 FOR $n IN 0..17 {{ CREATE event SET task = task:['uwb', 1], task_rev = $rev, \
+                    task_seq = $n, actor = 'mac:a', machine = 'mac', verb = 'step_passed', \
+                    at = time::now(), before = {{ procedure: $run }}, \
+                    after = {{ procedure: $run }} }}; COMMIT;"
+            ))
+            .await
+            .unwrap();
+        let read = half.changes_since(after, all).await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].entries.len(), 17);
     });
 }
 

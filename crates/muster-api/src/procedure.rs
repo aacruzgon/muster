@@ -27,7 +27,7 @@ pub enum FieldValue {
 pub struct StartBody {
     /// Required evidence fields and their types.
     #[serde(default)]
-    #[schema(schema_with = schema::evidence_rules)]
+    #[schema(schema_with = schema::evidence_rules_body)]
     pub evidence: BTreeMap<String, EvidenceKind>,
 }
 
@@ -63,7 +63,7 @@ pub struct StepBody {
     pub by: Option<StepBy>,
     /// Required evidence fields and their types.
     #[serde(default)]
-    #[schema(schema_with = schema::evidence_rules)]
+    #[schema(schema_with = schema::evidence_rules_body)]
     pub evidence: BTreeMap<String, EvidenceKind>,
     /// Step after a pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]

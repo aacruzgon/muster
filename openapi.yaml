@@ -4206,6 +4206,7 @@ components:
       properties:
         evidence:
           type: object
+          description: Required evidence fields and their types, at most 32
           additionalProperties:
             type: string
             description: Type of the required field
@@ -4214,6 +4215,11 @@ components:
             - sha
             - text
             - task
+          propertyNames:
+            type: string
+            description: The field's name
+            pattern: ^[A-Za-z0-9_-]{1,64}$
+          maxProperties: 32
       additionalProperties: false
     StartProcedureBody:
       type: object
@@ -4270,6 +4276,7 @@ components:
           - null
         evidence:
           type: object
+          description: Required evidence fields and their types, at most 32
           additionalProperties:
             type: string
             description: Type of the required field
@@ -4278,6 +4285,11 @@ components:
             - sha
             - text
             - task
+          propertyNames:
+            type: string
+            description: The field's name
+            pattern: ^[A-Za-z0-9_-]{1,64}$
+          maxProperties: 32
         kind:
           type: string
           description: The gate's kind
