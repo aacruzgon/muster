@@ -25,7 +25,7 @@ Add this line to `init.lua`, above any action that uses it:
 local muster = require("muster")
 ```
 
-The agent shortcuts in [`tools/rex-agent/rex/agents.lua`](../../tools/rex-agent/README.md#the-rex-pieces) already do. For task titles in your own agent picker, call it once the picker's items are built, where `items[i]` is the row for the pane `panes[i]`, a table with `block_id`:
+[`tools/rex-agent/rex/agents.lua`](../../tools/rex-agent/README.md#the-rex-pieces) now reads each worker's run folder directly (with no dependency on `muster.lua`). For task titles in your own agent picker, call `add_task_titles` once the picker's items are built, where `items[i]` is the row for the pane `panes[i]`, a table with `block_id`:
 
 ```lua
     muster.add_task_titles(items, panes)
