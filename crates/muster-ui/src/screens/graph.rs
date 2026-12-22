@@ -66,6 +66,12 @@ const NODE_MAX: u16 = 30;
 /// The first row of the graph.
 const TOP: u16 = 4;
 
+/// Whether `p` shows and hides the panel in a pane of `cols` columns: from 150 it is
+/// always there, and the text form has none.
+pub fn panel_toggles(cols: u16, pixels: Pixels) -> bool {
+    pixels == Pixels::Drawn && (NARROW_BELOW..PANEL_AT).contains(&cols)
+}
+
 /// Draws the graph in `screen`'s form; returns how far it scrolls.
 pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Options) -> u16 {
     let text = screen.is_text() || c.width() < NARROW_BELOW || c.pixels() == Pixels::TextOnly;
@@ -507,7 +513,10 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: Frontier<'_>, options: &Opt
     let right = cols.saturating_sub(18);
     let closed: usize = picture.closed_folded.values().sum();
     if closed > 0 {
-        let words = if options.expand {
+        let words = if !picture.known {
+            // Neither the epics nor what `e` would draw is known.
+            "◀ closed work is folded"
+        } else if options.expand {
             "◀ closed work past the hops or the columns is folded"
         } else {
             "◀ closed work folds into its epic band · e expands"

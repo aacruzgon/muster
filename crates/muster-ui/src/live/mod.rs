@@ -929,8 +929,12 @@ impl View {
         self.screen.view() == Screen::Graph && self.opened.is_none() && self.details.is_empty()
     }
 
-    /// The graph's own keys: the hops drawn, the critical path, the panel, closed work.
+    /// The graph's own keys: the hops drawn, the critical path, the panel where it isn't
+    /// always there, closed work.
     fn graph_key(&mut self, k: char) -> Step {
+        if k == 'p' && !screens::graph::panel_toggles(self.size.cols, self.pixels()) {
+            return Step::Stay;
+        }
         let options = &mut self.graph.options;
         let hops = options.hops;
         match k {
@@ -1020,6 +1024,14 @@ impl View {
         ));
     }
 
+    /// Whether the next frame may hold pixels.
+    fn pixels(&self) -> Pixels {
+        match self.cell() {
+            Some(_) if self.graphics && !self.text_form && self.size.cols >= 60 => Pixels::Drawn,
+            _ => Pixels::TextOnly,
+        }
+    }
+
     /// The escapes of the next frame, and what the trace says of it; the frame is
     /// then the one shown.
     #[expect(
@@ -1029,10 +1041,7 @@ impl View {
     fn compose(&mut self) -> anyhow::Result<Composed> {
         let size = self.size;
         let cell = self.cell();
-        let pixels = match cell {
-            Some(_) if self.graphics && !self.text_form && size.cols >= 60 => Pixels::Drawn,
-            _ => Pixels::TextOnly,
-        };
+        let pixels = self.pixels();
         let screen = if self.text_form {
             self.screen.text_form()
         } else {
@@ -1441,9 +1450,10 @@ fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
 /// What the graph reader is asked: the tasks and the ready ones, as last listed.
 type GraphAsk = (Vec<TaskView>, Vec<TaskId>);
 
-/// Starts the graph reader on its own thread: it reads, as the viewer, the edges of the
-/// frontier's and the open epics' graphs ([`crate::frontier::read_with`]), keeping those
-/// whose tasks haven't changed. It reads only when asked, the newest ask first.
+/// Starts the graph reader on its own thread: it reads, as the viewer, the graphs of the
+/// open tasks that wait on no other and of the epics, closed ones too
+/// ([`crate::frontier::roots`]), keeping those whose tasks haven't changed. It reads only when
+/// asked, the newest ask first.
 fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<GraphRead>>) {
     let (ask_tx, ask_rx) = mpsc::channel::<GraphAsk>();
     let (tx, rx) = mpsc::channel();
@@ -1980,10 +1990,22 @@ mod tests {
         assert!(!view.graph.options.critical);
         assert_eq!(view.key('e'), Step::Redraw);
         assert!(view.graph.options.expand);
-        // The pane is 120 columns: too few to always have the panel.
-        for shown in [true, false] {
-            assert_eq!(view.key('p'), Step::Redraw);
-            assert_eq!(view.graph.options.panel, shown);
+        // The panel is a toggle from 100 to 149 columns, with pixels: elsewhere `p` keeps
+        // it as it was.
+        (view.size.width_px, view.size.height_px) = (1680, 1120);
+        for (graphics, cols, toggles) in [
+            (false, 120, false),
+            (true, 99, false),
+            (true, 100, true),
+            (true, 149, true),
+            (true, 150, false),
+        ] {
+            (view.graphics, view.size.cols) = (graphics, cols);
+            for shown in [true, false] {
+                let step = if toggles { Step::Redraw } else { Step::Stay };
+                assert_eq!(view.key('p'), step, "{cols} columns");
+                assert_eq!(view.graph.options.panel, toggles && shown);
+            }
         }
         // j and k scroll as far as the frame drawn allows.
         assert_eq!(view.key('j'), Step::Stay);

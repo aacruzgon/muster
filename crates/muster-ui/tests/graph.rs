@@ -391,6 +391,7 @@ fn with_no_graph_read_nothing_is_worked_out_from_the_links_there_are() {
             hasnt(&page, "no epic");
             hasnt(&page, "no open chain");
             hasnt(&page, "nothing blocks");
+            hasnt(&page, "e expands");
         }
     }
 }
