@@ -1979,6 +1979,11 @@ mod tests {
                 "{cols}: {shown}"
             );
         }
+        // On a pane too narrow or too low for it, it is cut, not a panic.
+        for (cols, rows) in (0..=16).flat_map(|c| [0, 1, 2, 10].map(|r| (c, r))) {
+            let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::TextOnly);
+            draw_note(&mut canvas, &note, "@overview");
+        }
         // On a wide pane it stays in the key row.
         let mut canvas = Canvas::new(200, 20, Theme::new(Mode::Dark), Pixels::TextOnly);
         draw_note(&mut canvas, &note, "@overview");

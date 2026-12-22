@@ -98,8 +98,26 @@ impl Screen {
 /// graphics).
 pub const NARROW_BELOW: u16 = 100;
 
+/// The narrowest pane a screen is laid out on. A split or a drag can make one narrower
+/// still, where the layouts have no room to work in.
+pub const LEAST_COLS: u16 = 12;
+
+/// On a pane narrower than [`LEAST_COLS`], says so in place of the screen. Every screen
+/// asks this before it lays anything out.
+fn too_narrow(c: &mut Canvas) -> bool {
+    let narrow = c.width() < LEAST_COLS;
+    if narrow {
+        c.text(0, 0, "too narrow", Pen::new(Ink::Fg2));
+        c.text(0, 1, "q quits", Pen::new(Ink::Fg3));
+    }
+    narrow
+}
+
 /// Draws `screen` of `model` on `canvas`.
 pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
+    if too_narrow(canvas) {
+        return;
+    }
     match screen {
         Screen::Overview if canvas.width() < NARROW_BELOW => narrow::draw(model, canvas),
         Screen::Overview => overview::draw(model, canvas),

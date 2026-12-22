@@ -167,7 +167,7 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         let age = m.ago(item.since);
         c.text_right(col.end().max(at + 6), y, &age, Pen::new(Ink::You));
         let question = crate::markdown::flat(&item.question);
-        c.text_in(x + 2, y + 1, &question, room.saturating_sub(2), Pen::new(Ink::Fg));
+        c.text_in(x + 2, y + 1, &question, room - 2, Pen::new(Ink::Fg));
         // One that holds nothing, as read in this poll, shows its title instead.
         let nothing = item.holding.as_ref().is_some_and(Vec::is_empty)
             && !m.snapshot.busy_notes.contains_key(&item.id);
@@ -176,7 +176,7 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         } else {
             format!("holds {}", m.holding_words(item, "none"))
         };
-        c.text_in(x + 2, y + 2, &holds, room.saturating_sub(2), Pen::new(Ink::Fg2));
+        c.text_in(x + 2, y + 2, &holds, room - 2, Pen::new(Ink::Fg2));
         c.hot(Rect::new(x, y, room, 3), Target::Task(item.id.clone()));
         y += 4;
     }
@@ -318,7 +318,7 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
         Some(said) => format!("{said} · {second}"),
         None => second,
     };
-    c.text_in(x + 2, y + 1, &second, room.saturating_sub(2), Pen::new(second_ink));
+    c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
     c.hot(Rect::new(x, y, room, 2), Target::Agent(s.agent.clone()));
 }
 
@@ -451,7 +451,7 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         if let Some(val) = value {
             let ink = if val > limit { Ink::Warn } else { Ink::Fg };
             let text = format!("{label} {val:.0} {unit}");
-            c.text_in(x + 10, y, &text, room.saturating_sub(10), Pen::new(ink));
+            c.text_in(x + 10, y, &text, room - 10, Pen::new(ink));
         } else {
             let at = c.text(x + 10, y, &format!("{label} "), Pen::new(Ink::Fg2));
             not_yet(c, at, y, col.end().saturating_sub(at), "");
