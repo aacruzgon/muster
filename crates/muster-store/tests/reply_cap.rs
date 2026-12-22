@@ -1034,37 +1034,46 @@ fn audit3_reads_near_their_deadline_keep_what_they_read() {
 #[test]
 fn audit3_a_reread_from_before_the_failed_span_gets_past_it() {
     run(|| async {
-        let Some((server, store)) = env().await else {
-            return;
-        };
-        for _ in 0..400 {
-            server.sql(SMALL).await.unwrap();
+        // The deadline is sized by reads timed just before it is used. Should the load fall
+        // in between, the reader can catch up with no read cut short, which proves nothing:
+        // go again, on a new server, with the reads timed afresh.
+        for _ in 0..3 {
+            if reread_from_before_the_span().await != Some(0) {
+                return;
+            }
         }
-        let thousand = NonZeroU32::new(1000).unwrap();
-        let paging = FeedPaging::new();
-        let small = store
-            .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
-            .await
-            .unwrap();
-        let head = small.last().unwrap().versionstamp.next().unwrap();
-        let _ = large_tasks(&store).await;
-        let first = store.changes_since_paged(head, thousand, &paging).await;
-        assert!(
-            first.is_err(),
-            "a page sized for the small commits: {first:?}"
-        );
-        let deadline = short_deadline(&server, 3, core::time::Duration::from_millis(100)).await;
-        let short = store_with_timeout(&server, deadline).await;
-        let all = whole_feed(&server).await;
-        let (read, log) = catch_up(&short, &paging, Versionstamp::ZERO, thousand, 2000).await;
-        eprintln!("{} calls: {log:?}", log.len());
-        no_two_failures_in_a_row(&log);
-        assert!(
-            cut_short(&log) >= 1,
-            "no read was cut short: the test proves nothing: {log:?}"
-        );
-        assert_eq!(read, all, "every commit once, in order");
+        panic!("no read was cut short in three tries: the test proves nothing");
     });
+}
+
+/// One try of the test above, on a server of its own: how many of the reader's calls were cut
+/// short, or `None` with no server to run on.
+async fn reread_from_before_the_span() -> Option<usize> {
+    let (server, store) = env().await?;
+    for _ in 0..400 {
+        server.sql(SMALL).await.unwrap();
+    }
+    let thousand = NonZeroU32::new(1000).unwrap();
+    let paging = FeedPaging::new();
+    let small = store
+        .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
+        .await
+        .unwrap();
+    let head = small.last().unwrap().versionstamp.next().unwrap();
+    let _ = large_tasks(&store).await;
+    let first = store.changes_since_paged(head, thousand, &paging).await;
+    assert!(
+        first.is_err(),
+        "a page sized for the small commits: {first:?}"
+    );
+    let deadline = short_deadline(&server, 3, core::time::Duration::from_millis(100)).await;
+    let short = store_with_timeout(&server, deadline).await;
+    let all = whole_feed(&server).await;
+    let (read, log) = catch_up(&short, &paging, Versionstamp::ZERO, thousand, 2000).await;
+    eprintln!("{} calls: {log:?}", log.len());
+    no_two_failures_in_a_row(&log);
+    assert_eq!(read, all, "every commit once, in order");
+    Some(cut_short(&log))
 }
 
 // ---------------------------------------------------------------------------------------------
