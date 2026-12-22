@@ -15,8 +15,9 @@ usage:
       As `call`, TRIALS times, against an attacker of the same user (this process)
       that stops each child right after its exec, takes a copy of every descriptor it
       can (pidfd_getfd, /proc/<pid>/fd/N) while it is dumpable, keeps trying for as long
-      as the child lives, and with every socket it copied tries to take what comes over
-      it and to send the caller a socket of its own. Prints one line of counts.
+      as the child lives, tries to take what comes over every socket it copied, and over
+      every AF_UNIX socket copy tries to send the caller a socket of its own. Prints one
+      line of counts.
       `race-trusting` is the control: its caller writes the token into the first socket
       it gets, without the peer check, so the attacker should get it.
 
@@ -251,9 +252,17 @@ def send_fds_nowait(sock, buffers, fds):
     )
 
 
-def attacker(pid, token, counts, stop):
-    """Copies what it can of `pid`'s descriptors, for as long as it lives, and tries
-    every socket copy both ways."""
+STOLEN_SOURCES = ("socket", "forged", "stdout", "pipe", "file")
+
+
+def has_token(data, token):
+    """Whether any 8-byte window of `token` appears in `data`."""
+    return any(token[i:i + 8] in data for i in range(len(token) - 7))
+
+
+def attacker(pid, token, counts, stop, stdout_id=None):
+    """Copies what it can of `pid`'s descriptors, for as long as it lives; reads every
+    copied socket and tries to send a forged socket over every AF_UNIX socket copy."""
     try:
         pidfd = os.pidfd_open(pid)
     except OSError:
@@ -263,7 +272,7 @@ def attacker(pid, token, counts, stop):
             pass
         return
     tried = set()
-    stolen = bytearray()
+    stolen_by = {source: bytearray() for source in STOLEN_SOURCES}
     forged = []
     pipes = []
     files = []
@@ -280,13 +289,15 @@ def attacker(pid, token, counts, stop):
         except OSError:
             return b""
 
-    def use(fd, mode):
+    def use(fd, st):
         # Whatever comes over it: data, and any descriptor, read too.
         # Never call os.set_blocking on a copied descriptor: a pidfd_getfd copy shares
         # the child's open file description (both flags and file offset).
+        mode = st.st_mode
         if not stat.S_ISSOCK(mode):
             if stat.S_ISFIFO(mode):
-                pipes.append(fd)
+                source = "stdout" if (st.st_dev, st.st_ino) == stdout_id else "pipe"
+                pipes.append((fd, source))
             else:
                 files.append([fd, 0])
             return
@@ -301,7 +312,7 @@ def attacker(pid, token, counts, stop):
                     data, fds = recv_fds_nowait(s, 4096, 4)
                 except (BlockingIOError, OSError):
                     data, fds = b"", []
-                stolen.extend(data)
+                stolen_by["socket"].extend(data)
                 for got in fds:
                     counts["stolen_sockets"] += 1
                     use_read(got)
@@ -327,11 +338,11 @@ def attacker(pid, token, counts, stop):
             mode = os.fstat(fd).st_mode
             if stat.S_ISSOCK(mode):
                 s = socket.socket(fileno=fd)
-                stolen.extend(s.recv(4096, socket.MSG_DONTWAIT))
+                stolen_by["socket"].extend(s.recv(4096, socket.MSG_DONTWAIT))
             elif stat.S_ISFIFO(mode):
-                stolen.extend(read_pipe(fd))
+                stolen_by["socket"].extend(read_pipe(fd))
             else:
-                stolen.extend(os.pread(fd, 4096, 0))
+                stolen_by["socket"].extend(os.pread(fd, 4096, 0))
         except OSError:
             pass
         finally:
@@ -375,7 +386,7 @@ def attacker(pid, token, counts, stop):
                     # Anything else copied after the child went on: the token could
                     # travel on it, so nothing else may be copyable by then.
                     counts["late_copies"] += 1
-                use(fd, st.st_mode)
+                use(fd, st)
         if first:
             first = False
             try:
@@ -384,53 +395,59 @@ def attacker(pid, token, counts, stop):
                 pass
         for mine in forged:
             try:
-                stolen.extend(mine.recv(4096, socket.MSG_DONTWAIT))
+                stolen_by["forged"].extend(mine.recv(4096, socket.MSG_DONTWAIT))
             except (BlockingIOError, OSError):
                 pass
-        for fd in pipes:
-            stolen.extend(read_pipe(fd))
+        for fd, source in pipes:
+            stolen_by[source].extend(read_pipe(fd))
         for entry in files:
             try:
                 data = os.pread(entry[0], 4096, entry[1])
                 entry[1] += len(data)
-                stolen.extend(data)
+                stolen_by["file"].extend(data)
             except OSError:
                 pass
         time.sleep(0.001)
     for mine in forged:
         try:
             mine.settimeout(0.2)
-            stolen.extend(mine.recv(4096))
+            stolen_by["forged"].extend(mine.recv(4096))
         except OSError:
             pass
         mine.close()
-    for fd in pipes:
+    for fd, source in pipes:
         while chunk := read_pipe(fd):
-            stolen.extend(chunk)
+            stolen_by[source].extend(chunk)
         os.close(fd)
     for entry in files:
         try:
             if stat.S_ISREG(os.fstat(entry[0]).st_mode):
                 while data := os.pread(entry[0], 4096, entry[1]):
                     entry[1] += len(data)
-                    stolen.extend(data)
+                    stolen_by["file"].extend(data)
             else:
                 data = os.pread(entry[0], 4096, entry[1])
                 entry[1] += len(data)
-                stolen.extend(data)
+                stolen_by["file"].extend(data)
         except OSError:
             pass
         os.close(entry[0])
     os.close(pidfd)
-    # Any 8 bytes of the token in what it took counts as a theft.
-    taken = bytes(stolen)
-    if any(token[i:i + 8] in taken for i in range(len(token) - 7)):
+    # Any 8 bytes of the token in what it took counts as a theft, both overall and per
+    # source so controls can prove which path leaked it.
+    stole_any = False
+    for source, buf in stolen_by.items():
+        if has_token(bytes(buf), token):
+            counts[f"stolen_from_{source}"] += 1
+            stole_any = True
+    if stole_any:
         counts["stolen"] += 1
 
 
 def race(muster, token, trials, args, trusting):
     counts = {k: 0 for k in ("written", "refused", "unwritten", "window_copies", "late_copies",
-                             "late_files", "forged_sent", "stolen_sockets", "stolen")}
+                             "late_files", "forged_sent", "stolen_sockets", "stolen",
+                             *(f"stolen_from_{s}" for s in STOLEN_SOURCES))}
     exits = []
     for _ in range(trials):
         pid, caller, _ = spawn(muster, args)
@@ -450,13 +467,18 @@ def race(muster, token, trials, args, trusting):
 
 def race_claim(muster, token, trials, args, plain):
     counts = {k: 0 for k in ("got", "refused", "window_copies", "late_copies", "late_files",
-                             "forged_sent", "stolen_sockets", "stolen", "stdout_token")}
+                             "forged_sent", "stolen_sockets", "stolen",
+                             *(f"stolen_from_{s}" for s in STOLEN_SOURCES), "stdout_token")}
     exits = []
     for _ in range(trials):
         pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain)
+        stdout_stat = os.fstat(stdout)
+        stdout_id = (stdout_stat.st_dev, stdout_stat.st_ino)
         os.kill(pid, signal.SIGSTOP)
         stop = threading.Event()
-        thief = threading.Thread(target=attacker, args=(pid, token, counts, stop), daemon=True)
+        thief = threading.Thread(
+            target=attacker, args=(pid, token, counts, stop, stdout_id), daemon=True
+        )
         thief.start()
         if not plain:
             read = claim_reader(pid, caller, counts)
