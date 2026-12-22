@@ -10,7 +10,7 @@
 //! over. SIGTERM, SIGHUP and SIGINT leave as a quit does.
 //!
 //! The server is read on threads of its own, so no key waits on it; while it doesn't
-//! answer, it is asked less often ([`pause`]).
+//! answer, it is asked less often.
 
 mod cells;
 mod kitty;
