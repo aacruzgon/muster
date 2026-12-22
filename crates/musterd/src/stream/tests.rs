@@ -369,13 +369,24 @@ async fn each_reader_of_the_feed_has_its_own_paging_on_the_feeds_store() {
     let a = one(taken());
     second.read().await.unwrap();
     let b = one(taken());
-    let _ = crate::reaper::read_clock(&state).await.unwrap();
-    let _ = crate::reaper::read_clock(&state).await.unwrap();
+    let _ = crate::reaper::check_clock(&state).await.unwrap();
+    let _ = crate::reaper::check_clock(&state).await.unwrap();
     let guard = one(taken());
+    let _ = crate::doctor::checks(
+        &state,
+        crate::doctor::read_unread(&state),
+        crate::doctor::Audience::Doctor,
+    )
+    .await;
+    let doctor = one(taken());
     first.read().await.unwrap();
     assert_eq!(one(taken()), a, "a stream keeps its paging");
     assert_ne!(a, b, "each stream has its own");
     assert!(guard != a && guard != b, "and the clock guard its own");
+    assert!(
+        ![a, b, guard].contains(&doctor),
+        "and doctor's clock check, which runs beside the guard's"
+    );
     assert_eq!(
         requests.feed_reads(),
         0,

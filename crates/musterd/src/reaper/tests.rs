@@ -215,7 +215,7 @@ async fn a_write_in_the_clocks_own_millisecond_is_passed_on_recheck() {
     let _ = fx.task().await;
     let commit = fx.clock.now() - ms(1);
     let state = fx.with_clock_samples([commit, commit, commit + ms(1)]);
-    let (now, reading) = read_clock(&state).await.unwrap();
+    let (now, reading) = read_clock(&state, state.guard_paging()).await.unwrap();
     assert_eq!(
         reading.newest.map(Versionstamp::unix_millis),
         u64::try_from(commit.as_millisecond()).ok()
@@ -745,7 +745,7 @@ async fn the_clock_guard_reads_on_past_a_read_cut_short() {
     feed.cut_reads_at.store(1, Ordering::SeqCst);
     // The clock before every commit, so the guard's read holds them all.
     let state = AppState::new(feed, config("PT30S")).with_clock(Arc::new(t0));
-    let (_, reading) = read_clock(&state).await.unwrap();
+    let (_, reading) = read_clock(&state, state.guard_paging()).await.unwrap();
     assert_eq!(reading.newest, Some(newest));
     assert!(!reading.lag_is_lower_bound);
 }
