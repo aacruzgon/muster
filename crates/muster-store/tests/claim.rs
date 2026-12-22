@@ -2666,8 +2666,41 @@ fn void_spawn_round_bumps_the_child_and_changes_lease_endings() {
                 claim_err(&store, A, t0(), by_id(&child, 1)).await,
                 StoreError::NotReady(NotReady::ProcedureAuthor)
             ));
+            if ending == "release" {
+                for project in [None, Some(uwb())] {
+                    let request = next_ready(project, &[]);
+                    let ClaimTarget::NextReady(query) = &request.target else {
+                        unreachable!()
+                    };
+                    assert_eq!(store.ready(query, t0()).await.unwrap()[0].id, child);
+                    assert!(matches!(
+                        claim_err(&store, A, t0(), request).await,
+                        StoreError::NotFound(Missing::ReadyTask)
+                    ));
+                }
+            }
             let held = claim(&store, B, t0(), &child, 1).await;
             let before = rev(&server, &child).await;
+            let pause = Pause::new();
+            let pending = if ending == "release" {
+                let (s, id, token, writer) = (
+                    store.clone(),
+                    child.clone(),
+                    held.token.clone(),
+                    pause.writer(),
+                );
+                let release = tokio::spawn(async move {
+                    let respond = move |task: &Task| {
+                        writer.hold();
+                        response(task)
+                    };
+                    s.release(&at(B, t0()), &id, &token, None, &respond).await
+                });
+                pause.reached().await;
+                Some(release)
+            } else {
+                None
+            };
             server
                 .sql(&format!(
                     "UPDATE {} SET procedure.ended='detached'",
@@ -2679,7 +2712,13 @@ fn void_spawn_round_bumps_the_child_and_changes_lease_endings() {
             let now = t0() + secs(2);
             match ending {
                 "release" => {
-                    release(&store, B, t0(), &child, &held.token).await.unwrap();
+                    pause.release();
+                    let result = fresh(pending.unwrap().await.unwrap().unwrap());
+                    assert_eq!(
+                        result.state().closure().unwrap().outcome,
+                        Outcome::Superseded
+                    );
+                    assert_eq!(pause.calls(), 2);
                 }
                 "expiry" => assert_eq!(store.expire_leases(now).await.unwrap()[0].task, child),
                 _ => assert_eq!(store.expire_all(t0()).await.unwrap()[0].task, child),
