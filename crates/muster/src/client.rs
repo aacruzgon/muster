@@ -12,7 +12,7 @@
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
 //!   deadline is 5 s, two such attempts. While no attempt has reached the server
 //!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
-//!   (requirement N7). Import adds 30 s to the attempt and overall deadline.
+//!   (requirement N7). Import adds 60 s to the attempt and overall deadline.
 //!   The 3 s bound only resolving and connecting: an attempt that
 //!   connects within them has until the 5 s deadline for its answer. A write carries
 //!   one idempotency key, made when the write starts and sent again with every retry,
@@ -492,7 +492,7 @@ impl Client {
         self.send(method, path, query, None)
     }
 
-    /// One Muster JSONL file, with one key across retries. The server gets 30 s for
+    /// One Muster JSONL file, with one key across retries. The server gets 60 s for
     /// the transaction alone, in addition to receiving and decoding the file.
     pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ClientError> {
         let request = Prepared {
@@ -503,7 +503,7 @@ impl Client {
             body: Some(body),
             key: Some(new_key().map_err(ClientError::Key)?),
         };
-        interpret(&self.waiting(Duration::from_secs(30)).exchange(&request)?)
+        interpret(&self.waiting(Duration::from_secs(60)).exchange(&request)?)
     }
 
     fn send<T: DeserializeOwned>(

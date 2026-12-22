@@ -49,6 +49,50 @@ fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
 }
 
+/// Run a small import with a stand-in delay after its first database wait.
+async fn delayed_import(
+    store: &SurrealStore,
+    project: &str,
+    delay: Duration,
+) -> StoreResult<Written<Imported>> {
+    use core::task::{Context, Waker};
+
+    let source = file(project, 1);
+    let ctx = ctx("mac:x", project, 1, Timestamp::now());
+    let mut import = core::pin::pin!(store.import(&ctx, &source, &respond));
+    tokio::time::pause();
+    assert!(
+        import
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    tokio::time::advance(delay).await;
+    // Resume before awaiting database I/O so Tokio does not auto-advance to the deadline.
+    tokio::time::resume();
+    import.await
+}
+
+#[test]
+fn import_can_take_past_thirty_seconds_but_times_out_after_sixty() {
+    crate::surreal::tests::run_on_one_thread(|| async {
+        let store = mem_store().await;
+        let imported = delayed_import(&store, "within", Duration::from_secs(45))
+            .await
+            .unwrap();
+        assert!(matches!(imported, Written::Fresh(_)));
+
+        let error = delayed_import(&store, "late", Duration::from_secs(61))
+            .await
+            .unwrap_err();
+        let StoreError::Unavailable(source) = error else {
+            panic!("expected an unavailable database, got {error}");
+        };
+        let timeout = source.downcast_ref::<crate::TransactionTimedOut>().unwrap();
+        assert_eq!(timeout.after, Duration::from_secs(60));
+    });
+}
+
 /// A background read must not decode an import's history, including repeated overlap reads.
 /// The stream still gets that history, and adjacent normal commits keep their stamps/events.
 #[test]

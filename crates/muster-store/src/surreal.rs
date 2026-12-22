@@ -87,7 +87,7 @@ pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(4);
 /// How long an import may take, its one transaction and every conflict retry included
 /// (docs/procedures.md, "takes up to 10,000 tasks"): far past [`TRANSACTION_TIMEOUT`], since
 /// one commit writes the whole file.
-const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -3870,7 +3870,7 @@ pub(crate) mod tests {
     }
 
     /// [`run`] on one thread, the only runtime whose clock [`suspend`] can stop.
-    fn run_on_one_thread<F, Fut>(f: F)
+    pub(crate) fn run_on_one_thread<F, Fut>(f: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()>,
