@@ -994,6 +994,57 @@ fn a_definitions_gates_heads_and_templates_are_checked() {
     }
 }
 
+/// A run takes 64 authors and no more: a 65th agent's claim, pass or head is refused, while
+/// one recorded already is still taken.
+#[test]
+fn a_65th_author_is_refused() {
+    let mut world = World::new();
+    assert_eq!(world.run.authors, BTreeSet::from([agent(WORKER)]));
+    for n in 2..=64 {
+        let author = agent(&format!("mac:author-{n}"));
+        assert_eq!(world.run.add_author(&author), Ok(()), "{n}");
+    }
+    let full = world.run.clone();
+    assert_eq!(full.authors.len(), 64);
+    let refused = world.run.add_author(&agent("mac:author-65"));
+    assert_eq!(refused, Err(GateError::AuthorLimit));
+    assert_eq!(world.run.add_author(&agent("mac:author-64")), Ok(()));
+    assert_eq!(world.run, full);
+
+    // The holder of the run's task reports a head as its author.
+    world.parent = held("pr-1", "mac:author-65", token(0));
+    let head = sha(1);
+    let action = StepAction::Head(&head);
+    let refused = world.decide("mac:author-65", &holding(0), None, action);
+    assert_eq!(refused, Err(GateError::AuthorLimit));
+    world.parent = held("pr-1", "mac:author-64", token(0));
+    let taken = world.decide("mac:author-64", &holding(0), None, action);
+    assert_eq!(taken.unwrap().run.head, Some(head));
+}
+
+/// A run sees 64 heads and no more; it can still go back to one it has seen.
+#[test]
+fn a_65th_head_is_refused() {
+    let mut world = World::new();
+    for n in 1..=64 {
+        let action = StepAction::Head(&sha(n));
+        let change = world.decide(REPORTER, &Credential::NoToken, None, action);
+        world.store(change.unwrap(), "");
+    }
+    assert_eq!(world.run.heads.len(), 64);
+    let (seen, new) = (sha(1), sha(65));
+    for credential in [Credential::NoToken, Credential::Force] {
+        let refused = world.decide(REPORTER, &credential, None, StepAction::Head(&new));
+        assert_eq!(refused, Err(GateError::HeadLimit));
+    }
+    // A pass of the `work` step that names a new head reports it too.
+    let fields = evidence("build", &new);
+    let refused = world.decide(WORKER, &holding(0), None, passing("build", &fields));
+    assert_eq!(refused, Err(GateError::HeadLimit));
+    let back = forced(&world, StepAction::Head(&seen)).unwrap();
+    assert_eq!((back.run.heads.len(), back.run.head), (64, Some(seen)));
+}
+
 /// `exclude` is a set that grows, and a definition takes only the values this build enforces:
 /// one it doesn't know would leave the exclusion unkept.
 #[test]
