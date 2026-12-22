@@ -55,6 +55,11 @@ local MARK = { blocked = "⚠︎ needs you", error = "✕ error", done = "✓ do
                working = "… working", idle = "· idle" }
 local ENDED_STATUS = { closed = "closed", blocked = "blocked", released = "open" }
 
+-- How rows and notes name the other machine: "Debian", or else what `agents.debian` says.
+local function host_name(server)
+  return server == "debian" and "Debian" or server
+end
+
 local function trim(s)
   if type(s) ~= "string" then return "" end
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -426,7 +431,9 @@ function M.all_panes(ctx)
   if M.debian then
     local theirs, why = debian_panes()
     for _, p in ipairs(theirs) do panes[#panes + 1] = p end
-    if why then notes[#notes + 1] = { title = "Debian wasn't reached", subtitle = why } end
+    if why then
+      notes[#notes + 1] = { title = host_name(M.debian) .. " wasn't reached", subtitle = why }
+    end
   end
   return panes, notes
 end
@@ -444,7 +451,7 @@ local function go_to(p, away)
 end
 
 local function line(p)
-  local session = p.server and ("Debian › " .. p.session) or p.session
+  local session = p.server and (host_name(p.server) .. " › " .. p.session) or p.session
   return string.format("%s · %s · %s › %s", MARK[p.state] or p.state, p.app, session, p.window)
 end
 

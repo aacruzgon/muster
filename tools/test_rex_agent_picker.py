@@ -1419,6 +1419,19 @@ class AgentsLuaTest(unittest.TestCase):
                 self.assertEqual([i["id"] for i in out["pick_calls"][0]["items"]], ["1", "2"])
                 self.assertEqual(out["log_calls"], [])
 
+    def test_rows_and_the_note_use_the_configured_name(self):
+        scenario = self.debian_up(debian="pc")
+        scenario["rex_exec"] = {"pc do": scenario["rex_exec"]["debian do"]}
+        out = self.go(scenario)
+        self.assertEqual(out["pick_calls"][0]["items"][2]["title"],
+                         "⚠︎ needs you · Claude · pc › agents › m-there")
+        status = next(c for c in out["exec_calls"] if c["argv"][0] == "/fake/bin/rex-agent")
+        self.assertEqual(status["argv"][1:3], ["--host", "pc"])
+
+        scenario["rex_exec"] = {"pc do": {"ok": False, "timed_out": True}}
+        items = self.go(scenario)["pick_calls"][0]["items"]
+        self.assertEqual(items[-1]["title"], "pc wasn't reached")
+
     def test_a_long_error_from_rex_is_capped_at_200_characters(self):
         stderr = "Error: " + "é" * 400
         down = dict(self.mac_server(), debian="debian",
