@@ -305,7 +305,8 @@
     "task": {
       "events": {
         "background_task": "DEFINE EVENT background_task ON task WHEN $event = 'UPDATE' THEN { UPSERT type::record('background_change', ['task', record::id($after.id)]) SET task = $after.id, revision = $after.rev, lease_until = $after.claim.lease_until RETURN NONE }",
-        "no_task_delete": "DEFINE EVENT no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' }"
+        "no_task_delete": "DEFINE EVENT no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' }",
+        "void_spawn_round": "DEFINE EVENT void_spawn_round ON task WHEN $event = 'UPDATE' AND $before.procedure.awaits != NONE AND $before.procedure.ended = NONE AND ($after.procedure.awaits != $before.procedure.awaits OR $after.procedure.ended != NONE OR $after.procedure.step != $before.procedure.step OR $after.procedure.round != $before.procedure.round) THEN { UPDATE task SET rev += 1 WHERE serves.task = $before.id AND serves.step = $before.procedure.step AND serves.round = $before.procedure.round RETURN NONE }"
       },
       "fields": {
         "acceptance": "DEFINE FIELD acceptance ON task TYPE array<string> DEFAULT [] PERMISSIONS FULL",
@@ -350,6 +351,7 @@
       "indexes": {
         "task_body": "DEFINE INDEX task_body ON task FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)",
         "task_run": "DEFINE INDEX task_run ON task FIELDS project, procedure.name, procedure.step",
+        "task_serves": "DEFINE INDEX task_serves ON task FIELDS serves.task, serves.step, serves.round",
         "task_status": "DEFINE INDEX task_status ON task FIELDS project, status, priority",
         "task_status_first": "DEFINE INDEX task_status_first ON task FIELDS status, priority, created_at",
         "task_title": "DEFINE INDEX task_title ON task FIELDS title FULLTEXT ANALYZER words BM25(1.2,0.75)"

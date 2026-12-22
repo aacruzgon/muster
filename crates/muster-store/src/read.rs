@@ -33,8 +33,8 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use muster_core::{
     Actor, AgentId, BlockedOn, EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition,
-    InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness, ReadinessFacts,
-    Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
+    InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness, Revision, Status,
+    SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
@@ -167,7 +167,9 @@ const SIZED_BY_ID: &str = concat!(
 // SurrealDB 4.0.1 seeks both columns of `task_status` only with grouped equality pairs
 // (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
 const READY_IN_PROJECT: &str = concat!(
-    "SELECT *, record::id(id) AS key, ",
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, ",
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
@@ -194,7 +196,9 @@ const READY_IN_PROJECT: &str = concat!(
 // read for the page's rows only. Inside the status pages they were read for every one of the
 // `$upto` rows of each status, so a page further in cost more (GitHub #345).
 const READY_EVERYWHERE: &str = concat!(
-    "SELECT *, id<-blocks<-task.status AS blocker_statuses, \
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "id<-blocks<-task.status AS blocker_statuses, \
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key, ",
     text_len!(),
     " AS size \
@@ -310,6 +314,9 @@ pub(crate) enum BadRecord {
     /// A record's fields don't fit their types.
     #[error("a stored record doesn't decode")]
     Fields(#[source] serde_json::Error),
+    /// A live run names a step absent from its definition.
+    #[error("missing pinned procedure step")]
+    ProcedureStep,
     /// A record's key isn't what its table's ids are.
     #[error("a record key that isn't a {0}'s")]
     Key(&'static str),
@@ -463,10 +470,8 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
 /// A task and what `ready` needs to judge it. The task comes without its large fields
 /// ([`READY_IN_PROJECT`]'s `OMIT`), so it is never handed out: `size` is what they held.
 struct Candidate {
-    task: Task,
+    loaded: crate::commit::Loaded,
     size: u64,
-    blocker_statuses: Vec<Status>,
-    parent_defer_until: Option<Timestamp>,
 }
 
 /// Splits a candidate row into the task and the facts read beside it. The fields the query
@@ -475,15 +480,6 @@ fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
     let serde_json::Value::Object(mut fields) = row else {
         return Err(BadRecord::NotObject.into());
     };
-    let mut extra = |name: &str| {
-        fields
-            .remove(name)
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()))
-    };
-    let blocker_statuses: Vec<Status> =
-        serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
-    let parent_defer: Vec<Option<Timestamp>> =
-        serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
     let size: u64 = serde_json::from_value(fields.remove("size").unwrap_or_default())
         .map_err(BadRecord::Fields)?;
     fields.insert("body".to_owned(), serde_json::Value::String(String::new()));
@@ -491,10 +487,8 @@ fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
         fields.insert(omitted.to_owned(), serde_json::Value::Array(Vec::new()));
     }
     Ok(Candidate {
-        task: stored_task(serde_json::Value::Object(fields))?,
+        loaded: crate::commit::decode_loaded(serde_json::Value::Object(fields))?,
         size,
-        blocker_statuses,
-        parent_defer_until: parent_defer.into_iter().flatten().next(),
     })
 }
 
@@ -599,19 +593,8 @@ async fn ready_listed(
                     continue;
                 }
             };
-            let facts = ReadinessFacts {
-                run_step: None,
-                spawn_round: muster_core::SpawnRound::None,
-                status: c.task.status(),
-                kind: c.task.kind,
-                claim: c.task.claim(),
-                blocker_statuses: &c.blocker_statuses,
-                defer_until: c.task.defer_until,
-                parent_defer_until: c.parent_defer_until,
-                now,
-            };
-            if matches!(assess(&facts), Readiness::Ready(_)) {
-                found.push(c.task);
+            if matches!(assess(&c.loaded.facts(now)), Readiness::Ready(_)) {
+                found.push(c.loaded.task);
                 total = total.saturating_add(c.size);
                 if found.len() >= limit || total >= bytes {
                     return Ok(found);

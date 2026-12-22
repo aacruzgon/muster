@@ -187,7 +187,14 @@ pub(crate) async fn reopen(
         .write_once(ctx, respond, |tx| async move {
             let result = async {
                 let by = Commit::agent(ctx)?;
-                let old = read(&tx, task).await?;
+                let loaded = load(&tx, task).await?;
+                if matches!(
+                    loaded.facts(ctx.now).spawn_round,
+                    muster_core::SpawnRound::Void
+                ) {
+                    return Err(StoreError::NotReady(muster_core::NotReady::VoidRound).into());
+                }
+                let old = loaded.task;
                 let mut place =
                     reopen_as(&tx, &by, &old, Action::Reopen, EventVerb::Reopened).await?;
                 let _ =

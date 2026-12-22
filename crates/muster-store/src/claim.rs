@@ -77,17 +77,24 @@ const REV: Param = Param::new("rev");
 /// claimed is read whole: a page of 50 candidates with 1 MiB bodies was a 50 MiB reply, near the
 /// SDK's 64 MiB limit on one message, past which the SDK resets the connection every request
 /// shares (GitHub #459).
-pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
+pub(super) const CANDIDATES_IN_PROJECT: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 /// Across every project, each live status is read on its own in `task_status_first`'s order and
 /// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`, which says why
 /// they are two `FROM` targets and not an array function's arguments), so a page reads
 /// `$upto = $start + $page` rows of each status, not every live task (GitHub #102), and reads the
 /// graph fields for the page's rows only (GitHub #345).
-pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, \
+pub(super) const CANDIDATES_EVERYWHERE: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "\
     id<-blocks<-task.status AS blocker_statuses, \
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
     OMIT body, report, acceptance, files \
@@ -96,7 +103,8 @@ pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, \
     OMIT body, report, acceptance, files \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 
 /// How many candidates one page of a claim of the next ready task reads.
 const CANDIDATE_PAGE: i64 = 50;
@@ -148,7 +156,7 @@ pub(crate) async fn claim(
                     claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
                 }
                 ClaimTarget::NextReady(query) => {
-                    let loaded = first_ready(&tx, query, ctx.now).await?;
+                    let loaded = first_ready(&tx, query, ctx).await?;
                     claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
                 }
             }
@@ -638,7 +646,7 @@ async fn expire(
 /// and nothing ready is [`Missing::ReadyTask`]. A candidate whose record doesn't decode or
 /// breaks an invariant is logged and passed over, as `ready` passes it over, so one bad record
 /// can't stop every claim.
-async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Loaded, Fail> {
+async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<Loaded, Fail> {
     let labels: Vec<String> = query.labels.iter().cloned().collect();
     if let Some(project) = &query.project {
         let mut res = tx
@@ -668,7 +676,13 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
             let Some(loaded) = claimable(&key, decode_loaded(without_large_fields(row))) else {
                 continue;
             };
-            if matches!(assess(&loaded.facts(now)), Readiness::Ready(_)) {
+            let facts = loaded.facts(ctx.now);
+            if matches!(assess(&facts), Readiness::Ready(_))
+                && !matches!(
+                    decide_claim(&ctx.agent, &facts, loaded.task.last_claim()),
+                    ClaimDecision::Refuse(_)
+                )
+            {
                 // The same snapshot, read whole: what the claim writes and hands out. A record
                 // that breaks an invariant only in a field the candidates leave out (a report
                 // on an open task) is passed over here, as it was when they were read whole.

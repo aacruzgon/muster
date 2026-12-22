@@ -60,3 +60,18 @@ pub(super) fn pending<T>(operation: &'static str) -> std::future::Ready<StoreRes
         operation,
     }))))
 }
+
+// Select the pinned definitions only for procedure tasks. The parent run and its
+// definition are read beside the spawned task, in the same statement snapshot.
+macro_rules! procedure_fields {
+    () => {
+        "serves.task.procedure AS parent_run, \
+         IF procedure != NONE AND procedure.ended = NONE { \
+           type::record('procedure', [record::id(project), procedure.name, procedure.version]).definition.step \
+         } AS run_steps, \
+         IF serves.task.procedure != NONE AND serves.task.procedure.ended = NONE { \
+           type::record('procedure', [record::id(serves.task.project), serves.task.procedure.name, serves.task.procedure.version]).definition.step \
+         } AS parent_steps, "
+    };
+}
+pub(crate) use procedure_fields;

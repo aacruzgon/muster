@@ -61,3 +61,14 @@ DEFINE EVENT OVERWRITE append_only ON event
 
 -- muster: next request
 DEFINE INDEX IF NOT EXISTS task_run ON task FIELDS project, procedure.name, procedure.step;
+
+-- A claim ending on the old round must conflict with the write that voids it.
+DEFINE INDEX IF NOT EXISTS task_serves ON task FIELDS serves.task, serves.step, serves.round;
+DEFINE EVENT IF NOT EXISTS void_spawn_round ON task
+  WHEN $event = 'UPDATE' AND $before.procedure.awaits != NONE AND $before.procedure.ended = NONE
+    AND ($after.procedure.awaits != $before.procedure.awaits OR $after.procedure.ended != NONE
+      OR $after.procedure.step != $before.procedure.step OR $after.procedure.round != $before.procedure.round)
+  THEN {
+    UPDATE task SET rev += 1 WHERE serves.task = $before.id
+      AND serves.step = $before.procedure.step AND serves.round = $before.procedure.round RETURN NONE
+  };

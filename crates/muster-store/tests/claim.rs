@@ -2635,3 +2635,64 @@ fn a_claim_of_the_next_ready_task_tries_up_to_five() {
         }
     });
 }
+
+/// The writer of a round and a lease ending both write the spawned task. A
+/// lease ending after the round moved must close the task as superseded.
+#[test]
+fn void_spawn_round_bumps_the_child_and_changes_lease_endings() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        server.sql("CREATE procedure:['uwb','pr',1] SET project=project:uwb, name='pr',
+            version=1, defined_by='mac:a', defined_at=time::now(),
+            definition={step:[{name:'audit',kind:'task',task:{title:'Review',body:'',exclude:'authors'}}]};").await.unwrap();
+        for ending in ["release", "expiry", "expire-all"] {
+            let parent = create(&store, "run").await;
+            let child = create(&store, "review").await;
+            server
+                .sql(&format!(
+                    "UPDATE {} SET procedure={{name:'pr', version:1, step:'audit',
+                since:'2026-11-24T12:00:00Z', round:1, rounds:{{audit:1}}, heads:[], start:{{}},
+                evidence:{{}}, authors:['{A}'], awaits:'{child}', breaches:0}};
+                UPDATE {} SET serves={{task:{}, step:'audit', round:1}};",
+                    record(&parent),
+                    record(&child),
+                    record(&parent)
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                claim_err(&store, A, t0(), by_id(&child, 1)).await,
+                StoreError::NotReady(NotReady::ProcedureAuthor)
+            ));
+            let held = claim(&store, B, t0(), &child, 1).await;
+            let before = rev(&server, &child).await;
+            server
+                .sql(&format!(
+                    "UPDATE {} SET procedure.ended='detached'",
+                    record(&parent)
+                ))
+                .await
+                .unwrap();
+            assert_eq!(rev(&server, &child).await, before + 1);
+            let now = t0() + secs(2);
+            match ending {
+                "release" => {
+                    release(&store, B, t0(), &child, &held.token).await.unwrap();
+                }
+                "expiry" => assert_eq!(store.expire_leases(now).await.unwrap()[0].task, child),
+                _ => assert_eq!(store.expire_all(t0()).await.unwrap()[0].task, child),
+            }
+            let task = store.task(&child).await.unwrap();
+            assert_eq!(task.state().closure().unwrap().outcome, Outcome::Superseded);
+            assert!(renew(&store, B, now, &child, &held.token, 1).await.is_err());
+            assert!(matches!(
+                store
+                    .reopen(&at(A, now), &child, "again".into(), &response)
+                    .await,
+                Err(StoreError::NotReady(NotReady::VoidRound))
+            ));
+        }
+    });
+}
