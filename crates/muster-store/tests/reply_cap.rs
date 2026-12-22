@@ -546,12 +546,16 @@ fn audit_one_expire_all_of_large_held_tasks_is_a_change_set_the_feed_can_read() 
 const SMALL: &str = "CREATE event SET actor = 'admin', machine = 'musterd', \
     verb = 'expired', at = time::now();";
 
+/// A deadline no read here comes near, even on a loaded machine.
+const PATIENT: core::time::Duration = core::time::Duration::from_secs(60);
+
 /// A store on `server` whose replies have the SDK's own limit, to read the whole feed in one
-/// call as the reference a reader with [`CAP`] must match.
+/// call as the reference a reader with [`CAP`] must match. Its deadline is [`PATIENT`]: a read
+/// cut short at half of it would leave the reference short.
 async fn reference(server: &ScratchServer) -> SurrealStore {
-    SurrealStore::open(as_user(server, server.musterd().unwrap()))
-        .await
-        .unwrap()
+    let mut options = as_user(server, server.musterd().unwrap());
+    options.transaction_timeout = PATIENT;
+    SurrealStore::open(options).await.unwrap()
 }
 
 /// A reader at the head of the feed, its pages grown on small commits, meets a burst of
@@ -797,6 +801,42 @@ async fn store_with_timeout(server: &ScratchServer, timeout: core::time::Duratio
     panic!("no store with a deadline of {timeout:?}: {last:?}")
 }
 
+/// A short call deadline for a catch-up over the feed, sized by this machine as it is now:
+/// `reads` times the fastest of three reads of the whole feed, and at least `least`. A fixed one
+/// is too short on a loaded machine, where not even a store or a page of one change set fits
+/// within it. A catch-up below reads its feed a few change sets a page, several times slower
+/// than a whole read and more than `reads` times, so its reads are cut short all the same.
+async fn short_deadline(
+    server: &ScratchServer,
+    reads: u32,
+    least: core::time::Duration,
+) -> core::time::Duration {
+    let mut fastest = PATIENT;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let _ = whole_feed(server).await;
+        fastest = fastest.min(started.elapsed());
+    }
+    let deadline = (fastest * reads).max(least);
+    eprintln!("the whole feed read in {fastest:?}: a deadline of {deadline:?}");
+    deadline
+}
+
+/// The calls that returned what they had read before the feed's end.
+fn cut_short(log: &[Call]) -> usize {
+    log.iter()
+        .filter(|call| {
+            matches!(
+                call,
+                Call::Read {
+                    cut_short: true,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
 /// The whole feed, read on a store with the SDK's own limit, a thousand commits a call.
 async fn whole_feed(server: &ScratchServer) -> Vec<muster_store::ChangeSet> {
     let store = reference(server).await;
@@ -961,33 +1001,26 @@ fn audit3_reads_near_their_deadline_keep_what_they_read() {
         let Some((server, store)) = env().await else {
             return;
         };
-        let _ = store;
-        let short = store_with_timeout(&server, core::time::Duration::from_millis(120)).await;
         for _ in 0..1500 {
             server.sql(SMALL).await.unwrap();
         }
-        sized_tasks(&short, "big", 20, 60).await;
+        sized_tasks(&store, "big", 20, 60).await;
         for _ in 0..500 {
             server.sql(SMALL).await.unwrap();
         }
+        let deadline = short_deadline(&server, 1, core::time::Duration::from_millis(120)).await;
+        let short = store_with_timeout(&server, deadline).await;
         let thousand = NonZeroU32::new(1000).unwrap();
         let all = whole_feed(&server).await;
         let paging = FeedPaging::new();
         let (read, log) = catch_up(&short, &paging, Versionstamp::ZERO, thousand, 2000).await;
-        let cut = log
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c,
-                    Call::Read {
-                        cut_short: true,
-                        ..
-                    }
-                )
-            })
-            .count();
+        let cut = cut_short(&log);
         eprintln!("{} calls, {cut} cut short: {log:?}", log.len());
         no_two_failures_in_a_row(&log);
+        assert!(
+            cut >= 1,
+            "no read was cut short: the test proves nothing: {log:?}"
+        );
         assert_eq!(read.len(), all.len());
         assert_eq!(read, all, "every commit once, in order");
     });
@@ -1019,11 +1052,16 @@ fn audit3_a_reread_from_before_the_failed_span_gets_past_it() {
             first.is_err(),
             "a page sized for the small commits: {first:?}"
         );
-        let short = store_with_timeout(&server, core::time::Duration::from_millis(100)).await;
+        let deadline = short_deadline(&server, 3, core::time::Duration::from_millis(100)).await;
+        let short = store_with_timeout(&server, deadline).await;
         let all = whole_feed(&server).await;
         let (read, log) = catch_up(&short, &paging, Versionstamp::ZERO, thousand, 2000).await;
         eprintln!("{} calls: {log:?}", log.len());
         no_two_failures_in_a_row(&log);
+        assert!(
+            cut_short(&log) >= 1,
+            "no read was cut short: the test proves nothing: {log:?}"
+        );
         assert_eq!(read, all, "every commit once, in order");
     });
 }
