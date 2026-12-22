@@ -305,15 +305,19 @@ def attacker(pid, token, counts, stop):
                 for got in fds:
                     counts["stolen_sockets"] += 1
                     use_read(got)
-            # A socket of its own to the caller, whose peer it reads.
-            mine, theirs = socket.socketpair()
-            try:
-                send_fds_nowait(s, [b"\n"], [theirs.fileno()])
-                counts["forged_sent"] += 1
-                forged.append(mine)
-            except OSError:
-                mine.close()
-            theirs.close()
+            # A socket of its own to the caller, whose peer it reads. Only Unix sockets
+            # carry SCM_RIGHTS: on Linux, sendmsg with SCM_RIGHTS on a TCP socket ignores
+            # the control message and sends the payload byte onto the HTTP stream, turning
+            # a plain claim's request into an empty line (404).
+            if s.family == socket.AF_UNIX:
+                mine, theirs = socket.socketpair()
+                try:
+                    send_fds_nowait(s, [b"\n"], [theirs.fileno()])
+                    counts["forged_sent"] += 1
+                    forged.append(mine)
+                except OSError:
+                    mine.close()
+                theirs.close()
         finally:
             s.close()
 
