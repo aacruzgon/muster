@@ -1,4 +1,6 @@
 //! Drive the PR gates with valid, stale, unauthorized and out-of-order requests.
+use std::collections::BTreeSet;
+
 use muster_core::{
     AgentId, Claim, ClaimEpoch, ClaimMode, ClaimToken, Credential, Evidence, EvidenceValue,
     GateActor, GateError, Priority, ProcedureDef, Readiness, Revision, Run, RunEnd, Serves,
@@ -27,7 +29,7 @@ fn held(id: &str, holder: &str, token: char) -> Task {
         claim_epoch: claim.epoch,
         state: TaskState::InProgress(claim),
         last_claim: None,
-        labels: Default::default(),
+        labels: BTreeSet::new(),
         acceptance: vec![],
         files: vec![],
         defer_until: None,
