@@ -369,16 +369,58 @@ async fn each_reader_of_the_feed_has_its_own_paging_on_the_feeds_store() {
     let a = one(taken());
     second.read().await.unwrap();
     let b = one(taken());
-    let _ = crate::reaper::read_clock(&state).await.unwrap();
-    let _ = crate::reaper::read_clock(&state).await.unwrap();
+    let _ = crate::reaper::check_clock(&state).await.unwrap();
+    let _ = crate::reaper::check_clock(&state).await.unwrap();
     let guard = one(taken());
+    let _ = crate::doctor::checks(
+        &state,
+        crate::doctor::read_unread(&state),
+        crate::doctor::Audience::Doctor,
+    )
+    .await;
+    let doctor = one(taken());
     first.read().await.unwrap();
     assert_eq!(one(taken()), a, "a stream keeps its paging");
     assert_ne!(a, b, "each stream has its own");
     assert!(guard != a && guard != b, "and the clock guard its own");
+    assert!(
+        ![a, b, guard].contains(&doctor),
+        "and doctor's clock check, which runs beside the guard's"
+    );
     assert_eq!(
         requests.feed_reads(),
         0,
         "no read of the feed on the requests' store"
     );
+}
+
+/// A read cut short isn't the feed's end: the stream's next goes on past its last change
+/// set, never back over the overlap (GitHub #527).
+#[tokio::test]
+async fn a_stream_goes_on_past_a_read_cut_short() {
+    let (clock, mem) = store().await;
+    let _ = mem
+        .create_task(&ctx(&clock, 1), new_task(), &rsp)
+        .await
+        .unwrap();
+    let resume = last_cursor(&mem).await;
+    for n in 2..=4 {
+        let _ = mem
+            .create_task(&ctx(&clock, n), new_task(), &rsp)
+            .await
+            .unwrap();
+    }
+    let newest = last_cursor(&mem).await.stamp;
+    let feed = Arc::new(Hooked::new(Arc::clone(&mem)));
+    feed.cut_reads_at.store(1, Ordering::SeqCst);
+    let now = clock.clone();
+    let state = AppState::new(feed, config()).with_clock(Arc::new(move || now.now()));
+    let mut follow = Follow::new(state, Some(resume));
+    // The overlap before the cursor holds the project's commit and the first task's: one
+    // read each.
+    for _ in 0..5 {
+        follow.read().await.unwrap();
+    }
+    assert_eq!(follow.feed.newest(), Some(newest));
+    assert_eq!(follow.ready.len(), 3, "each commit after the cursor, once");
 }

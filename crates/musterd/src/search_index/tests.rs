@@ -14,15 +14,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_core::{IdempotencyKey, NoteKind, Priority, SearchText, TaskId, TaskKind, Title};
+use muster_core::{
+    IdempotencyKey, NoteKind, Priority, SearchText, TaskId, TaskKind, Title, Versionstamp,
+};
 use muster_search::{Builder, SearchIndex, TaskText};
 use muster_store::{NewTask, RequestHash, Store, StoredResponse, WriteContext, Written};
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
 
-use super::{IndexState, Mark, NotReady, run};
+use super::{IndexState, Mark, NotReady, read_feed, run};
 use crate::AppState;
 use crate::config::Config;
+use crate::feed::Follower;
 use crate::notifier::PAGE;
 use crate::notifier::tests::Hooked;
 
@@ -1229,4 +1232,26 @@ mod audit {
         }
         live.write().await.1.abort();
     }
+}
+
+/// A read cut short isn't the feed's end: the keeper reads its next page at once, past it
+/// (GitHub #527).
+#[tokio::test]
+async fn the_keeper_reads_on_past_a_read_cut_short() {
+    let mut fx = Fx::new().await;
+    let mut tasks = BTreeSet::new();
+    for title in ["one", "two", "three"] {
+        tasks.insert(fx.task(title, "").await);
+    }
+    fx.store.cut_reads_at.store(1, Ordering::SeqCst);
+    let mut feed = Follower::new(Versionstamp::ZERO, Versionstamp::ZERO);
+    let read = read_feed(
+        fx.store.as_ref(),
+        &mut feed,
+        &muster_store::FeedPaging::background(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.changed, tasks);
+    assert_eq!(feed.catching_up(), None, "and reads to the feed's end");
 }

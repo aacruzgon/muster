@@ -145,10 +145,10 @@ pub(super) async fn read(
             budget,
             limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS),
         );
-        let rows = match page(tx, FeedTable::Background, from, size).await {
+        let read = page(tx, FeedTable::Background, from, size);
+        let rows = match paging.page(from, size, read).await {
             Ok(rows) => rows,
             Err(e) => {
-                paging.failed(from, size);
                 if found.is_empty() {
                     return Err(e);
                 }
@@ -192,24 +192,16 @@ async fn legacy(
         changes: Vec<Value>,
         projects: Vec<String>,
     }
-    let result = tx
-        .run(
-            Stmt::new(
-                "SELECT stamp, changes, projects FROM background_legacy \
+    let read = tx.run(
+        Stmt::new(
+            "SELECT stamp, changes, projects FROM background_legacy \
         WHERE stamp >= $since AND stamp >= time::millis(time::now() - 30d) * 65536 \
         ORDER BY stamp LIMIT $limit",
-            )
-            .bind(Param::new("since"), since.get())
-            .bind(Param::new("limit"), limit.get()),
         )
-        .await;
-    let mut result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            paging.failed(since, limit);
-            return Err(error);
-        }
-    };
+        .bind(Param::new("since"), since.get())
+        .bind(Param::new("limit"), limit.get()),
+    );
+    let mut result = paging.page(since, limit, read).await?;
     let rows: Vec<Legacy> = result.take(0)?;
     let largest = |past| {
         rows.iter()
@@ -238,6 +230,9 @@ async fn legacy(
         count(0),
         past.map(|past| (count(past), largest(past))),
     );
+    if let Some(last) = rows.last() {
+        paging.read_to(last.stamp);
+    }
     Ok(rows
         .into_iter()
         .map(|row| ChangeSet {

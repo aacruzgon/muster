@@ -70,6 +70,10 @@ pub(crate) struct Hooked {
     hidden_for: Mutex<SignedDuration>,
     /// The paging each read of the feed was given, by its address, in order.
     pub(crate) pagings: Mutex<Vec<u64>>,
+    /// When not zero, a read of the feed returns at most this many change sets, and one that
+    /// left some out says it was cut short ([`FeedPaging::cut_short`]), as the store's does
+    /// after a page that failed or past half its deadline.
+    pub(crate) cut_reads_at: std::sync::atomic::AtomicUsize,
     /// While set, every read of the feed returns no change set, as one made before any commit
     /// would: a test makes several commits and lets the next read find them all at once.
     pub(crate) feed_paused: std::sync::atomic::AtomicBool,
@@ -144,6 +148,7 @@ impl Hooked {
             passed_hidden: std::sync::atomic::AtomicBool::new(false),
             hidden_for: Mutex::new(SignedDuration::ZERO),
             pagings: Mutex::new(Vec::new()),
+            cut_reads_at: std::sync::atomic::AtomicUsize::new(0),
             feed_paused: std::sync::atomic::AtomicBool::new(false),
             fail_after_full: std::sync::atomic::AtomicBool::new(false),
             fail_next: std::sync::atomic::AtomicBool::new(false),
@@ -435,6 +440,11 @@ impl Store for Hooked {
             .unwrap_or_else(PoisonError::into_inner)
             .push(paging.reader());
         let mut page = self.changes_since(since, limit).await?;
+        let cut = self.cut_reads_at.load(std::sync::atomic::Ordering::SeqCst);
+        paging.set_cut_short(cut != 0 && page.len() > cut);
+        if cut != 0 {
+            page.truncate(cut);
+        }
         if paging.is_background() {
             for set in &mut page {
                 let mut projects = Vec::new();
@@ -3893,4 +3903,39 @@ async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
         .await
         .unwrap();
     assert_eq!(quiet.len(), 0);
+}
+
+/// A read cut short isn't the feed's end: the notifier's next goes on past its last change
+/// set. Taken for a short page it would read the overlap again, the same change sets at every
+/// poll, and never get to the commits after them (GitHub #527).
+#[tokio::test]
+async fn the_notifier_goes_on_past_a_read_cut_short() {
+    let mut fx = Fx::new().await;
+    let start = Versionstamp::at(fx.clock.now()).unwrap();
+    for _ in 0..3 {
+        let _ = fx.task().await;
+    }
+    let newest = fx.mem.changes_since(start, super::PAGE).await.unwrap()[2].versionstamp;
+    fx.store
+        .cut_reads_at
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let settings = fx.state.notices().settings();
+    let pusher = crate::push::Pusher::new(
+        std::collections::BTreeMap::new(),
+        settings.rex_program,
+        settings.push_timeout,
+    )
+    .unwrap();
+    let mut notifier = super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher),
+        fx.cursor_path(),
+        super::Start::Cursor(start),
+        Arc::new(crate::config::RetrySchedule::default()),
+    );
+    // The overlap before the cursor holds the two projects' commits too: one read each.
+    for _ in 0..5 {
+        notifier.read_page(fx.clock.now()).await.unwrap();
+    }
+    assert_eq!(notifier.feed.newest(), Some(newest));
 }

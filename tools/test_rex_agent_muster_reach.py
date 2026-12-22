@@ -399,10 +399,10 @@ class UsersBroadRulesTest(Base):
                "git status --short", "gh pr checks 12", "npm test", "sd a b /Users/me/x",
                "xargs rm /Users/me")
 
-    def allow(self, users):
+    def allow(self, users, **more):
         os.makedirs(os.path.expanduser("~/.gemini/antigravity-cli"), exist_ok=True)
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
-            json.dump({"permissions": {"allow": users, "deny": ["command(sleep *)"]},
+            json.dump({"permissions": dict({"allow": users, "deny": ["command(sleep *)"]}, **more),
                        "trustedWorkspaces": ["/Users/me"]}, f)
         path = self.ra.write_agy_settings(self.tmp.name, [])
         with open(path) as f:
@@ -432,6 +432,65 @@ class UsersBroadRulesTest(Base):
             self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
         for rule in self.KEPT:
             self.assertTrue(self.ra.agy_user_rule_kept(rule), rule)
+
+    def test_a_rule_with_anything_after_its_parenthesis_is_dropped(self):
+        # How agy reads `read_file(/a) command(cp)` is unmeasured, and its docs don't say. Read as
+        # one string it isn't a `kind(target)` rule, so it is dropped whole: if agy reads it as two
+        # rules, the second would allow `command(cp)`, which runs outside the worker's sandbox.
+        for rule in ("read_file(/Users/me/notes) command(cp)", "read_file(/Users/me/notes)x",
+                     "read_file(/Users/me/notes)read_file(/Users/me/x)"):
+            with self.subTest(rule=rule):
+                self.assertFalse(self.ra.agy_user_rule_kept(rule))
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
+
+    def test_a_target_with_a_parenthesis_is_dropped(self):
+        # A path can hold parentheses, and agy's `regex:` targets can hold groups
+        # (`read_file(regex:x(a|b))`). Telling such a target from two rules would need a parser
+        # that guesses how agy reads one, so a read_file rule with a parenthesis in its target is
+        # dropped.
+        for rule in ("read_file(/Users/me/notes (old))", "read_file(regex:x(a|b))",
+                     "read_file(/Users/me/notes))", "read_file(/Users/me/(notes)"):
+            with self.subTest(rule=rule):
+                self.assertFalse(self.ra.agy_user_rule_kept(rule))
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
+
+    def test_a_target_with_a_newline_is_dropped(self):
+        # `.` never matched a newline, so the rule with one was dropped; `[^()]` matched it, and
+        # the rule was kept. A target with a newline is dropped again.
+        for rule in ("read_file(/Users/me/notes\n/Users/me/x)", "read_file(/Users/me/notes\n)"):
+            with self.subTest(rule=repr(rule)):
+                self.assertFalse(self.ra.agy_user_rule_kept(rule))
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
+
+    def test_only_allow_deny_and_ask_of_the_users_permissions_are_copied(self):
+        # Of the user's permissions a worker's file takes allow, deny and ask; an `ask` rule
+        # reaches the worker unchanged, since not copying it would lose its restriction. Any other
+        # key stays theirs. That holds when the allow list changed and when it didn't, since an
+        # unchanged file would leave theirs to agy whole.
+        for label, users in (("changed", ["read_file(/Users/me/notes)"]), ("unchanged", self.ours())):
+            with self.subTest(allow=label):
+                perms = self.allow(users, ask=["command(git push)"], defaultMode="auto",
+                                   Allow=["command(cp)"])
+                self.assertEqual(sorted(perms), ["allow", "ask", "deny"])
+                self.assertEqual(perms["deny"], ["command(sleep *)"])
+                self.assertEqual(perms["ask"], ["command(git push)"])
+
+    def test_an_ask_rule_alone_is_written_when_the_allow_list_is_unchanged(self):
+        # `ask` is the user's only key beyond allow and deny, and their allow list is kept as it
+        # is. The file must still carry the `ask` rule, so the condition that writes its
+        # permissions block has to count `ask`: without the block, the file leaves the user's
+        # permissions to agy as they are, other keys included.
+        perms = self.allow(self.ours(), ask=["command(git push)"])
+        self.assertEqual(sorted(perms), ["allow", "ask", "deny"])
+        self.assertEqual(perms["allow"], self.ours())
+        self.assertEqual(perms["deny"], ["command(sleep *)"])
+        self.assertEqual(perms["ask"], ["command(git push)"])
 
     def test_each_dropped_kind_is_dropped_and_read_file_kept(self):
         for kind in ("command", "write_file", "read_url", "execute_url", "mcp", "unsandboxed",

@@ -3902,14 +3902,21 @@ AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 # `write_file`, which opens the sandbox to writes too. Not `read_url`, which by agy's docs adds
 # its domain to the sandbox's network allowlist; not `execute_url`, which lets the browser
 # subagent open pages there; not `mcp`, which allows a server's tools whatever they do.
-_AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
+# A rule is one `kind(target)` with nothing after its closing parenthesis. The target holds no
+# parenthesis or newline, so a string of two rules (`read_file(/a) command(cp)`) doesn't parse and
+# is dropped whole, and so is a path with a parenthesis or agy's `regex:` target with groups.
+# What that changes depends on the mode. By agy's docs, `--mode auto` (the mode workers run in)
+# reads a path outside the workspace without asking since 1.5.14 (not measured here), so only an
+# `ask` or `deny` rule stops that read; `accept-edits` refused a headless worker one (SKILL.md).
+_AGY_RULE = re.compile(r"([a-z_]+)\(([^()\n]*)\)\Z")
 AGY_INHERITED_KINDS = ("read_file",)
 
 
 def agy_user_rule_kept(rule):
     """Whether an agy worker keeps this allow rule of the user's own settings (#349): one that
     parses as `kind(target)` with a kind in AGY_INHERITED_KINDS. Everything else is dropped, a
-    rule that doesn't parse too (`Command(x)`, `command (x)`, a stray space)."""
+    rule that doesn't parse too (`Command(x)`, `command (x)`, a stray space, two rules in one
+    string)."""
     parsed = _AGY_RULE.match(rule)
     return bool(parsed) and parsed.group(1) in AGY_INHERITED_KINDS
 
@@ -4015,11 +4022,15 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
     on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
     `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
-    Of the user's own permissions, the deny rules are kept, and of their allow rules only the
+    Of the user's own permissions, the deny and ask rules are kept whole (an `ask` rule makes an
+    interactive worker stop and ask, a headless one is refused it, and not copying one would lose
+    that restriction; the user's decision, 2026-12-22), and of their allow rules only the
     `read_file` ones (agy_user_rule_kept, #349): no `command`, `write_file`, `read_url`,
-    `execute_url`, `mcp` or other kind. This file's lists replace theirs. The user's own agy
-    sessions keep all of theirs. `non_workspace`, when not None, sets allowNonWorkspaceAccess (the
-    file tools' writes outside the workspace without asking)."""
+    `execute_url`, `mcp` or other kind. No other key of their
+    permissions is copied, and the file takes allow, deny and ask only, whether or not those lists
+    changed. This file's lists replace theirs. The user's own agy sessions keep all of theirs.
+    `non_workspace`, when not None, sets allowNonWorkspaceAccess (the file tools' writes
+    outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = []
     for folder in folders:
@@ -4049,8 +4060,11 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
             rule = "write_file(%s)" % p
             if p and rule not in deny:
                 deny.append(rule)
-    if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []):
-        settings["permissions"] = dict(perms, allow=allow, deny=deny)
+    ask = perms.get("ask") if isinstance(perms.get("ask"), list) else []
+    ask = [r for r in ask if isinstance(r, str)]
+    if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []) \
+            or set(perms) - {"allow", "deny"}:
+        settings["permissions"] = {"allow": allow, "deny": deny, "ask": ask}
     path = os.path.join(d, "agy-settings.json")
     write_json(path, settings)
     return path

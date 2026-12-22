@@ -2,6 +2,7 @@
 //! tests.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use proptest::test_runner::RngSeed;
 
 use super::{ReaperPass, check_clock, read_clock, reap, run};
 use crate::config::Config;
+use crate::notifier::tests::Hooked;
 use crate::{AppState, ClockState};
 
 fn t0() -> Timestamp {
@@ -213,7 +215,7 @@ async fn a_write_in_the_clocks_own_millisecond_is_passed_on_recheck() {
     let _ = fx.task().await;
     let commit = fx.clock.now() - ms(1);
     let state = fx.with_clock_samples([commit, commit, commit + ms(1)]);
-    let (now, reading) = read_clock(&state).await.unwrap();
+    let (now, reading) = read_clock(&state, state.guard_paging()).await.unwrap();
     assert_eq!(
         reading.newest.map(Versionstamp::unix_millis),
         u64::try_from(commit.as_millisecond()).ok()
@@ -721,4 +723,29 @@ proptest! {
             .unwrap()
             .block_on(simulate(steps));
     }
+}
+
+/// A read cut short isn't the feed's end: the clock guard reads on past it, to the newest
+/// stamp, rather than judge the clock by the change sets it got (GitHub #527).
+#[tokio::test]
+async fn the_clock_guard_reads_on_past_a_read_cut_short() {
+    let mut fx = Fixture::new("PT30S").await;
+    for _ in 0..3 {
+        let _ = fx.task().await;
+    }
+    let newest = fx
+        .store
+        .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .versionstamp;
+    let feed = Arc::new(Hooked::new(Arc::clone(&fx.store)));
+    feed.cut_reads_at.store(1, Ordering::SeqCst);
+    // The clock before every commit, so the guard's read holds them all.
+    let state = AppState::new(feed, config("PT30S")).with_clock(Arc::new(t0));
+    let (_, reading) = read_clock(&state, state.guard_paging()).await.unwrap();
+    assert_eq!(reading.newest, Some(newest));
+    assert!(!reading.lag_is_lower_bound);
 }

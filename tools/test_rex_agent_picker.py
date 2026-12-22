@@ -1,5 +1,6 @@
 """Tests of tools/rex-agent/rex/agents.lua: Muster task titles in the Rex agent picker
-("Agents: Go to…") and `agents_list`, against fixture run folders (GitHub #265).
+("Agents: Go to…") and `agents_list`, against fixture run folders (GitHub #265), and Debian's
+agents beside the Mac's, against fixture `rex` and `rex-agent` calls (GitHub #653).
 
 Runs the real Lua module with a lightweight `rex` API harness using:
   1. Lua 5.1 (`luajit` or `lua5.1`), when on PATH; else
@@ -336,6 +337,18 @@ rex = {
   exec = function(argv, opts)
     exec_calls[#exec_calls + 1] = { argv = argv, opts = opts or {} }
     local prog = argv[1]
+    if prog == "/fake/bin/rex" then
+      -- Keyed by the server and the subcommand: "debian do", "debian api", "local do".
+      local server, verb = "local", argv[2]
+      if argv[2] == "-S" then server, verb = argv[3], argv[4] end
+      local ov = (scenario.rex_exec or {})[server .. " " .. verb]
+      if ov then return ov end
+      return nil, "unexpected rex call: " .. server .. " " .. verb
+    end
+    if prog == "/fake/bin/rex-agent" then
+      if scenario.status_exec then return scenario.status_exec end
+      return nil, "unexpected rex-agent call"
+    end
     if prog == "/bin/ls" then
       if scenario.ls_override then
         local ov = scenario.ls_override
@@ -372,6 +385,8 @@ end
 local M = assert(chunk("agents"))
 if scenario.rex_agent_home ~= nil then M.rex_agent_home = scenario.rex_agent_home end
 if scenario.muster_bin ~= nil then M.muster = scenario.muster_bin end
+M.rex, M.rex_agent = "/fake/bin/rex", "/fake/bin/rex-agent"
+M.debian = scenario.debian -- off unless a scenario names it
 
 local result = nil
 if scenario.mode == "picker_items" then
@@ -382,7 +397,14 @@ elseif scenario.mode == "add_task_titles" then
   result = items
 elseif scenario.mode == "action" then
   local act = assert(actions[scenario.action_name], "unknown action: " .. tostring(scenario.action_name))
-  result = act.run(scenario.ctx or {}, scenario.args or {})
+  if scenario.expect_error then
+    local ok, err = pcall(act.run, scenario.ctx or {}, scenario.args or {})
+    result = { ok = ok, error = tostring(err) }
+  else
+    result = act.run(scenario.ctx or {}, scenario.args or {})
+  end
+elseif scenario.mode == "run_code" then
+  result = assert((loadstring or load)(scenario.code))()
 else
   error("unknown mode: " .. tostring(scenario.mode))
 end
@@ -1222,6 +1244,239 @@ class AgentsLuaTest(unittest.TestCase):
             {"method": "session.focus_block", "args": {"session_id": "s1", "block_id": "b-need"}},
             out["api_calls"],
         )
+
+    # ------------------------------------------------------------ Debian's agents (#653)
+
+    def mac_server(self):
+        """One local session with a working pane and a blocked one, as `rex.call` gives it."""
+        def window(wid, label, bid):
+            block = {"block_id": bid, "creator_name": "com.superlogical.terminal"}
+            return {"window_id": wid, "label": label, "layers": [{"blocks": [block]}]}
+
+        return {
+            "sessions": [{"session_id": "s1", "label": "agents"}],
+            "views": {"s1": {"label": "agents", "windows": [
+                window("w1", "m-working", "b1"), window("w2", "m-blocked", "b2"),
+            ]}},
+            "program_status": {
+                "b1": {"records": [{"id": "", "app": "codex", "state": "working", "msg": "building"}]},
+                "b2": {"records": [{"id": "", "app": "claude-code", "state": "blocked", "msg": "permission"}]},
+            },
+        }
+
+    MAC_LINES = [
+        "⚠︎ needs you · Claude · agents › m-blocked  — permission",
+        "… working · Codex · agents › m-working  — building",
+    ]
+
+    def debian_pane(self, block_id, window, state="working", app="Claude", msg="", session="agents"):
+        return {"session_id": "d-" + session, "session": session, "window_id": "dw-" + window,
+                "window": window, "block_id": block_id, "app": app, "state": state, "msg": msg}
+
+    def ok(self, value):
+        return {"ok": True, "code": 0, "stdout": json.dumps(value), "stderr": ""}
+
+    def debian_up(self, **extra):
+        panes = [
+            self.debian_pane("d1", "m-there", state="blocked", msg="approve"),
+            self.debian_pane("d2", "m-done", state="done", app="Antigravity"),
+            self.debian_pane("d3", "shell", state="idle"),
+        ]
+        secret = "tok_debian_secret_123"
+        status = [
+            {"name": "m-there", "block": "d1", "state": "blocked", "task": "uwb-5 in_progress", "token": secret},
+            {"name": "m-done", "block": "d2", "state": "done", "task": "uwb-6 closed"},
+            {"name": "shell", "block": "d3", "state": "idle", "task": None},
+        ]
+        scenario = dict(
+            self.mac_server(),
+            debian="debian",
+            rex_exec={"debian do": self.ok(panes), "debian api": self.ok({})},
+            status_exec=self.ok(status),
+            muster_exec=self.ok({"tasks": [{"id": "uwb-5", "title": "Fix it on Debian"}]}),
+        )
+        scenario.update(extra)
+        return scenario
+
+    def go(self, scenario, **extra):
+        return self.run_lua(dict(scenario, mode="action", action_name="agents_go", **extra))
+
+    def programs(self, out):
+        names = [c["argv"][0].rsplit("/", 1)[-1] for c in out["exec_calls"]]
+        return [n for n in names if n != "ls"]  # the Mac's own run-folder scan
+
+    def test_debian_agents_follow_the_macs_with_task_titles(self):
+        out = self.go(self.debian_up())
+        items = out["pick_calls"][0]["items"]
+        self.assertEqual([i["id"] for i in items], ["1", "2", "3", "4", "5"])
+        self.assertEqual(
+            [i["title"] for i in items],
+            [
+                "⚠︎ needs you · Claude · agents › m-blocked",
+                "… working · Codex · agents › m-working",
+                "⚠︎ needs you · Claude · Debian › agents › m-there",
+                "✓ done · Antigravity · Debian › agents › m-done",
+                "· idle · Claude · Debian › agents › shell",
+            ],
+        )
+        self.assertEqual([i.get("icon") for i in items], [None, None, "server", "server", "server"])
+        self.assertEqual(items[2]["subtitle"], "uwb-5 · Fix it on Debian  — approve")
+        self.assertEqual(items[2]["detail"], "uwb-5")
+        # A closed task isn't in the open list: its id and status still show.
+        self.assertEqual((items[3]["subtitle"], items[3]["detail"]), ("uwb-6", "uwb-6 · closed"))
+        self.assertNotIn("detail", items[4])
+        self.assertNotIn("tok_debian_secret_123", json.dumps(out))
+
+        # One `rex do` on Debian, one rex-agent call there, one muster call: each time-boxed.
+        self.assertEqual(self.programs(out), ["rex", "rex-agent", "muster"])
+        read, status, _ = [c for c in out["exec_calls"] if c["argv"][0] != "/bin/ls"]
+        self.assertEqual(read["argv"][1:5], ["-S", "debian", "do", "-e"])
+        self.assertEqual(
+            read["argv"][5], f"return loadfile({json.dumps(AGENTS_LUA)})('agents').agent_panes()"
+        )
+        self.assertEqual(status["argv"][1:], ["--host", "debian", "status", "--json"])
+        self.assertLessEqual(read["opts"]["timeout"] + status["opts"]["timeout"], 10)
+
+        listed = self.run_lua(self.debian_up(mode="action", action_name="agents_list"))
+        self.assertEqual(
+            listed["result"].splitlines(),
+            self.MAC_LINES + [
+                "⚠︎ needs you · Claude · Debian › agents › m-there  — uwb-5 · Fix it on Debian  — approve",
+                "✓ done · Antigravity · Debian › agents › m-done  — uwb-6 [closed]",
+                "· idle · Claude · Debian › agents › shell",
+            ],
+        )
+
+    def test_the_script_sent_to_debian_returns_its_panes(self):
+        calls = self.go(self.debian_up())["exec_calls"]
+        sent = next(c["argv"][5] for c in calls if c["argv"][1] == "-S")
+        out = self.run_lua(dict(self.mac_server(), mode="run_code", code=sent))
+        self.assertEqual([p["block_id"] for p in out["result"]], ["b2", "b1"])
+
+    def test_picking_a_debian_agent_focuses_it_there_and_switches_the_app(self):
+        out = self.go(self.debian_up(), pick_return="3")
+        focus = out["exec_calls"][-1]["argv"]
+        self.assertEqual(focus[1:6], ["-S", "debian", "api", "call", "session.focus_block"])
+        self.assertEqual(json.loads(focus[6]), {"session_id": "d-agents", "block_id": "d1"})
+        self.assertNotIn("session.focus_block", [c["method"] for c in out["api_calls"]])
+        self.assertEqual(
+            out["client_calls"],
+            [{"method": "session.select", "args": {"session_id": "d-agents", "window_id": "dw-m-there"}}],
+        )
+
+    def test_a_debian_that_stops_answering_at_the_pick_leaves_the_app_where_it_is(self):
+        scenario = self.debian_up()
+        scenario["rex_exec"]["debian api"] = {"ok": False, "timed_out": True, "stdout": "", "stderr": ""}
+        out = self.go(scenario, pick_return="3", expect_error=True)
+        self.assertFalse(out["result"]["ok"])
+        self.assertIn("couldn't focus the pane: no answer in", out["result"]["error"])
+        self.assertEqual(out["client_calls"], [])
+
+    def test_unreachable_or_slow_debian_leaves_the_macs_agents_and_one_note(self):
+        cases = [
+            ({"ok": False, "code": 1, "stdout": "",
+              "stderr": "Error: connecting to Rex server: no such host\nprobing again\n"},
+             "Error: connecting to Rex server: no such host"),
+            ({"ok": False, "timed_out": True, "stdout": "", "stderr": ""}, "no answer in 5 s"),
+            ({"ok": True, "code": 0, "stdout": "{bad", "stderr": ""}, "rex gave no list of panes"),
+        ]
+        for answer, why in cases:
+            with self.subTest(why=why):
+                down = dict(self.mac_server(), debian="debian", rex_exec={"debian do": answer})
+                out = self.go(down, pick_return="note-1")
+                items = out["pick_calls"][0]["items"]
+                self.assertEqual([i["id"] for i in items], ["1", "2", "note-1"])
+                self.assertEqual(items[2], {"id": "note-1", "title": "Debian wasn't reached", "subtitle": why})
+                # Debian isn't asked anything more, and picking the note goes nowhere.
+                self.assertEqual(self.programs(out), ["rex"])
+                self.assertEqual(out["client_calls"], [])
+                listed = self.run_lua(dict(down, mode="action", action_name="agents_list"))
+                self.assertEqual(
+                    listed["result"].splitlines(),
+                    self.MAC_LINES + ["Debian wasn't reached: " + why],
+                )
+
+    def test_no_agents_anywhere_but_an_unreached_debian_says_so(self):
+        out = self.go({"debian": "debian", "rex_exec": {"debian do": {"ok": False, "timed_out": True}}})
+        self.assertEqual(out["result"], "no agents; Debian wasn't reached: no answer in 5 s")
+        self.assertEqual(out["pick_calls"], [])
+
+    def test_debian_agents_show_without_tasks_when_rex_agent_fails(self):
+        for answer in (
+            {"ok": False, "timed_out": True, "stdout": "", "stderr": ""},
+            {"ok": False, "code": 255, "stdout": "", "stderr": "ssh: connect refused"},
+            {"ok": True, "code": 0, "stdout": "[bad", "stderr": ""},
+        ):
+            with self.subTest(answer=answer):
+                out = self.go(self.debian_up(status_exec=answer))
+                items = out["pick_calls"][0]["items"]
+                self.assertEqual([i["id"] for i in items], ["1", "2", "3", "4", "5"])
+                self.assertEqual(items[2]["subtitle"], "approve")
+                self.assertNotIn("detail", items[2])
+
+    def test_a_live_debian_workers_task_wins_over_an_exited_one_on_the_same_pane(self):
+        status = [
+            {"block": "d1", "state": "exited", "task": "uwb-1 open"},
+            {"block": "d1", "state": "working", "task": "uwb-5 in_progress"},
+            {"block": "d1", "state": "exited", "task": "uwb-2 open"},
+        ]
+        out = self.go(self.debian_up(status_exec=self.ok(status)))
+        self.assertEqual(out["pick_calls"][0]["items"][2]["detail"], "uwb-5")
+
+    def test_debians_text_loses_its_control_characters(self):
+        pane = self.debian_pane("d1", "w\x1b[31m", msg="a\x07b\u202ec", session="s\nt")
+        scenario = self.debian_up()
+        scenario["rex_exec"]["debian do"] = self.ok([pane])
+        item = self.go(scenario)["pick_calls"][0]["items"][2]
+        self.assertEqual(item["title"], "… working · Claude · Debian › s t › w [31m")
+        self.assertTrue(item["subtitle"].endswith("— a bc"), item["subtitle"])
+
+    def test_run_from_a_debian_session_still_reads_and_focuses_the_mac(self):
+        # rex.call goes to Debian then: the Mac's panes come from the Mac's own `rex`.
+        mine = [dict(self.debian_pane("b9", "mac-tab"), session_id="m-s", window_id="m-w")]
+        scenario = self.debian_up(ctx={"server": "debian"}, pick_return="1")
+        scenario["rex_exec"]["local do"] = self.ok(mine)
+        scenario["rex_exec"]["local api"] = self.ok({})
+        out = self.go(scenario)
+        titles = [i["title"] for i in out["pick_calls"][0]["items"]]
+        self.assertEqual(titles[0], "… working · Claude · agents › mac-tab")
+        self.assertEqual(len(titles), 4)
+        self.assertEqual(out["api_calls"], [])
+        focus = out["exec_calls"][-1]["argv"]
+        self.assertEqual(focus[1:4], ["api", "call", "session.focus_block"])
+        self.assertEqual(json.loads(focus[4]), {"session_id": "m-s", "block_id": "b9"})
+        self.assertEqual(out["client_calls"][0]["args"], {"session_id": "m-s", "window_id": "m-w"})
+
+        del scenario["rex_exec"]["local do"]
+        items = self.go(scenario, pick_return="note-1")["pick_calls"][0]["items"]
+        self.assertEqual(items[-1]["title"], "The Mac's agents weren't read")
+
+    def test_the_2000_item_cap_holds_with_debians_agents_and_a_note(self):
+        many = [self.debian_pane(f"d{i:04d}", f"t{i:04d}") for i in range(2005)]
+        scenario = self.debian_up(status_exec=self.ok([]))
+        scenario["rex_exec"]["debian do"] = self.ok(many)
+        items = self.go(scenario)["pick_calls"][0]["items"]
+        self.assertEqual(len(items), 2000)
+        self.assertEqual(items[0]["title"], "⚠︎ needs you · Claude · agents › m-blocked")
+        self.assertEqual(items[-1]["title"], "… working · Claude · Debian › agents › t1997")
+
+        # A note takes one of the 2,000 rows.
+        view = {"label": "agents", "windows": [
+            {"window_id": f"w{i}", "label": f"t{i}", "layers": [{"blocks": [
+                {"block_id": f"b{i}", "creator_name": "com.superlogical.terminal"}]}]}
+            for i in range(2001)
+        ]}
+        out = self.go({
+            "debian": "debian",
+            "rex_exec": {"debian do": {"ok": False, "timed_out": True}},
+            "sessions": [{"session_id": "s1"}],
+            "views": {"s1": view},
+            "program_status": {
+                f"b{i}": {"records": [{"id": "", "app": "codex", "state": "idle"}]} for i in range(2001)
+            },
+        })
+        items = out["pick_calls"][0]["items"]
+        self.assertEqual((len(items), items[-1]["id"]), (2000, "note-1"))
 
     def test_script_mode_returns_nothing(self):
         out = self.run_lua({"mode": "script_return"})

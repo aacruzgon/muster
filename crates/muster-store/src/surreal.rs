@@ -87,7 +87,7 @@ pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(4);
 /// How long an import may take, its one transaction and every conflict retry included
 /// (docs/procedures.md, "takes up to 10,000 tasks"): far past [`TRANSACTION_TIMEOUT`], since
 /// one commit writes the whole file.
-const IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -2174,9 +2174,18 @@ impl Store for SurrealStore {
     }
 
     async fn expire_all(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
-        let expired = crate::telemetry::observe("expire_all", claim::expire_all(self, now)).await?;
-        crate::telemetry::event(crate::telemetry::StoreEvent::Expired(expired.len() as u64));
-        Ok(expired)
+        let mut ended = Vec::new();
+        let result =
+            crate::telemetry::observe("expire_all", claim::expire_all(self, now, &mut ended)).await;
+        crate::telemetry::event(crate::telemetry::StoreEvent::Expired(ended.len() as u64));
+        match result {
+            Ok(()) => Ok(ended),
+            Err(source) if ended.is_empty() => Err(source),
+            Err(source) => Err(StoreError::ExpireAllStopped {
+                ended,
+                source: Box::new(source),
+            }),
+        }
     }
 
     async fn changes_since(
@@ -3870,7 +3879,7 @@ pub(crate) mod tests {
     }
 
     /// [`run`] on one thread, the only runtime whose clock [`suspend`] can stop.
-    fn run_on_one_thread<F, Fut>(f: F)
+    pub(crate) fn run_on_one_thread<F, Fut>(f: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()>,
