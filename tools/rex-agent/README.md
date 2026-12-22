@@ -26,7 +26,7 @@ tools/rex-agent/install.sh --dry-run  # say what it would do
 
 It copies, keeping a file it replaces as `<file>.bak-<date>`; `--link` symlinks to the checkout instead. Run it again after pulling to update. `~/.local/bin` must be on `PATH`. To install on several machines, run it on each from the same commit; each keeps its own settings.
 
-Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` by absolute path; change `agents.rex_agent` after the `require` if it lives elsewhere. With that `PATH`, `python3` may be macOS's own 3.9, which can't read TOML: if you use `agents.lua`, write your settings as `config.json` (below), which every Python reads.
+Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` and `~/.local/bin/muster` by absolute path; change `agents.rex_agent`, `agents.rex_agent_home` or `agents.muster` after the `require` if they live elsewhere. With that `PATH`, `python3` may be macOS's own 3.9, which can't read TOML: if you use `agents.lua`, write your settings as `config.json` (below), which every Python reads.
 
 ## Settings
 
@@ -76,13 +76,13 @@ rex config check && rex config reload
 rex do agents_list                     # every agent pane and its state
 ```
 
-`agents.lua` also sets `resume.trust.rex-agent`, which lets Rex reopen each worker with `rex-agent resume NAME` after a server restart. Without it, `rex-agent revive` brings workers back by hand.
+`agents.lua` also sets `resume.trust.rex-agent`, which lets Rex reopen each worker with `rex-agent resume NAME` after a server restart. Without it, `rex-agent revive` brings workers back by hand. Each worker spawned with `rex-agent spawn --task` shows its Muster task id and title in **Agents: Go to…** (`subtitle` and `detail`) and in `rex do agents_list`, read from its run folder under `~/.claude/rex-agent/runs/` without calling `muster`, falling back to one batched `muster --json list` call only when the run folder lacks a local title, and failing soft if Muster is absent or unreachable.
 
 For notifications, `install.sh --notify` writes `~/Library/LaunchAgents/local.rex-agent-notify.plist` and prints the `launchctl bootstrap` command that starts it; the log is `~/Library/Logs/rex-agent-notify.log`. It notifies only while Rex is in front by default, since Rex's own Program Activity notifications cover the rest.
 
 ## Tests
 
-[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, and [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took; an `agy` worker's git read rules) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), and [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing. A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
+[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took; an `agy` worker's git read rules) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing, and [`../test_rex_agent_picker.py`](../test_rex_agent_picker.py) `rex/agents.lua`'s Muster task titles against fixture run folders. A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
 
 ```sh
 python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v

@@ -1,0 +1,863 @@
+"""Tests of tools/rex-agent/rex/agents.lua: Muster task titles in the Rex agent picker
+("Agents: Go to…") and `agents_list`, against fixture run folders (GitHub #265).
+
+Runs the real Lua module in Lua 5.1 (`luajit` / `lua5.1` / `lua`) with a lightweight `rex`
+API harness, plus `rex config check` against a scratch config when `rex` is installed.
+
+Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+AGENTS_LUA = os.path.join(HERE, "rex-agent", "rex", "agents.lua")
+MUSTER_LUA = os.path.join(REPO, "deploy", "rex", "muster.lua")
+
+
+def find_lua():
+    """Prefer Lua 5.1 (Rex's own Lua version): luajit, lua5.1, then any lua."""
+    for name in ("luajit", "lua5.1", "lua5.4", "lua5.3", "lua"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def find_rex():
+    """The `rex` CLI, either on PATH or in Rex for Mac's bundled server."""
+    p = shutil.which("rex")
+    if p:
+        return p
+    bundled = os.path.expanduser(
+        "~/Library/Application Support/com.superlogical.rex/"
+        "RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    )
+    if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
+        return bundled
+    return None
+
+
+# Pure Lua 5.1 test harness: implements the `rex` global (json, exec, call, client, ui,
+# action, set, match) and runs a JSON-described test scenario against tools/rex-agent/rex/agents.lua.
+LUA_HARNESS = r"""
+local scenario_path, agents_path = arg[1], arg[2]
+
+-- ---------------------------------------------------------------- minimal RFC 8259 JSON
+
+local json = {}
+
+local function encode_str(s)
+  return '"' .. s:gsub('[%z\1-\31\\"]', function(c)
+    if c == '\\' then return '\\\\'
+    elseif c == '"' then return '\\"'
+    elseif c == '\n' then return '\\n'
+    elseif c == '\r' then return '\\r'
+    elseif c == '\t' then return '\\t'
+    elseif c == '\b' then return '\\b'
+    elseif c == '\f' then return '\\f'
+    else return string.format('\\u%04x', string.byte(c)) end
+  end) .. '"'
+end
+
+local ARRAY_MT = {}
+local function array(t) return setmetatable(t or {}, ARRAY_MT) end
+
+local function is_array(t)
+  if getmetatable(t) == ARRAY_MT then return true end
+  local n = 0
+  for k in pairs(t) do
+    if type(k) ~= "number" or k <= 0 or math.floor(k) ~= k then return false end
+    if k > n then n = k end
+  end
+  return n == #t and n > 0
+end
+
+function json.encode(v)
+  local tv = type(v)
+  if v == nil then return "null"
+  elseif tv == "boolean" then return v and "true" or "false"
+  elseif tv == "number" then return tostring(v)
+  elseif tv == "string" then return encode_str(v)
+  elseif tv == "table" then
+    if is_array(v) then
+      local out = {}
+      for i = 1, #v do out[i] = json.encode(v[i]) end
+      return "[" .. table.concat(out, ",") .. "]"
+    else
+      local out = {}
+      for k, val in pairs(v) do
+        out[#out + 1] = encode_str(tostring(k)) .. ":" .. json.encode(val)
+      end
+      return "{" .. table.concat(out, ",") .. "}"
+    end
+  end
+  return "null"
+end
+
+function json.decode(str)
+  if type(str) ~= "string" then return nil, "not a string" end
+  local pos, len = 1, #str
+
+  local function skip_ws()
+    local _, e = str:find("^[ \t\r\n]*", pos)
+    pos = (e or pos - 1) + 1
+  end
+
+  local parse_val
+
+  local function parse_str()
+    pos = pos + 1 -- skip opening "
+    local out = {}
+    while pos <= len do
+      local c = str:sub(pos, pos)
+      if c == '"' then
+        pos = pos + 1
+        return table.concat(out)
+      elseif c == '\\' then
+        pos = pos + 1
+        local esc = str:sub(pos, pos)
+        if esc == '"' or esc == '\\' or esc == '/' then out[#out + 1] = esc; pos = pos + 1
+        elseif esc == 'n' then out[#out + 1] = '\n'; pos = pos + 1
+        elseif esc == 'r' then out[#out + 1] = '\r'; pos = pos + 1
+        elseif esc == 't' then out[#out + 1] = '\t'; pos = pos + 1
+        elseif esc == 'b' then out[#out + 1] = '\b'; pos = pos + 1
+        elseif esc == 'f' then out[#out + 1] = '\f'; pos = pos + 1
+        elseif esc == 'u' then
+          local hex = str:sub(pos + 1, pos + 4)
+          local code = tonumber(hex, 16)
+          if not code then error("bad unicode escape") end
+          if code < 128 then
+            out[#out + 1] = string.char(code)
+          elseif code < 2048 then
+            out[#out + 1] = string.char(192 + math.floor(code / 64), 128 + (code % 64))
+          else
+            out[#out + 1] = string.char(
+              224 + math.floor(code / 4096),
+              128 + (math.floor(code / 64) % 64),
+              128 + (code % 64)
+            )
+          end
+          pos = pos + 5
+        else
+          error("bad escape: " .. tostring(esc))
+        end
+      else
+        local next_s = str:find('[\\"]', pos)
+        if not next_s then error("unterminated string") end
+        out[#out + 1] = str:sub(pos, next_s - 1)
+        pos = next_s
+      end
+    end
+    error("unterminated string")
+  end
+
+  local function parse_num()
+    local s, e = str:find("^%-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
+    if not s then error("bad number") end
+    local n = tonumber(str:sub(s, e))
+    if not n then error("bad number") end
+    pos = e + 1
+    return n
+  end
+
+  local function parse_arr()
+    pos = pos + 1
+    local arr = {}
+    skip_ws()
+    if str:sub(pos, pos) == ']' then pos = pos + 1; return arr end
+    while true do
+      skip_ws()
+      arr[#arr + 1] = parse_val()
+      skip_ws()
+      local c = str:sub(pos, pos)
+      if c == ']' then pos = pos + 1; return arr end
+      if c ~= ',' then error("expected , or ]") end
+      pos = pos + 1
+    end
+  end
+
+  local function parse_obj()
+    pos = pos + 1
+    local obj = {}
+    skip_ws()
+    if str:sub(pos, pos) == '}' then pos = pos + 1; return obj end
+    while true do
+      skip_ws()
+      if str:sub(pos, pos) ~= '"' then error("expected string key") end
+      local k = parse_str()
+      skip_ws()
+      if str:sub(pos, pos) ~= ':' then error("expected :") end
+      pos = pos + 1
+      skip_ws()
+      obj[k] = parse_val()
+      skip_ws()
+      local c = str:sub(pos, pos)
+      if c == '}' then pos = pos + 1; return obj end
+      if c ~= ',' then error("expected , or }") end
+      pos = pos + 1
+    end
+  end
+
+  parse_val = function()
+    skip_ws()
+    local c = str:sub(pos, pos)
+    if c == '"' then return parse_str()
+    elseif c == '{' then return parse_obj()
+    elseif c == '[' then return parse_arr()
+    elseif c == 't' and str:sub(pos, pos + 3) == 'true' then pos = pos + 4; return true
+    elseif c == 'f' and str:sub(pos, pos + 4) == 'false' then pos = pos + 5; return false
+    elseif c == 'n' and str:sub(pos, pos + 3) == 'null' then pos = pos + 4; return nil
+    elseif c:match("[%-%d]") then return parse_num()
+    else error("unexpected char at " .. pos .. ": " .. tostring(c)) end
+  end
+
+  local ok, val = pcall(function()
+    local v = parse_val()
+    skip_ws()
+    if pos <= len then error("trailing data") end
+    return v
+  end)
+  if not ok then return nil, val end
+  return val
+end
+
+-- ---------------------------------------------------------------- mock rex runtime
+
+local f = assert(io.open(scenario_path, "r"))
+local scenario = assert(json.decode(f:read("*a")))
+f:close()
+
+local actions = {}
+local settings = {}
+local exec_calls = array()
+local pick_calls = array()
+local api_calls = array()
+local client_calls = array()
+
+rex = {
+  json = json,
+  match = { name = "<name>" },
+  action = function(spec) actions[spec.name] = spec end,
+  set = function(k, v) settings[k] = v end,
+  client = {
+    queue = function(method, args)
+      client_calls[#client_calls + 1] = { method = method, args = args }
+    end,
+  },
+  ui = {
+    pick = function(opts)
+      pick_calls[#pick_calls + 1] = opts
+      return scenario.pick_return
+    end,
+    input = function(opts)
+      return scenario.input_return
+    end,
+  },
+  call = function(method, args)
+    api_calls[#api_calls + 1] = { method = method, args = args }
+    if method == "session.list" then
+      return { sessions = scenario.sessions or {} }
+    elseif method == "session.view" then
+      return (scenario.views or {})[args.session_id]
+    elseif method == "session.attach" then
+      local v = (scenario.attach_views or {})[args.session_id]
+      if v then return { view = v } end
+      return nil
+    elseif method == "session.detach" then
+      return { ok = true }
+    elseif method == "block.method" and args.method == "program_status" then
+      return (scenario.program_status or {})[args.block_id]
+    elseif method == "session.focus_block" then
+      return { ok = true }
+    end
+    return nil
+  end,
+  exec = function(argv, opts)
+    exec_calls[#exec_calls + 1] = { argv = argv, opts = opts or {} }
+    local prog = argv[1]
+    if prog == "/bin/ls" then
+      if scenario.ls_override then
+        local ov = scenario.ls_override
+        if ov.missing then return nil, ov.err or "no such file" end
+        return ov
+      end
+      local dir = argv[3]
+      local entries = (scenario.ls_entries or {})[dir]
+      if entries == nil then
+        return { ok = false, code = 1, stdout = "", stderr = "No such file or directory" }
+      end
+      return { ok = true, code = 0, stdout = table.concat(entries, "\n") .. (#entries > 0 and "\n" or ""), stderr = "" }
+    end
+    if scenario.muster_exec then
+      local ov = scenario.muster_exec
+      if ov.missing then return nil, ov.err or "no such file" end
+      return ov
+    end
+    return nil, "unexpected exec: " .. tostring(prog)
+  end,
+}
+
+-- Block os.execute and io.popen just like Rex's Lua 5.1 sandbox does.
+os.execute = function() error("os.execute is disabled in Rex") end
+io.popen = function() error("io.popen is disabled in Rex") end
+
+local chunk = assert(loadfile(agents_path))
+if scenario.mode == "script_return" then
+  local ret = chunk()
+  print(json.encode({ returned_nil = (ret == nil) }))
+  os.exit(0)
+end
+
+local M = assert(chunk("agents"))
+if scenario.rex_agent_home ~= nil then M.rex_agent_home = scenario.rex_agent_home end
+if scenario.muster_bin ~= nil then M.muster = scenario.muster_bin end
+
+local result = nil
+if scenario.mode == "picker_items" then
+  result = M.picker_items(scenario.panes or {})
+elseif scenario.mode == "add_task_titles" then
+  local items = scenario.items or {}
+  M.add_task_titles(items, scenario.panes or {})
+  result = items
+elseif scenario.mode == "action" then
+  local act = assert(actions[scenario.action_name], "unknown action: " .. tostring(scenario.action_name))
+  result = act.run(scenario.ctx or {}, scenario.args or {})
+else
+  error("unknown mode: " .. tostring(scenario.mode))
+end
+
+print(json.encode({
+  result = result,
+  exec_calls = exec_calls,
+  pick_calls = pick_calls,
+  api_calls = api_calls,
+  client_calls = client_calls,
+  has_resume_rule = settings["resume.trust.rex-agent"] ~= nil,
+}))
+"""
+
+
+class AgentsLuaTest(unittest.TestCase):
+    lua_bin = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lua_bin = find_lua()
+        if not cls.lua_bin:
+            raise unittest.SkipTest("no Lua interpreter (luajit/lua) on PATH")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.join(self.tmp.name, "rex-agent-home")
+        self.runs = os.path.join(self.home, "runs")
+        os.makedirs(self.runs)
+        self.harness = os.path.join(self.tmp.name, "harness.lua")
+        with open(self.harness, "w") as f:
+            f.write(LUA_HARNESS)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_run(self, name, meta=None, muster=None, task_md=None, raw_muster=None):
+        d = os.path.join(self.runs, name)
+        os.makedirs(d, exist_ok=True)
+        if meta is not None:
+            with open(os.path.join(d, "meta.json"), "w") as f:
+                json.dump(meta, f)
+        if raw_muster is not None:
+            with open(os.path.join(d, "muster.json"), "w") as f:
+                f.write(raw_muster)
+        elif muster is not None:
+            with open(os.path.join(d, "muster.json"), "w") as f:
+                json.dump(muster, f)
+        if task_md is not None:
+            with open(os.path.join(d, "task.md"), "w") as f:
+                f.write(task_md)
+        return d
+
+    def run_lua(self, scenario):
+        scenario = dict(scenario)
+        scenario.setdefault("rex_agent_home", self.home)
+        scenario.setdefault("muster_bin", "/fake/bin/muster")
+        if "ls_entries" not in scenario and os.path.isdir(self.runs):
+            scenario["ls_entries"] = {self.runs: sorted(os.listdir(self.runs))}
+        spath = os.path.join(self.tmp.name, "scenario.json")
+        with open(spath, "w") as f:
+            json.dump(scenario, f)
+        p = subprocess.run(
+            [self.lua_bin, self.harness, spath, AGENTS_LUA],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            p.returncode,
+            0,
+            f"Lua failed ({self.lua_bin}):\nstdout: {p.stdout}\nstderr: {p.stderr}",
+        )
+        return json.loads(p.stdout)
+
+    def pane(self, block_id, window, state="working", app="Claude", session="agents", msg="", **extra):
+        p = {
+            "session_id": "s-" + session,
+            "session": session,
+            "window_id": "w-" + window,
+            "window": window,
+            "block_id": block_id,
+            "app": app,
+            "state": state,
+            "msg": msg,
+        }
+        p.update(extra)
+        return p
+
+    def test_active_claim_shows_id_and_title_from_task_md_with_zero_subprocesses(self):
+        secret = "tok_super_secret_claim_token_987654"
+        self.write_run(
+            "m-picker-title",
+            meta={"name": "m-picker-title", "block": "b1", "muster": {"task": "muster-28", "token": secret}},
+            muster={"task": "muster-28", "token": secret, "agent": "m-picker-title"},
+            task_md="# muster-28: P4-picker: the Rex agent picker shows the task's title\n\nBody.\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "m-picker-title", app="Antigravity")],
+        })
+        items = out["result"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "1")
+        self.assertEqual(items[0]["title"], "… working · Antigravity · agents › m-picker-title")
+        self.assertEqual(
+            items[0]["subtitle"],
+            "muster-28 · P4-picker: the Rex agent picker shows the task's title",
+        )
+        self.assertEqual(items[0]["detail"], "muster-28")
+        # Fast path matched by window name + block_id: zero /bin/ls and zero muster calls.
+        self.assertEqual(out["exec_calls"], [])
+        self.assertNotIn(secret, json.dumps(out))
+
+    def test_preserves_existing_pane_message_after_task_title(self):
+        self.write_run(
+            "m-relay",
+            meta={"name": "m-relay", "block": "b1"},
+            muster={"task": "uwb-17", "token": "tok"},
+            task_md="# uwb-17: Fix the relay\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "m-relay", state="blocked", msg="Approve bash command")],
+        })
+        item = out["result"][0]
+        self.assertEqual(item["subtitle"], "uwb-17 · Fix the relay  — Approve bash command")
+        self.assertEqual(item["detail"], "uwb-17")
+        self.assertEqual(out["exec_calls"], [])
+
+    def test_split_panes_and_renamed_tabs_match_by_block_id_in_one_ls_scan(self):
+        self.write_run(
+            "w-alpha",
+            meta={"name": "w-alpha", "block": "b1"},
+            muster={"task": "uwb-1", "token": "t1"},
+            task_md="# uwb-1: First split task\n",
+        )
+        self.write_run(
+            "w-beta",
+            meta={"name": "w-beta", "block": "b2"},
+            muster={"task": "uwb-2", "token": "t2"},
+            task_md="# uwb-2: Second split task\n",
+        )
+        self.write_run(
+            "w-unrelated",
+            meta={"name": "w-unrelated", "block": "b99"},
+            muster={"task": "uwb-99", "token": "t99"},
+            task_md="# uwb-99: Other run\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b1", "main"),
+                self.pane("b2", "main"),
+                self.pane("b3", "scratch", msg="interactive session"),
+            ],
+        })
+        items = out["result"]
+        self.assertEqual(items[0]["subtitle"], "uwb-1 · First split task")
+        self.assertEqual(items[0]["detail"], "uwb-1")
+        self.assertEqual(items[1]["subtitle"], "uwb-2 · Second split task")
+        self.assertEqual(items[1]["detail"], "uwb-2")
+        # Non-worker pane is untouched.
+        self.assertEqual(items[2]["subtitle"], "interactive session")
+        self.assertNotIn("detail", items[2])
+        # Exactly one /bin/ls scan and zero muster calls.
+        self.assertEqual(len(out["exec_calls"]), 1)
+        self.assertEqual(out["exec_calls"][0]["argv"], ["/bin/ls", "-1", self.runs])
+
+    def test_falls_back_to_meta_json_when_muster_json_absent_or_corrupt(self):
+        self.write_run(
+            "w-meta-only",
+            meta={
+                "name": "w-meta-only",
+                "block": "b1",
+                "muster": {"task": "uwb-9"},
+                "task": "# uwb-9: Title from meta brief\n\nDetails.\n",
+            },
+        )
+        self.write_run(
+            "w-corrupt-muster",
+            meta={"name": "w-corrupt-muster", "block": "b2", "muster": {"task": "uwb-10"}},
+            raw_muster="{not valid json",
+            task_md="# uwb-10: Recovered from task.md\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b1", "w-meta-only"),
+                self.pane("b2", "w-corrupt-muster"),
+            ],
+        })
+        items = out["result"]
+        self.assertEqual(items[0]["subtitle"], "uwb-9 · Title from meta brief")
+        self.assertEqual(items[0]["detail"], "uwb-9")
+        self.assertEqual(items[1]["subtitle"], "uwb-10 · Recovered from task.md")
+        self.assertEqual(items[1]["detail"], "uwb-10")
+        self.assertEqual(out["exec_calls"], [])
+
+    def test_ended_claims_show_status_in_detail(self):
+        # meta.json keeps the original spawn-time muster dict (no `ended`), while
+        # muster.json records `ended`, matching real rex-agent behavior.
+        self.write_run(
+            "w-closed",
+            meta={"name": "w-closed", "block": "b1", "muster": {"task": "uwb-1"}},
+            muster={"task": "uwb-1", "ended": {"how": "closed", "status": "closed"}},
+            task_md="# uwb-1: Finished task\n",
+        )
+        self.write_run(
+            "w-released",
+            meta={"name": "w-released", "block": "b2", "muster": {"task": "uwb-2"}},
+            muster={"task": "uwb-2", "ended": {"how": "released"}},
+            task_md="# uwb-2: Released task\n",
+        )
+        self.write_run(
+            "w-blocked",
+            meta={"name": "w-blocked", "block": "b3", "muster": {"task": "uwb-3"}},
+            muster={"task": "uwb-3", "ended": {"how": "blocked", "status": "blocked"}},
+            task_md="# uwb-3: Blocked task\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b1", "w-closed", state="done"),
+                self.pane("b2", "w-released", state="idle"),
+                self.pane("b3", "w-blocked", state="blocked"),
+            ],
+        })
+        items = out["result"]
+        self.assertEqual(items[0]["subtitle"], "uwb-1 · Finished task")
+        self.assertEqual(items[0]["detail"], "uwb-1 · closed")
+        self.assertEqual(items[1]["subtitle"], "uwb-2 · Released task")
+        self.assertEqual(items[1]["detail"], "uwb-2 · open")
+        self.assertEqual(items[2]["subtitle"], "uwb-3 · Blocked task")
+        self.assertEqual(items[2]["detail"], "uwb-3 · blocked")
+        self.assertEqual(out["exec_calls"], [])
+
+    def test_single_batched_muster_call_when_local_titles_are_missing(self):
+        self.write_run(
+            "w1",
+            meta={"name": "w1", "block": "b1"},
+            muster={"task": "uwb-1"},
+        )
+        self.write_run(
+            "w2",
+            meta={"name": "w2", "block": "b2", "task": "Plain brief with no heading"},
+            muster={"task": "uwb-2"},
+        )
+        # Heading for a different task id must not be accepted as w3's title.
+        self.write_run(
+            "w3",
+            meta={"name": "w3", "block": "b3"},
+            muster={"task": "uwb-3"},
+            task_md="# uwb-999: Wrong task heading\n",
+        )
+        muster_payload = json.dumps({
+            "tasks": [
+                {"id": "uwb-1", "title": "First from muster"},
+                {"id": "uwb-2", "title": "Second from muster"},
+                {"id": "uwb-3", "title": "Third\nfrom muster"},
+            ]
+        })
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b1", "w1"),
+                self.pane("b2", "w2"),
+                self.pane("b3", "w3"),
+            ],
+            "muster_exec": {"ok": True, "code": 0, "stdout": muster_payload, "stderr": ""},
+        })
+        items = out["result"]
+        self.assertEqual(items[0]["subtitle"], "uwb-1 · First from muster")
+        self.assertEqual(items[1]["subtitle"], "uwb-2 · Second from muster")
+        self.assertEqual(items[2]["subtitle"], "uwb-3 · Third from muster")
+        # Exactly ONE muster --json list call for all three workers.
+        self.assertEqual(len(out["exec_calls"]), 1)
+        call = out["exec_calls"][0]
+        self.assertEqual(
+            call["argv"],
+            ["/fake/bin/muster", "--json", "list", "--status", "in_progress", "--limit", "500"],
+        )
+        self.assertEqual(call["opts"]["cwd"], "/")
+        self.assertLessEqual(call["opts"]["timeout"], 10)
+        for key in ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT"):
+            self.assertIs(call["opts"]["env"][key], False)
+
+    def test_fails_soft_when_muster_missing_unreachable_timed_out_or_malformed(self):
+        self.write_run("w1", meta={"name": "w1", "block": "b1"}, muster={"task": "uwb-17"})
+        cases = [
+            {"missing": True, "err": "no such file or directory"},
+            {"ok": False, "code": 6, "stdout": "", "stderr": "connection refused"},
+            {"ok": False, "timed_out": True, "stdout": "", "stderr": ""},
+            {"ok": True, "code": 0, "stdout": "{bad json", "stderr": ""},
+        ]
+        for muster_exec in cases:
+            with self.subTest(muster_exec=muster_exec):
+                out = self.run_lua({
+                    "mode": "picker_items",
+                    "panes": [self.pane("b1", "w1", msg="compiling")],
+                    "muster_exec": muster_exec,
+                })
+                item = out["result"][0]
+                self.assertEqual(item["id"], "1")
+                self.assertEqual(item["subtitle"], "uwb-17  — compiling")
+                self.assertEqual(item["detail"], "uwb-17")
+
+    def test_worker_without_task_and_missing_runs_dir_fail_soft(self):
+        self.write_run(
+            "w-plain",
+            meta={"name": "w-plain", "block": "b1", "task": "Investigate flaky test"},
+            task_md="Investigate flaky test\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "w-plain", msg="reading logs")],
+        })
+        item = out["result"][0]
+        self.assertEqual(item["subtitle"], "reading logs")
+        self.assertNotIn("detail", item)
+        self.assertEqual(out["exec_calls"], [])
+
+        # Missing rex_agent_home / runs directory fails soft without raising.
+        out2 = self.run_lua({
+            "mode": "picker_items",
+            "rex_agent_home": os.path.join(self.tmp.name, "does-not-exist"),
+            "ls_entries": {},
+            "panes": [self.pane("b1", "w-plain", msg="reading logs")],
+        })
+        self.assertEqual(out2["result"][0]["subtitle"], "reading logs")
+        self.assertNotIn("detail", out2["result"][0])
+
+    def test_remote_pane_is_not_matched_against_local_run_folder(self):
+        self.write_run(
+            "m-picker-title",
+            meta={"name": "m-picker-title", "block": "b1"},
+            muster={"task": "muster-28"},
+            task_md="# muster-28: Local task\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "m-picker-title", server="debian", msg="remote")],
+        })
+        self.assertEqual(out["result"][0]["subtitle"], "remote")
+        self.assertNotIn("detail", out["result"][0])
+        self.assertEqual(out["exec_calls"], [])
+
+    def test_special_characters_in_id_and_title(self):
+        self.write_run(
+            "w-special",
+            meta={"name": "w-special", "block": "b1"},
+            muster={"task": "my-proj-42"},
+            task_md="# my-proj-42: Keep 100% of (a+b) [c-d] — $foo?\r\nBody\r\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "w-special")],
+        })
+        self.assertEqual(
+            out["result"][0]["subtitle"],
+            "my-proj-42 · Keep 100% of (a+b) [c-d] — $foo?",
+        )
+        self.assertEqual(out["result"][0]["detail"], "my-proj-42")
+
+    def test_agents_go_and_agents_list_end_to_end_order_keys_and_selection(self):
+        self.write_run(
+            "w-blocked",
+            meta={"name": "w-blocked", "block": "b-blk"},
+            muster={"task": "muster-10", "token": "secret-1"},
+            task_md="# muster-10: Urgent fix\n",
+        )
+        self.write_run(
+            "w-done",
+            meta={"name": "w-done", "block": "b-done"},
+            muster={"task": "muster-11", "ended": {"how": "closed", "status": "closed"}},
+            task_md="# muster-11: Completed task\n",
+        )
+        sessions = [{"session_id": "s1", "label": "agents"}]
+        views = {
+            "s1": {
+                "label": "agents",
+                "windows": [
+                    {
+                        "window_id": "w1",
+                        "label": "w-working",
+                        "layers": [{"blocks": [{"block_id": "b-wrk", "creator_name": "com.superlogical.terminal"}]}],
+                    },
+                    {
+                        "window_id": "w2",
+                        "label": "w-blocked",
+                        "layers": [{"blocks": [{"block_id": "b-blk", "creator_name": "com.superlogical.terminal"}]}],
+                    },
+                    {
+                        "window_id": "w3",
+                        "label": "w-done",
+                        "layers": [{"blocks": [{"block_id": "b-done", "creator_name": "com.superlogical.terminal"}]}],
+                    },
+                ],
+            }
+        }
+        program_status = {
+            "b-wrk": {"records": [{"id": "", "app": "codex", "state": "working", "msg": "building"}]},
+            "b-blk": {"records": [{"id": "", "app": "claude-code", "state": "blocked", "msg": "permission"}]},
+            "b-done": {"records": [{"id": "", "app": "antigravity", "state": "done", "msg": ""}]},
+        }
+
+        # 1. agents_go: needing-you first (blocked, then done, then working), pick "2" (w-done).
+        out = self.run_lua({
+            "mode": "action",
+            "action_name": "agents_go",
+            "sessions": sessions,
+            "views": views,
+            "program_status": program_status,
+            "pick_return": "2",
+        })
+        self.assertTrue(out["has_resume_rule"])
+        self.assertEqual(len(out["pick_calls"]), 1)
+        items = out["pick_calls"][0]["items"]
+        self.assertEqual([it["id"] for it in items], ["1", "2", "3"])
+        self.assertEqual(items[0]["title"], "⚠︎ needs you · Claude · agents › w-blocked")
+        self.assertEqual(items[0]["subtitle"], "muster-10 · Urgent fix  — permission")
+        self.assertEqual(items[0]["detail"], "muster-10")
+        self.assertEqual(items[1]["title"], "✓ done · Antigravity · agents › w-done")
+        self.assertEqual(items[1]["subtitle"], "muster-11 · Completed task")
+        self.assertEqual(items[1]["detail"], "muster-11 · closed")
+        self.assertEqual(items[2]["title"], "… working · Codex · agents › w-working")
+        self.assertEqual(items[2]["subtitle"], "building")
+        self.assertNotIn("detail", items[2])
+        # Selected item "2" focuses b-done / w3.
+        self.assertIn(
+            {"method": "session.focus_block", "args": {"session_id": "s1", "block_id": "b-done"}},
+            out["api_calls"],
+        )
+        self.assertEqual(
+            out["client_calls"],
+            [{"method": "session.select", "args": {"session_id": "s1", "window_id": "w3"}}],
+        )
+
+        # 2. agents_list: same order, task titles included, ended claim tagged [closed].
+        out_list = self.run_lua({
+            "mode": "action",
+            "action_name": "agents_list",
+            "sessions": sessions,
+            "views": views,
+            "program_status": program_status,
+        })
+        self.assertEqual(
+            out_list["result"].splitlines(),
+            [
+                "⚠︎ needs you · Claude · agents › w-blocked  — muster-10 · Urgent fix  — permission",
+                "✓ done · Antigravity · agents › w-done  — muster-11 · Completed task [closed]",
+                "… working · Codex · agents › w-working  — building",
+            ],
+        )
+
+    def test_agents_go_caps_picker_at_2000_items(self):
+        windows = []
+        program_status = {}
+        for i in range(2025):
+            bid = f"b-{i:04d}"
+            windows.append({
+                "window_id": f"w-{i:04d}",
+                "label": f"tab-{i:04d}",
+                "layers": [{"blocks": [{"block_id": bid, "creator_name": "com.superlogical.terminal"}]}],
+            })
+            program_status[bid] = {"records": [{"id": "", "app": "claude-code", "state": "working", "msg": ""}]}
+        out = self.run_lua({
+            "mode": "action",
+            "action_name": "agents_go",
+            "sessions": [{"session_id": "s1", "label": "agents"}],
+            "views": {"s1": {"label": "agents", "windows": windows}},
+            "program_status": program_status,
+            "pick_return": None,
+        })
+        items = out["pick_calls"][0]["items"]
+        self.assertEqual(len(items), 2000)
+        self.assertEqual(items[0]["id"], "1")
+        self.assertEqual(items[-1]["id"], "2000")
+
+    def test_script_mode_returns_nothing(self):
+        out = self.run_lua({"mode": "script_return"})
+        self.assertTrue(out["returned_nil"])
+
+
+class RexConfigCheckTest(unittest.TestCase):
+    rex_bin = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rex_bin = find_rex()
+        if not cls.rex_bin:
+            raise unittest.SkipTest("rex binary not installed on this machine")
+
+    def test_rex_config_check_loads_agents_lua_standalone_and_with_muster_lua(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy2(AGENTS_LUA, os.path.join(tmp, "agents.lua"))
+            shutil.copy2(MUSTER_LUA, os.path.join(tmp, "muster.lua"))
+
+            for name, body in (
+                (
+                    "standalone.lua",
+                    'local agents = require("agents")\n'
+                    'rex.bind("ctrl+cmd+a", "agents_go")\n'
+                    'rex.bind("ctrl+cmd+j", "agents_next")\n'
+                    'rex.bind("ctrl+cmd+n", "agents_spawn")\n',
+                ),
+                (
+                    "with_muster.lua",
+                    'local muster = require("muster")\n'
+                    'local agents = require("agents")\n'
+                    'rex.bind("ctrl+cmd+a", "agents_go")\n',
+                ),
+            ):
+                with self.subTest(config=name):
+                    cfg = os.path.join(tmp, name)
+                    with open(cfg, "w") as f:
+                        f.write(body)
+                    p = subprocess.run(
+                        [self.rex_bin, "config", "check", cfg],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(
+                        p.returncode,
+                        0,
+                        f"rex config check failed:\nstdout: {p.stdout}\nstderr: {p.stderr}",
+                    )
+                    self.assertIn("rex-agent", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
