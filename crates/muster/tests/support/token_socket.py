@@ -38,6 +38,11 @@ usage:
       exited. `race-claim-stdout` is the control: a plain `claim`, which prints the token
       on standard output, so the attacker should get it there.
 
+  python3 -I token_socket.py probe                                          (Linux only)
+      Checks whether this sandbox allows copying a dumpable child's descriptors via
+      `pidfd_getfd` and `/proc/<pid>/fd/N`. Prints `ok=1`, or `ok=0 reason=<...>` if
+      the sandbox refuses either.
+
 The child's environment is this process's, which the test sets.
 """
 
@@ -78,10 +83,11 @@ def peer(sock):
     return pid, uid
 
 
-def spawn(muster, args, stdout_pipe=False, with_socket=True):
+def spawn(muster, args, stdout_pipe=False, with_socket=True, stop=False):
     """`muster args... --token-socket 3`: the child, the caller's end of the pair, and
     with `stdout_pipe` the read end of a pipe on the child's standard output.
-    Without `with_socket`, `muster args...` and no socket."""
+    Without `with_socket`, `muster args...` and no socket. With `stop`, sends SIGSTOP
+    immediately after spawn to hold the dumpable window open."""
     actions, close_after = [], []
     caller = None
     if with_socket:
@@ -99,6 +105,8 @@ def spawn(muster, args, stdout_pipe=False, with_socket=True):
         actions.append((os.POSIX_SPAWN_DUP2, write, 1))
         close_after.append(write)
     pid = os.posix_spawn(muster, [muster, *args], dict(os.environ), file_actions=actions)
+    if stop:
+        os.kill(pid, signal.SIGSTOP)
     for fd in close_after:
         os.close(fd)
     return pid, caller, out
@@ -218,6 +226,80 @@ def getfd(pidfd, n):
     return fd if fd >= 0 else None
 
 
+def probe():
+    """Checks whether this sandbox allows copying a dumpable child's descriptors via
+    `pidfd_getfd` (for sockets) and `/proc/<pid>/fd/N` (to open a pipe's read end).
+    Prints `ok=1` when both work, or `ok=0 reason=<...>` when the sandbox refuses
+    either; raises on any unexpected error."""
+    sock_a, sock_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    pipe_r, pipe_w = os.pipe()
+    os.set_inheritable(pipe_r, False)
+    sock_st = os.fstat(sock_b.fileno())
+    sock_id = (sock_st.st_dev, sock_st.st_ino)
+    pipe_st = os.fstat(pipe_r)
+    pipe_id = (pipe_st.st_dev, pipe_st.st_ino)
+    sock_moved = high(os.dup(sock_b.fileno()))
+    sock_b.close()
+    pipe_moved = high(pipe_w)
+    actions = [
+        (os.POSIX_SPAWN_DUP2, sock_moved, 3),
+        (os.POSIX_SPAWN_DUP2, pipe_moved, 1),
+    ]
+    pid = None
+    pidfd = copied_sock = copied_pipe = None
+    try:
+        try:
+            pid = os.posix_spawnp("sleep", ["sleep", "30"], dict(os.environ), file_actions=actions)
+        finally:
+            os.close(sock_moved)
+            os.close(pipe_moved)
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError as e:
+            if e.errno in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                print(f"ok=0 reason=pidfd_open:{errno.errorcode.get(e.errno, e.errno)}")
+                return
+            raise
+        fd = libc.syscall(SYS_PIDFD_GETFD, pidfd, 3, 0)
+        if fd < 0:
+            err = ctypes.get_errno()
+            if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                print(f"ok=0 reason=pidfd_getfd:{errno.errorcode.get(err, err)}")
+                return
+            raise OSError(err, os.strerror(err))
+        copied_sock = fd
+        st = os.fstat(copied_sock)
+        if (st.st_dev, st.st_ino) != sock_id:
+            raise RuntimeError("pidfd_getfd returned a different descriptor")
+        try:
+            copied_pipe = os.open(f"/proc/{pid}/fd/1", os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno in (errno.EPERM, errno.EACCES, errno.ENOENT):
+                if os.waitpid(pid, os.WNOHANG) == (0, 0):
+                    print(f"ok=0 reason=proc_fd:{errno.errorcode.get(e.errno, e.errno)}")
+                    return
+            raise
+        st = os.fstat(copied_pipe)
+        if (st.st_dev, st.st_ino) != pipe_id:
+            raise RuntimeError("/proc/<pid>/fd/1 opened a different descriptor")
+        print("ok=1")
+    finally:
+        for fd in (copied_pipe, copied_sock, pidfd):
+            if fd is not None:
+                os.close(fd)
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        sock_a.close()
+        os.close(pipe_r)
+
+
 def startup_file(pid, fd):
     """A read-only file the child's loader or runtime opens before `main` hides it: the
     loader's cache and the shared libraries it maps, and the child's own maps, which
@@ -261,8 +343,11 @@ def has_token(data, token):
 
 
 def attacker(pid, token, counts, stop, stdout_id=None):
-    """Copies what it can of `pid`'s descriptors, for as long as it lives; reads every
-    copied socket and tries to send a forged socket over every AF_UNIX socket copy."""
+    """Copies what it can of `pid`'s descriptors, for as long as it lives: reads every
+    copied socket, pipe and file, tries to send a forged socket over every AF_UNIX
+    socket copy, and reads any descriptor received over a copied socket (counted under
+    `socket`). `stdout_id`, if given, is `(st_dev, st_ino)` of the child's standard
+    output pipe, so thefts from it are counted under `stdout` rather than `pipe`."""
     try:
         pidfd = os.pidfd_open(pid)
     except OSError:
@@ -450,9 +535,8 @@ def race(muster, token, trials, args, trusting):
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES))}
     exits = []
     for _ in range(trials):
-        pid, caller, _ = spawn(muster, args)
         # Stopped right after its exec: the dumpable window, held open.
-        os.kill(pid, signal.SIGSTOP)
+        pid, caller, _ = spawn(muster, args, stop=True)
         stop = threading.Event()
         thief = threading.Thread(target=attacker, args=(pid, token, counts, stop), daemon=True)
         thief.start()
@@ -471,10 +555,11 @@ def race_claim(muster, token, trials, args, plain):
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES), "stdout_token")}
     exits = []
     for _ in range(trials):
-        pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain)
+        pid, caller, stdout = spawn(
+            muster, args, stdout_pipe=True, with_socket=not plain, stop=True
+        )
         stdout_stat = os.fstat(stdout)
         stdout_id = (stdout_stat.st_dev, stdout_stat.st_ino)
-        os.kill(pid, signal.SIGSTOP)
         stop = threading.Event()
         thief = threading.Thread(
             target=attacker, args=(pid, token, counts, stop, stdout_id), daemon=True
@@ -493,7 +578,11 @@ def race_claim(muster, token, trials, args, plain):
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
 
 
-mode, muster, token = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+mode = sys.argv[1]
+if mode == "probe":
+    probe()
+    sys.exit(0)
+muster, token = sys.argv[2], sys.argv[3].encode()
 if mode in ("call", "hold"):
     call(muster, token, sys.argv[4:], mode == "hold")
 elif mode in ("race", "race-trusting"):
