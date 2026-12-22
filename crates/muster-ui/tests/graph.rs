@@ -10,7 +10,7 @@ use muster_api::{Graph, Problem, TaskView};
 use muster_core::{ExitCode, TaskId};
 use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
 use muster_ui::frontier::{self, DEPTH, GRAPH_ROOTS, GraphRead};
-use muster_ui::graphic::Graphic;
+use muster_ui::graphic::{CellSize, Graphic};
 use muster_ui::model::Model;
 use muster_ui::screens::Screen;
 use muster_ui::screens::graph::{Options, draw_with};
@@ -531,6 +531,38 @@ fn an_epic_on_the_critical_path_has_its_glyph() {
     w.ready(1).task(9, &json!({ "kind": "epic" })).open(10);
     let s = w.blocks(1, 9).blocks(9, 10).snapshot();
     has(&page(&s, 171, &Options::default()), "mus-9 ◌ → mus-10 ◌");
+}
+
+/// An edge to a row off screen ends at the graph's edge: the rows under it are painted as
+/// they are with no edge at all.
+#[test]
+fn edges_stay_inside_the_graph_in_a_png() {
+    let mut w = World::default();
+    w.claimed(1);
+    for n in 2..=60 {
+        w.open(n).blocks(1, n);
+    }
+    let s = w.snapshot();
+    let cell = CellSize::RETINA;
+    let mut frame = frame(&s, (120, 40), &Options::default());
+    let bottom = frame
+        .marks
+        .iter()
+        .find(|m| matches!(m.graphic, Graphic::Edges { .. }))
+        .expect("the edges")
+        .area
+        .bottom();
+    let foot = |frame: &Frame| {
+        let image = muster_ui::raster::paint(frame, cell).unwrap();
+        let row = usize::from(image.width()) * 4;
+        let from = usize::from(bottom) * usize::from(cell.height) * row;
+        image.data_as_u8_slice()[from..].to_vec()
+    };
+    let with = foot(&frame);
+    frame
+        .marks
+        .retain(|m| !matches!(m.graphic, Graphic::Edges { .. }));
+    assert!(with == foot(&frame), "an edge runs over the rows below");
 }
 
 /// Shown, folded and closed add up to the tasks there are, at every number of columns.

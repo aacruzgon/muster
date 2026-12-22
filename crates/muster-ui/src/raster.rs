@@ -304,7 +304,10 @@ pub fn paint(frame: &Frame, cell: CellSize) -> Result<Pixmap, RasterError> {
         ctx.set_transform(Affine::IDENTITY);
         ctx.set_paint(color(mark.bg));
         ctx.fill_rect(&r);
+        // In a pane each mark is its own image, so what runs past its edge is cut there.
+        ctx.push_clip_rect(&r);
         graphic::draw(&mut ctx, &mut resources, theme, &mark.graphic, r, cell);
+        ctx.pop_clip();
     }
 
     ctx.flush();
