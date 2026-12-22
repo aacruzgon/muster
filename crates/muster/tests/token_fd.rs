@@ -378,7 +378,7 @@ fn the_token_is_in_no_file_another_process_can_read() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
-    use std::io::{BufRead as _, BufReader};
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::Stdio;
 
     let Some(python) = python() else { return };
@@ -403,6 +403,7 @@ fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
             &[("PATH", "/usr/bin:/bin")],
         )
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(caller.stdout.take().unwrap()).lines();
@@ -413,11 +414,14 @@ fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
         .expect("the caller wrote no token");
     let connection = connected(&hang);
     assert_hidden(pid, &connection, "--token-socket");
-    // No answer, ever: closing the connection ends the binary (it can't reach the
-    // server), and then the caller, which waits for it.
+    // Answer and close so the binary exits at once instead of retrying for 5 s against
+    // a closed port, and drain stderr so its error doesn't bleed into the test log.
+    let _ = connection.set_nonblocking(false);
+    let _ = (&connection)
+        .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     drop(connection);
     drop(hang);
-    caller.wait().unwrap();
+    let _ = caller.wait_with_output().unwrap();
 }
 
 /// `--token-socket` against an attacker of the same user, as #558's audit found one: it
@@ -479,7 +483,7 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
         eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
         return;
     }
-    assert_ne!(c["stolen"], "0", "{out}");
+    assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
 }
 
 /// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
@@ -828,5 +832,6 @@ fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
         eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
         return;
     }
-    assert_ne!(c["stolen"], "0", "{out}");
+    assert_eq!(c["exits"], "0", "{out}\nstderr: {}", run.stderr);
+    assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
 }

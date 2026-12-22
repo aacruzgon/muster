@@ -209,11 +209,14 @@ fn respond(
         |(status, body)| (format!("{status} Answered"), "application/json", body),
     );
     let mut out = stream;
-    write!(
-        out,
+    // Write the response in one syscall so an attacker reading a copied TCP socket
+    // (token_fd's plain-claim control) cannot consume a mid-header fragment and turn a
+    // 200 answer into a missing-header VersionMismatch or truncated JSON.
+    let response = format!(
         "HTTP/1.1 {status}\r\nConnection: close\r\n\
          Content-Type: {kind}\r\nContent-Length: {}\r\n\
          {HEADER_API_VERSION}: {API_VERSION}\r\n{HEADER_MIN_CLI_VERSION}: 0.1.0\r\n\r\n{body}",
         body.len()
-    )
+    );
+    out.write_all(response.as_bytes())
 }
