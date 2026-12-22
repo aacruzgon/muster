@@ -103,6 +103,7 @@ fn socket_caller(m: &Muster, python: &str, mode: &[&str], args: &[&str]) -> (Run
     let out = tempfile::NamedTempFile::new().unwrap();
     command.stdout(out.reopen().unwrap());
     let run = m.run_command_keeping_stdout(command, "");
+    assert_eq!(run.code, Some(0), "token_socket.py failed:\n{}", run.stderr);
     let text = std::fs::read_to_string(out.path()).unwrap();
     (run, text)
 }

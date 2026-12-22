@@ -182,9 +182,20 @@ def claim_reader(pid, caller, counts, drop=False):
 
 
 def drain(fd):
-    """All a pipe gives until its end."""
+    """All a pipe gives until its end, which must come within WAIT seconds: a write end
+    still held, by the child or by a copy someone kept, fails the run."""
     read = bytearray()
-    while chunk := os.read(fd, 4096):
+    deadline = time.monotonic() + WAIT
+    ready = select.poll()
+    ready.register(fd, select.POLLIN)
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or not ready.poll(left * 1000):
+            sys.exit(f"drain: standard output's pipe gave no end within {WAIT} s: something "
+                     "still holds its write end (the child, or a leaked copy of its "
+                     "descriptor 1)")
+        if not (chunk := os.read(fd, 4096)):
+            break
         read.extend(chunk)
     os.close(fd)
     return bytes(read)
