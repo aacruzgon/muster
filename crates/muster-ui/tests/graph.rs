@@ -217,22 +217,25 @@ fn it_counts_the_tasks_it_draws_whatever_the_columns_hold() {
         .map(|t| t.id.clone())
         .collect();
     for cols in [100, 120, 149, 150, 171, 400] {
-        for hops in [0, 1, 2, 6] {
-            let options = Options {
-                hops,
-                ..Options::default()
-            };
-            let frame = frame(&s, (cols, 300), &options);
-            let drawn: BTreeSet<&TaskId> = frame
-                .hot
-                .iter()
-                .filter_map(|(_, t)| match t {
-                    Target::Task(id) if !epics.contains(id) => Some(id),
-                    _ => None,
-                })
-                .collect();
-            let said = format!("showing {} of 495 tasks", drawn.len());
-            has(&lines(&frame), &said);
+        for panel in [false, true] {
+            for hops in [0, 1, 2, 6] {
+                let options = Options {
+                    hops,
+                    panel,
+                    ..Options::default()
+                };
+                let frame = frame(&s, (cols, 300), &options);
+                let drawn: BTreeSet<&TaskId> = frame
+                    .hot
+                    .iter()
+                    .filter_map(|(_, t)| match t {
+                        Target::Task(id) if !epics.contains(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                let said = format!("showing {} of 495 tasks", drawn.len());
+                has(&lines(&frame), &said);
+            }
         }
     }
 }
@@ -361,6 +364,7 @@ fn with_no_graph_read_nothing_is_worked_out_from_the_links_there_are() {
         s.graph = graph;
         for cols in WIDTHS {
             let options = Options {
+                panel: true,
                 pointed: Some("mus-88".parse().unwrap()),
                 ..Options::default()
             };
@@ -531,6 +535,34 @@ fn an_epic_on_the_critical_path_has_its_glyph() {
     w.ready(1).task(9, &json!({ "kind": "epic" })).open(10);
     let s = w.blocks(1, 9).blocks(9, 10).snapshot();
     has(&page(&s, 171, &Options::default()), "mus-9 ◌ → mus-10 ◌");
+}
+
+#[test]
+fn from_100_to_149_columns_p_shows_the_panel() {
+    let s = fixture("graph");
+    for cols in [100, 120, 149] {
+        let without = page(&s, cols, &Options::default());
+        hasnt(&without, "CRITICAL PATH");
+        for key in [" c  path", " p  panel"] {
+            has(&without, key);
+        }
+        let options = Options {
+            panel: true,
+            ..Options::default()
+        };
+        let with = page(&s, cols, &options);
+        for said in [
+            "CRITICAL PATH",
+            "to mus-103",
+            "MOST LEVERAGE",
+            "mus-88     unblocks 7",
+            "WHOLE GRAPH",
+        ] {
+            has(&with, said);
+        }
+    }
+    // The text form has no panel to show.
+    hasnt(&page(&s, 99, &Options::default()), " p  panel");
 }
 
 /// An edge to a row off screen ends at the graph's edge: the rows under it are painted as

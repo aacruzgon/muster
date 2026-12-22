@@ -886,7 +886,7 @@ impl View {
             'k' => return self.scroll(-1),
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
-            '+' | '=' | '-' | 'c' | 'e' if self.on_graph() => return self.graph_key(k),
+            '+' | '=' | '-' | 'c' | 'e' | 'p' if self.on_graph() => return self.graph_key(k),
             '1' => self.screen = Screen::Overview,
             '2' => {
                 self.screen = Screen::Graph;
@@ -929,7 +929,7 @@ impl View {
         self.screen.view() == Screen::Graph && self.opened.is_none() && self.details.is_empty()
     }
 
-    /// The graph's own keys: the hops drawn, the critical path, closed work.
+    /// The graph's own keys: the hops drawn, the critical path, the panel, closed work.
     fn graph_key(&mut self, k: char) -> Step {
         let options = &mut self.graph.options;
         let hops = options.hops;
@@ -937,6 +937,7 @@ impl View {
             '+' | '=' => options.hops = hops.saturating_add(1).min(MOST_HOPS),
             '-' => options.hops = hops.saturating_sub(1),
             'c' => options.critical = !options.critical,
+            'p' => options.panel = !options.panel,
             _ => options.expand = !options.expand,
         }
         Step::Redraw
@@ -1979,6 +1980,11 @@ mod tests {
         assert!(!view.graph.options.critical);
         assert_eq!(view.key('e'), Step::Redraw);
         assert!(view.graph.options.expand);
+        // The pane is 120 columns: too few to always have the panel.
+        for shown in [true, false] {
+            assert_eq!(view.key('p'), Step::Redraw);
+            assert_eq!(view.graph.options.panel, shown);
+        }
         // j and k scroll as far as the frame drawn allows.
         assert_eq!(view.key('j'), Step::Stay);
         view.graph.most = 3;

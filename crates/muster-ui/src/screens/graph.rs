@@ -1,6 +1,7 @@
 //! The dependency graph, wireframe 04: the frontier in epic bands, `blocks` edges running
 //! left to right in layers, a panel with the critical path, what unblocks the most, and
-//! the whole graph as a minimap. Words are terminal cells; only the edges, the lease
+//! the whole graph as a minimap; below [`PANEL_AT`] columns `p` shows the panel, and the
+//! graph gives it the room. Words are terminal cells; only the edges, the lease
 //! rings and the minimap are pixels. Below [`NARROW_BELOW`] columns, without pixels, or
 //! after `t`, the same content as text: the text twin of `@graph`.
 
@@ -34,6 +35,8 @@ pub struct Options {
     pub from: u16,
     /// The task under the pointer, which the panel describes.
     pub pointed: Option<TaskId>,
+    /// Whether the panel shows on a pane too narrow to always have it (`p`).
+    pub panel: bool,
 }
 
 impl Default for Options {
@@ -44,11 +47,12 @@ impl Default for Options {
             critical: true,
             from: 0,
             pointed: None,
+            panel: false,
         }
     }
 }
 
-/// From this many columns the panel is on the left of the graph.
+/// From this many columns the panel is on the left of the graph; below, `p` puts it there.
 const PANEL_AT: u16 = 150;
 const PANEL_W: u16 = 30;
 /// The column of the bands' names.
@@ -80,15 +84,27 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
     };
     let keys: &[(&str, &str)] = if c.width() < NARROW_BELOW {
         &[("1", "overview"), ("j", "down"), ("k", "up"), ("q", "quit")]
-    } else if c.width() < PANEL_AT {
+    } else if text {
         &[
             ("1", "overview"),
-            ("+", "more hops"),
+            ("+", "hops"),
             ("-", "fewer"),
             ("e", "expand"),
             ("j", "down"),
             ("k", "up"),
-            ("t", "text form"),
+            ("t", "text"),
+            ("q", "quit"),
+        ]
+    } else if c.width() < PANEL_AT {
+        &[
+            ("1", "overview"),
+            ("+", "hops"),
+            ("-", "fewer"),
+            ("c", "path"),
+            ("p", "panel"),
+            ("e", "expand"),
+            // `j` and `k` are where more rows are: beside how many.
+            ("t", "text"),
             ("q", "quit"),
         ]
     } else {
@@ -410,7 +426,7 @@ impl Window {
 fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: Frontier<'_>, options: &Options) -> u16 {
     let cols = c.width();
     let lines = c.height();
-    let panel = cols >= PANEL_AT;
+    let panel = cols >= PANEL_AT || options.panel;
     let left = if panel { PANEL_W + 3 } else { 1 };
     let graph_x = left + LABEL_W;
     // What the columns have no room for is folded before anything is counted; when only
