@@ -86,7 +86,9 @@ const CLOSE_OLD_TASKS: &str = "
 ";
 
 const READY_WITH_IN: &str = concat!(
-    "SELECT *, record::id(id) AS key, ",
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, ",
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
@@ -95,14 +97,20 @@ const READY_WITH_IN: &str = concat!(
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-const CANDIDATES_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const CANDIDATES_WITH_IN: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 // The everywhere queries before GitHub #102: every live task of every project, sorted.
 const READY_EVERYWHERE_WITH_IN: &str = concat!(
-    "SELECT *, record::id(id) AS key, ",
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, ",
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
@@ -111,11 +119,15 @@ const READY_EVERYWHERE_WITH_IN: &str = concat!(
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-const CANDIDATES_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const CANDIDATES_EVERYWHERE_WITH_IN: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 // What each status page of the everywhere queries seeks.
 const OPEN_PREFIX: &[&str] = &["index: task_status_first, access: ['open']"];
 const HELD_PREFIX: &[&str] = &["index: task_status_first, access: ['in_progress']"];
