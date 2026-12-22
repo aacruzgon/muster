@@ -285,7 +285,9 @@ other and the orchestrator.
     in subcommand form: a program and one or more words after it, each of letters, digits, `.`,
     `_` or `-`, such as `command(gh pr checks)` or `command(git status)`, for a program that
     doesn't run another (`sh`, `bash`, `env`, `xargs`, `ssh`, `sudo`, `find`, `python3`, ...:
-    `AGY_COMMAND_RUNNERS`). It drops a bare program (`command(cp)` allowed `cp /etc/hosts
+    `AGY_COMMAND_RUNNERS`, and `npm exec`, `npm x`, `uv tool run`). The program's name is read
+    without capitals (the Mac's disk ignores case), a version or build suffix (`python3.13`,
+    `python3.14t`, `python3-intel64`) or Homebrew's `g` (`gtimeout`). It drops a bare program (`command(cp)` allowed `cp /etc/hosts
     <outside>`), a rule with an option, a path, a quote or a `*` (approved for one call:
     `command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but its own
     `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch

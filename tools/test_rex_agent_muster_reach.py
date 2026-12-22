@@ -379,9 +379,19 @@ class UsersBroadRulesTest(Base):
              "command(muster)", "command(muster *)", "command(muster run)",
              "command(muster show --json)", "command(.github/sync-labels.sh)",
              "command(/bin/cp)", "command(bash -c)", "command(env FOO=1 cp)",
-             "command(python3 tools/x.py)", "command(xargs rm)", "command()"]
+             "command(python3 tools/x.py)", "command(xargs rm)", "command()",
+             "command(Muster run)", "command(SH x.sh)", "command(python3.13 x.py)",
+             "command(perl5.34 x.pl)", "command(pythonw x.py)", "command(python3.14t x.py)",
+             "command(python3t x.py)", "command(pythonw3.14 x.py)", "command(Python3-intel64 x.py)",
+             "command(python3.13-intel64 x.py)", "command(zsh-5.9 x.sh)", "command(rbash x.sh)",
+             "command(nodejs x.js)", "command(bunx cowsay)", "command(pypy3 x.py)",
+             "command(gtimeout 5 touch)", "command(genv touch x)", "command(Gxargs touch)",
+             "command(caffeinate touch x)", "command(source x.sh)", "command(npm exec cowsay)",
+             "command(npm x cowsay)", "command(uv tool run cowsay)", "command(uv tool)",
+             "command(Npm exec)", "command(GMuster run)"]
     KEPT = ["command(gh pr checks)", "command(git status)", "command(cargo fmt)",
-            "read_file(/Users/me/notes)", "command(muster show)"]
+            "read_file(/Users/me/notes)", "command(muster show)", "command(npm test)",
+            "command(uv tool list)", "command(go vet)"]
     ESCAPES = ("muster run --task p-1 -- touch /Users/me/.cache/x",
                "cp /etc/hosts /Users/me/.cache/x", "echo hi", "gh api -X DELETE repos/o/r",
                "rm -rf /tmp/muster-surreal-4.0.1 /Users/me", "codesign -f x",

@@ -3879,8 +3879,24 @@ AGY_COMMAND_RUNNERS = frozenset((
     "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "env", "xargs", "exec", "eval",
     "command", "builtin", "nohup", "nice", "timeout", "time", "watch", "script", "sudo", "doas",
     "su", "ssh", "find", "parallel", "python", "python3", "perl", "ruby", "node", "deno", "bun",
-    "osascript", "open", "npx", "uvx"))
+    "osascript", "open", "npx", "uvx",
+    # Other names of those, and other programs that only run the one they're given.
+    "rbash", "mksh", "pdksh", "slogin", "pythonw", "pypy", "nodejs", "bunx", "source", "noglob",
+    "nocorrect", "coproc", "stdbuf", "setsid", "flock", "ionice", "chroot", "caffeinate", "arch",
+    "xcrun", "sandbox-exec"))
+# The same, spelled as a program and its subcommand: `npm exec` is npx, `uv tool run` is uvx.
+AGY_RUNNER_SUBCOMMANDS = (("npm", "exec"), ("npm", "x"), ("uv", "tool", "run"))
 _AGY_SUBCOMMAND_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def agy_prog_names(prog):
+    """The names to look PROG up by, so that another name of a listed program is found: without
+    capitals (the Mac's disk ignores case, so `Sudo` runs sudo), an architecture
+    (python3-intel64), a version with Python's build letters (python3.13, python3.14t,
+    zsh-5.9), and with and without the `g` Homebrew puts before GNU tools (gtimeout)."""
+    name = re.sub(r"-(intel64|x86_64|arm64|aarch64)\Z", "", prog.lower())
+    names = {prog.lower(), name, re.sub(r"-?[0-9][0-9.]*[dmt]*\Z", "", name)}
+    return names | {n[1:] for n in names if n.startswith("g")}
 
 
 def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
@@ -3891,17 +3907,24 @@ def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
     worker's sandbox with no review. So a worker keeps only a subcommand form, such as
     `command(gh pr checks)`: a program and one or more words after it, each of letters, digits,
     `.`, `_` or `-` (not an option, a path, a quote or a `*`), of a program that doesn't run
-    another (AGY_COMMAND_RUNNERS). Dropped: a bare program (`command(cp)` allows `cp` with any
+    another (AGY_COMMAND_RUNNERS, under any of its agy_prog_names, and
+    AGY_RUNNER_SUBCOMMANDS). Dropped: a bare program (`command(cp)` allows `cp` with any
     arguments), a command with an option or a path, approved for one concrete call
     (`command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but the
     worker's own `commands` (`command(muster)` allows `muster run -- <anything>`)."""
     if not (rule.startswith("command(") and rule.endswith(")")):
         return True
     words = rule[len("command("):-1].split()
-    if words[:1] == ["muster"]:
+    names = agy_prog_names(words[0]) if words else set()
+    if "muster" in names:
         return " ".join(words) in commands
-    return (len(words) >= 2 and words[0] not in AGY_COMMAND_RUNNERS
-            and all(_AGY_SUBCOMMAND_WORD.match(w) for w in words))
+    if len(words) < 2 or not all(_AGY_SUBCOMMAND_WORD.match(w) for w in words):
+        return False
+    if names & AGY_COMMAND_RUNNERS:
+        return False
+    # A rule that stops short of the subcommand (`command(uv tool)`) lets it out too.
+    return not any(sub[0] in names and all(w == x for w, x in zip(words[1:], sub[1:]))
+                   for sub in AGY_RUNNER_SUBCOMMANDS)
 
 
 # Folders in an agy workspace whose files agy loads when it starts: hooks.json among them, whose
