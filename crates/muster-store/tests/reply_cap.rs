@@ -897,11 +897,10 @@ fn no_two_failures_in_a_row(log: &[Call]) {
         "two failed calls in a row: {log:?}"
     );
     assert!(
-        !log.iter().any(|c| *c
-            == Call::Read {
-                sets: 0,
-                cut_short: true
-            }),
+        !log.contains(&Call::Read {
+            sets: 0,
+            cut_short: true
+        }),
         "a cut-short read with nothing: {log:?}"
     );
 }
