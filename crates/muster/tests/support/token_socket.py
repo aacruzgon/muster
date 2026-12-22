@@ -83,7 +83,7 @@ def peer(sock):
     return pid, uid
 
 
-def spawn(muster, args, stdout_pipe=False, with_socket=True, stop=False):
+def spawn(muster, args, stdout_pipe=False, with_socket=True):
     """`muster args... --token-socket 3`: the child, the caller's end of the pair, and
     with `stdout_pipe` the read end of a pipe on the child's standard output.
     Without `with_socket`, `muster args...` and no socket. With `stop`, sends SIGSTOP
@@ -105,8 +105,6 @@ def spawn(muster, args, stdout_pipe=False, with_socket=True, stop=False):
         actions.append((os.POSIX_SPAWN_DUP2, write, 1))
         close_after.append(write)
     pid = os.posix_spawn(muster, [muster, *args], dict(os.environ), file_actions=actions)
-    if stop:
-        os.kill(pid, signal.SIGSTOP)
     for fd in close_after:
         os.close(fd)
     return pid, caller, out
@@ -535,8 +533,9 @@ def race(muster, token, trials, args, trusting):
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES))}
     exits = []
     for _ in range(trials):
+        pid, caller, _ = spawn(muster, args)
         # Stopped right after its exec: the dumpable window, held open.
-        pid, caller, _ = spawn(muster, args, stop=True)
+        os.kill(pid, signal.SIGSTOP)
         stop = threading.Event()
         thief = threading.Thread(target=attacker, args=(pid, token, counts, stop), daemon=True)
         thief.start()
@@ -555,9 +554,8 @@ def race_claim(muster, token, trials, args, plain):
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES), "stdout_token")}
     exits = []
     for _ in range(trials):
-        pid, caller, stdout = spawn(
-            muster, args, stdout_pipe=True, with_socket=not plain, stop=True
-        )
+        pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain)
+        os.kill(pid, signal.SIGSTOP)
         stdout_stat = os.fstat(stdout)
         stdout_id = (stdout_stat.st_dev, stdout_stat.st_ino)
         stop = threading.Event()
