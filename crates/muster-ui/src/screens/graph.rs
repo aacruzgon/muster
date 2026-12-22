@@ -1,6 +1,6 @@
 //! The dependency graph, wireframe 04: the frontier in epic bands, `blocks` edges running
 //! left to right in layers, a panel with the critical path, what unblocks the most, and
-//! the whole graph as a minimap; below [`PANEL_AT`] columns `p` shows the panel, and the
+//! the whole graph as a minimap; below 150 columns `p` shows the panel, and the
 //! graph gives it the room. Words are terminal cells; only the edges, the lease
 //! rings and the minimap are pixels. Below [`NARROW_BELOW`] columns, without pixels, or
 //! after `t`, the same content as text: the text twin of `@graph`.
