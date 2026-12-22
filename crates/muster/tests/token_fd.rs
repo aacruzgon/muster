@@ -484,6 +484,11 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
         return;
     }
     assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
+    assert_ne!(
+        c["stolen_from_forged"], "0",
+        "{out}\nstderr: {}",
+        run.stderr
+    );
 }
 
 /// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
@@ -834,4 +839,12 @@ fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
     }
     assert_eq!(c["exits"], "0", "{out}\nstderr: {}", run.stderr);
     assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
+    // Require the standard-output pipe path specifically: the plain child is dumpable,
+    // so the attacker can occasionally steal the token off the TCP answer too, which
+    // must not let this control pass if pipe reading is broken.
+    assert_ne!(
+        c["stolen_from_stdout"], "0",
+        "{out}\nstderr: {}",
+        run.stderr
+    );
 }
