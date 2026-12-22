@@ -297,9 +297,12 @@ other and the orchestrator.
     your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
     can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). Of your
     allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
-    all your deny rules and all your `ask` rules (an `ask` rule only makes a worker stop and ask,
-    so not copying it would lose that restriction; your decision, 2026-12-22), and no other key of
-    `permissions`: an allowlist of one kind, so a kind agy adds later is dropped too. It inherits
+    all your deny rules and all your `ask` rules (your decision, 2026-12-22: not copying one would
+    lose its restriction). An `ask` rule makes an interactive worker stop and ask; a headless one
+    can't ask, so it is refused. Agy ranks Ask above Allow, so an `ask` rule such as
+    `command(muster)` also overrides the worker's own `muster` allow rules. Both follow from agy's
+    docs and from other headless denials; neither was measured with an `ask` rule. And no other key
+    of `permissions`: an allowlist of one kind, so a kind agy adds later is dropped too. It inherits
     **no `command(...)` rule**, whatever its shape: a matched command runs outside the worker's
     sandbox without a prompt, and agy's `command(X)` matches any command whose first words are X,
     with any arguments after them (`command(cp)` allowed
@@ -313,8 +316,11 @@ other and the orchestrator.
     holds a parenthesis or a newline, or when anything follows its closing parenthesis. That covers
     a path with parentheses, agy's `regex:` targets with groups (`read_file(regex:x(a|b))`), and a
     string of two rules (`read_file(/a) command(cp)`; how agy reads that string is not measured).
-    Telling those from two rules would need a parser that guesses how agy reads a target. A
-    headless worker is then refused that path at the prompt, and an interactive one waits there.
+    Telling those from two rules would need a parser that guesses how agy reads a target. What
+    that changes depends on the mode. By agy's docs, `--mode auto` reads files outside the
+    workspace without asking since 1.5.14 (not measured here), so there only an `ask` or `deny`
+    rule stops the read. In `accept-edits`, a headless worker was refused such a read (one run),
+    and by the docs an interactive one is prompted.
     It inherits **none of `read_url`, `execute_url`
     or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
     `read_url` domain joins the sandbox's network allowlist, so a sandboxed `curl` could send data

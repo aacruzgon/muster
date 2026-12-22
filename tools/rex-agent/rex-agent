@@ -3904,8 +3904,10 @@ AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 # subagent open pages there; not `mcp`, which allows a server's tools whatever they do.
 # A rule is one `kind(target)` with nothing after its closing parenthesis. The target holds no
 # parenthesis or newline, so a string of two rules (`read_file(/a) command(cp)`) doesn't parse and
-# is dropped whole, and so is a path with a parenthesis or agy's `regex:` target with groups. A
-# headless worker is then refused that path at the prompt; an interactive one waits there.
+# is dropped whole, and so is a path with a parenthesis or agy's `regex:` target with groups.
+# What that changes depends on the mode. By agy's docs, `--mode auto` (the mode workers run in)
+# reads a path outside the workspace without asking since 1.5.14 (not measured here), so only an
+# `ask` or `deny` rule stops that read; `accept-edits` refused a headless worker one (SKILL.md).
 _AGY_RULE = re.compile(r"([a-z_]+)\(([^()\n]*)\)\Z")
 AGY_INHERITED_KINDS = ("read_file",)
 
@@ -4020,10 +4022,11 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
     on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
     `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
-    Of the user's own permissions, the deny and ask rules are kept whole (an `ask` rule only makes
-    a worker stop and ask, and not copying one would lose that restriction; the user's decision,
-    2026-12-22), and of their allow rules only the `read_file` ones (agy_user_rule_kept, #349): no
-    `command`, `write_file`, `read_url`, `execute_url`, `mcp` or other kind. No other key of their
+    Of the user's own permissions, the deny and ask rules are kept whole (an `ask` rule makes an
+    interactive worker stop and ask, a headless one is refused it, and not copying one would lose
+    that restriction; the user's decision, 2026-12-22), and of their allow rules only the
+    `read_file` ones (agy_user_rule_kept, #349): no `command`, `write_file`, `read_url`,
+    `execute_url`, `mcp` or other kind. No other key of their
     permissions is copied, and the file takes allow, deny and ask only, whether or not those lists
     changed. This file's lists replace theirs. The user's own agy sessions keep all of theirs.
     `non_workspace`, when not None, sets allowNonWorkspaceAccess (the file tools' writes
