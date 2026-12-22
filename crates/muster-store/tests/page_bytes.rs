@@ -286,7 +286,8 @@ fn ready_hands_out_whole_tasks_and_cuts_by_size() {
 
 /// The tasks of [`the_stores_size_is_text_len_for_every_class_of_character`]: `uwb-1` with
 /// marks, quotes and empty strings, `uwb-2` with a title alone, `uwb-3` to be given criteria
-/// over 1 MiB, and `uwb-4` to `uwb-63` of random text, in every state.
+/// over 1 MiB, and `uwb-4` to `uwb-63` of random text, in every state, with and without a run
+/// and decisions.
 fn varied_tasks() -> Vec<muster_core::TaskParts> {
     const POOL: &[&str] = &[
         "a",
@@ -373,6 +374,46 @@ fn varied_tasks() -> Vec<muster_core::TaskParts> {
             }),
             _ => TaskState::Open,
         };
+        if next() % 2 == 0 {
+            let fields = |next: &mut dyn FnMut() -> u64| -> serde_json::Value {
+                let mut fields = serde_json::Map::new();
+                for n in 0..next() % 3 {
+                    fields.insert(format!("text{n}"), text(next, 30).into());
+                }
+                fields.insert("n".to_owned(), (next() % 1000).into());
+                fields.into()
+            };
+            let mut run = serde_json::json!({
+                "name": "pr", "version": 1, "step": "ci", "since": at(), "round": 1,
+                "rounds": {"build": 1, "ci": 1}, "heads": [], "start": fields(&mut next),
+                "evidence": {}, "authors": ["mac:a"], "breaches": 0
+            });
+            for step in ["build", "ci"]
+                .iter()
+                .take(usize::try_from(next() % 3).unwrap())
+            {
+                run["evidence"][step] = serde_json::json!({
+                    "fields": fields(&mut next), "by": "mac:a", "at": at(), "round": 1
+                });
+            }
+            if next() % 2 == 0 {
+                run["report"] = text(&mut next, 80).into();
+            }
+            p.procedure = Some(Box::new(serde_json::from_value(run).unwrap()));
+        }
+        for n in 0..next() % 3 {
+            let mut decision = serde_json::json!({
+                "n": n + 1, "question": text(&mut next, 40), "to": "person", "by": "mac:a",
+                "options": (0..next() % 3).map(|_| text(&mut next, 10)).collect::<Vec<_>>(),
+                "at": at()
+            });
+            if next() % 2 == 0 {
+                decision["answer"] = text(&mut next, 20).into();
+                decision["answered_by"] = "mac:human".into();
+                decision["answered_at"] = serde_json::to_value(at()).unwrap();
+            }
+            p.decisions.push(serde_json::from_value(decision).unwrap());
+        }
         tasks.push(p);
     }
     tasks
@@ -383,7 +424,7 @@ fn varied_tasks() -> Vec<muster_core::TaskParts> {
 /// zero-width and byte-order marks, quotes and backslashes, line breaks; empty strings, empty
 /// and absent fields, labels in a set; and a list of criteria over 1 MiB, past the generation
 /// limit some SurrealQL string functions have. Then 60 tasks of random text from those classes
-/// in every state, with a fixed seed. The store's size is each task's `text_len`, as written
+/// in every state, half of them following a procedure and some with decisions, with a fixed seed. The store's size is each task's `text_len`, as written
 /// and as read back.
 #[test]
 fn the_stores_size_is_text_len_for_every_class_of_character() {

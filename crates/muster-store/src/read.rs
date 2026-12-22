@@ -73,13 +73,21 @@ const TO_SEQ: Param = Param::new("to_seq");
 const READY_PAGE: i64 = 200;
 
 /// [`Task::text_len`] of a task row, in SurrealQL: `string::len` counts characters, as
-/// `text_len` does. `labels` is a set, which `array::join` takes only as an array. A macro, so
-/// that `concat!` splices it into the queries' literals.
+/// `text_len` does. `labels` is a set, which `array::join` takes only as an array.
+/// `encoding::json::encode` writes the compact JSON `text_len` counts of a run's evidence, as
+/// it does of an event's snapshots. A macro, so that `concat!` splices it into the queries' literals.
 macro_rules! text_len {
     () => {
         "string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
         + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
-        + string::len(blocked.reason ?? '') + string::len(report ?? '')"
+        + string::len(blocked.reason ?? '') + string::len(report ?? '') \
+        + (IF procedure = NONE { 0 } ELSE { string::len(procedure.report ?? '') \
+            + string::len(encoding::json::encode(procedure.start ?? {})) \
+            + math::sum(object::values(procedure.evidence ?? {}) \
+                .map(|$e| string::len(encoding::json::encode($e.fields)))) }) \
+        + (IF decisions = NONE { 0 } ELSE { math::sum(decisions.map(|$d| \
+            string::len($d.question) + string::len(array::join($d.options, '')) \
+            + string::len($d.answer ?? ''))) })"
     };
 }
 pub(crate) use text_len;
@@ -173,7 +181,9 @@ const READY_IN_PROJECT: &str = concat!(
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
@@ -202,14 +212,16 @@ const READY_EVERYWHERE: &str = concat!(
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key, ",
     text_len!(),
     " AS size \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, ",
     text_len!(),
     " AS size \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
@@ -482,10 +494,7 @@ fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
     };
     let size: u64 = serde_json::from_value(fields.remove("size").unwrap_or_default())
         .map_err(BadRecord::Fields)?;
-    fields.insert("body".to_owned(), serde_json::Value::String(String::new()));
-    for omitted in ["acceptance", "files"] {
-        fields.insert(omitted.to_owned(), serde_json::Value::Array(Vec::new()));
-    }
+    crate::procedure::without_large_fields(&mut fields);
     Ok(Candidate {
         loaded: crate::commit::decode_loaded(serde_json::Value::Object(fields))?,
         size,
@@ -549,8 +558,8 @@ pub(crate) async fn ready_revisions(
         .await
 }
 
-/// The tasks `ready` lists, in its order, without their large fields (body, report, acceptance
-/// and files read as empty: never to be handed out): candidates are judged until `limit` are
+/// The tasks `ready` lists, in its order, without their large fields
+/// ([`crate::procedure::large_fields`] read as empty: never to be handed out): candidates are judged until `limit` are
 /// ready or their sizes reach `bytes`.
 async fn ready_listed(
     tx: &Tx,

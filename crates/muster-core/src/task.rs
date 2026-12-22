@@ -582,8 +582,8 @@ impl Task {
     }
 
     /// How much text it holds, in characters: its title, body, labels, acceptance criteria,
-    /// file hints, blocked reason and closing report, the fields a write can make as large as
-    /// its request. A page of tasks is cut by the sum of these as well as by a count (GitHub
+    /// file hints, blocked reason and closing report, its run's report and evidence, and its
+    /// decisions: the fields a write can make as large as its request. A page of tasks is cut by the sum of these as well as by a count (GitHub
     /// #393). The store counts the same with SurrealQL's `string::len`, which counts
     /// characters too.
     pub fn text_len(&self) -> u64 {
@@ -600,6 +600,16 @@ impl Task {
                 .closure()
                 .and_then(|c| c.report.as_deref())
                 .map_or(0, chars)
+            + self.procedure.as_deref().map_or(0, crate::Run::text_len)
+            + self
+                .decisions
+                .iter()
+                .map(|d| {
+                    chars(&d.question)
+                        + all(&mut d.options.iter())
+                        + d.answer.as_deref().map_or(0, chars)
+                })
+                .sum::<u64>()
     }
 }
 
@@ -801,6 +811,28 @@ mod tests {
             report: Some("done".to_owned()),
         });
         assert_eq!(Task::new(parts(closed)).unwrap().text_len(), 18);
+        // A run's report (4) and evidence, as compact JSON: {"pr":5} is 8, {"n":"ñ"} is 9.
+        let mut following = parts(TaskState::Open);
+        following.procedure = Some(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "name": "pr", "version": 1, "step": "ci", "since": t0, "round": 1,
+                "rounds": {"build": 1, "ci": 1}, "heads": [], "start": {"pr": 5},
+                "evidence": {"build": {"fields": {"n": "ñ"}, "by": "mac:a", "at": t0, "round": 1}},
+                "report": "ñ ok", "authors": ["mac:a"], "breaches": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(Task::new(following).unwrap().text_len(), 14 + 4 + 8 + 9);
+        // A question (3), its options (2 + 1) and its answer (3).
+        let mut asked = parts(TaskState::Open);
+        asked.decisions = vec![
+            serde_json::from_value(serde_json::json!({
+                "n": 1, "question": "ñ?!", "options": ["ab", "✓"], "to": "person",
+                "by": "mac:a", "at": t0, "answer": "yes"
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(Task::new(asked).unwrap().text_len(), 14 + 3 + 3 + 3);
     }
 
     #[test]

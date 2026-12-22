@@ -92,7 +92,9 @@ const READY_WITH_IN: &str = concat!(
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
@@ -102,7 +104,9 @@ const CANDIDATES_WITH_IN: &str = concat!(
     crate::procedure::procedure_fields!(),
     "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
@@ -114,7 +118,9 @@ const READY_EVERYWHERE_WITH_IN: &str = concat!(
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
@@ -124,7 +130,9 @@ const CANDIDATES_EVERYWHERE_WITH_IN: &str = concat!(
     crate::procedure::procedure_fields!(),
     "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );

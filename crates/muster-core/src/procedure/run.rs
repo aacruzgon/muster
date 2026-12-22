@@ -141,6 +141,21 @@ pub struct Run {
 }
 
 impl Run {
+    /// How much text it holds, in characters, as [`crate::Task::text_len`] counts a task's: the
+    /// last work pass's report, and the evidence it started with and each step's, as compact
+    /// JSON. Its other fields are small, and bounded by the rules.
+    pub fn text_len(&self) -> u64 {
+        // A map of strings to integers and strings always encodes.
+        let json = |fields: &Evidence| {
+            serde_json::to_string(fields).map_or(0, |text| text.chars().count() as u64)
+        };
+        self.report
+            .as_deref()
+            .map_or(0, |report| report.chars().count() as u64)
+            + json(&self.start)
+            + self.evidence.values().map(|e| json(&e.fields)).sum::<u64>()
+    }
+
     /// Records the holder of a work step or the author of a reported head.
     ///
     /// Returns false if the run already has 64 other authors.

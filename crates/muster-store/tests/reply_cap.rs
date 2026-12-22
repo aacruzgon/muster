@@ -12,21 +12,21 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, IdempotencyKey, Lease, Priority, ProjectName, Revision, Status, TaskId, TaskKind,
-    Title, Versionstamp,
+    AgentId, IdempotencyKey, Lease, Priority, ProjectName, Revision, Status, Task, TaskId,
+    TaskKind, Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
     ClaimGranted, ClaimRequest, ClaimTarget, ConnectOptions, Connection, Credentials, FeedPaging,
-    NewTask, Password, ReadyQuery, RequestHash, Store, StoredResponse, SurrealStore, WriteContext,
-    Written,
+    Missing, NewTask, Password, ReadyQuery, RequestHash, Store, StoreError, StoredResponse,
+    SurrealStore, TaskFilter, WriteContext, Written,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
@@ -101,6 +101,15 @@ fn body() -> String {
 /// Project `uwb` and [`TASKS`] open tasks with large bodies in it, written through the store,
 /// each its own commit; their ids in order.
 async fn large_tasks(store: &SurrealStore) -> Vec<TaskId> {
+    tasks_with(store, &body()).await
+}
+
+/// As [`large_tasks`], with no body.
+async fn small_tasks(store: &SurrealStore) -> Vec<TaskId> {
+    tasks_with(store, "").await
+}
+
+async fn tasks_with(store: &SurrealStore, body: &str) -> Vec<TaskId> {
     let _ = fresh(
         store
             .create_project(
@@ -117,7 +126,7 @@ async fn large_tasks(store: &SurrealStore) -> Vec<TaskId> {
         let task = NewTask {
             project: "uwb".parse().unwrap(),
             title: Title::new(format!("large {n}")).unwrap(),
-            body: body(),
+            body: body.to_owned(),
             kind: TaskKind::Task,
             priority: Priority::DEFAULT,
             labels: BTreeSet::new(),
@@ -775,4 +784,166 @@ fn commits_as_large_as_an_import_are_read_one_a_page() {
             assert_eq!(events, [2500, 2500, 2500]);
         }
     });
+}
+
+/// What a procedure can make large, each kind of text apart: with [`TASKS`] tasks that hold
+/// 60 KiB of it (or read it through the run they serve), a read that takes it is past [`CAP`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LargeText {
+    /// Nothing: the control.
+    Nothing,
+    /// The report of each task's own run.
+    Report,
+    /// The evidence of each task's own run, a step's and the start's.
+    Evidence,
+    /// Each task's decisions.
+    Decisions,
+    /// The body of the task a step of the definition spawns, for each task's own run.
+    StepBody,
+    /// The report and the evidence of the run each task serves, and its definition's step body.
+    ServedRun,
+}
+
+/// Reads that judge a task judge it by its run, and by the run it serves, so they read those
+/// beside it: `ready`, a claim of the next ready task, the notifier's ready scan and a page of
+/// `list`. None sends a reply past the limit, however large the runs' reports and evidence,
+/// the decisions and the definitions' step bodies are, in one project and in every one; and a
+/// page of tasks counts a run's text, so it ends at its budget. (The audit of PR #595: each of
+/// these reads reset the connection.)
+#[test]
+fn a_runs_text_never_makes_a_reply_past_the_limit() {
+    run(|| async {
+        for large in [
+            LargeText::Nothing,
+            LargeText::Report,
+            LargeText::Evidence,
+            LargeText::Decisions,
+            LargeText::StepBody,
+            LargeText::ServedRun,
+        ] {
+            let Some((server, store)) = env().await else {
+                return;
+            };
+            let ids = small_tasks(&store).await;
+            follow_runs(&server, large).await;
+            reads_fit(&store, &ids, large).await;
+        }
+    });
+}
+
+/// Gives the tasks of [`small_tasks`] runs that hold `large`: each at its `work` step, or, for
+/// the text of a run served, a run of the first task at its `audit` step, whose live round the
+/// last task serves and whose earlier rounds the others do.
+async fn follow_runs(server: &ScratchServer, large: LargeText) {
+    const TEXT: &str = "string::repeat('m ', 30000)";
+    let text = |on: &[LargeText]| if on.contains(&large) { TEXT } else { "'small'" };
+    let run_text = |on| text(&[on, LargeText::ServedRun]);
+    let serving = large == LargeText::ServedRun;
+    server
+        .sql(&format!(
+            "CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
+                version = 1, defined_by = 'mac:a', defined_at = time::now(), definition = {{ step: [ \
+                {{ name: 'build', kind: 'work' }}, \
+                {{ name: 'audit', kind: 'task', task: {{ title: 'A', body: {body}, exclude: 'authors' }} }} ] }}; \
+             UPDATE task SET procedure = {{ name: 'pr', version: 1, step: '{step}', \
+                since: '2026-11-24T12:00:00Z', round: 1, rounds: {{ build: 1 }}, heads: [], \
+                start: {{ text: {evidence} }}, evidence: {{ build: {{ fields: {{ text: {evidence} }}, \
+                    by: 'mac:a', at: '2026-11-24T12:00:00Z', round: 1 }} }}, \
+                authors: ['mac:a'], breaches: 0, report: {report}, awaits: {awaits} }} \
+                WHERE {served_only}; \
+             UPDATE task SET decisions = [{{ n: 1, question: {question}, options: [], to: 'person', \
+                by: 'mac:a', at: time::now() }}];",
+            body = run_text(LargeText::StepBody),
+            evidence = run_text(LargeText::Evidence),
+            report = run_text(LargeText::Report),
+            question = text(&[LargeText::Decisions]),
+            step = if serving { "audit" } else { "build" },
+            awaits = if serving { "'uwb-20'" } else { "NONE" },
+            served_only = if serving { "id = task:['uwb', 1]" } else { "true" },
+        ))
+        .await
+        .unwrap();
+    if serving {
+        server
+            .sql(
+                "UPDATE task SET serves = { task: task:['uwb', 1], step: 'audit', round: 1 } \
+                 WHERE id != task:['uwb', 1];",
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Every read that judges tasks by their runs answers in full, on one connection.
+async fn reads_fit(store: &SurrealStore, ids: &[TaskId], large: LargeText) {
+    let now = Timestamp::now();
+    let ready: Vec<TaskId> = if large == LargeText::ServedRun {
+        // The first task waits at its own run's `audit`; the others' rounds are void but the
+        // last's.
+        vec![ids.last().unwrap().clone()]
+    } else {
+        ids.to_vec()
+    };
+    let scanned = store.ready_revisions(now).await.unwrap();
+    let scanned: Vec<TaskId> = scanned.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(scanned, ready, "{large:?}");
+    for project in [None, Some("uwb".parse().unwrap())] {
+        let one = ReadyQuery {
+            project,
+            labels: BTreeSet::new(),
+            limit: NonZeroU32::MIN,
+        };
+        let listed = store.ready(&one, now).await.unwrap();
+        assert_eq!(listed[0].id, ready[0], "{large:?}");
+        // The page is cut by what the listed tasks hold, a run's text included.
+        let whole = ReadyQuery {
+            limit: NonZeroU32::MAX,
+            ..one.clone()
+        };
+        let budget = NonZeroU64::new(300 << 10).unwrap();
+        let page = store.ready_within(&whole, now, budget).await.unwrap();
+        let held: u64 = page.iter().map(Task::text_len).sum();
+        assert!(
+            !page.is_empty() && held < (300 + 130) << 10,
+            "{large:?}: {held}"
+        );
+        // An author of the run served can't take the round, so the claim judges every
+        // candidate and claims none; another agent claims it.
+        let next = || claim_request(ClaimTarget::NextReady(one.clone()));
+        if large == LargeText::ServedRun {
+            let refused = store.claim(&at("mac:a", now), next(), &granted).await;
+            assert!(
+                matches!(refused, Err(StoreError::NotFound(Missing::ReadyTask))),
+                "{refused:?}"
+            );
+        }
+        let who = if large == LargeText::ServedRun {
+            "mac:b"
+        } else {
+            "mac:a"
+        };
+        let claim = fresh(store.claim(&at(who, now), next(), &granted).await.unwrap());
+        assert_eq!(claim.task, ready[0], "{large:?}");
+        let _ = fresh(
+            store
+                .release(&at(who, now), &claim.task, &claim.token, None, &response)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut listed = Vec::new();
+    loop {
+        let filter = TaskFilter {
+            after: listed.last().cloned(),
+            limit: NonZeroU32::new(100),
+            ..TaskFilter::default()
+        };
+        let budget = NonZeroU64::new(300 << 10).unwrap();
+        let page = store.task_page(&filter, budget).await.unwrap();
+        listed.extend(page.tasks.into_iter().map(|t| t.id));
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(listed, ids, "{large:?}");
 }

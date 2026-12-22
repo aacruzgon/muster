@@ -15,8 +15,8 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, EventVerb, LastClaim, NoteKind, ReadinessFacts, Status, SystemActor, Task, TaskId,
-    TaskParts,
+    AgentId, EventVerb, LastClaim, NoteKind, ReadinessFacts, SpawnExclusion, Status, SystemActor,
+    Task, TaskId, TaskParts,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
@@ -128,9 +128,10 @@ pub(crate) fn decode_loaded(row: Json) -> Result<Loaded, BadTask> {
         serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
     let parent_defer: Vec<Option<Timestamp>> =
         serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
-    let parent_run: Option<muster_core::Run> =
-        serde_json::from_value(fields.remove("parent_run").unwrap_or_default())
-            .map_err(BadRecord::Fields)?;
+    let parent_run = fields
+        .remove("parent_run")
+        .map_or(Ok(None), parent_run)
+        .map_err(BadRecord::Fields)?;
     let own_steps = fields.remove("run_steps");
     let parent_steps = fields.remove("parent_steps");
     let task = stored_task(Json::Object(fields))?;
@@ -148,9 +149,8 @@ pub(crate) fn decode_loaded(row: Json) -> Result<Loaded, BadTask> {
     let live_spawn = live_parent.is_some();
     let excluded_authors = if let Some(run) = live_parent {
         pinned_step(parent_steps, &run)?
-            .task
-            .and_then(|task| task.exclude)
-            .map(|_| run.authors)
+            .exclude
+            .map(|SpawnExclusion::Authors| run.authors)
     } else {
         None
     };
@@ -164,12 +164,32 @@ pub(crate) fn decode_loaded(row: Json) -> Result<Loaded, BadTask> {
     })
 }
 
+/// The run a task serves, from the fields the rules read of it
+/// ([`crate::procedure::procedure_fields`]): the rest is put back empty, for the decode. It is
+/// judged, never written or handed out.
+fn parent_run(mut row: Json) -> Result<Option<muster_core::Run>, serde_json::Error> {
+    if let Json::Object(run) = &mut row {
+        for map in ["rounds", "start", "evidence"] {
+            run.insert(map.to_owned(), json!({}));
+        }
+        run.insert("heads".to_owned(), json!([]));
+        run.insert("breaches".to_owned(), json!(0));
+    }
+    serde_json::from_value(row)
+}
+
+/// What the rules read of a step of a pinned definition
+/// ([`crate::procedure::procedure_fields`]).
+#[derive(serde::Deserialize)]
+struct PinnedStep {
+    name: String,
+    kind: muster_core::StepKind,
+    exclude: Option<SpawnExclusion>,
+}
+
 /// Resolve the current step against the run's immutable version.
-fn pinned_step(
-    steps: Option<Json>,
-    run: &muster_core::Run,
-) -> Result<muster_core::StepDefinition, BadRecord> {
-    let steps: Vec<muster_core::StepDefinition> =
+fn pinned_step(steps: Option<Json>, run: &muster_core::Run) -> Result<PinnedStep, BadRecord> {
+    let steps: Vec<PinnedStep> =
         serde_json::from_value(steps.unwrap_or_default()).map_err(BadRecord::Fields)?;
     steps
         .into_iter()

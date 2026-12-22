@@ -82,7 +82,9 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = concat!(
     crate::procedure::procedure_fields!(),
     "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
@@ -97,11 +99,13 @@ pub(super) const CANDIDATES_EVERYWHERE: &str = concat!(
     "\
     id<-blocks<-task.status AS blocker_statuses, \
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
@@ -673,7 +677,7 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
             let key = row["key"].to_string();
-            let Some(loaded) = claimable(&key, decode_loaded(without_large_fields(row))) else {
+            let Some(loaded) = claimable(&key, judged(row)) else {
                 continue;
             };
             let facts = loaded.facts(ctx.now);
@@ -716,16 +720,12 @@ fn claimable(key: &str, decoded: Result<Loaded, BadTask>) -> Option<Loaded> {
     }
 }
 
-/// A candidate row with the fields its query leaves out (`OMIT`) put back empty, so it decodes;
-/// a task read so is judged, never written or handed out.
-fn without_large_fields(mut row: Json) -> Json {
+/// A candidate's row, which comes without its large fields, as a task to judge.
+fn judged(mut row: Json) -> Result<Loaded, BadTask> {
     if let Json::Object(fields) = &mut row {
-        fields.insert("body".to_owned(), Json::String(String::new()));
-        for omitted in ["acceptance", "files"] {
-            fields.insert(omitted.to_owned(), Json::Array(Vec::new()));
-        }
+        crate::procedure::without_large_fields(fields);
     }
-    row
+    decode_loaded(row)
 }
 
 /// A row's task id, from its `key` (`['uwb', 17]`).
