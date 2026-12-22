@@ -78,6 +78,10 @@ const MAX_ANSWER: u64 = 32 * 1024 * 1024;
 /// the network and the last pages in flight.
 const STREAMED_BODY: Duration = Duration::from_mins(6);
 
+/// The extra time an import's attempt and request are given: the store's import deadline
+/// (docs/concurrency.md, "Retries and timeouts"), past which the server has answered.
+const IMPORT_WAIT: Duration = Duration::from_secs(60);
+
 /// How long a request may take, and how it is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
@@ -503,7 +507,7 @@ impl Client {
             body: Some(body),
             key: Some(new_key().map_err(ClientError::Key)?),
         };
-        interpret(&self.waiting(Duration::from_secs(60)).exchange(&request)?)
+        interpret(&self.waiting(IMPORT_WAIT).exchange(&request)?)
     }
 
     fn send<T: DeserializeOwned>(
@@ -2152,6 +2156,15 @@ mod tests {
         assert!(p.connect < p.unreachable, "{p:?}");
         // Resolving and connecting both end before the attempt does.
         assert!(p.connect * 2 < p.attempt, "{p:?}");
+    }
+
+    #[test]
+    fn an_imports_attempt_outlasts_the_stores_import_deadline() {
+        let p = Policy::default();
+        // The store gives an import 60 s (docs/concurrency.md), and the CLI's attempt
+        // and request must both end after it, with the usual 2.5 and 5 s to spare.
+        assert_eq!(p.attempt + IMPORT_WAIT, Duration::from_millis(62_500));
+        assert_eq!(p.deadline + IMPORT_WAIT, Duration::from_secs(65));
     }
 
     #[test]
