@@ -11,6 +11,7 @@ The main and support tables and four edge types are all `SCHEMAFULL` in one name
 | `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `background_change` | normal, `CHANGEFEED 30d` | Normal event mirrors, compact task-update progress and one project marker per import; no imported history or whole tasks | event and task pointers use their source id; import markers use random ids |
 | `background_legacy` | normal, indexed by original stamp | A finite compact copy of the retained event feed at migration 0011; reads enforce its original 30-day retention | original commit stamp |
+| `procedure` | normal, never changed | One version of a project's procedure: its definition, who defined it and when ([below](#the-procedures-migration)) | `procedure:['muster', 'pr', 3]` |
 | `blocks` | edge, task → task | "in" must close before "out" is ready | random id, unique pair |
 | `parent_of` | edge, task → task | Epic to subtask; a task has at most one parent | random id, unique pair |
 | `relates_to` | edge, task → task | Informational link | random id, unique pair |
@@ -303,6 +304,15 @@ DEFINE INDEX machine_sample_age ON machine_sample FIELDS at;
 - Kept six hours (`muster_core::MachineSample::RETENTION`): the cleanup deletes older samples by `machine_sample_age`, beside the `request` rows and notices, and `GET /v1/machines` lists none older. One a minute from each machine is 360 rows a machine, a few hundred kilobytes. `musterd` keeps at most one every 30 seconds per machine (`MachineSample::MIN_GAP`), so a machine that reports in a loop holds at most 840 rows between cleanups.
 - A new table only, so it needs no named migration, and the file runs twice cleanly (checked on 4.0.1). An int written to a float field is stored as a float. A figure the machine didn't report is absent, `NONE`; the schema refuses a JSON `null`.
 - No change feed: nothing reads its changes.
+
+## The procedures migration
+
+Migration `0012_procedures.surql` adds what [Procedures](procedures.md#contract-and-schema) stores, whose definitions are given there: the `procedure` table, whose guard refuses an update or a delete, and a task's optional `procedure` (its run), `serves` and `decisions`. It widens the event verbs, the notice kinds and a subscription's notices, and extends the [`append_only` guard](#database-guards). Two definitions go beyond that sketch:
+
+- **`void_spawn_round`, an event on `task`,** adds 1 to the `rev` of a run's spawned task in the transaction that moves the run off its round (its step, round or `awaits` changes, or it ends). A release, a reap or a claim of the spawned task writes that task's record, so it conflicts with the write that voids the round, and its retry reads the round as void ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)). The schema does it, so no query that moves a run can leave it out.
+- **`task_serves`,** an index on `serves.task`, `serves.step` and `serves.round`, finds that spawned task.
+
+`task_run` on `(project, procedure.name, procedure.step)` serves the board of live runs. On 4.0.1 with 500,000 tasks in 50 projects (N4), 10,000 of them with a run, it was built in 1.4 seconds, and the planner sought it by project, name and step, by project and name, and by project alone. A read of the live runs of every project has no prefix to seek and scans the whole table: 122 ms in the same run, on the Mac, with only the fields and indexes the read could use.
 
 ## Database guards
 

@@ -1,6 +1,6 @@
 # Procedures
 
-**Status: accepted, not built yet** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). Gate 3 passed that day ([Roadmap](roadmap.md#phase-3-rex-agent-integration)), and building waits for its Phase 4 tasks, starting with the contract task ([Building it](#building-it)). The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
+**Status: accepted; its contract is in place, and nothing can start a run yet** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). Step 1 of [Building it](#building-it) adds the types, rules, API and schema; `musterd` refuses the procedure operations until step 2 (exit 6). The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
 
 A **procedure** is a small, declared graph of steps that one task follows, such as a code task's life from claim to merge. `musterd` enforces each step's gate in the task's own transaction, and every step lands in the event log. Muster's links already order work *between* tasks; a procedure orders the work *inside* one. The first procedure is the PR lifecycle ([below](#the-pr-lifecycle)): build, CI green, audit task, user decisions, merge, then the task and its issue closed.
 
@@ -396,4 +396,4 @@ On 2026-12-13, after the PR #370 audit, the user decided that `GET /v1/export` s
 
 After the PR #390 audit, also on 2026-12-13, the user confirmed the author's five choices for import and per-project export, with its refinements: a link to another project's task is left out and added by that project's import, a `duplicates` link included, and a link already there is skipped; `--project` narrows an export only as a flag, and until per-project export is built `muster export` is to refuse it; an `in_progress` task is imported `open`; a project past the cap isn't split; and the timeout message names the file's first task id, or its first project when it has no tasks ([Export, import and restore](#export-import-and-restore)).
 
-What is left is to build it: Gate 3 has passed, and the work waits for its Phase 4 tasks, starting with the contract task.
+What is left is steps 2 to 7 of [Building it](#building-it).
