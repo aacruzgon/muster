@@ -4164,7 +4164,10 @@ components:
           type:
           - string
           - 'null'
-          description: Optional claim exclusion.
+          description: Who can't claim the spawned task
+          enum:
+          - authors
+          - null
         labels:
           type: array
           items:
@@ -4186,10 +4189,10 @@ components:
           type: string
           description: Inline body template.
         exclude:
-          type:
-          - string
-          - 'null'
-          description: Optional claim exclusion.
+          type: string
+          description: Who can't claim the spawned task
+          enum:
+          - authors
         labels:
           type: array
           items:

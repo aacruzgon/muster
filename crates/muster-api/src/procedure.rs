@@ -44,7 +44,7 @@ pub struct SpawnBody {
     pub body: String,
     /// Optional claim exclusion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
+    #[schema(schema_with = schema::exclusion_or_null, required = false)]
     pub exclude: Option<SpawnExclusion>,
 }
 
@@ -122,7 +122,7 @@ pub struct SpawnView {
     pub body: String,
     /// Optional claim exclusion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
+    #[schema(schema_with = schema::exclusion, required = false)]
     pub exclude: Option<SpawnExclusion>,
 }
 

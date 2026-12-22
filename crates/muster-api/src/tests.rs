@@ -1774,6 +1774,7 @@ fn closed_response_enums_are_pinned_and_growing_sets_match_versioning() {
             "MachineSampleView/properties/memory_level",
             &["normal", "warn", "critical"],
         ),
+        ("SpawnView/properties/exclude", &["authors"]),
         ("TaskShape", &["muster.task/1"]),
     ]
     .into();
@@ -1842,6 +1843,11 @@ fn closed_enums_with_hand_written_schemas_have_no_new_variants() {
             "RenewMode",
             serde_variants::<RenewMode>(one()),
             &["extended", "revived"],
+        ),
+        (
+            "SpawnExclusion",
+            serde_variants::<muster_core::SpawnExclusion>(one()),
+            &["authors"],
         ),
         (
             "RepoView",

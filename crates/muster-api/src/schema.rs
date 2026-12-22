@@ -423,6 +423,18 @@ pub(crate) fn reporter() -> Object {
     ))
 }
 
+/// Who can't claim a spawned task: a closed set, so its values are part of the contract.
+pub(crate) fn exclusion() -> Object {
+    one_of(
+        &[muster_core::SpawnExclusion::Authors],
+        "Who can't claim the spawned task",
+    )
+}
+
+pub(crate) fn exclusion_or_null() -> Object {
+    or_null(exclusion())
+}
+
 pub(crate) fn run_end() -> Object {
     use muster_core::RunEnd::{Abandoned, Breached, Detached, Done};
     or_null(one_of(
