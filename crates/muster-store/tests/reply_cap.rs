@@ -1146,3 +1146,50 @@ fn audit665_the_span_survives_a_page_its_deadline_drops() {
 fn audit665_the_span_survives_a_page_a_cut_connection_takes() {
     run(|| span_survives(Lost::Cut));
 }
+
+/// The deadline drops a call part way through a failed span: the reader reads the pages it
+/// lost again, and they don't count twice, so no second reply passes the limit.
+#[test]
+fn audit665b_the_span_survives_a_call_dropped_part_way() {
+    run(|| async {
+        let Some((server, _)) = env().await else {
+            return;
+        };
+        let patient = store_with_timeout(&server, PATIENT).await;
+        tiny_tasks_in(&patient, "small", 300).await;
+        let thousand = NonZeroU32::new(1000).unwrap();
+        let paging = FeedPaging::new();
+        let small = patient
+            .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
+            .await
+            .unwrap();
+        // The failed page asks for about 92. The call is lost after 60 of the 72 small commits.
+        let start = small[small.len() - 72].versionstamp;
+        let lost = small[small.len() - 13].versionstamp.next().unwrap();
+        let _ = large_tasks(&patient).await;
+        let first = patient.changes_since_paged(start, thousand, &paging).await;
+        assert!(first.is_err(), "the burst passes the limit: {first:?}");
+
+        let needle = format!("SHOW CHANGES FOR TABLE event SINCE {} LIMIT", lost.get());
+        let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_query(&needle))
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.max_reply = CAP;
+        options.transaction_timeout = core::time::Duration::from_secs(5);
+        let through = SurrealStore::open(options).await.unwrap();
+        let stalled = through.changes_since_paged(start, thousand, &paging).await;
+        assert!(stalled.is_err(), "{stalled:?}");
+        assert!(gate.arrived() >= 1, "the call was lost part way");
+
+        let (read, log) = catch_up(&patient, &paging, start, thousand, 200).await;
+        let mut all = whole_feed(&server).await;
+        all.retain(|set| set.versionstamp >= start);
+        assert_eq!(read, all, "every commit once, in order");
+        assert!(
+            !log.contains(&Call::Failed) && cut_short(&log) == 0,
+            "a second reply past the limit for one burst: {log:?}"
+        );
+    });
+}

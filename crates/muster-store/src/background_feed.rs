@@ -230,6 +230,9 @@ async fn legacy(
         count(0),
         past.map(|past| (count(past), largest(past))),
     );
+    if let Some(last) = rows.last() {
+        paging.read_to(last.stamp);
+    }
     Ok(rows
         .into_iter()
         .map(|row| ChangeSet {
