@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use muster_core::{AgentId, EventId, ExitCode, HistoryEntry, Machine, TaskId};
-use muster_store::Store;
+use muster_store::{ExpiredLease, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -103,6 +103,15 @@ pub(crate) enum Reply {
         /// Each claim's task and holder.
         claims: Vec<ExpiredClaim>,
     },
+    /// `expire-all` failed after it had ended some claims, which stay ended.
+    Stopped {
+        /// The claims it ended, in task id order.
+        claims: Vec<ExpiredClaim>,
+        /// The exit code `musterd admin` ends in.
+        code: ExitCode,
+        /// Why it stopped.
+        message: String,
+    },
     /// The machine's new token. It is nowhere else: the server keeps only its hash.
     Rotated {
         /// The token. Its `Debug` doesn't print it.
@@ -139,6 +148,15 @@ pub(crate) struct ExpiredClaim {
     pub(crate) task: TaskId,
     /// Who held it.
     pub(crate) holder: AgentId,
+}
+
+impl From<ExpiredLease> for ExpiredClaim {
+    fn from(lease: ExpiredLease) -> Self {
+        Self {
+            task: lease.task,
+            holder: lease.holder,
+        }
+    }
 }
 
 /// Why the socket couldn't be used.
@@ -838,22 +856,28 @@ async fn expire_all<S: Store + 'static>(state: &AppState<S>) -> Reply {
         Ok(ended) => {
             tracing::info!(claims = ended.len(), "expired every claim");
             Reply::Expired {
-                claims: ended
-                    .into_iter()
-                    .map(|lease| ExpiredClaim {
-                        task: lease.task,
-                        holder: lease.holder,
-                    })
-                    .collect(),
+                claims: ended.into_iter().map(ExpiredClaim::from).collect(),
             }
         }
+        Err(StoreError::ExpireAllStopped { ended, source }) => Reply::Stopped {
+            code: source.exit_code(),
+            message: logged(&*source),
+            claims: ended.into_iter().map(ExpiredClaim::from).collect(),
+        },
         Err(error) => failed(error.exit_code(), &error),
     }
 }
 
-/// The reply for a request that failed, with the error and its causes, which are also
-/// logged.
+/// The reply for a request that failed, with why ([`logged`]).
 fn failed(code: ExitCode, error: &(dyn std::error::Error + 'static)) -> Reply {
+    Reply::Failed {
+        code,
+        message: logged(error),
+    }
+}
+
+/// The error and its causes, which are also logged.
+fn logged(error: &(dyn std::error::Error + 'static)) -> String {
     let mut message = error.to_string();
     let mut cause = error.source();
     while let Some(next) = cause {
@@ -862,7 +886,7 @@ fn failed(code: ExitCode, error: &(dyn std::error::Error + 'static)) -> Reply {
         cause = next.source();
     }
     tracing::error!(error = message, "an admin request failed");
-    Reply::Failed { code, message }
+    message
 }
 
 // ---- The client ---------------------------------------------------------------------

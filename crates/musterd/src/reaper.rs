@@ -42,7 +42,7 @@ use jiff::Timestamp;
 use std::collections::BTreeSet;
 
 use muster_core::{ClockCheck, Status, Versionstamp, lease_expiring, lease_warning_due};
-use muster_store::{ExpiredLease, Store, StoreError, StoreResult, TaskFilter};
+use muster_store::{ExpiredLease, FeedPaging, Store, StoreError, StoreResult, TaskFilter};
 use tokio::time::MissedTickBehavior;
 
 use crate::{AppState, ClockState};
@@ -139,7 +139,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// # Errors
 /// The store's, when the read fails; the vitals keep their last verdict.
 pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<GuardReading> {
-    let (now, reading) = read_clock(state).await?;
+    let (now, reading) = read_clock(state, state.guard_paging()).await?;
     let GuardReading {
         check,
         newest,
@@ -168,8 +168,19 @@ pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<GuardRead
     Ok(reading)
 }
 
+/// The read of [`check_clock`] with a paging of its own, and no verdict recorded: doctor's,
+/// which runs beside the guard's and may run beside another of its own, so none clears
+/// another's [`muster_store::FeedPaging::cut_short`] (GitHub #527).
+pub(crate) async fn read_clock_apart<S: Store>(
+    state: &AppState<S>,
+) -> StoreResult<(Timestamp, GuardReading)> {
+    read_clock(state, &FeedPaging::new()).await
+}
+
+/// The read of [`check_clock`], without recording its verdict, paged by `paging`.
 pub(crate) async fn read_clock<S: Store>(
     state: &AppState<S>,
+    paging: &FeedPaging,
 ) -> StoreResult<(Timestamp, GuardReading)> {
     let start = state.now();
     // An instant before the epoch is behind every stamp: read from the start of the feed.
@@ -180,11 +191,11 @@ pub(crate) async fn read_clock<S: Store>(
     for _ in 0..GUARD_PAGES {
         let page = state
             .feed_store()
-            .changes_since_paged(since, GUARD_PAGE, state.guard_paging())
+            .changes_since_paged(since, GUARD_PAGE, paging)
             .await?;
         // A read cut short ended before the feed did, as a full page does.
-        let full = state.guard_paging().cut_short()
-            || u32::try_from(page.len()).is_ok_and(|n| n >= GUARD_PAGE.get());
+        let full =
+            paging.cut_short() || u32::try_from(page.len()).is_ok_and(|n| n >= GUARD_PAGE.get());
         let Some(last) = page.iter().map(|set| set.versionstamp).max() else {
             complete = true;
             break;

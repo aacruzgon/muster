@@ -21,6 +21,7 @@ impl GaveUp {
     pub(crate) fn from_error(e: &StoreError) -> Option<Self> {
         match e {
             StoreError::Busy => Some(Self::Busy),
+            StoreError::ExpireAllStopped { source, .. } => Self::from_error(source),
             StoreError::Unavailable(source)
                 if source.downcast_ref::<TransactionTimedOut>().is_some() =>
             {

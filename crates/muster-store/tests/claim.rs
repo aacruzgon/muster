@@ -1465,6 +1465,45 @@ fn expire_all_ends_every_claim_live_or_not_in_one_pass_as_admin() {
     });
 }
 
+/// A run that fails part way keeps the claims it had ended and returns them with the failure
+/// (GitHub #527); one that fails before ending any returns the failure alone.
+#[test]
+fn expire_all_that_fails_part_way_returns_the_claims_it_ended() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let ids = [
+            create(&store, "a").await,
+            create(&store, "b").await,
+            create(&store, "c").await,
+        ];
+        for id in &ids {
+            let _ = claim(&store, A, t0(), id, 3600).await;
+        }
+        // `in_progress` with no claim breaks an invariant: the run reads it and fails.
+        server
+            .sql(&format!("UPDATE {} SET claim = NONE;", record(&ids[1])))
+            .await
+            .unwrap();
+        let error = store.expire_all(t0()).await.unwrap_err();
+        assert_eq!(error.exit_code(), ExitCode::Internal);
+        let StoreError::ExpireAllStopped { ended, source } = error else {
+            panic!("{error:?}");
+        };
+        let got: Vec<(TaskId, AgentId)> = ended.into_iter().map(|e| (e.task, e.holder)).collect();
+        assert_eq!(got, [(ids[0].clone(), agent(A))]);
+        assert!(matches!(*source, StoreError::Invariant(_)), "{source:?}");
+        assert_eq!(
+            store.task(&ids[2]).await.unwrap().status(),
+            Status::InProgress
+        );
+        // Again: the broken task is now the first one held, so nothing was ended.
+        let error = store.expire_all(t0()).await.unwrap_err();
+        assert!(matches!(error, StoreError::Invariant(_)), "{error:?}");
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The scenarios of docs/testing.md
 // ---------------------------------------------------------------------------------------------

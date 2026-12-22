@@ -110,6 +110,36 @@ async fn direct_refuses_a_database_that_isnt_migrated() {
     assert!(shown.contains("schema"), "{shown}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_fails_part_way_prints_the_claims_it_ended() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let [one, ..] = claimed(&store).await;
+    // `uwb-2`, `in_progress` with no claim, breaks an invariant: the run reads it and fails.
+    server
+        .sql("UPDATE task:['uwb', 2] SET claim = NONE;")
+        .await
+        .unwrap();
+    let printed = "expired uwb-1, held by mac:w1\nclaims ended: 1\n";
+
+    let ran = rig.run(DIRECT).await;
+    assert_eq!(ran.out, printed);
+    assert_eq!(ran.err().exit_code(), ExitCode::Internal);
+
+    claim(&store, "mac:w1", &one).await;
+    let tokens = Arc::new(MachineTokens::default());
+    let asked = rig
+        .serve(AppState::new(Arc::new(store), rig.loaded()), tokens)
+        .await;
+    let ran = rig.run(OVER_SOCKET).await;
+    assert_eq!(ran.out, printed);
+    let error = ran.err();
+    assert_eq!(error.exit_code(), ExitCode::Internal);
+    asked.stop().await;
+}
+
 fn memory() -> (Arc<MemStore>, MemClock) {
     let clock = MemClock::new(Timestamp::now());
     (Arc::new(MemStore::new(clock.clone())), clock)

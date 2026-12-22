@@ -121,7 +121,7 @@ pub(crate) async fn checks<S: Store>(
             Box::pin(store.stale_claims(now - state.config().leases.lease))
         ),
         timeout(READ_TIMEOUT, store.push_backlog(now - GAVE_UP_WINDOW)),
-        timeout(READ_TIMEOUT, crate::reaper::read_clock(state)),
+        timeout(READ_TIMEOUT, crate::reaper::read_clock_apart(state)),
         host::backups(state.config()),
         p7_section(state.config(), now),
         host::memory(state.config()),
