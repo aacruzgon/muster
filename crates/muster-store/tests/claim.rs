@@ -2781,7 +2781,8 @@ fn a_lease_ending_that_meets_a_voided_round_closes_the_spawned_task() {
 
 /// No agent holds a task at a run's `work` step unrecorded: it could then die, be forced past
 /// and audit its own work. The store can't write a run yet, so it refuses a claim, and a revival
-/// of a claim that expired before the run started, by an agent the run doesn't name.
+/// of a claim that expired before the run started (by a renewal, a close or a block), by an
+/// agent the run doesn't name. A claim of the next ready task passes over such a task.
 ///
 /// When muster-288 records the holder (`Run::add_author`), this fails: assert then that each
 /// refused request here succeeds and leaves its agent in `procedure.authors`.
@@ -2824,9 +2825,51 @@ fn the_holder_of_a_work_step_is_an_author_of_the_run() {
         let renewal = renew(&store, A, later, &revived, &held.token, 60).await;
         unrecorded(renewal.unwrap_err());
         unrecorded(claim_err(&store, A, later, by_id(&revived, 60)).await);
-        let next = next_ready(Some(uwb()), &[]);
-        unrecorded(claim_err(&store, A, later, next).await);
+        let closing = CloseRequest {
+            task: revived.clone(),
+            outcome: Outcome::Wontfix,
+            credential: Credential::Token(held.token.clone()),
+            report: None,
+        };
+        let closed = store.close(&at(A, later), closing, &response).await;
+        unrecorded(closed.unwrap_err());
+        let blocking = BlockRequest {
+            task: revived.clone(),
+            on: BlockedOn::Person,
+            reason: "stuck".to_owned(),
+            credential: Credential::Token(held.token.clone()),
+        };
+        let blocked = store.block(&at(A, later), blocking, &response).await;
+        unrecorded(blocked.unwrap_err());
+        // `ready` still lists it, and a claim of the next ready task goes on to the next one.
+        for project in [None, Some(uwb())] {
+            let next = || next_ready(project.clone(), &[]);
+            let none = claim_err(&store, A, later, next()).await;
+            assert!(
+                matches!(none, StoreError::NotFound(Missing::ReadyTask)),
+                "{none:?}"
+            );
+            let after = create(&store, "after it").await;
+            let ClaimTarget::NextReady(query) = next().target else {
+                unreachable!()
+            };
+            assert_eq!(store.ready(&query, later).await.unwrap()[0].id, revived);
+            let claimed = store.claim(&at(A, later), next(), &granted).await;
+            assert_eq!(fresh(claimed.unwrap()).task, after);
+        }
         assert_eq!(stored(&server, &revived).await, before, "nothing written");
+        // Its release revives nothing, so nobody is recorded for it.
+        let other = create(&store, "released after the run started").await;
+        let ended = claim(&store, A, t0(), &other, 1).await;
+        assert_eq!(store.expire_leases(later).await.unwrap().len(), 1);
+        server.sql(&start(&other)).await.unwrap();
+        let released = release(&store, A, later, &other, &ended.token).await;
+        assert_eq!(released.unwrap().status(), Status::Open);
+        assert!(
+            !verbs_of(&server, &other)
+                .await
+                .contains(&"revived".to_owned())
+        );
 
         // An author already recorded claims, renews and, once expired, revives.
         let held = claim(&store, B, later, &revived, 1).await;

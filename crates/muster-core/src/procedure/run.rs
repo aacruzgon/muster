@@ -156,10 +156,12 @@ impl Run {
     /// **Whoever comes to hold the run's task at a `work` step must be recorded, in the
     /// transaction that gives it the claim.** [`crate::decide_step`] does it for the holder a
     /// run finds when it enters the step and for the one that passes it, and can't see a claim
-    /// made in between, nor an expired one a renewal revives there. The store must call this
-    /// for both and write the run with the claim (`Store::claim` and `Store::renew` in
-    /// `muster-store`). An agent left out that dies and is forced past is no author, so it
-    /// could pass the checks and the audit of its own work.
+    /// made in between, nor an expired one revived there: by a renewal, or by a close or a
+    /// block, which revive the claim and end it in one commit. The store must call this for
+    /// each and write the run with the claim (`Store::claim`, `Store::renew`, `Store::close`
+    /// and `Store::block` in `muster-store`). A release revives nothing: of an expired claim, it
+    /// only marks it released. An agent left out that dies and is forced past is no author, so
+    /// it could pass the checks and the audit of its own work.
     ///
     /// # Errors
     /// [`GateError::AuthorLimit`] if the run already has 64 other authors. The claim, pass or

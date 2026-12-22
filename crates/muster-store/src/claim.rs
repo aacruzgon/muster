@@ -367,22 +367,28 @@ pub(crate) async fn expire_all(
 // The decisions, applied
 // ---------------------------------------------------------------------------------------------
 
+/// Whether `holder` would hold a task whose live run is at a `work` step and doesn't record it
+/// as an author.
+fn unrecorded_author(loaded: &Loaded, holder: &muster_core::AgentId, now: Timestamp) -> bool {
+    loaded.facts(now).run_step == Some(muster_core::StepKind::Work)
+        && !loaded
+            .task
+            .procedure
+            .as_deref()
+            .is_some_and(|run| run.authors.contains(holder))
+}
+
 /// Refuses to make `holder` the holder of a task whose live run is at a `work` step, unless the
-/// run already records it as an author. muster-288 replaces this refusal with
-/// [`muster_core::Run::add_author`], the run written beside the claim: an agent that held the
+/// run already records it as an author: by a claim, and by a renewal, a close or a block that
+/// revives its expired claim. muster-288 replaces this refusal with
+/// [`muster_core::Run::add_author`], the run written in the same commit: an agent that held the
 /// `work` step and isn't recorded could audit its own work.
-fn recorded_author(
+pub(crate) fn recorded_author(
     loaded: &Loaded,
     holder: &muster_core::AgentId,
     now: Timestamp,
 ) -> Result<(), Fail> {
-    let working = loaded.facts(now).run_step == Some(muster_core::StepKind::Work);
-    let recorded = loaded
-        .task
-        .procedure
-        .as_deref()
-        .is_some_and(|run| run.authors.contains(holder));
-    if working && !recorded {
+    if unrecorded_author(loaded, holder, now) {
         return Err(StoreError::Unavailable(Box::new(NotImplemented {
             task: PendingTask::Procedures,
             operation: "recording the holder of a work step as an author",
@@ -578,6 +584,7 @@ async fn release_one(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
+            recorded_author(&loaded, &last.agent, by.now)?;
             let revived = json!({
                 "status": Status::InProgress,
                 "claim": {"agent": last.agent, "epoch": last.epoch},
@@ -679,7 +686,9 @@ async fn expire(
 /// `ready`'s order inside the write's transaction. An unknown project is [`Missing::Project`],
 /// and nothing ready is [`Missing::ReadyTask`]. A candidate whose record doesn't decode or
 /// breaks an invariant is logged and passed over, as `ready` passes it over, so one bad record
-/// can't stop every claim.
+/// can't stop every claim. One the claimer may not take is passed over too: an excluded
+/// author's, and one [`recorded_author`] would refuse. (Once muster-288 records the claimer,
+/// what is left of the second is a run that already has 64 other authors.)
 async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<Loaded, Fail> {
     let labels: Vec<String> = query.labels.iter().cloned().collect();
     if let Some(project) = &query.project {
@@ -716,6 +725,7 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<
                     decide_claim(&ctx.agent, &facts, loaded.task.last_claim()),
                     ClaimDecision::Refuse(_)
                 )
+                && !unrecorded_author(&loaded, &ctx.agent, ctx.now)
             {
                 // The same snapshot, read whole: what the claim writes and hands out. A record
                 // that breaks an invariant only in a field the candidates leave out (a report

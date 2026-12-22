@@ -376,6 +376,7 @@ async fn holder_action(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
+            crate::claim::recorded_author(loaded, &last.agent, by.now)?;
             let revived = json!({
                 "status": Status::InProgress,
                 "claim": {"agent": last.agent, "epoch": last.epoch},

@@ -1572,7 +1572,8 @@ pub trait Store: Send + Sync {
     /// ([`muster_core::Run::add_author`]) and writes the run in the same transaction. Without
     /// it, a worker that dies and is forced past could audit its own work. Until muster-288
     /// writes runs, the SurrealDB store refuses such a claim unless its claimer is an author
-    /// already ([`NotImplemented`], [`PendingTask::Procedures`]).
+    /// already ([`NotImplemented`], [`PendingTask::Procedures`]), and a claim of the next ready
+    /// task passes over it.
     fn claim(
         &self,
         ctx: &WriteContext,
@@ -1622,6 +1623,11 @@ pub trait Store: Send + Sync {
     /// known (`last_claim` doesn't keep it), so the `revived` event's `after` names the
     /// claim's agent and epoch and has no `lease_until`; no default lease stands in.
     /// [`Store::block`] does the same.
+    ///
+    /// A revival at a run's `work` step, by a close or a block, records the revived claim's
+    /// holder as an author, as [`Store::renew`] does: the run may have started after the claim
+    /// expired, and the holder's work may be in what it goes on to check. Until muster-288
+    /// writes runs it is refused, as a claim there is.
     fn close(
         &self,
         ctx: &WriteContext,
