@@ -132,6 +132,37 @@ mod tests {
     }
 
     #[test]
+    fn prints_named_projects_without_every_project() {
+        let rig = Rig::new();
+        rig.add_project("ops");
+        rig.add_project("app");
+        rig.run(&["--agent", "w-1", "--project", "ops", "watch"]);
+        rig.run(&["--agent", "w-1", "--project", "app", "watch"]);
+
+        let list: AgentList = rig.run(&["--json", "agents"]).json();
+        let agent = list
+            .agents
+            .iter()
+            .find(|a| a.agent.to_string() == "mac:w-1")
+            .expect("w-1 in agent list");
+        let projects: Option<Vec<String>> = agent
+            .watching
+            .as_ref()
+            .map(|keys| keys.iter().map(ToString::to_string).collect());
+        assert_eq!(projects, Some(vec!["app".to_owned(), "ops".to_owned()]));
+        assert_eq!(agent.watching_every_project, Some(false));
+
+        let text = rig.run(&["agents"]);
+        let text = text.out();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("mac:w-1 "))
+            .expect("w-1 line");
+        assert!(line.ends_with("  watches app, ops"), "{text}");
+        assert!(!line.contains("every project"), "{text}");
+    }
+
+    #[test]
     fn an_older_servers_answer_says_nothing_of_what_an_agent_watches() {
         let rig = Rig::new();
         rig.run(&["--json", "project", "add", "uwb", "--name", "UWB"]);
