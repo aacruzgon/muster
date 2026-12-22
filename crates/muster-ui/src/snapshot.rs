@@ -18,6 +18,7 @@ use muster_api::{
 use muster_core::{AgentId, ExitCode, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
+use crate::frontier::GraphRead;
 use crate::metrics::Scrape;
 
 /// The snapshot file's shape version.
@@ -86,6 +87,10 @@ pub struct Snapshot {
     /// one is opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dossiers: Option<Dossiers>,
+    /// The edges of the dependency graph (04), `GET /v1/tasks/{id}/graph`
+    /// ([`crate::frontier::read`]); none until the graph is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Answer<GraphRead>>,
 }
 
 /// The tasks read in full for a detail screen, `GET /v1/tasks/{id}?notes=true&events=true`
@@ -386,6 +391,7 @@ impl Snapshot {
             machines: None,
             history: None,
             dossiers: None,
+            graph: None,
         }
     }
 
@@ -467,6 +473,7 @@ impl Snapshot {
             machines: Some(machines),
             history: None,
             dossiers: None,
+            graph: None,
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
@@ -492,6 +499,9 @@ impl Snapshot {
         }
         if next.dossiers.is_none() {
             next.dossiers.clone_from(&self.dossiers);
+        }
+        if next.graph.is_none() {
+            next.graph.clone_from(&self.graph);
         }
         let mut samples = self.samples.clone();
         samples.append(&mut next.samples);

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use muster::client::Client;
+use muster_api::TaskView;
 use muster_core::{AgentId, TaskId};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
@@ -34,6 +35,7 @@ pub use self::kitty::Medium;
 use self::term::{Input, Pane, PaneSize};
 use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::focus::Focus;
+use crate::frontier::{GraphRead, MOST_HOPS};
 use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
@@ -56,6 +58,9 @@ pub enum Source {
         /// A third client, reading as the viewer: the detail screens' full reads, on
         /// their own thread, so a long one never holds up the poll.
         focus: Box<Client>,
+        /// A fourth, reading as the viewer: the dependency graph's edges, on their own
+        /// thread, only while the graph is open.
+        graph: Box<Client>,
     },
     /// A snapshot file: a still view, for review.
     File(Box<Snapshot>),
@@ -222,6 +227,14 @@ struct View {
     focus_ask: Option<mpsc::Sender<FocusAsk>>,
     /// What the focus reader read.
     focus_read: Option<Receiver<Dossiers>>,
+    /// The graph's hops, folds, critical path and scroll.
+    graph: screens::graph::Options,
+    /// Asks the graph reader for the edges of the tasks as they are now.
+    graph_ask: Option<mpsc::Sender<GraphAsk>>,
+    /// What the graph reader read.
+    graph_read: Option<Receiver<Answer<GraphRead>>>,
+    /// The furthest the graph on screen scrolls.
+    graph_most: u16,
     /// The first strip the agents' list shows, kept while the screen is elsewhere.
     agents_from: u16,
     /// The agents' list in the frame on screen, for the keys and the wheel.
@@ -361,6 +374,10 @@ impl View {
             details: Vec::new(),
             focus_ask: r.focus_ask,
             focus_read: r.focus_read,
+            graph: screens::graph::Options::default(),
+            graph_ask: r.graph_ask,
+            graph_read: r.graph_read,
+            graph_most: 0,
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -429,6 +446,13 @@ impl View {
                 // A detail screen's tasks are read again; those whose revision hasn't
                 // moved are kept, so this costs nothing on a still board.
                 self.ask_focus();
+                self.ask_graph();
+            }
+            if let Some(rx) = &self.graph_read {
+                while let Ok(read) = rx.try_recv() {
+                    self.snapshot.graph = Some(read);
+                    dirty = true;
+                }
             }
             if let Some(rx) = &self.focus_read {
                 while let Ok(read) = rx.try_recv() {
@@ -755,7 +779,8 @@ impl View {
     /// A turn of the wheel over `(col, row)`, `way` -1 up and 1 down: an opened task
     /// scrolls wherever the pointer is, the agents' list only under it.
     fn wheel(&mut self, way: i32, col: u16, row: u16) -> Step {
-        if self.opened.is_some() || !self.details.is_empty() {
+        if self.opened.is_some() || !self.details.is_empty() || self.screen.view() == Screen::Graph
+        {
             self.scroll(way * WHEEL_LINES)
         } else if self
             .agents
@@ -775,6 +800,15 @@ impl View {
             None => self.details.last_mut().map(|(_, scroll)| scroll),
         };
         let Some(scroll) = top else {
+            if self.screen.view() == Screen::Graph {
+                let next = i32::from(self.graph.from)
+                    .saturating_add(lines)
+                    .clamp(0, i32::from(self.graph_most));
+                let next = u16::try_from(next).unwrap_or(0);
+                let moved = next != self.graph.from;
+                self.graph.from = next;
+                return if moved { Step::Redraw } else { Step::Stay };
+            }
             let Some(list) = self.agents else {
                 return Step::Stay;
             };
@@ -838,7 +872,12 @@ impl View {
             'k' => return self.scroll(-1),
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
+            '+' | '=' | '-' | 'c' | 'e' if self.on_graph() => return self.graph_key(k),
             '1' => self.screen = Screen::Overview,
+            '2' => {
+                self.screen = Screen::Graph;
+                self.ask_graph();
+            }
             '4' => self.screen = Screen::Inbox,
             '5' => self.screen = Screen::Health,
             '6' => self.screen = Screen::Debrief,
@@ -848,6 +887,7 @@ impl View {
                     let _ = tx.send(());
                 }
                 self.ask_focus();
+                self.ask_graph();
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
                 // Reading again leaves what is open as it is.
                 return Step::Redraw;
@@ -856,9 +896,9 @@ impl View {
                 self.text_form = !self.text_form;
                 return Step::Redraw;
             }
-            '2' | '3' => {
+            '3' => {
                 self.note = Some((
-                    "that view comes later (Phase 4); 1, 4, 5 and 6 are built".to_owned(),
+                    "that view comes later (Phase 4); 1, 2, 4, 5 and 6 are built".to_owned(),
                     Instant::now() + NOTE_FOR,
                 ));
             }
@@ -868,6 +908,36 @@ impl View {
         self.opened = None;
         self.details.clear();
         Step::Redraw
+    }
+
+    /// Whether the graph is what the keys act on: nothing is opened over it.
+    fn on_graph(&self) -> bool {
+        self.screen.view() == Screen::Graph && self.opened.is_none() && self.details.is_empty()
+    }
+
+    /// The graph's own keys: the hops drawn, the critical path, closed work.
+    fn graph_key(&mut self, k: char) -> Step {
+        let hops = self.graph.hops;
+        match k {
+            '+' | '=' => self.graph.hops = hops.saturating_add(1).min(MOST_HOPS),
+            '-' => self.graph.hops = hops.saturating_sub(1),
+            'c' => self.graph.critical = !self.graph.critical,
+            _ => self.graph.expand = !self.graph.expand,
+        }
+        Step::Redraw
+    }
+
+    /// Asks the graph reader for the edges of the tasks as they are, while the graph is
+    /// open: those whose tasks haven't changed are kept, so a still board costs nothing.
+    fn ask_graph(&self) {
+        let Some(tx) = &self.graph_ask else {
+            return;
+        };
+        if self.screen.view() == Screen::Graph && self.snapshot.answered_at.is_some() {
+            let tasks = self.snapshot.tasks.clone();
+            // The reader is gone only when the loop is ending.
+            let _ = tx.send((tasks, self.snapshot.ready.clone()));
+        }
     }
 
     /// Opens `focus`'s detail screen over what is shown, and asks for its full read.
@@ -1002,6 +1072,20 @@ impl View {
                 ),
             };
             *scroll = (*scroll).min(most);
+        } else if screen.view() == Screen::Graph {
+            // The panel describes the task under the pointer, found on the last frame.
+            self.graph.pointed = self.hover.and_then(|(x, y)| {
+                self.hot
+                    .iter()
+                    .rev()
+                    .find(|(area, _)| area.contains((x, y).into()))
+                    .and_then(|(_, target)| match target {
+                        Target::Task(id) => Some(id.clone()),
+                        _ => None,
+                    })
+            });
+            self.graph_most = screens::graph::draw_with(&model, &mut canvas, screen, &self.graph);
+            self.graph.from = self.graph.from.min(self.graph_most);
         } else {
             screens::draw(screen, &model, &mut canvas);
         }
@@ -1272,6 +1356,8 @@ struct Readers {
     read_now: Option<mpsc::Sender<()>>,
     focus_ask: Option<mpsc::Sender<FocusAsk>>,
     focus_read: Option<Receiver<Dossiers>>,
+    graph_ask: Option<mpsc::Sender<GraphAsk>>,
+    graph_read: Option<Receiver<Answer<GraphRead>>>,
 }
 
 /// Starts the readers of `source`: none for a file, which is the snapshot; for a server,
@@ -1284,21 +1370,27 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             read_now: None,
             focus_ask: None,
             focus_read: None,
+            graph_ask: None,
+            graph_read: None,
         },
         Source::Server {
             client,
             you,
             every,
             focus,
+            graph,
         } => {
             let (rx, ask_tx) = spawn_reads(*client, *you, every);
             let (focus_tx, focus_rx) = spawn_focus(*focus);
+            let (graph_tx, graph_rx) = spawn_graph(*graph);
             Readers {
                 snapshot: Snapshot::empty(now),
                 fresh: Some(rx),
                 read_now: Some(ask_tx),
                 focus_ask: Some(focus_tx),
                 focus_read: Some(focus_rx),
+                graph_ask: Some(graph_tx),
+                graph_read: Some(graph_rx),
             }
         }
     }
@@ -1321,6 +1413,36 @@ fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
             let read =
                 crate::focus::read(&client, &focus, &wanted, kept.as_ref(), Timestamp::now());
             kept = Some(read.clone());
+            if tx.send(read).is_err() {
+                return;
+            }
+        }
+    });
+    (ask_tx, rx)
+}
+
+/// What the graph reader is asked: the tasks and the ready ones, as last listed.
+type GraphAsk = (Vec<TaskView>, Vec<TaskId>);
+
+/// Starts the graph reader on its own thread: it reads, as the viewer, the edges of the
+/// frontier's and the open epics' graphs ([`crate::frontier::read_with`]), keeping those
+/// whose tasks haven't changed. It reads only when asked, the newest ask first.
+fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<GraphRead>>) {
+    let (ask_tx, ask_rx) = mpsc::channel::<GraphAsk>();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut kept: Option<GraphRead> = None;
+        while let Ok(mut ask) = ask_rx.recv() {
+            while let Ok(newer) = ask_rx.try_recv() {
+                ask = newer;
+            }
+            let (tasks, ready) = ask;
+            let mut snapshot = Snapshot::empty(Timestamp::now());
+            (snapshot.tasks, snapshot.ready) = (tasks, ready);
+            let read = crate::frontier::read(&client, &snapshot, kept.as_ref());
+            if let Answer::Answered(read) = &read {
+                kept = Some(read.clone());
+            }
             if tx.send(read).is_err() {
                 return;
             }
@@ -1643,6 +1765,10 @@ mod tests {
             details: Vec::new(),
             focus_ask: None,
             focus_read: None,
+            graph: screens::graph::Options::default(),
+            graph_ask: None,
+            graph_read: None,
+            graph_most: 0,
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -1822,6 +1948,36 @@ mod tests {
     }
 
     #[test]
+    fn two_shows_the_graph_whose_keys_change_what_it_draws() {
+        let mut view = still(None, None);
+        assert_eq!(view.key('2'), Step::Redraw);
+        assert_eq!(view.screen, Screen::Graph);
+        assert_eq!(view.screen.text_form(), Screen::GraphText);
+        assert_eq!(Screen::GraphText.view(), Screen::Graph);
+        let hops = view.graph.hops;
+        assert_eq!(view.key('+'), Step::Redraw);
+        assert_eq!(view.graph.hops, hops + 1);
+        for _ in 0..10 {
+            view.key('-');
+        }
+        assert_eq!(view.graph.hops, 0);
+        assert_eq!(view.key('c'), Step::Redraw);
+        assert!(!view.graph.critical);
+        assert_eq!(view.key('e'), Step::Redraw);
+        assert!(view.graph.expand);
+        // j and k scroll as far as the frame drawn allows.
+        assert_eq!(view.key('j'), Step::Stay);
+        view.graph_most = 3;
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(view.graph.from, 1);
+        assert_eq!(view.key('k'), Step::Redraw);
+        assert_eq!(view.key('k'), Step::Stay);
+        // Elsewhere the graph's keys do nothing.
+        view.key('1');
+        assert_eq!(view.key('+'), Step::Stay);
+    }
+
+    #[test]
     fn four_and_six_show_the_inbox_and_the_debrief_and_t_their_text_forms() {
         let mut view = still(None, None);
         for (key, screen, text) in [
@@ -1841,12 +1997,12 @@ mod tests {
             assert_eq!(view.screen, Screen::Overview);
         }
         // The views still to come say so, and change nothing.
-        assert_eq!(view.key('2'), Step::Redraw);
+        assert_eq!(view.key('3'), Step::Redraw);
         assert_eq!(view.screen, Screen::Overview);
         assert!(
             view.note
                 .as_ref()
-                .is_some_and(|(n, _)| n.contains("1, 4, 5 and 6"))
+                .is_some_and(|(n, _)| n.contains("1, 2, 4, 5 and 6"))
         );
     }
 

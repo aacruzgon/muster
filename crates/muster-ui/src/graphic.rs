@@ -153,12 +153,49 @@ pub enum Graphic {
         /// The counts.
         counts: Vec<u32>,
     },
+    /// The dependency graph's `blocks` edges in one gap between two of its columns
+    /// (wireframe 04).
+    Edges {
+        /// The edges.
+        edges: Vec<Edge>,
+    },
+    /// The whole dependency graph as dots, with a frame around what is on screen.
+    Minimap {
+        /// Each task.
+        dots: Vec<Dot>,
+        /// The frame: left, top, right and bottom, as shares of the region.
+        frame: (f64, f64, f64, f64),
+    },
     /// The inbox's funnel (wireframe 07): each stage's count and ink, the widest first,
     /// drawn as blocks whose height follows the count on a log scale.
     Funnel {
         /// The stages.
         stages: Vec<(f64, Ink)>,
     },
+}
+
+/// One edge crossing a gap between two columns of the dependency graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Edge {
+    /// Its height at the left side, as a share of the region's.
+    pub from: f64,
+    /// Its height at the right side.
+    pub to: f64,
+    /// On the critical path: drawn heavy.
+    pub heavy: bool,
+    /// Whether it ends at its task here, with an arrow head, rather than going on.
+    pub arrow: bool,
+}
+
+/// One task of the minimap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dot {
+    /// Across the region, 0 to 1.
+    pub x: f64,
+    /// Down it, 0 to 1.
+    pub y: f64,
+    /// Its ink.
+    pub ink: Ink,
 }
 
 /// What a lane's span is.
@@ -263,6 +300,10 @@ pub fn draw(
         Graphic::Stack { parts } => stack(ctx, theme, area, parts, s),
         Graphic::Lane { spans, marks } => lane(ctx, theme, area, spans, marks, s),
         Graphic::Bars { counts } => bars(ctx, theme, area, counts, s),
+        Graphic::Edges { edges } => graph_edges(ctx, theme, area, edges, cell.scale()),
+        Graphic::Minimap { dots, frame } => {
+            minimap(ctx, theme, area, dots, *frame, cell.scale());
+        }
         Graphic::Funnel { stages } => funnel(ctx, theme, area, stages, s),
     }
 }
@@ -455,6 +496,62 @@ fn funnel(ctx: &mut RenderContext, theme: Theme, area: Rect, stages: &[(f64, Ink
         ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
         prev = Some((y0, y1));
     }
+}
+
+fn graph_edges(ctx: &mut RenderContext, theme: Theme, area: Rect, edges: &[Edge], s: f64) {
+    let head = 9.0 * s;
+    let at = |share: f64| area.y0 + share * area.height();
+    for e in edges {
+        let (ink, width) = if e.heavy {
+            (Ink::Fg, 3.0 * s)
+        } else {
+            (Ink::Line2, 1.5 * s)
+        };
+        let (y0, y1) = (at(e.from), at(e.to));
+        let end = if e.arrow { area.x1 - head } else { area.x1 };
+        let mid = f64::midpoint(area.x0, end);
+        let mut path = BezPath::new();
+        path.move_to(Point::new(area.x0, y0));
+        path.curve_to(
+            Point::new(mid, y0),
+            Point::new(mid, y1),
+            Point::new(end, y1),
+        );
+        ctx.set_stroke(Stroke::new(width));
+        ctx.set_paint(color(theme.rgb(ink)));
+        ctx.stroke_path(&path);
+        if e.arrow {
+            let half = if e.heavy { 7.0 * s } else { 5.0 * s };
+            let mut arrow = BezPath::new();
+            arrow.move_to(Point::new(area.x1, y1));
+            arrow.line_to(Point::new(end, y1 - half));
+            arrow.line_to(Point::new(end, y1 + half));
+            arrow.close_path();
+            ctx.fill_path(&arrow);
+        }
+    }
+}
+
+fn minimap(
+    ctx: &mut RenderContext,
+    theme: Theme,
+    area: Rect,
+    dots: &[Dot],
+    (left, top, right, bottom): (f64, f64, f64, f64),
+    s: f64,
+) {
+    let inner = area.inset(-4.0 * s);
+    ctx.set_paint(color(theme.rgb(Ink::Panel)));
+    ctx.fill_rect(&area);
+    let x = |share: f64| inner.x0 + share * inner.width();
+    let y = |share: f64| inner.y0 + share * inner.height();
+    for dot in dots {
+        ctx.set_paint(color(theme.rgb(dot.ink)));
+        ctx.fill_path(&Circle::new(Point::new(x(dot.x), y(dot.y)), 2.0 * s).to_path(0.1));
+    }
+    ctx.set_stroke(Stroke::new(1.5 * s));
+    ctx.set_paint(color(theme.rgb(Ink::Fg2)));
+    ctx.stroke_path(&Rect::new(x(left), y(top), x(right), y(bottom)).to_path(0.1));
 }
 
 /// Renders `graphic` alone on `bg`, `width` × `height` pixels: RGBA, opaque, so the
@@ -1069,6 +1166,8 @@ impl Graphic {
                     })
                     .collect()
             }
+            // Without pixels the graph is drawn as its text form, which has neither.
+            Self::Edges { .. } | Self::Minimap { .. } => Vec::new(),
             Self::Funnel { stages } => {
                 const BLOCKS: [char; 4] = ['▂', '▄', '▆', '█'];
                 let top = stages.iter().map(|st| st.0).fold(0.0, f64::max);

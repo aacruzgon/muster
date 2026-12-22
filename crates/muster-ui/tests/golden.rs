@@ -480,3 +480,72 @@ fn the_detail_screens_render_on_any_pane() {
         }
     }
 }
+
+#[test]
+fn graph_wide_dark() {
+    check(
+        "graph-2400x1600-dark",
+        "graph",
+        Screen::Graph,
+        (2400, 1600),
+        Mode::Dark,
+    );
+}
+
+#[test]
+fn graph_without_the_panel_light() {
+    check(
+        "graph-1680x1400-light",
+        "graph",
+        Screen::Graph,
+        (1680, 1400),
+        Mode::Light,
+    );
+}
+
+#[test]
+fn graph_narrow_light() {
+    check(
+        "graph-narrow-760x1600-light",
+        "graph",
+        Screen::Graph,
+        (760, 1600),
+        Mode::Light,
+    );
+}
+
+/// No pane size, hop count or scroll makes the graph panic.
+#[test]
+fn graph_draws_at_any_size() {
+    let s = fixture("graph");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    for (cols, rows) in [
+        (0, 0),
+        (1, 1),
+        (20, 3),
+        (100, 6),
+        (101, 9),
+        (149, 40),
+        (150, 14),
+        (171, 57),
+        (400, 200),
+    ] {
+        for (hops, expand, from) in [(0, false, 0), (2, false, 7), (6, true, u16::MAX)] {
+            let options = muster_ui::screens::graph::Options {
+                hops,
+                expand,
+                from,
+                pointed: Some("mus-88".parse().unwrap()),
+                ..Default::default()
+            };
+            for pixels in [Pixels::Drawn, Pixels::TextOnly] {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), pixels);
+                muster_ui::screens::graph::draw_with(&model, &mut canvas, Screen::Graph, &options);
+                let frame = canvas.finish();
+                for mark in &frame.marks {
+                    assert!(frame.cells.area.intersection(mark.area) == mark.area);
+                }
+            }
+        }
+    }
+}

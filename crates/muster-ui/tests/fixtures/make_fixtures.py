@@ -1,6 +1,6 @@
 """Writes the UI's snapshot fixtures: the wireframes' illustrative world, in the API's shapes.
 
-Run from this directory: `python3 -I make_fixtures.py`. It writes three snapshots
+Run from this directory: `python3 -I make_fixtures.py`. It writes the snapshots
 (`muster-ui.snapshot/1`), all at 2026-12-08T17:42:08Z:
 
 - needs-you.json: two tasks blocked on a person, seven claims, one quiet and one whose
@@ -9,7 +9,8 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes three snapshot
 - cannot-vouch.json: the all-clear whose last read failed 41 s after the last good one
   (02's inset);
 - since-you-left.json: needs-you after 4 h 37 m away, with the notices you haven't read
-  and the events of each task changed since your last look (03 and 07).
+  and the events of each task changed since your last look (03 and 07);
+- graph.json: needs-you with epics, `blocks` edges and the graphs read for them (04).
 
 Each also holds the agents list (`GET /v1/agents`): the orchestrator, seen a minute ago,
 and the workers, each holding its claim, so no worker is idle.
@@ -473,6 +474,102 @@ def since_you_left(needs):
     return snap
 
 
+# The dependency graph (wireframe 04), on top of needs-you: the frontier's tasks under
+# their epics, linked as the wireframe draws them, recently closed blockers beside them,
+# and the graph of each frontier task and open epic as `GET /v1/tasks/{id}/graph` answers.
+EPICS = [
+    ("mus-70", "Phase 3 · notices", ["mus-74", "mus-80", "mus-88", "mus-93", "mus-94", "mus-97", "mus-100",
+                                     "mus-101", "mus-102", "mus-103", "mus-104"]),
+    ("mus-71", "Outside this setup", ["mus-90", "mus-91", "mus-92", "mus-95", "mus-96", "mus-99"]),
+    ("mus-60", "Phase 1 · stragglers", ["mus-59", "mus-61", "mus-63", "mus-1", "mus-2", "mus-3"]),
+    ("uwb-140", "Lab B calibration", ["uwb-142", "uwb-143", "uwb-147", "uwb-148", "uwb-150", "uwb-151"]),
+    ("gfs-200", "Walk and timing", ["gfs-207", "gfs-208", "gfs-209", "gfs-211"]),
+]
+
+BLOCKS = [
+    ("mus-74", "mus-88"), ("mus-80", "mus-88"), ("mus-88", "mus-94"), ("mus-88", "mus-97"),
+    ("mus-74", "mus-93"), ("mus-94", "mus-100"), ("mus-97", "mus-100"), ("mus-93", "mus-100"),
+    ("mus-100", "mus-101"), ("mus-101", "mus-102"), ("mus-102", "mus-103"), ("mus-102", "mus-104"),
+    ("mus-90", "mus-96"), ("mus-96", "mus-99"), ("mus-91", "mus-100"),
+    ("mus-59", "mus-61"), ("mus-61", "mus-63"),
+    ("uwb-142", "uwb-143"), ("uwb-142", "uwb-147"), ("uwb-148", "uwb-147"), ("uwb-143", "uwb-150"),
+    ("uwb-147", "uwb-150"),
+    ("gfs-207", "gfs-208"), ("gfs-208", "gfs-211"),
+]
+
+# (id, title, status): what the graph draws beyond the claims and the two on you; `closed`
+# ones changed within the last hours.
+GRAPH_TASKS = [
+    ("mus-74", "K11: the notices contract", "closed"), ("mus-80", "audit PR #66", "closed"),
+    ("mus-90", "K13: problems 413 and 415", "closed"), ("mus-59", "D2: password files", "closed"),
+    ("gfs-207", "walk speed table", "closed"),
+    ("mus-93", "O3: health timer", "waiting"), ("mus-94", "R5: task column, dedupe", "waiting"),
+    ("mus-97", "Gate 3 dry run", "deferred"), ("mus-100", "Gate 3", "waiting"),
+    ("mus-99", "D7: compression", "waiting"), ("mus-63", "audit PR #61 (D5)", "waiting"),
+    ("mus-101", "Phase 4: budgets", "waiting"), ("mus-102", "Phase 4: ask and answer", "waiting"),
+    ("mus-103", "Phase 4: close gates", "waiting"), ("mus-104", "Phase 4: triage", "waiting"),
+    ("uwb-143", "calibration solve", "waiting"), ("uwb-147", "multipath model", "waiting"),
+    ("uwb-148", "anchor 5 mount", "ready"), ("uwb-150", "field test, lab B", "deferred"),
+    ("gfs-209", "diagonal steps", "ready"), ("gfs-211", "run animation sync", "waiting"),
+]
+
+
+def closure(links, root, up):
+    seen, found, queue = {root}, [], [root]
+    while queue:
+        at = queue.pop(0)
+        for link in links:
+            here, there = (link["to"], link["from"]) if up else (link["from"], link["to"])
+            if here != at:
+                continue
+            found.append(link)
+            if there not in seen:
+                seen.add(there)
+                queue.append(there)
+    return found
+
+
+def graph_world(needs):
+    snap = json.loads(json.dumps(needs))
+    named = {t for _, _, children in EPICS for t in children} | {e for e, _, _ in EPICS}
+    kept = {t["id"] for t in snap["tasks"] if t["status"] in ("in_progress", "blocked")}
+    # The numbered filler work makes way for the named tasks.
+    snap["tasks"] = [t for t in snap["tasks"] if t["id"] in kept or t["id"] not in named]
+    snap["ready"] = [r for r in snap["ready"] if r not in named and r not in kept]
+    for n, (tid, title, status) in enumerate(GRAPH_TASKS):
+        if status == "closed":
+            t = task(tid, title, "closed", outcome="done", updated=ago(minutes=40 + 25 * n))
+        elif status == "deferred":
+            until = later(minutes=18) if tid == "mus-97" else later(days=2)
+            t = task(tid, title, "open", defer_until=ts(until))
+        else:
+            t = task(tid, title, "open")
+        snap["tasks"].append(t)
+        if status == "ready":
+            snap["ready"].append(tid)
+    links = [{"kind": "blocks", "from": a, "to": b} for a, b in BLOCKS]
+    for epic, title, children in EPICS:
+        snap["tasks"].append(task(epic, title, "open", kind="epic"))
+        links += [{"kind": "parent_of", "from": epic, "to": c} for c in children]
+    revs = {t["id"]: t["rev"] for t in snap["tasks"]}
+    status = {t["id"]: t for t in snap["tasks"]}
+    ready = set(snap["ready"])
+    roots = [t["id"] for t in snap["tasks"]
+             if t["status"] == "in_progress" or t["id"] in ready
+             or (t["status"] == "blocked" and t["blocked"]["on"] == "person") or t["kind"] == "epic"]
+    reads = []
+    for root in roots:
+        found = closure(links, root, True) + closure(links, root, False)
+        unique = sorted({(l["kind"], l["from"], l["to"]) for l in found})
+        ids = {root} | {i for _, a, b in unique for i in (a, b)}
+        reads.append({"root": root, "revs": {i: revs[i] for i in sorted(ids) if i in status},
+                      "links": [{"kind": k, "from": a, "to": b} for k, a, b in unique]})
+    for d in snap["details"]:
+        d["links"] = [l for l in links if d["task"]["id"] in (l["from"], l["to"])]
+    snap["graph"] = {"answered": {"at": ts(ago(seconds=2)), "roots": reads, "not_read": 0}}
+    return snap
+
+
 # Task and agent detail (wireframes 05 and 06), on top of since-you-left: mus-74, K11's
 # notices contract, closed with evidence at 16:12 after a lapse while the Mac's lid was
 # closed, its PR #66 audited as mus-80; and mac:r4-notifier, 2 h 41 m into mus-88, with
@@ -652,7 +749,7 @@ def main():
     stale["failure"] = "musterd unreachable: connection refused"
     syl = since_you_left(needs)
     for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale),
-                       ("task-view", task_view(needs)), ("since-you-left", syl),
+                       ("task-view", task_view(needs)), ("since-you-left", syl), ("graph", graph_world(needs)),
                        ("task-detail", detail_world(syl, ("task", "mus-74"))),
                        ("agent-detail", detail_world(syl, ("agent", "mac:r4-notifier")))]:
         with open(f"{name}.json", "w") as f:

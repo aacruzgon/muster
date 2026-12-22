@@ -54,4 +54,4 @@
  uwb  168/210 closed                            │  ○ mus-78  ready work 2                                    p2  │ ✓ stale claims        ok
  ■ closed  ■ claimed  ■ ready  ■ waiting        │  ○ mus-79  ready work 3                                    p2  │ ✓ hourly export       newest export 22 min old
  ■ on you                                       │  ○ uwb-170  ready work 0                                   p2  │ +22 more → 5 Health
-  1  overview    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                                                at @overview
+  1  overview    2  graph    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                                    at @overview

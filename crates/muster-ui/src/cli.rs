@@ -91,6 +91,8 @@ pub struct RenderArgs {
 pub enum ScreenArg {
     /// Does anything need me? (wireframes 01 and 02).
     Overview,
+    /// The dependency graph's frontier (04); its text form below 100 columns.
+    Graph,
     /// Checks and vitals (08).
     Health,
     /// The overview's narrow text form (11).
