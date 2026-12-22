@@ -106,7 +106,7 @@ fn lint(document: &Value, schema: &Value, at: &str) -> Result<(), String> {
                 }
             }
             "additionalProperties" if value.is_boolean() => {}
-            "additionalProperties" | "items" => lint(document, value, &here)?,
+            "additionalProperties" | "propertyNames" | "items" => lint(document, value, &here)?,
             "oneOf" | "allOf" => {
                 let list = value
                     .as_array()
@@ -187,7 +187,7 @@ fn check(document: &Value, schema: &Value, instance: &Value, at: &str) -> Result
             "minLength" | "maxLength" | "minimum" | "maximum" => {
                 bound(keyword, value, instance, at)?;
             }
-            "properties" | "required" | "additionalProperties" => {
+            "properties" | "required" | "additionalProperties" | "propertyNames" => {
                 if let Some(object) = instance.as_object() {
                     object_keyword(document, schema, keyword, value, object, at)?;
                 }
@@ -262,6 +262,16 @@ fn object_keyword(
     at: &str,
 ) -> Result<(), String> {
     match keyword {
+        "propertyNames" => {
+            for name in object.keys() {
+                check(
+                    document,
+                    value,
+                    &Value::String(name.clone()),
+                    &format!("{at}.{name}"),
+                )?;
+            }
+        }
         "properties" => {
             for (name, sub) in value.as_object().ok_or("properties that isn't an object")? {
                 if let Some(inner) = object.get(name) {
@@ -626,6 +636,9 @@ mod tests {
         ] {
             assert!(validate(&doc, &schema, &bad).is_err(), "{bad}");
         }
+        let keys = json!({"propertyNames": {"maxLength": 2}});
+        validate(&doc, &keys, &json!({"id": 1})).unwrap();
+        assert!(validate(&doc, &keys, &json!({"long": 1})).is_err());
         let unknown = json!({"type": "string", "contains": {}});
         assert!(
             validate(&doc, &unknown, &json!("x"))
