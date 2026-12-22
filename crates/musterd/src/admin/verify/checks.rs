@@ -360,17 +360,20 @@ impl Kind {
             Self::Set(element) => Self::all_hold("type::is_set", element, x, depth),
             Self::Fields(fields) => {
                 let key = format!("$e{depth}");
-                let keys: Vec<String> = fields.iter().map(|(k, _)| format!("'{k}'")).collect();
-                let each: String = fields
-                    .iter()
-                    .map(|(k, kind)| {
-                        format!(" AND {}", kind.holds(&format!("{x}.`{k}`"), depth + 1))
-                    })
-                    .collect();
-                format!(
-                    "(type::is_object({x}) AND object::keys({x}).all(|{key}| {key} IN [{}]){each})",
-                    keys.join(", ")
-                )
+                let names: Vec<String> = fields.iter().map(|(k, _)| format!("'{k}'")).collect();
+                let mut all = vec![
+                    format!("type::is_object({x})"),
+                    format!(
+                        "object::keys({x}).all(|{key}| {key} IN [{}])",
+                        names.join(", ")
+                    ),
+                ];
+                all.extend(
+                    fields
+                        .iter()
+                        .map(|(k, kind)| kind.holds(&format!("{x}.`{k}`"), depth + 1)),
+                );
+                format!("({})", all.join(" AND "))
             }
             Self::Either(kinds) => {
                 let any: Vec<String> = kinds.iter().map(|kind| kind.holds(x, depth)).collect();
