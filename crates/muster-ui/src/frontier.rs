@@ -373,7 +373,8 @@ pub struct Node<'a> {
     pub unblocks: usize,
     /// Its column, 0 the leftmost.
     pub layer: usize,
-    /// The tasks that block it, closed ones too.
+    /// The tasks that block it, closed ones too, but for a waiting task: what it waits for,
+    /// since the graphs read may leave out its closed ones.
     pub blockers: Vec<&'a TaskId>,
     /// Those of its blockers that the columns had no room to draw an edge from
     /// ([`Frontier::fit`]).
@@ -780,6 +781,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                     .into_iter()
                     .flatten()
                     .copied()
+                    .filter(|b| d != Display::Waiting || open.contains(b))
                     .collect(),
                 undrawn: Vec::new(),
             };

@@ -794,3 +794,23 @@ fn a_closed_epic_is_read_again_only_when_its_own_tasks_change() {
     assert!(asked.contains(&"mus-1000".to_owned()), "{asked:?}");
     assert!(!asked.contains(&"mus-1020".to_owned()), "{asked:?}");
 }
+
+#[test]
+fn a_waiting_task_names_the_open_blockers_it_waits_for() {
+    // mus-3 waits on mus-2; that mus-1, closed, blocked it too is read only by chance.
+    let mut w = World::default();
+    w.closed(1, "task", RECENT).ready(2).open(3);
+    let mut s = w.blocks(1, 3).blocks(2, 3).blocks(1, 2).snapshot();
+    has(&page(&s, 80, &Options::default()), "after mus-2\n");
+    has(&page(&s, 80, &Options::default()), "after mus-1\n");
+    // The same when it was read.
+    let link = json!({ "kind": "blocks", "from": "mus-1", "to": "mus-3" });
+    let link = serde_json::from_value(link).unwrap();
+    answered(&mut s).roots[0].links.push(link);
+    hasnt(&page(&s, 80, &Options::default()), "after mus-1, mus-2");
+    let options = Options {
+        pointed: Some("mus-3".parse().unwrap()),
+        ..Options::default()
+    };
+    has(&page(&s, 171, &options), "blocked by mus-2 ");
+}
