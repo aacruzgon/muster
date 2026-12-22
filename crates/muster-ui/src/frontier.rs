@@ -532,19 +532,60 @@ impl Frontier<'_> {
     }
 }
 
-/// How many open tasks `id` blocks, directly or through other tasks.
-fn downstream(edges: &Edges<'_>, open: &BTreeSet<&TaskId>, id: &TaskId) -> usize {
-    let mut seen: BTreeSet<&TaskId> = BTreeSet::new();
-    let mut queue = VecDeque::from([id]);
-    while let Some(at) = queue.pop_front() {
-        for next in edges.blocks.get(at).into_iter().flatten() {
-            if open.contains(next) && seen.insert(next) {
-                queue.push_back(next);
+/// How many open tasks each open task blocks, directly or through other tasks, for those
+/// that block any.
+fn downstream<'a>(edges: &Edges<'a>, open: &BTreeSet<&'a TaskId>) -> BTreeMap<&'a TaskId, usize> {
+    // By index, since the view works this out for every task each time it draws.
+    let ids: Vec<&TaskId> = open.iter().copied().collect();
+    let index: BTreeMap<&TaskId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let among = |side: &BTreeMap<&TaskId, BTreeSet<&TaskId>>| -> Vec<Vec<usize>> {
+        ids.iter()
+            .map(|id| {
+                let ends = side.get(id).into_iter().flatten();
+                ends.filter_map(|t| index.get(t).copied()).collect()
+            })
+            .collect()
+    };
+    let (next, before) = (among(&edges.blocks), among(&edges.blockers));
+    let mut seen_by = vec![usize::MAX; ids.len()];
+    let mut walk = |from: usize| {
+        let mut n = 0;
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            for &to in &next[at] {
+                if to != from && seen_by[to] != from {
+                    seen_by[to] = from;
+                    n += 1;
+                    stack.push(to);
+                }
+            }
+        }
+        n
+    };
+    let mut counts: Vec<Option<usize>> = vec![None; ids.len()];
+    // The last of each chain first: a task that blocks one other holds up what that one
+    // does and itself, so only a fork is walked.
+    let mut left: Vec<usize> = next.iter().map(Vec::len).collect();
+    let mut queue: Vec<usize> = (0..ids.len()).filter(|i| left[*i] == 0).collect();
+    while let Some(at) = queue.pop() {
+        counts[at] = Some(match next[at][..] {
+            [] => 0,
+            [one] => counts[one].map_or_else(|| walk(at), |n| n + 1),
+            _ => walk(at),
+        });
+        for &b in &before[at] {
+            left[b] -= 1;
+            if left[b] == 0 {
+                queue.push(b);
             }
         }
     }
-    seen.remove(id);
-    seen.len()
+    // What is left leads into a cycle, which the server refuses.
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| (*id, counts[i].unwrap_or_else(|| walk(i))))
+        .filter(|(_, n)| *n > 0)
+        .collect()
 }
 
 /// The tasks of `ids` with every blocker among them before them; any left in a cycle,
@@ -722,20 +763,16 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         .filter(|id| display.get(id) == Some(&Display::Closed))
         .collect();
     let layer = layers(&drawn, &edges, &closed);
+    let held_up = downstream(&edges, &open);
     let nodes: BTreeMap<&TaskId, Node<'_>> = drawn
         .iter()
         .filter_map(|id| {
             let task = tasks.get(id)?;
             let d = *display.get(id)?;
-            let unblocks = if d == Display::Closed {
-                0
-            } else {
-                downstream(&edges, &open, id)
-            };
             let node = Node {
                 task,
                 display: d,
-                unblocks,
+                unblocks: held_up.get(id).copied().unwrap_or(0),
                 layer: layer.get(id).copied().unwrap_or(0),
                 blockers: edges
                     .blockers
@@ -820,14 +857,9 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     let (bands, rest): (Vec<_>, Vec<_>) = bands.into_values().partition(|b| !b.tasks.is_empty());
     let elsewhere = rest.into_iter().filter(|b| b.folded() > 0).collect();
 
-    let mut leverage: Vec<(&TaskView, Display, usize)> = edges
-        .blocks
-        .keys()
-        .filter(|id| open.contains(*id))
-        .filter_map(|id| {
-            let n = downstream(&edges, &open, id);
-            (n > 0).then_some((*tasks.get(id)?, *display.get(id)?, n))
-        })
+    let mut leverage: Vec<(&TaskView, Display, usize)> = held_up
+        .iter()
+        .filter_map(|(id, n)| Some((*tasks.get(id)?, *display.get(id)?, *n)))
         .collect();
     leverage.sort_by(|(a, _, n), (b, _, m)| m.cmp(n).then(a.id.cmp(&b.id)));
     Frontier {
@@ -905,7 +937,7 @@ fn unread_now(snapshot: &Snapshot, read: &GraphRead) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use jiff::Timestamp;
     use jiff::tz::TimeZone;
@@ -914,7 +946,7 @@ mod tests {
     use muster_core::{ExitCode, TaskId};
     use serde_json::json;
 
-    use super::{GraphRead, frontier, or_kept, read_with};
+    use super::{Edges, GraphRead, downstream, frontier, or_kept, read_with};
     use crate::model::Model;
     use crate::snapshot::{Answer, Snapshot};
 
@@ -1056,5 +1088,46 @@ mod tests {
         assert_eq!(kept.failure.as_deref(), Some("busy"));
         let roots: BTreeSet<_> = kept.roots.iter().map(|r| r.root.clone()).collect();
         assert_eq!(roots, BTreeSet::from([id("mus-9")]));
+    }
+
+    /// Every count on small boards, cycles among them, against a walk of each task.
+    #[test]
+    fn what_each_task_holds_up_is_what_a_walk_from_it_finds() {
+        let ids: Vec<TaskId> = (0..12).map(|n| id(&format!("mus-{}", n + 1))).collect();
+        let mut state = 0x5eed_u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % n
+        };
+        for case in 0..2000 {
+            let open: BTreeSet<&TaskId> = ids.iter().filter(|_| below(5) > 0).collect();
+            let mut edges = Edges::default();
+            for (i, from) in ids.iter().enumerate() {
+                for (k, to) in ids.iter().enumerate() {
+                    // Mostly forwards; one board in four has links back too.
+                    let back = case % 4 == 0 && below(12) == 0;
+                    if i != k && (k > i || back) && below(5) == 0 {
+                        edges.blocks.entry(from).or_default().insert(to);
+                        edges.blockers.entry(to).or_default().insert(from);
+                    }
+                }
+            }
+            let mut walked = BTreeMap::new();
+            for from in &open {
+                let mut seen = BTreeSet::new();
+                let mut left = vec![*from];
+                while let Some(at) = left.pop() {
+                    let next = edges.blocks.get(at).into_iter().flatten();
+                    left.extend(next.filter(|t| open.contains(*t) && seen.insert(**t)));
+                }
+                seen.remove(from);
+                if !seen.is_empty() {
+                    walked.insert(*from, seen.len());
+                }
+            }
+            assert_eq!(downstream(&edges, &open), walked, "board {case}");
+        }
     }
 }
