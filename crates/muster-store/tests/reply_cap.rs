@@ -1083,12 +1083,13 @@ enum Lost {
 /// A reader fails on a burst and begins its span one change set a page, and the first of those
 /// pages is lost. It still reads the whole span one a page: no second reply passes the limit.
 async fn span_survives(lost: Lost) {
-    let Some((server, store)) = env().await else {
+    let Some((server, _)) = env().await else {
         return;
     };
-    tiny_tasks_in(&store, "small", 300).await;
-    // A patient reader, so that only a reply past the limit cuts its reads short.
+    // A patient store, so that no write times out on a loaded machine, and only a reply
+    // past the limit cuts a read short.
     let patient = store_with_timeout(&server, PATIENT).await;
+    tiny_tasks_in(&patient, "small", 300).await;
     let thousand = NonZeroU32::new(1000).unwrap();
     let paging = FeedPaging::new();
     let small = patient
@@ -1096,7 +1097,7 @@ async fn span_survives(lost: Lost) {
         .await
         .unwrap();
     let start = small[small.len() - 40].versionstamp;
-    let _ = large_tasks(&store).await;
+    let _ = large_tasks(&patient).await;
     let first = patient.changes_since_paged(start, thousand, &paging).await;
     assert!(first.is_err(), "the burst passes the limit: {first:?}");
 
