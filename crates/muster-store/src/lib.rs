@@ -15,7 +15,7 @@ mod machine;
 mod meta;
 mod notice;
 mod procedure;
-pub use procedure::{DecisionQuestion, ProcedureVersion, RunFilter};
+pub use procedure::{DecisionAnswer, DecisionQuestion, ProcedureVersion, RunFilter};
 mod read;
 mod request;
 pub mod schema;
@@ -1170,10 +1170,7 @@ pub trait Store: Send + Sync {
         &self,
         _ctx: &WriteContext,
         _task: &TaskId,
-        _number: u32,
-        _answer: &str,
-        _send_back: bool,
-        _launcher: Option<&str>,
+        _answer: &DecisionAnswer,
         _respond: Respond<'_, muster_core::Decision>,
     ) -> impl Future<Output = StoreResult<Written<muster_core::Decision>>> + Send {
         procedure::pending("answer_decision")

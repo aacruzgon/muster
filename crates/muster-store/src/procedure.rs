@@ -41,6 +41,19 @@ pub struct DecisionQuestion {
     pub to: DecisionAddressee,
 }
 
+/// A caller's response to a numbered question on the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionAnswer {
+    /// Number of the question within the task.
+    pub number: u32,
+    /// Text of the answer.
+    pub answer: String,
+    /// Return a waiting run to its work step.
+    pub send_back: bool,
+    /// The caller's launcher, if one was supplied.
+    pub launcher: Option<String>,
+}
+
 pub(super) fn pending<T>(operation: &'static str) -> std::future::Ready<StoreResult<T>> {
     std::future::ready(Err(StoreError::Unavailable(Box::new(NotImplemented {
         task: PendingTask::Procedures,
