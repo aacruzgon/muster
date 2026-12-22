@@ -3895,12 +3895,15 @@ MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "sta
 # (AGY_MUSTER_PROMPT).
 AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 
-# agy's rule is `kind(target)`, with nothing around it. These are the only kinds a worker keeps
-# from the user's own allow rules (#349, the user's decisions): never `command`, whose rule runs
-# a program outside the worker's sandbox with any arguments after it, nor `write_file`, which
-# opens the sandbox to writes too, nor `unsandboxed`.
+# agy's rule is `kind(target)`, with nothing around it. A worker keeps from the user's own allow
+# rules one kind only, `read_file`, which by agy's docs only reads (#349, the user's decisions of
+# 2026-12-22). It is an allowlist of one, so a kind agy adds later is dropped too. Not `command`,
+# whose rule runs a program outside the worker's sandbox with any arguments after it. Not
+# `write_file`, which opens the sandbox to writes too. Not `read_url`, which by agy's docs adds
+# its domain to the sandbox's network allowlist; not `execute_url`, which lets the browser
+# subagent open pages there; not `mcp`, which allows a server's tools whatever they do.
 _AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
-AGY_INHERITED_KINDS = ("read_file", "read_url", "execute_url", "mcp")
+AGY_INHERITED_KINDS = ("read_file",)
 
 
 def agy_user_rule_kept(rule):
@@ -4012,11 +4015,11 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
     on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
     `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
-    Of the user's own
-    permissions, the deny rules are kept, and the allow rules agy_user_rule_kept keeps (#349): no
-    `command` or `write_file` rule. This file's lists replace theirs. The user's own agy sessions keep all of theirs. `non_workspace`,
-    when not None, sets allowNonWorkspaceAccess (the file tools' writes outside the workspace
-    without asking)."""
+    Of the user's own permissions, the deny rules are kept, and of their allow rules only the
+    `read_file` ones (agy_user_rule_kept, #349): no `command`, `write_file`, `read_url`,
+    `execute_url`, `mcp` or other kind. This file's lists replace theirs. The user's own agy
+    sessions keep all of theirs. `non_workspace`, when not None, sets allowNonWorkspaceAccess (the
+    file tools' writes outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = []
     for folder in folders:

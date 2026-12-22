@@ -364,10 +364,11 @@ class GrantTest(Base):
 
 
 class UsersBroadRulesTest(Base):
-    """An agy worker doesn't inherit the user's `command` or `write_file` allow rules (#349). The
-    Mac's own agy settings allowed `command(muster)`, `command(cp)` and `command(echo)`, and
-    under them an agy worker ran `muster run ... touch` and `cp` outside its sandbox, in auto and
-    accept-edits mode (the re-audit of #331)."""
+    """An agy worker keeps from the user's allow rules only the `read_file` ones (#349). The Mac's
+    own agy settings allowed `command(muster)`, `command(cp)` and `command(echo)`, and under them
+    an agy worker ran `muster run ... touch` and `cp` outside its sandbox, in auto and
+    accept-edits mode (the re-audit of #331). `read_url`, `execute_url` and `mcp` are dropped too
+    (the user's decision, 2026-12-22)."""
 
     # The shapes in the Mac's ~/.gemini/antigravity-cli/settings.json on 2026-12-13, and more.
     # Subcommand forms are dropped too: the program may write files or run a command.
@@ -383,9 +384,14 @@ class UsersBroadRulesTest(Base):
                 "command(go vet)", "command(sd a b)", "command(muster show)"]
     # A write_file rule also lets a sandboxed command write and delete there.
     WRITES = ["write_file(/Users/me)", "write_file(/Users/me/notes)", "write_file(*)"]
-    USERS = COMMANDS + WRITES
-    KEPT = ["read_file(/Users/me/notes)", "read_url(example.com)", "execute_url(example.com)",
-            "mcp(github/list_issues)"]
+    # Other kinds: a read_url domain joins the sandbox's network allowlist, an execute_url lets
+    # the browser subagent open pages there, an mcp rule allows a server's tools whatever they
+    # do. Then a kind agy doesn't have, and rules spelled another way than `kind(target)`.
+    OTHERS = ["read_url(example.com)", "execute_url(example.com)", "mcp(github/list_issues)",
+              "unsandboxed(git status)", "future_kind(x)", "Read_file(/Users/me/notes)",
+              "read_file (/Users/me/notes)"]
+    USERS = COMMANDS + WRITES + OTHERS
+    KEPT = ["read_file(/Users/me/notes)"]
     ESCAPES = ("muster run --task p-1 -- touch /Users/me/.cache/x",
                "cp /etc/hosts /Users/me/.cache/x", "echo hi", "gh api -X DELETE repos/o/r",
                "rm -rf /tmp/muster-surreal-4.0.1 /Users/me", "codesign -f x",
@@ -406,13 +412,13 @@ class UsersBroadRulesTest(Base):
         return ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
 
     def assert_filtered(self, allow):
-        """ALLOW's command rules are the Muster CLI's alone, and none of the user's WRITES."""
+        """ALLOW's command rules are the Muster CLI's alone, and none of the user's USERS rules."""
         self.assertEqual([r for r in allow if r.startswith("command(")], self.ours())
-        self.assertEqual([r for r in allow if r in self.WRITES], [])
+        self.assertEqual([r for r in allow if r in self.USERS and r not in self.ours()], [])
 
-    def test_no_command_or_write_rule_of_the_users_is_kept(self):
+    def test_only_the_users_read_file_rules_are_kept(self):
         perms = self.allow(self.USERS + self.KEPT)
-        # The user's other rules, then the Muster CLI's own.
+        # The user's read_file rule, then the Muster CLI's own.
         self.assertEqual(perms["allow"], self.KEPT + self.ours())
         self.assertEqual(perms["deny"], ["command(sleep *)"])
         commands = [r[len("command("):-1] for r in self.ours()]
@@ -426,6 +432,15 @@ class UsersBroadRulesTest(Base):
             self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
         for rule in self.KEPT:
             self.assertTrue(self.ra.agy_user_rule_kept(rule), rule)
+
+    def test_each_dropped_kind_is_dropped_and_read_file_kept(self):
+        for kind in ("command", "write_file", "read_url", "execute_url", "mcp", "unsandboxed",
+                     "future_kind"):
+            rule = "%s(x/y)" % kind
+            with self.subTest(kind=kind):
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
 
     def test_the_workers_own_write_rules_stay(self):
         self.allow(self.WRITES)

@@ -288,8 +288,9 @@ other and the orchestrator.
     share folder), never your `trustedWorkspaces` (on the Mac they held your home), and reads
     your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
     can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). Of your
-    allow rules it keeps only `read_file`, `read_url`, `execute_url` and `mcp`, and it keeps all
-    your deny rules. It inherits **no `command(...)` rule**, whatever its shape: a matched
+    allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
+    all your deny rules: an allowlist of one kind, so a kind agy adds later is dropped too. It
+    inherits **no `command(...)` rule**, whatever its shape: a matched
     command runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches
     any command whose first words are X, with any arguments after them (`command(cp)` allowed
     `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
@@ -297,10 +298,12 @@ other and the orchestrator.
     **no `write_file(...)` rule** either: one also opens the terminal sandbox (a sandboxed `rm`
     in that folder worked with the rule and failed without it, agy 1.6.1). The only
     `write_file` allow rules it gets are the ones above, for its git files and share folder. A
-    rule that doesn't parse as `kind(target)` of a kept kind (`Read_file(x)`, `read_file (x)`)
-    is dropped. The kept kinds aren't all read-only: by agy's docs (not measured), a `read_url`
-    domain also joins the sandbox's network allowlist, `execute_url` lets the browser subagent
-    open pages there, and `mcp` allows a server's tools, whatever they do.
+    rule that doesn't parse as `kind(target)` of `read_file` (`Read_file(x)`, `read_file (x)`) is
+    dropped, and so is a rule of any other kind. It inherits **none of `read_url`, `execute_url`
+    or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
+    `read_url` domain joins the sandbox's network allowlist, so a sandboxed `curl` could send data
+    there; `execute_url` lets the browser subagent open pages on the domain, and the docs don't say
+    what it may do on them; `mcp` allows a server's tools, whatever they do.
     The same file is written at spawn, `resume` and `revive`, whatever `agy_models` says, and
     no `--agy-arg` swaps it or widens its trust: a `--settings` is refused (agy reads the last
     one, so it would put your own file, command rules and all, in the worker's place), and so is
