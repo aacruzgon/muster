@@ -12,7 +12,7 @@
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
 //!   deadline is 5 s, two such attempts. While no attempt has reached the server
 //!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
-//!   (requirement N7). Import adds 60 s to the attempt and overall deadline.
+//!   (requirement N7). Import adds 70 s to the attempt and overall deadline.
 //!   The 3 s bound only resolving and connecting: an attempt that
 //!   connects within them has until the 5 s deadline for its answer. A write carries
 //!   one idempotency key, made when the write starts and sent again with every retry,
@@ -78,9 +78,10 @@ const MAX_ANSWER: u64 = 32 * 1024 * 1024;
 /// the network and the last pages in flight.
 const STREAMED_BODY: Duration = Duration::from_mins(6);
 
-/// The extra time an import's attempt and request are given: the store's import deadline
-/// (docs/concurrency.md, "Retries and timeouts"), past which the server has answered.
-const IMPORT_WAIT: Duration = Duration::from_secs(60);
+/// The extra time an import's attempt and request are given: the store's 60 s import deadline
+/// (docs/concurrency.md, "Retries and timeouts") and 10 s more, since that deadline starts
+/// only once the server has the whole file and has decoded it: a slow upload fits too.
+const IMPORT_WAIT: Duration = Duration::from_secs(70);
 
 /// How long a request may take, and how it is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2162,9 +2163,26 @@ mod tests {
     fn an_imports_attempt_outlasts_the_stores_import_deadline() {
         let p = Policy::default();
         // The store gives an import 60 s (docs/concurrency.md), and the CLI's attempt
-        // and request must both end after it, with the usual 2.5 and 5 s to spare.
-        assert_eq!(p.attempt + IMPORT_WAIT, Duration::from_millis(62_500));
-        assert_eq!(p.deadline + IMPORT_WAIT, Duration::from_secs(65));
+        // and request must both end after it, with 12.5 and 15 s to spare for the upload
+        // and the decoding.
+        assert_eq!(p.attempt + IMPORT_WAIT, Duration::from_millis(72_500));
+        assert_eq!(p.deadline + IMPORT_WAIT, Duration::from_secs(75));
+    }
+
+    #[test]
+    fn an_import_waits_past_the_usual_deadline() {
+        let report = r#"{"tasks":1,"links":0,"notes":0,"skipped_links":[]}"#;
+        // Later than this policy's attempt and deadline, far inside an import's wait.
+        let late = Act::After(Duration::from_secs(1), Box::new(ok(report)));
+        let server = TestServer::start(vec![late]);
+        let policy = Policy {
+            attempt: Duration::from_millis(200),
+            deadline: Duration::from_millis(400),
+            ..Policy::default()
+        };
+        let report = client_with(&server, policy).import(b"{}".to_vec()).unwrap();
+        assert_eq!(report.tasks, 1);
+        assert_eq!(server.seen().len(), 1);
     }
 
     #[test]
