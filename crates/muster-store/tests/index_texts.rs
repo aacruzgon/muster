@@ -12,9 +12,11 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 #[path = "support/s6.rs"]
+#[expect(dead_code, reason = "only a subset of s6 helpers is used here")]
 mod s6;
 
 use core::num::{NonZeroU32, NonZeroU64};
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
@@ -22,10 +24,31 @@ use muster_core::{
     NOTES_BYTES, NoteKind, Priority, ProjectKey, ProjectName, TaskId, TaskKind, TaskNumber,
     TaskText, Title,
 };
-use muster_store::{INDEX_PAGE, Missing, NewTask, Store, StoreError};
+use muster_store::migrate;
+use muster_store::{
+    ConnectOptions, Connection, INDEX_PAGE, Missing, NewTask, Store, StoreError, SurrealStore,
+};
 use muster_testkit::mem::{MemClock, MemStore};
+use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
-use s6::{ctx, fresh, response, setup};
+use s6::{as_user, ctx, fresh, response};
+
+/// A migrated `surrealkv:` server and a store with a 30 s transaction timeout; `None` to skip.
+/// Writing the >1 MiB notes through the `words` analyzer on SurrealKV outlasts the store's 2 s
+/// deadline on a loaded CI runner; these tests check text assembly and paging, not the deadline.
+async fn setup() -> Option<(ScratchServer, SurrealStore)> {
+    let server = ScratchServer::start_or_skip(Storage::SurrealKv).await?;
+    let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+        .await
+        .unwrap();
+    let _ = migrate::migrate(&admin).await.unwrap();
+    let options = ConnectOptions {
+        transaction_timeout: Duration::from_secs(30),
+        ..as_user(&server, server.musterd().unwrap())
+    };
+    let store = SurrealStore::open(options).await.unwrap();
+    Some((server, store))
+}
 
 async fn project<S: Store>(store: &S, key: &str) -> ProjectKey {
     let key: ProjectKey = key.parse().unwrap();

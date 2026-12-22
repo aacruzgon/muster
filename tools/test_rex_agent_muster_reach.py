@@ -9,6 +9,8 @@ never called: a spawn is stopped where it would open its pane. The script is loa
 with HOME and REX_AGENT_HOME in a temporary folder (test_rex_agent_codex_launch.Base)."""
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import stat
@@ -49,7 +51,7 @@ class Base(launch.Base):
         run dir). EXTRA goes into a Codex worker's meta the way the -w branch sets it."""
         a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False,
                                permission_mode=None, codex_arg=args.get("codex_arg"),
-                               agy_arg=None, split=False, model=None, effort=None,
+                               agy_arg=args.get("agy_arg"), split=False, model=None, effort=None,
                                autocompact=None, lean=False)
         d = self.ra.run_dir(name)
         real_roots = self.ra.codex_extra_roots
@@ -286,24 +288,22 @@ class AgyTest(Base):
             self.assertNotIn("BypassSandbox", f.read())
 
     def test_the_users_own_rules_are_kept(self):
+        ours = ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
         os.makedirs(os.path.expanduser("~/.gemini/antigravity-cli"))
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
-            json.dump({"permissions": {"allow": ["command(%s)" % c for c in
-                                                 self.ra.AGY_ALLOWED_COMMANDS] + ["command(ls)"],
-                                       "deny": ["command(sleep *)"]}}, f)
-        # Their rules already allow it: nothing is added, so the file leaves theirs alone.
+            json.dump({"permissions": {"allow": ours, "deny": ["command(sleep *)"]}}, f)
+        # Their rules are what a worker gets: nothing is added, so the file leaves theirs alone.
         path = self.ra.write_agy_settings(self.tmp.name, [])
         with open(path) as f:
             self.assertNotIn("permissions", json.load(f))
         # Added to their rules, which are kept.
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
-            json.dump({"permissions": {"allow": ["command(ls)"],
+            json.dump({"permissions": {"allow": ["read_file(/notes)"],
                                        "deny": ["command(sleep *)"]}}, f)
         path = self.ra.write_agy_settings(self.tmp.name, [])
         with open(path) as f:
             perms = json.load(f)["permissions"]
-        self.assertEqual(perms["allow"], ["command(ls)"] + ["command(%s)" % c for c in
-                                                            self.ra.AGY_ALLOWED_COMMANDS])
+        self.assertEqual(perms["allow"], ["read_file(/notes)"] + ours)
         self.assertEqual(perms["deny"], ["command(sleep *)"])
 
 
@@ -361,6 +361,218 @@ class GrantTest(Base):
         for kind, (patterns, matches) in self.grants().items():
             for c in self.NEEDED:
                 self.assertTrue(any(matches(p, c) for p in patterns), (kind, c))
+
+
+class UsersBroadRulesTest(Base):
+    """An agy worker keeps from the user's allow rules only the `read_file` ones (#349). The Mac's
+    own agy settings allowed `command(muster)`, `command(cp)` and `command(echo)`, and under them
+    an agy worker ran `muster run ... touch` and `cp` outside its sandbox, in auto and
+    accept-edits mode (the re-audit of #331). `read_url`, `execute_url` and `mcp` are dropped too
+    (the user's decision, 2026-12-22)."""
+
+    # The shapes in the Mac's ~/.gemini/antigravity-cli/settings.json on 2026-12-13, and more.
+    # Subcommand forms are dropped too: the program may write files or run a command.
+    COMMANDS = ['command(ssh -o ConnectTimeout=5 acruzdebian "mkdir -p ~/x && ls ~/x")',
+                "command(scp ~/.local/bin/rex-agent acruzdebian:.local/bin/rex-agent)",
+                "command(progress *)", "command(cp)", "command(codesign)", "command(gh)",
+                "command(rm -rf /tmp/muster-surreal-4.0.1)", "command(echo)",
+                "command(sh -c \"echo 'x' | muster note muster-75 --kind progress\")",
+                "command(muster)", "command(muster *)", "command(muster run)",
+                "command(.github/sync-labels.sh)", "command(/bin/cp)", "command(python3 tools/x.py)",
+                "command(xargs rm)", "command()", "command(*)", "command(git status)",
+                "command(gh pr checks)", "command(cargo fmt)", "command(npm test)",
+                "command(go vet)", "command(sd a b)", "command(muster show)"]
+    # A write_file rule also lets a sandboxed command write and delete there.
+    WRITES = ["write_file(/Users/me)", "write_file(/Users/me/notes)", "write_file(*)"]
+    # Other kinds: a read_url domain joins the sandbox's network allowlist, an execute_url lets
+    # the browser subagent open pages there, an mcp rule allows a server's tools whatever they
+    # do. Then a kind agy doesn't have, and rules spelled another way than `kind(target)`.
+    OTHERS = ["read_url(example.com)", "execute_url(example.com)", "mcp(github/list_issues)",
+              "unsandboxed(git status)", "future_kind(x)", "Read_file(/Users/me/notes)",
+              "read_file (/Users/me/notes)"]
+    USERS = COMMANDS + WRITES + OTHERS
+    KEPT = ["read_file(/Users/me/notes)"]
+    ESCAPES = ("muster run --task p-1 -- touch /Users/me/.cache/x",
+               "cp /etc/hosts /Users/me/.cache/x", "echo hi", "gh api -X DELETE repos/o/r",
+               "rm -rf /tmp/muster-surreal-4.0.1 /Users/me", "codesign -f x",
+               "/bin/cp /etc/hosts /Users/me/x", "sh -c 'touch /Users/me/x'",
+               "git status --short", "gh pr checks 12", "npm test", "sd a b /Users/me/x",
+               "xargs rm /Users/me")
+
+    def allow(self, users):
+        os.makedirs(os.path.expanduser("~/.gemini/antigravity-cli"), exist_ok=True)
+        with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
+            json.dump({"permissions": {"allow": users, "deny": ["command(sleep *)"]},
+                       "trustedWorkspaces": ["/Users/me"]}, f)
+        path = self.ra.write_agy_settings(self.tmp.name, [])
+        with open(path) as f:
+            return json.load(f)["permissions"]
+
+    def ours(self):
+        return ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
+
+    def assert_filtered(self, allow):
+        """ALLOW's command rules are the Muster CLI's alone, and none of the user's USERS rules."""
+        self.assertEqual([r for r in allow if r.startswith("command(")], self.ours())
+        self.assertEqual([r for r in allow if r in self.USERS and r not in self.ours()], [])
+
+    def test_only_the_users_read_file_rules_are_kept(self):
+        perms = self.allow(self.USERS + self.KEPT)
+        # The user's read_file rule, then the Muster CLI's own.
+        self.assertEqual(perms["allow"], self.KEPT + self.ours())
+        self.assertEqual(perms["deny"], ["command(sleep *)"])
+        commands = [r[len("command("):-1] for r in self.ours()]
+        for c in self.ESCAPES:
+            self.assertFalse([p for p in commands if agy_matches(p, c)], c)
+        for c in GrantTest.NEEDED:
+            self.assertTrue([p for p in commands if agy_matches(p, c)], c)
+
+    def test_only_the_inherited_kinds_are_kept(self):
+        for rule in self.USERS:
+            self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
+        for rule in self.KEPT:
+            self.assertTrue(self.ra.agy_user_rule_kept(rule), rule)
+
+    def test_each_dropped_kind_is_dropped_and_read_file_kept(self):
+        for kind in ("command", "write_file", "read_url", "execute_url", "mcp", "unsandboxed",
+                     "future_kind"):
+            rule = "%s(x/y)" % kind
+            with self.subTest(kind=kind):
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
+
+    def test_the_workers_own_write_rules_stay(self):
+        self.allow(self.WRITES)
+        path = self.ra.write_agy_settings(self.tmp.name, [], writable=["/Users/me/notes"])
+        with open(path) as f:
+            allow = json.load(f)["permissions"]["allow"]
+        self.assertEqual([r for r in allow if r.startswith("write_file(")],
+                         ["write_file(/Users/me/notes)"])
+
+    def test_a_spawned_worker_gets_them_dropped_too(self):
+        self.allow(self.USERS)
+        cwd = os.path.join(self.tmp.name, "plain")
+        os.makedirs(cwd)
+        cmd, _ = self.spawn("g3", cwd, "agy")
+        with open(cmd[cmd.index("--settings") + 1]) as f:
+            got = json.load(f)
+        self.assert_filtered(got["permissions"]["allow"])
+        self.assertIs(got["allowNonWorkspaceAccess"], False)
+        self.assertIn("command(sleep *)", got["permissions"]["deny"])
+        # Nor does it trust the user's trustedWorkspaces, their home among them.
+        self.assertNotIn("/Users/me", got["trustedWorkspaces"])
+        self.assertIn(cwd, got["trustedWorkspaces"])
+
+    # Where #349 meets #597's model rules and --agy-arg allow-list: both shape how an agy worker
+    # is launched, and the user's broad rules must not come back through either.
+    def listed(self, models=("gemini-x", "claude-x")):
+        real = self.ra.config
+        p = mock.patch.object(self.ra, "config", lambda: dict(real(), agy_models=list(models)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def worker_settings(self, cmd):
+        self.assertEqual(cmd.count("--settings"), 1, cmd)
+        with open(cmd[cmd.index("--settings") + 1]) as f:
+            return json.load(f)
+
+    def test_what_the_allow_list_accepts_doesnt_bring_the_users_rules_back(self):
+        self.allow(self.USERS + self.KEPT)
+        self.listed()
+        cwd = os.path.join(self.tmp.name, "plain")
+        other = os.path.join(self.tmp.name, "other-repo")
+        os.makedirs(cwd)
+        cmd, _ = self.spawn("g4", cwd, "agy", agy_arg=["--mode", "accept-edits", "--add-dir", other,
+                                                          "--sandbox"])
+        self.assertIn("other-repo", " ".join(cmd))
+        got = self.worker_settings(cmd)
+        self.assert_filtered(got["permissions"]["allow"])
+        self.assertNotIn("/Users/me", got["trustedWorkspaces"])
+
+    def refused(self, *aargs):
+        """What cmd_spawn's agy_policy dies with for these --agy-arg values."""
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.agy_policy(None, list(aargs))
+        return self.ra._last_die[0]
+
+    def test_agy_arg_cannot_swap_in_the_users_own_settings(self):
+        self.allow(self.USERS)
+        users = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+        for listed in (False, True):
+            if listed:
+                self.listed()
+            for aargs in (["--settings", users], ["-settings", users], ["--settings=" + users]):
+                self.assertIn("settings", self.refused(*aargs), (listed, aargs))
+
+    def test_agy_arg_cannot_trust_the_users_home(self):
+        self.allow(self.USERS)
+        home = os.path.expanduser("~")
+        for listed in (False, True):
+            if listed:
+                self.listed()
+            for aargs in (["--add-dir", home], ["--add-dir=" + home], ["-add-dir", "/"],
+                          ["--add-dir", os.path.dirname(home)], ["--add-dir", home + "/"],
+                          ["--add-dir", "/x", home], ["--add-dir", "~"]):
+                self.assertIn("home", self.refused(*aargs), (listed, aargs))
+        # A folder below the home, a second repository, is the orchestrator's call.
+        self.assertIsNone(self.ra.agy_arg_widening(["--add-dir", os.path.join(home, "repo")]))
+        self.assertIsNone(self.ra.agy_arg_widening(["--mode", "plan", "--sandbox"]))
+
+    def test_agy_arg_cannot_trust_the_home_under_another_spelling(self):
+        home = os.path.realpath(os.path.expanduser("~"))
+        spellings = []
+        if os.path.exists(home.upper()):  # a disk that ignores case, as the Mac's
+            spellings += [home.upper(), os.path.dirname(home).upper()]
+        data = "/System/Volumes/Data"
+        if os.path.exists(data + home):  # the Mac's firmlink
+            spellings += [data + home, data + os.path.dirname(home), data]
+        if not spellings:
+            self.skipTest("this disk has one spelling per folder")
+        for d in spellings:
+            self.assertIn("home", self.refused("--add-dir", d), d)
+        self.assertIsNone(self.ra.agy_arg_widening(["--add-dir", os.path.join(home, "REPO")]))
+
+    def test_agy_arg_add_dir_must_be_absolute(self):
+        # agy would read it against the worker's folder, where `../..` can be the home.
+        for d in ("..", "../..", ".", "repo", ""):
+            self.assertIn("absolute", self.refused("--add-dir=" + d), d)
+        self.assertIn("absolute", self.refused("--add-dir", "../.."))
+
+    def test_resume_and_revive_write_the_filtered_settings_again(self):
+        self.allow(self.USERS + self.KEPT)
+        self.listed()
+        wt = os.path.join(self.tmp.name, "wt")
+        os.makedirs(wt)
+        d, meta = self.run_dir("g6", agent="agy", cwd=wt, agy_conversation_id="c-1",
+                               share=os.path.join(self.tmp.name, "share"))
+        # What an older rex-agent left: a file with the user's rules, which the launch points at.
+        stale = os.path.join(d, "agy-settings.json")
+        with open(stale, "w") as f:
+            json.dump({"permissions": {"allow": list(self.USERS)}, "trustedWorkspaces": ["/Users/me"]}, f)
+        meta["launch"] = ["/bin/agy", "--add-dir", "/h", "--settings", stale, "--mode", "auto"]
+        with mock.patch.object(self.ra, "git_paths", lambda cwd: []), \
+                mock.patch.object(self.ra, "git_write_paths", lambda cwd: []), \
+                mock.patch.object(self.ra, "write_agy_hooks", lambda *a, **k: "/h"):
+            cmd, why = self.ra.revive_command("g6", d, meta)
+        self.assertEqual(cmd[-2:], ["--resume", "c-1"], why)
+        got = self.worker_settings(cmd)
+        self.assert_filtered(got["permissions"]["allow"])
+        self.assertNotIn("/Users/me", got["trustedWorkspaces"])
+        self.assertIs(got["allowNonWorkspaceAccess"], False)
+
+    def test_a_rule_that_doesnt_parse_is_dropped(self):
+        odd = ["Read_file(/x)", "READ_FILE(/x)", "read_file (/x)", " read_file(/x)",
+               "read_file(/x) ", "read_file(/x)\n", "read_file(/x", "read_file", "/x", "",
+               "unsandboxed(git status)", "run_command(git status)", None, 7, ["read_file(/x)"]]
+        allow = self.allow(odd + self.KEPT)["allow"]
+        self.assertEqual([r for r in allow if r in odd], [])
+        self.assertEqual(allow[:len(self.KEPT)], self.KEPT)
+
+    def test_the_users_own_file_is_left_alone(self):
+        self.allow(self.USERS)
+        with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json")) as f:
+            self.assertEqual(json.load(f)["permissions"]["allow"], self.USERS)
 
 
 if __name__ == "__main__":

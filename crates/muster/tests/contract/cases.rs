@@ -229,6 +229,8 @@ cases! {
     agents: "agents", "agents", 0, |r| {
         two_tasks(r);
         r.run(&["--json", "--agent", "w-1", "claim", "uwb-1"]);
+        r.run(&["--json", "--agent", "w-1", "--project", "uwb", "watch"]);
+        r.run(&["--json", "watch"]);
         r.run(&["--json", "agents"])
     }
     watch_show: "watch-show", "watch-show", 0, |r| {

@@ -3,10 +3,11 @@
 
 use jiff::tz::TimeZone;
 use muster_ui::canvas::Frame;
-use muster_ui::canvas::{Canvas, Pixels};
+use muster_ui::canvas::{Canvas, Pixels, Target};
+use muster_ui::graphic::Graphic;
 use muster_ui::model::{Attention, Freshness, Model};
 use muster_ui::screens::{self, Screen};
-use muster_ui::snapshot::Snapshot;
+use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Ink, Mode, Style, Theme};
 
 mod common;
@@ -18,7 +19,11 @@ fn text(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
     let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
     let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
     screens::draw(screen, &model, &mut canvas);
-    let frame = canvas.finish();
+    lines(&canvas.finish())
+}
+
+/// A frame's cells as lines of text.
+fn lines(frame: &Frame) -> String {
     let area = frame.cells.area;
     (0..area.height)
         .map(|y| {
@@ -1993,4 +1998,124 @@ fn the_debrief_says_which_events_are_from_an_earlier_poll() {
         page.contains("mus-88") && page.contains("+2 more"),
         "{page}"
     );
+}
+
+#[test]
+fn the_graphs_text_twin_says_what_the_picture_does() {
+    let s = fixture("graph");
+    let page = text(&s, Screen::GraphText, 80, 200);
+    for said in [
+        "2 Graph",
+        "showing 32 of 495 tasks",
+        "claimed, ready, on you, ±2 hops",
+        "CRITICAL PATH",
+        "mus-88 ◑ → mus-94 ◌",
+        "estimate not available yet",
+        "MOST LEVERAGE",
+        "mus-88     unblocks 7",
+        "mus-70 Phase 3 · notices · 2/11 closed",
+        "✓ mus-74 K11: the notices contract",
+        "◑ mus-88 R4: notifier, inbox and push adapters  unblocks 7",
+        "mac:r4-notifier · after mus-74, mus-80",
+        "◆ mus-61",
+        "◷ mus-97 Gate 3 dry run",
+        "until 18:00",
+        "quiet 34m",
+        "lease 2m",
+        "+3 waiting",
+        "mus · no epic",
+        "closed, folded:",
+        "at @graph",
+    ] {
+        assert!(page.contains(said), "no {said:?} in\n{page}");
+    }
+    // Without pixels a wide pane shows the text form too: edges are never left out.
+    assert!(text(&s, Screen::Graph, 171, 200).contains("after mus-74, mus-80"));
+}
+
+#[test]
+fn the_graph_draws_boxes_and_edges_where_it_has_pixels() {
+    let s = fixture("graph");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(171, 57, Theme::new(Mode::Dark), Pixels::Drawn);
+    screens::draw(Screen::Graph, &model, &mut canvas);
+    let frame = canvas.finish();
+    let edges: Vec<_> = frame
+        .marks
+        .iter()
+        .filter_map(|m| match &m.graphic {
+            Graphic::Edges { edges } => Some(edges),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edges.len(), 3, "one mark per gap between four columns");
+    // The critical path's edges in view are heavy.
+    assert!(edges.iter().any(|gap| gap.iter().any(|e| e.heavy)));
+    assert!(
+        frame
+            .marks
+            .iter()
+            .any(|m| matches!(m.graphic, Graphic::Minimap { .. }))
+    );
+    // A click on a task opens it.
+    let opens = |id: &str| {
+        let id = id.parse().unwrap();
+        frame
+            .hot
+            .iter()
+            .any(|(_, t)| matches!(t, Target::Task(at) if *at == id))
+    };
+    assert!(opens("mus-88") && opens("mus-70"));
+}
+
+#[test]
+fn the_graphs_options_change_what_it_draws() {
+    let s = fixture("graph");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let page = |options: &screens::graph::Options| {
+        let mut canvas = Canvas::new(171, 57, Theme::new(Mode::Dark), Pixels::Drawn);
+        screens::graph::draw_with(&model, &mut canvas, Screen::Graph, options);
+        lines(&canvas.finish())
+    };
+    let options = screens::graph::Options::default();
+    // The text form lists 32; four columns have no room for one of them.
+    assert!(page(&options).contains("showing 31 of"));
+    let none = screens::graph::Options {
+        hops: 0,
+        ..options.clone()
+    };
+    assert!(page(&none).contains("0 from frontier"));
+    assert!(page(&none).contains("showing 17 of"));
+    let pointed = screens::graph::Options {
+        pointed: Some("mus-88".parse().unwrap()),
+        ..options.clone()
+    };
+    let shown = page(&pointed);
+    assert!(shown.contains("UNDER THE POINTER"), "{shown}");
+    assert!(shown.contains("blocked by mus-74, mus-80"), "{shown}");
+    assert!(shown.contains("7 open downstream"), "{shown}");
+    assert!(!shown.contains("LEGEND"));
+}
+
+#[test]
+fn the_graph_says_when_its_edges_are_not_there() {
+    let mut s = fixture("graph");
+    for (graph, said) in [
+        (None, "links not read yet"),
+        (Some(Answer::TooOld), "this server is too old to say"),
+        (
+            Some(Answer::Failed("no answer".to_owned())),
+            "links not read: no answer",
+        ),
+    ] {
+        s.graph = graph;
+        let page = text(&s, Screen::GraphText, 80, 200);
+        assert!(page.contains(said), "no {said:?} in\n{page}");
+        // What wasn't read is never said to be absent.
+        assert!(
+            !page.contains("no epic") && !page.contains("no open chain"),
+            "{page}"
+        );
+        assert!(page.contains("mus · epic not read"), "{page}");
+    }
 }

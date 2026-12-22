@@ -6,6 +6,7 @@
 pub mod agent;
 mod debrief;
 pub mod detail;
+pub mod graph;
 mod health;
 mod inbox;
 mod machines;
@@ -28,6 +29,10 @@ pub enum Screen {
     /// 1, the overview: does anything need me? Wireframes 01 and 02 by the data, and
     /// 11 below [`NARROW_BELOW`] columns.
     Overview,
+    /// 2, the dependency graph: the frontier (04).
+    Graph,
+    /// The graph's text form at any width: the text twin of `@graph`.
+    GraphText,
     /// 5, health: checks and vitals (08).
     Health,
     /// The overview's narrow text form at any width (11): also the text twin of
@@ -48,6 +53,7 @@ impl Screen {
     pub const fn address(self) -> &'static str {
         match self {
             Self::Overview | Self::Narrow => "@overview",
+            Self::Graph | Self::GraphText => "@graph",
             Self::Health => "@health",
             Self::Inbox | Self::InboxText => "@inbox",
             Self::Debrief | Self::DebriefText => "@debrief",
@@ -59,6 +65,7 @@ impl Screen {
     pub const fn view(self) -> Self {
         match self {
             Self::Narrow => Self::Overview,
+            Self::GraphText => Self::Graph,
             Self::InboxText => Self::Inbox,
             Self::DebriefText => Self::Debrief,
             other => other,
@@ -70,6 +77,7 @@ impl Screen {
     pub const fn text_form(self) -> Self {
         match self {
             Self::Overview => Self::Narrow,
+            Self::Graph => Self::GraphText,
             Self::Inbox => Self::InboxText,
             Self::Debrief => Self::DebriefText,
             other => other,
@@ -78,7 +86,10 @@ impl Screen {
 
     /// Whether it is a narrow text form, drawn without pixels at any width.
     pub const fn is_text(self) -> bool {
-        matches!(self, Self::Narrow | Self::InboxText | Self::DebriefText)
+        matches!(
+            self,
+            Self::Narrow | Self::GraphText | Self::InboxText | Self::DebriefText
+        )
     }
 }
 
@@ -93,6 +104,9 @@ pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
         Screen::Overview if canvas.width() < NARROW_BELOW => narrow::draw(model, canvas),
         Screen::Overview => overview::draw(model, canvas),
         Screen::Narrow => narrow::draw(model, canvas),
+        Screen::Graph | Screen::GraphText => {
+            graph::draw_with(model, canvas, screen, &graph::Options::default());
+        }
         Screen::Health => health::draw(model, canvas),
         Screen::Inbox if canvas.width() < NARROW_BELOW => inbox::draw_narrow(model, canvas),
         Screen::Inbox => inbox::draw(model, canvas),
@@ -145,10 +159,10 @@ fn more_marker(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize, up: bool) 
     c.hot(Rect::new(x, y, end.saturating_sub(x), 1), Target::Key(key));
 }
 
-/// The six views of the design, by key; 1, 4, 5 and 6 are built.
+/// The six views of the design, by key; all but 3 are built.
 const TABS: [(&str, Option<Screen>); 6] = [
     ("1 Overview", Some(Screen::Overview)),
-    ("2 Graph", None),
+    ("2 Graph", Some(Screen::Graph)),
     ("3 Agents", None),
     ("4 Inbox", Some(Screen::Inbox)),
     ("5 Health", Some(Screen::Health)),
@@ -365,6 +379,7 @@ fn key_row(c: &mut Canvas, screen: Screen) {
     } else {
         &[
             ("1", "overview"),
+            ("2", "graph"),
             ("4", "inbox"),
             ("5", "health"),
             ("6", "debrief"),

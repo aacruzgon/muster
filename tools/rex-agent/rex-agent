@@ -374,11 +374,65 @@ def agy_arg_refusal(aargs):
     return None
 
 
+def holds_home(path):
+    """Whether the folder `path` is the user's home or holds it. Folders are compared as files,
+    not as spellings: the Mac's disk ignores case (`/USERS/ME`), and shows the home a second time
+    under /System/Volumes/Data, a firmlink realpath doesn't resolve."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    path = os.path.realpath(path)
+    for folder in (home, "/System/Volumes/Data" + home):
+        while True:
+            try:
+                if folder == path or os.path.samefile(folder, path):
+                    return True
+            except OSError:
+                pass
+            if folder == os.path.dirname(folder):
+                break
+            folder = os.path.dirname(folder)
+    return False
+
+
+def agy_arg_widening(aargs):
+    """Why an --agy-arg may not be passed, whether or not agy_models is set (#349): what widens
+    the worker beyond what write_agy_settings gives it, else None. `--settings` (agy reads the
+    last one) would swap the worker's file for the user's own, with their command rules,
+    their trustedWorkspaces and none of the deny rules; an `--add-dir` naming the user's home, or
+    a folder holding it (`/`, `/Users`), trusts it as a workspace, which those rules never
+    inherit; so is a relative one, which agy reads against the worker's folder, not this one. A
+    folder below the home, such as a second repository, is the orchestrator's call."""
+    args, i = list(aargs or []), 0
+    while i < len(args):
+        x = args[i]
+        i += 1
+        name, has = agy_flag(x)
+        if name == "settings":
+            return "%s (agy would run on the user's own settings, with their command rules, not " \
+                   "the worker's)" % x
+        if name != "add-dir":
+            continue
+        dirs = [x.partition("=")[2]] if has else []
+        while not has and i < len(args) and not args[i].startswith("-"):
+            dirs.append(args[i])  # --add-dir takes several values
+            i += 1
+        for d in dirs:
+            p = os.path.expanduser(d)
+            if not os.path.isabs(p):
+                return "%s %s (agy reads a relative path against the worker's folder, so it " \
+                       "could name the user's home: give an absolute path)" % (x, d)
+            if holds_home(p):
+                return "%s %s (it trusts the user's home, which a worker doesn't inherit)" % (x, d)
+    return None
+
+
 def agy_policy(model, aargs):
     """An agy worker's model under the config's agy_models: --model, else the first of the list,
     and a die() naming the allowed models for any other; --agy-arg may then carry only what is
     on the allow-list. With no list, the model an --agy-arg sets (agy takes the last), else
     --model (None: agy's own default)."""
+    bad = agy_arg_widening(aargs)
+    if bad:
+        die("--agy-arg may not carry %s" % bad)
     models = config()["agy_models"]
     if not models:
         return agy_arg_model(aargs) or model
@@ -3841,6 +3895,24 @@ MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "sta
 # (AGY_MUSTER_PROMPT).
 AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 
+# agy's rule is `kind(target)`, with nothing around it. A worker keeps from the user's own allow
+# rules one kind only, `read_file`, which by agy's docs only reads (#349, the user's decisions of
+# 2026-12-22). It is an allowlist of one, so a kind agy adds later is dropped too. Not `command`,
+# whose rule runs a program outside the worker's sandbox with any arguments after it. Not
+# `write_file`, which opens the sandbox to writes too. Not `read_url`, which by agy's docs adds
+# its domain to the sandbox's network allowlist; not `execute_url`, which lets the browser
+# subagent open pages there; not `mcp`, which allows a server's tools whatever they do.
+_AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
+AGY_INHERITED_KINDS = ("read_file",)
+
+
+def agy_user_rule_kept(rule):
+    """Whether an agy worker keeps this allow rule of the user's own settings (#349): one that
+    parses as `kind(target)` with a kind in AGY_INHERITED_KINDS. Everything else is dropped, a
+    rule that doesn't parse too (`Command(x)`, `command (x)`, a stray space)."""
+    parsed = _AGY_RULE.match(rule)
+    return bool(parsed) and parsed.group(1) in AGY_INHERITED_KINDS
+
 
 # Folders in an agy workspace whose files agy loads when it starts: hooks.json among them, whose
 # hooks agy 1.5.30 ran outside its terminal sandbox, and the plugins that can bring more (#337).
@@ -3894,11 +3966,27 @@ def agy_denied_writes(d, cwd, hooks_dir):
     its hooks folder (rex-agent's hooks.json; the folder's outbox.jsonl stays writable for
     `rex-agent tell`) and of its worktree. agy's own file tools write outside the workspace
     without asking where the user turned on Non-Workspace Access, and with --sandbox (seen with
-    agy 1.5.30); its terminal sandbox writes the workspace's .agents/ folders."""
+    agy 1.5.30), and by agy's changelog (1.5.16) auto mode adds new content and edits files in a
+    repository there without asking even with it off; its terminal sandbox writes the
+    workspace's .agents/ folders."""
     out = [d]
     for root in (hooks_dir, cwd):
         if root:
             out += [os.path.join(root, top) for top in AGY_WORKSPACE_CONFIG]
+    return out
+
+
+def git_global_config_paths():
+    """The user's own git config, which git reads on every command and stops on when it can't
+    (`fatal: unable to access '~/.gitconfig': Operation not permitted`, measured with
+    sandbox-exec): ~/.gitconfig and the XDG folder git/ (~/.config/git, or under
+    $XDG_CONFIG_HOME). An agy worker no longer trusts the user's home (#349), so its settings
+    allow reading these by rule."""
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    out = [os.path.join(home, ".gitconfig"), os.path.join(home, ".config", "git")]
+    if os.path.join(xdg, "git") not in out:
+        out.append(os.path.join(xdg, "git"))
     return out
 
 
@@ -3908,26 +3996,32 @@ def agy_worker_settings(d, cwd, hooks_dir, share):
     It turns Non-Workspace Access off whatever the user's own setting: with it on, agy 1.5.30's
     file tools wrote any path outside the workspace without asking, other workers' run dirs
     among them, and got past a deny rule by changing a letter's case on the Mac's
-    case-insensitive disk (#337). Its share folder stays writable, by a rule."""
+    case-insensitive disk (#337). Its share folder stays writable, by a rule. It trusts only those
+    folders, never the user's own trustedWorkspaces (#349), which on the Mac held their home, so
+    it may read the user's git config by rule (git_global_config_paths)."""
     trust = [cwd, hooks_dir] + ([share] if share else [])
-    return write_agy_settings(d, trust, read_only=git_paths(cwd),
+    return write_agy_settings(d, trust, read_only=git_paths(cwd) + git_global_config_paths(),
                               writable=git_write_paths(cwd) + ([share] if share else []),
                               denied=agy_denied_writes(d, cwd, hooks_dir), non_workspace=False)
 
 
 def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_workspace=None,
                        commands=AGY_ALLOWED_COMMANDS):
-    """Per-session `--settings` file trusting the worker's own folders alongside existing ones,
-    allowing reads of `read_only`, such as its worktree's git files (git_paths): an agy worker
-    in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git" on its
-    first git command; and writes to `writable` (git_write_paths), without which its sandbox
-    fails a commit with "Operation not permitted" on the index lock; and `commands`, run
-    without a prompt (AGY_ALLOWED_COMMANDS). Writes to `denied` are refused
-    (agy_denied_writes), by its file tools and its terminal sandbox alike. The user's own
-    permissions are kept: this file's lists replace theirs. `non_workspace`, when not None, sets
-    allowNonWorkspaceAccess (the file tools' writes outside the workspace without asking)."""
+    """Per-session `--settings` file trusting the worker's own `folders` and nothing else: the
+    user's own trustedWorkspaces aren't inherited (#349; this file's list replaces theirs, and
+    theirs held their home on the Mac). It allows reads of `read_only`, such as its worktree's
+    git files (git_paths): an agy worker in --mode auto otherwise stops at "Allow access to this
+    file? Read: <worktree>/.git" on its first git command; and writes to `writable`
+    (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
+    on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
+    `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
+    Of the user's own permissions, the deny rules are kept, and of their allow rules only the
+    `read_file` ones (agy_user_rule_kept, #349): no `command`, `write_file`, `read_url`,
+    `execute_url`, `mcp` or other kind. This file's lists replace theirs. The user's own agy
+    sessions keep all of theirs. `non_workspace`, when not None, sets allowNonWorkspaceAccess (the
+    file tools' writes outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
-    trusted = list(user_cfg.get("trustedWorkspaces") or [])
+    trusted = []
     for folder in folders:
         if not folder:
             continue
@@ -3938,7 +4032,8 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     if non_workspace is not None:
         settings["allowNonWorkspaceAccess"] = bool(non_workspace)
     perms = user_cfg.get("permissions") if isinstance(user_cfg.get("permissions"), dict) else {}
-    allow = list(perms.get("allow") or [])
+    allow = [r for r in perms.get("allow") or []
+             if isinstance(r, str) and agy_user_rule_kept(r)]
     for kind, paths in (("read_file", read_only), ("write_file", writable)):
         for path in paths:
             for p in (path, os.path.realpath(path)):

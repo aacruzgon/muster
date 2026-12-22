@@ -2729,6 +2729,100 @@ async fn exercise_agents(srv: &LiveServer, rec: &mut CoverageRecorder) {
     ] {
         srv.check("listAgents", req, status, Some(rec)).await;
     }
+    exercise_agents_watching(srv, rec).await;
+}
+
+/// What each agent watches (GitHub #573): the projects its live subscriptions name, and
+/// whether one is for every project. A subscription to `health` alone names nothing, a
+/// lapsed one is not live, and every listed agent gets both fields, `[]` and `false` when it
+/// watches none.
+async fn exercise_agents_watching(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    // Each agent subscribes as itself, which also records it.
+    let subscriptions = [
+        ("mac:two-projects", json!({"project": "uwb"})),
+        (
+            "mac:two-projects",
+            json!({"project": "other", "notices": ["ready"]}),
+        ),
+        ("mac:every-project", json!({})),
+        // `health` beside another kind still counts, and so does a named project beside a
+        // subscription to every one.
+        (
+            "mac:both",
+            json!({"project": "uwb", "notices": ["ready", "health"]}),
+        ),
+        ("mac:both", json!({})),
+        (
+            "mac:health-only",
+            json!({"project": "uwb", "notices": ["health"]}),
+        ),
+        ("mac:health-everywhere", json!({"notices": ["health"]})),
+        (
+            "mac:lapsed",
+            json!({"project": "uwb", "expires_at": "2000-01-01T00:00:00Z"}),
+        ),
+        ("mac:lapsed", json!({"expires_at": "2000-01-01T00:00:00Z"})),
+    ];
+    for (agent, body) in &subscriptions {
+        CONTRACT
+            .validate_request_body("subscribe", "application/json", body)
+            .unwrap();
+        srv.check(
+            "subscribe",
+            Req::post("/v1/subscriptions")
+                .key(srv.fresh_key())
+                .agent(*agent)
+                .json(body),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await;
+    }
+    // A worker with no subscription is listed too, for the request it makes.
+    srv.check(
+        "listProjects",
+        Req::get("/v1/projects").agent("mac:worker-none"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    let listed = srv
+        .check(
+            "listAgents",
+            Req::get("/v1/agents").debian("debian:lister"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let agents = listed["agents"].as_array().unwrap();
+    // Both fields for every agent, whatever it watches.
+    for agent in agents {
+        assert!(
+            agent["watching"].is_array() && agent["watching_every_project"].is_boolean(),
+            "{agent}"
+        );
+    }
+    let watching = |id: &str| {
+        let agent = agents
+            .iter()
+            .find(|a| a["agent"] == id)
+            .unwrap_or_else(|| panic!("{id} is not listed: {listed}"));
+        (
+            agent["watching"].clone(),
+            agent["watching_every_project"].clone(),
+        )
+    };
+    assert_eq!(
+        watching("mac:two-projects"),
+        (json!(["other", "uwb"]), json!(false))
+    );
+    assert_eq!(watching("mac:every-project"), (json!([]), json!(true)));
+    assert_eq!(watching("mac:both"), (json!(["uwb"]), json!(true)));
+    assert_eq!(watching("mac:health-only"), (json!([]), json!(false)));
+    assert_eq!(watching("mac:health-everywhere"), (json!([]), json!(false)));
+    assert_eq!(watching("mac:lapsed"), (json!([]), json!(false)));
+    assert_eq!(watching("mac:worker-none"), (json!([]), json!(false)));
 }
 
 /// The machines row (GitHub #227): a machine reports its load for itself, and every machine

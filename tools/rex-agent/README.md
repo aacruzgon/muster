@@ -26,7 +26,7 @@ tools/rex-agent/install.sh --dry-run  # say what it would do
 
 It copies, keeping a file it replaces as `<file>.bak-<date>`; `--link` symlinks to the checkout instead. Run it again after pulling to update. `~/.local/bin` must be on `PATH`. To install on several machines, run it on each from the same commit; each keeps its own settings.
 
-Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` by absolute path; change `agents.rex_agent` after the `require` if it lives elsewhere. With that `PATH`, `python3` may be macOS's own 3.9, which can't read TOML: if you use `agents.lua`, write your settings as `config.json` (below), which every Python reads.
+Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` and `~/.local/bin/muster` by absolute path; change `agents.rex_agent`, `agents.rex_agent_home` or `agents.muster` after the `require` if they live elsewhere. With that `PATH`, `python3` may be macOS's own 3.9, which can't read TOML: if you use `agents.lua`, write your settings as `config.json` (below), which every Python reads.
 
 ## Settings
 
@@ -61,7 +61,7 @@ The skill is generic. Notes about one deployment (where its drives are, its mach
 
 ## The Rex pieces
 
-After `install.sh --rex`, add to `~/.config/rex/init.lua` (back it up first) and check it:
+After `install.sh --rex`, back up `~/.config/rex/init.lua`. If your `init.lua` already defines `agents_list`, `agents_go`, `agents_next` or `agents_spawn` inline (along with their local helpers and `rex.set("resume.trust.rex-agent", ...)`), remove those inline definitions first—keeping any `require("muster")` and key bindings—and require `agents` instead:
 
 ```lua
 local muster = require("muster")   -- only if you use Muster: deploy/rex/README.md
@@ -71,18 +71,26 @@ rex.bind("ctrl+cmd+j", "agents_next")   -- Agents: Next Needing You
 rex.bind("ctrl+cmd+n", "agents_spawn")  -- Agents: Spawn Worker…
 ```
 
+Check the config before reloading:
+
 ```sh
-rex config check && rex config reload
+rex config check
+```
+
+Confirm that `rex config check` prints `rex-agent (agents.lua:...)` under `resume rules` and **no** `warning ...: action "agents_..." is already defined at ...agents.lua:..., so this definition replaces it` lines (Rex exits 0 on duplicate-action warnings, so a leftover inline definition would silently shadow `agents.lua`). Once the check is clean, reload and verify:
+
+```sh
+rex config reload
 rex do agents_list                     # every agent pane and its state
 ```
 
-`agents.lua` also sets `resume.trust.rex-agent`, which lets Rex reopen each worker with `rex-agent resume NAME` after a server restart. Without it, `rex-agent revive` brings workers back by hand.
+`agents.lua` also sets `resume.trust.rex-agent`, which lets Rex reopen each worker with `rex-agent resume NAME` after a server restart. Without it, `rex-agent revive` brings workers back by hand. Each worker spawned with `rex-agent spawn --task` shows its Muster task id and title in **Agents: Go to…** (`subtitle` and `detail`) and in `rex do agents_list`, read from its run folder under `~/.claude/rex-agent/runs/` without calling `muster`, falling back to one batched `muster --json list` call only when the run folder lacks a local title, and failing soft if Muster is absent or unreachable.
 
 For notifications, `install.sh --notify` writes `~/Library/LaunchAgents/local.rex-agent-notify.plist` and prints the `launchctl bootstrap` command that starts it; the log is `~/Library/Logs/rex-agent-notify.log`. It notifies only while Rex is in front by default, since Rex's own Program Activity notifications cover the rest.
 
 ## Tests
 
-[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, and [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took; an `agy` worker's git read rules) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), and [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing. A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
+[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took; an `agy` worker's git read rules) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing, and [`../test_rex_agent_picker.py`](../test_rex_agent_picker.py) `rex/agents.lua`'s Muster task titles against fixture run folders (under Lua 5.1, or Rex's own embedded Lua 5.1 via `rex config check` in CI). A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
 
 ```sh
 python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v

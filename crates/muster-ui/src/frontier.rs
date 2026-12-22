@@ -1,0 +1,1135 @@
+//! What the dependency graph draws (wireframe 04): the **frontier** (claimed, ready and on
+//! you) with what lies a few `blocks` hops from it, each task under its epic, closed work
+//! folded into its epic's band and deep waiting work into counts, what each blocker holds
+//! up, and the longest chain of open work.
+//!
+//! `/v1` has no project-wide graph, so the edges are read with `GET /v1/tasks/{id}/graph`
+//! for each open task that isn't waiting on another, where every open chain starts, and
+//! for each epic ([`read`]), only while the graph is open, and a task's graph is read again
+//! only when one of the tasks in it has changed. What wasn't read is counted
+//! ([`Frontier::unread`]), and with no graph read nothing is worked out from links at all.
+//! GET requests only, through the CLI's client.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use jiff::{SignedDuration, Timestamp};
+use muster::client::{Client, ClientError};
+use muster_api::{Graph, LinkView, TaskView};
+use muster_core::{LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Display, Model};
+use crate::snapshot::{Answer, Snapshot};
+
+/// How far each task's graph is walked: to its end. The server keeps a graph to 512 tasks
+/// and each hop adds one, so only that limit cuts a chain, and then the answer says it is
+/// `truncated`; a depth that cut one would not be told.
+pub const DEPTH: u32 = 512;
+
+/// How far a closed epic's graph is walked: it is read only for its own tasks, its subtasks
+/// and theirs, and the whole walk would follow `blocks` through every phase before and
+/// after it. One whose subtasks go this deep isn't counted.
+pub const EPIC_DEPTH: u32 = 4;
+
+/// The most graphs read: one request each, the first time, so a big ready queue doesn't
+/// stall the view. The rest are counted.
+pub const GRAPH_ROOTS: usize = 100;
+
+/// How recently closed work must have changed to be drawn beside the frontier, rather
+/// than folded into its epic's band.
+pub const RECENTLY_CLOSED: SignedDuration = SignedDuration::from_hours(6);
+
+/// How many `blocks` hops from the frontier are drawn, unless the reader asks.
+pub const HOPS: u8 = 2;
+
+/// The most hops the reader can ask for.
+pub const MOST_HOPS: u8 = 6;
+
+/// The edges read for the graph, `GET /v1/tasks/{id}/graph`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphRead {
+    /// When.
+    pub at: Timestamp,
+    /// Each task's graph read.
+    pub roots: Vec<RootRead>,
+    /// How many open tasks' links are not here: past [`GRAPH_ROOTS`], a read failed, or the
+    /// task waits on what no graph here says.
+    #[serde(default)]
+    pub not_read: usize,
+    /// Why the last attempt failed, when it did: some of these are then as old as
+    /// [`GraphRead::at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// One task's graph, and the revisions of its tasks when it was read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootRead {
+    /// The task.
+    pub root: TaskId,
+    /// Each of its tasks' revisions, a closed epic's own alone: a link added or removed
+    /// moves both ends', so the graph stands while these do.
+    pub revs: BTreeMap<TaskId, Revision>,
+    /// Its `blocks` and `parent_of` edges; of a closed epic, those of its own tasks.
+    pub links: Vec<LinkView>,
+    /// The server left edges out to keep the answer small, or a closed epic's subtasks go
+    /// past [`EPIC_DEPTH`].
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Whether `task` is on the frontier: claimed, ready or waiting on the human.
+const fn on_frontier(display: Display) -> bool {
+    matches!(display, Display::Claimed | Display::Ready | Display::OnYou)
+}
+
+fn is_epic(task: &TaskView) -> bool {
+    task.kind.known() == Some(&TaskKind::Epic)
+}
+
+fn is_closed(task: &TaskView) -> bool {
+    task.status.known() == Some(&Status::Closed)
+}
+
+/// The tasks whose graphs the view needs, the first read first: those waiting on you, the
+/// claimed, the open epics, the ready, then the deferred and the otherwise blocked, each by
+/// priority; last the closed epics, for what is closed in their bands, the latest changed
+/// first.
+///
+/// An open task left out waits on another, and following its open blockers up ends at one
+/// that is here, so between them these graphs hold every open chain. A ready task the
+/// server's list had no room for is left out too, and counted in [`GraphRead::not_read`].
+pub fn roots<'a>(tasks: &'a [TaskView], ready: &[TaskId], now: Timestamp) -> Vec<&'a TaskView> {
+    let ready: BTreeSet<&TaskId> = ready.iter().collect();
+    let mut out: Vec<(u8, &TaskView)> = tasks
+        .iter()
+        .filter_map(|t| {
+            let rank = match crate::model::display(t, &ready, now) {
+                Display::OnYou => 0,
+                Display::Claimed => 1,
+                Display::Closed if is_epic(t) => 5,
+                Display::Closed => return None,
+                _ if is_epic(t) => 2,
+                Display::Ready => 3,
+                Display::Deferred | Display::Blocked => 4,
+                Display::Waiting => return None,
+            };
+            Some((rank, t))
+        })
+        .collect();
+    out.sort_by(|(a, x), (b, y)| {
+        let latest = if is_closed(x) && is_closed(y) {
+            y.updated_at.cmp(&x.updated_at)
+        } else {
+            Ordering::Equal
+        };
+        a.cmp(b)
+            .then(latest)
+            .then(x.priority.cmp(&y.priority))
+            .then(x.id.cmp(&y.id))
+    });
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Reads the graph of each of [`roots`] with `get`, which is given the depth to ask for,
+/// keeping those of `previous` whose tasks haven't changed. A read that fails keeps what
+/// was read, in this pass and before, with why, and asks for no more.
+///
+/// # Errors
+/// The first read that fails, when it leaves nothing at all.
+pub fn read_with(
+    mut get: impl FnMut(&TaskId, u32) -> Result<Graph, ClientError>,
+    tasks: &[TaskView],
+    ready: &[TaskId],
+    now: Timestamp,
+    previous: Option<&GraphRead>,
+) -> Result<GraphRead, ClientError> {
+    let revs: BTreeMap<&TaskId, Revision> = tasks.iter().map(|t| (&t.id, t.rev)).collect();
+    let held: BTreeMap<&TaskId, &RootRead> = previous
+        .map(|p| p.roots.iter().map(|r| (&r.root, r)).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut failed = None;
+    for task in roots(tasks, ready, now).into_iter().take(GRAPH_ROOTS) {
+        // Of the closed tasks only epics are read.
+        let closed = is_closed(task);
+        let kept = held.get(&task.id).copied();
+        if let Some(kept) = kept.filter(|k| unchanged(k, &revs, closed)) {
+            out.push(kept.clone());
+            continue;
+        }
+        if failed.is_none() {
+            match get(&task.id, if closed { EPIC_DEPTH } else { DEPTH }) {
+                Ok(graph) => {
+                    out.push(root_read(graph, &revs, closed));
+                    continue;
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        out.extend(kept.cloned());
+    }
+    let not_read = unread(tasks, ready, now, &out);
+    let (at, failure) = match failed {
+        Some(e) if out.is_empty() => return Err(e),
+        Some(e) => (previous.map_or(now, |p| p.at), Some(why(&e))),
+        None => (now, None),
+    };
+    Ok(GraphRead {
+        at,
+        roots: out,
+        not_read,
+        failure,
+    })
+}
+
+/// A failed read in words.
+fn why(e: &ClientError) -> String {
+    match e {
+        ClientError::Server(problem) => problem.detail().to_owned(),
+        e => e.to_string(),
+    }
+}
+
+/// The graphs of `snapshot`'s frontier and epics, read from `client`; a failure is kept
+/// as the answer, not raised.
+pub fn read(
+    client: &Client,
+    snapshot: &Snapshot,
+    previous: Option<&GraphRead>,
+) -> Answer<GraphRead> {
+    Answer::of(read_with(
+        |id, depth| {
+            client.read(
+                &format!("/tasks/{id}/graph"),
+                &[("depth", &depth.to_string())],
+            )
+        },
+        &snapshot.tasks,
+        &snapshot.ready,
+        snapshot.taken_at,
+        previous,
+    ))
+}
+
+/// What the view shows after `read`: a failed one leaves the graphs of `kept`, with why,
+/// rather than a graph with no edges, which would say there are none.
+pub fn or_kept(read: Answer<GraphRead>, kept: Option<&GraphRead>) -> Answer<GraphRead> {
+    match (read, kept) {
+        (Answer::Failed(why), Some(kept)) => Answer::Answered(GraphRead {
+            failure: Some(why),
+            ..kept.clone()
+        }),
+        (read, _) => read,
+    }
+}
+
+/// `graph` as it is kept; of a `closed` epic's, only what its own tasks' revisions vouch
+/// for, so that work elsewhere doesn't have it read again.
+fn root_read(graph: Graph, revs: &BTreeMap<&TaskId, Revision>, closed: bool) -> RootRead {
+    let Graph {
+        root,
+        mut links,
+        mut truncated,
+        ..
+    } = graph;
+    if closed {
+        let own = own_tasks(&root, &links);
+        truncated |= own.values().any(|depth| *depth >= EPIC_DEPTH);
+        links = links
+            .iter()
+            .filter(|l| own.contains_key(&l.from) || own.contains_key(&l.to))
+            .cloned()
+            .collect();
+    }
+    let revs = vouching(&root, &links, closed)
+        .into_iter()
+        .filter_map(|id| revs.get(id).map(|rev| (id.clone(), *rev)))
+        .collect();
+    RootRead {
+        root,
+        revs,
+        links,
+        truncated,
+    }
+}
+
+/// `root` and its subtasks and theirs along `links`, each with how far under it it is.
+fn own_tasks<'a>(root: &'a TaskId, links: &'a [LinkView]) -> BTreeMap<&'a TaskId, u32> {
+    let mut children: BTreeMap<&TaskId, Vec<&TaskId>> = BTreeMap::new();
+    for link in links {
+        if link.kind.known() == Some(&LinkKind::ParentOf) {
+            children.entry(&link.from).or_default().push(&link.to);
+        }
+    }
+    let mut out = BTreeMap::from([(root, 0)]);
+    let mut queue = VecDeque::from([(root, 0)]);
+    while let Some((at, depth)) = queue.pop_front() {
+        for child in children.get(at).into_iter().flatten() {
+            if !out.contains_key(child) {
+                out.insert(child, depth + 1);
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The tasks whose revisions say that a graph's `links` still stand: all it names, or a
+/// `closed` epic's own, which every link kept of it touches.
+fn vouching<'a>(root: &'a TaskId, links: &'a [LinkView], closed: bool) -> BTreeSet<&'a TaskId> {
+    if closed {
+        return own_tasks(root, links).into_keys().collect();
+    }
+    links
+        .iter()
+        .flat_map(|l| [&l.from, &l.to])
+        .chain([root])
+        .collect()
+}
+
+/// Whether every task that vouches for `read` is still at the revision it was read at.
+fn unchanged(read: &RootRead, revs: &BTreeMap<&TaskId, Revision>, closed: bool) -> bool {
+    vouching(&read.root, &read.links, closed)
+        .into_iter()
+        .all(|id| read.revs.get(id).is_some_and(|at| revs.get(id) == Some(at)))
+}
+
+/// The edges known, as maps.
+#[derive(Debug, Default)]
+struct Edges<'a> {
+    /// What each task blocks.
+    blocks: BTreeMap<&'a TaskId, BTreeSet<&'a TaskId>>,
+    /// What blocks each task.
+    blockers: BTreeMap<&'a TaskId, BTreeSet<&'a TaskId>>,
+    /// Each task's parent.
+    parent: BTreeMap<&'a TaskId, &'a TaskId>,
+}
+
+impl<'a> Edges<'a> {
+    /// The edges of the graphs read and of the poll's details, among tasks listed. With
+    /// no graph read there are none: the details alone hold a few of them, and a chain or
+    /// a count worked out from those would be wrong.
+    fn of(snapshot: &'a Snapshot, tasks: &BTreeMap<&'a TaskId, &'a TaskView>) -> Self {
+        let mut out = Self::default();
+        let Some(Answer::Answered(read)) = &snapshot.graph else {
+            return out;
+        };
+        let links = read
+            .roots
+            .iter()
+            .flat_map(|r| &r.links)
+            .chain(snapshot.details.iter().flat_map(|d| &d.links));
+        for link in links {
+            let (Some((from, _)), Some((to, _))) = (
+                tasks.get_key_value(&link.from),
+                tasks.get_key_value(&link.to),
+            ) else {
+                continue;
+            };
+            match link.kind.known() {
+                Some(LinkKind::Blocks) => {
+                    out.blocks.entry(from).or_default().insert(to);
+                    out.blockers.entry(to).or_default().insert(from);
+                }
+                Some(LinkKind::ParentOf) => {
+                    out.parent.insert(to, from);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The nearest epic above `id`.
+    fn epic(
+        &self,
+        id: &'a TaskId,
+        tasks: &BTreeMap<&'a TaskId, &'a TaskView>,
+    ) -> Option<&'a TaskId> {
+        let mut at = id;
+        for _ in 0..32 {
+            at = self.parent.get(at)?;
+            if tasks.get(at).is_some_and(|t| is_epic(t)) {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
+/// A task drawn.
+#[derive(Debug, Clone)]
+pub struct Node<'a> {
+    /// The task.
+    pub task: &'a TaskView,
+    /// Its display status.
+    pub display: Display,
+    /// How many open tasks it blocks, directly or through others: what closing it could
+    /// free.
+    pub unblocks: usize,
+    /// Its column, 0 the leftmost.
+    pub layer: usize,
+    /// The tasks that block it, closed ones too, but for a waiting task: what it waits for,
+    /// since the graphs read may leave out its closed ones.
+    pub blockers: Vec<&'a TaskId>,
+    /// Those of its blockers that the columns had no room to draw an edge from
+    /// ([`Frontier::fit`]).
+    pub undrawn: Vec<&'a TaskId>,
+}
+
+/// One band: an epic's tasks, or a project's that have no epic.
+#[derive(Debug, Clone)]
+pub struct Band<'a> {
+    /// The epic, if it has one.
+    pub epic: Option<&'a TaskView>,
+    /// The project.
+    pub project: ProjectKey,
+    /// The tasks drawn, by layer then id.
+    pub tasks: Vec<&'a TaskId>,
+    /// The epic's tasks closed, and all of them; none when its own graph wasn't read
+    /// whole, since no other names all its tasks.
+    pub closed: Option<(usize, usize)>,
+    /// Its open tasks waiting on another task and not drawn.
+    pub waiting: usize,
+    /// Its deferred tasks not drawn.
+    pub deferred: usize,
+    /// Its blocked tasks not drawn.
+    pub blocked: usize,
+    /// Its closed tasks within the hops that the columns had no room for.
+    pub closed_cut: usize,
+}
+
+impl Band<'_> {
+    /// Its open tasks not drawn.
+    pub const fn folded(&self) -> usize {
+        self.waiting + self.deferred + self.blocked
+    }
+
+    /// Counts its task `id`, which isn't drawn, by its status.
+    fn fold(
+        &mut self,
+        id: &TaskId,
+        display: Option<Display>,
+        closed: &mut BTreeMap<ProjectKey, usize>,
+    ) {
+        match display {
+            Some(Display::Closed) => *closed.entry(id.project.clone()).or_default() += 1,
+            Some(Display::Deferred) => self.deferred += 1,
+            Some(Display::Blocked) => self.blocked += 1,
+            _ => self.waiting += 1,
+        }
+    }
+}
+
+/// The graph worked out: what to draw, and what it says.
+#[derive(Debug, Clone)]
+pub struct Frontier<'a> {
+    /// The tasks drawn.
+    pub nodes: BTreeMap<&'a TaskId, Node<'a>>,
+    /// The `blocks` edges among them.
+    pub edges: Vec<(&'a TaskId, &'a TaskId)>,
+    /// The bands with a task drawn, in project and epic order.
+    pub bands: Vec<Band<'a>>,
+    /// The bands with open work folded and none drawn.
+    pub elsewhere: Vec<Band<'a>>,
+    /// The longest chain of open tasks, the first blocker first; empty when nothing open
+    /// blocks anything open.
+    pub critical: Vec<&'a TaskId>,
+    /// The open tasks that block the most open work, the most first.
+    pub leverage: Vec<(&'a TaskView, Display, usize)>,
+    /// The tasks there are, but for the epics that are only bands: what is drawn, folded
+    /// and closed add up to it.
+    pub total: usize,
+    /// The closed tasks not drawn, per project.
+    pub closed_folded: BTreeMap<ProjectKey, usize>,
+    /// Every task but the epics: its display status, and whether it is drawn, for the
+    /// minimap.
+    pub all: Vec<(&'a TaskId, Display, bool)>,
+    /// An open task's graph was cut short, so a count of what a task holds up may be low. A
+    /// closed epic's holds nothing up: its own band says that it isn't counted.
+    pub truncated: bool,
+    /// Whether the graphs were read: without them there is no edge, epic or count here.
+    pub known: bool,
+    /// How many open tasks' links were not read ([`GraphRead::not_read`]).
+    pub unread: usize,
+    /// Whether every epic's graph was read, so that a task with no epic here has none.
+    pub epics_known: bool,
+    /// Every task's display status.
+    pub display: BTreeMap<&'a TaskId, Display>,
+}
+
+impl Frontier<'_> {
+    /// Whether some links are missing, so that a count is a least and a longer chain may
+    /// exist.
+    pub const fn partial(&self) -> bool {
+        self.truncated || self.unread > 0
+    }
+
+    /// This in at most `columns` columns. The closed columns furthest from the open work
+    /// go first, but for the last of them; then the open work furthest off, except that a
+    /// task of the frontier past the last column is drawn in it. What goes is counted with
+    /// what was folded already, by its status.
+    #[must_use]
+    pub fn fit(mut self, columns: usize) -> Self {
+        let columns = columns.max(1);
+        let needed = self.nodes.values().map(|n| n.layer + 1).max().unwrap_or(1);
+        let open = self
+            .nodes
+            .values()
+            .filter(|n| n.display != Display::Closed)
+            .map(|n| n.layer)
+            .min()
+            .unwrap_or(0);
+        let nearest = if columns == 1 {
+            open
+        } else {
+            open.saturating_sub(1)
+        };
+        let first = needed.saturating_sub(columns).min(nearest);
+        self.nodes.retain(|_, n| {
+            let kept = n.layer >= first && (n.layer < first + columns || on_frontier(n.display));
+            n.layer = n.layer.saturating_sub(first).min(columns - 1);
+            kept
+        });
+        let nodes = &mut self.nodes;
+        self.edges.retain(|(from, to)| {
+            let before = nodes.get(from).map(|n| n.layer);
+            let Some(after) = nodes.get_mut(to) else {
+                return false;
+            };
+            let drawn = before.is_some_and(|b| b < after.layer);
+            if !drawn {
+                after.undrawn.push(from);
+            }
+            drawn
+        });
+        for band in &mut self.bands {
+            let (kept, gone) = std::mem::take(&mut band.tasks)
+                .into_iter()
+                .partition(|id| self.nodes.contains_key(id));
+            band.tasks = kept;
+            let gone: Vec<&TaskId> = gone;
+            for id in gone {
+                let display = self.display.get(id).copied();
+                if display == Some(Display::Closed) {
+                    band.closed_cut += 1;
+                }
+                band.fold(id, display, &mut self.closed_folded);
+            }
+        }
+        for (id, _, drawn) in &mut self.all {
+            *drawn = self.nodes.contains_key(id);
+        }
+        let (bands, rest): (Vec<_>, Vec<_>) =
+            self.bands.into_iter().partition(|b| !b.tasks.is_empty());
+        self.bands = bands;
+        self.elsewhere
+            .extend(rest.into_iter().filter(|b| b.folded() > 0));
+        self
+    }
+}
+
+/// How many open tasks each open task blocks, directly or through other tasks, for those
+/// that block any.
+fn downstream<'a>(edges: &Edges<'a>, open: &BTreeSet<&'a TaskId>) -> BTreeMap<&'a TaskId, usize> {
+    // By index, since the view works this out for every task each time it draws.
+    let ids: Vec<&TaskId> = open.iter().copied().collect();
+    let index: BTreeMap<&TaskId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let among = |side: &BTreeMap<&TaskId, BTreeSet<&TaskId>>| -> Vec<Vec<usize>> {
+        ids.iter()
+            .map(|id| {
+                let ends = side.get(id).into_iter().flatten();
+                ends.filter_map(|t| index.get(t).copied()).collect()
+            })
+            .collect()
+    };
+    let (next, before) = (among(&edges.blocks), among(&edges.blockers));
+    let mut seen_by = vec![usize::MAX; ids.len()];
+    let mut walk = |from: usize| {
+        let mut n = 0;
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            for &to in &next[at] {
+                if to != from && seen_by[to] != from {
+                    seen_by[to] = from;
+                    n += 1;
+                    stack.push(to);
+                }
+            }
+        }
+        n
+    };
+    let mut counts: Vec<Option<usize>> = vec![None; ids.len()];
+    // The last of each chain first: a task that blocks one other holds up what that one
+    // does and itself, so only a fork is walked.
+    let mut left: Vec<usize> = next.iter().map(Vec::len).collect();
+    let mut queue: Vec<usize> = (0..ids.len()).filter(|i| left[*i] == 0).collect();
+    while let Some(at) = queue.pop() {
+        counts[at] = Some(match next[at][..] {
+            [] => 0,
+            [one] => counts[one].map_or_else(|| walk(at), |n| n + 1),
+            _ => walk(at),
+        });
+        for &b in &before[at] {
+            left[b] -= 1;
+            if left[b] == 0 {
+                queue.push(b);
+            }
+        }
+    }
+    // What is left leads into a cycle, which the server refuses.
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| (*id, counts[i].unwrap_or_else(|| walk(i))))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+/// The tasks of `ids` with every blocker among them before them; any left in a cycle,
+/// which the server refuses, last.
+fn topological<'a>(ids: &BTreeSet<&'a TaskId>, edges: &Edges<'a>) -> Vec<&'a TaskId> {
+    let among = |id: &TaskId, side: &BTreeMap<&'a TaskId, BTreeSet<&'a TaskId>>| {
+        side.get(id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|t| ids.contains(t))
+            .collect::<Vec<_>>()
+    };
+    let mut left: BTreeMap<&TaskId, usize> = ids
+        .iter()
+        .map(|id| (*id, among(id, &edges.blockers).len()))
+        .collect();
+    let mut queue: VecDeque<&TaskId> = left
+        .iter()
+        .filter(|(_, n)| **n == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    while let Some(id) = queue.pop_front() {
+        out.push(id);
+        for next in among(id, &edges.blocks) {
+            if let Some(n) = left.get_mut(next) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    let done: BTreeSet<&TaskId> = out.iter().copied().collect();
+    out.extend(ids.iter().filter(|id| !done.contains(*id)));
+    out
+}
+
+/// The longest chain of `open` tasks along `blocks` edges.
+fn longest_chain<'a>(open: &BTreeSet<&'a TaskId>, edges: &Edges<'a>) -> Vec<&'a TaskId> {
+    // Each task's longest chain ending at it: its length, and the task before it.
+    let mut best: BTreeMap<&TaskId, (usize, Option<&TaskId>)> = BTreeMap::new();
+    for id in topological(open, edges) {
+        let before = edges
+            .blockers
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| best.get(b).map(|(n, _)| (*n, *b)))
+            // The longest; of equals, the lower id.
+            .max_by(|(n, a), (m, b)| n.cmp(m).then(b.cmp(a)));
+        let entry = before.map_or((1, None), |(n, b)| (n + 1, Some(b)));
+        best.insert(id, entry);
+    }
+    let end = best
+        .iter()
+        .filter(|(_, (n, _))| *n > 1)
+        .max_by(|(a, (n, _)), (b, (m, _))| n.cmp(m).then(b.cmp(a)))
+        .map(|(id, _)| *id);
+    let mut chain = Vec::new();
+    let mut at = end;
+    while let Some(id) = at {
+        if chain.contains(&id) {
+            break;
+        }
+        chain.push(id);
+        at = best.get(id).and_then(|(_, b)| *b);
+    }
+    chain.reverse();
+    chain
+}
+
+/// Each drawn task's column, 0 leftmost: past every drawn blocker's. Closed tasks take
+/// the first column, or the one just before what they block; open ones start after it
+/// when any closed task is drawn.
+fn layers<'a>(
+    ids: &BTreeSet<&'a TaskId>,
+    edges: &Edges<'a>,
+    closed: &BTreeSet<&'a TaskId>,
+) -> BTreeMap<&'a TaskId, usize> {
+    let order = topological(ids, edges);
+    let base = usize::from(ids.iter().any(|id| closed.contains(id)));
+    let mut layer: BTreeMap<&TaskId, usize> = BTreeMap::new();
+    for id in &order {
+        let mut at = if closed.contains(id) { 0 } else { base };
+        for b in edges.blockers.get(id).into_iter().flatten() {
+            if let Some(l) = layer.get(b) {
+                at = at.max(l + 1);
+            }
+        }
+        layer.insert(id, at);
+    }
+    for id in order.iter().rev().filter(|id| closed.contains(*id)) {
+        let next = edges
+            .blocks
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| layer.get(t))
+            .min()
+            .copied();
+        if let Some(next) = next
+            && let Some(l) = layer.get_mut(id)
+        {
+            *l = (*l).max(next.saturating_sub(1));
+        }
+    }
+    layer
+}
+
+/// Works out the graph of `m`'s tasks: the frontier and what is within `hops` of it.
+/// With `expand`, closed work within those hops is drawn however long ago it closed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk over the tasks, in the order the picture is built"
+)]
+pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
+    let snapshot: &'a Snapshot = m.snapshot;
+    let tasks: BTreeMap<&TaskId, &TaskView> = snapshot.tasks.iter().map(|t| (&t.id, t)).collect();
+    let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
+    let display: BTreeMap<&TaskId, Display> = tasks
+        .iter()
+        .map(|(id, t)| (*id, crate::model::display(t, &ready, m.now)))
+        .collect();
+    let edges = Edges::of(snapshot, &tasks);
+    let open: BTreeSet<&TaskId> = display
+        .iter()
+        .filter(|(_, d)| **d != Display::Closed)
+        .map(|(id, _)| *id)
+        .collect();
+    let folded_closed = |id: &TaskId| {
+        !expand
+            && tasks
+                .get(id)
+                .is_some_and(|t| m.now.duration_since(t.updated_at) > RECENTLY_CLOSED)
+    };
+    // An epic is a band, not a node, unless it is itself on the frontier.
+    let drawable = |id: &TaskId| {
+        let d = display.get(id).copied().unwrap_or(Display::Waiting);
+        if d == Display::Closed {
+            !folded_closed(id) && !tasks.get(id).is_some_and(|t| is_epic(t))
+        } else {
+            on_frontier(d) || !tasks.get(id).is_some_and(|t| is_epic(t))
+        }
+    };
+
+    let mut drawn: BTreeSet<&TaskId> = display
+        .iter()
+        .filter(|(_, d)| on_frontier(**d))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut ring: Vec<&TaskId> = drawn.iter().copied().collect();
+    for _ in 0..hops {
+        let mut next = Vec::new();
+        for id in ring {
+            let near = edges
+                .blocks
+                .get(id)
+                .into_iter()
+                .chain(edges.blockers.get(id))
+                .flatten();
+            for t in near {
+                if drawable(t) && drawn.insert(t) {
+                    next.push(*t);
+                }
+            }
+        }
+        ring = next;
+    }
+
+    let closed: BTreeSet<&TaskId> = drawn
+        .iter()
+        .copied()
+        .filter(|id| display.get(id) == Some(&Display::Closed))
+        .collect();
+    let layer = layers(&drawn, &edges, &closed);
+    let held_up = downstream(&edges, &open);
+    let nodes: BTreeMap<&TaskId, Node<'_>> = drawn
+        .iter()
+        .filter_map(|id| {
+            let task = tasks.get(id)?;
+            let d = *display.get(id)?;
+            let node = Node {
+                task,
+                display: d,
+                unblocks: held_up.get(id).copied().unwrap_or(0),
+                layer: layer.get(id).copied().unwrap_or(0),
+                blockers: edges
+                    .blockers
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|b| d != Display::Waiting || open.contains(b))
+                    .collect(),
+                undrawn: Vec::new(),
+            };
+            Some((*id, node))
+        })
+        .collect();
+    let drawn_edges = nodes
+        .keys()
+        .flat_map(|from| {
+            edges
+                .blocks
+                .get(*from)
+                .into_iter()
+                .flatten()
+                .filter(|to| nodes.contains_key(*to))
+                .map(|to| (*from, *to))
+        })
+        .collect();
+
+    let read = match &snapshot.graph {
+        Some(Answer::Answered(read)) => Some(read),
+        _ => None,
+    };
+    let roots_read = || read.into_iter().flat_map(|r| &r.roots);
+    // The epics whose tasks are all known.
+    let counted: BTreeSet<&TaskId> = roots_read()
+        .filter(|r| !r.truncated)
+        .map(|r| &r.root)
+        .collect();
+
+    // The bands, keyed so that they keep their order: by project, epics first by number.
+    let mut bands: BTreeMap<(ProjectKey, bool, Option<&TaskId>), Band<'_>> = BTreeMap::new();
+    let mut closed_folded: BTreeMap<ProjectKey, usize> = BTreeMap::new();
+    let mut all = Vec::new();
+    for (id, task) in &tasks {
+        let is_drawn = nodes.contains_key(id);
+        if is_epic(task) && !is_drawn {
+            continue;
+        }
+        let d = display.get(id).copied().unwrap_or(Display::Waiting);
+        all.push((*id, d, is_drawn));
+        let epic = if is_epic(task) {
+            Some(*id)
+        } else {
+            edges.epic(id, &tasks)
+        };
+        let project = epic.map_or(&id.project, |e| &e.project).clone();
+        let band = bands
+            .entry((project.clone(), epic.is_none(), epic))
+            .or_insert_with(|| Band {
+                epic: epic.and_then(|e| tasks.get(e).copied()),
+                project,
+                tasks: Vec::new(),
+                closed: None,
+                waiting: 0,
+                deferred: 0,
+                blocked: 0,
+                closed_cut: 0,
+            });
+        if !is_epic(task) && epic.is_some_and(|e| counted.contains(e)) {
+            let (done, of) = band.closed.get_or_insert((0, 0));
+            *done += usize::from(d == Display::Closed);
+            *of += 1;
+        }
+        if is_drawn {
+            band.tasks.push(id);
+        } else {
+            band.fold(id, Some(d), &mut closed_folded);
+        }
+    }
+    for band in bands.values_mut() {
+        band.tasks
+            .sort_by_key(|id| (nodes.get(id).map_or(0, |n| n.layer), *id));
+    }
+    let (bands, rest): (Vec<_>, Vec<_>) = bands.into_values().partition(|b| !b.tasks.is_empty());
+    let elsewhere = rest.into_iter().filter(|b| b.folded() > 0).collect();
+
+    let mut leverage: Vec<(&TaskView, Display, usize)> = held_up
+        .iter()
+        .filter_map(|(id, n)| Some((*tasks.get(id)?, *display.get(id)?, *n)))
+        .collect();
+    leverage.sort_by(|(a, _, n), (b, _, m)| m.cmp(n).then(a.id.cmp(&b.id)));
+    Frontier {
+        critical: longest_chain(&open, &edges),
+        nodes,
+        edges: drawn_edges,
+        bands,
+        elsewhere,
+        leverage,
+        total: all.len(),
+        closed_folded,
+        all,
+        truncated: roots_read().any(|r| r.truncated && open.contains(&r.root)),
+        known: read.is_some(),
+        unread: read.map_or(0, |r| unread_now(snapshot, r)),
+        epics_known: tasks
+            .iter()
+            .filter(|(_, t)| is_epic(t))
+            .all(|(id, _)| counted.contains(id)),
+        display,
+    }
+}
+
+/// How many open tasks' links `read` lacks: those of [`roots`] with no graph in it, and
+/// those shown as waiting when nothing in it says what for. Such a task is ready but past
+/// the end of the server's list, or waits on one whose graph wasn't read; from here the two
+/// look the same, and a chain through either may be missing.
+fn unread(tasks: &[TaskView], ready: &[TaskId], now: Timestamp, read: &[RootRead]) -> usize {
+    let held: BTreeSet<&TaskId> = read.iter().map(|r| &r.root).collect();
+    let closed: BTreeSet<&TaskId> = tasks
+        .iter()
+        .filter(|t| is_closed(t))
+        .map(|t| &t.id)
+        .collect();
+    let deferred: BTreeSet<&TaskId> = tasks
+        .iter()
+        .filter(|t| t.defer_until.is_some_and(|until| until > now))
+        .map(|t| &t.id)
+        .collect();
+    // The tasks an open blocker, or a parent's deferral, keeps from being ready.
+    let kept_back: BTreeSet<&TaskId> = read
+        .iter()
+        .flat_map(|r| &r.links)
+        .filter(|l| match l.kind.known() {
+            Some(LinkKind::Blocks) => !closed.contains(&l.from),
+            Some(LinkKind::ParentOf) => deferred.contains(&l.from),
+            _ => false,
+        })
+        .map(|l| &l.to)
+        .collect();
+    let starts = roots(tasks, ready, now);
+    let unread = starts
+        .iter()
+        .filter(|t| !is_closed(t) && !held.contains(&t.id))
+        .count();
+    let starts: BTreeSet<&TaskId> = starts.iter().map(|t| &t.id).collect();
+    let unexplained = tasks
+        .iter()
+        .map(|t| &t.id)
+        .filter(|id| !closed.contains(id) && !starts.contains(id) && !kept_back.contains(id))
+        .count();
+    unread + unexplained
+}
+
+/// [`unread`] as the reader counted it, or by the tasks now when it read those (a snapshot
+/// file may hold fewer than it needs). A poll newer than the read has already asked for
+/// the next.
+fn unread_now(snapshot: &Snapshot, read: &GraphRead) -> usize {
+    if snapshot.answered_at.is_some_and(|polled| polled > read.at) {
+        return read.not_read;
+    }
+    let (tasks, ready) = (&snapshot.tasks, &snapshot.ready);
+    unread(tasks, ready, snapshot.taken_at, &read.roots).max(read.not_read)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use jiff::Timestamp;
+    use jiff::tz::TimeZone;
+    use muster::client::ClientError;
+    use muster_api::{Graph, Problem, TaskView};
+    use muster_core::{ExitCode, TaskId};
+    use serde_json::json;
+
+    use super::{Edges, GraphRead, downstream, frontier, or_kept, read_with};
+    use crate::model::Model;
+    use crate::snapshot::{Answer, Snapshot};
+
+    const NOW: &str = "2026-12-08T17:42:08Z";
+
+    fn id(s: &str) -> TaskId {
+        s.parse().expect("an id")
+    }
+
+    fn task(tid: &str, status: &str, kind: &str) -> TaskView {
+        serde_json::from_value(json!({
+            "schema": "muster.task/1", "id": tid, "title": tid, "body": "", "kind": kind,
+            "priority": 2, "status": status, "labels": [], "acceptance": [], "files": [],
+            "claim_epoch": 0, "rev": 1, "created_at": NOW, "updated_at": NOW,
+        }))
+        .expect("a task")
+    }
+
+    fn graph(root: &str, links: &[(&str, &str, &str)]) -> Graph {
+        let links: Vec<_> = links
+            .iter()
+            .map(|(kind, from, to)| json!({"kind": kind, "from": from, "to": to}))
+            .collect();
+        serde_json::from_value(json!({"root": root, "tasks": [], "links": links})).expect("a graph")
+    }
+
+    const LINKS: &[(&str, &str, &str)] = &[
+        ("blocks", "mus-1", "mus-2"),
+        ("blocks", "mus-2", "mus-3"),
+        ("blocks", "mus-3", "mus-4"),
+        ("blocks", "mus-4", "mus-5"),
+        ("parent_of", "mus-9", "mus-1"),
+        ("parent_of", "mus-9", "mus-5"),
+    ];
+
+    /// An epic with a ready task and a chain of four waiting behind it.
+    fn tasks() -> Vec<TaskView> {
+        let mut out: Vec<TaskView> = (1..=5)
+            .map(|n| task(&format!("mus-{n}"), "open", "task"))
+            .collect();
+        out.push(task("mus-9", "open", "epic"));
+        out
+    }
+
+    fn read(tasks: &[TaskView], previous: Option<&GraphRead>) -> (GraphRead, Vec<TaskId>) {
+        let now: Timestamp = NOW.parse().expect("a time");
+        let mut asked = Vec::new();
+        let read = read_with(
+            |root, _| {
+                asked.push(root.clone());
+                Ok(graph(&root.to_string(), LINKS))
+            },
+            tasks,
+            &[id("mus-1")],
+            now,
+            previous,
+        )
+        .expect("read");
+        (read, asked)
+    }
+
+    #[test]
+    fn the_frontier_is_drawn_two_hops_deep_and_the_rest_counted() {
+        let mut s = Snapshot::empty(NOW.parse().expect("a time"));
+        s.tasks = tasks();
+        s.ready = vec![id("mus-1")];
+        s.graph = Some(Answer::Answered(read(&s.tasks, None).0));
+        let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let f = frontier(&m, 2, false);
+        let drawn: Vec<String> = f.nodes.keys().map(ToString::to_string).collect();
+        assert_eq!(drawn, ["mus-1", "mus-2", "mus-3"]);
+        let layers: Vec<usize> = f.nodes.values().map(|n| n.layer).collect();
+        assert_eq!(layers, [0, 1, 2]);
+        assert_eq!(f.total, 5);
+        assert_eq!(f.nodes[&id("mus-1")].unblocks, 4);
+        let critical: Vec<String> = f.critical.iter().map(ToString::to_string).collect();
+        assert_eq!(critical, ["mus-1", "mus-2", "mus-3", "mus-4", "mus-5"]);
+        // mus-1 is under the epic; the others drawn have none, and mus-5 is folded.
+        let epic = f.bands.iter().find(|b| b.epic.is_some()).expect("the epic");
+        assert_eq!((epic.closed, epic.waiting), (Some((0, 2)), 1));
+        // One hop fewer folds one more.
+        assert_eq!(frontier(&m, 1, false).nodes.len(), 2);
+    }
+
+    #[test]
+    fn a_graph_is_read_again_only_when_one_of_its_tasks_changed() {
+        let mut all = tasks();
+        let (first, asked) = read(&all, None);
+        // The open epic first, then the ready task.
+        assert_eq!(asked, [id("mus-9"), id("mus-1")]);
+        let (second, asked) = read(&all, Some(&first));
+        assert_eq!(asked, []);
+        assert_eq!(second.roots, first.roots);
+        // A link moves its ends' revisions.
+        let mut moved = serde_json::to_value(&all[3]).expect("JSON");
+        moved["rev"] = json!(2);
+        all[3] = serde_json::from_value(moved).expect("a task");
+        let (_, asked) = read(&all, Some(&second));
+        assert_eq!(asked, [id("mus-9"), id("mus-1")]);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_graphs_read_before_and_says_so() {
+        let (first, _) = read(&tasks(), None);
+        let failed = || Answer::Failed("no answer".to_owned());
+        let Answer::Answered(kept) = or_kept(failed(), Some(&first)) else {
+            panic!("the graphs read before stay");
+        };
+        assert_eq!(kept.roots, first.roots);
+        assert_eq!(kept.failure.as_deref(), Some("no answer"));
+        assert_eq!(or_kept(failed(), None), failed());
+    }
+
+    #[test]
+    fn a_busy_server_keeps_what_was_read_and_is_asked_no_more() {
+        let all = tasks();
+        let (first, _) = read(&all, None);
+        let now: Timestamp = NOW.parse().expect("a time");
+        let busy = || ClientError::Server(Problem::new(ExitCode::Busy, "busy").expect("a problem"));
+        let mut asked = 0;
+        // Nothing held: the busy answer is the error.
+        assert!(read_with(|_, _| Err(busy()), &all, &[id("mus-1")], now, None).is_err());
+        // The epic's graph held, the ready task's not: one asked, the other counted.
+        let mut half = first.clone();
+        half.roots.truncate(1);
+        half.roots[0].revs.clear();
+        let kept = read_with(
+            |_, _| {
+                asked += 1;
+                Err(busy())
+            },
+            &all,
+            &[id("mus-1")],
+            now,
+            Some(&half),
+        )
+        .expect("what was held");
+        assert_eq!((asked, kept.roots.len(), kept.not_read), (1, 1, 1));
+        assert_eq!(kept.failure.as_deref(), Some("busy"));
+        let roots: BTreeSet<_> = kept.roots.iter().map(|r| r.root.clone()).collect();
+        assert_eq!(roots, BTreeSet::from([id("mus-9")]));
+    }
+
+    /// Every count on small boards, cycles among them, against a walk of each task.
+    #[test]
+    fn what_each_task_holds_up_is_what_a_walk_from_it_finds() {
+        let ids: Vec<TaskId> = (0..12).map(|n| id(&format!("mus-{}", n + 1))).collect();
+        let mut state = 0x5eed_u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % n
+        };
+        for case in 0..2000 {
+            let open: BTreeSet<&TaskId> = ids.iter().filter(|_| below(5) > 0).collect();
+            let mut edges = Edges::default();
+            for (i, from) in ids.iter().enumerate() {
+                for (k, to) in ids.iter().enumerate() {
+                    // Mostly forwards; one board in four has links back too.
+                    let back = case % 4 == 0 && below(12) == 0;
+                    if i != k && (k > i || back) && below(5) == 0 {
+                        edges.blocks.entry(from).or_default().insert(to);
+                        edges.blockers.entry(to).or_default().insert(from);
+                    }
+                }
+            }
+            let mut walked = BTreeMap::new();
+            for from in &open {
+                let mut seen = BTreeSet::new();
+                let mut left = vec![*from];
+                while let Some(at) = left.pop() {
+                    let next = edges.blocks.get(at).into_iter().flatten();
+                    left.extend(next.filter(|t| open.contains(*t) && seen.insert(**t)));
+                }
+                seen.remove(from);
+                if !seen.is_empty() {
+                    walked.insert(*from, seen.len());
+                }
+            }
+            assert_eq!(downstream(&edges, &open), walked, "board {case}");
+        }
+    }
+}

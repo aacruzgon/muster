@@ -244,7 +244,7 @@ other and the orchestrator.
   guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
   after workspaces so `agy`'s working directory stays `cwd`, and never touching
   `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
-  folders and allowing, through rules added to your own permissions, reads (`read_file(...)`)
+  folders only and allowing, through rules added to your own permissions, reads (`read_file(...)`)
   of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
   `<repo>/.git` (without them an `agy` worker in `--mode auto` stopped at "Allow access to this
   file? Read: <worktree>/.git"), and writes (`write_file(...)`) to exactly what `git commit`
@@ -265,7 +265,16 @@ other and the orchestrator.
     and share folder, never its run dir, and denies `write_file` on its run dir (`meta.json`'s
     launch, `first-launch.json`, `status.json`, `inbox.jsonl`, `muster.json`), on its hooks
     folder's `.agents/` and `.agent/` (its `outbox.jsonl` stays writable) and on its worktree's
-    `.agents/` and `.agent/`. A file-tool write anywhere else outside the workspace asks first.
+    `.agents/` and `.agent/`. Turning Non-Workspace Access off doesn't make every other write
+    outside the workspace ask, and workers run in `--mode auto`. Measured on agy 1.6.1
+    (headless, one run per case, throwaway folders): **outside the workspace, auto mode creates
+    new files and edits files in other git repositories without asking**, one with uncommitted
+    changes too, so your other checkouts and other workers' worktrees are reachable. In a folder
+    outside any repository it also created a new file and appended to one without asking, but
+    refused to edit or overwrite a file there. It refused a new file, an append and an edit under
+    a hidden folder, in a repository or not, and an edit of another repository's `.git/config`.
+    Deny rules still apply. So trusting only the worker's folders doesn't confine its file tools.
+    (`--mode accept-edits` refused a new file outside, and an edit in another repository.)
     `spawn` and `resume` rebuild the hooks folder's `.agents/` and `.agent/` from scratch. On Linux
     the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
     worker whose worktree's `.agents/` or `.agent/` changed since the spawn
@@ -273,6 +282,46 @@ other and the orchestrator.
     `--agy-arg=--sandbox` changes none of this: the deny rules held with it in a live check of agy
     1.5.30, and in `--mode auto` commands are sandboxed without it. A Codex worker's sandbox can't
     write its run dir or its worktree's `.codex/`.
+  - **What an `agy` worker inherits of your agy settings (#349):** its settings file is built
+    from your `~/.gemini/antigravity-cli/settings.json`, which is left untouched (your own agy
+    sessions keep all of it). It trusts only the worker's own folders (worktree, hooks folder,
+    share folder), never your `trustedWorkspaces` (on the Mac they held your home), and reads
+    your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
+    can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). Of your
+    allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
+    all your deny rules: an allowlist of one kind, so a kind agy adds later is dropped too. It
+    inherits **no `command(...)` rule**, whatever its shape: a matched
+    command runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches
+    any command whose first words are X, with any arguments after them (`command(cp)` allowed
+    `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
+    only command rules a worker has are its own `command(muster <subcommand>)` list. It inherits
+    **no `write_file(...)` rule** either: one also opens the terminal sandbox (a sandboxed `rm`
+    in that folder worked with the rule and failed without it, agy 1.6.1). The only
+    `write_file` allow rules it gets are the ones above, for its git files and share folder. A
+    rule that doesn't parse as `kind(target)` of `read_file` (`Read_file(x)`, `read_file (x)`) is
+    dropped, and so is a rule of any other kind. It inherits **none of `read_url`, `execute_url`
+    or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
+    `read_url` domain joins the sandbox's network allowlist, so a sandboxed `curl` could send data
+    there; `execute_url` lets the browser subagent open pages on the domain, and the docs don't say
+    what it may do on them; `mcp` allows a server's tools, whatever they do.
+    The same file is written at spawn, `resume` and `revive`, whatever `agy_models` says, and
+    no `--agy-arg` swaps it or widens its trust: a `--settings` is refused (agy reads the last
+    one, so it would put your own file, command rules and all, in the worker's place), and so is
+    an `--add-dir` naming your home or a folder that holds it (`/`, `/Users`, in any capitals, or
+    through `/System/Volumes/Data`), which would trust it as a workspace, and a relative
+    `--add-dir`, which agy reads against the worker's folder. A folder below your home, a
+    second repository, is accepted, with or without `agy_models`.
+    `--agy-arg=--dangerously-skip-permissions` is the exception to all of this: it is still
+    accepted, and by agy's help it approves every tool request (not run here). Only the
+    orchestrator passes it.
+  - **Rules aren't the only way out in `--mode auto`:** with no rule matching, agy's own
+    auto-run reviewer decides whether a command the worker runs with `BypassSandbox` may run
+    outside the sandbox. In a live check (agy 1.5.30, 2026-12-13) it refused `muster run --
+    touch <outside>` but ran `cp /etc/hosts <outside>` three times out of three, with no allow
+    rule at all. `--mode accept-edits` refuses (headless) or prompts for every such command
+    without a rule, `gh` and `git push` among them (the sandbox has no network); workers stay in
+    `--mode auto` by the user's decision. agy 1.6.1, which the Mac has now, still ran that `cp`
+    with no rule (1 of 1), and `accept-edits` refused it.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.
@@ -384,8 +433,9 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   (it is off by default, and can't start on the PC, which lacks `socat`) a plain `muster show ...`
   command runs outside it: the CLI never uses a proxy, and the sandbox lets only its proxy out. An
   `agy` worker's settings allow `command(muster <subcommand>)` for the same subcommands (agy's
-  rules are word prefixes: `command(muster *)` matches nothing) and its prompt has it run `muster`
-  with `BypassSandbox`, since agy's terminal sandbox has no network and hides `~/.config`. A Codex
+  rules are word prefixes: `command(muster *)` matches nothing), and no command rule of yours
+  (#349), and its prompt has it run `muster` with `BypassSandbox`, since agy's terminal
+  sandbox has no network and hides `~/.config`. A Codex
   worker in its own worktree gets its claim from `.codex/config.toml` (above), and the network is
   on. A pipe or heredoc into `muster` isn't a plain `muster` command (Claude keeps it sandboxed,
   agy's headless review refused one on the PC), so Claude and agy workers are told to give text as
