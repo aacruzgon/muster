@@ -374,15 +374,34 @@ def agy_arg_refusal(aargs):
     return None
 
 
+def holds_home(path):
+    """Whether the folder `path` is the user's home or holds it. Folders are compared as files,
+    not as spellings: the Mac's disk ignores case (`/USERS/ME`), and shows the home a second time
+    under /System/Volumes/Data, a firmlink realpath doesn't resolve."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    path = os.path.realpath(path)
+    for folder in (home, "/System/Volumes/Data" + home):
+        while True:
+            try:
+                if folder == path or os.path.samefile(folder, path):
+                    return True
+            except OSError:
+                pass
+            if folder == os.path.dirname(folder):
+                break
+            folder = os.path.dirname(folder)
+    return False
+
+
 def agy_arg_widening(aargs):
     """Why an --agy-arg may not be passed, whether or not agy_models is set (#349): what widens
     the worker beyond what write_agy_settings gives it, else None. `--settings` (agy reads the
     last one) would swap the worker's file for the user's own, with their broad allow rules,
     their trustedWorkspaces and none of the deny rules; an `--add-dir` naming the user's home, or
     a folder holding it (`/`, `/Users`), trusts it as a workspace, which those rules never
-    inherit. A folder below the home, such as a second repository, is the orchestrator's call."""
+    inherit; so is a relative one, which agy reads against the worker's folder, not this one. A
+    folder below the home, such as a second repository, is the orchestrator's call."""
     args, i = list(aargs or []), 0
-    home = os.path.realpath(os.path.expanduser("~"))
     while i < len(args):
         x = args[i]
         i += 1
@@ -397,8 +416,11 @@ def agy_arg_widening(aargs):
             dirs.append(args[i])  # --add-dir takes several values
             i += 1
         for d in dirs:
-            p = os.path.realpath(os.path.expanduser(d))
-            if home == p or home.startswith(p.rstrip(os.sep) + os.sep):
+            p = os.path.expanduser(d)
+            if not os.path.isabs(p):
+                return "%s %s (agy reads a relative path against the worker's folder, so it " \
+                       "could name the user's home: give an absolute path)" % (x, d)
+            if holds_home(p):
                 return "%s %s (it trusts the user's home, which a worker doesn't inherit)" % (x, d)
     return None
 

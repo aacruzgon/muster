@@ -505,6 +505,26 @@ class UsersBroadRulesTest(Base):
         self.assertIsNone(self.ra.agy_arg_widening(["--add-dir", os.path.join(home, "repo")]))
         self.assertIsNone(self.ra.agy_arg_widening(["--mode", "plan", "--sandbox"]))
 
+    def test_agy_arg_cannot_trust_the_home_under_another_spelling(self):
+        home = os.path.realpath(os.path.expanduser("~"))
+        spellings = []
+        if os.path.exists(home.upper()):  # a disk that ignores case, as the Mac's
+            spellings += [home.upper(), os.path.dirname(home).upper()]
+        data = "/System/Volumes/Data"
+        if os.path.exists(data + home):  # the Mac's firmlink
+            spellings += [data + home, data + os.path.dirname(home), data]
+        if not spellings:
+            self.skipTest("this disk has one spelling per folder")
+        for d in spellings:
+            self.assertIn("home", self.refused("--add-dir", d), d)
+        self.assertIsNone(self.ra.agy_arg_widening(["--add-dir", os.path.join(home, "REPO")]))
+
+    def test_agy_arg_add_dir_must_be_absolute(self):
+        # agy would read it against the worker's folder, where `../..` can be the home.
+        for d in ("..", "../..", ".", "repo", ""):
+            self.assertIn("absolute", self.refused("--add-dir=" + d), d)
+        self.assertIn("absolute", self.refused("--add-dir", "../.."))
+
     def test_resume_and_revive_write_the_filtered_settings_again(self):
         self.allow(self.USERS + self.KEPT)
         self.listed()
