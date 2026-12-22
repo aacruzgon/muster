@@ -28,6 +28,7 @@ use muster_store::{
     Missing, NewTask, Password, ReadyQuery, RequestHash, Store, StoreError, StoredResponse,
     SurrealStore, TaskFilter, WriteContext, Written,
 };
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
 
@@ -555,12 +556,16 @@ fn audit_one_expire_all_of_large_held_tasks_is_a_change_set_the_feed_can_read() 
 const SMALL: &str = "CREATE event SET actor = 'admin', machine = 'musterd', \
     verb = 'expired', at = time::now();";
 
+/// A deadline no read here comes near, even on a loaded machine.
+const PATIENT: core::time::Duration = core::time::Duration::from_secs(60);
+
 /// A store on `server` whose replies have the SDK's own limit, to read the whole feed in one
-/// call as the reference a reader with [`CAP`] must match.
+/// call as the reference a reader with [`CAP`] must match. Its deadline is [`PATIENT`]: a read
+/// cut short at half of it would leave the reference short.
 async fn reference(server: &ScratchServer) -> SurrealStore {
-    SurrealStore::open(as_user(server, server.musterd().unwrap()))
-        .await
-        .unwrap()
+    let mut options = as_user(server, server.musterd().unwrap());
+    options.transaction_timeout = PATIENT;
+    SurrealStore::open(options).await.unwrap()
 }
 
 /// A reader at the head of the feed, its pages grown on small commits, meets a burst of
@@ -783,6 +788,427 @@ fn commits_as_large_as_an_import_are_read_one_a_page() {
             let events: Vec<usize> = sets.iter().map(|set| set.entries.len()).collect();
             assert_eq!(events, [2500, 2500, 2500]);
         }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Re-audit of PR #462, round 3 (muster-267): variants of the burst.
+// ---------------------------------------------------------------------------------------------
+
+/// A store on `server` like [`env`]'s, with a call deadline of `timeout`.
+async fn store_with_timeout(server: &ScratchServer, timeout: core::time::Duration) -> SurrealStore {
+    let mut options = as_user(server, server.musterd().unwrap());
+    options.max_reply = CAP;
+    options.transaction_timeout = timeout;
+    // Opening runs the clock guard's read within the deadline too: try a few times.
+    let mut last = None;
+    for _ in 0..20 {
+        match SurrealStore::open(options.clone()).await {
+            Ok(store) => return store,
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!("no store with a deadline of {timeout:?}: {last:?}")
+}
+
+/// A short call deadline for a catch-up over the feed, sized by this machine as it is now:
+/// `reads` times the fastest of three reads of the whole feed, and at least `least`. A fixed one
+/// is too short on a loaded machine, where not even a store or a page of one change set fits
+/// within it. A catch-up below reads its feed a few change sets a page, several times slower
+/// than a whole read and more than `reads` times, so its reads are cut short all the same.
+async fn short_deadline(
+    server: &ScratchServer,
+    reads: u32,
+    least: core::time::Duration,
+) -> core::time::Duration {
+    let mut fastest = PATIENT;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let _ = whole_feed(server).await;
+        fastest = fastest.min(started.elapsed());
+    }
+    let deadline = (fastest * reads).max(least);
+    eprintln!("the whole feed read in {fastest:?}: a deadline of {deadline:?}");
+    deadline
+}
+
+/// The calls that returned what they had read before the feed's end.
+fn cut_short(log: &[Call]) -> usize {
+    log.iter()
+        .filter(|call| {
+            matches!(
+                call,
+                Call::Read {
+                    cut_short: true,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// The whole feed, read on a store with the SDK's own limit, a thousand commits a call.
+async fn whole_feed(server: &ScratchServer) -> Vec<muster_store::ChangeSet> {
+    let store = reference(server).await;
+    let thousand = NonZeroU32::new(1000).unwrap();
+    let mut since = Versionstamp::ZERO;
+    let mut all = Vec::new();
+    loop {
+        let sets = store.changes_since(since, thousand).await.unwrap();
+        let n = sets.len();
+        if let Some(last) = sets.last() {
+            since = last.versionstamp.next().unwrap();
+        }
+        all.extend(sets);
+        if n < 1000 {
+            return all;
+        }
+    }
+}
+
+/// `n` tasks in project `big`, each with a body of `kib` KiB, each its own commit.
+async fn sized_tasks(store: &SurrealStore, project: &str, n: u32, kib: usize) {
+    let _ = store
+        .create_project(
+            &at("mac:orch", t0()),
+            project.parse().unwrap(),
+            ProjectName::new(project).unwrap(),
+            &response,
+        )
+        .await;
+    let word = format!("{} ", "m".repeat(511));
+    for k in 0..n {
+        let task = NewTask {
+            project: project.parse().unwrap(),
+            title: Title::new(format!("{project} {k}")).unwrap(),
+            body: word.repeat(kib * 2),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let _ = fresh(
+            store
+                .create_task(&at("mac:orch", t0()), task, &response)
+                .await
+                .unwrap(),
+        );
+    }
+}
+
+/// How one call of a catching-up reader ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Failed,
+    Read { sets: usize, cut_short: bool },
+}
+
+/// Reads from `since` as a reader catching up does: on past a full or cut-short read, again
+/// from the same place after a failed one, until a short read or `calls` calls.
+async fn catch_up(
+    store: &SurrealStore,
+    paging: &FeedPaging,
+    mut since: Versionstamp,
+    limit: NonZeroU32,
+    calls: usize,
+) -> (Vec<muster_store::ChangeSet>, Vec<Call>) {
+    let mut read = Vec::new();
+    let mut log = Vec::new();
+    for _ in 0..calls {
+        let Ok(sets) = store.changes_since_paged(since, limit, paging).await else {
+            log.push(Call::Failed);
+            continue;
+        };
+        let cut_short = paging.cut_short();
+        log.push(Call::Read {
+            sets: sets.len(),
+            cut_short,
+        });
+        let full = u32::try_from(sets.len()).is_ok_and(|n| n >= limit.get());
+        if let Some(last) = sets.last() {
+            since = last.versionstamp.next().unwrap();
+        }
+        read.extend(sets);
+        if !cut_short && !full {
+            break;
+        }
+    }
+    (read, log)
+}
+
+/// No call fails twice in a row: each call after a failure makes progress.
+fn no_two_failures_in_a_row(log: &[Call]) {
+    assert!(
+        !log.windows(2)
+            .any(|w| w[0] == Call::Failed && w[1] == Call::Failed),
+        "two failed calls in a row: {log:?}"
+    );
+    assert!(
+        !log.contains(&Call::Read {
+            sets: 0,
+            cut_short: true
+        }),
+        "a cut-short read with nothing: {log:?}"
+    );
+}
+
+/// Single change sets between a quarter of the limit and the limit (production: 16 to 64 MiB),
+/// after runs of small commits, alternating: each read after a failure makes progress, every
+/// commit is read once, and each large change set costs at most one reply past the limit.
+#[test]
+fn audit3_single_change_sets_near_the_limit_after_small_ones() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        for round in 0..3 {
+            tiny_tasks_in(&store, &format!("tiny{round}"), 150).await;
+            sized_tasks(&store, &format!("big{round}"), 3, 600).await;
+        }
+        let all = whole_feed(&server).await;
+        let paging = FeedPaging::new();
+        let hundred = NonZeroU32::new(100).unwrap();
+        let (read, log) = catch_up(&store, &paging, Versionstamp::ZERO, hundred, 200).await;
+        eprintln!("{log:?}");
+        no_two_failures_in_a_row(&log);
+        assert_eq!(read.len(), all.len());
+        assert_eq!(read, all, "every commit once, in order");
+        let failed = log.iter().filter(|c| **c == Call::Failed).count();
+        let cut = log
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Call::Read {
+                        cut_short: true,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            failed + cut >= 1,
+            "no page passed the limit: the test proves nothing"
+        );
+        assert!(failed + cut <= 3, "one reset a burst at most: {log:?}");
+    });
+}
+
+/// [`tiny_tasks`] in a project of a given key.
+async fn tiny_tasks_in(store: &SurrealStore, project: &str, n: u32) {
+    sized_tasks(store, project, n, 0).await;
+}
+
+/// A short call deadline, so that reads stop at half of it: a reader catching up over many
+/// small commits and a burst of large ones still gets every commit once, in order, and no
+/// cut-short read returns nothing.
+#[test]
+fn audit3_reads_near_their_deadline_keep_what_they_read() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        for _ in 0..1500 {
+            server.sql(SMALL).await.unwrap();
+        }
+        sized_tasks(&store, "big", 20, 60).await;
+        for _ in 0..500 {
+            server.sql(SMALL).await.unwrap();
+        }
+        let deadline = short_deadline(&server, 1, core::time::Duration::from_millis(120)).await;
+        let short = store_with_timeout(&server, deadline).await;
+        let thousand = NonZeroU32::new(1000).unwrap();
+        let all = whole_feed(&server).await;
+        let paging = FeedPaging::new();
+        let (read, log) = catch_up(&short, &paging, Versionstamp::ZERO, thousand, 2000).await;
+        let cut = cut_short(&log);
+        eprintln!("{} calls, {cut} cut short: {log:?}", log.len());
+        no_two_failures_in_a_row(&log);
+        assert!(
+            cut >= 1,
+            "no read was cut short: the test proves nothing: {log:?}"
+        );
+        assert_eq!(read.len(), all.len());
+        assert_eq!(read, all, "every commit once, in order");
+    });
+}
+
+/// After a failed page, the next read starts well before it, as a reader reading its overlap
+/// again does: it reads one change set a page from there (the careful pages don't only cover
+/// the failed span), and with a short deadline its reads are cut short before they reach the
+/// span; going on from each, it still gets past.
+#[test]
+fn audit3_a_reread_from_before_the_failed_span_gets_past_it() {
+    run(|| async {
+        // The deadline is sized by reads timed just before it is used. Should the load fall
+        // in between, the reader can catch up with no read cut short, which proves nothing:
+        // go again, on a new server, with the reads timed afresh.
+        for _ in 0..3 {
+            if reread_from_before_the_span().await != Some(0) {
+                return;
+            }
+        }
+        panic!("no read was cut short in three tries: the test proves nothing");
+    });
+}
+
+/// One try of the test above, on a server of its own: how many of the reader's calls were cut
+/// short, or `None` with no server to run on.
+async fn reread_from_before_the_span() -> Option<usize> {
+    let (server, store) = env().await?;
+    for _ in 0..400 {
+        server.sql(SMALL).await.unwrap();
+    }
+    let thousand = NonZeroU32::new(1000).unwrap();
+    let paging = FeedPaging::new();
+    let small = store
+        .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
+        .await
+        .unwrap();
+    let head = small.last().unwrap().versionstamp.next().unwrap();
+    let _ = large_tasks(&store).await;
+    let first = store.changes_since_paged(head, thousand, &paging).await;
+    assert!(
+        first.is_err(),
+        "a page sized for the small commits: {first:?}"
+    );
+    let deadline = short_deadline(&server, 3, core::time::Duration::from_millis(100)).await;
+    let short = store_with_timeout(&server, deadline).await;
+    let all = whole_feed(&server).await;
+    let (read, log) = catch_up(&short, &paging, Versionstamp::ZERO, thousand, 2000).await;
+    eprintln!("{} calls: {log:?}", log.len());
+    no_two_failures_in_a_row(&log);
+    assert_eq!(read, all, "every commit once, in order");
+    Some(cut_short(&log))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit of PR #665: a page that fails inside a failed page's span.
+// ---------------------------------------------------------------------------------------------
+
+/// How the page is lost that a reader asks for while it reads a failed span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// Held on the wire until the call's deadline drops it.
+    Deadline,
+    /// Its connection is cut, as another reader's reset cuts it.
+    Cut,
+}
+
+/// A reader fails on a burst and begins its span one change set a page, and the first of those
+/// pages is lost. It still reads the whole span one a page: no second reply passes the limit.
+async fn span_survives(lost: Lost) {
+    let Some((server, _)) = env().await else {
+        return;
+    };
+    // A patient store, so that no write times out on a loaded machine, and only a reply
+    // past the limit cuts a read short.
+    let patient = store_with_timeout(&server, PATIENT).await;
+    tiny_tasks_in(&patient, "small", 300).await;
+    let thousand = NonZeroU32::new(1000).unwrap();
+    let paging = FeedPaging::new();
+    let small = patient
+        .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
+        .await
+        .unwrap();
+    let start = small[small.len() - 40].versionstamp;
+    let _ = large_tasks(&patient).await;
+    let first = patient.changes_since_paged(start, thousand, &paging).await;
+    assert!(first.is_err(), "the burst passes the limit: {first:?}");
+
+    let needle = format!("SHOW CHANGES FOR TABLE event SINCE {} LIMIT", start.get());
+    let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_query(&needle))
+        .await
+        .unwrap();
+    let mut options = as_user(&server, server.musterd().unwrap());
+    options.endpoint = format!("ws://{}", proxy.address());
+    options.max_reply = CAP;
+    options.transaction_timeout = core::time::Duration::from_secs(3);
+    let through = SurrealStore::open(options).await.unwrap();
+    let call = through.changes_since_paged(start, thousand, &paging);
+    let cut = async {
+        if lost == Lost::Cut {
+            // Bounded, so that a call that never reaches its page fails instead of hanging.
+            let held = async {
+                while gate.arrived() == 0 {
+                    tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+                }
+            };
+            let _ = tokio::time::timeout(core::time::Duration::from_secs(5), held).await;
+            proxy.cut_all();
+        }
+    };
+    let (stalled, ()) = tokio::join!(call, cut);
+    assert!(stalled.is_err(), "{stalled:?}");
+    assert!(gate.arrived() >= 1, "the call was lost in its page");
+
+    let (read, log) = catch_up(&patient, &paging, start, thousand, 200).await;
+    let mut all = whole_feed(&server).await;
+    all.retain(|set| set.versionstamp >= start);
+    assert_eq!(read, all, "every commit once, in order");
+    assert!(
+        !log.contains(&Call::Failed) && cut_short(&log) == 0,
+        "a second reply past the limit for one burst: {log:?}"
+    );
+}
+
+#[test]
+fn audit665_the_span_survives_a_page_its_deadline_drops() {
+    run(|| span_survives(Lost::Deadline));
+}
+
+#[test]
+fn audit665_the_span_survives_a_page_a_cut_connection_takes() {
+    run(|| span_survives(Lost::Cut));
+}
+
+/// The deadline drops a call part way through a failed span: the reader reads the pages it
+/// lost again, and they don't count twice, so no second reply passes the limit.
+#[test]
+fn audit665b_the_span_survives_a_call_dropped_part_way() {
+    run(|| async {
+        let Some((server, _)) = env().await else {
+            return;
+        };
+        let patient = store_with_timeout(&server, PATIENT).await;
+        tiny_tasks_in(&patient, "small", 300).await;
+        let thousand = NonZeroU32::new(1000).unwrap();
+        let paging = FeedPaging::new();
+        let small = patient
+            .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
+            .await
+            .unwrap();
+        // The failed page asks for about 92. The call is lost after 60 of the 72 small commits.
+        let start = small[small.len() - 72].versionstamp;
+        let lost = small[small.len() - 13].versionstamp.next().unwrap();
+        let _ = large_tasks(&patient).await;
+        let first = patient.changes_since_paged(start, thousand, &paging).await;
+        assert!(first.is_err(), "the burst passes the limit: {first:?}");
+
+        let needle = format!("SHOW CHANGES FOR TABLE event SINCE {} LIMIT", lost.get());
+        let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_query(&needle))
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.max_reply = CAP;
+        options.transaction_timeout = core::time::Duration::from_secs(5);
+        let through = SurrealStore::open(options).await.unwrap();
+        let stalled = through.changes_since_paged(start, thousand, &paging).await;
+        assert!(stalled.is_err(), "{stalled:?}");
+        assert!(gate.arrived() >= 1, "the call was lost part way");
+
+        let (read, log) = catch_up(&patient, &paging, start, thousand, 200).await;
+        let mut all = whole_feed(&server).await;
+        all.retain(|set| set.versionstamp >= start);
+        assert_eq!(read, all, "every commit once, in order");
+        assert!(
+            !log.contains(&Call::Failed) && cut_short(&log) == 0,
+            "a second reply past the limit for one burst: {log:?}"
+        );
     });
 }
 

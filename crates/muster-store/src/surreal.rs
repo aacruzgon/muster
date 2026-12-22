@@ -2174,9 +2174,18 @@ impl Store for SurrealStore {
     }
 
     async fn expire_all(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
-        let expired = crate::telemetry::observe("expire_all", claim::expire_all(self, now)).await?;
-        crate::telemetry::event(crate::telemetry::StoreEvent::Expired(expired.len() as u64));
-        Ok(expired)
+        let mut ended = Vec::new();
+        let result =
+            crate::telemetry::observe("expire_all", claim::expire_all(self, now, &mut ended)).await;
+        crate::telemetry::event(crate::telemetry::StoreEvent::Expired(ended.len() as u64));
+        match result {
+            Ok(()) => Ok(ended),
+            Err(source) if ended.is_empty() => Err(source),
+            Err(source) => Err(StoreError::ExpireAllStopped {
+                ended,
+                source: Box::new(source),
+            }),
+        }
     }
 
     async fn changes_since(

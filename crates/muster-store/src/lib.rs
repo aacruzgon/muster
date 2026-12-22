@@ -866,6 +866,16 @@ pub enum StoreError {
     /// A record breaks an invariant; a bug, reported loudly.
     #[error(transparent)]
     Invariant(#[from] InvariantViolation),
+    /// [`Store::expire_all`] failed after it had ended some claims, which stay ended. When it
+    /// failed before ending any, it returns the failure itself.
+    #[error("expire-all stopped part way, after ending {} claim(s)", ended.len())]
+    ExpireAllStopped {
+        /// The claims it ended, in task id order.
+        ended: Vec<ExpiredLease>,
+        /// Why it stopped.
+        #[source]
+        source: Box<Self>,
+    },
     /// The database couldn't be reached or failed.
     #[error("database unavailable")]
     Unavailable(#[source] Box<dyn core::error::Error + Send + Sync>),
@@ -880,6 +890,7 @@ impl StoreError {
             Self::LeaseLost(_) => ExitCode::LeaseLost,
             Self::Busy => ExitCode::Busy,
             Self::Unavailable(_) => ExitCode::Unreachable,
+            Self::ExpireAllStopped { source, .. } => source.exit_code(),
             // A record that breaks an invariant, found as it is read or as readiness is
             // assessed: a bug in Muster (exit 9). So is what the archive's delete can't
             // square: a marker left committed, or clocks that disagree.
@@ -1699,13 +1710,15 @@ pub trait Store: Send + Sync {
     /// Each task's expiry is atomic, its record and its event together; the whole is not.
     /// One transaction for every held task was one commit, a change set of `task`'s feed
     /// holding each of those tasks whole, which past the SDK's 64 MiB limit on a reply
-    /// no reader of the feed could read (GitHub #459). A failure
-    /// ([`StoreError::Busy`], [`StoreError::Unavailable`]) ends the call at the task it
-    /// failed on: the claims ended before it stay ended, the rest are as they were, and
-    /// running it again ends those (a task nobody holds is kept). A claim made while it
-    /// runs, on a task it has passed or that was not `in_progress` when it read the list,
-    /// is a new claim, and stays; with `musterd` stopped (`--direct`), as after a
-    /// restore, there is none.
+    /// no reader of the feed could read (GitHub #459). A failure, such as
+    /// [`StoreError::Busy`], [`StoreError::Unavailable`] or a record that breaks an
+    /// invariant, ends the call at the task it failed on: the claims ended before it stay
+    /// ended, the rest are as they were, and running it again ends those (a task nobody
+    /// holds is kept). When any claim had ended, the failure comes as
+    /// [`StoreError::ExpireAllStopped`], which names them. A claim made while it runs, on a
+    /// task it has passed or that was not `in_progress` when it read the list, is a new
+    /// claim, and stays; with `musterd` stopped (`--direct`), as after a restore, there is
+    /// none.
     ///
     /// Returns the claims it ended, in task id order (`ORDER BY id`); empty when nobody
     /// held a task.
@@ -2099,6 +2112,14 @@ mod tests {
             (StoreError::Cycle, BadInput),
             (StoreError::SecondParent, BadInput),
             (StoreError::Busy, Busy),
+            // The cause's.
+            (
+                StoreError::ExpireAllStopped {
+                    ended: Vec::new(),
+                    source: Box::new(StoreError::Busy),
+                },
+                Busy,
+            ),
             (StoreError::KeyReused, BadInput),
             (StoreError::NoticeUnwritten(NoticeNumber::new(7)), BadInput),
             (StoreError::Notice(NoticeShape::HealthWithTask), Internal),
