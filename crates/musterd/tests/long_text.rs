@@ -47,12 +47,14 @@ async fn app() -> Option<(ScratchServer, Router)> {
         first: Duration::from_millis(50),
         max: Duration::from_millis(200),
     };
-    let store = start_store(
-        as_user(&server.address(), server.musterd().unwrap()),
-        backoff,
-    )
-    .await
-    .unwrap();
+    // Indexing up to 4 MiB through the `words` analyzer outlasts the store's 2 s deadline on a
+    // loaded CI runner; this test checks that >1 MiB text is written and found, not the
+    // deadline.
+    let options = ConnectOptions {
+        transaction_timeout: Duration::from_secs(30),
+        ..as_user(&server.address(), server.musterd().unwrap())
+    };
+    let store = start_store(options, backoff).await.unwrap();
     let state = tempfile::tempdir().unwrap();
     let text = format!(
         "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"acruzdebian\"]\n\
