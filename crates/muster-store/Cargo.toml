@@ -23,6 +23,9 @@ getrandom.workspace = true
 # (docs/testing.md). Production talks to SurrealDB over WebSocket only, so a release build of
 # `musterd` leaves them out; tests turn them on through `muster-testkit`'s `embedded` feature.
 embedded = ["surrealdb/kv-mem", "surrealdb/kv-surrealkv"]
+# Setters other crates' tests need (`FeedPaging::set_cut_short`): only a dev-dependency turns
+# it on, so it never reaches a release binary.
+test-util = []
 
 [lints]
 workspace = true

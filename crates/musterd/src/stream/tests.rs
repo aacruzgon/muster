@@ -382,3 +382,34 @@ async fn each_reader_of_the_feed_has_its_own_paging_on_the_feeds_store() {
         "no read of the feed on the requests' store"
     );
 }
+
+/// A read cut short isn't the feed's end: the stream's next goes on past its last change
+/// set, never back over the overlap (GitHub #527).
+#[tokio::test]
+async fn a_stream_goes_on_past_a_read_cut_short() {
+    let (clock, mem) = store().await;
+    let _ = mem
+        .create_task(&ctx(&clock, 1), new_task(), &rsp)
+        .await
+        .unwrap();
+    let resume = last_cursor(&mem).await;
+    for n in 2..=4 {
+        let _ = mem
+            .create_task(&ctx(&clock, n), new_task(), &rsp)
+            .await
+            .unwrap();
+    }
+    let newest = last_cursor(&mem).await.stamp;
+    let feed = Arc::new(Hooked::new(Arc::clone(&mem)));
+    feed.cut_reads_at.store(1, Ordering::SeqCst);
+    let now = clock.clone();
+    let state = AppState::new(feed, config()).with_clock(Arc::new(move || now.now()));
+    let mut follow = Follow::new(state, Some(resume));
+    // The overlap before the cursor holds the project's commit and the first task's: one
+    // read each.
+    for _ in 0..5 {
+        follow.read().await.unwrap();
+    }
+    assert_eq!(follow.feed.newest(), Some(newest));
+    assert_eq!(follow.ready.len(), 3, "each commit after the cursor, once");
+}

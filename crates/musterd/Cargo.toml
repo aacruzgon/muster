@@ -62,6 +62,8 @@ path = "src/main.rs"
 # This crate itself, only to turn `test-env` on for its tests and the binary they run.
 musterd = { path = ".", features = ["test-env"] }
 muster-testkit = { workspace = true, features = ["embedded"] }
+# `test-util`: a test store can tell a reader its read was cut short.
+muster-store = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 tower = { workspace = true, features = ["util"] }
 proptest.workspace = true

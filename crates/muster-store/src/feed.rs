@@ -590,6 +590,13 @@ impl FeedPaging {
         self.lock().cut_short
     }
 
+    /// Sets what [`Self::cut_short`] answers, for the tests of a reader: a store of their
+    /// own, which pages nothing, can't otherwise cut a read short.
+    #[cfg(feature = "test-util")]
+    pub fn set_cut_short(&self, cut_short: bool) {
+        self.lock().cut_short = cut_short;
+    }
+
     /// Whether this is a background reader's paging ([`Self::background`]): its pages hold an
     /// import's project marker instead of its history.
     #[must_use]
