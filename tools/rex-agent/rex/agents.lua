@@ -11,6 +11,8 @@
 --   rex.bind("ctrl+cmd+a", "agents_go")
 -- Each worker spawned with `rex-agent spawn --task` shows its Muster task id and title, read
 -- from its run folder (or one batched `muster --json list` call if the local brief lacks one).
+-- Agents: List and Go to… also show the agents on Debian's Rex server, after the Mac's: set
+-- `agents.debian` to nil if there is none.
 
 local HOME = os.getenv("HOME") or ""
 
@@ -18,7 +20,19 @@ local M = {
   rex_agent = HOME .. "/.local/bin/rex-agent",
   rex_agent_home = HOME .. "/.claude/rex-agent",
   muster = HOME .. "/.local/bin/muster",
+  rex = HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/" ..
+        "Rex Server.app/Contents/MacOS/rex",
+  -- Debian's name, both as a Rex host's label and as a host of `rex-agent --host`.
+  debian = "debian",
 }
+
+-- This file, for a `rex do` on another server to load.
+local SOURCE = debug.getinfo(1, "S").source:gsub("^@", "") -- Rex gives the bare path
+
+-- Seconds. Debian's two calls bound its share of an action's 30 s.
+local DEBIAN_PANES_TIMEOUT = 5
+local DEBIAN_CLAIMS_TIMEOUT = 4
+local LOCAL_PANES_TIMEOUT = 3
 
 -- A claim or project in Rex's environment must not leak into `muster` calls.
 local CLEAN_ENV = {
@@ -238,14 +252,14 @@ end
 function M.add_task_titles(items, panes)
   if type(items) ~= "table" or type(panes) ~= "table" or #panes == 0 then return end
   local runs = runs_for_panes(panes)
-  if next(runs) == nil then return end
 
   local claims = {}
   local need_muster, need_blocked = false, false
   for i, pane in ipairs(panes) do
-    local run = type(pane) == "table" and pane.block_id and runs[pane.block_id]
-    if run and items[i] then
-      local info = claim_from_run(run.dir, run.meta)
+    local run = type(pane) == "table" and not pane.server and pane.block_id and runs[pane.block_id]
+    if items[i] then
+      -- A pane of another server carries its claim: its run folder is over there.
+      local info = run and claim_from_run(run.dir, run.meta) or (not run and pane.claim)
       if info then
         claims[i] = info
         if not info.title then
@@ -321,13 +335,112 @@ function M.agent_panes()
   return out
 end
 
-local function go_to(p)
-  rex.call("session.focus_block", { session_id = p.session_id, block_id = p.block_id })
+-- Runs the Mac's `rex` CLI, against `server` (a host's label) or else the Mac's own server.
+-- Returns its stdout, or nil and why.
+local function rex_cli(server, args, timeout)
+  local argv = { M.rex }
+  if server then argv[#argv + 1] = "-S"; argv[#argv + 1] = server end
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  local r, err = rex.exec(argv, { timeout = timeout })
+  if r and r.timed_out then return nil, "no answer in " .. timeout .. " s" end
+  if r and r.ok then return r.stdout or "" end
+  local why = one_line(((r and r.stderr) or tostring(err)):match("[^\r\n]*"))
+  return nil, why ~= "" and cap_utf8(why, MAX_TITLE_CHARS) or "rex failed"
+end
+
+-- `agent_panes` of another server, read by one `rex do` that the timeout can stop. rex.server()
+-- can't: each of its calls may block for 10 s. Returns the panes, or nil and why.
+local function remote_panes(server, timeout)
+  local code = string.format("return loadfile(%q)('agents').agent_panes()", SOURCE)
+  local out, why = rex_cli(server, { "do", "-e", code, "--json" }, timeout)
+  if not out then return nil, why end
+  local list = decode_json(out)
+  if not list then return nil, "rex gave no list of panes" end
+  local panes = {}
+  for _, p in ipairs(list) do
+    if type(p) == "table" and type(p.session_id) == "string" and type(p.window_id) == "string"
+        and type(p.block_id) == "string" then
+      -- Another machine's text: keep control characters out of the rows.
+      panes[#panes + 1] = { session_id = p.session_id, window_id = p.window_id,
+                            block_id = p.block_id, session = one_line(p.session),
+                            window = one_line(p.window), app = one_line(p.app),
+                            state = one_line(p.state), msg = one_line(p.msg) }
+    end
+  end
+  return panes
+end
+
+-- The Muster task of each worker on `host`, by its block id, from one `rex-agent --host` call:
+-- Debian's run folders are on Debian. Its `task` column is "<id> <status>", with no title.
+local function remote_claims(host)
+  local r = rex.exec({ M.rex_agent, "--host", host, "status", "--json" },
+                     { cwd = "/", env = CLEAN_ENV, timeout = DEBIAN_CLAIMS_TIMEOUT })
+  if not r or not r.ok or r.timed_out then return {} end
+  local claims, live = {}, {}
+  for _, w in ipairs(decode_json(r.stdout) or {}) do
+    if type(w) == "table" and type(w.block) == "string" and type(w.task) == "string" then
+      local id, status = one_line(w.task):match("^(%S+) (%S+)$")
+      -- A pane reused after a worker exited keeps the live worker's task.
+      if id and not live[w.block] then
+        live[w.block] = w.state ~= "exited"
+        claims[w.block] = { id = id, status = status ~= "in_progress" and status or nil }
+      end
+    end
+  end
+  return claims
+end
+
+-- Debian's agent panes, each with its server and claim; or none, and why it wasn't reached.
+local function debian_panes()
+  local panes, why = remote_panes(M.debian, DEBIAN_PANES_TIMEOUT)
+  if not panes then return {}, why end
+  if #panes > 0 then
+    local claims = remote_claims(M.debian)
+    for _, p in ipairs(panes) do
+      p.server, p.claim = M.debian, claims[p.block_id]
+    end
+  end
+  return panes
+end
+
+-- The panes Agents: List and Go to… show: the Mac's, as `agent_panes` orders them, then
+-- Debian's in the same order. Also returns the notes on what couldn't be read.
+function M.all_panes(ctx)
+  local panes, notes = nil, {}
+  -- Run for another server's session, rex.call goes to that server, not to the Mac's.
+  if ctx and ctx.server then
+    local why
+    panes, why = remote_panes(nil, LOCAL_PANES_TIMEOUT)
+    if not panes then
+      panes = {}
+      notes[#notes + 1] = { title = "The Mac's agents weren't read", subtitle = why }
+    end
+  else
+    panes = M.agent_panes()
+  end
+  if M.debian then
+    local theirs, why = debian_panes()
+    for _, p in ipairs(theirs) do panes[#panes + 1] = p end
+    if why then notes[#notes + 1] = { title = "Debian wasn't reached", subtitle = why } end
+  end
+  return panes, notes
+end
+
+local function go_to(p, away)
+  local focus = { session_id = p.session_id, block_id = p.block_id }
+  if p.server or away then
+    local out, why = rex_cli(p.server, { "api", "call", "session.focus_block",
+                                         rex.json.encode(focus) }, DEBIAN_PANES_TIMEOUT)
+    if not out then error("couldn't focus the pane: " .. why, 0) end
+  else
+    rex.call("session.focus_block", focus)
+  end
   rex.client.queue("session.select", { session_id = p.session_id, window_id = p.window_id })
 end
 
 local function line(p)
-  return string.format("%s · %s · %s › %s", MARK[p.state] or p.state, p.app, p.session, p.window)
+  local session = p.server and ("Debian › " .. p.session) or p.session
+  return string.format("%s · %s · %s › %s", MARK[p.state] or p.state, p.app, session, p.window)
 end
 
 -- Builds the picker items for `panes`, enriched with Muster task titles where present,
@@ -335,7 +448,8 @@ end
 function M.picker_items(panes)
   local items = {}
   for i, p in ipairs(panes) do
-    items[i] = { id = tostring(i), title = line(p), subtitle = p.msg or "" }
+    items[i] = { id = tostring(i), title = line(p), subtitle = p.msg or "",
+                 icon = p.server and "server" or nil }
   end
   M.add_task_titles(items, panes)
   return items
@@ -347,7 +461,8 @@ rex.action{
   category = "Agents",
   description = "Every Claude, Codex and Antigravity agent pane and its state, needing-you first",
   run = function(ctx, args)
-    local items = M.picker_items(M.agent_panes())
+    local panes, notes = M.all_panes(ctx)
+    local items = M.picker_items(panes)
     local lines = {}
     for i, item in ipairs(items) do
       local ended = item.detail and item.detail:match(" · (.+)$")
@@ -356,6 +471,7 @@ rex.action{
       if ended then suffix = suffix .. " [" .. ended .. "]" end
       lines[i] = item.title .. suffix
     end
+    for _, n in ipairs(notes) do lines[#lines + 1] = n.title .. ": " .. n.subtitle end
     return table.concat(lines, "\n")
   end,
 }
@@ -366,17 +482,25 @@ rex.action{
   category = "Agents",
   keywords = "claude codex agy worker blocked",
   run = function(ctx, args)
-    local panes = M.agent_panes()
-    if #panes == 0 then return "no agents" end
-    if #panes > MAX_PICKER_ITEMS then
+    local panes, notes = M.all_panes(ctx)
+    if #panes == 0 then
+      local n = notes[1]
+      return n and ("no agents; " .. n.title .. ": " .. n.subtitle) or "no agents"
+    end
+    local room = MAX_PICKER_ITEMS - #notes
+    if #panes > room then
       local capped = {}
-      for i = 1, MAX_PICKER_ITEMS do capped[i] = panes[i] end
+      for i = 1, room do capped[i] = panes[i] end
       panes = capped
     end
     local items = M.picker_items(panes)
+    for i, n in ipairs(notes) do
+      items[#items + 1] = { id = "note-" .. i, title = n.title, subtitle = n.subtitle }
+    end
     local pick = rex.ui.pick{ title = "Go to agent", items = items }
     if pick == nil then return end
-    go_to(panes[tonumber(pick)])
+    local p = panes[tonumber(pick)]
+    if p then go_to(p, ctx.server) end
   end,
 }
 
