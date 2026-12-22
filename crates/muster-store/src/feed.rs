@@ -493,7 +493,7 @@ const GROWTH: u32 = 2;
 /// - the reader's pages ask for one change set each until it has read, from the stamp where
 ///   the failed page began, as many as that page asked for, so its next read gets through
 ///   the commits that failed one at a time, wherever it starts from; the page after them is
-///   sized at the largest of them.
+///   sized at the largest of them. A page that fails meanwhile leaves the span as it was.
 ///
 /// So each read after a failed page makes progress, and a burst of large commits costs a
 /// reader at most one reply past the limit, unless a single change set is past it.
@@ -717,9 +717,14 @@ impl FeedPaging {
     }
 
     /// A page of `size` change sets from stamp `from` failed: the reader reads that many from
-    /// `from` one change set a page.
+    /// `from` one change set a page. A page that fails while it does so leaves the span as it
+    /// was: it asked for one change set, and taken as a span of its own it would end the
+    /// rest, and the pages would grow into the same commits again.
     pub(crate) fn failed(&self, from: Versionstamp, size: NonZeroU32) {
         let mut state = self.lock();
+        if state.careful.is_some() {
+            return;
+        }
         state.careful = Some(Careful {
             from: from.get(),
             left: size.get(),
@@ -1178,6 +1183,23 @@ mod paging_tests {
                 .is_err()
         );
         assert_eq!(size(), NonZeroU32::MIN);
+    }
+
+    /// A page that fails while a failed page's span is read one change set a page, as one the
+    /// deadline drops or another reader's reset takes with it, leaves the rest of the span to
+    /// read: a span cut to that page's one would let the next pages grow into the burst again.
+    #[test]
+    fn a_page_that_fails_inside_a_failed_span_keeps_the_rest_of_it() {
+        let paging = FeedPaging::new();
+        let size = || paging.size(1000, MAX_CHANGE_SETS);
+        let one = |paging: &FeedPaging| paging.read(Some(1), 1, Some((1, Some(1))));
+        paging.failed(Versionstamp::from_raw(100), n(3));
+        one(&paging);
+        paging.failed(Versionstamp::from_raw(101), n(1));
+        one(&paging);
+        assert_eq!(size(), n(1), "one of the span's three still to read");
+        one(&paging);
+        assert_eq!(size(), n(2), "the span is read");
     }
 
     /// A read that stops short says so until the next read begins.

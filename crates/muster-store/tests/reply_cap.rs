@@ -28,6 +28,7 @@ use muster_store::{
     NewTask, Password, ReadyQuery, RequestHash, Store, StoredResponse, SurrealStore, WriteContext,
     Written,
 };
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
 
@@ -1064,4 +1065,83 @@ fn audit3_a_reread_from_before_the_failed_span_gets_past_it() {
         );
         assert_eq!(read, all, "every commit once, in order");
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit of PR #665: a page that fails inside a failed page's span.
+// ---------------------------------------------------------------------------------------------
+
+/// How the page is lost that a reader asks for while it reads a failed span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// Held on the wire until the call's deadline drops it.
+    Deadline,
+    /// Its connection is cut, as another reader's reset cuts it.
+    Cut,
+}
+
+/// A reader fails on a burst and begins its span one change set a page, and the first of those
+/// pages is lost. It still reads the whole span one a page: no second reply passes the limit.
+async fn span_survives(lost: Lost) {
+    let Some((server, store)) = env().await else {
+        return;
+    };
+    tiny_tasks_in(&store, "small", 300).await;
+    // A patient reader, so that only a reply past the limit cuts its reads short.
+    let patient = store_with_timeout(&server, PATIENT).await;
+    let thousand = NonZeroU32::new(1000).unwrap();
+    let paging = FeedPaging::new();
+    let small = patient
+        .changes_since_paged(Versionstamp::ZERO, thousand, &paging)
+        .await
+        .unwrap();
+    let start = small[small.len() - 40].versionstamp;
+    let _ = large_tasks(&store).await;
+    let first = patient.changes_since_paged(start, thousand, &paging).await;
+    assert!(first.is_err(), "the burst passes the limit: {first:?}");
+
+    let needle = format!("SHOW CHANGES FOR TABLE event SINCE {} LIMIT", start.get());
+    let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_query(&needle))
+        .await
+        .unwrap();
+    let mut options = as_user(&server, server.musterd().unwrap());
+    options.endpoint = format!("ws://{}", proxy.address());
+    options.max_reply = CAP;
+    options.transaction_timeout = core::time::Duration::from_secs(3);
+    let through = SurrealStore::open(options).await.unwrap();
+    let call = through.changes_since_paged(start, thousand, &paging);
+    let cut = async {
+        if lost == Lost::Cut {
+            // Bounded, so that a call that never reaches its page fails instead of hanging.
+            let held = async {
+                while gate.arrived() == 0 {
+                    tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+                }
+            };
+            let _ = tokio::time::timeout(core::time::Duration::from_secs(5), held).await;
+            proxy.cut_all();
+        }
+    };
+    let (stalled, ()) = tokio::join!(call, cut);
+    assert!(stalled.is_err(), "{stalled:?}");
+    assert!(gate.arrived() >= 1, "the call was lost in its page");
+
+    let (read, log) = catch_up(&patient, &paging, start, thousand, 200).await;
+    let mut all = whole_feed(&server).await;
+    all.retain(|set| set.versionstamp >= start);
+    assert_eq!(read, all, "every commit once, in order");
+    assert!(
+        !log.contains(&Call::Failed) && cut_short(&log) == 0,
+        "a second reply past the limit for one burst: {log:?}"
+    );
+}
+
+#[test]
+fn audit665_the_span_survives_a_page_its_deadline_drops() {
+    run(|| span_survives(Lost::Deadline));
+}
+
+#[test]
+fn audit665_the_span_survives_a_page_a_cut_connection_takes() {
+    run(|| span_survives(Lost::Cut));
 }
