@@ -301,10 +301,11 @@ other and the orchestrator.
     lose its restriction). An `ask` rule makes an interactive worker stop and ask; a headless one
     can't ask, so it is refused. Agy ranks Ask above Allow, so an `ask` rule such as
     `command(muster)` also overrides the worker's own `muster` allow rules. Both follow from agy's
-    docs and from other headless denials; neither was measured with an `ask` rule. And no other key
-    of `permissions`: an allowlist of one kind, so a kind agy adds later is dropped too. It inherits
-    **no `command(...)` rule**, whatever its shape: a matched command runs outside the worker's
-    sandbox without a prompt, and agy's `command(X)` matches any command whose first words are X,
+    docs and from other headless denials; neither was measured with an `ask` rule. It keeps no other
+    key of `permissions`, and its allow rules are an allowlist of one kind, so a kind agy adds later
+    is dropped too. It inherits **no `command(...)` rule**, whatever its shape: a matched command
+    runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches any command
+    whose first words are X,
     with any arguments after them (`command(cp)` allowed
     `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
     only command rules a worker has are its own `command(muster <subcommand>)` list. It inherits
@@ -318,8 +319,10 @@ other and the orchestrator.
     string of two rules (`read_file(/a) command(cp)`; how agy reads that string is not measured).
     Telling those from two rules would need a parser that guesses how agy reads a target. What
     that changes depends on the mode. By agy's docs, `--mode auto` reads files outside the
-    workspace without asking since 1.5.14 (not measured here), so there only an `ask` or `deny`
-    rule stops the read. In `accept-edits`, a headless worker was refused such a read (one run),
+    workspace without asking since 1.5.14 (not measured here), so there an `ask` or `deny` rule is
+    what the worker's settings can add to stop the read. agy's changelog lists other protections
+    that still apply, such as protected configuration files; the terminal sandbox also blocks reads
+    of some folders. In `accept-edits`, a headless worker was refused such a read (one run),
     and by the docs an interactive one is prompted.
     It inherits **none of `read_url`, `execute_url`
     or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
