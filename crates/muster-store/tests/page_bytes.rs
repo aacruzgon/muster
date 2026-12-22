@@ -14,6 +14,7 @@ mod runtime;
 mod seed;
 
 use core::num::{NonZeroU32, NonZeroU64};
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
@@ -21,13 +22,15 @@ use muster_core::{
     Blocked, BlockedOn, Closure, HistoryEntry, HistoryPosition, IdempotencyKey, Note, NoteKind,
     Outcome, Priority, ProjectKey, Revision, Status, Task, TaskId, TaskKind, TaskState, Title,
 };
+use muster_store::migrate;
 use muster_store::{
-    EditGuard, HistoryRequest, Missing, ReadyQuery, RequestHash, ShowRequest, Store, StoreError,
-    StoredResponse, SurrealStore, TaskFilter, TaskPage, TaskPatch, WriteContext, history_cut,
-    within_bytes,
+    ConnectOptions, Connection, EditGuard, HistoryRequest, Missing, ReadyQuery, RequestHash,
+    ShowRequest, Store, StoreError, StoredResponse, SurrealStore, TaskFilter, TaskPage, TaskPatch,
+    WriteContext, history_cut, within_bytes,
 };
+use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
-use seed::{env, project, put};
+use seed::{as_user, env, project, put};
 
 fn at() -> Timestamp {
     "2026-11-24T00:00:00Z".parse().unwrap()
@@ -572,9 +575,20 @@ async fn follow(
 #[test]
 fn history_pages_are_the_cut_of_the_whole_history() {
     run(|| async {
-        let Some((server, store)) = env().await else {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
             return;
         };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        // Writing and sizing a >1 MiB note/body outlasts the store's 2 s deadline on a loaded CI
+        // runner; this test checks page cuts, not the deadline.
+        let options = ConnectOptions {
+            transaction_timeout: Duration::from_secs(30),
+            ..as_user(&server, server.musterd().unwrap())
+        };
+        let store = SurrealStore::open(options).await.unwrap();
         project(&server, "uwb").await;
         put(&server, &Task::new(parts("uwb-1", "")).unwrap()).await;
         let id = tid("uwb-1");

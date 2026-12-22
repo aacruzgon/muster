@@ -802,9 +802,20 @@ async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
 #[test]
 fn bodies_and_notes_over_1_mib_are_stored_and_found() {
     run(|| async {
-        let Some((_server, store)) = setup().await else {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
         };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        // Indexing up to 4 MiB on SurrealKV outlasts the store's 2 s deadline on a loaded CI
+        // runner; this test checks that >1 MiB text is stored and found, not the deadline.
+        let options = ConnectOptions {
+            transaction_timeout: Duration::from_secs(30),
+            ..as_user(&server, server.musterd().unwrap())
+        };
+        let store = SurrealStore::open(options).await.unwrap();
         let mem = MemStore::new(MemClock::new(Timestamp::now()));
         let key = project(&store, "uwb").await;
         project(&mem, "uwb").await;
