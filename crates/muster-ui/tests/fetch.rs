@@ -81,7 +81,7 @@ fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
         Some("/tasks") => Some(json!({ "tasks": [watched["task"]] })),
         Some("/ready") => Some(json!({ "tasks": [] })),
         Some("/doctor") => Some(fixture["doctor"].clone()),
-        Some(task) if task.ends_with("/graph") && query == "depth=32" => {
+        Some(task) if task.ends_with("/graph") && query == "depth=512" => {
             let root = &watched["task"]["id"];
             let link = json!({ "kind": "blocks", "from": root, "to": "mus-999" });
             Some(json!({ "root": root, "tasks": [], "links": [link] }))

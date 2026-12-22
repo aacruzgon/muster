@@ -2078,13 +2078,14 @@ fn the_graphs_options_change_what_it_draws() {
         lines(&canvas.finish())
     };
     let options = screens::graph::Options::default();
-    assert!(page(&options).contains("showing 32 of"));
+    // The text form lists 32; four columns have no room for one of them.
+    assert!(page(&options).contains("showing 31 of"));
     let none = screens::graph::Options {
         hops: 0,
         ..options.clone()
     };
     assert!(page(&none).contains("0 from frontier"));
-    assert!(!page(&none).contains("showing 32 of"));
+    assert!(page(&none).contains("showing 16 of"));
     let pointed = screens::graph::Options {
         pointed: Some("mus-88".parse().unwrap()),
         ..options.clone()

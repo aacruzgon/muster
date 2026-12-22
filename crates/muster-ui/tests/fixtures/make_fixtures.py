@@ -476,7 +476,8 @@ def since_you_left(needs):
 
 # The dependency graph (wireframe 04), on top of needs-you: the frontier's tasks under
 # their epics, linked as the wireframe draws them, recently closed blockers beside them,
-# and the graph of each frontier task and open epic as `GET /v1/tasks/{id}/graph` answers.
+# and the graph of each open task that waits on no other, and of each epic, as
+# `GET /v1/tasks/{id}/graph` answers.
 EPICS = [
     ("mus-70", "Phase 3 · notices", ["mus-74", "mus-80", "mus-88", "mus-93", "mus-94", "mus-97", "mus-100",
                                      "mus-101", "mus-102", "mus-103", "mus-104"]),
@@ -555,8 +556,8 @@ def graph_world(needs):
     status = {t["id"]: t for t in snap["tasks"]}
     ready = set(snap["ready"])
     roots = [t["id"] for t in snap["tasks"]
-             if t["status"] == "in_progress" or t["id"] in ready
-             or (t["status"] == "blocked" and t["blocked"]["on"] == "person") or t["kind"] == "epic"]
+             if t["status"] in ("in_progress", "blocked") or t["id"] in ready
+             or (t["status"] == "open" and t.get("defer_until", "") > ts(NOW)) or t["kind"] == "epic"]
     reads = []
     for root in roots:
         found = closure(links, root, True) + closure(links, root, False)

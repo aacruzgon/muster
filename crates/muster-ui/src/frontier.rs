@@ -4,23 +4,28 @@
 //! up, and the longest chain of open work.
 //!
 //! `/v1` has no project-wide graph, so the edges are read with `GET /v1/tasks/{id}/graph`
-//! for each task of the frontier and each open epic ([`read`]), only while the graph is
-//! open, and a task's graph is read again only when one of the tasks in it has changed.
+//! for each open task that isn't waiting on another, where every open chain starts, and
+//! for each epic ([`read`]), only while the graph is open, and a task's graph is read again
+//! only when one of the tasks in it has changed. What wasn't read is counted
+//! ([`Frontier::unread`]), and with no graph read nothing is worked out from links at all.
 //! GET requests only, through the CLI's client.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, ClientError};
 use muster_api::{Graph, LinkView, TaskView};
-use muster_core::{ExitCode, LinkKind, ProjectKey, Revision, TaskId, TaskKind};
+use muster_core::{LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Display, Model};
 use crate::snapshot::{Answer, Snapshot};
 
-/// How far each task's graph is walked: far enough for everything a blocker holds up.
-const DEPTH: &str = "32";
+/// How far each task's graph is walked: to its end. The server keeps a graph to 512 tasks
+/// and each hop adds one, so only that limit cuts a chain, and then the answer says it is
+/// `truncated`; a depth that cut one would not be told.
+pub const DEPTH: u32 = 512;
 
 /// The most graphs read: one request each, the first time, so a big ready queue doesn't
 /// stall the view. The rest are counted.
@@ -44,11 +49,11 @@ pub struct GraphRead {
     pub at: Timestamp,
     /// Each task's graph read.
     pub roots: Vec<RootRead>,
-    /// How many tasks of the frontier and open epics have no graph here: past
-    /// [`GRAPH_ROOTS`], or the server stayed busy.
+    /// How many open tasks of [`roots`] have no graph here: past [`GRAPH_ROOTS`], or a
+    /// read failed.
     #[serde(default)]
     pub not_read: usize,
-    /// Why the last attempt failed, when it did: these are then the graphs read at
+    /// Why the last attempt failed, when it did: some of these are then as old as
     /// [`GraphRead::at`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -79,27 +84,43 @@ fn is_epic(task: &TaskView) -> bool {
     task.kind.known() == Some(&TaskKind::Epic)
 }
 
-/// The tasks whose graphs the view needs, the first read first: those waiting on you,
-/// the claimed, the open epics, then the ready, each by priority.
+fn is_closed(task: &TaskView) -> bool {
+    task.status.known() == Some(&Status::Closed)
+}
+
+/// The tasks whose graphs the view needs, the first read first: those waiting on you, the
+/// claimed, the open epics, the ready, then the deferred and the otherwise blocked, each by
+/// priority; last the closed epics, for what is closed in their bands, the latest changed
+/// first.
+///
+/// An open task left out waits on another, and following its open blockers up ends at one
+/// that is here, so between them these graphs hold every open chain.
 pub fn roots<'a>(tasks: &'a [TaskView], ready: &[TaskId], now: Timestamp) -> Vec<&'a TaskView> {
     let ready: BTreeSet<&TaskId> = ready.iter().collect();
     let mut out: Vec<(u8, &TaskView)> = tasks
         .iter()
         .filter_map(|t| {
-            let display = crate::model::display(t, &ready, now);
-            let rank = match display {
+            let rank = match crate::model::display(t, &ready, now) {
                 Display::OnYou => 0,
                 Display::Claimed => 1,
+                Display::Closed if is_epic(t) => 5,
                 Display::Closed => return None,
                 _ if is_epic(t) => 2,
                 Display::Ready => 3,
-                _ => return None,
+                Display::Deferred | Display::Blocked => 4,
+                Display::Waiting => return None,
             };
             Some((rank, t))
         })
         .collect();
     out.sort_by(|(a, x), (b, y)| {
+        let latest = if is_closed(x) && is_closed(y) {
+            y.updated_at.cmp(&x.updated_at)
+        } else {
+            Ordering::Equal
+        };
         a.cmp(b)
+            .then(latest)
             .then(x.priority.cmp(&y.priority))
             .then(x.id.cmp(&y.id))
     });
@@ -107,11 +128,11 @@ pub fn roots<'a>(tasks: &'a [TaskView], ready: &[TaskId], now: Timestamp) -> Vec
 }
 
 /// Reads the graph of each of [`roots`] with `get`, keeping those of `previous` whose
-/// tasks haven't changed. A read that stays busy keeps what was read before and asks for
-/// no more.
+/// tasks haven't changed. A read that fails keeps what was read, in this pass and before,
+/// with why, and asks for no more.
 ///
 /// # Errors
-/// The first read that fails other than busy, and a busy one that leaves nothing at all.
+/// The first read that fails, when it leaves nothing at all.
 pub fn read_with(
     mut get: impl FnMut(&TaskId) -> Result<Graph, ClientError>,
     tasks: &[TaskView],
@@ -124,38 +145,53 @@ pub fn read_with(
         .map(|p| p.roots.iter().map(|r| (&r.root, r)).collect())
         .unwrap_or_default();
     let wanted = roots(tasks, ready, now);
-    let mut not_read = wanted.len().saturating_sub(GRAPH_ROOTS);
+    let mut not_read = 0;
     let mut out = Vec::with_capacity(wanted.len().min(GRAPH_ROOTS));
-    let mut busy = None;
-    for task in wanted.into_iter().take(GRAPH_ROOTS) {
+    let mut failed = None;
+    for (i, task) in wanted.into_iter().enumerate() {
+        // A closed epic's graph only counts its band, which says so itself without it.
+        let missed = usize::from(!is_closed(task));
+        if i >= GRAPH_ROOTS {
+            not_read += missed;
+            continue;
+        }
         let kept = held.get(&task.id).copied();
         if let Some(kept) = kept.filter(|k| unchanged(k, &revs)) {
             out.push(kept.clone());
             continue;
         }
-        if busy.is_none() {
+        if failed.is_none() {
             match get(&task.id) {
                 Ok(graph) => {
                     out.push(root_read(graph, &revs));
                     continue;
                 }
-                Err(e) if e.exit_code() == ExitCode::Busy => busy = Some(e),
-                Err(e) => return Err(e),
+                Err(e) => failed = Some(e),
             }
         }
         match kept {
             Some(kept) => out.push(kept.clone()),
-            None => not_read += 1,
+            None => not_read += missed,
         }
     }
-    match busy {
-        Some(e) if out.is_empty() => Err(e),
-        _ => Ok(GraphRead {
-            at: now,
-            roots: out,
-            not_read,
-            failure: None,
-        }),
+    let (at, failure) = match failed {
+        Some(e) if out.is_empty() => return Err(e),
+        Some(e) => (previous.map_or(now, |p| p.at), Some(why(&e))),
+        None => (now, None),
+    };
+    Ok(GraphRead {
+        at,
+        roots: out,
+        not_read,
+        failure,
+    })
+}
+
+/// A failed read in words.
+fn why(e: &ClientError) -> String {
+    match e {
+        ClientError::Server(problem) => problem.detail().to_owned(),
+        e => e.to_string(),
     }
 }
 
@@ -167,7 +203,12 @@ pub fn read(
     previous: Option<&GraphRead>,
 ) -> Answer<GraphRead> {
     Answer::of(read_with(
-        |id| client.read(&format!("/tasks/{id}/graph"), &[("depth", DEPTH)]),
+        |id| {
+            client.read(
+                &format!("/tasks/{id}/graph"),
+                &[("depth", &DEPTH.to_string())],
+            )
+        },
         &snapshot.tasks,
         &snapshot.ready,
         snapshot.taken_at,
@@ -225,17 +266,19 @@ struct Edges<'a> {
 }
 
 impl<'a> Edges<'a> {
-    /// The edges of the graphs read and of the poll's details, among tasks listed.
+    /// The edges of the graphs read and of the poll's details, among tasks listed. With
+    /// no graph read there are none: the details alone hold a few of them, and a chain or
+    /// a count worked out from those would be wrong.
     fn of(snapshot: &'a Snapshot, tasks: &BTreeMap<&'a TaskId, &'a TaskView>) -> Self {
-        let read = match &snapshot.graph {
-            Some(Answer::Answered(read)) => read.roots.as_slice(),
-            _ => &[],
+        let mut out = Self::default();
+        let Some(Answer::Answered(read)) = &snapshot.graph else {
+            return out;
         };
         let links = read
+            .roots
             .iter()
             .flat_map(|r| &r.links)
             .chain(snapshot.details.iter().flat_map(|d| &d.links));
-        let mut out = Self::default();
         for link in links {
             let (Some((from, _)), Some((to, _))) = (
                 tasks.get_key_value(&link.from),
@@ -288,6 +331,9 @@ pub struct Node<'a> {
     pub layer: usize,
     /// The tasks that block it, closed ones too.
     pub blockers: Vec<&'a TaskId>,
+    /// Those of its blockers that the columns had no room to draw an edge from
+    /// ([`Frontier::fit`]).
+    pub undrawn: Vec<&'a TaskId>,
 }
 
 /// One band: an epic's tasks, or a project's that have no epic.
@@ -299,7 +345,8 @@ pub struct Band<'a> {
     pub project: ProjectKey,
     /// The tasks drawn, by layer then id.
     pub tasks: Vec<&'a TaskId>,
-    /// The epic's tasks closed, and all of them, as far as its graph says.
+    /// The epic's tasks closed, and all of them; none when its own graph wasn't read
+    /// whole, since no other names all its tasks.
     pub closed: Option<(usize, usize)>,
     /// Its open tasks waiting on another task and not drawn.
     pub waiting: usize,
@@ -307,12 +354,29 @@ pub struct Band<'a> {
     pub deferred: usize,
     /// Its blocked tasks not drawn.
     pub blocked: usize,
+    /// Its closed tasks within the hops that the columns had no room for.
+    pub closed_cut: usize,
 }
 
 impl Band<'_> {
     /// Its open tasks not drawn.
     pub const fn folded(&self) -> usize {
         self.waiting + self.deferred + self.blocked
+    }
+
+    /// Counts its task `id`, which isn't drawn, by its status.
+    fn fold(
+        &mut self,
+        id: &TaskId,
+        display: Option<Display>,
+        closed: &mut BTreeMap<ProjectKey, usize>,
+    ) {
+        match display {
+            Some(Display::Closed) => *closed.entry(id.project.clone()).or_default() += 1,
+            Some(Display::Deferred) => self.deferred += 1,
+            Some(Display::Blocked) => self.blocked += 1,
+            _ => self.waiting += 1,
+        }
     }
 }
 
@@ -332,7 +396,8 @@ pub struct Frontier<'a> {
     pub critical: Vec<&'a TaskId>,
     /// The open tasks that block the most open work, the most first.
     pub leverage: Vec<(&'a TaskView, Display, usize)>,
-    /// The tasks there are, epics aside.
+    /// The tasks there are, but for the epics that are only bands: what is drawn, folded
+    /// and closed add up to it.
     pub total: usize,
     /// The closed tasks not drawn, per project.
     pub closed_folded: BTreeMap<ProjectKey, usize>,
@@ -341,9 +406,85 @@ pub struct Frontier<'a> {
     pub all: Vec<(&'a TaskId, Display, bool)>,
     /// A graph was cut short, so a count of what a task holds up may be low.
     pub truncated: bool,
-    /// Whether the graphs were read: without them, a task with no edge or no epic here
-    /// may well have one.
+    /// Whether the graphs were read: without them there is no edge, epic or count here.
     pub known: bool,
+    /// How many tasks' graphs were not read, of those that start a chain.
+    pub unread: usize,
+    /// Whether every epic's graph was read, so that a task with no epic here has none.
+    pub epics_known: bool,
+    /// Every task's display status.
+    pub display: BTreeMap<&'a TaskId, Display>,
+}
+
+impl Frontier<'_> {
+    /// Whether some links are missing, so that a count is a least and a longer chain may
+    /// exist.
+    pub const fn partial(&self) -> bool {
+        self.truncated || self.unread > 0
+    }
+
+    /// This in at most `columns` columns. The closed columns furthest from the open work
+    /// go first, but for the last of them; then the open work furthest off, except that a
+    /// task of the frontier past the last column is drawn in it. What goes is counted with
+    /// what was folded already, by its status.
+    #[must_use]
+    pub fn fit(mut self, columns: usize) -> Self {
+        let columns = columns.max(1);
+        let needed = self.nodes.values().map(|n| n.layer + 1).max().unwrap_or(1);
+        let open = self
+            .nodes
+            .values()
+            .filter(|n| n.display != Display::Closed)
+            .map(|n| n.layer)
+            .min()
+            .unwrap_or(0);
+        let nearest = if columns == 1 {
+            open
+        } else {
+            open.saturating_sub(1)
+        };
+        let first = needed.saturating_sub(columns).min(nearest);
+        self.nodes.retain(|_, n| {
+            let kept = n.layer >= first && (n.layer < first + columns || on_frontier(n.display));
+            n.layer = n.layer.saturating_sub(first).min(columns - 1);
+            kept
+        });
+        let nodes = &mut self.nodes;
+        self.edges.retain(|(from, to)| {
+            let before = nodes.get(from).map(|n| n.layer);
+            let Some(after) = nodes.get_mut(to) else {
+                return false;
+            };
+            let drawn = before.is_some_and(|b| b < after.layer);
+            if !drawn {
+                after.undrawn.push(from);
+            }
+            drawn
+        });
+        for band in &mut self.bands {
+            let (kept, gone) = std::mem::take(&mut band.tasks)
+                .into_iter()
+                .partition(|id| self.nodes.contains_key(id));
+            band.tasks = kept;
+            let gone: Vec<&TaskId> = gone;
+            for id in gone {
+                let display = self.display.get(id).copied();
+                if display == Some(Display::Closed) {
+                    band.closed_cut += 1;
+                }
+                band.fold(id, display, &mut self.closed_folded);
+            }
+        }
+        for (id, _, drawn) in &mut self.all {
+            *drawn = self.nodes.contains_key(id);
+        }
+        let (bands, rest): (Vec<_>, Vec<_>) =
+            self.bands.into_iter().partition(|b| !b.tasks.is_empty());
+        self.bands = bands;
+        self.elsewhere
+            .extend(rest.into_iter().filter(|b| b.folded() > 0));
+        self
+    }
 }
 
 /// How many open tasks `id` blocks, directly or through other tasks.
@@ -558,6 +699,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                     .flatten()
                     .copied()
                     .collect(),
+                undrawn: Vec::new(),
             };
             Some((*id, node))
         })
@@ -573,6 +715,17 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                 .filter(|to| nodes.contains_key(*to))
                 .map(|to| (*from, *to))
         })
+        .collect();
+
+    let read = match &snapshot.graph {
+        Some(Answer::Answered(read)) => Some(read),
+        _ => None,
+    };
+    let roots_read = || read.into_iter().flat_map(|r| &r.roots);
+    // The epics whose tasks are all known.
+    let counted: BTreeSet<&TaskId> = roots_read()
+        .filter(|r| !r.truncated)
+        .map(|r| &r.root)
         .collect();
 
     // The bands, keyed so that they keep their order: by project, epics first by number.
@@ -602,8 +755,9 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                 waiting: 0,
                 deferred: 0,
                 blocked: 0,
+                closed_cut: 0,
             });
-        if !is_epic(task) && epic.is_some() {
+        if !is_epic(task) && epic.is_some_and(|e| counted.contains(e)) {
             let (done, of) = band.closed.get_or_insert((0, 0));
             *done += usize::from(d == Display::Closed);
             *of += 1;
@@ -611,12 +765,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         if is_drawn {
             band.tasks.push(id);
         } else {
-            match d {
-                Display::Closed => *closed_folded.entry(id.project.clone()).or_default() += 1,
-                Display::Deferred => band.deferred += 1,
-                Display::Blocked => band.blocked += 1,
-                _ => band.waiting += 1,
-            }
+            band.fold(id, Some(d), &mut closed_folded);
         }
     }
     for band in bands.values_mut() {
@@ -636,12 +785,6 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         })
         .collect();
     leverage.sort_by(|(a, _, n), (b, _, m)| m.cmp(n).then(a.id.cmp(&b.id)));
-    let truncated = matches!(
-        &snapshot.graph,
-        Some(Answer::Answered(read)) if read.roots.iter().any(|r| r.truncated)
-    );
-    let total = tasks.values().filter(|t| !is_epic(t)).count();
-    let known = matches!(snapshot.graph, Some(Answer::Answered(_)));
     Frontier {
         critical: longest_chain(&open, &edges),
         nodes,
@@ -649,12 +792,33 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         bands,
         elsewhere,
         leverage,
-        total,
+        total: all.len(),
         closed_folded,
         all,
-        truncated,
-        known,
+        truncated: roots_read().any(|r| r.truncated),
+        known: read.is_some(),
+        unread: read.map_or(0, |r| unread(snapshot, r)),
+        epics_known: tasks
+            .iter()
+            .filter(|(_, t)| is_epic(t))
+            .all(|(id, _)| counted.contains(id)),
+        display,
     }
+}
+
+/// How many open tasks of [`roots`] have no graph in `read`: as the reader counted them, or
+/// by the tasks now when it read those (a snapshot file may hold fewer than it needs). A
+/// poll newer than the read has already asked for the next.
+fn unread(snapshot: &Snapshot, read: &GraphRead) -> usize {
+    if snapshot.answered_at.is_some_and(|polled| polled > read.at) {
+        return read.not_read;
+    }
+    let held: BTreeSet<&TaskId> = read.roots.iter().map(|r| &r.root).collect();
+    roots(&snapshot.tasks, &snapshot.ready, snapshot.taken_at)
+        .into_iter()
+        .filter(|t| !is_closed(t) && !held.contains(&t.id))
+        .count()
+        .max(read.not_read)
 }
 
 #[cfg(test)]
@@ -807,6 +971,7 @@ mod tests {
         )
         .expect("what was held");
         assert_eq!((asked, kept.roots.len(), kept.not_read), (1, 1, 1));
+        assert_eq!(kept.failure.as_deref(), Some("busy"));
         let roots: BTreeSet<_> = kept.roots.iter().map(|r| r.root.clone()).collect();
         assert_eq!(roots, BTreeSet::from([id("mus-9")]));
     }

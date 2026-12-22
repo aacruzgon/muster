@@ -1,6 +1,6 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief          ● live · 2 s  17:42:08
   ◆ 2 need you    7 working   ready 7   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1…
- showing 32 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
+ showing 29 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
 
   gfs-200        ✓ gfs-207                      ◑ gfs-208                      ◌ gfs-211
   Walk and tim…  walk speed table               walk timing: STEP_DIREC…       run animation sync

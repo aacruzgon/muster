@@ -1,0 +1,557 @@
+//! The dependency graph's figures (wireframe 04): what it counts, names and ranks is what
+//! is drawn and what was read, and what wasn't is said. The worlds are small, and their
+//! graphs are read by the UI's own reader from a walk like the server's.
+
+use std::collections::BTreeSet;
+
+use jiff::tz::TimeZone;
+use muster::client::ClientError;
+use muster_api::{Graph, Problem, TaskView};
+use muster_core::{ExitCode, TaskId};
+use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
+use muster_ui::frontier::{self, DEPTH, GRAPH_ROOTS, GraphRead};
+use muster_ui::graphic::Graphic;
+use muster_ui::model::Model;
+use muster_ui::screens::Screen;
+use muster_ui::screens::graph::{Options, draw_with};
+use muster_ui::snapshot::{Answer, Snapshot};
+use muster_ui::theme::{Mode, Theme};
+use serde_json::{Value, json};
+
+const NOW: &str = "2026-12-08T17:42:08Z";
+const RECENT: &str = "2026-12-08T16:42:08Z";
+const OLD: &str = "2026-12-01T00:00:00Z";
+const LATER: &str = "2026-12-20T00:00:00Z";
+
+/// The fixture `name`.
+fn fixture(name: &str) -> Snapshot {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Tasks and the links between them.
+#[derive(Default)]
+struct World {
+    tasks: Vec<Value>,
+    ready: Vec<String>,
+    links: Vec<(&'static str, String, String)>,
+}
+
+impl World {
+    /// Adds `mus-<n>`, an open task with `more` over its fields.
+    fn task(&mut self, n: usize, more: &Value) -> &mut Self {
+        let id = format!("mus-{n}");
+        let mut task = json!({
+            "schema": "muster.task/1", "id": id, "title": format!("task {n}"), "body": "",
+            "kind": "task", "priority": 2, "status": "open", "labels": [], "acceptance": [],
+            "files": [], "claim_epoch": 0, "rev": 3, "created_at": OLD, "updated_at": RECENT,
+        });
+        for (key, value) in more.as_object().unwrap() {
+            task[key] = value.clone();
+        }
+        self.tasks.push(task);
+        self
+    }
+
+    fn open(&mut self, n: usize) -> &mut Self {
+        self.task(n, &json!({}))
+    }
+
+    fn ready(&mut self, n: usize) -> &mut Self {
+        self.ready.push(format!("mus-{n}"));
+        self.open(n)
+    }
+
+    fn claimed(&mut self, n: usize) -> &mut Self {
+        let claim = json!({ "agent": format!("mac:w-{n}"), "epoch": 1, "claimed_at": RECENT,
+                            "lease_until": "2026-12-08T17:55:00Z" });
+        self.task(n, &json!({ "status": "in_progress", "claim": claim }))
+    }
+
+    fn closed(&mut self, n: usize, kind: &str, at: &str) -> &mut Self {
+        let more = json!({ "status": "closed", "outcome": "done", "kind": kind, "updated_at": at });
+        self.task(n, &more)
+    }
+
+    fn blocks(&mut self, from: usize, to: usize) -> &mut Self {
+        self.links
+            .push(("blocks", format!("mus-{from}"), format!("mus-{to}")));
+        self
+    }
+
+    /// `from` blocks the next, and so on to `to`.
+    fn chain(&mut self, from: usize, to: usize) -> &mut Self {
+        for n in from..to {
+            self.blocks(n, n + 1);
+        }
+        self
+    }
+
+    fn parent(&mut self, epic: usize, child: usize) -> &mut Self {
+        self.links
+            .push(("parent_of", format!("mus-{epic}"), format!("mus-{child}")));
+        self
+    }
+
+    /// `GET /v1/tasks/{root}/graph?depth=`: up from the root and down from it, [`DEPTH`]
+    /// hops each.
+    fn graph(&self, root: &TaskId) -> Graph {
+        let root = root.to_string();
+        let mut found = BTreeSet::new();
+        for up in [true, false] {
+            let mut seen = BTreeSet::from([root.as_str()]);
+            let mut ring = vec![root.as_str()];
+            for _ in 0..DEPTH {
+                let mut next = Vec::new();
+                for link in &self.links {
+                    let (here, there) = if up {
+                        (link.2.as_str(), link.1.as_str())
+                    } else {
+                        (link.1.as_str(), link.2.as_str())
+                    };
+                    if ring.contains(&here) {
+                        found.insert(link);
+                        if seen.insert(there) {
+                            next.push(there);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                ring = next;
+            }
+        }
+        let links: Vec<_> = found
+            .into_iter()
+            .map(|(kind, from, to)| json!({ "kind": kind, "from": from, "to": to }))
+            .collect();
+        serde_json::from_value(json!({ "root": root, "tasks": [], "links": links })).unwrap()
+    }
+
+    fn tasks(&self) -> Vec<TaskView> {
+        serde_json::from_value(self.tasks.clone().into()).unwrap()
+    }
+
+    fn ready_ids(&self) -> Vec<TaskId> {
+        self.ready.iter().map(|id| id.parse().unwrap()).collect()
+    }
+
+    /// The board with its graphs read, and which were asked for.
+    fn read(&self) -> (Snapshot, Vec<TaskId>) {
+        let mut asked = Vec::new();
+        let mut s = Snapshot::empty(NOW.parse().unwrap());
+        s.answered_at = Some(s.taken_at);
+        s.tasks = self.tasks();
+        s.ready = self.ready_ids();
+        let read = frontier::read_with(
+            |id| {
+                asked.push(id.clone());
+                Ok(self.graph(id))
+            },
+            &s.tasks,
+            &s.ready,
+            s.taken_at,
+            None,
+        );
+        s.graph = Some(Answer::of(read));
+        (s, asked)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.read().0
+    }
+}
+
+fn answered(s: &mut Snapshot) -> &mut GraphRead {
+    match &mut s.graph {
+        Some(Answer::Answered(read)) => read,
+        other => panic!("no graphs read: {other:?}"),
+    }
+}
+
+fn frame(s: &Snapshot, (cols, rows): (u16, u16), options: &Options) -> Frame {
+    let model = Model::new(s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::Drawn);
+    draw_with(&model, &mut canvas, Screen::Graph, options);
+    canvas.finish()
+}
+
+fn lines(frame: &Frame) -> String {
+    let area = frame.cells.area;
+    let mut out = String::new();
+    for y in 0..area.height {
+        let line: String = (0..area.width)
+            .map(|x| frame.cells[(x, y)].symbol())
+            .collect();
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn page(s: &Snapshot, cols: u16, options: &Options) -> String {
+    lines(&frame(s, (cols, 200), options))
+}
+
+fn has(page: &str, said: &str) {
+    assert!(page.contains(said), "no {said:?} in\n{page}");
+}
+
+fn hasnt(page: &str, said: &str) {
+    assert!(!page.contains(said), "{said:?} in\n{page}");
+}
+
+/// The panes the graph has a form for: text, two without the panel, one with it.
+const WIDTHS: [u16; 4] = [80, 100, 120, 171];
+
+#[test]
+fn it_counts_the_tasks_it_draws_whatever_the_columns_hold() {
+    let s = fixture("graph");
+    let epics: BTreeSet<TaskId> = s
+        .tasks
+        .iter()
+        .filter(|t| t.kind.known() == Some(&muster_core::TaskKind::Epic))
+        .map(|t| t.id.clone())
+        .collect();
+    for cols in [100, 120, 149, 150, 171, 400] {
+        for hops in [0, 1, 2, 6] {
+            let options = Options {
+                hops,
+                ..Options::default()
+            };
+            let frame = frame(&s, (cols, 300), &options);
+            let drawn: BTreeSet<&TaskId> = frame
+                .hot
+                .iter()
+                .filter_map(|(_, t)| match t {
+                    Target::Task(id) if !epics.contains(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let said = format!("showing {} of 495 tasks", drawn.len());
+            has(&lines(&frame), &said);
+        }
+    }
+}
+
+#[test]
+fn work_folded_for_room_is_counted_by_its_status() {
+    // 120 columns have no room for the deferred uwb-150.
+    let s = fixture("graph");
+    let page = page(&s, 120, &Options::default());
+    let row = page
+        .lines()
+        .position(|l| l.contains("uwb-140"))
+        .expect("the band");
+    let band: String = page.lines().skip(row).take(3).collect();
+    has(&band, "+1 open");
+    has(&band, "1 deferred");
+}
+
+#[test]
+fn the_closed_blocker_nearest_the_frontier_is_the_one_kept() {
+    let mut w = World::default();
+    for n in 1..=7 {
+        w.closed(n, "task", RECENT);
+    }
+    let s = w.ready(8).chain(1, 8).snapshot();
+    let options = Options {
+        hops: 6,
+        expand: true,
+        ..Options::default()
+    };
+    let frame = frame(&s, (171, 60), &options);
+    let page = lines(&frame);
+    has(&page, "✓ mus-7");
+    has(&page, "○ mus-8");
+    hasnt(&page, "waiting\n");
+    // The furthest off, mus-2 to mus-4, are folded as the closed tasks they are; mus-1 is
+    // past the hops.
+    has(&page, "+3 closed");
+    has(&page, "mus closed 4 ✓");
+    hasnt(&page, "e expands");
+    let into_last = frame
+        .marks
+        .iter()
+        .filter(|m| matches!(m.graphic, Graphic::Edges { .. }))
+        .count();
+    assert_eq!(into_last, 3, "an edge in each gap, the last into mus-8");
+}
+
+#[test]
+fn a_frontier_task_says_which_blocker_the_columns_had_no_room_for() {
+    let mut w = World::default();
+    w.claimed(1);
+    for n in 2..=7 {
+        w.open(n);
+    }
+    let s = w.claimed(8).chain(1, 8).snapshot();
+    let options = Options {
+        hops: 6,
+        ..Options::default()
+    };
+    let page = page(&s, 120, &options);
+    has(&page, "◑ mus-8");
+    has(&page, "◀ mus-7");
+}
+
+#[test]
+fn an_epic_that_is_on_you_is_one_of_the_tasks() {
+    let mut w = World::default();
+    let blocked = json!({ "on": "person", "reason": "decide", "since": RECENT });
+    w.task(
+        9,
+        &json!({ "kind": "epic", "status": "blocked", "blocked": blocked }),
+    );
+    let s = w.ready(1).snapshot();
+    for cols in WIDTHS {
+        has(&page(&s, cols, &Options::default()), "showing 2 of 2 tasks");
+    }
+}
+
+#[test]
+fn a_chain_behind_a_deferred_or_blocked_task_is_read_too() {
+    let external = json!({ "status": "blocked",
+        "blocked": { "on": "external", "reason": "a part", "since": RECENT } });
+    for (head, glyph) in [(json!({ "defer_until": LATER }), '◷'), (external, '■')] {
+        let mut w = World::default();
+        w.ready(1).open(2).blocks(1, 2).task(10, &head);
+        for n in 11..=16 {
+            w.open(n);
+        }
+        let s = w.chain(10, 16).snapshot();
+        for cols in [80, 171] {
+            let page = page(&s, cols, &Options::default());
+            has(&page, &format!("mus-10 {glyph} → mus-11 ◌"));
+            has(&page, "mus-16 ◌");
+            has(&page, "mus-10     unblocks 6");
+            hasnt(&page, "links of");
+        }
+    }
+}
+
+#[test]
+fn a_root_the_reads_lack_is_said_not_to_be_read() {
+    let mut w = World::default();
+    w.ready(1).open(2).blocks(1, 2);
+    w.task(10, &json!({ "defer_until": LATER })).open(11);
+    let mut s = w.blocks(10, 11).snapshot();
+    answered(&mut s)
+        .roots
+        .retain(|r| r.root.to_string() != "mus-10");
+    for cols in WIDTHS {
+        has(
+            &page(&s, cols, &Options::default()),
+            "links of 1 task not read",
+        );
+    }
+}
+
+#[test]
+fn with_no_graph_read_nothing_is_worked_out_from_the_links_there_are() {
+    let mut s = fixture("graph");
+    for graph in [
+        None,
+        Some(Answer::TooOld),
+        Some(Answer::Failed("no answer".to_owned())),
+    ] {
+        s.graph = graph;
+        for cols in WIDTHS {
+            let options = Options {
+                pointed: Some("mus-88".parse().unwrap()),
+                ..Options::default()
+            };
+            let page = page(&s, cols, &options);
+            has(&page, "links not ");
+            for said in [
+                "unblocks",
+                "open downstream",
+                "/11 closed",
+                "/1 closed",
+                "→ mus",
+                "→ gfs",
+            ] {
+                hasnt(&page, said);
+            }
+            hasnt(&page, "further off");
+            hasnt(&page, "no epic");
+            hasnt(&page, "no open chain");
+            hasnt(&page, "nothing blocks");
+        }
+    }
+}
+
+#[test]
+fn a_closed_epics_band_counts_all_its_tasks() {
+    let mut w = World::default();
+    w.closed(50, "epic", OLD).claimed(1).parent(50, 1);
+    for n in 2..=10 {
+        w.closed(n, "task", OLD).parent(50, n);
+    }
+    let mut s = w.snapshot();
+    for cols in WIDTHS {
+        has(&page(&s, cols, &Options::default()), "9/10 closed");
+    }
+    // Its own graph not read, the count is left out, and said to be.
+    answered(&mut s)
+        .roots
+        .retain(|r| r.root.to_string() != "mus-50");
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "not counted");
+        hasnt(&page, "/1 closed");
+    }
+}
+
+#[test]
+fn a_chain_of_any_length_is_followed_to_its_end() {
+    let mut w = World::default();
+    w.ready(1);
+    for n in 2..=40 {
+        w.open(n);
+    }
+    let mut s = w.chain(1, 40).snapshot();
+    let wide = page(&s, 171, &Options::default());
+    has(&wide, "to mus-40");
+    has(&wide, "mus-1      unblocks 39");
+    // The panel holds four lines of it, and says how many more tasks there are.
+    has(&wide, "… 31 more");
+    has(&page(&s, 80, &Options::default()), "→ mus-40 ◌");
+
+    // Cut for size by the server: said, and every count is a least.
+    answered(&mut s).roots[0].truncated = true;
+    for cols in [80, 171] {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "cut short");
+        has(&page, "unblocks 39+");
+    }
+}
+
+/// `n` ready tasks, each blocking one.
+fn pairs(n: usize) -> World {
+    let mut w = World::default();
+    for i in 1..=n {
+        w.ready(i).open(n + i).blocks(i, n + i);
+    }
+    w
+}
+
+#[test]
+fn past_the_most_graphs_read_the_rest_are_counted_and_said() {
+    let (mut s, asked) = pairs(GRAPH_ROOTS + 50).read();
+    assert_eq!(asked.len(), GRAPH_ROOTS);
+    assert_eq!(answered(&mut s).not_read, 50);
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "links of 50 tasks not read");
+    }
+    let page = page(&s, 171, &Options::default());
+    has(&page, "unblocks 1+");
+    has(&page, "a longer one may be unread");
+    // As many as are read: nothing to say.
+    let (mut s, _) = pairs(GRAPH_ROOTS).read();
+    assert_eq!(answered(&mut s).not_read, 0);
+    hasnt(&self::page(&s, 171, &Options::default()), "links of");
+}
+
+#[test]
+fn unblocks_counts_open_tasks_alone() {
+    let mut w = World::default();
+    w.ready(1).closed(2, "task", RECENT).open(3).open(4).open(5);
+    w.blocks(1, 2).blocks(1, 3).blocks(3, 4).blocks(2, 5);
+    let s = w.snapshot();
+    for cols in [80, 171] {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "mus-1      unblocks 2\n".trim_end());
+        hasnt(&page, "unblocks 3");
+        hasnt(&page, "unblocks 4");
+    }
+}
+
+#[test]
+fn every_problem_with_the_links_is_said_at_once() {
+    let mut s = pairs(3).snapshot();
+    let read = answered(&mut s);
+    read.not_read = 2;
+    read.roots.truncate(1);
+    read.failure = Some("connection refused".to_owned());
+    for cols in [80, 120, 171] {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "links of 2 tasks not read");
+        has(&page, "links as of 17:42");
+    }
+}
+
+#[test]
+fn a_failure_part_way_keeps_the_graphs_already_read() {
+    let w = pairs(4);
+    let (tasks, ready) = (w.tasks(), w.ready_ids());
+    let now = NOW.parse().unwrap();
+    let mut left = 2;
+    let half = frontier::read_with(
+        |id| {
+            if left == 0 {
+                let gone = Problem::new(ExitCode::Internal, "store gone").unwrap();
+                return Err(ClientError::Server(gone));
+            }
+            left -= 1;
+            Ok(w.graph(id))
+        },
+        &tasks,
+        &ready,
+        now,
+        None,
+    )
+    .expect("what was read");
+    assert_eq!((half.roots.len(), half.not_read), (2, 2));
+    assert_eq!(half.failure.as_deref(), Some("store gone"));
+    let mut asked = Vec::new();
+    let whole = frontier::read_with(
+        |id| {
+            asked.push(id.to_string());
+            Ok(w.graph(id))
+        },
+        &tasks,
+        &ready,
+        now,
+        Some(&half),
+    )
+    .unwrap();
+    assert_eq!(asked, ["mus-3", "mus-4"]);
+    assert_eq!((whole.roots.len(), whole.not_read), (4, 0));
+    assert_eq!(whole.failure, None);
+}
+
+#[test]
+fn an_epic_on_the_critical_path_has_its_glyph() {
+    let mut w = World::default();
+    w.ready(1).task(9, &json!({ "kind": "epic" })).open(10);
+    let s = w.blocks(1, 9).blocks(9, 10).snapshot();
+    has(&page(&s, 171, &Options::default()), "mus-9 ◌ → mus-10 ◌");
+}
+
+/// Shown, folded and closed add up to the tasks there are, at every number of columns.
+#[test]
+fn nothing_is_lost_between_shown_and_folded() {
+    let s = fixture("graph");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    for hops in 0..=6 {
+        for expand in [false, true] {
+            for columns in 1..=8 {
+                let f = frontier::frontier(&model, hops, expand).fit(columns);
+                let open: usize = f
+                    .bands
+                    .iter()
+                    .chain(&f.elsewhere)
+                    .map(frontier::Band::folded)
+                    .sum();
+                let closed: usize = f.closed_folded.values().sum();
+                assert_eq!(f.nodes.len() + open + closed, f.total);
+                assert!(f.nodes.values().all(|n| n.layer < columns));
+            }
+        }
+    }
+}

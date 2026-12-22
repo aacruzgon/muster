@@ -1,6 +1,6 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
   ◆ 2 need you    7 working   ready 7   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
- FRONTIER ──────────────────── │ showing 32 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
+ FRONTIER ──────────────────── │ showing 31 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
  projects all (3)              │
  hops     2 from frontier      │  gfs-200        ✓ gfs-207                   ◑ gfs-208                   ◌ gfs-211
  closed   folded, last 6 h     │  Walk and tim…  walk speed table            walk timing: STEP_DI…       run animation sync
@@ -34,7 +34,7 @@
  gfs closed 141 ✓              │                                             C4: muster run (clai…
  mus closed 65 ✓               │
  uwb closed 161 ✓              │  mus                                        ○ mus-76                                                                        +38 open
- open, further off 96          │  no epic                                    ready work 0                                                                    2 deferred
+ open, further off 97          │  no epic                                    ready work 0                                                                    2 deferred
                                │
  WHOLE GRAPH ───────────────── │                                             ○ mus-77
                                │                                             ready work 1
