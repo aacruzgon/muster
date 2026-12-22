@@ -2050,7 +2050,7 @@ fn the_graph_draws_boxes_and_edges_where_it_has_pixels() {
         .collect();
     assert_eq!(edges.len(), 3, "one mark per gap between four columns");
     // The critical path's edges in view are heavy.
-    assert!(edges.iter().flat_map(|e| e.iter()).any(|e| e.heavy));
+    assert!(edges.iter().any(|gap| gap.iter().any(|e| e.heavy)));
     assert!(
         frame
             .marks

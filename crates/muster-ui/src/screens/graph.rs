@@ -456,10 +456,7 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: &Frontier<'_>, options: &Op
             let (Some(node), Some(&column)) = (picture.nodes.get(*id), lay.column.get(*id)) else {
                 continue;
             };
-            if let Some(&row) = lay.rows.get(&Slot {
-                task: id,
-                column: column,
-            }) {
+            if let Some(&row) = lay.rows.get(&Slot { task: id, column }) {
                 let area = (col_x(column), row, lay.node_w);
                 draw_node(m, c, picture, options, node, area, window);
             }

@@ -536,14 +536,14 @@ fn graph_draws_at_any_size() {
                 expand,
                 from,
                 pointed: Some("mus-88".parse().unwrap()),
-                ..Default::default()
+                ..muster_ui::screens::graph::Options::default()
             };
             for pixels in [Pixels::Drawn, Pixels::TextOnly] {
                 let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), pixels);
                 muster_ui::screens::graph::draw_with(&model, &mut canvas, Screen::Graph, &options);
                 let frame = canvas.finish();
                 for mark in &frame.marks {
-                    assert!(frame.cells.area.intersection(mark.area) == mark.area);
+                    assert_eq!(frame.cells.area.intersection(mark.area), mark.area);
                 }
             }
         }
