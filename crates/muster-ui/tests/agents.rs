@@ -567,6 +567,37 @@ fn with_nothing_on_you_the_attention_line_names_the_orchestrator_seen_last() {
 }
 
 #[test]
+fn the_attention_line_names_only_a_current_orchestrator() {
+    // One orchestrator, and an agent tied to no project seen after it.
+    let s = world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            if a["agent"] != "mac:orchestrator" {
+                a["watching"] = json!([]);
+            }
+        }
+        agent(v, "mac:orchestrator")["last_seen"] = ago(3);
+        agent(v, "mac:scratch-1")["last_seen"] = ago(0);
+    });
+    let attention = |s: &Snapshot| {
+        let (text, _) = page(s, 171, 57, &mut Options::default());
+        text.lines().nth(1).expect("the attention line").to_owned()
+    };
+    let line = attention(&s);
+    assert!(
+        line.ends_with("1st responder mac:orchestrator"),
+        "no other to count: {line}"
+    );
+    // None current: nobody to name.
+    let s = world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            a["watching"] = json!([]);
+        }
+    });
+    let line = attention(&s);
+    assert!(line.ends_with("1st responder none current"), "{line}");
+}
+
+#[test]
 fn a_retired_agent_is_not_on_the_tab() {
     for id in ["mac:app-login", "mac:scratch-1", "mac:orchestrator"] {
         // Its claim would still place its holder, so none is left to it.

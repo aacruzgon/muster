@@ -381,10 +381,15 @@ fn attention_line(m: &Model<'_>, c: &mut Canvas) {
     let x = health_words(m, c, x, 1) + cells(gap) + 1;
     let x = c.text(x, 1, label, Pen::new(Ink::Fg2));
     let room = c.width().saturating_sub(x + 1);
-    let current: Vec<&Orchestrator> = m.team.current().collect();
-    if m.team.inferred || current.len() < 2 {
+    // Where who is 1st isn't known, the overview's words for it.
+    if !m.team.responders_known() {
         let (words, ink) = responder_words(m, true);
         c.text_in(x, 1, &words, room, Pen::new(ink));
+        return;
+    }
+    let current: Vec<&Orchestrator> = m.team.current().collect();
+    if current.is_empty() {
+        c.text_in(x, 1, "none current", room, Pen::new(Ink::Fg3));
         return;
     }
     let (named, project) = answering(m, &current);
@@ -394,7 +399,12 @@ fn attention_line(m: &Model<'_>, c: &mut Canvas) {
         Ink::Fg2
     };
     let name = named.member.agent.to_string();
-    let more = format!("{gap}+{}", current.len() - 1);
+    let others = current.len() - 1;
+    let more = if others > 0 {
+        format!("{gap}+{others}")
+    } else {
+        String::new()
+    };
     // The project goes before the name is cut, and the count never does.
     let project = project
         .map(|p| format!(" for {p}"))
@@ -410,7 +420,7 @@ fn attention_line(m: &Model<'_>, c: &mut Canvas) {
     c.text(x, 1, &more, Pen::new(Ink::Fg3));
 }
 
-/// Of two or more current orchestrators, the one the attention line names: the first
+/// Of the current orchestrators, the one the attention line names: the first
 /// responder of the project of the top item that needs you, else the one seen last.
 fn answering<'o>(
     m: &Model<'_>,
