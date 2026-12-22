@@ -203,6 +203,11 @@ async fn legacy(
     );
     let mut result = paging.page(since, limit, read).await?;
     let rows: Vec<Legacy> = result.take(0)?;
+    // An empty prefix (all of it expired) isn't the feed's end: the compact feed follows, and
+    // a page that failed there keeps its span.
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let largest = |past| {
         rows.iter()
             .filter(|row| row.stamp >= past)
