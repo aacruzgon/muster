@@ -444,6 +444,16 @@ class UsersBroadRulesTest(Base):
                 self.assertNotIn(rule, allow)
                 self.assertIn("read_file(/Users/me/notes)", allow)
 
+    def test_a_target_with_a_newline_is_dropped(self):
+        # `.` never matched a newline, so the rule with one was dropped; `[^()]` matched it, and
+        # the rule was kept. A target with a newline is dropped again.
+        for rule in ("read_file(/Users/me/notes\n/Users/me/x)", "read_file(/Users/me/notes\n)"):
+            with self.subTest(rule=repr(rule)):
+                self.assertFalse(self.ra.agy_user_rule_kept(rule))
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
+
     def test_only_allow_deny_and_ask_of_the_users_permissions_are_copied(self):
         # Of the user's permissions a worker's file takes allow, deny and ask: an `ask` rule only
         # makes a worker stop and ask, so it reaches the worker unchanged. Any other key stays
