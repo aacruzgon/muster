@@ -37,8 +37,7 @@ pub(crate) async fn direct(
         Err(error) => return Err(error.into()),
     };
     let claims: Vec<ExpiredClaim> = ended.into_iter().map(ExpiredClaim::from).collect();
-    report(out, &claims)?;
-    failure.map_or(Ok(()), |error| Err(error.into()))
+    report_then(out, &claims, failure.map(AdminError::from))
 }
 
 /// Refuses to write while the clock is behind the change feed.
@@ -59,13 +58,21 @@ pub(crate) async fn over_socket(env: &Env, out: &mut impl Write) -> Result<(), A
             claims,
             code,
             message,
-        } => {
-            report(out, &claims)?;
-            Err(AdminError::Refused { code, message })
-        }
+        } => report_then(out, &claims, Some(AdminError::Refused { code, message })),
         Reply::Failed { code, message } => Err(AdminError::Refused { code, message }),
         _ => Err(SocketError::Mismatched.into()),
     }
+}
+
+/// Prints the claims ended, then fails as the run did. A run's failure comes before one to
+/// print (a closed pipe), which would otherwise take its place and its exit code.
+fn report_then(
+    out: &mut impl Write,
+    claims: &[ExpiredClaim],
+    failure: Option<AdminError>,
+) -> Result<(), AdminError> {
+    let printed = report(out, claims);
+    failure.map_or(printed, Err)
 }
 
 /// One line for each claim ended, and how many.
@@ -88,6 +95,25 @@ mod tests {
     use muster_core::ExitCode;
 
     use super::*;
+
+    #[test]
+    fn a_failure_to_print_doesnt_replace_the_runs_failure() {
+        /// A pipe its reader has closed.
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let stopped = report_then(&mut Closed, &[], Some(AdminError::ClockBehind)).unwrap_err();
+        assert!(matches!(stopped, AdminError::ClockBehind), "{stopped}");
+        // With no failure of the run's, the failure to print is the one.
+        let unprinted = report_then(&mut Closed, &[], None).unwrap_err();
+        assert!(!matches!(unprinted, AdminError::ClockBehind), "{unprinted}");
+    }
 
     #[test]
     fn a_clock_behind_the_feed_refuses_the_write() {
