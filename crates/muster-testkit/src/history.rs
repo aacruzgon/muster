@@ -31,6 +31,8 @@
 //! [`TaskClaims`] is the model of one task's claims and releases, the operations of the claim
 //! race (docs/concurrency.md, "How a claim stays atomic").
 
+pub mod lease;
+
 use core::fmt;
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
