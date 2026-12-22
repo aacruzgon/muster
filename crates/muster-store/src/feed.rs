@@ -484,7 +484,8 @@ const GROWTH: u32 = 2;
 /// limit) at the size of the largest the reader's last page held, at most twice as
 /// many as that page held, from one to `SHOW CHANGES`' cap of 1,000; one for the reader's
 /// first page. A page can still meet a burst of commits far larger than those it was sized
-/// for and pass the limit, which resets the connection. Then:
+/// for and pass the limit, which resets the connection. Such a page fails, as one does that
+/// errs some other way or that the call's deadline drops. Then:
 ///
 /// - the read keeps the commits it had already read and returns them, and
 ///   [`FeedPaging::cut_short`] says it stopped short, so the reader goes on from the last of
@@ -689,6 +690,32 @@ impl FeedPaging {
         }
     }
 
+    /// Runs `read`, a page of `size` change sets from stamp `from`, and takes it as failed
+    /// ([`Self::failed`]) if it errs, or if it is dropped before it ends, as the call's
+    /// deadline drops it: a page that would take as long again must not be asked for again
+    /// (GitHub #527).
+    pub(crate) async fn page<T, E>(
+        &self,
+        from: Versionstamp,
+        size: NonZeroU32,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        struct Unfinished<'a>(Option<(&'a FeedPaging, Versionstamp, NonZeroU32)>);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                if let Some((paging, from, size)) = self.0 {
+                    paging.failed(from, size);
+                }
+            }
+        }
+        let mut unfinished = Unfinished(Some((self, from, size)));
+        let result = read.await;
+        if result.is_ok() {
+            unfinished.0 = None;
+        }
+        result
+    }
+
     /// A page of `size` change sets from stamp `from` failed: the reader reads that many from
     /// `from` one change set a page.
     pub(crate) fn failed(&self, from: Versionstamp, size: NonZeroU32) {
@@ -882,10 +909,9 @@ async fn change_sets(
             let tasks = page(tx, FeedTable::Task, from, size).await?;
             Ok::<_, Fail>((events, tasks))
         };
-        let (events, tasks) = match read.await {
+        let (events, tasks) = match paging.page(from, size, read).await {
             Ok(pages) => pages,
             Err(e) => {
-                paging.failed(from, size);
                 if found.is_empty() {
                     return Err(e);
                 }
@@ -1134,6 +1160,27 @@ mod paging_tests {
     }
 
     /// A read that stops short says so until the next read begins.
+    /// A page the call's deadline drops fails as one that errs does, so the next read asks
+    /// for one change set; a page that ends leaves the size alone (GitHub #527).
+    #[tokio::test(start_paused = true)]
+    async fn a_page_its_deadline_drops_fails_as_one_that_errs() {
+        let paging = FeedPaging::new();
+        paging.read(Some(10), 4, None);
+        let size = || paging.size(1000, MAX_CHANGE_SETS);
+        let asked = size();
+        assert_eq!(asked.get(), 4 * GROWTH);
+        let from = Versionstamp::from_raw(7);
+        let ended = paging.page(from, asked, async { Ok::<_, ()>(()) }).await;
+        assert_eq!((ended, size()), (Ok(()), asked));
+        let slow = paging.page(from, asked, core::future::pending::<Result<(), ()>>());
+        assert!(
+            tokio::time::timeout(core::time::Duration::from_secs(1), slow)
+                .await
+                .is_err()
+        );
+        assert_eq!(size(), NonZeroU32::MIN);
+    }
+
     #[test]
     fn a_read_cut_short_says_so_until_the_next() {
         let paging = FeedPaging::new();
