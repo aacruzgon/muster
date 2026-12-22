@@ -561,6 +561,12 @@ fn from_100_to_149_columns_p_shows_the_panel() {
             has(&with, said);
         }
     }
+    // On a short pane the foot stops before the line that says how many more rows there are.
+    let options = Options {
+        panel: true,
+        ..Options::default()
+    };
+    has(&lines(&frame(&s, (100, 57), &options)), "… ↓ +2 more · j");
     // The text form has no panel to show.
     hasnt(&page(&s, 99, &Options::default()), " p  panel");
 }

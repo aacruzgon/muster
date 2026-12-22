@@ -503,6 +503,8 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: Frontier<'_>, options: &Opt
             Pen::new(Ink::Fg2),
         );
     }
+    // Where the lines that say how many more rows there are begin.
+    let right = cols.saturating_sub(18);
     let closed: usize = picture.closed_folded.values().sum();
     if closed > 0 {
         let words = if options.expand {
@@ -514,12 +516,11 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: Frontier<'_>, options: &Opt
             left,
             foot_y + 1,
             words,
-            cols.saturating_sub(left + 1),
+            right.saturating_sub(left + 1),
             Pen::new(Ink::Fg3),
         );
     }
     let below = total.saturating_sub(window.from + usize::from(rows));
-    let right = cols.saturating_sub(18);
     if window.from > 0 {
         more_marker(c, right, 3, 17, window.from, true);
     }
