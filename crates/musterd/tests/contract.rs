@@ -2730,6 +2730,13 @@ async fn exercise_agents_watching(srv: &LiveServer, rec: &mut CoverageRecorder) 
             json!({"project": "other", "notices": ["ready"]}),
         ),
         ("mac:every-project", json!({})),
+        // `health` beside another kind still counts, and so does a named project beside a
+        // subscription to every one.
+        (
+            "mac:both",
+            json!({"project": "uwb", "notices": ["ready", "health"]}),
+        ),
+        ("mac:both", json!({})),
         (
             "mac:health-only",
             json!({"project": "uwb", "notices": ["health"]}),
@@ -2796,6 +2803,7 @@ async fn exercise_agents_watching(srv: &LiveServer, rec: &mut CoverageRecorder) 
         (json!(["other", "uwb"]), json!(false))
     );
     assert_eq!(watching("mac:every-project"), (json!([]), json!(true)));
+    assert_eq!(watching("mac:both"), (json!(["uwb"]), json!(true)));
     assert_eq!(watching("mac:health-only"), (json!([]), json!(false)));
     assert_eq!(watching("mac:health-everywhere"), (json!([]), json!(false)));
     assert_eq!(watching("mac:lapsed"), (json!([]), json!(false)));
