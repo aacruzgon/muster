@@ -19,7 +19,9 @@ usage:
       every AF_UNIX socket copy tries to send the caller a socket of its own. Prints one
       line of counts.
       `race-trusting` is the control: its caller writes the token into the first socket
-      it gets, without the peer check, so the attacker should get it.
+      it gets, without the peer check, so the attacker should get it. There TRIALS is a
+      cap: it stops at the first call in which the attacker takes the token over a
+      socket of its own.
 
   `claim --token-socket 3`, the token on its way out (TOKEN is the one the test's server
   answers the claim with; OUT is where the child's standard output is written):
@@ -86,8 +88,7 @@ def peer(sock):
 def spawn(muster, args, stdout_pipe=False, with_socket=True):
     """`muster args... --token-socket 3`: the child, the caller's end of the pair, and
     with `stdout_pipe` the read end of a pipe on the child's standard output.
-    Without `with_socket`, `muster args...` and no socket. With `stop`, sends SIGSTOP
-    immediately after spawn to hold the dumpable window open."""
+    Without `with_socket`, `muster args...` and no socket."""
     actions, close_after = [], []
     caller = None
     if with_socket:
@@ -528,7 +529,11 @@ def attacker(pid, token, counts, stop, stdout_id=None):
 
 
 def race(muster, token, trials, args, trusting):
-    counts = {k: 0 for k in ("written", "refused", "unwritten", "window_copies", "late_copies",
+    """`trials` calls against the attacker. A `trusting` caller's calls are the control,
+    and `trials` their cap: it stops once the attacker has taken the token over a socket
+    it forged. A call misses when the child hides itself before SIGSTOP lands, which is
+    chance; every call missing is not."""
+    counts = {k: 0 for k in ("trials", "written", "refused", "unwritten", "window_copies", "late_copies",
                              "late_files", "forged_sent", "stolen_sockets", "stolen",
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES))}
     exits = []
@@ -544,6 +549,9 @@ def race(muster, token, trials, args, trusting):
         stop.set()
         thief.join(5)
         exits.append(os.waitstatus_to_exitcode(status))
+        counts["trials"] += 1
+        if trusting and counts["stolen_from_forged"]:
+            break
     counts["exits"] = ",".join(sorted({str(e) for e in exits}))
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
 

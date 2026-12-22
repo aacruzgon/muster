@@ -533,6 +533,12 @@ fn an_attacker_in_the_window_never_gets_the_token() {
 /// The control for the test above: the same attacker against a caller that writes the
 /// token into the first socket it gets, without checking its peer, takes the token. So
 /// the attacker is able, and the peer check is what stops it.
+///
+/// A trial misses by chance, when the binary hides itself before the attacker's SIGSTOP
+/// lands, so the script tries until one lands, up to 1000. A trial missed about 1 time in
+/// 100 on the Debian PC under contention, and 96 in 100 with the test starved of CPU
+/// (niced, on one CPU with four busy loops); even there all 1000 miss by chance about
+/// once in 10^16 runs, so that many misses mean a broken attacker.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
@@ -544,7 +550,7 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
     let (run, out) = socket_caller(
         &m,
         python,
-        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "10"],
+        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "1000"],
         &["renew", "uwb-1"],
     );
     let c = counts(&run, &out);
