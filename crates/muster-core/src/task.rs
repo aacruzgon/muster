@@ -811,7 +811,7 @@ mod tests {
             report: Some("done".to_owned()),
         });
         assert_eq!(Task::new(parts(closed)).unwrap().text_len(), 18);
-        // A run's report (4) and evidence, as compact JSON: {"pr":5} is 8, {"n":"ñ"} is 9.
+        // A run's report and evidence, as compact JSON: ["ñ ok",{"pr":5},[{"n":"ñ"}]].
         let mut following = parts(TaskState::Open);
         following.procedure = Some(Box::new(
             serde_json::from_value(serde_json::json!({
@@ -822,7 +822,7 @@ mod tests {
             }))
             .unwrap(),
         ));
-        assert_eq!(Task::new(following).unwrap().text_len(), 14 + 4 + 8 + 9);
+        assert_eq!(Task::new(following).unwrap().text_len(), 14 + 29);
         // A question (3), its options (2 + 1) and its answer (3).
         let mut asked = parts(TaskState::Open);
         asked.decisions = vec![

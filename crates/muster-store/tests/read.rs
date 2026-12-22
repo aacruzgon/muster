@@ -2625,6 +2625,60 @@ fn a_row_that_doesnt_decode_is_skipped_by_ready_and_refused_by_task() {
     });
 }
 
+/// A malformed run, which the schema takes since `procedure` is `FLEXIBLE`, is its own task's
+/// failure: `ready` lists the rest, whether the fault is in a field the rules read or in one
+/// the candidates leave out, and `list` can size the page.
+#[test]
+fn a_malformed_run_is_skipped_by_ready_and_fails_no_page() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        for n in 1..=6 {
+            put(&server, &task_of(parts(&format!("uwb-{n}")))).await;
+        }
+        let run = |n: u32, change: &str| {
+            format!(
+                "UPDATE task:['uwb', {n}] SET priority = 0, procedure = object::extend({{ \
+                 name: 'pr', version: 1, step: 'build', since: '2026-11-24T12:00:00Z', round: 1, \
+                 rounds: {{ build: 1 }}, heads: [], start: {{}}, evidence: {{}}, authors: [], \
+                 breaches: 0 }}, {change});"
+            )
+        };
+        server
+            .sql(&format!(
+                "CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
+                 version = 1, defined_by = 'mac:a', defined_at = time::now(), \
+                 definition = {{ step: [{{ name: 'build', kind: 'work' }}] }}; {}{}{}{}{}",
+                run(1, "{ version: 9 }"),
+                run(2, "{ report: 5 }"),
+                run(3, "{ evidence: 'none' }"),
+                run(4, "{ start: { n: [1] } }"),
+                run(5, "{}"),
+            ))
+            .await
+            .unwrap();
+        for project in [None, Some("uwb")] {
+            for limit in [1, 2, 10] {
+                let query = ReadyQuery {
+                    project: project.map(|p| p.parse().unwrap()),
+                    ..ready_in("uwb", &[], limit)
+                };
+                let ready = store.ready(&query, now()).await.unwrap();
+                let want = &["uwb-5", "uwb-6"][..ready.len()];
+                assert_eq!(ids(&ready), want);
+                assert_eq!(ready.len(), 2.min(usize::try_from(limit).unwrap()));
+            }
+        }
+        for bad in ["uwb-2", "uwb-3", "uwb-4"] {
+            assert_eq!(store.text_lens(&[tid(bad)]).await.unwrap().len(), 1);
+            let e = store.task(&tid(bad)).await.unwrap_err();
+            assert!(matches!(e, StoreError::Unavailable(_)), "{bad}: {e:?}");
+        }
+    });
+}
+
 /// `ready`'s query prunes a task deferred past `now`, and only that: at the instant its
 /// deferral ends it is listed, as `assess` lists it, so the prune drops nothing `assess`
 /// would hand out.

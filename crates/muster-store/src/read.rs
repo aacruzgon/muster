@@ -74,20 +74,23 @@ const READY_PAGE: i64 = 200;
 
 /// [`Task::text_len`] of a task row, in SurrealQL: `string::len` counts characters, as
 /// `text_len` does. `labels` is a set, which `array::join` takes only as an array.
-/// `encoding::json::encode` writes the compact JSON `text_len` counts of a run's evidence, as
-/// it does of an event's snapshots. A macro, so that `concat!` splices it into the queries' literals.
+/// `encoding::json::encode` writes the compact JSON `text_len` counts of a run, as it does of an
+/// event's snapshots, and takes a value of any type, so a malformed run fails its own decode and
+/// not the page. No closures (`array::map`): 4.0.1 spends time on one for every row, even where
+/// the `IF` around it skips it. A macro, so that `concat!` splices it into the queries' literals.
 macro_rules! text_len {
     () => {
         "string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
         + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
         + string::len(blocked.reason ?? '') + string::len(report ?? '') \
-        + (IF procedure = NONE { 0 } ELSE { string::len(procedure.report ?? '') \
-            + string::len(encoding::json::encode(procedure.start ?? {})) \
-            + math::sum(object::values(procedure.evidence ?? {}) \
-                .map(|$e| string::len(encoding::json::encode($e.fields)))) }) \
-        + (IF decisions = NONE { 0 } ELSE { math::sum(decisions.map(|$d| \
-            string::len($d.question) + string::len(array::join($d.options, '')) \
-            + string::len($d.answer ?? ''))) })"
+        + (IF procedure = NONE AND decisions = NONE { 0 } ELSE { \
+            (IF procedure = NONE { 0 } ELSE { string::len(encoding::json::encode( \
+                [procedure.report, procedure.start, IF type::is_object(procedure.evidence) { \
+                    object::values(procedure.evidence).fields } ELSE { [] }])) }) \
+            + (IF decisions = NONE { 0 } ELSE { \
+                string::len(array::join(decisions.question, '')) \
+                + string::len(array::join(array::flatten(decisions.options), '')) \
+                + string::len(array::join(decisions[WHERE answer != NONE].answer, '')) }) })"
     };
 }
 pub(crate) use text_len;
@@ -523,9 +526,28 @@ pub(crate) async fn ready(
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let found = ready_listed(&tx, project, labels, now, limit, bytes).await?;
-                let ids: Vec<TaskId> = found.into_iter().map(|t| t.id).collect();
-                tasks_by_id(&tx, &ids).await
+                // A record that is wrong only in a field the candidates leave out is found
+                // here, when it is read whole: the list is made again without it.
+                let mut broken = BTreeSet::new();
+                loop {
+                    let found =
+                        ready_listed(&tx, project, labels, now, limit, bytes, &broken).await?;
+                    let ids: Vec<TaskId> = found.into_iter().map(|t| t.id).collect();
+                    let known = broken.len();
+                    let mut tasks = Vec::new();
+                    for (id, task) in decoded_by_id(&tx, &ids).await? {
+                        match task {
+                            Ok(task) => tasks.push(task),
+                            Err(bad) => {
+                                log_not_ready(&id.to_string(), &bad);
+                                broken.insert(id);
+                            }
+                        }
+                    }
+                    if broken.len() == known {
+                        return Ok(tasks);
+                    }
+                }
             }
             .await;
             (tx, result)
@@ -543,7 +565,9 @@ pub(crate) async fn ready_revisions(
     store
         .read(|tx| async move {
             let result = async {
-                let found = ready_listed(&tx, None, &[], now, usize::MAX, u64::MAX).await?;
+                let found =
+                    ready_listed(&tx, None, &[], now, usize::MAX, u64::MAX, &BTreeSet::new())
+                        .await?;
                 let mut ready: Vec<(TaskId, Revision)> = found
                     .into_iter()
                     .filter(|t| t.status() == Status::Open)
@@ -560,7 +584,7 @@ pub(crate) async fn ready_revisions(
 
 /// The tasks `ready` lists, in its order, without their large fields
 /// ([`crate::procedure::large_fields`] read as empty: never to be handed out): candidates are judged until `limit` are
-/// ready or their sizes reach `bytes`.
+/// ready or their sizes reach `bytes`. The tasks of `broken` are passed over.
 async fn ready_listed(
     tx: &Tx,
     project: Option<&ProjectKey>,
@@ -568,6 +592,7 @@ async fn ready_listed(
     now: Timestamp,
     limit: usize,
     bytes: u64,
+    broken: &BTreeSet<TaskId>,
 ) -> Result<Vec<Task>, Fail> {
     let at = to_datetime(now)?;
     let mut found = Vec::new();
@@ -592,16 +617,14 @@ async fn ready_listed(
             // of the list stands, so one bad record can't hide all the work.
             let c = match candidate(row) {
                 Ok(c) => c,
-                Err(BadTask::Invariant(violation)) => {
-                    tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
-                    continue;
-                }
-                Err(BadTask::Decode(bad)) => {
-                    let error: &dyn core::error::Error = &bad;
-                    tracing::error!(%key, error, "a task record doesn't decode; not ready");
+                Err(bad) => {
+                    log_not_ready(&key, &bad);
                     continue;
                 }
             };
+            if broken.contains(&c.loaded.task.id) {
+                continue;
+            }
             if matches!(assess(&c.loaded.facts(now)), Readiness::Ready(_)) {
                 found.push(c.loaded.task);
                 total = total.saturating_add(c.size);
@@ -614,6 +637,19 @@ async fn ready_listed(
             return Ok(found);
         }
         start += READY_PAGE;
+    }
+}
+
+/// Logs why `ready` passes a record over.
+fn log_not_ready(key: &str, bad: &BadTask) {
+    match bad {
+        BadTask::Invariant(violation) => {
+            tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
+        }
+        BadTask::Decode(bad) => {
+            let error: &dyn core::error::Error = bad;
+            tracing::error!(%key, error, "a task record doesn't decode; not ready");
+        }
     }
 }
 
@@ -638,6 +674,18 @@ pub(crate) async fn task(store: &SurrealStore, id: &TaskId) -> StoreResult<Task>
 /// The tasks of `ids`, read whole, in that order. They were found in the same snapshot, so
 /// one missing is [`Missing::Task`] as for [`task`].
 async fn tasks_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Task>, Fail> {
+    decoded_by_id(tx, ids)
+        .await?
+        .into_iter()
+        .map(|(_, task)| task.map_err(Fail::from))
+        .collect()
+}
+
+/// As [`tasks_by_id`], a record that doesn't decode or breaks an invariant in its place.
+async fn decoded_by_id(
+    tx: &Tx,
+    ids: &[TaskId],
+) -> Result<Vec<(TaskId, Result<Task, BadTask>)>, Fail> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -645,12 +693,13 @@ async fn tasks_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Task>, Fail> {
     let mut res = tx.run(Stmt::new(TASKS_BY_ID).bind(IDS, records)).await?;
     let mut read = std::collections::BTreeMap::new();
     for row in rows(&mut res, 0)? {
-        let task = stored_task(row).map_err(Fail::from)?;
-        read.insert(task.id.clone(), task);
+        let id = task_id(decode(row["key"].clone())?)?;
+        read.insert(id, stored_task(row));
     }
     ids.iter()
         .map(|id| {
             read.remove(id)
+                .map(|task| (id.clone(), task))
                 .ok_or_else(|| not_found(Missing::Task(id.clone())))
         })
         .collect()
