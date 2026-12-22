@@ -244,8 +244,9 @@ other and the orchestrator.
   guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
   after workspaces so `agy`'s working directory stays `cwd`, and never touching
   `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
-  folders only and allowing, through rules added to your own permissions, reads (`read_file(...)`)
-  of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
+  folders only and allowing, through `permissions.allow` rules in that file (your kept `read_file`
+  rules, then the ones rex-agent adds; your own settings file is never changed), reads
+  (`read_file(...)`) of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
   `<repo>/.git` (without them an `agy` worker in `--mode auto` stopped at "Allow access to this
   file? Read: <worktree>/.git"), and writes (`write_file(...)`) to exactly what `git commit`
   needs: `<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `<repo>/.git/refs` and
