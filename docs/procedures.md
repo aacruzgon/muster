@@ -93,8 +93,9 @@ The task's `procedure` field holds:
 | --- | --- |
 | `name`, `version` | the definition it follows |
 | `step`, `since` | the current step, and when the run entered it (`musterd`'s clock) |
-| `round` | how many times the run has entered its current step (`audit` round 2 is a re-audit) |
+| `round`, `rounds` | how many times the run has entered its current step (`audit` round 2 is a re-audit), and each step it has entered |
 | `head`, `heads` | the current head, and every head the run has seen (at most 64), so a late report of an old one is known as stale |
+| `start` | the evidence the run started with |
 | `evidence` | the latest accepted evidence of each step, with who reported it and when: `{step: {fields, by, at, round}}` |
 | `report` | the report of the `work` step's last pass, which the run's end closes the task with |
 | `authors` | every agent that held the run's `work` step, and every agent that reported a new head while holding the run's claim or a spawned task's |
@@ -272,7 +273,7 @@ DEFINE FIELD IF NOT EXISTS decisions ON task TYPE option<array<{
 - The migration also redefines the event table's `append_only` guard, so that the archive keeps each task's newest procedure event and newest decision event ([Export, import and restore](#export-import-and-restore)). The contract task checks it on 4.0.1 with rows.
 - `procedure`, `serves` and `decisions` are optional fields on a table with rows, so they need no `MIGRATE EXISTING ROWS`. `serves` is one literal object type, not an `option<object>` with a `DEFINE FIELD` for each sub-field as `claim` has: 4.0.1 refuses a required sub-field (`serves.task ON task TYPE record<task>`) on a `SCHEMAFULL` table with rows at compatibility level 4 ("add MIGRATE EXISTING ROWS"). The literal type takes a whole `{task, step, round}` or `NONE`, and refuses a missing, extra or mistyped key.
 - The event `verb`, the notice `kind` and a subscription's `notices` widen with an `ALTER FIELD ... TYPE`, which, like [the agy kind](data-model.md#the-agy-kind), needs no named migration. Checked on 4.0.1 with rows, in the PR #307 audit: each `ALTER` is accepted, its verification finishes at once (`verb` and `kind` are listed in `guaranteed`), and the new values are written. The notice `kind`'s `UNIQUE` index `notice_once` doesn't stop a widening `ALTER`, and stays `ready`; a narrowing one is refused, as expected.
-- A run's evidence has keys that vary by definition, so `procedure` is `FLEXIBLE`, as `event.before` is. `muster-core`'s `Run` decodes it, and a row that doesn't decode is an invariant violation (exit 9), as for any task record ([Data model](data-model.md)). Checked on 4.0.1 with rows, in the PR #307 audit: nested keys of any depth are kept, a value that isn't an object is refused, and `procedure` and `serves` are listed in `guaranteed` at once.
+- A run's evidence has keys that vary by definition, so `procedure` is `FLEXIBLE`, as `event.before` is. `muster-core`'s `Run` decodes it, and a row that doesn't decode is `StoreError::Unavailable` (exit 6), as for any task record ([Data model](data-model.md)). Checked on 4.0.1 with rows, in the PR #307 audit: nested keys of any depth are kept, a value that isn't an object is refused, and `procedure` and `serves` are listed in `guaranteed` at once.
 - `task_run` builds on a table with rows to `ready`, and 4.0.1's planner uses it (`IndexScan`) for a prefix by project, procedure name and step, and by project and procedure name; an update of `procedure.step` moves the task's entry, and a `NONE` run leaves no match. The contract task repeats the check at N4's scale, as the task status index was checked ([Data model](data-model.md#the-task-status-index)).
 - The `procedure` table's guard refuses an `UPDATE` and a `DELETE` on 4.0.1, and a second `CREATE` of an existing version is refused ("already exists").
 
