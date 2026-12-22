@@ -632,7 +632,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         .filter(|id| open.contains(*id))
         .filter_map(|id| {
             let n = downstream(&edges, &open, id);
-            Some((*tasks.get(id)?, *display.get(id)?, n)).filter(|_| n > 0)
+            (n > 0).then_some((*tasks.get(id)?, *display.get(id)?, n))
         })
         .collect();
     leverage.sort_by(|(a, _, n), (b, _, m)| m.cmp(n).then(a.id.cmp(&b.id)));
@@ -763,16 +763,9 @@ mod tests {
         assert_eq!(asked, []);
         assert_eq!(second.roots, first.roots);
         // A link moves its ends' revisions.
-        let moved = task("mus-4", "open", "task");
-        all[3] = serde_json::from_value(
-            serde_json::to_value(moved)
-                .map(|mut v| {
-                    v["rev"] = json!(2);
-                    v
-                })
-                .expect("JSON"),
-        )
-        .expect("a task");
+        let mut moved = serde_json::to_value(&all[3]).expect("JSON");
+        moved["rev"] = json!(2);
+        all[3] = serde_json::from_value(moved).expect("a task");
         let (_, asked) = read(&all, Some(&second));
         assert_eq!(asked, [id("mus-9"), id("mus-1")]);
     }

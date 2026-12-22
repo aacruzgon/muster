@@ -409,26 +409,26 @@ impl Window {
     }
 }
 
-fn draw_wide(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options) -> u16 {
-    let w = c.width();
-    let h = c.height();
-    let panel = w >= PANEL_AT;
+fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: &Frontier<'_>, options: &Options) -> u16 {
+    let cols = c.width();
+    let lines = c.height();
+    let panel = cols >= PANEL_AT;
     let left = if panel { PANEL_W + 3 } else { 1 };
     spans_in(
         c,
         left,
         2,
-        w.saturating_sub(left + 1),
-        &summary(m, f, options),
+        cols.saturating_sub(left + 1),
+        &summary(m, picture, options),
     );
-    let stacks = f.bands.iter().any(|b| b.folded() > 0);
+    let stacks = picture.bands.iter().any(|band| band.folded() > 0);
     let stack_w = if stacks { STACK_W } else { 0 };
     let graph_x = left + LABEL_W;
-    let room = w.saturating_sub(graph_x + stack_w + 1);
-    let lay = layout(f, room);
+    let room = cols.saturating_sub(graph_x + stack_w + 1);
+    let lay = layout(picture, room);
     // The graph, what is elsewhere, and what `e` does, then the key row.
     let foot = 2;
-    let rows = h.saturating_sub(TOP + 1 + foot);
+    let rows = lines.saturating_sub(TOP + 1 + foot);
     let total = lay.height;
     let most = to_u16(total.saturating_sub(usize::from(rows)));
     let window = Window {
@@ -436,10 +436,10 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options)
         rows,
     };
     if panel {
-        draw_panel(m, c, f, options, &lay, window);
-        c.vrule(PANEL_W + 1, 2, h.saturating_sub(3), Ink::Line);
+        draw_panel(m, c, picture, options, &lay, window);
+        c.vrule(PANEL_W + 1, 2, lines.saturating_sub(3), Ink::Line);
     }
-    if f.nodes.is_empty() {
+    if picture.nodes.is_empty() {
         c.text(
             left,
             TOP,
@@ -448,59 +448,59 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options)
         );
     }
 
-    let col_x = |k: usize| graph_x + to_u16(k) * (lay.node_w + GAP);
-    draw_edges(c, f, options, &lay, window, &col_x);
-    for (band, &(top, height)) in f.bands.iter().zip(&lay.bands) {
-        draw_label(c, band, f.known, (left, top, height), window);
+    let col_x = |column: usize| graph_x + to_u16(column) * (lay.node_w + GAP);
+    draw_edges(c, picture, options, &lay, window, &col_x);
+    for (band, &(top, height)) in picture.bands.iter().zip(&lay.bands) {
+        draw_label(c, band, picture.known, (left, top, height), window);
         for id in &band.tasks {
-            let (Some(node), Some(&k)) = (f.nodes.get(*id), lay.column.get(*id)) else {
+            let (Some(node), Some(&column)) = (picture.nodes.get(*id), lay.column.get(*id)) else {
                 continue;
             };
             if let Some(&row) = lay.rows.get(&Slot {
                 task: id,
-                column: k,
+                column: column,
             }) {
-                let area = (col_x(k), row, lay.node_w);
-                draw_node(m, c, f, options, node, area, window);
+                let area = (col_x(column), row, lay.node_w);
+                draw_node(m, c, picture, options, node, area, window);
             }
         }
         // What the columns have no room for is folded here too.
         let deeper = band
             .tasks
             .iter()
-            .filter(|t| !lay.column.contains_key(*t))
+            .filter(|task| !lay.column.contains_key(*task))
             .count();
         if band.folded() + deeper > 0 {
-            draw_stack(c, band, deeper, w.saturating_sub(STACK_W), top, window);
+            draw_stack(c, band, deeper, cols.saturating_sub(STACK_W), top, window);
         }
     }
 
-    let foot_y = h.saturating_sub(3);
-    let elsewhere: usize = f.elsewhere.iter().map(Band::folded).sum();
+    let foot_y = lines.saturating_sub(3);
+    let elsewhere: usize = picture.elsewhere.iter().map(Band::folded).sum();
     if elsewhere > 0 {
         c.text_in(
             left,
             foot_y,
             &format!(
                 "+{elsewhere} open in {} with nothing on the frontier",
-                more_bands(f.elsewhere.len())
+                more_bands(picture.elsewhere.len())
             ),
-            w.saturating_sub(left + 1),
+            cols.saturating_sub(left + 1),
             Pen::new(Ink::Fg2),
         );
     }
-    let closed: usize = f.closed_folded.values().sum();
+    let closed: usize = picture.closed_folded.values().sum();
     if closed > 0 {
         c.text_in(
             left,
             foot_y + 1,
             "◀ closed work folds into its epic band · e expands",
-            w.saturating_sub(left + 1),
+            cols.saturating_sub(left + 1),
             Pen::new(Ink::Fg3),
         );
     }
     let below = total.saturating_sub(window.from + usize::from(rows));
-    let right = w.saturating_sub(18);
+    let right = cols.saturating_sub(18);
     if window.from > 0 {
         more_marker(c, right, 3, 17, window.from, true);
     }
@@ -641,10 +641,10 @@ const fn nothing(known: bool, none: &'static str) -> &'static str {
 fn draw_node(
     m: &Model<'_>,
     c: &mut Canvas,
-    f: &Frontier<'_>,
+    picture: &Frontier<'_>,
     options: &Options,
     node: &Node<'_>,
-    (x, row, w): (u16, usize, u16),
+    (x, row, across): (u16, usize, u16),
     window: Window,
 ) {
     let bg = match node.display {
@@ -654,13 +654,13 @@ fn draw_node(
     };
     let ink = status_ink(node.display);
     let id = &node.task.id;
-    let note = aside(m, node);
-    let on_path = options.critical && f.critical.contains(&id);
-    let edge = match &note {
+    let beside = aside(m, node);
+    let on_path = options.critical && picture.critical.contains(&id);
+    let edge = match &beside {
         Some((_, warn @ (Ink::Warn | Ink::Alarm))) => Some(("▌", *warn)),
         _ => on_path.then_some(("┃", Ink::Fg)),
     };
-    if let Some(text) = badge(f, node) {
+    if let Some(text) = badge(picture, node) {
         // Over the node, on the free row; the graph's first row has the pane's blank
         // one above it.
         let y = match row.checked_sub(1) {
@@ -674,15 +674,15 @@ fn draw_node(
                 Ink::Fg2
             };
             let text = format!(" {text} ");
-            c.text_right(x + w - 1, y, &text, Pen::bold(Ink::Pane).on(chip));
+            c.text_right(x + across - 1, y, &text, Pen::bold(Ink::Pane).on(chip));
         }
     }
     if let Some(y) = window.at(row) {
-        c.panel(Rect::new(x, y, w, 1), bg);
+        c.panel(Rect::new(x, y, across, 1), bg);
         let head = format!("{} {id}", node.display.glyph());
-        let at = c.text_in(x + 1, y, &head, w - 1, Pen::bold(ink).on(bg));
+        let at = c.text_in(x + 1, y, &head, across - 1, Pen::bold(ink).on(bg));
         let ring = strip(m, id).filter(|_| node.display == Display::Claimed);
-        let mut right = x + w - 1;
+        let mut right = x + across - 1;
         if let Some(s) = ring {
             let left = s.lease_until.duration_since(m.now);
             let share = (left.as_secs_f64() / LEASE.as_secs_f64()).clamp(0.0, 1.0);
@@ -691,14 +691,14 @@ fn draw_node(
                 Attention::LeaseEnding | Attention::Quiet => Tone::Warn,
                 Attention::None | Attention::Waiting => Tone::Calm,
             };
-            right = x + w - 3;
+            right = x + across - 3;
             c.mark(
                 Rect::new(right, y, 2, 1),
                 Graphic::Lease { left: share, tone },
             );
             right -= 1;
         }
-        if let Some((text, ink)) = &note {
+        if let Some((text, ink)) = &beside {
             // Left of the ring, when it leaves the id clear.
             if right.saturating_sub(to_u16(width(text))) > at {
                 c.text_right(right, y, text, Pen::new(*ink).on(bg));
@@ -707,10 +707,10 @@ fn draw_node(
         if let Some((mark, ink)) = edge {
             c.text(x, y, mark, Pen::bold(ink).on(bg));
         }
-        c.hot(Rect::new(x, y, w, 1), Target::Task(id.clone()));
+        c.hot(Rect::new(x, y, across, 1), Target::Task(id.clone()));
     }
     if let Some(y) = window.at(row + 1) {
-        c.panel(Rect::new(x, y, w, 1), bg);
+        c.panel(Rect::new(x, y, across, 1), bg);
         let title_ink = if node.display == Display::Closed {
             Ink::Fg3
         } else {
@@ -720,13 +720,13 @@ fn draw_node(
             x + 1,
             y,
             node.task.title.as_str(),
-            w - 2,
+            across - 2,
             Pen::new(title_ink).on(bg),
         );
         if let Some((mark, ink)) = edge {
             c.text(x, y, mark, Pen::bold(ink).on(bg));
         }
-        c.hot(Rect::new(x, y, w, 1), Target::Task(id.clone()));
+        c.hot(Rect::new(x, y, across, 1), Target::Task(id.clone()));
     }
 }
 

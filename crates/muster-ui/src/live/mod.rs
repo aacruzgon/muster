@@ -227,14 +227,8 @@ struct View {
     focus_ask: Option<mpsc::Sender<FocusAsk>>,
     /// What the focus reader read.
     focus_read: Option<Receiver<Dossiers>>,
-    /// The graph's hops, folds, critical path and scroll.
-    graph: screens::graph::Options,
-    /// Asks the graph reader for the edges of the tasks as they are now.
-    graph_ask: Option<mpsc::Sender<GraphAsk>>,
-    /// What the graph reader read.
-    graph_read: Option<Receiver<Answer<GraphRead>>>,
-    /// The furthest the graph on screen scrolls.
-    graph_most: u16,
+    /// The dependency graph: what is asked of it and its reader.
+    graph: GraphPane,
     /// The first strip the agents' list shows, kept while the screen is elsewhere.
     agents_from: u16,
     /// The agents' list in the frame on screen, for the keys and the wheel.
@@ -260,6 +254,29 @@ struct View {
     redraw: Option<&'static str>,
     /// The last background the pane answered, so the trace notes a change once.
     background: Option<f64>,
+}
+
+/// The graph as the view keeps it.
+#[derive(Debug, Default)]
+struct GraphPane {
+    /// Its hops, folds, critical path and scroll.
+    options: screens::graph::Options,
+    /// Asks the reader for the edges of the tasks as they are now.
+    ask: Option<mpsc::Sender<GraphAsk>>,
+    /// What the reader read.
+    read: Option<Receiver<Answer<GraphRead>>>,
+    /// The furthest the graph on screen scrolls.
+    most: u16,
+}
+
+impl GraphPane {
+    fn new(ask: Option<mpsc::Sender<GraphAsk>>, read: Option<Receiver<Answer<GraphRead>>>) -> Self {
+        Self {
+            ask,
+            read,
+            ..Self::default()
+        }
+    }
 }
 
 /// One frame's escapes and what the trace says of it.
@@ -374,10 +391,7 @@ impl View {
             details: Vec::new(),
             focus_ask: r.focus_ask,
             focus_read: r.focus_read,
-            graph: screens::graph::Options::default(),
-            graph_ask: r.graph_ask,
-            graph_read: r.graph_read,
-            graph_most: 0,
+            graph: GraphPane::new(r.graph_ask, r.graph_read),
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -448,7 +462,7 @@ impl View {
                 self.ask_focus();
                 self.ask_graph();
             }
-            if let Some(rx) = &self.graph_read {
+            if let Some(rx) = &self.graph.read {
                 while let Ok(read) = rx.try_recv() {
                     self.snapshot.graph = Some(read);
                     dirty = true;
@@ -801,12 +815,12 @@ impl View {
         };
         let Some(scroll) = top else {
             if self.screen.view() == Screen::Graph {
-                let next = i32::from(self.graph.from)
+                let next = i32::from(self.graph.options.from)
                     .saturating_add(lines)
-                    .clamp(0, i32::from(self.graph_most));
+                    .clamp(0, i32::from(self.graph.most));
                 let next = u16::try_from(next).unwrap_or(0);
-                let moved = next != self.graph.from;
-                self.graph.from = next;
+                let moved = next != self.graph.options.from;
+                self.graph.options.from = next;
                 return if moved { Step::Redraw } else { Step::Stay };
             }
             let Some(list) = self.agents else {
@@ -917,12 +931,13 @@ impl View {
 
     /// The graph's own keys: the hops drawn, the critical path, closed work.
     fn graph_key(&mut self, k: char) -> Step {
-        let hops = self.graph.hops;
+        let options = &mut self.graph.options;
+        let hops = options.hops;
         match k {
-            '+' | '=' => self.graph.hops = hops.saturating_add(1).min(MOST_HOPS),
-            '-' => self.graph.hops = hops.saturating_sub(1),
-            'c' => self.graph.critical = !self.graph.critical,
-            _ => self.graph.expand = !self.graph.expand,
+            '+' | '=' => options.hops = hops.saturating_add(1).min(MOST_HOPS),
+            '-' => options.hops = hops.saturating_sub(1),
+            'c' => options.critical = !options.critical,
+            _ => options.expand = !options.expand,
         }
         Step::Redraw
     }
@@ -930,7 +945,7 @@ impl View {
     /// Asks the graph reader for the edges of the tasks as they are, while the graph is
     /// open: those whose tasks haven't changed are kept, so a still board costs nothing.
     fn ask_graph(&self) {
-        let Some(tx) = &self.graph_ask else {
+        let Some(tx) = &self.graph.ask else {
             return;
         };
         if self.screen.view() == Screen::Graph && self.snapshot.answered_at.is_some() {
@@ -1074,7 +1089,7 @@ impl View {
             *scroll = (*scroll).min(most);
         } else if screen.view() == Screen::Graph {
             // The panel describes the task under the pointer, found on the last frame.
-            self.graph.pointed = self.hover.and_then(|(x, y)| {
+            self.graph.options.pointed = self.hover.and_then(|(x, y)| {
                 self.hot
                     .iter()
                     .rev()
@@ -1084,8 +1099,9 @@ impl View {
                         _ => None,
                     })
             });
-            self.graph_most = screens::graph::draw_with(&model, &mut canvas, screen, &self.graph);
-            self.graph.from = self.graph.from.min(self.graph_most);
+            let options = &mut self.graph.options;
+            self.graph.most = screens::graph::draw_with(&model, &mut canvas, screen, options);
+            options.from = options.from.min(self.graph.most);
         } else {
             screens::draw(screen, &model, &mut canvas);
         }
@@ -1766,10 +1782,7 @@ mod tests {
             details: Vec::new(),
             focus_ask: None,
             focus_read: None,
-            graph: screens::graph::Options::default(),
-            graph_ask: None,
-            graph_read: None,
-            graph_most: 0,
+            graph: super::GraphPane::default(),
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -1955,22 +1968,22 @@ mod tests {
         assert_eq!(view.screen, Screen::Graph);
         assert_eq!(view.screen.text_form(), Screen::GraphText);
         assert_eq!(Screen::GraphText.view(), Screen::Graph);
-        let hops = view.graph.hops;
+        let hops = view.graph.options.hops;
         assert_eq!(view.key('+'), Step::Redraw);
-        assert_eq!(view.graph.hops, hops + 1);
+        assert_eq!(view.graph.options.hops, hops + 1);
         for _ in 0..10 {
             view.key('-');
         }
-        assert_eq!(view.graph.hops, 0);
+        assert_eq!(view.graph.options.hops, 0);
         assert_eq!(view.key('c'), Step::Redraw);
-        assert!(!view.graph.critical);
+        assert!(!view.graph.options.critical);
         assert_eq!(view.key('e'), Step::Redraw);
-        assert!(view.graph.expand);
+        assert!(view.graph.options.expand);
         // j and k scroll as far as the frame drawn allows.
         assert_eq!(view.key('j'), Step::Stay);
-        view.graph_most = 3;
+        view.graph.most = 3;
         assert_eq!(view.key('j'), Step::Redraw);
-        assert_eq!(view.graph.from, 1);
+        assert_eq!(view.graph.options.from, 1);
         assert_eq!(view.key('k'), Step::Redraw);
         assert_eq!(view.key('k'), Step::Stay);
         // Elsewhere the graph's keys do nothing.
