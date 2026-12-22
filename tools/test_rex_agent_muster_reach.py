@@ -444,15 +444,18 @@ class UsersBroadRulesTest(Base):
                 self.assertNotIn(rule, allow)
                 self.assertIn("read_file(/Users/me/notes)", allow)
 
-    def test_only_allow_and_deny_of_the_users_permissions_are_copied(self):
-        # Of the user's permissions a worker's file takes allow and deny only: an `ask` rule, or
-        # any other key, stays theirs. That holds when the allow list changed and when it didn't,
-        # since an unchanged file would leave theirs to agy whole.
+    def test_only_allow_deny_and_ask_of_the_users_permissions_are_copied(self):
+        # Of the user's permissions a worker's file takes allow, deny and ask: an `ask` rule only
+        # makes a worker stop and ask, so it reaches the worker unchanged. Any other key stays
+        # theirs. That holds when the allow list changed and when it didn't, since an unchanged
+        # file would leave theirs to agy whole.
         for label, users in (("changed", ["read_file(/Users/me/notes)"]), ("unchanged", self.ours())):
             with self.subTest(allow=label):
-                perms = self.allow(users, ask=["command(git push)"])
-                self.assertEqual(sorted(perms), ["allow", "deny"])
+                perms = self.allow(users, ask=["command(git push)"], defaultMode="auto",
+                                   Allow=["command(cp)"])
+                self.assertEqual(sorted(perms), ["allow", "ask", "deny"])
                 self.assertEqual(perms["deny"], ["command(sleep *)"])
+                self.assertEqual(perms["ask"], ["command(git push)"])
 
     def test_each_dropped_kind_is_dropped_and_read_file_kept(self):
         for kind in ("command", "write_file", "read_url", "execute_url", "mcp", "unsandboxed",

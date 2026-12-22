@@ -4019,12 +4019,13 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
     on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
     `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
-    Of the user's own permissions, the deny rules are kept, and of their allow rules only the
-    `read_file` ones (agy_user_rule_kept, #349): no `command`, `write_file`, `read_url`,
-    `execute_url`, `mcp` or other kind. Of their permissions nothing else is copied: an `ask` rule
-    or any other key stays theirs, and the file takes allow and deny only, whether or not those
-    lists changed. This file's lists replace theirs. The user's own agy sessions keep all of
-    theirs. `non_workspace`, when not None, sets allowNonWorkspaceAccess (the file tools' writes
+    Of the user's own permissions, the deny and ask rules are kept whole (an `ask` rule only makes
+    a worker stop and ask, and not copying one would lose that restriction; the user's decision,
+    2026-12-22), and of their allow rules only the `read_file` ones (agy_user_rule_kept, #349): no
+    `command`, `write_file`, `read_url`, `execute_url`, `mcp` or other kind. No other key of their
+    permissions is copied, and the file takes allow, deny and ask only, whether or not those lists
+    changed. This file's lists replace theirs. The user's own agy sessions keep all of theirs.
+    `non_workspace`, when not None, sets allowNonWorkspaceAccess (the file tools' writes
     outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = []
@@ -4055,9 +4056,11 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
             rule = "write_file(%s)" % p
             if p and rule not in deny:
                 deny.append(rule)
+    ask = perms.get("ask") if isinstance(perms.get("ask"), list) else []
+    ask = [r for r in ask if isinstance(r, str)]
     if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []) \
             or set(perms) - {"allow", "deny"}:
-        settings["permissions"] = {"allow": allow, "deny": deny}
+        settings["permissions"] = {"allow": allow, "deny": deny, "ask": ask}
     path = os.path.join(d, "agy-settings.json")
     write_json(path, settings)
     return path
