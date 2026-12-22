@@ -434,10 +434,24 @@ class UsersBroadRulesTest(Base):
             self.assertTrue(self.ra.agy_user_rule_kept(rule), rule)
 
     def test_a_rule_with_anything_after_its_parenthesis_is_dropped(self):
-        # agy reads `read_file(/a) command(cp)` as one string, but it is two rules: the second
-        # runs a command outside the worker's sandbox, so the string is dropped whole.
+        # How agy reads `read_file(/a) command(cp)` is unmeasured, and its docs don't say. Read as
+        # one string it isn't a `kind(target)` rule, so it is dropped whole: if agy reads it as two
+        # rules, the second would allow `command(cp)`, which runs outside the worker's sandbox.
         for rule in ("read_file(/Users/me/notes) command(cp)", "read_file(/Users/me/notes)x",
                      "read_file(/Users/me/notes)read_file(/Users/me/x)"):
+            with self.subTest(rule=rule):
+                self.assertFalse(self.ra.agy_user_rule_kept(rule))
+                allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
+                self.assertNotIn(rule, allow)
+                self.assertIn("read_file(/Users/me/notes)", allow)
+
+    def test_a_target_with_a_parenthesis_is_dropped(self):
+        # A path can hold parentheses, and agy's `regex:` targets can hold groups
+        # (`read_file(regex:x(a|b))`). Telling such a target from two rules would need a parser
+        # that guesses how agy reads one, so a read_file rule with a parenthesis in its target is
+        # dropped.
+        for rule in ("read_file(/Users/me/notes (old))", "read_file(regex:x(a|b))",
+                     "read_file(/Users/me/notes))", "read_file(/Users/me/(notes)"):
             with self.subTest(rule=rule):
                 self.assertFalse(self.ra.agy_user_rule_kept(rule))
                 allow = self.allow([rule, "read_file(/Users/me/notes)"])["allow"]
