@@ -399,10 +399,10 @@ class UsersBroadRulesTest(Base):
                "git status --short", "gh pr checks 12", "npm test", "sd a b /Users/me/x",
                "xargs rm /Users/me")
 
-    def allow(self, users):
+    def allow(self, users, **more):
         os.makedirs(os.path.expanduser("~/.gemini/antigravity-cli"), exist_ok=True)
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
-            json.dump({"permissions": {"allow": users, "deny": ["command(sleep *)"]},
+            json.dump({"permissions": dict({"allow": users, "deny": ["command(sleep *)"]}, **more),
                        "trustedWorkspaces": ["/Users/me"]}, f)
         path = self.ra.write_agy_settings(self.tmp.name, [])
         with open(path) as f:
@@ -432,6 +432,16 @@ class UsersBroadRulesTest(Base):
             self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
         for rule in self.KEPT:
             self.assertTrue(self.ra.agy_user_rule_kept(rule), rule)
+
+    def test_only_allow_and_deny_of_the_users_permissions_are_copied(self):
+        # Of the user's permissions a worker's file takes allow and deny only: an `ask` rule, or
+        # any other key, stays theirs. That holds when the allow list changed and when it didn't,
+        # since an unchanged file would leave theirs to agy whole.
+        for label, users in (("changed", ["read_file(/Users/me/notes)"]), ("unchanged", self.ours())):
+            with self.subTest(allow=label):
+                perms = self.allow(users, ask=["command(git push)"])
+                self.assertEqual(sorted(perms), ["allow", "deny"])
+                self.assertEqual(perms["deny"], ["command(sleep *)"])
 
     def test_each_dropped_kind_is_dropped_and_read_file_kept(self):
         for kind in ("command", "write_file", "read_url", "execute_url", "mcp", "unsandboxed",

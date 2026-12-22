@@ -4017,9 +4017,11 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
     Of the user's own permissions, the deny rules are kept, and of their allow rules only the
     `read_file` ones (agy_user_rule_kept, #349): no `command`, `write_file`, `read_url`,
-    `execute_url`, `mcp` or other kind. This file's lists replace theirs. The user's own agy
-    sessions keep all of theirs. `non_workspace`, when not None, sets allowNonWorkspaceAccess (the
-    file tools' writes outside the workspace without asking)."""
+    `execute_url`, `mcp` or other kind. Of their permissions nothing else is copied: an `ask` rule
+    or any other key stays theirs, and the file takes allow and deny only, whether or not those
+    lists changed. This file's lists replace theirs. The user's own agy sessions keep all of
+    theirs. `non_workspace`, when not None, sets allowNonWorkspaceAccess (the file tools' writes
+    outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = []
     for folder in folders:
@@ -4049,8 +4051,9 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
             rule = "write_file(%s)" % p
             if p and rule not in deny:
                 deny.append(rule)
-    if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []):
-        settings["permissions"] = dict(perms, allow=allow, deny=deny)
+    if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []) \
+            or set(perms) - {"allow", "deny"}:
+        settings["permissions"] = {"allow": allow, "deny": deny}
     path = os.path.join(d, "agy-settings.json")
     write_json(path, settings)
     return path
