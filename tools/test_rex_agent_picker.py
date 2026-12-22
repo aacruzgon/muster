@@ -295,9 +295,11 @@ local exec_calls = array()
 local pick_calls = array()
 local api_calls = array()
 local client_calls = array()
+local log_calls = array()
 
 rex = {
   json = { decode = decode_fn, encode = json.encode },
+  log = function(msg) log_calls[#log_calls + 1] = msg end,
   match = { name = "<name>" },
   action = function(spec) actions[spec.name] = spec end,
   set = function(k, v) settings[k] = v end,
@@ -415,6 +417,7 @@ write_result({
   pick_calls = pick_calls,
   api_calls = api_calls,
   client_calls = client_calls,
+  log_calls = log_calls,
   has_resume_rule = settings["resume.trust.rex-agent"] ~= nil,
 })
 """
@@ -1379,6 +1382,9 @@ class AgentsLuaTest(unittest.TestCase):
              "Error: connecting to Rex server: no such host"),
             ({"ok": False, "timed_out": True, "stdout": "", "stderr": ""}, "no answer in 5 s"),
             ({"ok": True, "code": 0, "stdout": "{bad", "stderr": ""}, "rex gave no list of panes"),
+            # A JSON object is no list either, though it decodes to a table as a list does.
+            ({"ok": True, "code": 0, "stdout": '{"a":1}\n', "stderr": ""},
+             "rex gave no list of panes"),
         ]
         for answer, why in cases:
             with self.subTest(why=why):
@@ -1395,6 +1401,23 @@ class AgentsLuaTest(unittest.TestCase):
                     listed["result"].splitlines(),
                     self.MAC_LINES + ["Debian wasn't reached: " + why],
                 )
+
+    def test_an_answer_that_is_no_list_is_logged_and_an_empty_one_is_no_agents(self):
+        def answer(text):
+            scenario = self.debian_up()
+            scenario["rex_exec"]["debian do"] = {"ok": True, "code": 0, "stdout": text, "stderr": ""}
+            return self.go(scenario)
+
+        out = answer('{"error":"no"}\n')
+        self.assertEqual(out["log_calls"], [
+            'agents: `rex do` on debian answered with no list of panes: {"error":"no"}',
+        ])
+        # Rex prints an empty Lua table as {}: a Debian with no agents is no failure.
+        for text in ("{}\n", "[]\n"):
+            with self.subTest(text=text):
+                out = answer(text)
+                self.assertEqual([i["id"] for i in out["pick_calls"][0]["items"]], ["1", "2"])
+                self.assertEqual(out["log_calls"], [])
 
     def test_no_agents_anywhere_but_an_unreached_debian_says_so(self):
         out = self.go({"debian": "debian", "rex_exec": {"debian do": {"ok": False, "timed_out": True}}})

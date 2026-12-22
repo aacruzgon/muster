@@ -354,8 +354,13 @@ local function remote_panes(server, timeout)
   local code = string.format("return loadfile(%q)('agents').agent_panes()", SOURCE)
   local out, why = rex_cli(server, { "do", "-e", code, "--json" }, timeout)
   if not out then return nil, why end
-  local list = decode_json(out)
-  if not list then return nil, "rex gave no list of panes" end
+  -- Rex prints an empty Lua table as {}; any other object isn't a list of panes.
+  local list = (out:match("^%s*%[") or out:match("^%s*{%s*}%s*$")) and decode_json(out)
+  if not list then
+    rex.log("agents: `rex do` on " .. (server or "the Mac") .. " answered with no list of panes: "
+            .. cap_utf8(one_line(out), MAX_TITLE_CHARS))
+    return nil, "rex gave no list of panes"
+  end
   local panes = {}
   for _, p in ipairs(list) do
     if type(p) == "table" and type(p.session_id) == "string" and type(p.window_id) == "string"
