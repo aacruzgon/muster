@@ -2,7 +2,7 @@
 //! a time, each in a transaction of its own ([`muster_core::decide_expire_all`],
 //! [`Store::expire_all`]), so a worker still alive revives its claim by renewing
 //! (docs/backup-and-recovery.md, "Restore", step 7). A failure part way leaves the claims it
-//! ended ended; running it again ends the rest.
+//! ended ended, and both ways print them before the error; running it again ends the rest.
 //!
 //! Over the admin socket, the running `musterd` does it, with its clock. With `--direct`,
 //! it holds the exclusive admin lock and runs as `muster_admin` with this process's clock,
@@ -13,7 +13,7 @@ use std::io::Write;
 
 use jiff::Timestamp;
 use muster_core::ClockCheck;
-use muster_store::{Store, SurrealStore};
+use muster_store::{Store, StoreError, SurrealStore};
 
 use crate::admin::define_users::MUSTER_ADMIN;
 use crate::admin::env::Env;
@@ -31,15 +31,14 @@ pub(crate) async fn direct(
     let password = setup.password(MUSTER_ADMIN)?;
     let store = SurrealStore::open(setup.connect_options(MUSTER_ADMIN, &password)).await?;
     in_step(store.clock().check)?;
-    let ended = store.expire_all(Timestamp::now()).await?;
-    let claims: Vec<ExpiredClaim> = ended
-        .into_iter()
-        .map(|lease| ExpiredClaim {
-            task: lease.task,
-            holder: lease.holder,
-        })
-        .collect();
-    report(out, &claims)
+    let (ended, failure) = match store.expire_all(Timestamp::now()).await {
+        Ok(ended) => (ended, None),
+        Err(StoreError::ExpireAllStopped { ended, source }) => (ended, Some(*source)),
+        Err(error) => return Err(error.into()),
+    };
+    let claims: Vec<ExpiredClaim> = ended.into_iter().map(ExpiredClaim::from).collect();
+    report(out, &claims)?;
+    failure.map_or(Ok(()), |error| Err(error.into()))
 }
 
 /// Refuses to write while the clock is behind the change feed.
@@ -56,6 +55,14 @@ pub(crate) async fn over_socket(env: &Env, out: &mut impl Write) -> Result<(), A
     let path = socket::path_in(env)?;
     match socket::ask(&path, &Request::ExpireAll {}).await? {
         Reply::Expired { claims } => report(out, &claims),
+        Reply::Stopped {
+            claims,
+            code,
+            message,
+        } => {
+            report(out, &claims)?;
+            Err(AdminError::Refused { code, message })
+        }
         Reply::Failed { code, message } => Err(AdminError::Refused { code, message }),
         _ => Err(SocketError::Mismatched.into()),
     }

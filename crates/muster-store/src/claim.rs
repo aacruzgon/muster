@@ -308,10 +308,14 @@ pub(crate) async fn expire_leases(
 /// One transaction per task, as the reaper's: one for all of them was one commit, one change
 /// set of `task`'s feed with every held task whole, which past the SDK's 64 MiB limit on a
 /// reply no reader of the feed could read (GitHub #459).
+///
+/// Each claim it ends goes into `ended` as its transaction commits, so a failure part way
+/// leaves the caller those ended before it.
 pub(crate) async fn expire_all(
     store: &SurrealStore,
     now: Timestamp,
-) -> StoreResult<Vec<ExpiredLease>> {
+    ended: &mut Vec<ExpiredLease>,
+) -> StoreResult<()> {
     let held: Vec<TaskId> = store
         .read(|tx| async move {
             let result = async {
@@ -323,7 +327,6 @@ pub(crate) async fn expire_all(
             (tx, result)
         })
         .await?;
-    let mut ended = Vec::new();
     for id in &held {
         let one = store
             .write(|tx| async move {
@@ -339,7 +342,7 @@ pub(crate) async fn expire_all(
             .await?;
         ended.extend(one);
     }
-    Ok(ended)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
