@@ -1208,8 +1208,8 @@ fn audit665b_the_span_survives_a_call_dropped_part_way() {
 // ---------------------------------------------------------------------------------------------
 
 /// Many task-only commits (such as lease renewals) before a burst of large events: the failed
-/// page of `event` spans past those renewals into the burst. Walking the span must count
-/// `event`'s change sets rather than `task`'s, so the burst still costs at most one reply
+/// page of `event` spans past those renewals into the burst. Walking the span must not count
+/// `task`'s change sets as `event`'s, so the burst still costs at most one reply
 /// past the limit and every commit is read once, in order.
 #[test]
 fn many_task_only_commits_before_an_event_burst_cause_at_most_one_reset() {
@@ -1259,8 +1259,8 @@ fn many_task_only_commits_before_an_event_burst_cause_at_most_one_reset() {
 }
 
 /// Mirror of the renewals case: many event-only commits before a burst of large task-only
-/// commits. `event`'s page succeeds and `task`'s fails; walking `task`'s span must count
-/// `task`'s change sets rather than `event`'s, so the burst still costs at most one reset.
+/// commits. `event`'s page succeeds and `task`'s fails; walking the span must not
+/// count `event`'s change sets as `task`'s, so the burst still costs at most one reset.
 #[test]
 fn many_event_only_commits_before_a_task_burst_cause_at_most_one_reset() {
     run(|| async {
@@ -1305,5 +1305,114 @@ fn many_event_only_commits_before_a_task_burst_cause_at_most_one_reset() {
             resets, 1,
             "one reply past the limit for one burst: {resets} ({log:?})"
         );
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit of PR #705 (S1): another reader's reset takes a page of one table, and the burst is the
+// other table's.
+// ---------------------------------------------------------------------------------------------
+
+/// Another reader's reset takes this reader's page of `lost` table, at `start`, past which the
+/// feed holds what `burst` writes: about a hundred change sets on, a burst. How the reader
+/// catches up after it: no reply passes the limit, since the lost call's pages reached it.
+async fn a_page_lost_before_a_burst(lost: &str, burst: impl AsyncFnOnce(&ScratchServer)) {
+    let Some((server, _)) = env().await else {
+        return;
+    };
+    let patient = store_with_timeout(&server, PATIENT).await;
+    tiny_tasks_in(&patient, "small", 300).await;
+    let limit = NonZeroU32::new(100).unwrap();
+    let paging = FeedPaging::new();
+    let (small, _) = catch_up(&patient, &paging, Versionstamp::ZERO, limit, 100).await;
+    // Grown to pages of about a hundred, the lost one's size.
+    for _ in 0..8 {
+        let _ = patient
+            .changes_since_paged(small[0].versionstamp, limit, &paging)
+            .await
+            .unwrap();
+    }
+    let start = small[small.len() - 5].versionstamp;
+    burst(&server).await;
+
+    let needle = format!("SHOW CHANGES FOR TABLE {lost} SINCE {} LIMIT", start.get());
+    let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_query(&needle))
+        .await
+        .unwrap();
+    let mut options = as_user(&server, server.musterd().unwrap());
+    options.endpoint = format!("ws://{}", proxy.address());
+    options.max_reply = CAP;
+    options.transaction_timeout = PATIENT;
+    let through = SurrealStore::open(options).await.unwrap();
+    let call = through.changes_since_paged(start, limit, &paging);
+    let cut = async {
+        // Bounded, so that a call that never reaches its page fails instead of hanging.
+        let held = async {
+            while gate.arrived() == 0 {
+                tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(PATIENT / 2, held).await;
+        proxy.cut_all();
+    };
+    let (stalled, ()) = tokio::join!(call, cut);
+    assert!(stalled.is_err(), "{stalled:?}");
+    assert!(gate.arrived() >= 1, "the call was lost in its page");
+
+    let (read, log) = catch_up(&patient, &paging, start, limit, 400).await;
+    let mut all = whole_feed(&server).await;
+    all.retain(|set| set.versionstamp >= start);
+    assert_eq!(read, all, "every commit once, in order");
+    assert!(
+        !log.contains(&Call::Failed) && cut_short(&log) == 0,
+        "a reply past the limit for a burst that the lost page reached: {log:?}"
+    );
+}
+
+/// The `event` page is lost before `task`'s is asked for, and the burst is of `task` alone, as
+/// renewals of a task with a large body are.
+#[test]
+fn an_event_page_lost_to_anothers_reset_before_a_task_burst() {
+    run(|| {
+        a_page_lost_before_a_burst("event", async |server| {
+            for _ in 0..70 {
+                server
+                    .sql("UPDATE task:['small', 1] SET rev += 1 RETURN NONE")
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..40 {
+                server
+                    .sql(
+                        "UPDATE task:['small', 2] SET rev += 1, \
+                         body = string::repeat('m', 61440) RETURN NONE",
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+    });
+}
+
+/// The mirror: `event`'s page was read and held the first few of a burst of events, under the
+/// limit, and then the call was lost with its `task` page, though `task`'s feed soon ends.
+#[test]
+fn a_task_page_lost_to_anothers_reset_before_an_event_burst() {
+    run(|| {
+        a_page_lost_before_a_burst("task", async |server| {
+            for _ in 0..85 {
+                server.sql(SMALL).await.unwrap();
+            }
+            for _ in 0..40 {
+                server
+                    .sql(
+                        "CREATE event SET actor = 'admin', machine = 'musterd', \
+                         verb = 'expired', at = time::now(), \
+                         after = { text: string::repeat('m', 61440) } RETURN NONE",
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
     });
 }
