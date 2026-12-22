@@ -47,4 +47,4 @@
                                             │
                                             │ 30 checks: 30 ok → 5 Health
                                             │
-  1  overview    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                       at @overview
+  1  overview    2  graph    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit           at @overview

@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 2 need you    7 working   ready 8   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
+ FRONTIER ──────────────────── │ showing 31 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
+ projects all (3)              │
+ hops     2 from frontier      │  gfs-200        ✓ gfs-207                   ◑ gfs-208                   ◌ gfs-211
+ closed   folded, last 6 h     │  Walk and tim…  walk speed table            walk timing: STEP_DI…       run animation sync
+ layout   layered, left→right  │  1/4 closed
+                               │                                             ○ gfs-209
+ CRITICAL PATH ─────────────── │                                             diagonal steps
+ to mus-103                    │                                                       unblocks 1
+ mus-88 ◑ → mus-94 ◌ →         │  mus-60         ✓ mus-59                    ◆ mus-61                    ◌ mus-63
+ mus-100 ◌ → mus-101 ◌ →       │  Phase 1 · st…  D2: password files          D3: the reaper, clea…       audit PR #61 (D5)
+ mus-102 ◌ → mus-103 ◌         │  1/3 closed
+ est. not available yet        │                                                       unblocks 5
+ task lengths aren't served    │  mus-70         ✓ mus-74                    ○ mus-93                   ───────────────────────                              +4 waiting
+                               │  Phase 3 · no…  K11: the notices con…       O3: health timer                                                                further off
+ MOST LEVERAGE ─────────────── │  2/11 closed                                          unblocks 7                  unblocks 5                  unblocks 4
+ mus-88     unblocks 7         │                 ✓ mus-80                   ┃◑ mus-88                   ┃◌ mus-94                   ┃◌ mus-100
+ mus-91     unblocks 5         │                 audit PR #66               ┃R4: notifier, inbox …      ┃R5: task column, ded…      ┃Gate 3
+ mus-93     unblocks 5         │                                                                                   unblocks 5
+ mus-94     unblocks 5         │                                                                         ◷ mus-97  until 18:00
+                               │                                                                         Gate 3 dry run
+ LEGEND ────────────────────── │
+ ○ ready                       │  mus-71         ✓ mus-90                    ◑ mus-96                    ◌ mus-99
+ ◌ waiting on a task           │  Outside this…  K13: problems 413 an…       audit PR #71 (D7: co…       D7: compression
+ ◑ claimed (lease ring)        │  1/6 closed                                           unblocks 5
+ ◆ blocked on you              │                                             ◑ mus-91                   ───────────────────────
+ ■ blocked, other              │                                             K12: neutral agent n…
+ ◷ deferred                    │
+ ✓ closed (faded)              │                                            ▌◑ mus-92 quiet 34m
+ ━ critical path   ─ blocks    │                                            ▌D6: peer-check modes…
+                               │
+ FOLDED ────────────────────── │                                             ◑ mus-95
+ gfs closed 141 ✓              │                                             C4: muster run (clai…
+ mus closed 65 ✓               │
+ uwb closed 161 ✓              │  mus                                        ○ mus-76                                                                        +38 open
+ open, further off 97          │  no epic                                    ready work 0                                                                    2 deferred
+                               │
+ WHOLE GRAPH ───────────────── │                                             ○ mus-77
+                               │                                             ready work 1
+                               │
+                               │                                             ○ mus-78
+                               │                                             ready work 2
+                               │
+                               │                                             ○ mus-79
+                               │                                             ready work 3
+                               │                                                       unblocks 3
+                               │  uwb-140                                    ◆ uwb-142                   ◌ uwb-143
+                               │  Lab B calibr…                              Anchor survey for la…       calibration solve           ◷ uwb-150
+                               │  0/6 closed                                                                                         field test, lab B
+                               │                                            ▌◑ uwb-151 lease 2m          ◌ uwb-147
+                               │                                            ▌OTA image signing fo…       multipath model
+                               │                                                       unblocks 2
+                               │                                             ○ uwb-148
+                               │ +18 open in 1 more band with nothing on the frontier
+                               │ ◀ closed work folds into its epic band · e expands                                                                      ↓ +5 more · j
+  1  overview    4  inbox    5  health    6  debrief    +  more hops    -  fewer    c  critical path    e  expand    j  down    k  up    t  text form    q  quit    @graph

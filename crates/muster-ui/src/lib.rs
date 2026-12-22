@@ -20,6 +20,7 @@ pub mod cli;
 pub mod config;
 pub mod debrief;
 pub mod focus;
+pub mod frontier;
 pub mod graphic;
 pub mod live;
 pub mod markdown;
@@ -119,7 +120,7 @@ pub fn run() -> anyhow::Result<()> {
     match &cli.command {
         Some(Command::Render(args)) => render(args),
         Some(Command::Snapshot { out }) => {
-            let snapshot = read_once(None)?;
+            let snapshot = read_once(None, true)?;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_out(out, json.as_bytes())
         }
@@ -153,15 +154,18 @@ fn clients() -> anyhow::Result<(Client, Client)> {
     Ok((viewer, you))
 }
 
-/// One snapshot of the server, with what it holds for you, and what `focus`'s detail
-/// screen reads in full.
-fn read_once(focus: Option<&Focus>) -> anyhow::Result<Snapshot> {
+/// One snapshot of the server, with what it holds for you, what `focus`'s detail screen
+/// reads in full, and with `graph` the dependency graph's edges.
+fn read_once(focus: Option<&Focus>, graph: bool) -> anyhow::Result<Snapshot> {
     let (client, you) = clients()?;
     let now = Timestamp::now();
     let mut snapshot =
         Snapshot::fetch(&client, now, &Snapshot::empty(now)).context("reading the server")?;
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
+    if graph {
+        snapshot.graph = Some(frontier::read(&client, &snapshot, None));
+    }
     if let Some(focus) = focus {
         let wanted = focus::wanted(&snapshot, focus, now);
         snapshot.dossiers = Some(focus::read(&client, focus, &wanted, None, now));
@@ -188,6 +192,7 @@ const fn screen(arg: ScreenArg) -> Screen {
     match arg {
         // A detail screen is drawn over the overview's tab row.
         ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent => Screen::Overview,
+        ScreenArg::Graph => Screen::Graph,
         ScreenArg::Health => Screen::Health,
         ScreenArg::Narrow => Screen::Narrow,
         ScreenArg::Inbox => Screen::Inbox,
@@ -241,7 +246,7 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
     };
     let snapshot = match &args.snapshot {
         Some(path) => read_snapshot(path)?,
-        None => read_once(focus.as_ref())?,
+        None => read_once(focus.as_ref(), args.screen == ScreenArg::Graph)?,
     };
     let r = Render {
         screen: screen(args.screen),
@@ -281,11 +286,13 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
     } else {
         let (client, you) = clients()?;
         let (focus, _) = clients()?;
+        let (graph, _) = clients()?;
         live::Source::Server {
             client: Box::new(client),
             you: Box::new(you),
             every,
             focus: Box::new(focus),
+            graph: Box::new(graph),
         }
     };
     let (style, config, warning) = style(cli.style);

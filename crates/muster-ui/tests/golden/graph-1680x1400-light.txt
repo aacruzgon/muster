@@ -1,0 +1,50 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief          ● live · 2 s  17:42:08
+  ◆ 2 need you    7 working   ready 8   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1…
+ showing 29 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
+
+  gfs-200        ✓ gfs-207                      ◑ gfs-208                      ◌ gfs-211
+  Walk and tim…  walk speed table               walk timing: STEP_DIREC…       run animation sync
+  1/4 closed
+                                                ○ gfs-209
+                                                diagonal steps
+                                                             unblocks 1
+  mus-60         ✓ mus-59                       ◆ mus-61                       ◌ mus-63
+  Phase 1 · st…  D2: password files             D3: the reaper, cleanup…       audit PR #61 (D5)
+  1/3 closed
+                                                             unblocks 5
+  mus-70         ✓ mus-74                       ○ mus-93                                                  +5 waiting
+  Phase 3 · no…  K11: the notices contra…       O3: health timer                                          further off
+  2/11 closed                                                unblocks 7                     unblocks 5
+                 ✓ mus-80                      ┃◑ mus-88                      ┃◌ mus-94
+                 audit PR #66                  ┃R4: notifier, inbox and…      ┃R5: task column, dedupe
+                                                                                            unblocks 5
+                                                                               ◷ mus-97     until 18:00
+                                                                               Gate 3 dry run
+
+  mus-71         ✓ mus-90                       ◑ mus-96                       ◌ mus-99
+  Outside this…  K13: problems 413 and 4…       audit PR #71 (D7: compr…       D7: compression
+  1/6 closed                                                 unblocks 5
+                                                ◑ mus-91
+                                                K12: neutral agent name…
+
+                                               ▌◑ mus-92    quiet 34m
+                                               ▌D6: peer-check modes (t…
+
+                                                ◑ mus-95
+                                                C4: muster run (claim, …
+
+  mus                                           ○ mus-76                                                  +38 open
+  no epic                                       ready work 0                                              2 deferred
+
+                                                ○ mus-77
+                                                ready work 1
+
+                                                ○ mus-78
+                                                ready work 2
+
+                                                ○ mus-79
+                                                ready work 3
+                                                             unblocks 3
+ +18 open in 1 more band with nothing on the frontier
+ ◀ closed work folds into its epic band · e expands                                                   ↓ +12 more · j
+  1  overview    +  hops    -  fewer    c  path    p  panel    e  expand    t  text    q  quit                at @graph

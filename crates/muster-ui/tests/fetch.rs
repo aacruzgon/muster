@@ -50,6 +50,10 @@ fn a_snapshot_holds_every_page_of_a_tasks_notes() {
         .filter_map(|n| n["body"].as_str())
         .collect();
     assert_eq!(bodies, ["the first page", "the second page"]);
+    // The claimed task is on the frontier, so its graph is read too, to the UI's depth.
+    let root = &snapshot["graph"]["answered"]["roots"][0];
+    assert_eq!(root["root"], snapshot["tasks"][0]["id"], "{snapshot}");
+    assert_eq!(root["links"][0]["to"], "mus-999");
 }
 
 /// Answers one `GET` from `fixture`: its lists, and one task in progress whose notes are two
@@ -77,6 +81,11 @@ fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
         Some("/tasks") => Some(json!({ "tasks": [watched["task"]] })),
         Some("/ready") => Some(json!({ "tasks": [] })),
         Some("/doctor") => Some(fixture["doctor"].clone()),
+        Some(task) if task.ends_with("/graph") && query == "depth=512" => {
+            let root = &watched["task"]["id"];
+            let link = json!({ "kind": "blocks", "from": root, "to": "mus-999" });
+            Some(json!({ "root": root, "tasks": [], "links": [link] }))
+        }
         Some(task) if task.starts_with("/tasks/") => {
             let second = query.contains("notes_after=next");
             let mut note = watched["notes"][0].clone();
