@@ -1202,3 +1202,108 @@ fn audit665b_the_span_survives_a_call_dropped_part_way() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Re-audit of PR #665 (F2, GitHub #693): many single-table commits before a burst.
+// ---------------------------------------------------------------------------------------------
+
+/// Many task-only commits (such as lease renewals) before a burst of large events: the failed
+/// page of `event` spans past those renewals into the burst. Walking the span must count
+/// `event`'s change sets rather than `task`'s, so the burst still costs at most one reply
+/// past the limit and every commit is read once, in order.
+#[test]
+fn many_task_only_commits_before_an_event_burst_cause_at_most_one_reset() {
+    run(|| async {
+        let Some((server, _)) = env().await else {
+            return;
+        };
+        let patient = store_with_timeout(&server, PATIENT).await;
+        tiny_tasks_in(&patient, "small", 300).await;
+        let limit = NonZeroU32::new(100).unwrap();
+        let paging = FeedPaging::new();
+        let (small, _) = catch_up(&patient, &paging, Versionstamp::ZERO, limit, 100).await;
+        let start = small.last().unwrap().versionstamp.next().unwrap();
+        for _ in 0..600 {
+            server
+                .sql("UPDATE task:['small', 1] SET rev += 1 RETURN NONE")
+                .await
+                .unwrap();
+        }
+        for _ in 0..40 {
+            server.sql(SMALL).await.unwrap();
+        }
+        for _ in 0..40 {
+            server
+                .sql(
+                    "CREATE event SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+                     at = time::now(), after = { text: string::repeat('m', 61440) } RETURN NONE",
+                )
+                .await
+                .unwrap();
+        }
+        let (read, log) = catch_up(&patient, &paging, start, limit, 400).await;
+        let mut all = whole_feed(&server).await;
+        all.retain(|set| set.versionstamp >= start);
+        assert_eq!(read, all, "every commit once, in order");
+        let resets = log.iter().filter(|c| **c == Call::Failed).count() + cut_short(&log);
+        eprintln!(
+            "600 renewals before event burst: {resets} replies past the limit in {} calls: {log:?}",
+            log.len()
+        );
+        no_two_failures_in_a_row(&log);
+        assert_eq!(
+            resets, 1,
+            "one reply past the limit for one burst: {resets} ({log:?})"
+        );
+    });
+}
+
+/// Mirror of the renewals case: many event-only commits before a burst of large task-only
+/// commits. `event`'s page succeeds and `task`'s fails; walking `task`'s span must count
+/// `task`'s change sets rather than `event`'s, so the burst still costs at most one reset.
+#[test]
+fn many_event_only_commits_before_a_task_burst_cause_at_most_one_reset() {
+    run(|| async {
+        let Some((server, _)) = env().await else {
+            return;
+        };
+        let patient = store_with_timeout(&server, PATIENT).await;
+        tiny_tasks_in(&patient, "small", 300).await;
+        let limit = NonZeroU32::new(100).unwrap();
+        let paging = FeedPaging::new();
+        let (small, _) = catch_up(&patient, &paging, Versionstamp::ZERO, limit, 100).await;
+        let start = small.last().unwrap().versionstamp.next().unwrap();
+        for _ in 0..600 {
+            server.sql(SMALL).await.unwrap();
+        }
+        for _ in 0..40 {
+            server
+                .sql("UPDATE task:['small', 1] SET rev += 1 RETURN NONE")
+                .await
+                .unwrap();
+        }
+        for _ in 0..40 {
+            server
+                .sql(
+                    "UPDATE task:['small', 2] SET rev += 1, body = string::repeat('m', 61440) \
+                     RETURN NONE",
+                )
+                .await
+                .unwrap();
+        }
+        let (read, log) = catch_up(&patient, &paging, start, limit, 400).await;
+        let mut all = whole_feed(&server).await;
+        all.retain(|set| set.versionstamp >= start);
+        assert_eq!(read, all, "every commit once, in order");
+        let resets = log.iter().filter(|c| **c == Call::Failed).count() + cut_short(&log);
+        eprintln!(
+            "600 events before task burst: {resets} replies past the limit in {} calls: {log:?}",
+            log.len()
+        );
+        no_two_failures_in_a_row(&log);
+        assert_eq!(
+            resets, 1,
+            "one reply past the limit for one burst: {resets} ({log:?})"
+        );
+    });
+}

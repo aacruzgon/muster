@@ -491,10 +491,11 @@ const GROWTH: u32 = 2;
 ///   [`FeedPaging::cut_short`] says it stopped short, so the reader goes on from the last of
 ///   them instead of reading them again;
 /// - the reader's pages ask for one change set each until it has read, from the stamp where
-///   the failed page began, as many as that page asked for, each counted once however often
-///   it is read, so its next read gets through
-///   the commits that failed one at a time, wherever it starts from; the page after them is
-///   sized at the largest of them. A page that fails meanwhile leaves the span as it was.
+///   the failed page began, as many as that page asked for (of the table whose page failed,
+///   on the two-table public feed), each counted once however often it is read, so its next
+///   read gets through the commits that failed one at a time, wherever it starts from; the
+///   page after them is sized at the largest of them. A page that fails meanwhile leaves the
+///   span as it was.
 ///
 /// So each read after a failed page makes progress, and a burst of large commits costs a
 /// reader at most one reply past the limit, unless a single change set is past it.
@@ -515,6 +516,10 @@ pub struct FeedPaging {
 /// The span of a page that failed, which the reader reads one change set a page.
 #[derive(Debug, Clone, Copy)]
 struct Careful {
+    /// Which table's page failed (`None` for a single-table feed, `Some` for one of the
+    /// public feed's two tables), so only that table's change sets count towards `left` and
+    /// only its empty page ends the span.
+    table: Option<FeedTable>,
     /// Where the span's next unread change set is looked for: at first the stamp where the
     /// failed page began, then past each page read.
     from: u64,
@@ -523,6 +528,24 @@ struct Careful {
     left: u32,
     /// The largest commit read so far at or past `from`, in bytes.
     largest: Option<u64>,
+}
+
+/// Whether the failed table's feed reached its end on the last read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanEnd {
+    More,
+    FeedEnded,
+}
+
+/// How much of an active [`Careful`] span a page read covered.
+#[derive(Debug, Clone, Copy)]
+struct SpanProgress {
+    /// Unread change sets of the failed table in the read range.
+    read: u32,
+    /// The largest commit seen at or past `careful.from`, in bytes.
+    largest: Option<u64>,
+    /// Whether the failed table's feed had no more rows.
+    ended: SpanEnd,
 }
 
 /// What a [`FeedPaging`] knows of the reader's last pages.
@@ -642,6 +665,16 @@ impl FeedPaging {
     /// few bytes, and a first page that held only the two would have sized the next for a
     /// thousand of the commits after them.
     pub(crate) fn read_pages(&self, pages: &[&[ChangeRow]]) {
+        self.record_pages(pages, None);
+    }
+
+    /// Pages of the public feed's two tables (`event` and `task`) were read at once from one
+    /// stamp.
+    fn read_pair(&self, events: &[ChangeRow], tasks: &[ChangeRow]) {
+        self.record_pages(&[events, tasks], Some([FeedTable::Event, FeedTable::Task]));
+    }
+
+    fn record_pages(&self, pages: &[&[ChangeRow]], tables: Option<[FeedTable; 2]>) {
         let commits = |past: u64| {
             pages
                 .iter()
@@ -667,12 +700,43 @@ impl FeedPaging {
                 .unwrap_or(0)
         };
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let past = self.lock().careful.map(|careful| careful.from);
-        self.read(
-            largest(0),
-            count(held(0, u64::MAX)),
-            past.map(|past| (count(held(past, end.unwrap_or(u64::MAX))), largest(past))),
-        );
+        let all_held = count(held(0, u64::MAX));
+        let span = self.lock().careful.map(|careful| {
+            let to = end.unwrap_or(u64::MAX);
+            let (read, ended) = match (careful.table, tables) {
+                (Some(failed), Some(pair)) => {
+                    let rows = pair
+                        .iter()
+                        .zip(pages.iter())
+                        .find_map(|(table, rows)| (*table == failed).then_some(*rows))
+                        .unwrap_or_default();
+                    let in_span = rows
+                        .iter()
+                        .filter(|row| (careful.from..=to).contains(&row.versionstamp))
+                        .count();
+                    let ended = if rows.is_empty() {
+                        SpanEnd::FeedEnded
+                    } else {
+                        SpanEnd::More
+                    };
+                    (count(in_span), ended)
+                }
+                _ => {
+                    let ended = if all_held == 0 {
+                        SpanEnd::FeedEnded
+                    } else {
+                        SpanEnd::More
+                    };
+                    (count(held(careful.from, to)), ended)
+                }
+            };
+            SpanProgress {
+                read,
+                largest: largest(careful.from),
+                ended,
+            }
+        });
+        self.read(largest(0), all_held, span);
         if let Some(end) = end {
             self.read_to(end);
         }
@@ -688,10 +752,11 @@ impl FeedPaging {
     }
 
     /// A page was read that held `held` change sets, the largest commit among them `largest`
-    /// bytes (`None`: no commit, which says nothing about sizes); `past`, while the reader
-    /// reads a failed page's span, is how many of them it had not read before, and the largest
-    /// commit at or past where the span's next one is looked for.
-    fn read(&self, largest: Option<u64>, held: u32, past: Option<(u32, Option<u64>)>) {
+    /// bytes (`None`: no commit, which says nothing about sizes); `span`, while the reader
+    /// reads a failed page's span, records how many of the failed table's unread change sets
+    /// the page covered, the largest commit at or past `careful.from`, and whether the failed
+    /// table reached its end.
+    fn read(&self, largest: Option<u64>, held: u32, span: Option<SpanProgress>) {
         let mut state = self.lock();
         state.held = held;
         let Some(mut careful) = state.careful else {
@@ -700,11 +765,19 @@ impl FeedPaging {
             }
             return;
         };
-        let (read, past_largest) = past.unwrap_or((0, None));
-        careful.left = careful.left.saturating_sub(read);
-        careful.largest = careful.largest.max(past_largest);
-        // Through the span, or at the feed's end with nothing more in it.
-        if careful.left == 0 || held == 0 {
+        let progress = span.unwrap_or(SpanProgress {
+            read: 0,
+            largest: None,
+            ended: if held == 0 {
+                SpanEnd::FeedEnded
+            } else {
+                SpanEnd::More
+            },
+        });
+        careful.left = careful.left.saturating_sub(progress.read);
+        careful.largest = careful.largest.max(progress.largest);
+        // Through the span, or at the failed table's feed end with nothing more in it.
+        if careful.left == 0 || progress.ended == SpanEnd::FeedEnded {
             state.careful = None;
             if careful.largest.is_some() {
                 state.largest = careful.largest;
@@ -715,24 +788,47 @@ impl FeedPaging {
     }
 
     /// Runs `read`, a page of `size` change sets from stamp `from`, and takes it as failed
-    /// ([`Self::failed`]) if it errs, or if it is dropped before it ends, as the call's
-    /// deadline drops it: a page that would take as long again must not be asked for again
-    /// (GitHub #527).
+    /// if it errs, or if it is dropped before it ends, as the call's deadline drops it: a
+    /// page that would take as long again must not be asked for again (GitHub #527).
     pub(crate) async fn page<T, E>(
         &self,
         from: Versionstamp,
         size: NonZeroU32,
         read: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
-        struct Unfinished<'a>(Option<(&'a FeedPaging, Versionstamp, NonZeroU32)>);
+        self.page_for(None, from, size, read).await
+    }
+
+    /// As [`Self::page`], for one table of the two-table public feed: if it fails, only that
+    /// table's change sets count towards its span.
+    async fn page_table<T, E>(
+        &self,
+        table: FeedTable,
+        from: Versionstamp,
+        size: NonZeroU32,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        self.page_for(Some(table), from, size, read).await
+    }
+
+    async fn page_for<T, E>(
+        &self,
+        table: Option<FeedTable>,
+        from: Versionstamp,
+        size: NonZeroU32,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        struct Unfinished<'a>(
+            Option<(&'a FeedPaging, Option<FeedTable>, Versionstamp, NonZeroU32)>,
+        );
         impl Drop for Unfinished<'_> {
             fn drop(&mut self) {
-                if let Some((paging, from, size)) = self.0 {
-                    paging.failed(from, size);
+                if let Some((paging, table, from, size)) = self.0 {
+                    paging.failed_table(table, from, size);
                 }
             }
         }
-        let mut unfinished = Unfinished(Some((self, from, size)));
+        let mut unfinished = Unfinished(Some((self, table, from, size)));
         let result = read.await;
         if result.is_ok() {
             unfinished.0 = None;
@@ -744,12 +840,18 @@ impl FeedPaging {
     /// `from` one change set a page. A page that fails while it does so leaves the span as it
     /// was: it asked for one change set, and taken as a span of its own it would end the
     /// rest, and the pages would grow into the same commits again.
-    pub(crate) fn failed(&self, from: Versionstamp, size: NonZeroU32) {
+    #[cfg(test)]
+    fn failed(&self, from: Versionstamp, size: NonZeroU32) {
+        self.failed_table(None, from, size);
+    }
+
+    fn failed_table(&self, table: Option<FeedTable>, from: Versionstamp, size: NonZeroU32) {
         let mut state = self.lock();
         if state.careful.is_some() {
             return;
         }
         state.careful = Some(Careful {
+            table,
             from: from.get(),
             left: size.get(),
             largest: None,
@@ -934,11 +1036,25 @@ async fn change_sets(
         let size = paging.size(budget, cap);
         let full = usize::try_from(size.get()).unwrap_or(usize::MAX);
         let read = async {
-            let events = page(tx, FeedTable::Event, from, size).await?;
-            let tasks = page(tx, FeedTable::Task, from, size).await?;
+            let events = paging
+                .page_table(
+                    FeedTable::Event,
+                    from,
+                    size,
+                    page(tx, FeedTable::Event, from, size),
+                )
+                .await?;
+            let tasks = paging
+                .page_table(
+                    FeedTable::Task,
+                    from,
+                    size,
+                    page(tx, FeedTable::Task, from, size),
+                )
+                .await?;
             Ok::<_, Fail>((events, tasks))
         };
-        let (events, tasks) = match paging.page(from, size, read).await {
+        let (events, tasks) = match read.await {
             Ok(pages) => pages,
             Err(e) => {
                 if found.is_empty() {
@@ -956,7 +1072,7 @@ async fn change_sets(
                 return Ok(found);
             }
         };
-        paging.read_pages(&[&events, &tasks]);
+        paging.read_pair(&events, &tasks);
         // A full page says nothing past its last stamp: a commit above it may be in either
         // table's feed without being in this read. Only what is at or below the end of every
         // full page is complete.
@@ -1103,10 +1219,22 @@ mod paging_tests {
 
     use surrealdb::types::Value;
 
-    use super::{ChangeRow, FIRST_PAGE, FeedPaging, GROWTH, MAX_CHANGE_SETS};
+    use crate::surreal::FeedTable;
+
+    use super::{
+        ChangeRow, FIRST_PAGE, FeedPaging, GROWTH, MAX_CHANGE_SETS, SpanEnd, SpanProgress,
+    };
 
     fn n(v: u32) -> NonZeroU32 {
         NonZeroU32::new(v).unwrap()
+    }
+
+    fn span(read: u32, largest: Option<u64>, ended: SpanEnd) -> Option<SpanProgress> {
+        Some(SpanProgress {
+            read,
+            largest,
+            ended,
+        })
     }
 
     /// The first page asks for one change set; each next one for as many of the last page's
@@ -1161,20 +1289,20 @@ mod paging_tests {
         assert_eq!(paging.size(budget, MAX_CHANGE_SETS), MAX_CHANGE_SETS);
         paging.failed(Versionstamp::from_raw(100), n(3));
         assert_eq!(paging.size(budget, MAX_CHANGE_SETS), n(1));
-        paging.read(Some(1), 1, Some((0, None)));
+        paging.read(Some(1), 1, span(0, None, SpanEnd::More));
         assert_eq!(
             paging.size(budget, MAX_CHANGE_SETS),
             n(1),
             "before the span"
         );
-        paging.read(Some(1), 1, Some((1, Some(1))));
-        paging.read(Some(400), 1, Some((1, Some(400))));
+        paging.read(Some(1), 1, span(1, Some(1), SpanEnd::More));
+        paging.read(Some(400), 1, span(1, Some(400), SpanEnd::More));
         assert_eq!(
             paging.size(budget, MAX_CHANGE_SETS),
             n(1),
             "one still to read"
         );
-        paging.read(Some(1), 1, Some((1, Some(1))));
+        paging.read(Some(1), 1, span(1, Some(1), SpanEnd::More));
         assert_eq!(
             paging.size(budget, MAX_CHANGE_SETS),
             n(2),
@@ -1182,7 +1310,7 @@ mod paging_tests {
         );
 
         paging.failed(Versionstamp::from_raw(200), n(50));
-        paging.read(None, 0, Some((0, None)));
+        paging.read(None, 0, span(0, None, SpanEnd::FeedEnded));
         assert_eq!(
             paging.size(budget, MAX_CHANGE_SETS),
             n(2),
@@ -1218,7 +1346,9 @@ mod paging_tests {
     fn a_page_that_fails_inside_a_failed_span_keeps_the_rest_of_it() {
         let paging = FeedPaging::new();
         let size = || paging.size(1000, MAX_CHANGE_SETS);
-        let one = |paging: &FeedPaging| paging.read(Some(1), 1, Some((1, Some(1))));
+        let one = |paging: &FeedPaging| {
+            paging.read(Some(1), 1, span(1, Some(1), SpanEnd::More));
+        };
         paging.failed(Versionstamp::from_raw(100), n(3));
         one(&paging);
         paging.failed(Versionstamp::from_raw(101), n(1));
@@ -1309,5 +1439,98 @@ mod paging_tests {
             n(FIRST_PAGE)
         );
         assert_ne!(small.reader(), large.reader());
+    }
+
+    /// On the two-table public feed, a failed page of `event` spans `event`'s change sets,
+    /// not `task`'s: task-only commits (such as lease renewals) before the events don't spend
+    /// the span, so the reader stays at one change set a page until it has walked `event`'s
+    /// failed span.
+    #[test]
+    fn a_failed_event_span_counts_only_event_change_sets() {
+        let paging = FeedPaging::new();
+        let size = || paging.size(1000, MAX_CHANGE_SETS);
+        let small_row = |stamp: u64| ChangeRow {
+            versionstamp: stamp,
+            changes: vec![Value::None],
+        };
+        let big_row = |stamp: u64| ChangeRow {
+            versionstamp: stamp,
+            changes: vec![Value::String("m".repeat(400))],
+        };
+        paging.failed_table(Some(FeedTable::Event), Versionstamp::from_raw(100), n(3));
+        // Ten task-only renewals ahead of the first event at stamp 500.
+        for stamp in 100..110 {
+            paging.read_pair(&[small_row(500)], &[small_row(stamp)]);
+            assert_eq!(size(), n(1), "renewal {stamp} must not spend event's span");
+        }
+        // Now the three events of the span arrive, one large.
+        paging.read_pair(&[small_row(500)], &[]);
+        assert_eq!(size(), n(1), "two events still to read");
+        paging.read_pair(&[big_row(501)], &[]);
+        assert_eq!(size(), n(1), "one event still to read");
+        paging.read_pair(&[small_row(502)], &[]);
+        assert_eq!(
+            size(),
+            n(2),
+            "event's span is read; next page fits two of the 400-byte event"
+        );
+    }
+
+    /// Mirror: a failed page of `task` spans `task`'s change sets, not `event`'s.
+    #[test]
+    fn a_failed_task_span_counts_only_task_change_sets() {
+        let paging = FeedPaging::new();
+        let size = || paging.size(1000, MAX_CHANGE_SETS);
+        let row = |stamp: u64| ChangeRow {
+            versionstamp: stamp,
+            changes: vec![Value::None],
+        };
+        paging.failed_table(Some(FeedTable::Task), Versionstamp::from_raw(100), n(2));
+        for stamp in 100..110 {
+            paging.read_pair(&[row(stamp)], &[row(500)]);
+            assert_eq!(size(), n(1), "event {stamp} must not spend task's span");
+        }
+        paging.read_pair(&[], &[row(500)]);
+        assert_eq!(size(), n(1), "one task still to read");
+        paging.read_pair(&[], &[row(501)]);
+        assert_eq!(size(), n(2), "task's span is read");
+    }
+
+    /// A failed table's span ends as soon as that table's feed ends, even when the other
+    /// table still has commits: otherwise a stream reading task-only renewals after the last
+    /// event would stay at one change set a page forever.
+    #[test]
+    fn a_failed_table_span_ends_when_that_table_ends() {
+        let paging = FeedPaging::new();
+        let size = || paging.size(1000, MAX_CHANGE_SETS);
+        let row = |stamp: u64| ChangeRow {
+            versionstamp: stamp,
+            changes: vec![Value::None],
+        };
+        paging.failed_table(Some(FeedTable::Event), Versionstamp::from_raw(100), n(50));
+        paging.read_pair(&[], &[row(100)]);
+        assert_eq!(size(), n(2), "event ended, even though task still had rows");
+    }
+
+    /// A call dropped part way through a failed table's span still counts each change set of
+    /// that table once when reread.
+    #[test]
+    fn a_failed_table_span_counts_rereads_once() {
+        let paging = FeedPaging::new();
+        let size = || paging.size(1000, MAX_CHANGE_SETS);
+        let row = |stamp: u64| ChangeRow {
+            versionstamp: stamp,
+            changes: vec![Value::None],
+        };
+        paging.failed_table(Some(FeedTable::Event), Versionstamp::from_raw(100), n(3));
+        paging.read_pair(&[row(100)], &[row(100)]);
+        paging.read_pair(&[row(101)], &[row(101)]);
+        // Dropped before 102; reader starts again from 100.
+        paging.failed_table(Some(FeedTable::Task), Versionstamp::from_raw(102), n(1));
+        paging.read_pair(&[row(100)], &[row(100)]);
+        paging.read_pair(&[row(101)], &[row(101)]);
+        assert_eq!(size(), n(1), "102 is still to read");
+        paging.read_pair(&[row(102)], &[row(102)]);
+        assert_eq!(size(), n(2), "the span is read");
     }
 }

@@ -12,7 +12,7 @@ use crate::surreal::{Fail, FeedTable, Param, Stmt, Tx};
 
 use super::{
     BadFeed, CallDeadline, ChangeRow, DEFINITIONS, EventRecord, FeedPaging, MAX_CHANGE_SETS,
-    Prefix, entries, page, wire_size,
+    Prefix, SpanEnd, SpanProgress, entries, page, wire_size,
 };
 
 /// One compact record: either a normal event, or an import's new projects.
@@ -233,7 +233,11 @@ async fn legacy(
     paging.read(
         largest(0),
         count(0),
-        past.map(|past| (count(past), largest(past))),
+        past.map(|past| SpanProgress {
+            read: count(past),
+            largest: largest(past),
+            ended: SpanEnd::More,
+        }),
     );
     if let Some(last) = rows.last() {
         paging.read_to(last.stamp);
