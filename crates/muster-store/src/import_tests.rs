@@ -2,9 +2,11 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use muster_core::{ProjectName, TaskNumber, Versionstamp};
+use muster_testkit::proxy::{FaultProxy, Request, RequestGate};
 use muster_testkit::surreal::{ScratchServer, Storage};
 
 use super::*;
@@ -49,40 +51,62 @@ fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
 }
 
-/// Run a small import with a stand-in delay after its first database wait.
+/// Hold commit requests from this store until the test releases them.
+async fn gated_store(server: &ScratchServer) -> (FaultProxy, Arc<RequestGate>, SurrealStore) {
+    let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_rpc("commit"))
+        .await
+        .unwrap();
+    let mut options = as_user(server, server.musterd().unwrap());
+    options.endpoint = format!("ws://{}", proxy.address());
+    let store = SurrealStore::open(options).await.unwrap();
+    (proxy, gate, store)
+}
+
 async fn delayed_import(
     store: &SurrealStore,
+    gate: &RequestGate,
     project: &str,
     delay: Duration,
 ) -> StoreResult<Written<Imported>> {
-    use core::task::{Context, Waker};
-
+    let arrived = gate.arrived();
+    let release_commit = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gate.arrived() == arrived {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("import reached commit");
+        tokio::time::pause();
+        // Wait on a timer so the runtime also drives the import's earlier deadline, if any.
+        tokio::time::sleep(delay).await;
+        tokio::time::resume();
+        gate.release(1);
+    };
     let source = file(project, 1);
     let ctx = ctx("mac:x", project, 1, Timestamp::now());
-    let mut import = core::pin::pin!(store.import(&ctx, &source, &respond));
-    tokio::time::pause();
-    assert!(
-        import
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    tokio::time::advance(delay).await;
-    // Resume before awaiting database I/O so Tokio does not auto-advance to the deadline.
-    tokio::time::resume();
-    import.await
+    let (result, ()) = tokio::join!(store.import(&ctx, &source, &respond), release_commit);
+    result
 }
 
 #[test]
 fn import_can_take_past_thirty_seconds_but_times_out_after_sixty() {
     crate::surreal::tests::run_on_one_thread(|| async {
-        let store = mem_store().await;
-        let imported = delayed_import(&store, "within", Duration::from_secs(45))
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let (_proxy, gate, store) = gated_store(&server).await;
+
+        let imported = delayed_import(&store, &gate, "within", Duration::from_secs(45))
             .await
             .unwrap();
         assert!(matches!(imported, Written::Fresh(_)));
 
-        let error = delayed_import(&store, "late", Duration::from_secs(61))
+        let error = delayed_import(&store, &gate, "late", Duration::from_secs(61))
             .await
             .unwrap_err();
         let StoreError::Unavailable(source) = error else {
@@ -582,7 +606,6 @@ fn import_refuses_a_second_parent_among_its_own_tasks_at_its_line() {
 #[test]
 fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
     use core::time::Duration;
-    use muster_testkit::proxy::{FaultProxy, Request};
 
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
@@ -595,12 +618,7 @@ fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
         let direct = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
             .await
             .unwrap();
-        let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_rpc("commit"))
-            .await
-            .unwrap();
-        let mut options = as_user(&server, server.musterd().unwrap());
-        options.endpoint = format!("ws://{}", proxy.address());
-        let held = SurrealStore::open(options).await.unwrap();
+        let (_proxy, gate, held) = gated_store(&server).await;
         let mut a = file("a", 1);
         let mut b = file("b", 1);
         let edge = link(LinkKind::Blocks, "a-1", "b-1");
