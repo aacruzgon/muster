@@ -285,37 +285,27 @@ other and the orchestrator.
     sessions keep all of it). It trusts only the worker's own folders (worktree, hooks folder,
     share folder), never your `trustedWorkspaces` (on the Mac they held your home), and reads
     your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
-    can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). It drops
-    your broad command rules. agy's `command(X)` matches any command whose first words are X,
-    with any arguments after them, and reads `*` as a literal word, and a matched command runs
-    outside the worker's sandbox without a prompt. So a worker keeps a `command(...)` rule only
-    in subcommand form: a program and one or more words after it, each of letters, digits, `.`,
-    `_` or `-`, such as `command(gh pr checks)` or `command(git status)`, for a program that
-    doesn't run another (`sh`, `bash`, `env`, `xargs`, `ssh`, `sudo`, `find`, `python3`, ...:
-    `AGY_COMMAND_RUNNERS`, and `npm exec`, `npm x`, `uv tool run`). The program's name is read
-    without capitals (the Mac's disk ignores case), a version or build suffix (`python3.13`,
-    `python3.14t`, `python3-intel64`) or Homebrew's `g` (`gtimeout`). By the user's decision it
-    also keeps **no rule for a program that writes, moves or deletes files**, whatever the rule's
-    shape (`command(cp a.txt b.txt)` allows `cp a.txt b.txt <any folder>`): `cp`, `mv`, `rm`,
-    `rmdir`, `touch`, `tee`, `ln`, `install`, `rsync`, `dd`, `mkdir`, `chmod`, `chown`,
-    `truncate`, the in-place editors (`sed`, `awk`, `ed`; `perl` and `ruby` are runners), editors
-    and archivers (`AGY_FILE_WRITERS` holds the whole list). Programs whose work is something
-    else but that can write, such as `git`, `cargo` and `gh`, are kept in subcommand form. It
-    drops a bare program (`command(cp)` allowed `cp /etc/hosts <outside>`), a rule with an
-    option, a path, a quote or a `*` (approved for one call: `command(rm -rf /tmp/x)` allows
-    `rm -rf /tmp/x ~`), and every `muster` rule but its own `command(muster <subcommand>)` list
-    (`command(muster)` allowed `muster run -- touch <outside>`). Of your other rules it keeps
-    `read_file`, `write_file`, `read_url`, `execute_url` and `mcp`, and all your deny rules; a
-    rule that doesn't parse as `kind(target)` of one of these kinds (`Command(x)`, `command (x)`,
-    `unsandboxed(x)`) is dropped. Needed a dropped command in a worker? Add its subcommand form
-    to your settings (which gets nothing for a runner, a file writer or `muster`).
+    can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). Of your
+    allow rules it keeps only `read_file`, `read_url`, `execute_url` and `mcp`, and it keeps all
+    your deny rules. It inherits **no `command(...)` rule**, whatever its shape: a matched
+    command runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches
+    any command whose first words are X, with any arguments after them (`command(cp)` allowed
+    `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
+    only command rules a worker has are its own `command(muster <subcommand>)` list. It inherits
+    **no `write_file(...)` rule** either: one also opens the terminal sandbox (a sandboxed `rm`
+    in that folder worked with the rule and failed without it, agy 1.6.1). The only
+    `write_file` allow rules it gets are the ones above, for its git files and share folder. A
+    rule that doesn't parse as `kind(target)` of a kept kind (`Read_file(x)`, `read_file (x)`)
+    is dropped. The kept kinds aren't all read-only: by agy's docs (not measured), a `read_url`
+    domain also joins the sandbox's network allowlist, `execute_url` lets the browser subagent
+    open pages there, and `mcp` allows a server's tools, whatever they do.
     The same file is written at spawn, `resume` and `revive`, whatever `agy_models` says, and
-    no `--agy-arg` gets around it: a `--settings` is refused (agy reads the last one, so it
-    would put your own file, broad rules and all, in the worker's place), and so is an
-    `--add-dir` naming your home or a folder that holds it (`/`, `/Users`, in any capitals, or
+    no `--agy-arg` swaps it or widens its trust: a `--settings` is refused (agy reads the last
+    one, so it would put your own file, command rules and all, in the worker's place), and so is
+    an `--add-dir` naming your home or a folder that holds it (`/`, `/Users`, in any capitals, or
     through `/System/Volumes/Data`), which would trust it as a workspace, and a relative
-    `--add-dir`, which agy reads against the worker's folder. A folder below your home, a second repository, is accepted, with or without
-    `agy_models`.
+    `--add-dir`, which agy reads against the worker's folder. A folder below your home, a
+    second repository, is accepted, with or without `agy_models`.
   - **Rules aren't the only way out in `--mode auto`:** with no rule matching, agy's own
     auto-run reviewer decides whether a command the worker runs with `BypassSandbox` may run
     outside the sandbox. In a live check (agy 1.5.30, 2026-12-13) it refused `muster run --
@@ -435,8 +425,8 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   (it is off by default, and can't start on the PC, which lacks `socat`) a plain `muster show ...`
   command runs outside it: the CLI never uses a proxy, and the sandbox lets only its proxy out. An
   `agy` worker's settings allow `command(muster <subcommand>)` for the same subcommands (agy's
-  rules are word prefixes: `command(muster *)` matches nothing), and no other `muster` rule of
-  yours (#349), and its prompt has it run `muster` with `BypassSandbox`, since agy's terminal
+  rules are word prefixes: `command(muster *)` matches nothing), and no command rule of yours
+  (#349), and its prompt has it run `muster` with `BypassSandbox`, since agy's terminal
   sandbox has no network and hides `~/.config`. A Codex
   worker in its own worktree gets its claim from `.codex/config.toml` (above), and the network is
   on. A pipe or heredoc into `muster` isn't a plain `muster` command (Claude keeps it sandboxed,

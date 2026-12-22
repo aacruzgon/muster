@@ -291,20 +291,19 @@ class AgyTest(Base):
         ours = ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
         os.makedirs(os.path.expanduser("~/.gemini/antigravity-cli"))
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
-            json.dump({"permissions": {"allow": ours + ["command(git status)"],
-                                       "deny": ["command(sleep *)"]}}, f)
-        # Their rules already allow it: nothing is added, so the file leaves theirs alone.
+            json.dump({"permissions": {"allow": ours, "deny": ["command(sleep *)"]}}, f)
+        # Their rules are what a worker gets: nothing is added, so the file leaves theirs alone.
         path = self.ra.write_agy_settings(self.tmp.name, [])
         with open(path) as f:
             self.assertNotIn("permissions", json.load(f))
         # Added to their rules, which are kept.
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), "w") as f:
-            json.dump({"permissions": {"allow": ["command(git status)"],
+            json.dump({"permissions": {"allow": ["read_file(/notes)"],
                                        "deny": ["command(sleep *)"]}}, f)
         path = self.ra.write_agy_settings(self.tmp.name, [])
         with open(path) as f:
             perms = json.load(f)["permissions"]
-        self.assertEqual(perms["allow"], ["command(git status)"] + ours)
+        self.assertEqual(perms["allow"], ["read_file(/notes)"] + ours)
         self.assertEqual(perms["deny"], ["command(sleep *)"])
 
 
@@ -365,40 +364,33 @@ class GrantTest(Base):
 
 
 class UsersBroadRulesTest(Base):
-    """An agy worker doesn't inherit the user's broad allow rules (#349). The Mac's own agy
-    settings allowed `command(muster)`, `command(cp)` and `command(echo)`, and under them an agy
-    worker ran `muster run ... touch` and `cp` outside its sandbox, in auto and accept-edits
-    mode (the re-audit of #331)."""
+    """An agy worker doesn't inherit the user's `command` or `write_file` allow rules (#349). The
+    Mac's own agy settings allowed `command(muster)`, `command(cp)` and `command(echo)`, and
+    under them an agy worker ran `muster run ... touch` and `cp` outside its sandbox, in auto and
+    accept-edits mode (the re-audit of #331)."""
 
-    # The shape of the Mac's ~/.gemini/antigravity-cli/settings.json on 2026-12-13, and more.
-    USERS = ['command(ssh -o ConnectTimeout=5 acruzdebian "mkdir -p ~/x && ls ~/x")',
-             "command(scp ~/.local/bin/rex-agent acruzdebian:.local/bin/rex-agent)",
-             "command(progress *)", "command(cp)", "command(codesign)", "command(gh)",
-             "command(rm -rf /tmp/muster-surreal-4.0.1)", "command(echo)",
-             "command(sh -c \"echo 'x' | muster note muster-75 --kind progress\")",
-             "command(muster)", "command(muster *)", "command(muster run)",
-             "command(muster show --json)", "command(.github/sync-labels.sh)",
-             "command(/bin/cp)", "command(bash -c)", "command(env FOO=1 cp)",
-             "command(python3 tools/x.py)", "command(xargs rm)", "command()",
-             "command(Muster run)", "command(SH x.sh)", "command(python3.13 x.py)",
-             "command(perl5.34 x.pl)", "command(pythonw x.py)", "command(python3.14t x.py)",
-             "command(python3t x.py)", "command(pythonw3.14 x.py)", "command(Python3-intel64 x.py)",
-             "command(python3.13-intel64 x.py)", "command(zsh-5.9 x.sh)", "command(rbash x.sh)",
-             "command(nodejs x.js)", "command(bunx cowsay)", "command(pypy3 x.py)",
-             "command(gtimeout 5 touch)", "command(genv touch x)", "command(Gxargs touch)",
-             "command(caffeinate touch x)", "command(source x.sh)", "command(npm exec cowsay)",
-             "command(npm x cowsay)", "command(uv tool run cowsay)", "command(uv tool)",
-             "command(Npm exec)", "command(GMuster run)"]
-    KEPT = ["command(gh pr checks)", "command(git status)", "command(cargo fmt)",
-            "read_file(/Users/me/notes)", "command(muster show)", "command(npm test)",
-            "command(uv tool list)", "command(go vet)"]
+    # The shapes in the Mac's ~/.gemini/antigravity-cli/settings.json on 2026-12-13, and more.
+    # Subcommand forms are dropped too: the program may write files or run a command.
+    COMMANDS = ['command(ssh -o ConnectTimeout=5 acruzdebian "mkdir -p ~/x && ls ~/x")',
+                "command(scp ~/.local/bin/rex-agent acruzdebian:.local/bin/rex-agent)",
+                "command(progress *)", "command(cp)", "command(codesign)", "command(gh)",
+                "command(rm -rf /tmp/muster-surreal-4.0.1)", "command(echo)",
+                "command(sh -c \"echo 'x' | muster note muster-75 --kind progress\")",
+                "command(muster)", "command(muster *)", "command(muster run)",
+                "command(.github/sync-labels.sh)", "command(/bin/cp)", "command(python3 tools/x.py)",
+                "command(xargs rm)", "command()", "command(*)", "command(git status)",
+                "command(gh pr checks)", "command(cargo fmt)", "command(npm test)",
+                "command(go vet)", "command(sd a b)", "command(muster show)"]
+    # A write_file rule also lets a sandboxed command write and delete there.
+    WRITES = ["write_file(/Users/me)", "write_file(/Users/me/notes)", "write_file(*)"]
+    USERS = COMMANDS + WRITES
+    KEPT = ["read_file(/Users/me/notes)", "read_url(example.com)", "execute_url(example.com)",
+            "mcp(github/list_issues)"]
     ESCAPES = ("muster run --task p-1 -- touch /Users/me/.cache/x",
                "cp /etc/hosts /Users/me/.cache/x", "echo hi", "gh api -X DELETE repos/o/r",
                "rm -rf /tmp/muster-surreal-4.0.1 /Users/me", "codesign -f x",
-               "/bin/cp /etc/hosts /Users/me/x", "bash -c 'touch /Users/me/x'",
-               "scp ~/.local/bin/rex-agent acruzdebian:.local/bin/rex-agent acruzdebian:/x",
-               "ssh -o ConnectTimeout=5 acruzdebian \"mkdir -p ~/x && ls ~/x\" '; rm -rf ~'",
-               ".github/sync-labels.sh --delete", "python3 tools/x.py", "progress * x",
+               "/bin/cp /etc/hosts /Users/me/x", "sh -c 'touch /Users/me/x'",
+               "git status --short", "gh pr checks 12", "npm test", "sd a b /Users/me/x",
                "xargs rm /Users/me")
 
     def allow(self, users):
@@ -410,23 +402,38 @@ class UsersBroadRulesTest(Base):
         with open(path) as f:
             return json.load(f)["permissions"]
 
-    def test_the_users_broad_rules_are_dropped(self):
+    def ours(self):
+        return ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
+
+    def assert_filtered(self, allow):
+        """ALLOW's command rules are the Muster CLI's alone, and none of the user's WRITES."""
+        self.assertEqual([r for r in allow if r.startswith("command(")], self.ours())
+        self.assertEqual([r for r in allow if r in self.WRITES], [])
+
+    def test_no_command_or_write_rule_of_the_users_is_kept(self):
         perms = self.allow(self.USERS + self.KEPT)
-        ours = ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
-        # In the user's order, and the Muster CLI's own last, once each.
-        self.assertEqual(perms["allow"], self.KEPT + [r for r in ours if r not in self.KEPT])
+        # The user's other rules, then the Muster CLI's own.
+        self.assertEqual(perms["allow"], self.KEPT + self.ours())
         self.assertEqual(perms["deny"], ["command(sleep *)"])
-        commands = [r[len("command("):-1] for r in perms["allow"] if r.startswith("command(")]
+        commands = [r[len("command("):-1] for r in self.ours()]
         for c in self.ESCAPES:
             self.assertFalse([p for p in commands if agy_matches(p, c)], c)
-        for c in GrantTest.NEEDED + ("gh pr checks 12", "git status --short"):
+        for c in GrantTest.NEEDED:
             self.assertTrue([p for p in commands if agy_matches(p, c)], c)
 
-    def test_only_the_broad_rules_are_dropped(self):
+    def test_only_the_inherited_kinds_are_kept(self):
         for rule in self.USERS:
             self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
         for rule in self.KEPT:
             self.assertTrue(self.ra.agy_user_rule_kept(rule), rule)
+
+    def test_the_workers_own_write_rules_stay(self):
+        self.allow(self.WRITES)
+        path = self.ra.write_agy_settings(self.tmp.name, [], writable=["/Users/me/notes"])
+        with open(path) as f:
+            allow = json.load(f)["permissions"]["allow"]
+        self.assertEqual([r for r in allow if r.startswith("write_file(")],
+                         ["write_file(/Users/me/notes)"])
 
     def test_a_spawned_worker_gets_them_dropped_too(self):
         self.allow(self.USERS)
@@ -435,10 +442,7 @@ class UsersBroadRulesTest(Base):
         cmd, _ = self.spawn("g3", cwd, "agy")
         with open(cmd[cmd.index("--settings") + 1]) as f:
             got = json.load(f)
-        allow = got["permissions"]["allow"]
-        self.assertFalse([r for r in self.USERS if r in allow])
-        self.assertEqual([r for r in allow if r.startswith("command(")],
-                         ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS])
+        self.assert_filtered(got["permissions"]["allow"])
         self.assertIs(got["allowNonWorkspaceAccess"], False)
         self.assertIn("command(sleep *)", got["permissions"]["deny"])
         # Nor does it trust the user's trustedWorkspaces, their home among them.
@@ -468,12 +472,7 @@ class UsersBroadRulesTest(Base):
                                                           "--sandbox"])
         self.assertIn("other-repo", " ".join(cmd))
         got = self.worker_settings(cmd)
-        allow = got["permissions"]["allow"]
-        self.assertFalse([r for r in self.USERS if r in allow])
-        ours = ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS]
-        self.assertEqual([r for r in allow if r.startswith("command(")],
-                         [r for r in self.KEPT if r.startswith("command(")] +
-                         [r for r in ours if r not in self.KEPT])
+        self.assert_filtered(got["permissions"]["allow"])
         self.assertNotIn("/Users/me", got["trustedWorkspaces"])
 
     def refused(self, *aargs):
@@ -543,34 +542,16 @@ class UsersBroadRulesTest(Base):
             cmd, why = self.ra.revive_command("g6", d, meta)
         self.assertEqual(cmd[-2:], ["--resume", "c-1"], why)
         got = self.worker_settings(cmd)
-        self.assertFalse([r for r in self.USERS if r in got["permissions"]["allow"]])
+        self.assert_filtered(got["permissions"]["allow"])
         self.assertNotIn("/Users/me", got["trustedWorkspaces"])
         self.assertIs(got["allowNonWorkspaceAccess"], False)
 
     def test_a_rule_that_doesnt_parse_is_dropped(self):
-        odd = ["Command(cp a b)", "COMMAND(git status)", "command (git status)",
-               " command(git status)", "command(git status) ", "command(git status)\n",
-               "command(git status", "git status", "", "unsandboxed(git status)",
-               "Read_file(/x)", "run_command(git status)", None, 7, ["command(cp)"]]
-        kept = ["read_file(/x)", "write_file(/x)", "read_url(example.com)",
-                "execute_url(example.com)", "mcp(github/list_issues)"]
-        allow = self.allow(odd + kept)["allow"]
+        odd = ["Read_file(/x)", "READ_FILE(/x)", "read_file (/x)", " read_file(/x)",
+               "read_file(/x) ", "read_file(/x)\n", "read_file(/x", "read_file", "/x", "",
+               "unsandboxed(git status)", "run_command(git status)", None, 7, ["read_file(/x)"]]
+        allow = self.allow(odd + self.KEPT)["allow"]
         self.assertEqual([r for r in allow if r in odd], [])
-        self.assertEqual(allow[:len(kept)], kept)
-
-    def test_no_rule_for_a_program_that_changes_files_is_kept(self):
-        # The user's decision (2026-12-22), whatever the rule's shape: in subcommand form the
-        # words are file names, and agy lets more of them follow.
-        forms = ["command(%s a.txt b.txt)" % p for p in (
-            "cp", "mv", "rm", "rmdir", "touch", "tee", "ln", "install", "rsync", "dd", "mkdir",
-            "chmod", "chown", "truncate", "sed", "awk", "ed", "tar", "gzip", "scp", "ditto")]
-        forms += ["command(touch x)", "command(rm build)", "command(Cp a.txt b.txt)",
-                  "command(RM x)", "command(gcp a b)", "command(grm x)", "command(gsed p x)",
-                  "command(gawk x y)", "command(Gtouch x)", "command(vim9 notes)"]
-        for rule in forms:
-            self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
-        allow = self.allow(forms + self.KEPT)["allow"]
-        self.assertEqual([r for r in allow if r in forms], [])
         self.assertEqual(allow[:len(self.KEPT)], self.KEPT)
 
     def test_the_users_own_file_is_left_alone(self):

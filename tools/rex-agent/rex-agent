@@ -396,7 +396,7 @@ def holds_home(path):
 def agy_arg_widening(aargs):
     """Why an --agy-arg may not be passed, whether or not agy_models is set (#349): what widens
     the worker beyond what write_agy_settings gives it, else None. `--settings` (agy reads the
-    last one) would swap the worker's file for the user's own, with their broad allow rules,
+    last one) would swap the worker's file for the user's own, with their command rules,
     their trustedWorkspaces and none of the deny rules; an `--add-dir` naming the user's home, or
     a folder holding it (`/`, `/Users`), trusts it as a workspace, which those rules never
     inherit; so is a relative one, which agy reads against the worker's folder, not this one. A
@@ -407,7 +407,7 @@ def agy_arg_widening(aargs):
         i += 1
         name, has = agy_flag(x)
         if name == "settings":
-            return "%s (agy would run on the user's own settings, with their broad rules, not " \
+            return "%s (agy would run on the user's own settings, with their command rules, not " \
                    "the worker's)" % x
         if name != "add-dir":
             continue
@@ -3895,81 +3895,20 @@ MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "sta
 # (AGY_MUSTER_PROMPT).
 AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 
-# Programs that run a command, or a script, named in their arguments: a rule for one of them lets
-# out whatever program its arguments name (#349).
-AGY_COMMAND_RUNNERS = frozenset((
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "env", "xargs", "exec", "eval",
-    "command", "builtin", "nohup", "nice", "timeout", "time", "watch", "script", "sudo", "doas",
-    "su", "ssh", "find", "parallel", "python", "python3", "perl", "ruby", "node", "deno", "bun",
-    "osascript", "open", "npx", "uvx",
-    # Other names of those, and other programs that only run the one they're given.
-    "rbash", "mksh", "pdksh", "slogin", "pythonw", "pypy", "nodejs", "bunx", "source", "noglob",
-    "nocorrect", "coproc", "stdbuf", "setsid", "flock", "ionice", "chroot", "caffeinate", "arch",
-    "xcrun", "sandbox-exec"))
-# The same, spelled as a program and its subcommand: `npm exec` is npx, `uv tool run` is uvx.
-AGY_RUNNER_SUBCOMMANDS = (("npm", "exec"), ("npm", "x"), ("uv", "tool", "run"))
-# Programs that write, move or delete files. A worker inherits no command rule of the user's for
-# one, whatever its shape (the user's decision, 2026-12-22): the names a subcommand form allows
-# as arguments are files, and more may follow them, so `command(cp a.txt b.txt)` allows
-# `cp a.txt b.txt <any folder>`. Matched by any of a program's agy_prog_names (`Rm`, `grm`).
-AGY_FILE_WRITERS = frozenset((
-    "cp", "mv", "rm", "rmdir", "unlink", "shred", "touch", "tee", "ln", "link", "install",
-    "rsync", "scp", "ditto", "dd", "mkdir", "mkfifo", "mknod", "chmod", "chown", "chgrp",
-    "chflags", "truncate", "patch",
-    # In-place editors (perl and ruby are runners above), and editors.
-    "sed", "ed", "ex", "awk", "mawk", "nawk", "vi", "vim", "nvim", "emacs",
-    # Archivers and compressors write what they're given, or replace it.
-    "tar", "bsdtar", "cpio", "zip", "unzip", "gzip", "gunzip", "bzip2", "bunzip2", "xz",
-    "unxz", "zstd", "compress", "uncompress"))
-# agy's rule is `kind(target)`, with nothing around it. The kinds a worker keeps from the user
-# beside `command`; `unsandboxed(...)` isn't one, as it names what runs outside the sandbox.
+# agy's rule is `kind(target)`, with nothing around it. These are the only kinds a worker keeps
+# from the user's own allow rules (#349, the user's decisions): never `command`, whose rule runs
+# a program outside the worker's sandbox with any arguments after it, nor `write_file`, which
+# opens the sandbox to writes too, nor `unsandboxed`.
 _AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
-AGY_OTHER_RULE_KINDS = ("read_file", "write_file", "read_url", "execute_url", "mcp")
-_AGY_SUBCOMMAND_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+AGY_INHERITED_KINDS = ("read_file", "read_url", "execute_url", "mcp")
 
 
-def agy_prog_names(prog):
-    """The names to look PROG up by, so that another name of a listed program is found: without
-    capitals (the Mac's disk ignores case, so `Sudo` runs sudo), an architecture
-    (python3-intel64), a version with Python's build letters (python3.13, python3.14t,
-    zsh-5.9), and with and without the `g` Homebrew puts before GNU tools (gtimeout)."""
-    name = re.sub(r"-(intel64|x86_64|arm64|aarch64)\Z", "", prog.lower())
-    names = {prog.lower(), name, re.sub(r"-?[0-9][0-9.]*[dmt]*\Z", "", name)}
-    return names | {n[1:] for n in names if n.startswith("g")}
-
-
-def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
-    """Whether an agy worker keeps this allow rule of the user's own settings (#349). A rule of
-    another kind (AGY_OTHER_RULE_KINDS) is kept, and one that doesn't parse as `kind(target)`
-    with a known kind is dropped (`Command(x)`, `command (x)`, a stray space). agy's `command(X)` matches a command whose first words are
-    X with any arguments after them, and reads `*` as a literal word (AGY_ALLOWED_COMMANDS), so
-    the user's rule names the start of a command, not a command, and the program runs outside the
-    worker's sandbox with no review. So a worker keeps only a subcommand form, such as
-    `command(gh pr checks)`: a program and one or more words after it, each of letters, digits,
-    `.`, `_` or `-` (not an option, a path, a quote or a `*`), of a program that doesn't run
-    another (AGY_COMMAND_RUNNERS, under any of its agy_prog_names, and
-    AGY_RUNNER_SUBCOMMANDS), and never of one that writes, moves or deletes files
-    (AGY_FILE_WRITERS). Dropped: a bare program (`command(cp)` allows `cp` with any
-    arguments), a command with an option or a path, approved for one concrete call
-    (`command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but the
-    worker's own `commands` (`command(muster)` allows `muster run -- <anything>`)."""
+def agy_user_rule_kept(rule):
+    """Whether an agy worker keeps this allow rule of the user's own settings (#349): one that
+    parses as `kind(target)` with a kind in AGY_INHERITED_KINDS. Everything else is dropped, a
+    rule that doesn't parse too (`Command(x)`, `command (x)`, a stray space)."""
     parsed = _AGY_RULE.match(rule)
-    if not parsed:
-        return False
-    kind, target = parsed.groups()
-    if kind != "command":
-        return kind in AGY_OTHER_RULE_KINDS
-    words = target.split()
-    names = agy_prog_names(words[0]) if words else set()
-    if "muster" in names:
-        return " ".join(words) in commands
-    if len(words) < 2 or not all(_AGY_SUBCOMMAND_WORD.match(w) for w in words):
-        return False
-    if names & (AGY_COMMAND_RUNNERS | AGY_FILE_WRITERS):
-        return False
-    # A rule that stops short of the subcommand (`command(uv tool)`) lets it out too.
-    return not any(sub[0] in names and all(w == x for w, x in zip(words[1:], sub[1:]))
-                   for sub in AGY_RUNNER_SUBCOMMANDS)
+    return bool(parsed) and parsed.group(1) in AGY_INHERITED_KINDS
 
 
 # Folders in an agy workspace whose files agy loads when it starts: hooks.json among them, whose
@@ -4073,9 +4012,9 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
     (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
     on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
     `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
-    The user's own
-    permissions are kept, but for the broad command rules agy_user_rule_kept drops (#349): this
-    file's lists replace theirs. The user's own agy sessions keep all of theirs. `non_workspace`,
+    Of the user's own
+    permissions, the deny rules are kept, and the allow rules agy_user_rule_kept keeps (#349): no
+    `command` or `write_file` rule. This file's lists replace theirs. The user's own agy sessions keep all of theirs. `non_workspace`,
     when not None, sets allowNonWorkspaceAccess (the file tools' writes outside the workspace
     without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
@@ -4091,7 +4030,7 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
         settings["allowNonWorkspaceAccess"] = bool(non_workspace)
     perms = user_cfg.get("permissions") if isinstance(user_cfg.get("permissions"), dict) else {}
     allow = [r for r in perms.get("allow") or []
-             if isinstance(r, str) and agy_user_rule_kept(r, commands)]
+             if isinstance(r, str) and agy_user_rule_kept(r)]
     for kind, paths in (("read_file", read_only), ("write_file", writable)):
         for path in paths:
             for p in (path, os.path.realpath(path)):

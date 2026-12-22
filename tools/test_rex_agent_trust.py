@@ -877,7 +877,8 @@ class AgyGitTest(Base):
         os.makedirs(cfg)
         with open(os.path.join(cfg, "settings.json"), "w") as f:
             json.dump({"trustedWorkspaces": ["/u"],
-                       "permissions": {"allow": ["command(gh pr checks)", "command(gh)"],
+                       "permissions": {"allow": ["command(gh pr checks)", "write_file(/u)",
+                                                 "read_url(example.com)"],
                                        "deny": ["command(rm *)"]}}, f)
         d, _ = self.make_run("g1", agent="agy")
         path = self.ra.write_agy_settings(d, ["/w"], read_only=["/w/.git", "/r/.git"])
@@ -886,10 +887,9 @@ class AgyGitTest(Base):
         # Only the worker's own folders: the user's trustedWorkspaces aren't inherited (#349).
         self.assertEqual(got["trustedWorkspaces"], ["/w"])
         self.assertEqual(got["permissions"]["deny"], ["command(rm *)"])
-        # A subcommand form is kept; a bare program, which agy matches with any arguments, isn't
-        # (#349).
-        self.assertEqual(got["permissions"]["allow"][0], "command(gh pr checks)")
-        self.assertNotIn("command(gh)", got["permissions"]["allow"])
+        # Nor their command and write_file rules (#349); another kind is kept.
+        self.assertEqual(got["permissions"]["allow"][0], "read_url(example.com)")
+        self.assertNotIn("command(gh pr checks)", got["permissions"]["allow"])
         self.assertIn("read_file(/w/.git)", got["permissions"]["allow"])
         self.assertIn("read_file(/r/.git)", got["permissions"]["allow"])
         self.assertFalse(any(r.startswith("write_file") for r in got["permissions"]["allow"]))
@@ -1029,7 +1029,8 @@ class AgyRunFolderTest(Base):
         os.makedirs(cfg)
         with open(os.path.join(cfg, "settings.json"), "w") as f:
             json.dump({"trustedWorkspaces": [self.tmp.name], "allowNonWorkspaceAccess": True,
-                       "permissions": {"allow": ["command(gh)", "command(gh pr checks)"],
+                       "permissions": {"allow": ["command(gh pr checks)", "write_file(/u)",
+                                                 "mcp(github/list_issues)"],
                                        "deny": ["command(rm -rf *)"]}}, f)
         d, wt, got = self.settings_of("r2")
         # It trusts its own folders only, not the user's (#349): theirs held their home on the Mac.
@@ -1041,12 +1042,12 @@ class AgyRunFolderTest(Base):
         self.assertIs(got["allowNonWorkspaceAccess"], False)
         self.assertEqual(got["permissions"]["deny"][0], "command(rm -rf *)")
         self.assertIn("write_file(%s)" % d, got["permissions"]["deny"])
-        # The user's own allow rules first, but for the broad ones (#349), then the Muster CLI's
-        # (#326).
+        # The user's own allow rules first, but for their command and write_file ones (#349); the
+        # only command rules are the Muster CLI's (#326).
+        self.assertEqual(got["permissions"]["allow"][0], "mcp(github/list_issues)")
+        self.assertNotIn("write_file(/u)", got["permissions"]["allow"])
         self.assertEqual([r for r in got["permissions"]["allow"] if r.startswith("command(")],
-                         ["command(gh pr checks)"] + ["command(%s)" % c
-                                                      for c in self.ra.AGY_ALLOWED_COMMANDS])
-        self.assertEqual(got["permissions"]["allow"][0], "command(gh pr checks)")
+                         ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS])
 
     def test_spawn_and_resume_rebuild_the_hooks_folders_agy_config(self):
         # The hooks folder is a workspace root its worker writes, and agy ran the hooks of its
