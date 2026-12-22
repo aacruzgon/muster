@@ -1337,7 +1337,8 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(
             read["argv"][5], f"return loadfile({json.dumps(AGENTS_LUA)})('agents').agent_panes()"
         )
-        self.assertEqual(status["argv"][1:], ["--host", "debian", "status", "--json"])
+        # --no-check: pane checks there would take 2 s for each worker whose pane is gone.
+        self.assertEqual(status["argv"][1:], ["--host", "debian", "status", "--json", "--no-check"])
         self.assertLessEqual(read["opts"]["timeout"] + status["opts"]["timeout"], 10)
 
         listed = self.run_lua(self.debian_up(mode="action", action_name="agents_list"))
@@ -1468,6 +1469,9 @@ class AgentsLuaTest(unittest.TestCase):
         ):
             with self.subTest(answer=answer):
                 out = self.go(self.debian_up(status_exec=answer))
+                # A call that failed says why in Rex's log.
+                self.assertEqual([m.startswith("agents: no task ids from debian: ")
+                                  for m in out["log_calls"]], [] if answer["ok"] else [True])
                 items = out["pick_calls"][0]["items"]
                 self.assertEqual([i["id"] for i in items], ["1", "2", "3", "4", "5"])
                 self.assertEqual(items[2]["subtitle"], "approve")
@@ -1481,6 +1485,13 @@ class AgentsLuaTest(unittest.TestCase):
         ]
         out = self.go(self.debian_up(status_exec=self.ok(status)))
         self.assertEqual(out["pick_calls"][0]["items"][2]["detail"], "uwb-5")
+
+    def test_a_refused_status_logs_the_reason_not_the_usage_text(self):
+        stderr = "usage: rex-agent [-h] {" + "spawn," * 60 + "}\nrex-agent: error: unrecognized arguments: --no-check\n"
+        answer = {"ok": False, "code": 2, "stdout": "", "stderr": stderr}
+        self.assertEqual(self.go(self.debian_up(status_exec=answer))["log_calls"], [
+            "agents: no task ids from debian: rex-agent: error: unrecognized arguments: --no-check",
+        ])
 
     def test_debians_text_loses_its_control_characters(self):
         pane = self.debian_pane("d1", "w\x1b[31m", msg="a\x07b\u202ec", session="s\nt",

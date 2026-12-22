@@ -6646,7 +6646,7 @@ def cmd_status(a):
     names = a.names or all_runs()
     if not a.all and not a.names:
         names = [n for n in names if load_status(run_dir(n)).get("state") not in ("closed",)]
-    snaps = [snapshot(n) for n in names]
+    snaps = [snapshot(n, check_pane=not a.no_check) for n in names]
     if a.json:
         print(json.dumps(snaps, indent=2))
         return
@@ -8220,6 +8220,8 @@ def main():
     st.add_argument("names", nargs="*")
     st.add_argument("--all", action="store_true", help="include closed workers")
     st.add_argument("--json", action="store_true")
+    st.add_argument("--no-check", action="store_true",
+                    help="list what is recorded: check no worker's pane and give back no claim")
     st.set_defaults(fn=cmd_status)
 
     r = sub.add_parser("result", help="print a worker's latest report")

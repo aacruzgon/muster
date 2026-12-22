@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -867,6 +868,28 @@ class PaneGraceTest(DeliverBase):
         with self.patches(), mock.patch.object(self.ra, "PANE_GRACE", 0.1):
             gone, got = self.ra.pane_gone(d, meta)
         self.assertTrue(gone)
+
+
+class StatusNoCheckTest(DeliverBase):
+    """`status --no-check`, which the Rex picker asks another host's task ids with."""
+
+    def test_status_no_check_reads_the_runs_without_waiting_on_any_pane(self):
+        # Two gone workers cost a checking `status` 2 s each, past the Rex picker's 4 s limit.
+        for name in ("n1", "n2"):
+            d, _ = self.make_run(name)
+            self.ra.set_status(d, "working")
+            self.ra.write_json(os.path.join(d, "muster.json"), {"task": "t-" + name})
+        out = io.StringIO()
+        fail = lambda *a, **kw: self.fail("asked about a pane")
+        with mock.patch.object(self.ra, "rex", fail), \
+                mock.patch.object(self.ra, "muster", fail), \
+                mock.patch.object(self.ra.time, "sleep", fail), \
+                mock.patch.object(sys, "argv", ["rex-agent", "status", "--json", "--no-check"]), \
+                contextlib.redirect_stdout(out):
+            self.ra.main()
+        got = [(w["name"], w["state"], w["block"], w["task"]) for w in json.loads(out.getvalue())]
+        self.assertEqual(got, [("n1", "working", "block:b", "t-n1 in_progress"),
+                               ("n2", "working", "block:b", "t-n2 in_progress")])
 
 
 class AgyGitTest(Base):

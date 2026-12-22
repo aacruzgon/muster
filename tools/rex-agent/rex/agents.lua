@@ -382,10 +382,17 @@ end
 
 -- The Muster task of each worker on `host`, by its block id, from one `rex-agent --host` call:
 -- Debian's run folders are on Debian. Its `task` column is "<id> <status>", with no title.
+-- `--no-check` only reads them: checking panes waits 2 s for each worker whose pane is gone,
+-- so two of those would outlast the call's limit.
 local function remote_claims(host)
-  local r = rex.exec({ M.rex_agent, "--host", host, "status", "--json" },
-                     { cwd = "/", env = CLEAN_ENV, timeout = DEBIAN_CLAIMS_TIMEOUT })
-  if not r or not r.ok or r.timed_out then return {} end
+  local r, err = rex.exec({ M.rex_agent, "--host", host, "status", "--json", "--no-check" },
+                          { cwd = "/", env = CLEAN_ENV, timeout = DEBIAN_CLAIMS_TIMEOUT })
+  if not r or not r.ok or r.timed_out then
+    local why = tostring(err)
+    if r then why = r.timed_out and "no answer in time" or (r.stderr or ""):match("([^\r\n]+)%s*$") end
+    rex.log("agents: no task ids from " .. host .. ": " .. cap_utf8(one_line(why), MAX_TITLE_CHARS))
+    return {}
+  end
   local claims, live = {}, {}
   for _, w in ipairs(decode_json(r.stdout) or {}) do
     if type(w) == "table" and type(w.block) == "string" and type(w.task) == "string" then
