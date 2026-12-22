@@ -728,6 +728,69 @@ async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
     assert_eq!(error.exit_code(), ExitCode::Internal);
 }
 
+/// `ready` and a claim pass over a task whose run the store can't read, so `verify` names it:
+/// a run that doesn't decode, and a live one whose definition or step isn't there. A sound run,
+/// an ended one of a definition that is gone and a task with none are no finding.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_the_store_cant_read_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let run = |number: u32, change: &str| {
+        let run = format!(
+            "object::extend({{ name: 'pr', version: 1, step: 'build', \
+             since: '2026-11-24T12:00:00Z', round: 1, rounds: {{ build: 1 }}, heads: [], \
+             start: {{ issue: 541 }}, evidence: {{}}, authors: ['mac:a'], breaches: 0, \
+             report: 'built' }}, {change})"
+        );
+        task_row(number, &[("procedure", &run)])
+    };
+    let sound = [
+        run(201, "{}"),
+        run(202, "{ version: 9, ended: 'detached' }"),
+        task_row(203, &[]),
+    ];
+    let bad = [
+        "{ version: 9 }",
+        "{ step: 'audit' }",
+        "{ report: 5 }",
+        "{ evidence: 'none' }",
+        "{ start: { n: [1] } }",
+        "{ authors: ['nobody'] }",
+        "{ since: 'today' }",
+    ];
+    let bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
+    let time = "d'2026-11-25T10:00:00Z'";
+    server
+        .sql(&format!(
+            "INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, repos: [], \
+             created_at: {time} }}; \
+             CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
+             version = 1, defined_by = 'mac:a', defined_at = {time}, \
+             definition = {{ step: [{{ name: 'build', kind: 'work' }}] }}; {}{}",
+            sound.concat(),
+            bad.concat()
+        ))
+        .await
+        .unwrap();
+    let (tasks, events) = counts(&server).await;
+    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
+    let found: Vec<&str> = ran
+        .out
+        .lines()
+        .filter(|line| line.contains("a procedure run"))
+        .collect();
+    let [line] = found.as_slice() else {
+        panic!("{}", ran.out);
+    };
+    let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
+    let ids = ids.collect::<Vec<_>>().join(", ");
+    assert!(
+        line.ends_with(&format!(" 7 record(s): {ids}, ...")),
+        "{line}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     let Some((server, rig)) = migrated().await else {

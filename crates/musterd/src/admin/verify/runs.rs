@@ -1,0 +1,74 @@
+//! Each task's procedure run, decoded as the store decodes it.
+//!
+//! `task.procedure` is a `FLEXIBLE` object, so the field checks see only that it is one. The
+//! store reads it as a [`Run`] and, for a live run, looks its step up in the pinned definition.
+//! `ready` and a claim of the next ready task log a task that fails either and pass over it, so
+//! this is where one is reported. Whether a run agrees with its events is for the step that
+//! writes them (docs/procedures.md, "Building it", step 5).
+
+use muster_core::Run;
+use serde_json::Value;
+
+use super::{Failing, Finding, SAMPLE, VerifyError, first};
+use crate::admin::sql::Sql;
+
+/// The tables the check reads. It is skipped when one is missing, which is a finding itself.
+pub(super) const TABLES: [&str; 2] = ["task", "procedure"];
+
+/// How many runs one query reads. Without its report a run is under 500 KB.
+const PAGE: usize = 50;
+
+/// The tasks with a run. A `procedure` that isn't an object is the field check's.
+const WITH_RUN: &str = "SELECT VALUE id FROM task WHERE type::is_object(procedure) ORDER BY id";
+
+/// The finding for the tasks whose run the store can't read, if there are any.
+pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
+    let ids = first(sql, WITH_RUN).await?;
+    let ids: Vec<&str> = ids
+        .as_array()
+        .ok_or(VerifyError::Answer)?
+        .iter()
+        .map(|id| id.as_str().ok_or(VerifyError::Answer))
+        .collect::<Result<_, _>>()?;
+    let mut failing = Failing {
+        count: 0,
+        sample: Vec::new(),
+    };
+    for page in ids.chunks(PAGE) {
+        // A report can be as large as a request, so only its type is read.
+        let query = format!(
+            "SELECT id, procedure, procedure.report = NONE OR type::is_string(procedure.report) \
+             AS report_fits, type::record('procedure', [record::id(project), procedure.name, \
+             procedure.version]).definition.step.name AS steps OMIT procedure.report FROM {};",
+            page.join(", ")
+        );
+        let rows = first(sql, &query).await?;
+        for row in rows.as_array().ok_or(VerifyError::Answer)? {
+            if !reads(row) {
+                failing.count += 1;
+                if failing.sample.len() < SAMPLE {
+                    let id = row.get("id").and_then(Value::as_str);
+                    failing
+                        .sample
+                        .push(id.ok_or(VerifyError::Answer)?.to_owned());
+                }
+            }
+        }
+    }
+    Ok((failing.count > 0).then_some(Finding::Run { failing }))
+}
+
+/// Whether the store reads the row's run: it decodes, and a live one's definition has its step.
+fn reads(row: &Value) -> bool {
+    let run = row.get("procedure").cloned().unwrap_or_default();
+    let Ok(run) = serde_json::from_value::<Run>(run) else {
+        return false;
+    };
+    let mut steps = row
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    row.get("report_fits") == Some(&Value::Bool(true))
+        && (run.ended.is_some() || steps.any(|step| step.as_str() == Some(&run.step)))
+}

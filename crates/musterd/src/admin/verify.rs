@@ -11,7 +11,8 @@
 //! - no archive marker records are committed;
 //! - no task is `in_progress` without a claim;
 //! - every task's `rev`, `status` and `claim_epoch` agree with its events', which a torn
-//!   export's may not ([`history`]).
+//!   export's may not ([`history`]);
+//! - every task's run is one the store can read ([`runs`]).
 //!
 //! The field checks are written from the definitions this binary's schema version expects
 //! ([`muster_store::schema::EXPECTED`]), not from the database's own, which a damaged export
@@ -22,6 +23,7 @@
 
 mod checks;
 mod history;
+mod runs;
 
 use std::fmt;
 use std::io::{self, Write};
@@ -243,6 +245,12 @@ pub(crate) enum Finding {
         /// The tasks.
         failing: Failing,
     },
+    /// Tasks whose run the store can't read: `ready` and a claim pass over them, so nothing
+    /// else says so but the log.
+    Run {
+        /// The tasks.
+        failing: Failing,
+    },
     /// Tasks whose `rev`, `status` or `claim_epoch` doesn't agree with their events'.
     History {
         /// How they disagree.
@@ -298,6 +306,11 @@ impl fmt::Display for Finding {
             Self::Unclaimed { failing } => {
                 write!(f, "task: in_progress with no claim, {failing}")
             }
+            Self::Run { failing } => write!(
+                f,
+                "task: a procedure run that doesn't read as one, or a live one whose \
+                 definition or step is missing, {failing}"
+            ),
             Self::History { gap, failing } => write!(f, "task: {}, {failing}", gap.describe()),
         }
     }
@@ -442,6 +455,10 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
         if let Some(failing) = failing(sql, "task", unclaimed).await? {
             findings.push(Finding::Unclaimed { failing });
         }
+    }
+
+    if runs::TABLES.into_iter().all(has) {
+        findings.extend(runs::check(sql).await?);
     }
 
     if history::TABLES.into_iter().all(has) {
