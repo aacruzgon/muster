@@ -31,6 +31,10 @@ local CLEAN_ENV = {
 -- Rex's picker holds at most 2,000 items.
 local MAX_PICKER_ITEMS = 2000
 
+-- Cap task titles to Muster's 200-character title limit and bound heading reads.
+local MAX_TITLE_CHARS = 200
+local MAX_HEADING_BYTES = 4096
+
 local AGENT_APPS = { ["claude-code"] = "Claude", codex = "Codex", antigravity = "Antigravity" }
 local RANK = { blocked = 1, error = 2, done = 3, idle = 4, working = 5 }
 local MARK = { blocked = "⚠︎ needs you", error = "✕ error", done = "✓ done",
@@ -42,8 +46,42 @@ local function trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+-- Replaces C0/DEL/C1 control characters and Unicode line/paragraph separators with
+-- spaces, strips Unicode bidirectional control characters, and trims whitespace.
 local function one_line(s)
-  return (trim(s):gsub("[\r\n]+", " "))
+  if type(s) ~= "string" then return "" end
+  s = s:gsub("[%z\1-\31\127]+", " ")
+  s = s:gsub("\194[\128-\159]", " ")
+  s = s:gsub("\226\128[\168\169]", " ")
+  s = s:gsub("\226\128[\142\143\170-\174]", "")
+  s = s:gsub("\226\129[\166-\169]", "")
+  s = s:gsub("\216\156", "")
+  return trim(s)
+end
+
+-- Caps `s` to at most `max_chars` UTF-8 code points (including a trailing "…" if cut)
+-- without splitting a multi-byte UTF-8 sequence.
+local function cap_utf8(s, max_chars)
+  if #s <= max_chars then return s end
+  local count, cut_at, i, len = 0, nil, 1, #s
+  while i <= len do
+    local b = s:byte(i)
+    if b < 128 or b >= 192 then
+      if count == max_chars - 1 then cut_at = i - 1 end
+      if count == max_chars then
+        return trim(s:sub(1, cut_at)) .. "…"
+      end
+      count = count + 1
+    end
+    i = i + 1
+  end
+  return s
+end
+
+local function clean_title(s)
+  local t = one_line(s)
+  if t == "" then return nil end
+  return cap_utf8(t, MAX_TITLE_CHARS)
 end
 
 local function read_file(path)
@@ -57,9 +95,10 @@ end
 local function read_first_line(path)
   local f = io.open(path, "r")
   if not f then return nil end
-  local first = f:read("*l")
+  local chunk = f:read(MAX_HEADING_BYTES)
   f:close()
-  return first
+  if type(chunk) ~= "string" then return nil end
+  return chunk:match("^([^\r\n]*)")
 end
 
 local function decode_json(text)
@@ -77,11 +116,10 @@ end
 -- The title heads the brief `rex-agent spawn --task` wrote: "# <id>: <title>".
 local function title_from_heading(text, id)
   if type(text) ~= "string" or type(id) ~= "string" or id == "" then return nil end
-  local first = text:match("^([^\r\n]*)") or ""
+  local first = text:sub(1, MAX_HEADING_BYTES):match("^([^\r\n]*)") or ""
   local head = "# " .. id .. ": "
   if first:sub(1, #head) ~= head then return nil end
-  local title = one_line(first:sub(#head + 1))
-  return title ~= "" and title or nil
+  return clean_title(first:sub(#head + 1))
 end
 
 -- Reads a run's task id, local title and ended status from its files. Never reads or
@@ -114,8 +152,7 @@ local function claim_from_run(dir, meta)
     title = title_from_heading(meta.task, id)
   end
   if not title and type(claim.title) == "string" then
-    local t = one_line(claim.title)
-    if t ~= "" then title = t end
+    title = clean_title(claim.title)
   end
 
   return { id = id, title = title, status = status }
@@ -173,7 +210,8 @@ local function runs_for_panes(panes)
 end
 
 -- One batched `muster --json list` call for active/blocked tasks whose run folder lacked a
--- title locally. Fails soft when muster is missing, unreachable, slow or returns bad JSON.
+-- title locally. Omits `--limit` so `muster` follows cursors past 500 tasks in one call.
+-- Fails soft when muster is missing, unreachable, slow or returns bad JSON.
 local function fetch_muster_titles(include_blocked)
   if type(M.muster) ~= "string" or M.muster == "" then return {} end
   local argv = { M.muster, "--json", "list", "--status", "in_progress" }
@@ -181,8 +219,6 @@ local function fetch_muster_titles(include_blocked)
     argv[#argv + 1] = "--status"
     argv[#argv + 1] = "blocked"
   end
-  argv[#argv + 1] = "--limit"
-  argv[#argv + 1] = "500"
   local r = rex.exec(argv, { cwd = "/", env = CLEAN_ENV, timeout = 5 })
   if not r or not r.ok or r.timed_out or type(r.stdout) ~= "string" then return {} end
   local doc = decode_json(r.stdout)
@@ -190,8 +226,8 @@ local function fetch_muster_titles(include_blocked)
   local titles = {}
   for _, t in ipairs(doc.tasks) do
     if type(t) == "table" and type(t.id) == "string" and type(t.title) == "string" then
-      local title = one_line(t.title)
-      if title ~= "" then titles[t.id] = title end
+      local title = clean_title(t.title)
+      if title then titles[t.id] = title end
     end
   end
   return titles
