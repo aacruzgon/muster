@@ -605,10 +605,11 @@ fn responder_words(m: &Model<'_>, short: bool) -> (String, Ink) {
     }
 }
 
-/// The idle workers in words, and their ink.
-fn idle_words(m: &Model<'_>) -> (String, Ink) {
+/// The idle workers in words, and their ink: `short` for a line with little room.
+fn idle_words(m: &Model<'_>, short: bool) -> (String, Ink) {
     match &m.crew {
         Yours::Known(crew) => (crew.idle_workers.to_string(), Ink::Fg2),
+        Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),
         Yours::TooOld => ("n/a · server too old".to_owned(), Ink::Fg3),
         Yours::Failed(_) => ("not read".to_owned(), Ink::Warn),
         Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),

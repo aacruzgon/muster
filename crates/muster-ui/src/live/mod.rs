@@ -284,7 +284,10 @@ impl TeamPane {
                 self.options.follow = true;
                 true
             }
-            None => self.scroll(way),
+            // The columns have lines with no row to select: past the last row the
+            // right one goes on, then the left one; before the first, the reverse.
+            None if way > 0 => self.scroll(way) || self.scroll_left(way),
+            None => self.scroll_left(way) || self.scroll(way),
         }
     }
 
@@ -296,6 +299,18 @@ impl TeamPane {
         let next = u16::try_from(next).unwrap_or(0);
         let moved = next != self.options.from;
         self.options.from = next;
+        moved
+    }
+
+    /// Scrolls the wide form's left column by `lines`; whether it moved.
+    fn scroll_left(&mut self, lines: i32) -> bool {
+        let most = self.drawn.left.map_or(0, |left| left.most);
+        let next = i32::from(self.options.left_from)
+            .saturating_add(lines)
+            .clamp(0, i32::from(most));
+        let next = u16::try_from(next).unwrap_or(0);
+        let moved = next != self.options.left_from;
+        self.options.left_from = next;
         moved
     }
 
@@ -841,14 +856,21 @@ impl View {
     }
 
     /// A turn of the wheel over `(col, row)`, `way` -1 up and 1 down: an opened task
-    /// scrolls wherever the pointer is, the agents' list only under it.
+    /// scrolls wherever the pointer is, the agents' list only under it; on the Agents
+    /// tab, the column under it that has more.
     fn wheel(&mut self, way: i32, col: u16, row: u16) -> Step {
         if self.on_team() {
-            return if self.team.scroll(way * WHEEL_LINES) {
-                Step::Redraw
+            let over_left = self
+                .team
+                .drawn
+                .left
+                .is_some_and(|left| left.most > 0 && left.area.contains((col, row).into()));
+            let moved = if over_left {
+                self.team.scroll_left(way * WHEEL_LINES)
             } else {
-                Step::Stay
+                self.team.scroll(way * WHEEL_LINES)
             };
+            return if moved { Step::Redraw } else { Step::Stay };
         }
         if self.opened.is_some() || !self.details.is_empty() || self.screen.view() == Screen::Graph
         {
@@ -1005,6 +1027,7 @@ impl View {
         // The rows are others now: none stays selected, from the top.
         options.selected = None;
         options.from = 0;
+        options.left_from = 0;
         Step::Redraw
     }
 
@@ -2171,16 +2194,107 @@ mod tests {
         }
         assert_eq!(view.key('e'), Step::Redraw);
         assert!(view.team.options.expand);
-        // The wheel scrolls as far as the frame drawn allows.
+        // The wheel scrolls the column under it, as far as the frame drawn allows.
         view.compose().expect("a frame");
         assert!(view.team.drawn.most > 0);
-        assert_eq!(wheel(&mut view, false, 1, 5), Step::Stay);
-        assert_eq!(wheel(&mut view, true, 1, 5), Step::Redraw);
+        assert_eq!(wheel(&mut view, false, 60, 5), Step::Stay);
+        assert_eq!(wheel(&mut view, true, 60, 5), Step::Redraw);
         assert!(view.team.options.from > 0);
+        assert_eq!(view.team.options.left_from, 0);
         // Elsewhere the tab's keys do nothing.
         view.key('5');
         assert_eq!(view.key('g'), Step::Stay);
         assert_eq!(view.key('\r'), Step::Stay);
+    }
+
+    /// The Agents tab on a pane of `cols` by `rows`, a frame drawn.
+    fn agents_tab(cols: u16, rows: u16) -> View {
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/agents.json"))
+            .expect("the fixture");
+        view.size.cols = cols;
+        view.size.rows = rows;
+        view.key('3');
+        view.compose().expect("a frame");
+        view
+    }
+
+    /// The left column's scroll and the furthest it goes, then the right one's.
+    fn scrolls(view: &View) -> [(u16, u16); 2] {
+        let left = view.team.drawn.left.expect("the wide form");
+        [
+            (view.team.options.left_from, left.most),
+            (view.team.options.from, view.team.drawn.most),
+        ]
+    }
+
+    #[test]
+    fn the_wheel_over_the_agents_left_column_reaches_its_end() {
+        let mut view = agents_tab(100, 35);
+        let [(0, most), _] = scrolls(&view) else {
+            panic!("the column starts at its top");
+        };
+        assert!(most > 0, "the column overflows 35 rows");
+        while wheel(&mut view, true, 1, 10) == Step::Redraw {
+            view.compose().expect("a frame");
+        }
+        assert_eq!(scrolls(&view)[0], (most, most));
+        assert_eq!(scrolls(&view)[1].0, 0, "the other column stays");
+        while wheel(&mut view, false, 1, 10) == Step::Redraw {}
+        assert_eq!(view.team.options.left_from, 0);
+    }
+
+    #[test]
+    fn j_past_the_last_agent_reaches_the_end_of_both_columns() {
+        for (cols, rows) in [(100, 35), (130, 50), (171, 40)] {
+            let mut view = agents_tab(cols, rows);
+            let mut presses = 0;
+            while view.key('j') == Step::Redraw {
+                view.compose().expect("a frame");
+                presses += 1;
+                assert!(presses < 500, "{cols}x{rows}: it goes on for ever");
+            }
+            for (from, most) in scrolls(&view) {
+                assert_eq!(from, most, "{cols}x{rows}");
+            }
+            while view.key('k') == Step::Redraw {
+                view.compose().expect("a frame");
+                presses += 1;
+                assert!(presses < 1000, "{cols}x{rows}: it goes on for ever");
+            }
+            assert_eq!(view.team.options.selected, Some(0), "{cols}x{rows}");
+            for (from, _) in scrolls(&view) {
+                assert_eq!(from, 0, "{cols}x{rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_that_moves_the_selected_agent_keeps_it_selected() {
+        let mut view = agents_tab(171, 57);
+        // Past the left column's rows, into the projects'.
+        for _ in 0..12 {
+            view.key('j');
+            view.compose().expect("a frame");
+        }
+        let selected = view.team.selected().cloned().expect("a row");
+        // A claim by a person listed above it adds no row; a new untied agent does.
+        let mut list = serde_json::to_value(&view.snapshot).expect("the snapshot");
+        let agents = list["agents"]["answered"]["agents"]
+            .as_array_mut()
+            .expect("the agents");
+        let mut new = agents
+            .iter()
+            .find(|a| a["agent"] == "mac:scratch-1")
+            .expect("an untied agent")
+            .clone();
+        new["agent"] = serde_json::json!("build-box:aaa");
+        agents.push(new);
+        let before = view.team.options.selected;
+        view.snapshot = serde_json::from_value(list).expect("a snapshot");
+        view.compose().expect("a frame");
+        assert_ne!(view.team.options.selected, before, "its row moved");
+        assert_eq!(view.team.selected(), Some(&selected));
     }
 
     /// The wheel over (`col`, `row`), `down` or up, as the pane reports it.

@@ -14,8 +14,8 @@ use muster_core::{AgentId, ProjectKey};
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, keys_and_address, liveness, more_marker,
-    responder_words, tab_row,
+    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, keys_and_address, liveness,
+    more_marker, responder_words, tab_row,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
@@ -70,6 +70,11 @@ pub struct Options {
     pub selected: Option<usize>,
     /// Scroll so the selected row is shown: set when the keys move it.
     pub follow: bool,
+    /// The first line shown of the wide form's left column.
+    pub left_from: u16,
+    /// The selected row's agent, as the last frame drew it: a poll that moves its row
+    /// keeps it selected.
+    pub agent: Option<AgentId>,
 }
 
 /// What a frame of the tab holds for the keys.
@@ -79,6 +84,17 @@ pub struct Drawn {
     pub most: u16,
     /// The agent of each row that can be selected, in reading order.
     pub rows: Vec<AgentId>,
+    /// The wide form's left column, which scrolls on its own; none in the narrow one.
+    pub left: Option<Column>,
+}
+
+/// A column that scrolls: where it is, for the wheel, and how far it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Column {
+    /// Its cells.
+    pub area: Rect,
+    /// The furthest [`Options::left_from`] goes: 0 when it fits.
+    pub most: u16,
 }
 
 /// A run of text on a line, at a column of its pane column.
@@ -226,17 +242,33 @@ impl<'a, 'm> Page<'a, 'm> {
 /// `options.from` within the lines there are.
 pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &mut Options) -> Drawn {
     let mut rows = Vec::new();
-    let most = if screen == Screen::Agents && c.width() >= NARROW_BELOW {
-        wide(m, c, options, &mut rows)
+    let (most, left) = if screen == Screen::Agents && c.width() >= NARROW_BELOW {
+        let (most, left) = wide(m, c, options, &mut rows);
+        (most, Some(left))
     } else {
-        narrow(m, c, options, &mut rows)
+        (narrow(m, c, options, &mut rows), None)
     };
     options.follow = false;
+    Drawn { most, rows, left }
+}
+
+/// Keeps the selection on its agent when its row has moved since the last frame, unless
+/// the keys have just moved it; within the rows there are.
+fn settle(options: &mut Options, rows: &[AgentId]) {
+    if !options.follow
+        && let (Some(at), Some(agent)) = (options.selected, &options.agent)
+    {
+        // An agent with two rows keeps the nearer one.
+        let found = (0..rows.len())
+            .filter(|&i| rows[i] == *agent)
+            .min_by_key(|i| i.abs_diff(at));
+        options.selected = found.or(options.selected);
+    }
     // Fewer rows than when it was selected: the last one.
     options.selected = options
         .selected
         .and_then(|at| rows.len().checked_sub(1).map(|last| at.min(last)));
-    Drawn { most, rows }
+    options.agent = options.selected.and_then(|at| rows.get(at).cloned());
 }
 
 fn key_row(c: &mut Canvas, group: Group) {
@@ -272,8 +304,14 @@ fn unlisted(m: &Model<'_>) -> Option<(String, Ink)> {
     }
 }
 
-/// The wide form's two columns; returns the furthest the right one scrolls.
-fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options, rows: &mut Vec<AgentId>) -> u16 {
+/// The wide form's two columns; returns the furthest the right one scrolls, and the
+/// left one.
+fn wide(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    options: &mut Options,
+    rows: &mut Vec<AgentId>,
+) -> (u16, Column) {
     tab_row(m, c, Screen::Agents);
     attention_line(m, c);
     let width = c.width();
@@ -286,26 +324,34 @@ fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options, rows: &mut Vec<Age
     let mut left = Page::new(m, left_w, rows);
     left_column(&mut left, options);
     let left = left.lines;
-    let view = View {
-        agents: rows.as_slice(),
-        selected: options.selected,
-    };
-    paint_left(c, &left, Rect::new(1, top, left_w, room), view);
-
     let mut right = Page::new(m, right_w, rows);
     project_column(&mut right, options);
     let right = right.lines;
+    settle(options, rows);
+
+    let column = paint_left(c, &left, Rect::new(1, top, left_w, room), rows, options);
     c.vrule(left_w + 2, top, room, Ink::Line);
     let area = Rect::new(right_x, top, right_w, room);
     let most = paint_scrolled(c, &right, area, rows, options);
     key_row(c, options.group);
-    most
+    (most, column)
+}
+
+/// The idle workers as the overview counts and words them, in a short line's pen.
+fn idle(m: &Model<'_>) -> (String, Pen) {
+    let (words, ink) = idle_words(m, true);
+    let ink = match m.crew {
+        Yours::Known(_) => Ink::Fg,
+        _ => ink,
+    };
+    (words, Pen::new(ink))
 }
 
 /// The attention line of this tab: the counts, and who answers for what needs you.
 fn attention_line(m: &Model<'_>, c: &mut Canvas) {
     let k = m.counts;
     let x = chip(m, c, 1, 1) + 3;
+    let (idle, idle_pen) = idle(m);
     let on_you = if k.on_you > 0 {
         format!(" ({} on you)", k.on_you)
     } else {
@@ -323,7 +369,7 @@ fn attention_line(m: &Model<'_>, c: &mut Canvas) {
         &[
             (&format!("{} working", k.working), Pen::new(Ink::Fg)),
             (&format!("{gap}idle "), Pen::new(Ink::Fg2)),
-            (&m.team.idle().to_string(), Pen::new(Ink::Fg)),
+            (&idle, idle_pen),
             (&format!("{gap}ready "), Pen::new(Ink::Fg2)),
             (&k.ready.to_string(), Pen::new(Ink::Fg)),
             (&format!("{gap}blocked "), Pen::new(Ink::Fg2)),
@@ -441,6 +487,10 @@ fn orchestrators(page: &mut Page<'_, '_>, options: &Options) {
     };
     if page.w < 50 {
         after = after.replace("first responder", "1st");
+    }
+    // Without the list there is no count to give.
+    if !m.team.listed {
+        after.clear();
     }
     page.section("ORCHESTRATORS", &after);
     if let Some((why, ink)) = unlisted(m) {
@@ -694,7 +744,13 @@ fn people(page: &mut Page<'_, '_>) {
     }
     page.blank();
     let n = m.team.people.len();
-    page.section("PEOPLE AND VIEWS", &format!("{n} · never a responder"));
+    // Without the list only those holding a claim are here: no count of them.
+    let count = if m.team.listed {
+        format!("{n} · ")
+    } else {
+        String::new()
+    };
+    page.section("PEOPLE AND VIEWS", &format!("{count}never a responder"));
     let w = page.w;
     let name_w = m
         .team
@@ -847,7 +903,12 @@ fn grid(page: &mut Page<'_, '_>) {
         }
         page.push(line);
     }
-    page.text(0, "■ holding  □ idle  · none", Pen::new(Ink::Fg3));
+    let legend = if m.team.listed {
+        "■ holding  □ idle  · none".to_owned()
+    } else {
+        format!("■ holding  · none  □ idle {}", idle_words(m, true).0)
+    };
+    page.text(0, legend, Pen::new(Ink::Fg3));
 }
 
 /// `■■■□`, or `■12 □3` where that doesn't fit `room`.
@@ -895,13 +956,20 @@ fn rules(page: &mut Page<'_, '_>) {
     page.blank();
     page.section("HOW MUSTER KNOWS", "");
     let w = page.w;
+    let room = w.saturating_sub(17);
     for (term, words) in RULES {
-        for (i, line) in words.iter().enumerate() {
+        // Its own line breaks where they fit; else the whole rule, wrapped.
+        let lines = if words.iter().all(|line| cells(line) <= room) {
+            words.iter().map(|line| (*line).to_owned()).collect()
+        } else {
+            super::wrap(&words.join(" "), room)
+        };
+        for (i, line) in lines.into_iter().enumerate() {
             let term = if i == 0 { term } else { "" };
             page.push(Line::default().put(0, 16, term, Pen::new(Ink::Fg2)).put(
                 17,
-                w.saturating_sub(17),
-                *line,
+                room,
+                line,
                 Pen::new(Ink::Fg3),
             ));
         }
@@ -1230,7 +1298,7 @@ fn project_head(page: &mut Page<'_, '_>, p: &ProjectTeam) {
         .then(w, "  1st ", Pen::new(Ink::Fg3));
     let first = p.first.as_ref().and_then(|a| m.team.orchestrator(a));
     line = match first {
-        _ if m.team.inferred => line.then(w, "not known", Pen::new(Ink::Fg3)),
+        _ if !m.team.responders_known() => line.then(w, "not known", Pen::new(Ink::Fg3)),
         None => {
             let ink = if p.active() { Ink::Warn } else { Ink::Fg3 };
             line.then(w, "none", Pen::new(ink))
@@ -1389,12 +1457,12 @@ fn by_machine(page: &mut Page<'_, '_>, expand: bool) {
             .filter(|x| here(&x.member))
             .collect();
         let agents: BTreeSet<&AgentId> = holding.iter().map(|w| &w.member.agent).collect();
-        let words = format!(
-            "{} holding · {} idle · {} finished",
-            agents.len(),
-            idle.len(),
-            done.len()
-        );
+        let past = if m.team.listed {
+            format!(" · {} idle · {} finished", idle.len(), done.len())
+        } else {
+            String::new()
+        };
+        let words = format!("{} holding{past}", agents.len());
         let w = page.w;
         page.push(
             Line::default()
@@ -1413,6 +1481,24 @@ fn by_machine(page: &mut Page<'_, '_>, expand: bool) {
     }
 }
 
+/// Teal while the orchestrator was seen lately, gray once quiet.
+fn orchestrator_ink(m: &Model<'_>, o: &Orchestrator) -> Ink {
+    if o.member.live(m.now) {
+        Ink::Agent
+    } else {
+        Ink::Fg2
+    }
+}
+
+/// The head of the projects under no orchestrator, grouped by one.
+fn unanswered(m: &Model<'_>) -> &'static str {
+    if m.team.responders_known() {
+        "no current orchestrator is 1st:"
+    } else {
+        "1st responder not known:"
+    }
+}
+
 /// Each current orchestrator's projects, then the projects none of them is first for.
 fn by_orchestrator(page: &mut Page<'_, '_>, expand: bool) {
     let m = page.m;
@@ -1428,9 +1514,10 @@ fn by_orchestrator(page: &mut Page<'_, '_>, expand: bool) {
         }
         left.retain(|p| p.first.as_ref() != Some(&o.member.agent));
         let w = page.w;
+        let ink = orchestrator_ink(m, o);
         page.push(
             Line::default()
-                .put(0, w, o.member.agent.to_string(), Pen::bold(Ink::Agent))
+                .put(0, w, o.member.agent.to_string(), Pen::bold(ink))
                 .then(w, "  its projects", Pen::new(Ink::Fg3)),
         );
         for p in mine {
@@ -1438,7 +1525,7 @@ fn by_orchestrator(page: &mut Page<'_, '_>, expand: bool) {
         }
     }
     if !left.is_empty() {
-        page.text(0, "no current orchestrator is 1st:", Pen::new(Ink::Fg3));
+        page.text(0, unanswered(m), Pen::new(Ink::Fg3));
         for p in left {
             project(page, p, expand);
         }
@@ -1504,14 +1591,27 @@ fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
 /// The team's totals under the sections.
 fn footer(page: &mut Page<'_, '_>) {
     let m = page.m;
-    let shown = || sections(m, false);
-    let workers: BTreeSet<&AgentId> = shown()
+    let (idle, _) = idle_words(m, false);
+    let mut words = format!("idle workers {idle} · ready queue {}", m.counts.ready);
+    // Every worker holding or idle, whether or not it has a row; without the agents
+    // list the idle aren't known, so no count of them.
+    let workers: BTreeSet<&AgentId> = m
+        .team
+        .projects
+        .iter()
         .flat_map(|p| {
             p.holding
                 .iter()
                 .map(|w| &w.member.agent)
                 .chain(p.idle.iter().map(|x| &x.member.agent))
         })
+        .chain(
+            m.team
+                .untied
+                .iter()
+                .filter(|a| a.launcher.is_some() && a.live(m.now))
+                .map(|a| &a.agent),
+        )
         .collect();
     let mut machines: BTreeMap<String, usize> = BTreeMap::new();
     for agent in workers {
@@ -1521,12 +1621,7 @@ fn footer(page: &mut Page<'_, '_>) {
         .iter()
         .map(|(name, n)| format!("on {name} {n}"))
         .collect();
-    let mut words = format!(
-        "idle workers {} · ready queue {}",
-        m.team.idle(),
-        m.counts.ready
-    );
-    if !on.is_empty() {
+    if m.team.listed && !on.is_empty() {
         words.push_str(" · workers ");
         words.push_str(&on.join(", "));
     }
@@ -1610,24 +1705,66 @@ fn span_of(lines: &[Line], selected: Option<usize>) -> Option<(usize, usize)> {
     Some((first, last))
 }
 
-/// The left column: from its top, or far enough down to show the selected row.
-fn paint_left(c: &mut Canvas, lines: &[Line], area: Rect, view: View<'_>) {
+/// The left column from `options.left_from`, which stays within it, or far enough to
+/// show a row the keys have just selected in it, with a count of what is hidden each way.
+fn paint_left(
+    c: &mut Canvas,
+    lines: &[Line],
+    area: Rect,
+    agents: &[AgentId],
+    options: &mut Options,
+) -> Column {
     let height = usize::from(area.height);
     let over = lines.len() > height;
-    let rows = if over {
-        area.height.saturating_sub(1)
+    // At the end only the count above takes a row.
+    let most = if over {
+        lines.len() - height.saturating_sub(1)
     } else {
-        area.height
+        0
     };
-    let from = span_of(lines, view.selected)
-        .map_or(0, |(_, last)| (last + 1).saturating_sub(usize::from(rows)));
-    paint(c, lines, area, from, view, rows);
-    if over {
-        let below = lines.len() - (from + usize::from(rows)).min(lines.len());
-        if below > 0 {
-            let text = format!("↓ +{below} more lines");
-            c.text_in(area.x, area.y + rows, &text, area.width, Pen::new(Ink::Fg3));
+    // The counts take a row each, where there is something to count.
+    let shown = |from: usize| match from {
+        _ if !over => height,
+        0 => height.saturating_sub(1),
+        from if from >= most => height.saturating_sub(1),
+        _ => height.saturating_sub(2),
+    };
+    let mut from = usize::from(options.left_from).min(most);
+    if options.follow
+        && let Some((first, last)) = span_of(lines, options.selected)
+    {
+        if options.selected == Some(0) {
+            // The first row brings back the head above it.
+            from = 0;
         }
+        if last >= from + shown(from) {
+            from = (last + 1)
+                .saturating_sub(height.saturating_sub(2))
+                .min(most);
+        }
+        from = from.min(first);
+    }
+    options.left_from = u16::try_from(from).unwrap_or(u16::MAX);
+    let rows = u16::try_from(shown(from)).unwrap_or(u16::MAX);
+    let above = u16::from(from > 0);
+    let view = View {
+        agents,
+        selected: options.selected,
+    };
+    let body = Rect::new(area.x, area.y + above, area.width, rows);
+    paint(c, lines, body, from, view, rows);
+    let mut count = |y: u16, arrow: char, hidden: usize| {
+        if hidden > 0 {
+            let text = format!("{arrow} +{hidden} more lines");
+            c.text_in(area.x, y, &text, area.width, Pen::new(Ink::Fg3));
+        }
+    };
+    count(area.y, '↑', from);
+    let below = lines.len().saturating_sub(from + usize::from(rows));
+    count(body.y + rows, '↓', below);
+    Column {
+        area,
+        most: u16::try_from(most).unwrap_or(u16::MAX),
     }
 }
 
@@ -1681,6 +1818,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options, rows: &mut Vec<A
     let mut page = Page::new(m, w, rows);
     narrow_lines(&mut page, options);
     let lines = page.lines;
+    settle(options, rows);
     let area = Rect::new(1, top, w, room);
     let most = paint_scrolled(c, &lines, area, rows, options);
     key_row(c, options.group);
@@ -1706,13 +1844,14 @@ fn narrow_chrome(m: &Model<'_>, c: &mut Canvas) {
         c.text_right(end, 0, dot, Pen::new(ink));
     }
     let k = m.counts;
+    let (idle, idle_pen) = idle(m);
     let at = c.spans(
         1,
         1,
         &[
             (&format!("{} working", k.working), Pen::new(Ink::Fg)),
             (" · ", Pen::new(Ink::Fg3)),
-            (&format!("idle {}", m.team.idle()), Pen::new(Ink::Fg)),
+            (&format!("idle {idle}"), idle_pen),
             (" · ", Pen::new(Ink::Fg3)),
             (&format!("ready {}", k.ready), Pen::new(Ink::Fg)),
             (" · health ", Pen::new(Ink::Fg3)),
@@ -1808,11 +1947,15 @@ fn narrow_lines(page: &mut Page<'_, '_>, options: &Options) {
                     .partition(|p| p.first.as_ref() == Some(&o.member.agent));
                 left = rest;
                 if !mine.is_empty() {
-                    page.text(0, o.member.agent.to_string(), Pen::bold(Ink::Agent));
+                    let ink = orchestrator_ink(m, o);
+                    page.text(0, o.member.agent.to_string(), Pen::bold(ink));
                 }
                 for p in mine {
                     narrow_project(page, p, options.expand);
                 }
+            }
+            if !left.is_empty() {
+                page.text(0, unanswered(m), Pen::new(Ink::Fg3));
             }
             for p in left {
                 narrow_project(page, p, options.expand);
@@ -1830,14 +1973,15 @@ fn narrow_orchestrators(page: &mut Page<'_, '_>, options: &Options) {
     let slim = Slim::new(w);
     let current: Vec<&Orchestrator> = m.team.current().collect();
     let inferred = if m.team.inferred { " · inferred" } else { "" };
+    let count = if m.team.listed {
+        format!(" {}{inferred}", current.len())
+    } else {
+        String::new()
+    };
     page.push(
         Line::default()
             .put(0, w, "ORCHESTRATORS", Pen::bold(Ink::Fg2))
-            .then(
-                w,
-                format!(" {}{inferred}", current.len()),
-                Pen::new(Ink::Fg3),
-            ),
+            .then(w, count, Pen::new(Ink::Fg3)),
     );
     if let Some((why, ink)) = unlisted(m) {
         page.text(0, why, Pen::new(ink));
@@ -1893,7 +2037,7 @@ fn narrow_head(page: &mut Page<'_, '_>, p: &ProjectTeam) {
         .then(w, "  1st ", Pen::new(Ink::Fg3));
     let first = p.first.as_ref().and_then(|a| m.team.orchestrator(a));
     line = match first {
-        _ if m.team.inferred => line.then(w, "not known", Pen::new(Ink::Fg3)),
+        _ if !m.team.responders_known() => line.then(w, "not known", Pen::new(Ink::Fg3)),
         None => {
             let ink = if p.active() { Ink::Warn } else { Ink::Fg3 };
             line.then(w, "none", Pen::new(ink))
@@ -2066,14 +2210,15 @@ fn narrow_people(page: &mut Page<'_, '_>) {
         return;
     }
     page.blank();
+    let count = if m.team.listed {
+        format!(" {}", m.team.people.len())
+    } else {
+        String::new()
+    };
     page.push(
         Line::default()
             .put(0, page.w, "PEOPLE AND VIEWS", Pen::bold(Ink::Fg2))
-            .then(
-                page.w,
-                format!(" {}", m.team.people.len()),
-                Pen::new(Ink::Fg3),
-            ),
+            .then(page.w, count, Pen::new(Ink::Fg3)),
     );
     let w = page.w;
     let slim = Slim::new(w);

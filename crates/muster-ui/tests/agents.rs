@@ -8,7 +8,7 @@ use muster_ui::model::{Model, ProjectTeam, Team};
 use muster_ui::screens::Screen;
 use muster_ui::screens::agents::{Drawn, Group, Options, draw_with};
 use muster_ui::snapshot::Snapshot;
-use muster_ui::theme::{Mode, Theme};
+use muster_ui::theme::{Ink, Mode, Theme};
 use serde_json::{Value, json};
 
 fn fixture(name: &str) -> Snapshot {
@@ -341,6 +341,322 @@ fn a_server_without_the_agents_list_still_shows_the_claims() {
 }
 
 #[test]
+fn an_agents_list_not_read_states_nothing_as_fact() {
+    use muster_ui::snapshot::Answer;
+
+    for (answer, idle) in [
+        (Some(Answer::TooOld), "n/a"),
+        (Some(Answer::Failed("timed out".to_owned())), "not read"),
+        (None, "not read yet"),
+    ] {
+        let mut s = fixture("agents");
+        s.agents = answer;
+        let t = team(&s);
+        assert!(t.projects.iter().all(|p| !p.paused), "{idle}");
+        for (cols, group) in [
+            (171, Group::Project),
+            (171, Group::Machine),
+            (171, Group::Orchestrator),
+            (54, Group::Project),
+            (54, Group::Orchestrator),
+        ] {
+            let mut options = Options {
+                group,
+                expand: false,
+                ..Options::default()
+            };
+            let (text, _) = page(&s, cols, 90, &mut options);
+            let at = format!("{idle}, {cols} columns, {group:?}");
+            for wrong in [
+                "1st none",
+                "paused  uwb",
+                "idle 0",
+                "0 idle",
+                "idle workers 0",
+                "ORCHESTRATORS 0",
+                "no current orchestrator",
+                "PEOPLE AND VIEWS 0",
+            ] {
+                assert!(!text.contains(wrong), "{at}: {wrong:?} in\n{text}");
+            }
+            assert!(text.contains(&format!("idle {idle}")), "{at}\n{text}");
+            if group != Group::Machine {
+                assert!(text.contains("1st not known"), "{at}\n{text}");
+                assert!(text.contains("UWB"), "{at}\n{text}");
+            }
+        }
+    }
+}
+
+/// What the overview says of the idle workers, drawn wide.
+fn overview_idle(s: &Snapshot) -> String {
+    let model = Model::new(s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(171, 60, Theme::new(Mode::Light), Pixels::TextOnly);
+    muster_ui::screens::draw(Screen::Overview, &model, &mut canvas);
+    let frame = canvas.finish();
+    let text: String = frame
+        .cells
+        .content
+        .iter()
+        .map(ratatui_core::buffer::Cell::symbol)
+        .collect();
+    let after = text.split("idle workers ").nth(1).expect("idle workers");
+    after.chars().take_while(char::is_ascii_digit).collect()
+}
+
+#[test]
+fn idle_counts_the_overviews_idle_workers_placed_or_not() {
+    // Its only task claimed since by another: live, launched, under no project.
+    let s = world(|v| task(v, "app-38")["last_claim"]["agent"] = json!("mac:app-login"));
+    assert_eq!(untied(&team(&s)), ["mac:app-onboard", "mac:scratch-1"]);
+    assert_eq!(overview_idle(&s), "2");
+    let (wide, _) = page(&s, 171, 70, &mut Options::default());
+    for said in ["idle 2 ", "idle workers 2 ", "on build-box 5, on mac 5"] {
+        assert!(wide.contains(said), "no {said:?} in\n{wide}");
+    }
+    let (narrow, _) = page(&s, 54, 90, &mut Options::default());
+    assert!(narrow.contains("idle 2 "), "{narrow}");
+}
+
+#[test]
+fn an_idle_worker_of_a_paused_project_counts_on_its_machine() {
+    let s = world(|v| {
+        let t = task(v, "uwb-60");
+        t["updated_at"] = ago(1);
+        t["last_claim"] = json!({"agent": "mac:app-onboard", "epoch": 1, "ended": "released"});
+    });
+    assert_eq!(places(&team(&s), "mac:app-onboard"), ["uwb idle"]);
+    assert!(project(&team(&s), "uwb").paused);
+    let (text, _) = page(&s, 171, 70, &mut Options::default());
+    assert!(text.contains("on build-box 5, on mac 5"), "{text}");
+}
+
+#[test]
+fn the_skills_loop_lists_what_is_watched_before_it_watches() {
+    let skill = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.claude/skills/muster/SKILL.md");
+    let skill = std::fs::read_to_string(skill).unwrap();
+    let step = skill
+        .split("**Watch each project you run.**")
+        .nth(1)
+        .expect("the step");
+    let commands = step.split("```").nth(1).expect("its commands");
+    let show = commands.find("muster watch --show").expect("--show first");
+    let watch = commands.find("muster watch --project").expect("the watch");
+    assert!(show < watch, "{commands}");
+    assert!(step.contains("replaces a subscription's kinds"), "{step}");
+}
+
+/// The left column's text: what is left of the rule between the columns.
+fn left_of(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split('│').next().unwrap_or_default().trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_short_pane_scrolls_the_left_column_to_the_grid_and_the_rules() {
+    let s = fixture("agents");
+    for (cols, rows) in [(100, 35), (130, 50), (171, 40)] {
+        let mut options = Options::default();
+        let (top, drawn) = page(&s, cols, rows, &mut options);
+        let most = drawn.left.expect("the wide form").most;
+        assert!(most > 0, "{cols}x{rows}");
+        assert!(left_of(&top).contains("more lines"), "{top}");
+        options.left_from = u16::MAX;
+        let (end, _) = page(&s, cols, rows, &mut options);
+        assert_eq!(options.left_from, most, "{cols}x{rows}: kept within");
+        let left = left_of(&end);
+        assert!(left.contains("↑ +"), "{left}");
+        assert!(!left.contains('↓'), "{left}");
+        // The last rule, wherever it wraps.
+        let words = left.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("its 1st quiet"), "{cols}x{rows}\n{left}");
+        // Every line from the top to the end is shown at some scroll.
+        let mut seen = String::new();
+        for from in 0..=most {
+            options.left_from = from;
+            seen.push_str(&left_of(&page(&s, cols, rows, &mut options).0));
+        }
+        for said in ["ORCHESTRATORS", "MACHINES × PROJECTS", "HOW MUSTER KNOWS"] {
+            assert!(seen.contains(said), "{cols}x{rows}: no {said:?}");
+        }
+    }
+}
+
+#[test]
+fn the_rules_wrap_in_a_narrow_left_column() {
+    let s = fixture("agents");
+    for cols in [100, 130, 171] {
+        let (text, _) = page(&s, cols, 120, &mut Options::default());
+        let left = left_of(&text);
+        // The key row at the bottom cuts its own address on a narrow pane.
+        let left = left.split("j k  move").next().unwrap_or_default();
+        let rules = left.split("HOW MUSTER KNOWS").nth(1).expect("the rules");
+        assert!(!rules.contains('…'), "{cols}\n{rules}");
+        let words = rules.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "reporter; subscribed to a task notice",
+            "longest running (first seen), then id",
+            "or its newest task by updated_at",
+        ] {
+            assert!(words.contains(said), "{cols}: no {said:?} in {words}");
+        }
+    }
+}
+
+#[test]
+fn a_request_stamped_after_the_snapshot_was_taken_is_now() {
+    let s = world(|v| {
+        agent(v, "mac:muster-ui")["last_seen"] = json!("2026-12-14T17:42:08.400Z");
+    });
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    assert_eq!(
+        model.ago("2026-12-14T17:42:08.400Z".parse().unwrap()),
+        "0 s"
+    );
+    assert_eq!(model.ago("2026-12-14T17:42:10Z".parse().unwrap()), "0 s");
+    let (text, _) = page(&s, 171, 57, &mut Options::default());
+    assert!(!text.contains("-0 s"), "{text}");
+    assert!(text.contains("read 0 s ago"), "{text}");
+}
+
+#[test]
+fn a_holder_of_two_claims_in_one_project_is_counted_once() {
+    let s = world(|v| claim(v, "app-60", "mac:app-login"));
+    let t = team(&s);
+    assert_eq!(project(&t, "app").holding.len(), 4);
+    assert_eq!(project(&t, "app").holders(), 3);
+    let (text, _) = page(&s, 171, 70, &mut Options::default());
+    let head = text.lines().find(|l| l.contains("APP  1st")).expect("APP");
+    assert!(head.contains("3 holding"), "{head}");
+    assert!(text.contains("workers          3 holding"), "{text}");
+    let mut machines = Options {
+        group: Group::Machine,
+        ..Options::default()
+    };
+    let (text, _) = page(&s, 171, 70, &mut machines);
+    let mac = text.lines().find(|l| l.contains("MAC ")).expect("MAC");
+    assert!(mac.contains("4 holding"), "{mac}");
+}
+
+#[test]
+fn a_persons_claim_is_drawn_with_its_task() {
+    let s = world(|v| claim(v, "uwb-60", "mac:human"));
+    for cols in [171, 54] {
+        let (text, _) = page(&s, cols, 90, &mut Options::default());
+        assert!(text.contains("holds uwb-60"), "{cols}\n{text}");
+    }
+}
+
+#[test]
+fn with_nothing_on_you_the_attention_line_names_the_orchestrator_seen_last() {
+    for (mac, build_box, named) in [(5, 1, "build-box:orchestrator"), (1, 5, "mac:orchestrator")] {
+        let s = world(|v| {
+            let t = task(v, "ops-15");
+            t["status"] = json!("open");
+            t["blocked"] = Value::Null;
+            agent(v, "mac:orchestrator")["last_seen"] = ago(mac);
+            agent(v, "build-box:orchestrator")["last_seen"] = ago(build_box);
+        });
+        let (text, _) = page(&s, 171, 57, &mut Options::default());
+        let line = text.lines().nth(1).expect("the attention line");
+        assert!(line.contains(&format!("1st responder {named}")), "{line}");
+    }
+}
+
+#[test]
+fn a_retired_agent_is_not_on_the_tab() {
+    for id in ["mac:app-login", "mac:scratch-1", "mac:orchestrator"] {
+        // Its claim would still place its holder, so none is left to it.
+        let s = world(|v| {
+            agent(v, id)["retired_at"] = ago(1);
+            let t = task(v, "app-41");
+            t["status"] = json!("open");
+            t["claim"] = Value::Null;
+        });
+        assert_eq!(places(&team(&s), id), [""; 0], "{id}");
+    }
+}
+
+#[test]
+fn grouped_by_orchestrator_the_projects_under_none_have_a_head() {
+    // Nobody watches web, which build-box's and mac's sessions would answer for.
+    let s = world(|v| {
+        agent(v, "mac:orchestrator")["watching"] = json!(["app"]);
+        agent(v, "build-box:orchestrator")["watching"] = json!(["ops"]);
+    });
+    for cols in [171, 54] {
+        let mut options = Options {
+            group: Group::Orchestrator,
+            ..Options::default()
+        };
+        let (text, _) = page(&s, cols, 90, &mut options);
+        let at = |said: &str| {
+            text.find(said)
+                .unwrap_or_else(|| panic!("{cols}: no {said:?} in\n{text}"))
+        };
+        assert!(at("no current orchestrator is 1st:") < at("WEB  1st"));
+    }
+    // Without what each watches, whether one is 1st isn't known.
+    let s = world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            a.as_object_mut().unwrap().remove("watching");
+            a.as_object_mut().unwrap().remove("watching_every_project");
+        }
+    });
+    for cols in [171, 54] {
+        let mut options = Options {
+            group: Group::Orchestrator,
+            ..Options::default()
+        };
+        let (text, _) = page(&s, cols, 90, &mut options);
+        assert!(text.contains("1st responder not known:"), "{cols}\n{text}");
+        assert!(!text.contains("no current orchestrator"), "{cols}\n{text}");
+    }
+}
+
+#[test]
+fn a_quiet_orchestrators_group_head_is_gray() {
+    // Quiet, but current: ops has active work.
+    let s = world(|v| agent(v, "build-box:orchestrator")["last_seen"] = ago(30));
+    let theme = Theme::new(Mode::Light);
+    for cols in [171, 54] {
+        let mut options = Options {
+            group: Group::Orchestrator,
+            ..Options::default()
+        };
+        let (frame, _) = frame(&s, cols, 90, &mut options);
+        let area = frame.cells.area;
+        // The head's first cell: right of the wide form's rule, or at the narrow
+        // form's edge.
+        let ink = |name: &str| {
+            (0..area.height)
+                .find_map(|y| {
+                    let line: String = (0..area.width)
+                        .map(|x| frame.cells[(x, y)].symbol())
+                        .collect();
+                    let at = if cols >= 100 {
+                        line.find(&format!("│ {name}"))
+                            .map(|at| line[..at].chars().count() + 2)
+                    } else {
+                        line.starts_with(&format!(" {name}")).then_some(1)
+                    }?;
+                    Some(frame.cells[(u16::try_from(at).unwrap(), y)].fg)
+                })
+                .unwrap_or_else(|| panic!("{cols}: no head for {name}"))
+        };
+        assert_eq!(ink("mac:orchestrator"), theme.cell(Ink::Agent), "{cols}");
+        assert_eq!(
+            ink("build-box:orchestrator"),
+            theme.cell(Ink::Fg2),
+            "{cols}"
+        );
+    }
+}
+
+#[test]
 fn the_folds_open_and_the_groupings_regroup() {
     let s = fixture("agents");
     let mut open = Options {
@@ -450,6 +766,8 @@ fn the_tab_draws_at_any_size() {
                     from,
                     selected: Some(3),
                     follow: true,
+                    left_from: from,
+                    ..Options::default()
                 };
                 for pixels in [Pixels::Drawn, Pixels::TextOnly] {
                     let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), pixels);

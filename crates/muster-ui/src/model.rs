@@ -625,7 +625,8 @@ impl<'a> Model<'a> {
 
     /// How long ago `at` was, short: `26m`, `1h04m`.
     pub fn ago(&self, at: Timestamp) -> String {
-        short(self.now.duration_since(at))
+        // A request can be stamped just after the snapshot's time: that is now.
+        short(self.now.duration_since(at).max(SignedDuration::ZERO))
     }
 
     /// Who "you" are, once your push target and inbox were read.
@@ -947,6 +948,9 @@ impl ProjectTeam {
 /// fits it: a person or a view, an orchestrator, a worker, not tied to a project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Team {
+    /// The agents list was read. Without it only the claims' holders are placed, and
+    /// nothing is known of the orchestrators, the idle or who answers for a project.
+    pub listed: bool,
     /// The server doesn't say what an agent watches, so the orchestrators are every
     /// agent today's rule matches, their projects not known.
     pub inferred: bool,
@@ -977,9 +981,10 @@ impl Team {
         self.orchestrators.iter().find(|o| o.member.agent == *agent)
     }
 
-    /// The workers with no claim seen lately, each counted once.
-    pub fn idle(&self) -> usize {
-        self.projects.iter().map(|p| p.idle.len()).sum()
+    /// Whether each project's first responder, and so what is paused, is known: the
+    /// list was read, and it says what each agent watches.
+    pub const fn responders_known(&self) -> bool {
+        self.listed && !self.inferred
     }
 }
 
@@ -1152,6 +1157,7 @@ fn team(snapshot: &Snapshot, now: Timestamp) -> Team {
         if !list.agents.is_empty() && list.agents.iter().all(|a| a.watching.is_none()));
     let placed = placing(snapshot);
     let mut team = Team {
+        listed: matches!(snapshot.agents, Some(Answer::Answered(_))),
         inferred,
         ..Team::default()
     };
@@ -1273,7 +1279,7 @@ fn place(
 /// which are current and which projects are paused, and orders the orchestrators.
 fn answer_for(team: &mut Team, projects: &mut BTreeMap<ProjectKey, ProjectTeam>, now: Timestamp) {
     // Without what each watches, nothing is known of who answers for a project.
-    if team.inferred {
+    if !team.responders_known() {
         team.orchestrators.sort_by_key(|o| {
             (
                 std::cmp::Reverse(o.member.last_seen),
