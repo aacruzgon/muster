@@ -1115,7 +1115,7 @@ fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
             refused(server.sql_as(&musterd, misspelled).await, "does not exist");
         }
         let tables = &server.sql("INFO FOR DB").await.unwrap()[0]["tables"];
-        assert_eq!(tables.as_object().unwrap().len(), 18, "{tables}");
+        assert_eq!(tables.as_object().unwrap().len(), 19, "{tables}");
         // The correctly spelled edge works.
         server
             .sql_as(&musterd, "RELATE task:['uwb', 1]->blocks->task:['uwb', 2]")
@@ -1126,16 +1126,16 @@ fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
 
 /// Each change the editor role can make, run as `musterd`, with the statement that undoes it,
 /// and the difference the schema check must report: its kind, table, name and change.
-type DriftCase = (
+type DriftCase<'a> = (
     &'static str,
-    &'static str,
+    &'a str,
     DefinitionKind,
     Option<&'static str>,
     &'static str,
     &'static str,
 );
 
-fn drift_cases() -> Vec<DriftCase> {
+fn drift_cases(append_only: &str) -> Vec<DriftCase<'_>> {
     vec![
         (
             "DEFINE FIELD sneaky ON task TYPE option<string>",
@@ -1155,23 +1155,7 @@ fn drift_cases() -> Vec<DriftCase> {
         ),
         (
             "REMOVE EVENT append_only ON event",
-            "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND \
-             !($before.at < event_archive:run.cutoff \
-             AND event_archive:run.cutoff <= time::now() - 365d \
-             AND event_archive:run.cutoff > time::now() - 365d - 1m \
-             AND ($before.task = NONE OR (\
-             (SELECT VALUE id FROM event WHERE task = $before.task \
-             AND (task_rev > $before.task_rev \
-             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != [] \
-             AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired', \
-             'closed', 'blocked', 'unblocked', 'reopened'] \
-             OR (SELECT VALUE id FROM event WHERE task = $before.task \
-             AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed', \
-             'blocked', 'unblocked', 'reopened'] \
-             AND (task_rev > $before.task_rev \
-             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) \
-             != []))))) \
-             THEN { THROW 'events are append-only' }",
+            append_only,
             DefinitionKind::Event,
             Some("event"),
             "append_only",
@@ -1252,7 +1236,9 @@ fn the_schema_check_sees_what_musterd_changed() {
             .await
             .unwrap();
         assert_eq!(store.schema_drift().await.unwrap(), [], "clean");
-        for (statement, undo, kind, table, name, change) in drift_cases() {
+        let info = server.sql("INFO FOR TABLE event").await.unwrap();
+        let append_only = info[0]["events"]["append_only"].as_str().unwrap();
+        for (statement, undo, kind, table, name, change) in drift_cases(append_only) {
             server.sql_as(&musterd, statement).await.unwrap();
             let drift = store.schema_drift().await.unwrap();
             assert_eq!(drift.len(), 1, "{statement}: {drift:#?}");
