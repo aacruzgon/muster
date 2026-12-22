@@ -844,15 +844,24 @@ async fn each_release_lets_one_held_request_through() {
     let upgrades = seen.lock().unwrap().len();
     assert_eq!(upgrades, 2 * UPGRADE.len(), "neither commit went through");
 
+    let commit = ws_frame(&rpc_request(1, "commit"), true).len();
+
     gate.release(1);
     eventually("one commit to go through", || gate.forwarded() == 1).await;
+    eventually("the server to receive the first commit", || {
+        seen.lock().unwrap().len() >= upgrades + commit
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(gate.forwarded(), 1, "one permit, one commit");
-    let commit = ws_frame(&rpc_request(1, "commit"), true).len();
     assert_eq!(seen.lock().unwrap().len(), upgrades + commit);
 
     gate.release(1);
     eventually("the other commit to go through", || gate.forwarded() == 2).await;
+    eventually("the server to receive both commits", || {
+        seen.lock().unwrap().len() >= upgrades + 2 * commit
+    })
+    .await;
     assert_eq!(seen.lock().unwrap().len(), upgrades + 2 * commit);
 }
 
