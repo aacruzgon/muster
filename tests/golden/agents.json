@@ -9,7 +9,7 @@
       "machine": "mac",
       "name": "human",
       "watching": [],
-      "watching_every_project": false
+      "watching_every_project": true
     },
     {
       "agent": "mac:w-1",
@@ -21,7 +21,9 @@
       "last_seen": "2026-11-24T00:00:00.04Z",
       "machine": "mac",
       "name": "w-1",
-      "watching": [],
+      "watching": [
+        "uwb"
+      ],
       "watching_every_project": false
     }
   ]
