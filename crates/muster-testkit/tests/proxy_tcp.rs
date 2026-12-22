@@ -143,6 +143,10 @@ async fn drop_traffic_also_holds_new_connections() {
     proxy.drop_traffic();
     let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
     client.write_all(b"late").await.unwrap();
+    eventually("the proxy to read the held bytes", || {
+        proxy.bytes_from_client() == 4
+    })
+    .await;
     let mut buf = [0_u8; 4];
     assert!(
         tokio::time::timeout(Duration::from_millis(300), client.read(&mut buf))
@@ -225,7 +229,11 @@ async fn cut_next_after_n_bytes_sends_them_and_loses_the_answer() {
     // bytes and nothing more.
     assert!(is_closed(&mut client, SECOND).await);
     eventually("the server to receive the bytes", || {
-        seen.lock().unwrap().len() == 6
+        seen.lock().unwrap().len() >= 6
+    })
+    .await;
+    eventually("the server's answer to reach the proxy", || {
+        proxy.bytes_from_server() >= 2
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -329,7 +337,13 @@ async fn dropping_the_handle_stops_the_proxy_and_closes_its_connections() {
 async fn a_dead_upstream_closes_the_client() {
     let (upstream, echo) = echo_server().await;
     echo.abort();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = tokio::time::timeout(SECOND, echo)
+        .await
+        .expect("the echo server stopped in time");
+    eventually("the upstream port to be closed", || {
+        std::net::TcpStream::connect(upstream).is_err()
+    })
+    .await;
     let proxy = FaultProxy::start(upstream).await.unwrap();
     let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
     assert!(is_closed(&mut client, SECOND).await);
@@ -721,9 +735,20 @@ async fn an_rpc_in_a_text_frame_claims_no_cut() {
     let json = br#"{"id":7,"method":"commit"}"#;
     let mut frame = ws_frame(json, true);
     frame[0] = 0x81; // text
-    client.write_all(&frame).await.unwrap();
-    // The server reads it as a request (its id byte is garbage, which doesn't matter here).
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Send a second frame so `rpc_server` answers both (the text frame's id byte is `json[5]`,
+    // which doesn't matter here); receiving both answers proves the text frame crossed the proxy
+    // without claiming the cut or closing the connection.
+    let mut both = frame;
+    both.extend(ws_frame(&rpc_request(8, "health"), true));
+    client.write_all(&both).await.unwrap();
+    let mut expected = ws_frame(&rpc_answer(8), false);
+    expected.extend(ws_frame(&rpc_answer(json[5]), false));
+    let mut back = vec![0_u8; expected.len()];
+    tokio::time::timeout(SECOND, client.read_exact(&mut back))
+        .await
+        .expect("both answers arrived in time")
+        .unwrap();
+    assert_eq!(back, expected);
     assert!(proxy.cut_is_armed(), "nothing matched");
     assert_eq!(proxy.cuts(), 0);
 }
