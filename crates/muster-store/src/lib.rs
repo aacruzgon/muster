@@ -1589,14 +1589,15 @@ pub trait Store: Send + Sync {
     /// Each task's expiry is atomic, its record and its event together; the whole is not.
     /// One transaction for every held task was one commit, a change set of `task`'s feed
     /// holding each of those tasks whole, which past the SDK's 64 MiB limit on a reply
-    /// no reader of the feed could read (GitHub #459). A failure
-    /// ([`StoreError::Busy`], [`StoreError::Unavailable`]) ends the call at the task it
-    /// failed on: the claims ended before it stay ended, the rest are as they were, and
-    /// running it again ends those (a task nobody holds is kept). When any claim had ended,
-    /// the failure comes as [`StoreError::ExpireAllStopped`], which names them. A claim made while it
-    /// runs, on a task it has passed or that was not `in_progress` when it read the list,
-    /// is a new claim, and stays; with `musterd` stopped (`--direct`), as after a
-    /// restore, there is none.
+    /// no reader of the feed could read (GitHub #459). A failure, such as
+    /// [`StoreError::Busy`], [`StoreError::Unavailable`] or a record that breaks an
+    /// invariant, ends the call at the task it failed on: the claims ended before it stay
+    /// ended, the rest are as they were, and running it again ends those (a task nobody
+    /// holds is kept). When any claim had ended, the failure comes as
+    /// [`StoreError::ExpireAllStopped`], which names them. A claim made while it runs, on a
+    /// task it has passed or that was not `in_progress` when it read the list, is a new
+    /// claim, and stays; with `musterd` stopped (`--direct`), as after a restore, there is
+    /// none.
     ///
     /// Returns the claims it ended, in task id order (`ORDER BY id`); empty when nobody
     /// held a task.
