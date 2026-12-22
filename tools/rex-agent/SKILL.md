@@ -266,13 +266,15 @@ other and the orchestrator.
     launch, `first-launch.json`, `status.json`, `inbox.jsonl`, `muster.json`), on its hooks
     folder's `.agents/` and `.agent/` (its `outbox.jsonl` stays writable) and on its worktree's
     `.agents/` and `.agent/`. Turning Non-Workspace Access off doesn't make every other write
-    outside the workspace ask. By agy's changelog (1.5.14 and 1.5.16; the Mac has 1.6.1, and
-    this wasn't measured), auto mode reads files outside the workspace without asking, and
-    writes there without asking when the change only adds content (a new file, an append) or the
-    file is in a version-controlled repository, such as your other checkouts and worktrees.
-    Overwriting a file outside a repository, hidden paths, `.git` and hook files, and system and
-    startup folders still ask, and deny rules still apply. So trusting only the worker's folders
-    doesn't confine its file tools.
+    outside the workspace ask, and workers run in `--mode auto`. Measured on agy 1.6.1
+    (headless, one run per case, throwaway folders): **outside the workspace, auto mode creates
+    new files and edits files in other git repositories without asking**, one with uncommitted
+    changes too, so your other checkouts and other workers' worktrees are reachable. In a folder
+    outside any repository it also created a new file and appended to one without asking, but
+    refused to edit or overwrite a file there. It refused a new file, an append and an edit under
+    a hidden folder, in a repository or not, and an edit of another repository's `.git/config`.
+    Deny rules still apply. So trusting only the worker's folders doesn't confine its file tools.
+    (`--mode accept-edits` refused a new file outside, and an edit in another repository.)
     `spawn` and `resume` rebuild the hooks folder's `.agents/` and `.agent/` from scratch. On Linux
     the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
     worker whose worktree's `.agents/` or `.agent/` changed since the spawn
@@ -306,14 +308,17 @@ other and the orchestrator.
     through `/System/Volumes/Data`), which would trust it as a workspace, and a relative
     `--add-dir`, which agy reads against the worker's folder. A folder below your home, a
     second repository, is accepted, with or without `agy_models`.
+    `--agy-arg=--dangerously-skip-permissions` is the exception to all of this: it is still
+    accepted, and by agy's help it approves every tool request (not run here). Only the
+    orchestrator passes it.
   - **Rules aren't the only way out in `--mode auto`:** with no rule matching, agy's own
     auto-run reviewer decides whether a command the worker runs with `BypassSandbox` may run
     outside the sandbox. In a live check (agy 1.5.30, 2026-12-13) it refused `muster run --
     touch <outside>` but ran `cp /etc/hosts <outside>` three times out of three, with no allow
     rule at all. `--mode accept-edits` refuses (headless) or prompts for every such command
     without a rule, `gh` and `git push` among them (the sandbox has no network); workers stay in
-    `--mode auto` by the user's decision. The Mac now has agy 1.6.1, on which this review wasn't
-    measured again.
+    `--mode auto` by the user's decision. agy 1.6.1, which the Mac has now, still ran that `cp`
+    with no rule (1 of 1), and `accept-edits` refused it.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.
