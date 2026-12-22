@@ -1159,7 +1159,6 @@ mod paging_tests {
         );
     }
 
-    /// A read that stops short says so until the next read begins.
     /// A page the call's deadline drops fails as one that errs does, so the next read asks
     /// for one change set; a page that ends leaves the size alone (GitHub #527).
     #[tokio::test(start_paused = true)]
@@ -1181,6 +1180,7 @@ mod paging_tests {
         assert_eq!(size(), NonZeroU32::MIN);
     }
 
+    /// A read that stops short says so until the next read begins.
     #[test]
     fn a_read_cut_short_says_so_until_the_next() {
         let paging = FeedPaging::new();
