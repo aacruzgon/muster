@@ -1,5 +1,5 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
-  ◆ 2 need you    7 working   ready 7   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
+  ◆ 2 need you    7 working   ready 8   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
  FRONTIER ──────────────────── │ showing 31 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
  projects all (3)              │
  hops     2 from frontier      │  gfs-200        ✓ gfs-207                   ◑ gfs-208                   ◌ gfs-211
@@ -12,7 +12,7 @@
  mus-100 ◌ → mus-101 ◌ →       │  Phase 1 · st…  D2: password files          D3: the reaper, clea…       audit PR #61 (D5)
  mus-102 ◌ → mus-103 ◌         │  1/3 closed
  est. not available yet        │                                                       unblocks 5
- task lengths aren't served    │  mus-70         ✓ mus-74                    ◌ mus-93                   ───────────────────────                              +4 waiting
+ task lengths aren't served    │  mus-70         ✓ mus-74                    ○ mus-93                   ───────────────────────                              +4 waiting
                                │  Phase 3 · no…  K11: the notices con…       O3: health timer                                                                further off
  MOST LEVERAGE ─────────────── │  2/11 closed                                          unblocks 7                  unblocks 5                  unblocks 4
  mus-88     unblocks 7         │                 ✓ mus-80                   ┃◑ mus-88                   ┃◌ mus-94                   ┃◌ mus-100

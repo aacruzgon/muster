@@ -54,8 +54,8 @@ pub struct GraphRead {
     pub at: Timestamp,
     /// Each task's graph read.
     pub roots: Vec<RootRead>,
-    /// How many open tasks of [`roots`] have no graph here: past [`GRAPH_ROOTS`], or a
-    /// read failed.
+    /// How many open tasks' links are not here: past [`GRAPH_ROOTS`], a read failed, or the
+    /// task waits on what no graph here says.
     #[serde(default)]
     pub not_read: usize,
     /// Why the last attempt failed, when it did: some of these are then as old as
@@ -100,7 +100,8 @@ fn is_closed(task: &TaskView) -> bool {
 /// first.
 ///
 /// An open task left out waits on another, and following its open blockers up ends at one
-/// that is here, so between them these graphs hold every open chain.
+/// that is here, so between them these graphs hold every open chain. A ready task the
+/// server's list had no room for is left out too, and counted in [`GraphRead::not_read`].
 pub fn roots<'a>(tasks: &'a [TaskView], ready: &[TaskId], now: Timestamp) -> Vec<&'a TaskView> {
     let ready: BTreeSet<&TaskId> = ready.iter().collect();
     let mut out: Vec<(u8, &TaskView)> = tasks
@@ -452,7 +453,7 @@ pub struct Frontier<'a> {
     pub truncated: bool,
     /// Whether the graphs were read: without them there is no edge, epic or count here.
     pub known: bool,
-    /// How many tasks' graphs were not read, of those that start a chain.
+    /// How many open tasks' links were not read ([`GraphRead::not_read`]).
     pub unread: usize,
     /// Whether every epic's graph was read, so that a task with no epic here has none.
     pub epics_known: bool,
@@ -850,13 +851,45 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     }
 }
 
-/// How many open tasks of [`roots`] have no graph in `read`.
+/// How many open tasks' links `read` lacks: those of [`roots`] with no graph in it, and
+/// those shown as waiting when nothing in it says what for. Such a task is ready but past
+/// the end of the server's list, or waits on one whose graph wasn't read; from here the two
+/// look the same, and a chain through either may be missing.
 fn unread(tasks: &[TaskView], ready: &[TaskId], now: Timestamp, read: &[RootRead]) -> usize {
     let held: BTreeSet<&TaskId> = read.iter().map(|r| &r.root).collect();
-    roots(tasks, ready, now)
-        .into_iter()
+    let closed: BTreeSet<&TaskId> = tasks
+        .iter()
+        .filter(|t| is_closed(t))
+        .map(|t| &t.id)
+        .collect();
+    let deferred: BTreeSet<&TaskId> = tasks
+        .iter()
+        .filter(|t| t.defer_until.is_some_and(|until| until > now))
+        .map(|t| &t.id)
+        .collect();
+    // The tasks an open blocker, or a parent's deferral, keeps from being ready.
+    let kept_back: BTreeSet<&TaskId> = read
+        .iter()
+        .flat_map(|r| &r.links)
+        .filter(|l| match l.kind.known() {
+            Some(LinkKind::Blocks) => !closed.contains(&l.from),
+            Some(LinkKind::ParentOf) => deferred.contains(&l.from),
+            _ => false,
+        })
+        .map(|l| &l.to)
+        .collect();
+    let starts = roots(tasks, ready, now);
+    let unread = starts
+        .iter()
         .filter(|t| !is_closed(t) && !held.contains(&t.id))
-        .count()
+        .count();
+    let starts: BTreeSet<&TaskId> = starts.iter().map(|t| &t.id).collect();
+    let unexplained = tasks
+        .iter()
+        .map(|t| &t.id)
+        .filter(|id| !closed.contains(id) && !starts.contains(id) && !kept_back.contains(id))
+        .count();
+    unread + unexplained
 }
 
 /// [`unread`] as the reader counted it, or by the tasks now when it read those (a snapshot

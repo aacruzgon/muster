@@ -34,7 +34,7 @@
   ✓ mus-80 audit PR #66
   ◑ mus-88 R4: notifier, inbox and push …  unblocks 7
       mac:r4-notifier · after mus-74, mus-80
-  ◌ mus-93 O3: health timer  unblocks 5
+  ○ mus-93 O3: health timer  unblocks 5
       after mus-74
   ◌ mus-94 R5: task column, dedupe  unblocks 5
       after mus-88

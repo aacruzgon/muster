@@ -351,10 +351,11 @@ fn a_root_the_reads_lack_is_said_not_to_be_read() {
     answered(&mut s)
         .roots
         .retain(|r| r.root.to_string() != "mus-10");
+    // Nor are those of the task that waits on it.
     for cols in WIDTHS {
         has(
             &page(&s, cols, &Options::default()),
-            "links of 1 task not read",
+            "links of 2 tasks not read",
         );
     }
 }
@@ -453,10 +454,11 @@ fn pairs(n: usize) -> World {
 fn past_the_most_graphs_read_the_rest_are_counted_and_said() {
     let (mut s, asked) = pairs(GRAPH_ROOTS + 50).read();
     assert_eq!(asked.len(), GRAPH_ROOTS);
-    assert_eq!(answered(&mut s).not_read, 50);
+    // The 50 ready ones past the most, and the one each blocks.
+    assert_eq!(answered(&mut s).not_read, 100);
     for cols in WIDTHS {
         let page = page(&s, cols, &Options::default());
-        has(&page, "links of 50 tasks not read");
+        has(&page, "links of 100 tasks not read");
     }
     let page = page(&s, 171, &Options::default());
     has(&page, "unblocks 1+");
@@ -489,7 +491,7 @@ fn every_problem_with_the_links_is_said_at_once() {
     read.failure = Some("connection refused".to_owned());
     for cols in [80, 120, 171] {
         let page = page(&s, cols, &Options::default());
-        has(&page, "links of 2 tasks not read");
+        has(&page, "links of 4 tasks not read");
         has(&page, "links as of 17:42");
     }
 }
@@ -515,7 +517,8 @@ fn a_failure_part_way_keeps_the_graphs_already_read() {
         None,
     )
     .expect("what was read");
-    assert_eq!((half.roots.len(), half.not_read), (2, 2));
+    // Two ready tasks, and the one each blocks.
+    assert_eq!((half.roots.len(), half.not_read), (2, 4));
     assert_eq!(half.failure.as_deref(), Some("store gone"));
     let mut asked = Vec::new();
     let whole = frontier::read_with(
@@ -704,6 +707,43 @@ fn a_closed_epics_subtasks_count_as_deep_as_they_are_read() {
         let s = w.claimed(deep).snapshot();
         has(&page(&s, 171, &Options::default()), said);
     }
+}
+
+#[test]
+fn a_ready_task_past_the_servers_list_is_counted_as_not_read() {
+    // The head of the longest chain, mus-5000, is ready, and the list stops before it.
+    for (free, listed, unread) in [(600, 500, 400 + 101 + 7), (90, 60, 31 + 7)] {
+        let mut w = World::default();
+        for n in 1..=free {
+            w.ready(n);
+        }
+        w.ready.truncate(listed);
+        for n in 5000..=5008 {
+            w.open(n);
+        }
+        // What nothing read explains: the head and the seven after it. mus-1 is read, and
+        // says that it blocks the last.
+        let mut s = w.chain(5000, 5008).blocks(1, 5008).snapshot();
+        assert_eq!(answered(&mut s).not_read, unread);
+        for cols in WIDTHS {
+            let page = page(&s, cols, &Options::default());
+            has(&page, &format!("links of {unread} tasks not read"));
+            if cols != 100 && cols != 120 {
+                // In the panel, or the text form.
+                has(&page, "mus-1      unblocks 1+");
+                has(&page, "a longer one may be unread");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_task_kept_back_by_its_parents_deferral_is_not_unread() {
+    let mut w = World::default();
+    w.ready(1).task(2, &json!({ "defer_until": LATER }));
+    let mut s = w.open(3).open(4).parent(2, 3).blocks(3, 4).snapshot();
+    assert_eq!(answered(&mut s).not_read, 0);
+    hasnt(&page(&s, 171, &Options::default()), "links of");
 }
 
 #[test]

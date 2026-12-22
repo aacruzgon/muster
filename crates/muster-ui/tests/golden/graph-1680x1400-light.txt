@@ -1,5 +1,5 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief          ● live · 2 s  17:42:08
-  ◆ 2 need you    7 working   ready 7   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1…
+  ◆ 2 need you    7 working   ready 8   claimed 7   blocked 2 (2 on you)   deferred 4   closed today 36   health ok · 1…
  showing 29 of 495 tasks   frontier = claimed, ready, on you, ±2 hops
 
   gfs-200        ✓ gfs-207                      ◑ gfs-208                      ◌ gfs-211
@@ -12,7 +12,7 @@
   Phase 1 · st…  D2: password files             D3: the reaper, cleanup…       audit PR #61 (D5)
   1/3 closed
                                                              unblocks 5
-  mus-70         ✓ mus-74                       ◌ mus-93                                                  +5 waiting
+  mus-70         ✓ mus-74                       ○ mus-93                                                  +5 waiting
   Phase 3 · no…  K11: the notices contra…       O3: health timer                                          further off
   2/11 closed                                                unblocks 7                     unblocks 5
                  ✓ mus-80                      ┃◑ mus-88                      ┃◌ mus-94

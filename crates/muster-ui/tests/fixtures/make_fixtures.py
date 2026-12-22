@@ -504,7 +504,7 @@ GRAPH_TASKS = [
     ("mus-74", "K11: the notices contract", "closed"), ("mus-80", "audit PR #66", "closed"),
     ("mus-90", "K13: problems 413 and 415", "closed"), ("mus-59", "D2: password files", "closed"),
     ("gfs-207", "walk speed table", "closed"),
-    ("mus-93", "O3: health timer", "waiting"), ("mus-94", "R5: task column, dedupe", "waiting"),
+    ("mus-93", "O3: health timer", "ready"), ("mus-94", "R5: task column, dedupe", "waiting"),
     ("mus-97", "Gate 3 dry run", "deferred"), ("mus-100", "Gate 3", "waiting"),
     ("mus-99", "D7: compression", "waiting"), ("mus-63", "audit PR #61 (D5)", "waiting"),
     ("mus-101", "Phase 4: budgets", "waiting"), ("mus-102", "Phase 4: ask and answer", "waiting"),
@@ -534,8 +534,10 @@ def graph_world(needs):
     snap = json.loads(json.dumps(needs))
     named = {t for _, _, children in EPICS for t in children} | {e for e, _, _ in EPICS}
     kept = {t["id"] for t in snap["tasks"] if t["status"] in ("in_progress", "blocked")}
-    # The numbered filler work makes way for the named tasks.
-    snap["tasks"] = [t for t in snap["tasks"] if t["id"] in kept or t["id"] not in named]
+    # The numbered filler work makes way for the claims, the two on you and the named tasks:
+    # each id is one task, as a server's list has it.
+    snap["tasks"] = [t for t in snap["tasks"]
+                     if t["status"] in ("in_progress", "blocked") or t["id"] not in named | kept]
     snap["ready"] = [r for r in snap["ready"] if r not in named and r not in kept]
     for n, (tid, title, status) in enumerate(GRAPH_TASKS):
         if status == "closed":
@@ -555,6 +557,14 @@ def graph_world(needs):
     revs = {t["id"]: t["rev"] for t in snap["tasks"]}
     status = {t["id"]: t for t in snap["tasks"]}
     ready = set(snap["ready"])
+    # The numbered open work waits for something too, as a server's does: its parent, the
+    # first numbered deferred task, is put off.
+    parent = next(t["id"] for t in snap["tasks"] if "defer_until" in t and t["id"] not in named)
+    waits = {b for a, b in BLOCKS if status[a]["status"] != "closed"}
+    for t in snap["tasks"]:
+        if (t["status"] == "open" and t["kind"] != "epic" and "defer_until" not in t
+                and t["id"] not in ready | waits):
+            links.append({"kind": "parent_of", "from": parent, "to": t["id"]})
     roots = [t["id"] for t in snap["tasks"]
              if t["status"] in ("in_progress", "blocked") or t["id"] in ready
              or (t["status"] == "open" and t.get("defer_until", "") > ts(NOW)) or t["kind"] == "epic"]
