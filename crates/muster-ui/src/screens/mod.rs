@@ -400,12 +400,18 @@ fn key_row(c: &mut Canvas, screen: Screen) {
             ("q", "quit"),
         ]
     };
-    keys_and_address(c, keys, screen.address());
+    let gap = key_gap(keys, screen.address(), c.width());
+    keys_spaced(c, keys, screen.address(), gap);
 }
 
 /// A key row of `keys`, each a key and what it does, and a click on one acts as the
 /// key does; the address on the right.
 fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
+    keys_spaced(c, keys, address, 3);
+}
+
+/// [`keys_and_address`] with `gap` cells between two keys.
+fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
     let row = c.height().saturating_sub(1);
     let width = c.width();
     // Drawn last, over anything that ran into the last row.
@@ -419,7 +425,6 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
     );
     c.panel(Rect::new(0, row, width, 1), Ink::Panel);
     let mut at = 1;
-    let gap = key_gap(keys, address, width);
     for (key, what) in keys {
         let start = at;
         at = c.text(
@@ -468,11 +473,15 @@ fn key_gap(keys: &[(&str, &str)], address: &str, room: u16) -> u16 {
         .map(|(key, what)| cells(key) + cells(what) + 3)
         .sum();
     let count = u16::try_from(keys.len()).unwrap_or(u16::MAX);
-    let fits = |gap: &u16| {
+    // With the "at" before the address first, then the address alone.
+    let fits = |gap: u16, before: u16| {
         let end = 1 + taken + gap * count.saturating_sub(1);
-        end + 1 + cells(address) < room
+        end + before + cells(address) < room
     };
-    [3, 2].into_iter().find(fits).unwrap_or(1)
+    [4, 1]
+        .into_iter()
+        .find_map(|before| [3, 2].into_iter().find(|gap| fits(*gap, before)))
+        .unwrap_or(1)
 }
 
 /// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.
