@@ -344,7 +344,7 @@ fn run_of_text(next: &mut dyn FnMut() -> u64) -> muster_core::Run {
             "fields": fields(next), "by": "mac:a", "at": at(), "round": 1
         });
     }
-    if next() % 2 == 0 {
+    if next().is_multiple_of(2) {
         run["report"] = text(next, 80).into();
     }
     serde_json::from_value(run).unwrap()
@@ -359,7 +359,7 @@ fn decisions_of_text(next: &mut dyn FnMut() -> u64) -> Vec<muster_core::Decision
             "n": n + 1, "question": text(next, 40), "options": options, "to": "person",
             "by": "mac:a", "at": at()
         });
-        if next() % 2 == 0 {
+        if next().is_multiple_of(2) {
             decision["answer"] = text(next, 20).into();
             decision["answered_by"] = "mac:human".into();
             decision["answered_at"] = serde_json::to_value(at()).unwrap();
@@ -422,7 +422,7 @@ fn varied_tasks() -> Vec<muster_core::TaskParts> {
             }),
             _ => TaskState::Open,
         };
-        if next() % 2 == 0 {
+        if next().is_multiple_of(2) {
             p.procedure = Some(Box::new(run_of_text(&mut next)));
         }
         p.decisions = decisions_of_text(&mut next);
