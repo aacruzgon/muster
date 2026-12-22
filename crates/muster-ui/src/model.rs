@@ -441,6 +441,8 @@ pub struct Model<'a> {
     pub samples: &'a [VitalSample],
     /// The first responder and the idle workers, from the agents list.
     pub crew: Yours<Crew>,
+    /// Every agent in one place, and each project's: the Agents tab (wireframe 12).
+    pub team: Team,
     /// A row per machine that reported in the last hour, from the machines list.
     pub machines: Yours<Vec<MachineRow>>,
     /// Whether the strips were marked against read positions ([`Model::mark_unread`]):
@@ -525,6 +527,7 @@ impl<'a> Model<'a> {
         let vitals = vitals(snapshot);
         let freshness = freshness(snapshot, now);
         let crew = crew(snapshot, now);
+        let team = team(snapshot, now);
         let machines = machines(snapshot, now);
         Self {
             snapshot,
@@ -542,6 +545,7 @@ impl<'a> Model<'a> {
             vitals,
             samples: &snapshot.samples,
             crew,
+            team,
             machines,
             reads_known: false,
         }
@@ -812,6 +816,509 @@ fn crew(snapshot: &Snapshot, now: Timestamp) -> Yours<Crew> {
         first_responder,
         idle_workers,
     })
+}
+
+/// How long after a worker with no claim was last seen it is still listed as finished
+/// (docs/ui/DESIGN.md, section 12).
+pub const FINISHED_WITHIN: SignedDuration = SignedDuration::from_hours(24 * 7);
+
+/// An agent as the Agents tab lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// Its id.
+    pub agent: AgentId,
+    /// Its kind, as recorded; empty for a claim's holder the agents list doesn't have.
+    pub kind: String,
+    /// Its model, as it reported it.
+    pub model: Option<String>,
+    /// What started it, if a launcher did.
+    pub launcher: Option<String>,
+    /// Its first request, when the agents list has it.
+    pub first_seen: Option<Timestamp>,
+    /// Its latest recorded request, when the agents list has it.
+    pub last_seen: Option<Timestamp>,
+    /// The tasks it holds a claim on, in id order.
+    pub claims: Vec<TaskId>,
+}
+
+impl Member {
+    /// Whether it was seen within [`SEEN_WITHIN`] of `now`.
+    pub fn live(&self, now: Timestamp) -> bool {
+        self.last_seen
+            .is_some_and(|at| now.duration_since(at) <= SEEN_WITHIN)
+    }
+}
+
+/// An agent no launcher started that watches a project's task notices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orchestrator {
+    /// The agent.
+    pub member: Member,
+    /// The projects its subscriptions name.
+    pub named: BTreeSet<ProjectKey>,
+    /// Whether one of them is for every project.
+    pub every: bool,
+    /// Seen within [`SEEN_WITHIN`], or first responder of a project with active work:
+    /// the others are other sessions, folded.
+    pub current: bool,
+    /// The projects it is first responder for, but the paused ones.
+    pub first: Vec<ProjectKey>,
+    /// The projects it watches where another answers first, but the paused ones.
+    pub second: Vec<ProjectKey>,
+}
+
+/// A claim, under its task's project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    /// The holder.
+    pub member: Member,
+    /// The task.
+    pub task: TaskId,
+}
+
+/// A worker that holds nothing, under the project of the task it was placed by: the one
+/// with the latest `updated_at` whose `last_claim` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Past {
+    /// The worker.
+    pub member: Member,
+    /// That task.
+    pub task: TaskId,
+    /// How that claim or its task ended, in words: `closed done`, `released`.
+    pub how: String,
+    /// The task's `updated_at`: the record has no time for the claim's end.
+    pub at: Timestamp,
+}
+
+/// One project's part of the team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTeam {
+    /// Its key.
+    pub key: ProjectKey,
+    /// Its first responder; none when nobody watches it, or the server doesn't say.
+    pub first: Option<AgentId>,
+    /// The other current orchestrators that watch it.
+    pub watching: usize,
+    /// Workers' claims, by task.
+    pub holding: Vec<Work>,
+    /// A person's or an orchestrator's claims: holding, but not active work.
+    pub by_hand: Vec<Work>,
+    /// Workers with no claim seen within [`SEEN_WITHIN`], the latest first.
+    pub idle: Vec<Past>,
+    /// Workers with no claim last seen within [`FINISHED_WITHIN`], the latest first.
+    pub finished: Vec<Past>,
+    /// Ready tasks.
+    pub ready: usize,
+    /// Tasks blocked on the human.
+    pub on_you: Vec<TaskId>,
+    /// Whether it has a task that isn't closed.
+    pub open: bool,
+    /// Whether it has no active work and no live first responder.
+    pub paused: bool,
+}
+
+impl ProjectTeam {
+    /// Whether a worker holds a claim there, so someone should be watching it.
+    pub fn active(&self) -> bool {
+        !self.holding.is_empty()
+    }
+
+    /// The agents that hold a claim there, each counted once.
+    pub fn holders(&self) -> usize {
+        self.holding
+            .iter()
+            .chain(&self.by_hand)
+            .map(|w| &w.member.agent)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    /// Whether there is anything of it to list: a task that isn't closed, or a worker.
+    pub fn listed(&self) -> bool {
+        self.open
+            || self.active()
+            || !self.by_hand.is_empty()
+            || !self.idle.is_empty()
+            || !self.finished.is_empty()
+    }
+}
+
+/// Every agent in one place (docs/ui/DESIGN.md, section 12), by the first of these that
+/// fits it: a person or a view, an orchestrator, a worker, not tied to a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Team {
+    /// The server doesn't say what an agent watches, so the orchestrators are every
+    /// agent today's rule matches, their projects not known.
+    pub inferred: bool,
+    /// The orchestrators: the current ones first, by their first project, then the
+    /// other sessions, the latest seen first.
+    pub orchestrators: Vec<Orchestrator>,
+    /// People, then views, then reporters, each by id.
+    pub people: Vec<Member>,
+    /// Agents with no project to be listed under.
+    pub untied: Vec<Member>,
+    /// Each project, in key order.
+    pub projects: Vec<ProjectTeam>,
+}
+
+impl Team {
+    /// The current orchestrators.
+    pub fn current(&self) -> impl Iterator<Item = &Orchestrator> {
+        self.orchestrators.iter().filter(|o| o.current)
+    }
+
+    /// The other sessions.
+    pub fn others(&self) -> impl Iterator<Item = &Orchestrator> {
+        self.orchestrators.iter().filter(|o| !o.current)
+    }
+
+    /// The orchestrator `agent` is.
+    pub fn orchestrator(&self, agent: &AgentId) -> Option<&Orchestrator> {
+        self.orchestrators.iter().find(|o| o.member.agent == *agent)
+    }
+
+    /// The workers with no claim seen lately, each counted once.
+    pub fn idle(&self) -> usize {
+        self.projects.iter().map(|p| p.idle.len()).sum()
+    }
+}
+
+/// Whether an agent is a person, a view or a reporter: listed, never a responder.
+fn person_or_view(kind: &str, name: &str) -> bool {
+    kind == "human"
+        || name == "human"
+        || name == crate::VIEWER
+        || name == muster::commands::host::REPORTER
+}
+
+/// The agents of the list and every claim's holder, with the claims the tasks record.
+fn members(snapshot: &Snapshot) -> BTreeMap<AgentId, (Member, Option<&AgentView>)> {
+    let list = match &snapshot.agents {
+        Some(Answer::Answered(list)) => list.agents.as_slice(),
+        _ => &[],
+    };
+    let mut members: BTreeMap<AgentId, (Member, Option<&AgentView>)> = list
+        .iter()
+        .filter(|a| a.retired_at.is_none())
+        .map(|a| {
+            let member = Member {
+                agent: a.agent.clone(),
+                kind: match &a.kind {
+                    Growing::Known(kind) => kind.to_string(),
+                    Growing::Unknown(name) => name.clone(),
+                },
+                model: a.model.clone(),
+                launcher: a.launcher.clone(),
+                first_seen: Some(a.first_seen),
+                last_seen: Some(a.last_seen),
+                claims: Vec::new(),
+            };
+            (a.agent.clone(), (member, Some(a)))
+        })
+        .collect();
+    for task in &snapshot.tasks {
+        let Some(claim) = &task.claim else { continue };
+        let unlisted = || {
+            let member = Member {
+                agent: claim.agent.clone(),
+                kind: String::new(),
+                model: None,
+                launcher: None,
+                first_seen: None,
+                last_seen: None,
+                claims: Vec::new(),
+            };
+            (member, None)
+        };
+        let (member, _) = members.entry(claim.agent.clone()).or_insert_with(unlisted);
+        member.claims.push(task.id.clone());
+    }
+    for (member, _) in members.values_mut() {
+        member.claims.sort();
+    }
+    members
+}
+
+/// The task that places each agent with no claim: the latest `updated_at` whose
+/// `last_claim` names it, ties to the higher id.
+fn placing(snapshot: &Snapshot) -> BTreeMap<&AgentId, &TaskView> {
+    let mut placed: BTreeMap<&AgentId, &TaskView> = BTreeMap::new();
+    for task in &snapshot.tasks {
+        let Some(last) = &task.last_claim else {
+            continue;
+        };
+        let held = placed.entry(&last.agent).or_insert(task);
+        if (task.updated_at, &task.id) > (held.updated_at, &held.id) {
+            *held = task;
+        }
+    }
+    placed
+}
+
+/// How the claim that places a worker ended, in words.
+fn ended(task: &TaskView) -> String {
+    match task.status {
+        Growing::Known(Status::Closed) => {
+            let outcome = task.outcome.as_ref().map(word).unwrap_or_default();
+            format!("closed {outcome}").trim_end().to_owned()
+        }
+        Growing::Known(Status::Blocked) => "blocked".to_owned(),
+        _ => task
+            .last_claim
+            .as_ref()
+            .map_or_else(String::new, |c| word(&c.ended)),
+    }
+}
+
+/// A value of the API as it spells it.
+fn word(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The first responder of `project`: of the orchestrators that watch it, one seen lately
+/// before one that wasn't; among those, one that names it before one that watches every
+/// project, then the longest running, then by id; among the rest, the latest seen, then
+/// by id. So it doesn't flip with each minute's `last_seen`.
+fn first_responder(
+    orchestrators: &[Orchestrator],
+    project: &ProjectKey,
+    now: Timestamp,
+) -> Option<AgentId> {
+    let watches = |o: &&Orchestrator| o.every || o.named.contains(project);
+    let live = orchestrators
+        .iter()
+        .filter(watches)
+        .filter(|o| o.member.live(now))
+        .min_by_key(|o| {
+            (
+                !o.named.contains(project),
+                o.member.first_seen,
+                &o.member.agent,
+            )
+        });
+    live.or_else(|| {
+        orchestrators
+            .iter()
+            .filter(watches)
+            .min_by_key(|o| (std::cmp::Reverse(o.member.last_seen), &o.member.agent))
+    })
+    .map(|o| o.member.agent.clone())
+}
+
+/// Each project with its counts from the tasks, and no agent yet.
+fn project_teams(snapshot: &Snapshot, now: Timestamp) -> BTreeMap<ProjectKey, ProjectTeam> {
+    let new = |key: &ProjectKey| ProjectTeam {
+        key: key.clone(),
+        first: None,
+        watching: 0,
+        holding: Vec::new(),
+        by_hand: Vec::new(),
+        idle: Vec::new(),
+        finished: Vec::new(),
+        ready: 0,
+        on_you: Vec::new(),
+        open: false,
+        paused: false,
+    };
+    let mut projects: BTreeMap<ProjectKey, ProjectTeam> = snapshot
+        .projects
+        .iter()
+        .map(|p| (p.key.clone(), new(&p.key)))
+        .collect();
+    let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
+    for task in &snapshot.tasks {
+        let project = projects
+            .entry(task.id.project.clone())
+            .or_insert_with(|| new(&task.id.project));
+        match display(task, &ready, now) {
+            Display::Closed => continue,
+            Display::Ready => project.ready += 1,
+            Display::OnYou => project.on_you.push(task.id.clone()),
+            _ => {}
+        }
+        project.open = true;
+    }
+    projects
+}
+
+/// Places every agent (`snapshot`'s list, and any claim's holder it doesn't have) as of
+/// `now`.
+fn team(snapshot: &Snapshot, now: Timestamp) -> Team {
+    let members = members(snapshot);
+    let inferred = matches!(&snapshot.agents, Some(Answer::Answered(list))
+        if !list.agents.is_empty() && list.agents.iter().all(|a| a.watching.is_none()));
+    let placed = placing(snapshot);
+    let mut team = Team {
+        inferred,
+        ..Team::default()
+    };
+    let mut projects = project_teams(snapshot, now);
+    let mut workers = Vec::new();
+    for (member, view) in members.into_values() {
+        let name = member.agent.name();
+        let listed = view.is_some();
+        let named = view.and_then(|v| v.watching.clone()).unwrap_or_default();
+        let every = view.and_then(|v| v.watching_every_project) == Some(true);
+        let orchestrates =
+            listed && member.launcher.is_none() && (inferred || every || !named.is_empty());
+        if person_or_view(&member.kind, name) {
+            by_hand(&mut projects, &member);
+            team.people.push(member);
+        } else if orchestrates {
+            by_hand(&mut projects, &member);
+            team.orchestrators.push(Orchestrator {
+                member,
+                named,
+                every,
+                current: true,
+                first: Vec::new(),
+                second: Vec::new(),
+            });
+        } else {
+            workers.push(member);
+        }
+    }
+    for member in workers {
+        place(&mut team, &mut projects, member, &placed, now);
+    }
+    answer_for(&mut team, &mut projects, now);
+    for p in projects.values_mut() {
+        p.holding
+            .sort_by(|a, b| (&a.task, &a.member.agent).cmp(&(&b.task, &b.member.agent)));
+        let latest = |p: &Past| {
+            (
+                std::cmp::Reverse(p.member.last_seen),
+                p.member.agent.clone(),
+            )
+        };
+        p.idle.sort_by_key(latest);
+        p.finished.sort_by_key(latest);
+    }
+    team.projects = projects.into_values().collect();
+    // People, then views, then reporters.
+    let rank = |a: &Member| match a.agent.name() {
+        n if n == crate::VIEWER => 1,
+        n if n == muster::commands::host::REPORTER => 2,
+        _ => 0,
+    };
+    team.people
+        .sort_by(|a, b| (rank(a), &a.agent).cmp(&(rank(b), &b.agent)));
+    team
+}
+
+/// Counts a person's or an orchestrator's claims under their projects.
+fn by_hand(projects: &mut BTreeMap<ProjectKey, ProjectTeam>, member: &Member) {
+    for task in &member.claims {
+        if let Some(p) = projects.get_mut(&task.project) {
+            p.by_hand.push(Work {
+                member: member.clone(),
+                task: task.clone(),
+            });
+        }
+    }
+}
+
+/// Places an agent that is neither a person nor an orchestrator: a worker under its
+/// claims' projects, or under the project of its placing task, idle or finished; else
+/// not tied to a project.
+fn place(
+    team: &mut Team,
+    projects: &mut BTreeMap<ProjectKey, ProjectTeam>,
+    member: Member,
+    placed: &BTreeMap<&AgentId, &TaskView>,
+    now: Timestamp,
+) {
+    if !member.claims.is_empty() {
+        for task in &member.claims {
+            if let Some(p) = projects.get_mut(&task.project) {
+                p.holding.push(Work {
+                    member: member.clone(),
+                    task: task.clone(),
+                });
+            }
+        }
+        return;
+    }
+    let task = placed.get(&member.agent);
+    let worker = member.launcher.is_some() || task.is_some();
+    let gone = member
+        .last_seen
+        .is_none_or(|at| now.duration_since(at) >= FINISHED_WITHIN);
+    if worker && gone {
+        return;
+    }
+    let Some((task, project)) = task.and_then(|t| Some((t, projects.get_mut(&t.id.project)?)))
+    else {
+        team.untied.push(member);
+        return;
+    };
+    let live = member.live(now);
+    let past = Past {
+        member,
+        task: task.id.clone(),
+        how: ended(task),
+        at: task.updated_at,
+    };
+    if live {
+        project.idle.push(past);
+    } else {
+        project.finished.push(past);
+    }
+}
+
+/// Gives each project its first responder and each orchestrator its projects, says
+/// which are current and which projects are paused, and orders the orchestrators.
+fn answer_for(team: &mut Team, projects: &mut BTreeMap<ProjectKey, ProjectTeam>, now: Timestamp) {
+    // Without what each watches, nothing is known of who answers for a project.
+    if team.inferred {
+        team.orchestrators.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.member.last_seen),
+                o.member.agent.clone(),
+            )
+        });
+        return;
+    }
+    let mut active = BTreeSet::new();
+    for p in projects.values_mut() {
+        p.first = first_responder(&team.orchestrators, &p.key, now);
+        let live = p.first.as_ref().is_some_and(|a| {
+            team.orchestrators
+                .iter()
+                .any(|o| o.member.agent == *a && o.member.live(now))
+        });
+        p.paused = !p.active() && !live;
+        if p.active() {
+            active.extend(p.first.clone());
+        }
+    }
+    for o in &mut team.orchestrators {
+        o.current = o.member.live(now) || active.contains(&o.member.agent);
+    }
+    for p in projects.values_mut().filter(|p| !p.paused) {
+        for o in &mut team.orchestrators {
+            if p.first.as_ref() == Some(&o.member.agent) {
+                o.first.push(p.key.clone());
+            } else if o.named.contains(&p.key) || (o.every && p.listed()) {
+                o.second.push(p.key.clone());
+                p.watching += usize::from(o.current);
+            }
+        }
+    }
+    team.orchestrators.sort_by_key(|o| {
+        let seen = std::cmp::Reverse(o.member.last_seen);
+        (
+            !o.current,
+            o.current
+                .then(|| (o.first.is_empty(), o.first.first().cloned())),
+            o.current.then_some(o.member.first_seen),
+            seen,
+            o.member.agent.clone(),
+        )
+    });
 }
 
 /// One strip per claim, the ones needing a look first.

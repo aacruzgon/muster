@@ -1,0 +1,57 @@
+ muster   ◆ 1 need you             ● live · 2 s 17:42
+ 8 working · idle 2 · ready 9 · health ok
+
+ ORCHESTRATORS 2
+ ◑ orchestrator mac        app web 2nd             1m
+ ◑ orchestrator build-box  ops web                 3m
+   + 3 other sessions: quiet, 1st only of paused  e
+
+ APP  1st orchestrator mac · 3 holding · ready 4
+ ◑ app-login    mac        claude app-41          11m
+ ◑ app-csv      mac        codex  app-44           9m
+ ◑ pr212-audit  mac        claude app-47          13m
+ ○ app-onboard  mac        agy       idle 4m · app-38
+   + 2 finished
+
+ OPS  1st orchestrator build-box · 3 holding ◆ 1
+   ready 2
+ ◑ ops-backup   build-box  claude ops-17          12m
+▏◑ ops-tls      build-box  codex  ops-19  waiting #88
+▌◑ ops-alerts   build-box  agy    ops-21    quiet 34m
+
+ WEB  1st orchestrator build-box · 2 holding
+   +1 watching · ready 1
+ ◑ web-theme    build-box  claude web-9           14m
+ ◑ web-forms    mac        claude web-12           6m
+ ○ web-perf     build-box  codex      idle 7m · web-7
+   + 1 finished
+
+ paused  uwb · 2 ready · 1st quiet since Dec 9    e
+
+ PEOPLE AND VIEWS 4
+   human        mac                person · acted 38m
+   muster-ui    mac                              view
+   muster-host  build-box, mac               reporter
+
+ NOT TIED TO A PROJECT 1
+ ○ scratch-1    mac                  other · seen 22m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ↵  open    g  group    q  quit           at @agents

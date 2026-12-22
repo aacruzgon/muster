@@ -103,6 +103,18 @@ Procedures ([ADR 0010](https://github.com/aacruzgon/muster/blob/main/docs/decisi
 accepted, not built yet) will let only an agent named `human` that names no launcher answer a decision for the user, so an
 orchestrator without `MUSTER_AGENT` would pass as the user there.
 
+**Watch each project you run.** Once in each session, for each project you run:
+
+```sh
+muster watch --project <p>          # with --agent <name> where MUSTER_AGENT isn't set
+```
+
+`muster-ui`'s Agents tab knows an orchestrator, and which projects it answers for, by its live
+subscriptions. `rex-agent spawn --task` makes one only for a spawn with a task, with a push,
+from your own host ([rex-agent integration](https://github.com/aacruzgon/muster/blob/main/docs/rex-agent-integration.md#notifications)).
+Without one you are listed under *not tied to a project*, and a task you claim yourself makes
+you look like a worker of it. `muster watch --show` lists what you watch.
+
 1. **Pick work:** `muster ready [--project P] [--label L]` (ready tasks by priority, then age;
    epics never). `muster show ID --notes` and `muster list --status in_progress` show the rest.
 2. **Put the task's extra detail on the task, before you spawn.** A worker's whole brief is

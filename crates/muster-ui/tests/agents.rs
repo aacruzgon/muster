@@ -1,0 +1,465 @@
+//! The Agents tab's rules (docs/ui/DESIGN.md, section 12): where each agent is listed,
+//! who answers for a project, what is paused, and what the tab's folds and groupings
+//! show.
+
+use jiff::tz::TimeZone;
+use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
+use muster_ui::model::{Model, ProjectTeam, Team};
+use muster_ui::screens::Screen;
+use muster_ui::screens::agents::{Drawn, Group, Options, draw_with};
+use muster_ui::snapshot::Snapshot;
+use muster_ui::theme::{Mode, Theme};
+use serde_json::{Value, json};
+
+fn fixture(name: &str) -> Snapshot {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Wireframe 12's world after `change`.
+fn world(change: impl FnOnce(&mut Value)) -> Snapshot {
+    let mut v = serde_json::to_value(fixture("agents")).unwrap();
+    change(&mut v);
+    serde_json::from_value(v).unwrap()
+}
+
+/// The agent named `id` in the agents list.
+fn agent<'v>(v: &'v mut Value, id: &str) -> &'v mut Value {
+    v["agents"]["answered"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["agent"] == id)
+        .unwrap()
+}
+
+fn task<'v>(v: &'v mut Value, id: &str) -> &'v mut Value {
+    v["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["id"] == id)
+        .unwrap()
+}
+
+/// `id`'s task claimed by `holder`.
+fn claim(v: &mut Value, id: &str, holder: &str) {
+    let t = task(v, id);
+    t["status"] = json!("in_progress");
+    t["claim"] = json!({"agent": holder, "epoch": 1,
+        "claimed_at": "2026-12-14T17:30:00Z", "lease_until": "2026-12-14T17:50:00Z"});
+}
+
+/// A moment `minutes` before the fixture's.
+fn ago(minutes: i64) -> Value {
+    let now: jiff::Timestamp = "2026-12-14T17:42:08Z".parse().unwrap();
+    json!((now - jiff::SignedDuration::from_mins(minutes)).to_string())
+}
+
+fn team(s: &Snapshot) -> Team {
+    Model::new(s, s.taken_at, TimeZone::UTC).team
+}
+
+fn project<'t>(team: &'t Team, key: &str) -> &'t ProjectTeam {
+    team.projects
+        .iter()
+        .find(|p| p.key.as_str() == key)
+        .unwrap()
+}
+
+fn first(s: &Snapshot, key: &str) -> Option<String> {
+    project(&team(s), key)
+        .first
+        .as_ref()
+        .map(ToString::to_string)
+}
+
+fn untied(t: &Team) -> Vec<String> {
+    t.untied.iter().map(|a| a.agent.to_string()).collect()
+}
+
+/// Every place `id` is listed in.
+fn places(t: &Team, id: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let is = |a: &muster_core::AgentId| a.to_string() == id;
+    found.extend(
+        t.orchestrators
+            .iter()
+            .filter(|o| is(&o.member.agent))
+            .map(|o| if o.current { "current" } else { "other" }.to_owned()),
+    );
+    found.extend(
+        t.people
+            .iter()
+            .filter(|a| is(&a.agent))
+            .map(|_| "person".to_owned()),
+    );
+    found.extend(
+        t.untied
+            .iter()
+            .filter(|a| is(&a.agent))
+            .map(|_| "untied".to_owned()),
+    );
+    for p in &t.projects {
+        let key = &p.key;
+        found.extend(
+            p.holding
+                .iter()
+                .filter(|w| is(&w.member.agent))
+                .map(|_| format!("{key} holding")),
+        );
+        found.extend(
+            p.idle
+                .iter()
+                .filter(|x| is(&x.member.agent))
+                .map(|_| format!("{key} idle")),
+        );
+        found.extend(
+            p.finished
+                .iter()
+                .filter(|x| is(&x.member.agent))
+                .map(|_| format!("{key} finished")),
+        );
+    }
+    found
+}
+
+/// The tab drawn with `options`, as text, and what it holds for the keys.
+fn page(s: &Snapshot, cols: u16, rows: u16, options: &mut Options) -> (String, Drawn) {
+    let (frame, drawn) = frame(s, cols, rows, options);
+    let area = frame.cells.area;
+    let text = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| frame.cells[(x, y)].symbol().to_owned())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, drawn)
+}
+
+fn frame(s: &Snapshot, cols: u16, rows: u16, options: &mut Options) -> (Frame, Drawn) {
+    let model = Model::new(s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+    let drawn = draw_with(&model, &mut canvas, Screen::Agents, options);
+    (canvas.finish(), drawn)
+}
+
+#[test]
+fn every_agent_is_listed_in_one_place() {
+    let s = fixture("agents");
+    let t = team(&s);
+    for (id, place) in [
+        ("mac:orchestrator", "current"),
+        ("build-box:orchestrator", "current"),
+        ("mac:alancruz-ad", "other"),
+        ("mac:alancruz-7f", "other"),
+        ("build-box:night-run", "other"),
+        ("mac:human", "person"),
+        ("mac:muster-ui", "person"),
+        ("build-box:muster-host", "person"),
+        ("mac:scratch-1", "untied"),
+        ("mac:app-login", "app holding"),
+        ("mac:app-onboard", "app idle"),
+        ("mac:app-search", "app finished"),
+        ("build-box:web-perf", "web idle"),
+        ("build-box:web-seo", "web finished"),
+    ] {
+        assert_eq!(places(&t, id), [place], "{id}");
+    }
+    assert!(project(&t, "uwb").paused);
+    assert!(!project(&t, "app").paused);
+}
+
+#[test]
+fn the_first_responder_is_live_then_by_name_then_the_longest_running() {
+    let s = fixture("agents");
+    // Both watch web and are live: the one first seen earliest.
+    assert_eq!(first(&s, "web").unwrap(), "build-box:orchestrator");
+    let older = world(|v| agent(v, "mac:orchestrator")["first_seen"] = ago(60 * 24 * 30));
+    assert_eq!(first(&older, "web").unwrap(), "mac:orchestrator");
+    // One that names it before one that watches every project, however long it has run.
+    let every = world(|v| {
+        let a = agent(v, "build-box:orchestrator");
+        a["watching"] = json!(["ops"]);
+        a["watching_every_project"] = json!(true);
+    });
+    assert_eq!(first(&every, "web").unwrap(), "mac:orchestrator");
+    // A live one that watches every project beats a quiet one that names it.
+    assert_eq!(first(&every, "uwb").unwrap(), "build-box:orchestrator");
+    assert!(!project(&team(&every), "uwb").paused);
+    // Failing a live one, the one seen last, then the lower id.
+    let quiet = world(|v| {
+        agent(v, "mac:orchestrator")["last_seen"] = ago(30);
+        agent(v, "build-box:orchestrator")["last_seen"] = ago(40);
+    });
+    assert_eq!(first(&quiet, "web").unwrap(), "mac:orchestrator");
+    let tied = world(|v| {
+        for id in ["mac:orchestrator", "build-box:orchestrator"] {
+            let a = agent(v, id);
+            a["last_seen"] = ago(30);
+        }
+    });
+    assert_eq!(first(&tied, "web").unwrap(), "build-box:orchestrator");
+}
+
+#[test]
+fn a_persons_or_an_orchestrators_claim_holds_but_is_not_active_work() {
+    for holder in ["mac:human", "mac:alancruz-ad"] {
+        let s = world(|v| claim(v, "uwb-60", holder));
+        let t = team(&s);
+        let uwb = project(&t, "uwb");
+        assert_eq!(
+            (uwb.holders(), uwb.active(), uwb.paused),
+            (1, false, true),
+            "{holder}"
+        );
+        assert_eq!(uwb.holding, []);
+        assert!(
+            !t.orchestrators
+                .iter()
+                .any(|o| o.member.agent.name() == "alancruz-ad" && o.current),
+            "{holder} makes no session current"
+        );
+    }
+}
+
+#[test]
+fn a_workers_claim_makes_a_quiet_first_responder_current_and_is_warned_of() {
+    let s = world(|v| claim(v, "uwb-60", "mac:app-onboard"));
+    let t = team(&s);
+    let uwb = project(&t, "uwb");
+    assert!(uwb.active() && !uwb.paused);
+    assert_eq!(places(&t, "mac:alancruz-ad"), ["current"]);
+    let (text, _) = page(&s, 171, 70, &mut Options::default());
+    assert!(text.contains("▲ uwb: first responder quiet 5 d"), "{text}");
+    assert!(
+        text.contains("UWB  1st mac:alancruz-ad  quiet 5 d"),
+        "{text}"
+    );
+    // Nobody watching it at all.
+    let s = world(|v| {
+        claim(v, "uwb-60", "mac:app-onboard");
+        agent(v, "mac:alancruz-ad")["watching"] = json!([]);
+    });
+    assert_eq!(first(&s, "uwb"), None);
+    let (text, _) = page(&s, 171, 70, &mut Options::default());
+    assert!(text.contains("▲ uwb: no first responder"), "{text}");
+    assert!(text.contains("UWB  1st none"), "{text}");
+}
+
+#[test]
+fn a_worker_is_idle_then_finished_then_gone() {
+    let at = |minutes| world(|v| agent(v, "mac:app-onboard")["last_seen"] = ago(minutes));
+    assert_eq!(places(&team(&at(10)), "mac:app-onboard"), ["app idle"]);
+    assert_eq!(places(&team(&at(11)), "mac:app-onboard"), ["app finished"]);
+    assert_eq!(
+        places(&team(&at(7 * 24 * 60 - 1)), "mac:app-onboard"),
+        ["app finished"]
+    );
+    assert_eq!(places(&team(&at(7 * 24 * 60)), "mac:app-onboard"), [""; 0]);
+}
+
+#[test]
+fn the_latest_task_that_names_a_worker_places_it() {
+    // A later task of another project; on a tie, the higher id.
+    let s = world(|v| {
+        let at = task(v, "app-38")["updated_at"].clone();
+        let t = task(v, "web-60");
+        t["updated_at"] = at;
+        t["last_claim"] = json!({"agent": "mac:app-onboard", "epoch": 1, "ended": "expired"});
+    });
+    assert_eq!(places(&team(&s), "mac:app-onboard"), ["web idle"]);
+    let (text, _) = page(&s, 171, 60, &mut Options::default());
+    assert!(text.contains("last held web-60, expired 17:31"), "{text}");
+    // Its only task claimed since by another: not tied to a project.
+    let s = world(|v| task(v, "app-38")["last_claim"]["agent"] = json!("mac:app-login"));
+    assert_eq!(places(&team(&s), "mac:app-onboard"), ["untied"]);
+    assert_eq!(untied(&team(&s)), ["mac:app-onboard", "mac:scratch-1"]);
+}
+
+#[test]
+fn a_worker_with_claims_in_two_projects_is_under_each() {
+    let s = world(|v| claim(v, "ops-60", "mac:pr212-audit"));
+    assert_eq!(
+        places(&team(&s), "mac:pr212-audit"),
+        ["app holding", "ops holding"]
+    );
+}
+
+#[test]
+fn a_server_that_says_nothing_of_watching_gets_todays_rule_marked_inferred() {
+    let s = world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            let a = a.as_object_mut().unwrap();
+            a.remove("watching");
+            a.remove("watching_every_project");
+        }
+    });
+    let t = team(&s);
+    assert!(t.inferred);
+    // Every unlaunched agent that isn't a person, a view or a reporter.
+    let found: Vec<String> = t
+        .orchestrators
+        .iter()
+        .map(|o| o.member.agent.to_string())
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "mac:orchestrator",
+            "build-box:orchestrator",
+            "mac:scratch-1",
+            "mac:alancruz-7f",
+            "build-box:night-run",
+            "mac:alancruz-ad",
+        ]
+    );
+    assert!(t.projects.iter().all(|p| p.first.is_none() && !p.paused));
+    let (text, _) = page(&s, 171, 70, &mut Options::default());
+    assert!(text.contains("6 · inferred"), "{text}");
+    assert!(text.contains("APP  1st not known"), "{text}");
+    assert!(
+        text.contains("because          no launcher (inferred)"),
+        "{text}"
+    );
+    assert!(!text.contains("every project with active work"), "{text}");
+}
+
+#[test]
+fn a_server_without_the_agents_list_still_shows_the_claims() {
+    let mut s = fixture("agents");
+    s.agents = Some(muster_ui::snapshot::Answer::TooOld);
+    let (text, _) = page(&s, 171, 57, &mut Options::default());
+    assert!(text.contains("this server is too old to say"), "{text}");
+    assert!(text.contains("mac:app-login"), "{text}");
+}
+
+#[test]
+fn the_folds_open_and_the_groupings_regroup() {
+    let s = fixture("agents");
+    let mut open = Options {
+        expand: true,
+        ..Options::default()
+    };
+    let (text, drawn) = page(&s, 171, 90, &mut open);
+    for said in [
+        "+ 3 other sessions  e",
+        "○ mac:alancruz-ad",
+        "no claim · last held app-33, closed done Dec 12",
+        "UWB  1st mac:alancruz-ad  quiet 5 d",
+    ] {
+        assert!(text.contains(said), "no {said:?} in\n{text}");
+    }
+    assert!(!text.contains("finished · mac:app-search"), "{text}");
+    assert!(
+        drawn.rows.iter().any(|a| a.name() == "app-search"),
+        "an open fold's rows can be selected"
+    );
+    let grouped = |group| {
+        let mut options = Options {
+            group,
+            ..Options::default()
+        };
+        page(&s, 171, 70, &mut options).0
+    };
+    let by_machine = grouped(Group::Machine);
+    for said in [
+        "grouped by machine",
+        "BUILD-BOX",
+        "4 holding · 1 idle · 1 finished",
+        "at @agents?group=machine",
+    ] {
+        assert!(by_machine.contains(said), "no {said:?} in\n{by_machine}");
+    }
+    let by_orchestrator = grouped(Group::Orchestrator);
+    let at = |said: &str| {
+        by_orchestrator
+            .find(said)
+            .unwrap_or_else(|| panic!("no {said:?} in\n{by_orchestrator}"))
+    };
+    assert!(at("mac:orchestrator  its projects") < at("APP  1st"));
+    assert!(at("APP  1st") < at("build-box:orchestrator  its projects"));
+    assert!(at("build-box:orchestrator  its projects") < at("OPS  1st"));
+    for group in [Group::Machine, Group::Orchestrator] {
+        let mut options = Options {
+            group,
+            ..Options::default()
+        };
+        let (narrow, _) = page(&s, 54, 90, &mut options);
+        assert!(narrow.contains("app-login"), "{narrow}");
+        assert!(narrow.contains(group.address()), "{narrow}");
+    }
+}
+
+#[test]
+fn the_selected_row_is_scrolled_into_view_and_opens_its_agent() {
+    let s = fixture("agents");
+    for cols in [120, 54] {
+        let mut options = Options::default();
+        let (_, drawn) = page(&s, cols, 24, &mut options);
+        assert!(drawn.most > 0, "{cols}: the lines overflow 24 rows");
+        // Every row can be reached: it is shown, marked and clickable.
+        for (row, agent) in drawn.rows.iter().enumerate() {
+            options.selected = Some(row);
+            options.follow = true;
+            let (frame, _) = frame(&s, cols, 24, &mut options);
+            let (text, _) = page(&s, cols, 24, &mut options);
+            assert!(text.contains('›'), "{cols}: row {row} {agent}\n{text}");
+            assert!(
+                frame
+                    .hot
+                    .iter()
+                    .any(|(_, t)| matches!(t, Target::Agent(a) if a == agent)),
+                "{cols}: row {row} {agent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_tab_draws_at_any_size() {
+    for name in ["agents", "needs-you", "cannot-vouch", "graph"] {
+        let s = fixture(name);
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        for (cols, rows) in [
+            (0, 0),
+            (1, 1),
+            (20, 3),
+            (54, 12),
+            (99, 40),
+            (100, 6),
+            (101, 57),
+            (130, 50),
+            (171, 57),
+            (400, 200),
+        ] {
+            for (expand, from, group) in [
+                (false, 0, Group::Project),
+                (true, u16::MAX, Group::Machine),
+                (true, 7, Group::Orchestrator),
+            ] {
+                let mut options = Options {
+                    group,
+                    expand,
+                    from,
+                    selected: Some(3),
+                    follow: true,
+                };
+                for pixels in [Pixels::Drawn, Pixels::TextOnly] {
+                    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), pixels);
+                    draw_with(&model, &mut canvas, Screen::Agents, &mut options);
+                    let frame = canvas.finish();
+                    for mark in &frame.marks {
+                        assert_eq!(frame.cells.area.intersection(mark.area), mark.area);
+                    }
+                }
+            }
+        }
+    }
+}
