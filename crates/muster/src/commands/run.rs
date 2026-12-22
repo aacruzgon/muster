@@ -1260,16 +1260,37 @@ mod tests {
     fn signals_caught_while_the_command_started_are_passed_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let (ready, got) = (dir.path().join("ready"), dir.path().join("got"));
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(r#"trap 'echo INT >> "$2"; exit 0' INT QUIT; touch "$1"; while :; do sleep 0.02; done"#)
-            .arg("sh")
+        // `perl` unblocks `SIGINT` and installs a handler unconditionally — unlike POSIX `sh`,
+        // which refuses to trap an inherited `SIG_IGN` (e.g. a backgrounded `cargo test ... &`) —
+        // and waits without spawning `touch`/`sleep` subprocesses under load.
+        let mut child = Command::new("perl")
+            .args([
+                "-MPOSIX",
+                "-e",
+                r#"
+                    POSIX::sigprocmask(POSIX::SIG_UNBLOCK, POSIX::SigSet->new(POSIX::SIGINT));
+                    $SIG{INT} = sub {
+                        open my $f, ">>", $ARGV[1] or die $!;
+                        print $f "INT\n";
+                        close $f;
+                        exit 0;
+                    };
+                    open my $r, ">", $ARGV[0] or die $!;
+                    close $r;
+                    for (1..600) { select(undef, undef, undef, 0.1); }
+                "#,
+            ])
             .args([&ready, &got])
             .spawn()
             .unwrap();
         let until = Instant::now() + Duration::from_secs(30);
         while !ready.exists() && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
+        }
+        if !ready.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not signal readiness within 30 s");
         }
         let (events, inbox) = mpsc::channel();
         for signal in [SIGCHLD, SIGINT] {
@@ -1300,7 +1321,7 @@ mod tests {
             Some(0),
             "SIGINT was passed on"
         );
-        assert!(got.exists());
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "INT\n");
     }
 
     #[test]
