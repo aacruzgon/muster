@@ -1990,6 +1990,14 @@ mod tests {
             (StoreError::Cycle, BadInput),
             (StoreError::SecondParent, BadInput),
             (StoreError::Busy, Busy),
+            // The cause's.
+            (
+                StoreError::ExpireAllStopped {
+                    ended: Vec::new(),
+                    source: Box::new(StoreError::Busy),
+                },
+                Busy,
+            ),
             (StoreError::KeyReused, BadInput),
             (StoreError::NoticeUnwritten(NoticeNumber::new(7)), BadInput),
             (StoreError::Notice(NoticeShape::HealthWithTask), Internal),
