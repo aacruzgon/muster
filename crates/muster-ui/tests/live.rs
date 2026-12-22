@@ -1,0 +1,426 @@
+//! The live view, run on a pseudo-terminal of its own against a stub server: what it does
+//! while the server is gone, and that `q` and the signals end it whatever it is busy with
+//! (GitHub #707).
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::process::ExitStatusExt as _;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+use rustix::termios::{LocalModes, Winsize};
+use serde_json::{Value, json};
+
+/// The end of what giving the pane back writes: the alternate screen left.
+const LEFT: &[u8] = b"\x1b[?1049l";
+
+/// The first start-up query the view writes, once it hears its signals.
+const PROBE: &[u8] = b"\x1b[?1016$p";
+
+/// The size most runs have.
+const PANE: (u16, u16) = (120, 40);
+
+/// A server that answers the view's reads with an empty board, until it is down: then it
+/// closes each connection without an answer, as a proxy whose upstream is gone does.
+struct Server {
+    url: String,
+    down: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let fixture: Value = serde_json::from_str(include_str!("fixtures/needs-you.json")).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let down = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (gone, seen) = (Arc::clone(&down), Arc::clone(&connections));
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if !gone.load(Ordering::SeqCst) {
+                    let _ = answer(stream, &fixture);
+                }
+            }
+        });
+        Self {
+            url,
+            down,
+            connections,
+        }
+    }
+}
+
+/// Answers one `GET`: an empty board, the fixture's status and doctor, and "not found" for
+/// what the view can do without.
+fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let mut header = String::new();
+    while reader.read_line(&mut header)? > 0 && !header.trim_end().is_empty() {
+        header.clear();
+    }
+    let target = request.split_whitespace().nth(1).unwrap_or_default();
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let body = match path {
+        "/v1/status" => Some(fixture["status"].clone()),
+        "/v1/projects" => Some(json!({ "projects": [] })),
+        "/v1/tasks" | "/v1/ready" => Some(json!({ "tasks": [] })),
+        "/v1/doctor" => Some(fixture["doctor"].clone()),
+        _ => None,
+    };
+    let (status, content, body) = body.map_or_else(
+        || {
+            let problem = muster_api::Problem::new(muster_core::ExitCode::NotFound, "not here")
+                .expect("a problem");
+            let text = serde_json::to_string(&problem).expect("JSON");
+            ("404 Not Found", "application/problem+json", text)
+        },
+        |body| ("200 OK", "application/json", body.to_string()),
+    );
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {content}\r\n\
+         Content-Length: {}\r\nMuster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// `muster-ui` on a pseudo-terminal.
+struct View {
+    child: Child,
+    /// The terminal's end: what is written here is what the view reads.
+    master: File,
+    /// The view's end, held so its line discipline can be read after it has gone.
+    slave: File,
+    /// Everything the view has written, while [`View::read`] runs.
+    out: Arc<Mutex<Vec<u8>>>,
+    _config: tempfile::TempDir,
+}
+
+impl View {
+    /// Starts the view on a pane of `size` cells against `server`, polling every second.
+    /// Nothing reads what it writes until [`View::read`].
+    fn start(server: &Server, size: (u16, u16)) -> Self {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let conf = dir.path().join("muster");
+        std::fs::create_dir(&conf).expect("made");
+        let config = format!("server = \"{}\"\nmachine = \"mac\"\n", server.url);
+        std::fs::write(conf.join("config.toml"), config).expect("written");
+        let token = conf.join("token");
+        std::fs::write(&token, "stub-token\n").expect("written");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+
+        let (master, slave) = pty(size);
+        let stdio = || Stdio::from(slave.try_clone().expect("cloned"));
+        let child = Command::new(env!("CARGO_BIN_EXE_muster-ui"))
+            .env_clear()
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("HOME", dir.path())
+            .args(["--every", "1s", "--images", "off", "--theme", "dark"])
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio())
+            .spawn()
+            .expect("muster-ui starts");
+        Self {
+            child,
+            master,
+            slave,
+            out: Arc::default(),
+            _config: dir,
+        }
+    }
+
+    /// Reads what the view writes from now on, answering each frame's cursor report.
+    fn read(self) -> Self {
+        let mut from = self.master.try_clone().expect("cloned");
+        let mut to = self.master.try_clone().expect("cloned");
+        let out = Arc::clone(&self.out);
+        thread::spawn(move || {
+            let mut buf = vec![0_u8; 65536];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 {
+                    return;
+                }
+                let chunk = &buf[..n];
+                out.lock().expect("not poisoned").extend_from_slice(chunk);
+                if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = to.write_all(b"\x1b[1;1R");
+                }
+            }
+        });
+        self
+    }
+
+    fn written(&self, bytes: &[u8]) -> bool {
+        let out = self.out.lock().expect("not poisoned");
+        out.windows(bytes.len()).any(|w| w == bytes)
+    }
+
+    /// Waits until the screen holds `text`.
+    fn shows(&self, text: &str, within: Duration) {
+        let end = Instant::now() + within;
+        loop {
+            let screen = screen(&self.out.lock().expect("not poisoned"), PANE);
+            if screen.contains(text) {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "no {text:?} within {within:?}:\n{screen}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until the view has written the start-up queries.
+    fn probed(&self) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !self.written(PROBE) {
+            assert!(Instant::now() < end, "the view wrote nothing");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.child), signal).expect("signalled");
+    }
+
+    fn key(&mut self, key: u8) {
+        self.master.write_all(&[key]).expect("written");
+    }
+
+    /// How the view ended, which it must within `within`.
+    fn ended(&mut self, within: Duration, what: &str) -> ExitStatus {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("waited") {
+                return status;
+            }
+            assert!(
+                Instant::now() < end,
+                "{what}: still running after {within:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the pane's line discipline is as it was before the view took it.
+    fn line_discipline_restored(&self) -> bool {
+        rustix::termios::tcgetattr(&self.slave)
+            .expect("the pane's modes")
+            .local_modes
+            .contains(LocalModes::ICANON | LocalModes::ECHO)
+    }
+
+    /// That the view gave the pane back, its last writes included.
+    fn gave_the_pane_back(&self) {
+        assert!(self.line_discipline_restored(), "the pane is still raw");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !self.written(LEFT) {
+            assert!(Instant::now() < end, "the alternate screen was not left");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A pseudo-terminal of `size` cells: its terminal end and its program end.
+fn pty((cols, rows): (u16, u16)) -> (File, File) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a pseudo-terminal");
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).expect("set");
+    grantpt(&master).expect("granted");
+    unlockpt(&master).expect("unlocked");
+    let name = ptsname(&master, Vec::new()).expect("a name");
+    let noctty = i32::try_from(OpenptFlags::NOCTTY.bits()).expect("a flag");
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(noctty)
+        .open(name.to_str().expect("UTF-8"))
+        .expect("the program end");
+    let size = Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: cols.saturating_mul(14),
+        ws_ypixel: rows.saturating_mul(28),
+    };
+    rustix::termios::tcsetwinsize(&slave, size).expect("sized");
+    (File::from(master), slave)
+}
+
+/// The screen after `bytes`, from the cursor moves and text the view writes; styles and
+/// other sequences are skipped.
+fn screen(bytes: &[u8], (cols, rows): (u16, u16)) -> String {
+    let mut cells = vec![vec![' '; usize::from(cols)]; usize::from(rows)];
+    let (mut row, mut col) = (0, 0);
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            if !c.is_control() {
+                if let Some(cell) = cells.get_mut(row).and_then(|r| r.get_mut(col)) {
+                    *cell = c;
+                }
+                col += 1;
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                let mut body = String::new();
+                for c in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c) {
+                        if c == 'H' {
+                            let mut at = body.split(';').map(|n| n.parse().unwrap_or(1_usize));
+                            row = at.next().unwrap_or(1).saturating_sub(1);
+                            col = at.next().unwrap_or(1).saturating_sub(1);
+                        }
+                        break;
+                    }
+                    body.push(c);
+                }
+            }
+            // OSC and APC, to their string terminator.
+            Some(']' | '_') => while chars.next().is_some_and(|c| c != '\x1b' && c != '\x07') {},
+            _ => {}
+        }
+    }
+    let lines: Vec<String> = cells.into_iter().map(|r| r.into_iter().collect()).collect();
+    lines.join("\n")
+}
+
+/// The server goes away and comes back. The view says it can't vouch, asks much less
+/// often than the once a second it polls, recovers by itself, and `q` still ends it.
+#[test]
+fn a_server_that_goes_away_is_said_asked_less_often_and_found_again() {
+    let server = Server::start();
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", Duration::from_secs(30));
+
+    server.down.store(true, Ordering::SeqCst);
+    let before = server.connections.load(Ordering::SeqCst);
+    let window = Duration::from_secs(12);
+    thread::sleep(window);
+    let tried = server.connections.load(Ordering::SeqCst) - before;
+    view.shows("can't vouch", Duration::from_secs(10));
+    // About three polls in that time, each of some ten tries. A poll a second, each
+    // trying every 100 ms for its whole deadline, made over a hundred.
+    assert!(
+        (1..=60).contains(&tried),
+        "{tried} connections in {window:?} with the server gone"
+    );
+
+    server.down.store(false, Ordering::SeqCst);
+    view.shows("● live", Duration::from_secs(40));
+    view.key(b'q');
+    let status = view.ended(Duration::from_secs(3), "q");
+    assert!(status.success(), "{status:?}");
+    view.gave_the_pane_back();
+}
+
+/// SIGTERM, SIGINT and SIGHUP end the view while the server is gone and a poll is in
+/// flight, as they would have ended any program, with the pane given back.
+#[test]
+fn each_signal_ends_it_and_gives_the_pane_back() {
+    let server = Server::start();
+    server.down.store(true, Ordering::SeqCst);
+    for signal in [Signal::TERM, Signal::INT, Signal::HUP] {
+        let mut view = View::start(&server, PANE).read();
+        view.shows("can't vouch", Duration::from_secs(30));
+        view.signal(signal);
+        let status = view.ended(Duration::from_secs(3), "a signal");
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
+        view.gave_the_pane_back();
+    }
+}
+
+/// A signal that arrives while the view still asks the pane what it can do is not lost.
+#[test]
+fn a_signal_during_start_up_ends_it() {
+    let server = Server::start();
+    let mut view = View::start(&server, PANE).read();
+    view.probed();
+    view.signal(Signal::TERM);
+    let status = view.ended(Duration::from_secs(5), "SIGTERM during start-up");
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+    view.gave_the_pane_back();
+}
+
+/// A pane that floods the view with reports, as fast as it takes them, holds up neither
+/// SIGTERM nor `q`: neither waits behind the reports queued before it.
+#[test]
+fn a_flood_of_reports_holds_up_neither_sigterm_nor_q() {
+    let server = Server::start();
+    for by_key in [false, true] {
+        let mut view = View::start(&server, PANE).read();
+        view.shows("● live", Duration::from_secs(30));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flood =
+            {
+                let stop = Arc::clone(&stop);
+                let mut to = view.master.try_clone().expect("cloned");
+                // Mouse motion, whole reports in each write.
+                let reports = b"\x1b[<35;120;48M".repeat(300);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) && to.write_all(&reports).is_ok() {}
+                })
+            };
+        thread::sleep(Duration::from_secs(4));
+        if by_key {
+            stop.store(true, Ordering::SeqCst);
+            flood.join().expect("the flood ends");
+            view.key(b'q');
+            let status = view.ended(Duration::from_secs(3), "q after a flood");
+            assert!(status.success(), "{status:?}");
+        } else {
+            view.signal(Signal::TERM);
+            let status = view.ended(Duration::from_secs(3), "SIGTERM in a flood");
+            stop.store(true, Ordering::SeqCst);
+            assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+        }
+        view.gave_the_pane_back();
+    }
+}
+
+/// A pane that has stopped reading holds the view up in the middle of a frame. SIGTERM and
+/// `q` still end it, with the line discipline given back.
+#[test]
+fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
+    let server = Server::start();
+    for by_key in [false, true] {
+        // Its first frame is far more than a pseudo-terminal holds unread.
+        let mut view = View::start(&server, (600, 300));
+        thread::sleep(Duration::from_secs(3));
+        assert!(!view.line_discipline_restored(), "it has the pane");
+        if by_key {
+            view.key(b'q');
+        } else {
+            view.signal(Signal::TERM);
+        }
+        let status = view.ended(Duration::from_secs(5), "a stalled pane");
+        if by_key {
+            assert!(status.success(), "{status:?}");
+        } else {
+            assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+        }
+        assert!(view.line_discipline_restored(), "the pane is still raw");
+    }
+}

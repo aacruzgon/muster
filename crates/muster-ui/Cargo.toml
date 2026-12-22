@@ -30,6 +30,10 @@ toml.workspace = true
 toml_edit.workspace = true
 tempfile.workspace = true
 
+[dev-dependencies]
+# The live view's tests run it on a pseudo-terminal of their own.
+rustix = { workspace = true, features = ["process", "pty", "termios"] }
+
 [lints]
 workspace = true
 

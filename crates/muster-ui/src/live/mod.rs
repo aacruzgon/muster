@@ -8,6 +8,9 @@
 //! every few seconds where the terminal doesn't report its scheme; the mouse (SGR in
 //! pixels, mode 1016) clicks tabs, keys, cards and strips and highlights what it is
 //! over. SIGTERM, SIGHUP and SIGINT leave as a quit does.
+//!
+//! The server is read on threads of its own, so no key waits on it; while it doesn't
+//! answer, it is asked less often ([`pause`]).
 
 mod cells;
 mod kitty;
@@ -17,6 +20,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Write as _;
+use std::iter;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -32,7 +36,7 @@ use ratatui_core::layout::Rect;
 
 use self::kitty::Images;
 pub use self::kitty::Medium;
-use self::term::{Input, Pane, PaneSize};
+use self::term::{Asked, Input, Pane, PaneSize, Quit};
 use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::focus::Focus;
 use crate::frontier::{GraphRead, MOST_HOPS};
@@ -130,6 +134,14 @@ const WARNING_FOR: Duration = Duration::from_secs(15);
 /// How many lines the wheel scrolls.
 const WHEEL_LINES: i32 = 3;
 
+/// The longest the reader waits between polls of a server that doesn't answer, unless
+/// `--every` is longer.
+const MOST_PAUSE: Duration = Duration::from_secs(30);
+
+/// The most queued inputs one turn of the loop takes before it draws and reads the
+/// server's answers.
+const BATCH: usize = 256;
+
 /// Asks for the background colour (OSC 11).
 const ASK_BACKGROUND: &str = "\x1b]11;?\x1b\\";
 
@@ -146,10 +158,21 @@ const ASK_PIXEL_MOUSE: &str = "\x1b[?1016$p";
 /// When the pane can't be taken or written.
 pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     let pane = Pane::enter()?;
-    let inputs = term::reader();
+    let quit = pane.quit(|| {
+        // The next such report says why: the view's own trace is its main thread's.
+        if let Some(mut trace) = trace_file() {
+            let _ = writeln!(trace, "end: asked, but held up: left without the view");
+        }
+    });
+    let inputs = term::reader(quit.clone());
     let mut view = View::start(source, options, &inputs)?;
-    let result = view.run(&inputs);
+    let result = view.run(&inputs, &quit);
     let signal = view.signal;
+    match (&result, signal) {
+        (Err(e), _) => view.trace(format_args!("end: {e:#}")),
+        (Ok(()), Some(signal)) => view.trace(format_args!("end: signal {signal}")),
+        (Ok(()), None) => view.trace(format_args!("end: quit")),
+    }
     // An error or a signal leaves the same way a quit does: our images deleted, then
     // the pane given back. The temporary files go when `view` drops, on a panic too.
     view.close();
@@ -436,15 +459,27 @@ impl View {
         self.redraw = Some(why);
     }
 
-    fn run(&mut self, inputs: &Receiver<(Instant, Input)>) -> anyhow::Result<()> {
+    fn run(&mut self, inputs: &Receiver<(Instant, Input)>, quit: &Quit) -> anyhow::Result<()> {
         let mut dirty = true;
-        loop {
+        'live: loop {
+            if let Some(asked) = quit.asked() {
+                if let Asked::Signal(signal) = asked {
+                    self.signal = Some(signal);
+                }
+                break;
+            }
             match inputs.recv_timeout(self.wait()) {
-                Ok((_, input)) => match self.input(input)? {
-                    Step::Quit => break,
-                    Step::Redraw => dirty = true,
-                    Step::Stay => {}
-                },
+                Ok(first) => {
+                    // What has queued up is taken together, so a flood of reports costs
+                    // one turn's reads and one frame, not one each.
+                    for (_, input) in iter::once(first).chain(inputs.try_iter()).take(BATCH) {
+                        match self.input(input)? {
+                            Step::Quit => break 'live,
+                            Step::Redraw => dirty = true,
+                            Step::Stay => {}
+                        }
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -456,7 +491,8 @@ impl View {
                     polled = true;
                 }
             }
-            if polled {
+            // Not of a server that just didn't answer: each read would be tried in vain.
+            if polled && self.snapshot.failure.is_none() {
                 // A detail screen's tasks are read again; those whose revision hasn't
                 // moved are kept, so this costs nothing on a still board.
                 self.ask_focus();
@@ -1479,8 +1515,16 @@ fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<Graph
     (ask_tx, rx)
 }
 
+/// How long until the next poll, after `failures` polls in a row that failed: `every`
+/// after none or one, then twice as long each time, up to [`MOST_PAUSE`].
+fn pause(every: Duration, failures: u32) -> Duration {
+    let times = 1_u32 << failures.saturating_sub(1).min(16);
+    every.saturating_mul(times).min(MOST_PAUSE.max(every))
+}
+
 /// The reader thread: a snapshot every `every`, or at once when asked (`r`), sent to the
-/// loop. GET requests only. A failed read sends the last answers marked stale. Your push
+/// loop. GET requests only. A failed read sends the last answers marked stale, and the
+/// next waits longer while they go on failing ([`pause`]). Your push
 /// target and inbox are read as you (`you`) with every good read: `you` reads passively
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
@@ -1500,6 +1544,7 @@ fn reads(
     // The last history answered: a failed one (one busy task read is enough) is no cache,
     // and dropping this would read every changed task again on the next poll.
     let mut kept: Option<History> = None;
+    let mut failures = 0_u32;
     loop {
         let now = Timestamp::now();
         let mut next = match fetch(now, &last) {
@@ -1520,11 +1565,18 @@ fn reads(
             last = next.clone();
             last.samples.clear();
         }
+        failures = if next.failure.is_some() {
+            failures.saturating_add(1)
+        } else {
+            0
+        };
         if tx.send(next).is_err() {
             return;
         }
-        match ask.recv_timeout(every) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        match ask.recv_timeout(pause(every, failures)) {
+            // `r` pressed several times during one slow poll reads once more, not once each.
+            Ok(()) => while ask.try_recv().is_ok() {},
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }

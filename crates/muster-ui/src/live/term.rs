@@ -1,9 +1,16 @@
 //! The pane: raw mode and the alternate screen, its size in cells and pixels, and the
 //! one thread that reads it (the spike's rule: exactly one stdin reader, so no reply is
 //! ever raced for).
+//!
+//! Ending never waits its turn. A request to end (`q`, Ctrl-C or a signal) is noted in
+//! [`Quit`] as it arrives, ahead of whatever input is queued, and the queues are bounded,
+//! so a pane that floods the view can't grow them without end (GitHub #707). If the view
+//! still hasn't left [`LEAVE_WAIT`] later, [`Quit`] ends the process itself.
 
 use std::io::{self, Read as _, Write as _};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +58,18 @@ pub(crate) struct Pane {
 }
 
 impl Pane {
+    /// Where a request to end this pane's view is noted. A view that hasn't left
+    /// [`LEAVE_WAIT`] after one is held up, by a pane that no longer reads what it draws,
+    /// say: then `held_up` is told, the pane is given back and the process ends, without
+    /// the view.
+    pub(crate) fn quit(&self, held_up: impl Fn() + Send + Sync + 'static) -> Quit {
+        let saved = self.saved.clone();
+        Quit::new(move |asked| {
+            held_up();
+            leave_anyway(&saved, asked);
+        })
+    }
+
     /// Takes the pane: raw mode, the alternate screen, no cursor, no line wrap.
     ///
     /// # Errors
@@ -105,6 +124,99 @@ fn give_back(saved: &Termios) {
 impl Drop for Pane {
     fn drop(&mut self) {
         give_back(&self.saved);
+    }
+}
+
+/// Gives the pane back and ends the process, with the view held up. The line discipline
+/// first, which never blocks; then the modes, written on another thread and waited for
+/// only briefly, since a pane that has stopped reading would hold that write too. Not
+/// through `io::stdout()`: the held-up thread may have its lock.
+fn leave_anyway(saved: &Termios, asked: Asked) {
+    let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = rustix::io::write(io::stdout(), LEAVE.as_bytes());
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_millis(200));
+    if let Asked::Signal(signal) = asked {
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+    }
+    signal_hook::low_level::exit(0);
+}
+
+/// How many inputs may wait for the view. A pane that sends faster than the view takes
+/// them then waits, rather than the view's memory growing.
+const QUEUE: usize = 1024;
+
+/// How many reads of the pane, each at most 4 KiB, may wait to be parsed.
+const READS: usize = 16;
+
+/// How long the view has to leave once asked to, before the process ends without it.
+const LEAVE_WAIT: Duration = Duration::from_secs(1);
+
+/// What asked the view to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// `q` or Ctrl-C.
+    Key,
+    /// SIGTERM, SIGHUP or SIGINT.
+    Signal(i32),
+}
+
+/// Whether the view was asked to end, shared by the threads that hear it and the loop,
+/// which reads it each turn. Asking starts [`LEAVE_WAIT`], after which `or_else` runs.
+#[derive(Clone)]
+pub(crate) struct Quit {
+    /// 0 until asked, [`Quit::KEY`] for a key, else the signal.
+    asked: Arc<AtomicI32>,
+    or_else: Arc<dyn Fn(Asked) + Send + Sync>,
+}
+
+impl std::fmt::Debug for Quit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Quit").field(&self.asked()).finish()
+    }
+}
+
+impl Quit {
+    const KEY: i32 = -1;
+
+    fn new(or_else: impl Fn(Asked) + Send + Sync + 'static) -> Self {
+        Self {
+            asked: Arc::default(),
+            or_else: Arc::new(or_else),
+        }
+    }
+
+    /// Notes that the view was asked to end. A signal is kept over a key, so the process
+    /// still ends as its sender expects.
+    fn ask(&self, asked: Asked) {
+        let first = match asked {
+            Asked::Signal(signal) => self.asked.swap(signal, Ordering::SeqCst) == 0,
+            Asked::Key => self
+                .asked
+                .compare_exchange(0, Self::KEY, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok(),
+        };
+        if first {
+            let quit = self.clone();
+            thread::spawn(move || {
+                thread::sleep(LEAVE_WAIT);
+                if let Some(asked) = quit.asked() {
+                    (quit.or_else)(asked);
+                }
+            });
+        }
+    }
+
+    /// What asked the view to end, if anything has.
+    pub(crate) fn asked(&self) -> Option<Asked> {
+        match self.asked.load(Ordering::SeqCst) {
+            0 => None,
+            Self::KEY => Some(Asked::Key),
+            signal => Some(Asked::Signal(signal)),
+        }
     }
 }
 
@@ -183,11 +295,12 @@ pub(crate) const MESSAGE_MAX: usize = 160;
 const SEQUENCE_WAIT: Duration = Duration::from_millis(50);
 
 /// Starts the reader: one thread owns standard input and passes on what it reads;
-/// another parses it and sends the inputs on, stamped with when they arrived.
-pub(crate) fn reader() -> Receiver<(Instant, Input)> {
-    let (tx, rx) = mpsc::channel();
-    signals(tx.clone());
-    let (bytes_tx, bytes_rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+/// another parses it and sends the inputs on, stamped with when they arrived. `q`, Ctrl-C
+/// and the signals are noted in `quit` as they arrive.
+pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    signals(tx.clone(), quit.clone());
+    let (bytes_tx, bytes_rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(READS);
     thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0_u8; 4096];
@@ -227,6 +340,13 @@ pub(crate) fn reader() -> Receiver<(Instant, Input)> {
                 since = at;
             }
             pending.drain(..used);
+            // Before any is sent, which may wait for room in the queue.
+            if inputs
+                .iter()
+                .any(|i| matches!(i, Input::Key('q') | Input::Interrupt))
+            {
+                quit.ask(Asked::Key);
+            }
             for input in inputs {
                 if tx.send((at, input)).is_err() {
                     return;
@@ -262,8 +382,9 @@ pub(crate) fn take(pending: &[u8], waited: bool) -> (Vec<Input>, usize) {
 /// at once, rather than at the loop's next tick, and SIGTERM, SIGHUP and SIGINT into
 /// [`Input::Signal`], so the view leaves as on a quit and gives the pane back. Without
 /// it (the handlers can't be set) the size is still read every tick, and a signal ends
-/// the process as before.
-fn signals(tx: mpsc::Sender<(Instant, Input)>) {
+/// the process as before. It never waits for room in the queue: a full one wakes the view
+/// anyway, which reads `quit` and the pane's size each turn.
+fn signals(tx: mpsc::SyncSender<(Instant, Input)>, quit: Quit) {
     let Ok(mut signals) = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT]) else {
         return;
     };
@@ -272,9 +393,10 @@ fn signals(tx: mpsc::Sender<(Instant, Input)>) {
             let input = if signal == SIGWINCH {
                 Input::Resized(None)
             } else {
+                quit.ask(Asked::Signal(signal));
                 Input::Signal(signal)
             };
-            if tx.send((Instant::now(), input)).is_err() {
+            if let Err(TrySendError::Disconnected(_)) = tx.try_send((Instant::now(), input)) {
                 return;
             }
         }
