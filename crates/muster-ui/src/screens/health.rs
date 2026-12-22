@@ -41,7 +41,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         flow,
         pushes_and_store,
     ];
-    let pw = (w - 2) / cols;
+    let pw = w.saturating_sub(2) / cols;
     let inner = pw.saturating_sub(2);
     // Each panel is as tall as what it has to say, measured by drawing it once on a
     // scratch canvas; a row of panels is as tall as its tallest, so no panel is padded
@@ -248,7 +248,7 @@ fn matrix(c: &mut Canvas, checks: &[&Check], lead: Option<&str>, x: u16, y: u16,
         for (j, check) in chunk.iter().enumerate() {
             let cx = x + u16::try_from(j).unwrap_or(0) * cw;
             let Some(check) = check else {
-                c.panel(Rect::new(cx, row, cw - 1, 1), Ink::Panel);
+                c.panel(Rect::new(cx, row, cw.saturating_sub(1), 1), Ink::Panel);
                 c.text(cx + 1, row, "✓", Pen::new(Ink::Fg3));
                 c.text_in(
                     cx + 3,
@@ -270,7 +270,7 @@ fn matrix(c: &mut Canvas, checks: &[&Check], lead: Option<&str>, x: u16, y: u16,
             } else {
                 ink
             };
-            c.panel(Rect::new(cx, row, cw - 1, 1), bg);
+            c.panel(Rect::new(cx, row, cw.saturating_sub(1), 1), bg);
             c.text(cx + 1, row, mark, Pen::new(ink));
             c.text_in(
                 cx + 3,
