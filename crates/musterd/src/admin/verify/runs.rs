@@ -36,10 +36,13 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
     };
     for page in ids.chunks(PAGE) {
         // A report can be as large as a request, so only its type is read.
+        // `record::id` fails the query on a project that isn't a record, which a damaged import
+        // can leave: that run's definition is missing.
         let query = format!(
             "SELECT id, procedure, procedure.report = NONE OR type::is_string(procedure.report) \
-             AS report_fits, type::record('procedure', [record::id(project), procedure.name, \
-             procedure.version]).definition.step.name AS steps OMIT procedure.report FROM {};",
+             AS report_fits, IF type::is_record(project) {{ type::record('procedure', \
+             [record::id(project), procedure.name, procedure.version]).definition.step.name }} \
+             AS steps OMIT procedure.report FROM {};",
             page.join(", ")
         );
         let rows = first(sql, &query).await?;

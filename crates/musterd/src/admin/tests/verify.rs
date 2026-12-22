@@ -758,12 +758,16 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         "{ start: { n: [1] } }",
         "{ authors: ['nobody'] }",
         "{ since: 'today' }",
+        "{ name: NONE, version: NONE }",
+        "{ name: { a: 1 }, version: [NULL] }",
     ];
-    let bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
+    let mut bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
+    // As a damaged import leaves it: the check must go on past a project that is no record.
+    bad.push(run(220, "{}").replace("project: project:uwb", "project: 'uwb'"));
     let time = "d'2026-11-25T10:00:00Z'";
     server
         .sql(&format!(
-            "INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, repos: [], \
+            "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, repos: [], \
              created_at: {time} }}; \
              CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
              version = 1, defined_by = 'mac:a', defined_at = {time}, \
@@ -786,7 +790,7 @@ async fn a_run_the_store_cant_read_is_a_finding() {
     let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
     let ids = ids.collect::<Vec<_>>().join(", ");
     assert!(
-        line.ends_with(&format!(" 7 record(s): {ids}, ...")),
+        line.ends_with(&format!(" 10 record(s): {ids}, ...")),
         "{line}"
     );
 }
