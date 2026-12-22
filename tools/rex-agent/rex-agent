@@ -3902,14 +3902,18 @@ AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 # `write_file`, which opens the sandbox to writes too. Not `read_url`, which by agy's docs adds
 # its domain to the sandbox's network allowlist; not `execute_url`, which lets the browser
 # subagent open pages there; not `mcp`, which allows a server's tools whatever they do.
-_AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
+# A rule is one `kind(target)` with nothing after its closing parenthesis. The target holds no
+# parenthesis, so a string of two rules (`read_file(/a) command(cp)`) doesn't parse and is dropped
+# whole, and a path with one is dropped too (the worker is then prompted for it, and refused).
+_AGY_RULE = re.compile(r"([a-z_]+)\(([^()]*)\)\Z")
 AGY_INHERITED_KINDS = ("read_file",)
 
 
 def agy_user_rule_kept(rule):
     """Whether an agy worker keeps this allow rule of the user's own settings (#349): one that
     parses as `kind(target)` with a kind in AGY_INHERITED_KINDS. Everything else is dropped, a
-    rule that doesn't parse too (`Command(x)`, `command (x)`, a stray space)."""
+    rule that doesn't parse too (`Command(x)`, `command (x)`, a stray space, two rules in one
+    string)."""
     parsed = _AGY_RULE.match(rule)
     return bool(parsed) and parsed.group(1) in AGY_INHERITED_KINDS
 
