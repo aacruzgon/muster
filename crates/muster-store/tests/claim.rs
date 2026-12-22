@@ -51,8 +51,9 @@ use muster_core::{
 use muster_store::migrate;
 use muster_store::{
     BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions,
-    Connection, Credentials, Missing, NewNote, NewTask, Password, ReadyQuery, RequestHash, Store,
-    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
+    Connection, Credentials, Missing, NewNote, NewTask, NotImplemented, Password, PendingTask,
+    ReadyQuery, RequestHash, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -2736,5 +2737,63 @@ fn a_lease_ending_that_meets_a_voided_round_closes_the_spawned_task() {
                 Err(StoreError::NotReady(NotReady::VoidRound))
             ));
         }
+    });
+}
+
+/// No agent holds a task at a run's `work` step unrecorded: it could then die, be forced past
+/// and audit its own work. The store can't write a run yet, so it refuses a claim, and a revival
+/// of a claim that expired before the run started, by an agent the run doesn't name.
+///
+/// When muster-288 records the holder (`Run::add_author`), this fails: assert then that each
+/// refused request here succeeds and leaves its agent in `procedure.authors`.
+#[test]
+fn the_holder_of_a_work_step_is_an_author_of_the_run() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        server
+            .sql(
+                "CREATE procedure:['uwb','pr',1] SET project=project:uwb, name='pr', version=1,
+                defined_by='mac:a', defined_at=time::now(),
+                definition={step:[{name:'build',kind:'work'}]};",
+            )
+            .await
+            .unwrap();
+        let start = |id: &TaskId| {
+            format!(
+                "UPDATE {} SET procedure={{name:'pr', version:1, step:'build',
+                since:'2026-11-24T12:00:00Z', round:1, rounds:{{build:1}}, heads:[], start:{{}},
+                evidence:{{}}, authors:['{B}'], breaches:0}};",
+                record(id)
+            )
+        };
+        let unrecorded = |error: StoreError| {
+            let StoreError::Unavailable(cause) = &error else {
+                panic!("{error:?}");
+            };
+            let cause = cause.downcast_ref::<NotImplemented>();
+            assert_eq!(cause.unwrap().task, PendingTask::Procedures, "{error:?}");
+        };
+
+        let revived = create(&store, "claimed before the run started").await;
+        let held = claim(&store, A, t0(), &revived, 1).await;
+        let later = t0() + secs(2);
+        assert_eq!(store.expire_leases(later).await.unwrap().len(), 1);
+        server.sql(&start(&revived)).await.unwrap();
+        let before = stored(&server, &revived).await;
+        let renewal = renew(&store, A, later, &revived, &held.token, 60).await;
+        unrecorded(renewal.unwrap_err());
+        unrecorded(claim_err(&store, A, later, by_id(&revived, 60)).await);
+        let next = next_ready(Some(uwb()), &[]);
+        unrecorded(claim_err(&store, A, later, next).await);
+        assert_eq!(stored(&server, &revived).await, before, "nothing written");
+
+        // An author already recorded claims, renews and, once expired, revives.
+        let held = claim(&store, B, later, &revived, 1).await;
+        let expired = later + secs(2);
+        assert_eq!(store.expire_leases(expired).await.unwrap().len(), 1);
+        let renewed = renew(&store, B, expired, &revived, &held.token, 60).await;
+        assert_eq!(renewed.unwrap().mode, muster_core::RenewMode::Revived);
     });
 }

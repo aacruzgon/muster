@@ -48,8 +48,8 @@ use crate::commit::{
 use crate::read::BadTask;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
-    ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, ReadyQuery, Renewed,
-    Respond, StoreError, StoreResult, WriteContext, Written,
+    ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, NotImplemented,
+    PendingTask, ReadyQuery, Renewed, Respond, StoreError, StoreResult, WriteContext, Written,
 };
 
 const TASK: Param = Param::new("task");
@@ -364,6 +364,31 @@ pub(crate) async fn expire_all(
 // The decisions, applied
 // ---------------------------------------------------------------------------------------------
 
+/// Refuses to make `holder` the holder of a task whose live run is at a `work` step, unless the
+/// run already records it as an author. muster-288 replaces this refusal with
+/// [`muster_core::Run::add_author`], the run written beside the claim: an agent that held the
+/// `work` step and isn't recorded could audit its own work.
+fn recorded_author(
+    loaded: &Loaded,
+    holder: &muster_core::AgentId,
+    now: Timestamp,
+) -> Result<(), Fail> {
+    let working = loaded.facts(now).run_step == Some(muster_core::StepKind::Work);
+    let recorded = loaded
+        .task
+        .procedure
+        .as_deref()
+        .is_some_and(|run| run.authors.contains(holder));
+    if working && !recorded {
+        return Err(StoreError::Unavailable(Box::new(NotImplemented {
+            task: PendingTask::Procedures,
+            operation: "recording the holder of a work step as an author",
+        }))
+        .into());
+    }
+    Ok(())
+}
+
 /// Claims `loaded` for `claimant`, deciding with [`decide_claim`].
 async fn claim_one(
     tx: &Tx,
@@ -408,6 +433,7 @@ async fn claim_one(
             })
         }
         ClaimDecision::Take { mode, last_claim } => {
+            recorded_author(&loaded, claimant, by.now)?;
             let epoch = old
                 .claim_epoch()
                 .next()
@@ -492,6 +518,7 @@ async fn renew_one(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
+            recorded_author(&loaded, &last.agent, by.now)?;
             let claim = Claim {
                 agent: last.agent.clone(),
                 token: last.token.clone(),

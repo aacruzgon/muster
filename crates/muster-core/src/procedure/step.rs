@@ -236,9 +236,8 @@ impl StepChange {
         self.run.since = context.now;
         if step.kind == StepKind::Work
             && let Some(holder) = context.task.claim()
-            && !self.run.add_author(&holder.agent)
         {
-            return Err(GateError::AuthorLimit);
+            self.run.add_author(&holder.agent)?;
         }
         self.spawn = step
             .task
@@ -595,8 +594,8 @@ impl Evaluation<'_> {
         if !seen && change.run.heads.len() >= 64 {
             return Err(GateError::HeadLimit);
         }
-        if author && !change.run.add_author(self.actor.agent) {
-            return Err(GateError::AuthorLimit);
+        if author {
+            change.run.add_author(self.actor.agent)?;
         }
         change.run.heads.insert(head.to_owned());
         change.run.head = Some(head.to_owned());
@@ -679,9 +678,8 @@ impl Evaluation<'_> {
                     .as_ref()
                     .and_then(|_| facts.task.last_claim())
                     .map(|claim| &claim.agent)
-            }) && !change.run.add_author(holder)
-            {
-                return Err(GateError::AuthorLimit);
+            }) {
+                change.run.add_author(holder)?;
             }
             change.run.report = Some(report.to_owned());
         } else if stale {

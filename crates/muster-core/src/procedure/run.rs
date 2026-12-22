@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AgentId, TaskId};
 
-use super::Evidence;
+use super::{Evidence, GateError};
 
 /// Who may answer a decision. A person may answer either kind.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -158,12 +158,25 @@ impl Run {
 
     /// Records the holder of a work step or the author of a reported head.
     ///
-    /// Returns false if the run already has 64 other authors.
-    pub fn add_author(&mut self, agent: &AgentId) -> bool {
-        if self.authors.contains(agent) {
-            return true;
+    /// **Whoever comes to hold the run's task at a `work` step must be recorded, in the
+    /// transaction that gives it the claim.** [`crate::decide_step`] does it for the holder a
+    /// run finds when it enters the step and for the one that passes it, and can't see a claim
+    /// made in between, nor an expired one a renewal revives there. The store must call this
+    /// for both and write the run with the claim (`Store::claim` and `Store::renew` in
+    /// `muster-store`). An agent left out that dies and is forced past is no author, so it
+    /// could pass the checks and the audit of its own work.
+    ///
+    /// # Errors
+    /// [`GateError::AuthorLimit`] if the run already has 64 other authors. The claim, pass or
+    /// report that would add one more is then refused: it can't go on unrecorded.
+    pub fn add_author(&mut self, agent: &AgentId) -> Result<(), GateError> {
+        if !self.authors.contains(agent) {
+            if self.authors.len() >= 64 {
+                return Err(GateError::AuthorLimit);
+            }
+            self.authors.insert(agent.clone());
         }
-        self.authors.len() < 64 && self.authors.insert(agent.clone())
+        Ok(())
     }
 }
 

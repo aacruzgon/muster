@@ -1121,7 +1121,8 @@ pub trait Store: Send + Sync {
         procedure::pending("start_procedure")
     }
 
-    /// Detach the run and void its awaited round.
+    /// Detach the run and void its awaited round, writing the task that served it too
+    /// ([`muster_core::StepChange::void`]).
     fn detach_procedure(
         &self,
         _ctx: &WriteContext,
@@ -1132,7 +1133,9 @@ pub trait Store: Send + Sync {
         procedure::pending("detach_procedure")
     }
 
-    /// Evaluate a report and commit its events and spawned task together.
+    /// Evaluate a report and commit its events and spawned task together. When the report voids
+    /// a round, the same transaction writes the task it spawned too, closing it or bumping its
+    /// `rev` ([`muster_core::StepChange::void`]).
     fn report_step(
         &self,
         _ctx: &WriteContext,
@@ -1553,6 +1556,12 @@ pub trait Store: Send + Sync {
     ///
     /// A claim of the next ready task in a project that doesn't exist is
     /// [`Missing::Project`]; with nothing ready, [`Missing::ReadyTask`].
+    ///
+    /// **A claim of a task whose live run is at a `work` step records the claimer as an author**
+    /// ([`muster_core::Run::add_author`]) and writes the run in the same transaction. Without
+    /// it, a worker that dies and is forced past could audit its own work. Until muster-288
+    /// writes runs, the SurrealDB store refuses such a claim unless its claimer is an author
+    /// already ([`NotImplemented`], [`PendingTask::Procedures`]).
     fn claim(
         &self,
         ctx: &WriteContext,
@@ -1563,6 +1572,9 @@ pub trait Store: Send + Sync {
     /// revive writes a `revived` event and the `last_claim` its decision carries
     /// (none, since that record is the live claim again), and sets the claim's
     /// `claimed_at` to its own `now` ([`muster_core::Claim::claimed_at`]).
+    ///
+    /// A revive at a `work` step records the holder as an author, as [`Store::claim`] does its
+    /// claimer: the run may have started after the claim expired.
     fn renew(
         &self,
         ctx: &WriteContext,
