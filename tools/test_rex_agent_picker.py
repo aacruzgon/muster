@@ -1,8 +1,14 @@
 """Tests of tools/rex-agent/rex/agents.lua: Muster task titles in the Rex agent picker
 ("Agents: Go to…") and `agents_list`, against fixture run folders (GitHub #265).
 
-Runs the real Lua module in Lua 5.1 (`luajit` / `lua5.1` / `lua`) with a lightweight `rex`
-API harness, plus `rex config check` against a scratch config when `rex` is installed.
+Runs the real Lua module with a lightweight `rex` API harness using:
+  1. Lua 5.1 (`luajit` or `lua5.1`), when on PATH; else
+  2. Rex's own embedded Lua 5.1 via `rex config check` (used on CI's Linux runners); else
+  3. Any other `lua` binary on PATH.
+When `CI=true` or `MUSTER_REQUIRE_LUA=1`, missing all of them fails instead of skipping.
+
+Also checks `rex config check` against scratch configs loading `agents.lua` standalone
+and alongside `deploy/rex/muster.lua`.
 
 Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v
 """
@@ -20,18 +26,14 @@ AGENTS_LUA = os.path.join(HERE, "rex-agent", "rex", "agents.lua")
 MUSTER_LUA = os.path.join(REPO, "deploy", "rex", "muster.lua")
 
 
-def find_lua():
-    """Prefer Lua 5.1 (Rex's own Lua version): luajit, lua5.1, then any lua."""
-    for name in ("luajit", "lua5.1", "lua5.4", "lua5.3", "lua"):
-        p = shutil.which(name)
-        if p:
-            return p
-    return None
+def ci_or_required(environ=None):
+    env = os.environ if environ is None else environ
+    return env.get("CI", "").lower() in ("true", "1") or env.get("MUSTER_REQUIRE_LUA") == "1"
 
 
-def find_rex():
+def find_rex(which=shutil.which):
     """The `rex` CLI, either on PATH or in Rex for Mac's bundled server."""
-    p = shutil.which("rex")
+    p = which("rex")
     if p:
         return p
     bundled = os.path.expanduser(
@@ -43,10 +45,47 @@ def find_rex():
     return None
 
 
+def find_lua_runner(which=shutil.which, find_rex_fn=None):
+    """Choose how to execute the Lua test harness: `(kind, path)` or `None`.
+
+    Prefers Lua 5.1 (`luajit`, `lua5.1`), then Rex's embedded Lua 5.1 (`rex config check`),
+    then any other `lua` interpreter on PATH.
+    """
+    if find_rex_fn is None:
+        find_rex_fn = lambda: find_rex(which=which)
+    for name in ("luajit", "lua5.1"):
+        p = which(name)
+        if p:
+            return ("lua", p)
+    rex = find_rex_fn()
+    if rex:
+        return ("rex", rex)
+    for name in ("lua5.4", "lua5.3", "lua"):
+        p = which(name)
+        if p:
+            return ("lua", p)
+    return None
+
+
+def resolve_runner_or_skip(which=shutil.which, find_rex_fn=None, environ=None):
+    """Return `(kind, path)` or fail (in CI / MUSTER_REQUIRE_LUA) / skip (locally)."""
+    runner = find_lua_runner(which=which, find_rex_fn=find_rex_fn)
+    if runner:
+        return runner
+    msg = "no Lua interpreter (luajit/lua) or rex binary found"
+    if ci_or_required(environ):
+        raise AssertionError(f"{msg} (CI=true / MUSTER_REQUIRE_LUA=1 forbids skipping)")
+    raise unittest.SkipTest(f"{msg} (set CI=true or MUSTER_REQUIRE_LUA=1 to fail)")
+
+
 # Pure Lua 5.1 test harness: implements the `rex` global (json, exec, call, client, ui,
 # action, set, match) and runs a JSON-described test scenario against tools/rex-agent/rex/agents.lua.
+# Works identically under standalone Lua CLI (`arg[1..3]`) and under `rex config check`
+# (`_G.__REX_TEST_*` globals).
 LUA_HARNESS = r"""
-local scenario_path, agents_path = arg[1], arg[2]
+local scenario_path = _G.__REX_TEST_SCENARIO or (arg and arg[1])
+local agents_path = _G.__REX_TEST_AGENTS or (arg and arg[2])
+local result_path = _G.__REX_TEST_RESULT or (arg and arg[3])
 
 -- ---------------------------------------------------------------- minimal RFC 8259 JSON
 
@@ -227,10 +266,26 @@ function json.decode(str)
   return val
 end
 
+local function write_result(payload)
+  local encoded = json.encode(payload)
+  if result_path then
+    local out = assert(io.open(result_path, "w"))
+    out:write(encoded)
+    out:close()
+  else
+    print(encoded)
+  end
+end
+
 -- ---------------------------------------------------------------- mock rex runtime
 
+-- When running inside `rex config check`, use Rex's real `rex.json.decode` so JSON
+-- parsing is tested against the actual Rex binary.
+local real_rex = rex
+local decode_fn = (real_rex and real_rex.json and real_rex.json.decode) or json.decode
+
 local f = assert(io.open(scenario_path, "r"))
-local scenario = assert(json.decode(f:read("*a")))
+local scenario = assert(decode_fn(f:read("*a")))
 f:close()
 
 local actions = {}
@@ -241,7 +296,7 @@ local api_calls = array()
 local client_calls = array()
 
 rex = {
-  json = json,
+  json = { decode = decode_fn, encode = json.encode },
   match = { name = "<name>" },
   action = function(spec) actions[spec.name] = spec end,
   set = function(k, v) settings[k] = v end,
@@ -310,8 +365,8 @@ io.popen = function() error("io.popen is disabled in Rex") end
 local chunk = assert(loadfile(agents_path))
 if scenario.mode == "script_return" then
   local ret = chunk()
-  print(json.encode({ returned_nil = (ret == nil) }))
-  os.exit(0)
+  write_result({ returned_nil = (ret == nil) })
+  return
 end
 
 local M = assert(chunk("agents"))
@@ -332,25 +387,112 @@ else
   error("unknown mode: " .. tostring(scenario.mode))
 end
 
-print(json.encode({
+write_result({
   result = result,
   exec_calls = exec_calls,
   pick_calls = pick_calls,
   api_calls = api_calls,
   client_calls = client_calls,
   has_resume_rule = settings["resume.trust.rex-agent"] ~= nil,
-}))
+})
 """
 
 
+def execute_harness(runner, tmpdir, harness_path, scenario_path, agents_path=None):
+    """Run `LUA_HARNESS` via either a standalone Lua binary or `rex config check`."""
+    if agents_path is None:
+        agents_path = AGENTS_LUA
+    kind, bin_path = runner
+    result_path = os.path.join(tmpdir, "result.json")
+    if os.path.exists(result_path):
+        os.unlink(result_path)
+    if kind == "lua":
+        cmd = [bin_path, harness_path, scenario_path, agents_path, result_path]
+    elif kind == "rex":
+        wrapper = os.path.join(tmpdir, "rex_runner.lua")
+        with open(wrapper, "w") as f:
+            f.write(
+                f"__REX_TEST_SCENARIO = {json.dumps(scenario_path)}\n"
+                f"__REX_TEST_AGENTS = {json.dumps(agents_path)}\n"
+                f"__REX_TEST_RESULT = {json.dumps(result_path)}\n"
+                f"assert(loadfile({json.dumps(harness_path)}))()\n"
+            )
+        cmd = [bin_path, "config", "check", wrapper]
+    else:
+        raise ValueError(f"unknown runner kind: {kind!r}")
+
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if p.returncode != 0:
+        raise AssertionError(
+            f"Lua runner ({kind}: {bin_path}) exited {p.returncode}:\n"
+            f"stdout: {p.stdout}\nstderr: {p.stderr}"
+        )
+    if not os.path.isfile(result_path):
+        raise AssertionError(
+            f"Lua runner ({kind}: {bin_path}) produced no result file:\n"
+            f"stdout: {p.stdout}\nstderr: {p.stderr}"
+        )
+    with open(result_path) as f:
+        return json.load(f)
+
+
+class RunnerSelectionTest(unittest.TestCase):
+    def test_prefers_lua51_then_rex_then_other_lua(self):
+        # CI runners lack luajit/lua but have rex: rex must be chosen.
+        self.assertEqual(
+            find_lua_runner(which=lambda _: None, find_rex_fn=lambda: "/usr/bin/rex"),
+            ("rex", "/usr/bin/rex"),
+        )
+        # Prefer Lua 5.1 (luajit/lua5.1) over rex, and rex over Lua 5.4.
+        self.assertEqual(
+            find_lua_runner(
+                which=lambda n: "/bin/luajit" if n == "luajit" else None,
+                find_rex_fn=lambda: "/usr/bin/rex",
+            ),
+            ("lua", "/bin/luajit"),
+        )
+        self.assertEqual(
+            find_lua_runner(
+                which=lambda n: "/bin/lua5.4" if n == "lua5.4" else None,
+                find_rex_fn=lambda: "/usr/bin/rex",
+            ),
+            ("rex", "/usr/bin/rex"),
+        )
+        self.assertEqual(
+            find_lua_runner(
+                which=lambda n: "/bin/lua" if n == "lua" else None,
+                find_rex_fn=lambda: None,
+            ),
+            ("lua", "/bin/lua"),
+        )
+
+    def test_ci_fails_instead_of_skipping_when_no_lua_or_rex(self):
+        with self.assertRaises(AssertionError):
+            resolve_runner_or_skip(
+                which=lambda _: None,
+                find_rex_fn=lambda: None,
+                environ={"CI": "true"},
+            )
+        with self.assertRaises(AssertionError):
+            resolve_runner_or_skip(
+                which=lambda _: None,
+                find_rex_fn=lambda: None,
+                environ={"MUSTER_REQUIRE_LUA": "1"},
+            )
+        with self.assertRaises(unittest.SkipTest):
+            resolve_runner_or_skip(
+                which=lambda _: None,
+                find_rex_fn=lambda: None,
+                environ={},
+            )
+
+
 class AgentsLuaTest(unittest.TestCase):
-    lua_bin = None
+    runner = None
 
     @classmethod
     def setUpClass(cls):
-        cls.lua_bin = find_lua()
-        if not cls.lua_bin:
-            raise unittest.SkipTest("no Lua interpreter (luajit/lua) on PATH")
+        cls.runner = resolve_runner_or_skip()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -381,7 +523,7 @@ class AgentsLuaTest(unittest.TestCase):
                 f.write(task_md)
         return d
 
-    def run_lua(self, scenario):
+    def run_lua(self, scenario, runner=None):
         scenario = dict(scenario)
         scenario.setdefault("rex_agent_home", self.home)
         scenario.setdefault("muster_bin", "/fake/bin/muster")
@@ -390,18 +532,7 @@ class AgentsLuaTest(unittest.TestCase):
         spath = os.path.join(self.tmp.name, "scenario.json")
         with open(spath, "w") as f:
             json.dump(scenario, f)
-        p = subprocess.run(
-            [self.lua_bin, self.harness, spath, AGENTS_LUA],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(
-            p.returncode,
-            0,
-            f"Lua failed ({self.lua_bin}):\nstdout: {p.stdout}\nstderr: {p.stderr}",
-        )
-        return json.loads(p.stdout)
+        return execute_harness(runner or self.runner, self.tmp.name, self.harness, spath)
 
     def pane(self, block_id, window, state="working", app="Claude", session="agents", msg="", **extra):
         p = {
@@ -497,6 +628,62 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(len(out["exec_calls"]), 1)
         self.assertEqual(out["exec_calls"][0]["argv"], ["/bin/ls", "-1", self.runs])
 
+    def test_tab_name_match_requires_matching_block_id(self):
+        # Stale run with the same tab name as a new pane must not be matched when block_id differs.
+        self.write_run(
+            "reused-tab",
+            meta={"name": "reused-tab", "block": "b-stale"},
+            muster={"task": "uwb-stale"},
+            task_md="# uwb-stale: Old worker title\n",
+        )
+        self.write_run(
+            "actual-run",
+            meta={"name": "actual-run", "block": "b-real"},
+            muster={"task": "uwb-real"},
+            task_md="# uwb-real: Real worker title\n",
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b-plain", "reused-tab", msg="fresh shell"),
+                self.pane("b-real", "reused-tab"),
+            ],
+        })
+        items = out["result"]
+        self.assertEqual(items[0]["subtitle"], "fresh shell")
+        self.assertNotIn("detail", items[0])
+        self.assertEqual(items[1]["subtitle"], "uwb-real · Real worker title")
+        self.assertEqual(items[1]["detail"], "uwb-real")
+
+    def test_unsafe_run_names_cannot_escape_runs_directory(self):
+        # Plant decoy run metadata at <rex_agent_home>/meta.json (runs/..) and
+        # <rex_agent_home>/outside/meta.json (runs/../outside) matching block "b-escape".
+        for decoy in (self.home, os.path.join(self.home, "outside")):
+            os.makedirs(decoy, exist_ok=True)
+            with open(os.path.join(decoy, "meta.json"), "w") as f:
+                json.dump({"name": "decoy", "block": "b-escape"}, f)
+            with open(os.path.join(decoy, "muster.json"), "w") as f:
+                json.dump({"task": "uwb-escape"}, f)
+            with open(os.path.join(decoy, "task.md"), "w") as f:
+                f.write("# uwb-escape: Escaped runs directory\n")
+
+        panes = [
+            self.pane("b-escape", ".."),
+            self.pane("b-escape", "../outside"),
+            self.pane("b-escape", "."),
+            self.pane("b-escape", ""),
+            self.pane("b-escape", "sub/dir"),
+            self.pane("b-escape", r"sub\dir"),
+        ]
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": panes,
+            "ls_entries": {self.runs: ["..", "../outside", ".", "sub/dir"]},
+        })
+        for item in out["result"]:
+            self.assertEqual(item["subtitle"], "")
+            self.assertNotIn("detail", item)
+
     def test_falls_back_to_meta_json_when_muster_json_absent_or_corrupt(self):
         self.write_run(
             "w-meta-only",
@@ -525,6 +712,21 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(items[0]["detail"], "uwb-9")
         self.assertEqual(items[1]["subtitle"], "uwb-10 · Recovered from task.md")
         self.assertEqual(items[1]["detail"], "uwb-10")
+        self.assertEqual(out["exec_calls"], [])
+
+    def test_falls_back_to_claim_title_when_brief_has_no_heading(self):
+        self.write_run(
+            "w-claim-title",
+            meta={"name": "w-claim-title", "block": "b1"},
+            muster={"task": "uwb-60", "title": "Title stored in muster.json"},
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "w-claim-title")],
+        })
+        item = out["result"][0]
+        self.assertEqual(item["subtitle"], "uwb-60 · Title stored in muster.json")
+        self.assertEqual(item["detail"], "uwb-60")
         self.assertEqual(out["exec_calls"], [])
 
     def test_ended_claims_show_status_in_detail(self):
@@ -565,6 +767,56 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(items[2]["detail"], "uwb-3 · blocked")
         self.assertEqual(out["exec_calls"], [])
 
+    def test_closed_and_released_runs_without_local_title_do_not_call_muster(self):
+        self.write_run(
+            "w-closed-notitle",
+            meta={"name": "w-closed-notitle", "block": "b1"},
+            muster={"task": "uwb-50", "ended": {"how": "closed", "status": "closed"}},
+        )
+        self.write_run(
+            "w-released-notitle",
+            meta={"name": "w-released-notitle", "block": "b2"},
+            muster={"task": "uwb-51", "ended": {"how": "released"}},
+        )
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b1", "w-closed-notitle", state="done"),
+                self.pane("b2", "w-released-notitle", state="idle"),
+            ],
+        })
+        items = out["result"]
+        self.assertEqual(items[0]["subtitle"], "uwb-50")
+        self.assertEqual(items[0]["detail"], "uwb-50 · closed")
+        self.assertEqual(items[1]["subtitle"], "uwb-51")
+        self.assertEqual(items[1]["detail"], "uwb-51 · open")
+        self.assertEqual(out["exec_calls"], [])
+
+    def test_blocked_run_without_local_title_requests_blocked_status_from_muster(self):
+        self.write_run(
+            "w-blocked-notitle",
+            meta={"name": "w-blocked-notitle", "block": "b1"},
+            muster={"task": "uwb-40", "ended": {"how": "blocked", "status": "blocked"}},
+        )
+        muster_payload = json.dumps({
+            "tasks": [
+                {"id": "uwb-40", "title": "Waiting on human decision"},
+            ]
+        })
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [self.pane("b1", "w-blocked-notitle", state="blocked")],
+            "muster_exec": {"ok": True, "code": 0, "stdout": muster_payload, "stderr": ""},
+        })
+        item = out["result"][0]
+        self.assertEqual(item["subtitle"], "uwb-40 · Waiting on human decision")
+        self.assertEqual(item["detail"], "uwb-40 · blocked")
+        self.assertEqual(len(out["exec_calls"]), 1)
+        self.assertEqual(
+            out["exec_calls"][0]["argv"],
+            ["/fake/bin/muster", "--json", "list", "--status", "in_progress", "--status", "blocked"],
+        )
+
     def test_single_batched_muster_call_when_local_titles_are_missing(self):
         self.write_run(
             "w1",
@@ -580,16 +832,16 @@ class AgentsLuaTest(unittest.TestCase):
         self.write_run(
             "w3",
             meta={"name": "w3", "block": "b3"},
-            muster={"task": "uwb-3"},
+            muster={"task": "uwb-550"},
             task_md="# uwb-999: Wrong task heading\n",
         )
-        muster_payload = json.dumps({
-            "tasks": [
-                {"id": "uwb-1", "title": "First from muster"},
-                {"id": "uwb-2", "title": "Second from muster"},
-                {"id": "uwb-3", "title": "Third\nfrom muster"},
-            ]
-        })
+        # More than 500 tasks in the response: omitting `--limit` lets `muster list`
+        # follow cursors across pages so tasks past 500 still resolve.
+        tasks = [{"id": f"uwb-{i}", "title": f"Task {i}"} for i in range(1, 550)]
+        tasks[0] = {"id": "uwb-1", "title": "First from muster"}
+        tasks[1] = {"id": "uwb-2", "title": "Second from muster"}
+        tasks.append({"id": "uwb-550", "title": "Third\nfrom muster"})
+        muster_payload = json.dumps({"tasks": tasks})
         out = self.run_lua({
             "mode": "picker_items",
             "panes": [
@@ -602,18 +854,151 @@ class AgentsLuaTest(unittest.TestCase):
         items = out["result"]
         self.assertEqual(items[0]["subtitle"], "uwb-1 · First from muster")
         self.assertEqual(items[1]["subtitle"], "uwb-2 · Second from muster")
-        self.assertEqual(items[2]["subtitle"], "uwb-3 · Third from muster")
-        # Exactly ONE muster --json list call for all three workers.
+        self.assertEqual(items[2]["subtitle"], "uwb-550 · Third from muster")
+        # Exactly ONE muster --json list call (no --limit so muster follows cursors).
         self.assertEqual(len(out["exec_calls"]), 1)
         call = out["exec_calls"][0]
         self.assertEqual(
             call["argv"],
-            ["/fake/bin/muster", "--json", "list", "--status", "in_progress", "--limit", "500"],
+            ["/fake/bin/muster", "--json", "list", "--status", "in_progress"],
         )
         self.assertEqual(call["opts"]["cwd"], "/")
         self.assertLessEqual(call["opts"]["timeout"], 10)
         for key in ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT"):
             self.assertIs(call["opts"]["env"][key], False)
+
+    def test_strips_control_characters_escape_sequences_and_bidi_from_task_md_and_muster(self):
+        # C0 (ESC, BEL, BS, TAB), DEL (0x7f), UTF-8 C1 (U+0085, U+009B),
+        # bidi overrides/isolates/marks (U+202E, U+2066, U+2069, U+200E, U+061C),
+        # and line separator (U+2028), alongside legitimate UTF-8.
+        evil_local = (
+            "\x1b[31mred\x1b[0m \x1b]0;pwned\x07 "
+            "a\x00\x08b\x7fc \u0085nel\u009b2J "
+            "\u202ereversed\u2066iso\u2069 \u200elrm\u061calm\u2028café — ok"
+        )
+        evil_remote = "\x1b[31mremote\x00\x1b]0;title\x07\x7f\u009b31m\u202eevil café"
+        self.write_run(
+            "w-local",
+            meta={"name": "w-local", "block": "b1"},
+            muster={"task": "uwb-70"},
+            task_md=f"# uwb-70: {evil_local}\n",
+        )
+        self.write_run(
+            "w-remote",
+            meta={"name": "w-remote", "block": "b2"},
+            muster={"task": "uwb-71"},
+        )
+        muster_payload = json.dumps({"tasks": [{"id": "uwb-71", "title": evil_remote}]})
+        sessions = [{"session_id": "s1", "label": "agents"}]
+        views = {
+            "s1": {
+                "label": "agents",
+                "windows": [
+                    {
+                        "window_id": "w1",
+                        "label": "w-local",
+                        "layers": [{"blocks": [{"block_id": "b1", "creator_name": "com.superlogical.terminal"}]}],
+                    },
+                    {
+                        "window_id": "w2",
+                        "label": "w-remote",
+                        "layers": [{"blocks": [{"block_id": "b2", "creator_name": "com.superlogical.terminal"}]}],
+                    },
+                ],
+            }
+        }
+        program_status = {
+            "b1": {"records": [{"id": "", "app": "claude-code", "state": "working", "msg": ""}]},
+            "b2": {"records": [{"id": "", "app": "claude-code", "state": "working", "msg": ""}]},
+        }
+        out_go = self.run_lua({
+            "mode": "action",
+            "action_name": "agents_go",
+            "sessions": sessions,
+            "views": views,
+            "program_status": program_status,
+            "muster_exec": {"ok": True, "code": 0, "stdout": muster_payload, "stderr": ""},
+            "pick_return": None,
+        })
+        out_list = self.run_lua({
+            "mode": "action",
+            "action_name": "agents_list",
+            "sessions": sessions,
+            "views": views,
+            "program_status": program_status,
+            "muster_exec": {"ok": True, "code": 0, "stdout": muster_payload, "stderr": ""},
+        })
+
+        bidi_and_sep = {
+            "\u061c", "\u200e", "\u200f", "\u2028", "\u2029",
+            "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+            "\u2066", "\u2067", "\u2068", "\u2069",
+        }
+        items = out_go["pick_calls"][0]["items"]
+        texts = [items[0]["subtitle"], items[1]["subtitle"]] + out_list["result"].splitlines()
+        for text in texts:
+            for ch in text:
+                cp = ord(ch)
+                self.assertFalse(
+                    cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F),
+                    f"control char U+{cp:04X} leaked in {text!r}",
+                )
+                self.assertNotIn(ch, bidi_and_sep, f"bidi/sep char U+{cp:04X} leaked in {text!r}")
+
+        # Legitimate UTF-8 survives intact.
+        self.assertIn("café — ok", items[0]["subtitle"])
+        self.assertIn("café", items[1]["subtitle"])
+        self.assertIn("reversediso", items[0]["subtitle"])
+
+    def test_caps_overlong_title_from_task_md_and_muster_without_splitting_utf8(self):
+        self.write_run(
+            "w-huge",
+            meta={"name": "w-huge", "block": "b1"},
+            muster={"task": "uwb-80"},
+            task_md="# uwb-80: " + ("a" * 200_000) + "\n",
+        )
+        self.write_run(
+            "w-utf8-over",
+            meta={"name": "w-utf8-over", "block": "b2"},
+            muster={"task": "uwb-81"},
+            task_md="# uwb-81: " + ("é" * 250) + "\n",
+        )
+        self.write_run(
+            "w-utf8-exact",
+            meta={"name": "w-utf8-exact", "block": "b3"},
+            muster={"task": "uwb-82"},
+            task_md="# uwb-82: " + ("é" * 200) + "\n",
+        )
+        self.write_run(
+            "w-muster-over",
+            meta={"name": "w-muster-over", "block": "b4"},
+            muster={"task": "uwb-83"},
+        )
+        muster_payload = json.dumps({"tasks": [{"id": "uwb-83", "title": "x" * 500}]})
+        out = self.run_lua({
+            "mode": "picker_items",
+            "panes": [
+                self.pane("b1", "w-huge"),
+                self.pane("b2", "w-utf8-over"),
+                self.pane("b3", "w-utf8-exact"),
+                self.pane("b4", "w-muster-over"),
+            ],
+            "muster_exec": {"ok": True, "code": 0, "stdout": muster_payload, "stderr": ""},
+        })
+        items = out["result"]
+        t_huge = items[0]["subtitle"].split(" · ", 1)[1]
+        self.assertEqual(len(t_huge), 200)
+        self.assertTrue(t_huge.endswith("…"))
+
+        t_utf8_over = items[1]["subtitle"].split(" · ", 1)[1]
+        self.assertEqual(t_utf8_over, ("é" * 199) + "…")
+
+        t_utf8_exact = items[2]["subtitle"].split(" · ", 1)[1]
+        self.assertEqual(t_utf8_exact, "é" * 200)
+
+        t_muster_over = items[3]["subtitle"].split(" · ", 1)[1]
+        self.assertEqual(len(t_muster_over), 200)
+        self.assertTrue(t_muster_over.endswith("…"))
 
     def test_fails_soft_when_muster_missing_unreachable_timed_out_or_malformed(self):
         self.write_run("w1", meta={"name": "w1", "block": "b1"}, muster={"task": "uwb-17"})
@@ -783,9 +1168,17 @@ class AgentsLuaTest(unittest.TestCase):
             ],
         )
 
-    def test_agents_go_caps_picker_at_2000_items(self):
+    def test_agents_go_caps_picker_at_2000_items_keeping_highest_priority_first(self):
+        self.write_run(
+            "w-need",
+            meta={"name": "w-need", "block": "b-need"},
+            muster={"task": "muster-99"},
+            task_md="# muster-99: Blocked worker must stay at the top\n",
+        )
         windows = []
         program_status = {}
+        # Put 2,025 lower-priority working panes first, and the needing-you panes at the end
+        # so the cap must keep the sorted front (not the tail).
         for i in range(2025):
             bid = f"b-{i:04d}"
             windows.append({
@@ -794,18 +1187,41 @@ class AgentsLuaTest(unittest.TestCase):
                 "layers": [{"blocks": [{"block_id": bid, "creator_name": "com.superlogical.terminal"}]}],
             })
             program_status[bid] = {"records": [{"id": "", "app": "claude-code", "state": "working", "msg": ""}]}
+        for bid, wid, label, state in (
+            ("b-need", "w-need", "w-need", "blocked"),
+            ("b-err", "w-err", "w-err", "error"),
+            ("b-done", "w-done", "w-done", "done"),
+        ):
+            windows.append({
+                "window_id": wid,
+                "label": label,
+                "layers": [{"blocks": [{"block_id": bid, "creator_name": "com.superlogical.terminal"}]}],
+            })
+            program_status[bid] = {"records": [{"id": "", "app": "claude-code", "state": state, "msg": ""}]}
+
         out = self.run_lua({
             "mode": "action",
             "action_name": "agents_go",
             "sessions": [{"session_id": "s1", "label": "agents"}],
             "views": {"s1": {"label": "agents", "windows": windows}},
             "program_status": program_status,
-            "pick_return": None,
+            "pick_return": "1",
         })
         items = out["pick_calls"][0]["items"]
         self.assertEqual(len(items), 2000)
         self.assertEqual(items[0]["id"], "1")
+        self.assertEqual(items[0]["title"], "⚠︎ needs you · Claude · agents › w-need")
+        self.assertEqual(items[0]["subtitle"], "muster-99 · Blocked worker must stay at the top")
+        self.assertEqual(items[1]["title"], "✕ error · Claude · agents › w-err")
+        self.assertEqual(items[2]["title"], "✓ done · Claude · agents › w-done")
+        self.assertEqual(items[3]["title"], "… working · Claude · agents › tab-0000")
         self.assertEqual(items[-1]["id"], "2000")
+        self.assertEqual(items[-1]["title"], "… working · Claude · agents › tab-1996")
+        # Selecting "1" focuses the kept blocked pane.
+        self.assertIn(
+            {"method": "session.focus_block", "args": {"session_id": "s1", "block_id": "b-need"}},
+            out["api_calls"],
+        )
 
     def test_script_mode_returns_nothing(self):
         out = self.run_lua({"mode": "script_return"})
@@ -819,7 +1235,10 @@ class RexConfigCheckTest(unittest.TestCase):
     def setUpClass(cls):
         cls.rex_bin = find_rex()
         if not cls.rex_bin:
-            raise unittest.SkipTest("rex binary not installed on this machine")
+            msg = "rex binary not installed on this machine"
+            if ci_or_required():
+                raise AssertionError(f"{msg} (CI=true / MUSTER_REQUIRE_LUA=1 forbids skipping)")
+            raise unittest.SkipTest(msg)
 
     def test_rex_config_check_loads_agents_lua_standalone_and_with_muster_lua(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -856,7 +1275,55 @@ class RexConfigCheckTest(unittest.TestCase):
                         0,
                         f"rex config check failed:\nstdout: {p.stdout}\nstderr: {p.stderr}",
                     )
-                    self.assertIn("rex-agent", p.stdout)
+                    self.assertIn("rex-agent (agents.lua:", p.stdout)
+                    self.assertNotIn("already defined", p.stdout)
+                    self.assertNotIn("warning ", p.stdout)
+
+    def test_rex_embedded_lua_runs_picker_harness(self):
+        # Exercise the exact `rex config check` runner path used on CI Linux runners.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "rex-agent-home")
+            run_dir = os.path.join(home, "runs", "m-picker-title")
+            os.makedirs(run_dir)
+            with open(os.path.join(run_dir, "meta.json"), "w") as f:
+                json.dump({"name": "m-picker-title", "block": "b1"}, f)
+            with open(os.path.join(run_dir, "muster.json"), "w") as f:
+                json.dump({"task": "muster-28", "token": "secret"}, f)
+            with open(os.path.join(run_dir, "task.md"), "w") as f:
+                f.write("# muster-28: Embedded Rex Lua check\n")
+
+            harness = os.path.join(tmp, "harness.lua")
+            with open(harness, "w") as f:
+                f.write(LUA_HARNESS)
+            spath = os.path.join(tmp, "scenario.json")
+            with open(spath, "w") as f:
+                json.dump(
+                    {
+                        "mode": "picker_items",
+                        "rex_agent_home": home,
+                        "muster_bin": "/fake/bin/muster",
+                        "panes": [
+                            {
+                                "session_id": "s1",
+                                "session": "agents",
+                                "window_id": "w1",
+                                "window": "m-picker-title",
+                                "block_id": "b1",
+                                "app": "Antigravity",
+                                "state": "working",
+                                "msg": "",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            out = execute_harness(("rex", self.rex_bin), tmp, harness, spath)
+            self.assertEqual(
+                out["result"][0]["subtitle"],
+                "muster-28 · Embedded Rex Lua check",
+            )
+            self.assertEqual(out["result"][0]["detail"], "muster-28")
+            self.assertEqual(out["exec_calls"], [])
 
 
 if __name__ == "__main__":
