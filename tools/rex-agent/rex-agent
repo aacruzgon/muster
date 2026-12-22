@@ -4024,7 +4024,9 @@ def agy_denied_writes(d, cwd, hooks_dir):
     its hooks folder (rex-agent's hooks.json; the folder's outbox.jsonl stays writable for
     `rex-agent tell`) and of its worktree. agy's own file tools write outside the workspace
     without asking where the user turned on Non-Workspace Access, and with --sandbox (seen with
-    agy 1.5.30); its terminal sandbox writes the workspace's .agents/ folders."""
+    agy 1.5.30), and by agy's changelog (1.5.16) auto mode adds new content and edits files in a
+    repository there without asking even with it off; its terminal sandbox writes the
+    workspace's .agents/ folders."""
     out = [d]
     for root in (hooks_dir, cwd):
         if root:

@@ -265,7 +265,14 @@ other and the orchestrator.
     and share folder, never its run dir, and denies `write_file` on its run dir (`meta.json`'s
     launch, `first-launch.json`, `status.json`, `inbox.jsonl`, `muster.json`), on its hooks
     folder's `.agents/` and `.agent/` (its `outbox.jsonl` stays writable) and on its worktree's
-    `.agents/` and `.agent/`. A file-tool write anywhere else outside the workspace asks first.
+    `.agents/` and `.agent/`. Turning Non-Workspace Access off doesn't make every other write
+    outside the workspace ask. By agy's changelog (1.5.14 and 1.5.16; the Mac has 1.6.1, and
+    this wasn't measured), auto mode reads files outside the workspace without asking, and
+    writes there without asking when the change only adds content (a new file, an append) or the
+    file is in a version-controlled repository, such as your other checkouts and worktrees.
+    Overwriting a file outside a repository, hidden paths, `.git` and hook files, and system and
+    startup folders still ask, and deny rules still apply. So trusting only the worker's folders
+    doesn't confine its file tools.
     `spawn` and `resume` rebuild the hooks folder's `.agents/` and `.agent/` from scratch. On Linux
     the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
     worker whose worktree's `.agents/` or `.agent/` changed since the spawn
@@ -315,7 +322,8 @@ other and the orchestrator.
     touch <outside>` but ran `cp /etc/hosts <outside>` three times out of three, with no allow
     rule at all. `--mode accept-edits` refuses (headless) or prompts for every such command
     without a rule, `gh` and `git push` among them (the sandbox has no network); workers stay in
-    `--mode auto` by the user's decision.
+    `--mode auto` by the user's decision. The Mac now has agy 1.6.1, on which this review wasn't
+    measured again.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.
