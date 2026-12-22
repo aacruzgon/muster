@@ -3886,6 +3886,19 @@ AGY_COMMAND_RUNNERS = frozenset((
     "xcrun", "sandbox-exec"))
 # The same, spelled as a program and its subcommand: `npm exec` is npx, `uv tool run` is uvx.
 AGY_RUNNER_SUBCOMMANDS = (("npm", "exec"), ("npm", "x"), ("uv", "tool", "run"))
+# Programs that write, move or delete files. A worker inherits no command rule of the user's for
+# one, whatever its shape (the user's decision, 2026-12-22): the names a subcommand form allows
+# as arguments are files, and more may follow them, so `command(cp a.txt b.txt)` allows
+# `cp a.txt b.txt <any folder>`. Matched by any of a program's agy_prog_names (`Rm`, `grm`).
+AGY_FILE_WRITERS = frozenset((
+    "cp", "mv", "rm", "rmdir", "unlink", "shred", "touch", "tee", "ln", "link", "install",
+    "rsync", "scp", "ditto", "dd", "mkdir", "mkfifo", "mknod", "chmod", "chown", "chgrp",
+    "chflags", "truncate", "patch",
+    # In-place editors (perl and ruby are runners above), and editors.
+    "sed", "ed", "ex", "awk", "mawk", "nawk", "vi", "vim", "nvim", "emacs",
+    # Archivers and compressors write what they're given, or replace it.
+    "tar", "bsdtar", "cpio", "zip", "unzip", "gzip", "gunzip", "bzip2", "bunzip2", "xz",
+    "unxz", "zstd", "compress", "uncompress"))
 # agy's rule is `kind(target)`, with nothing around it. The kinds a worker keeps from the user
 # beside `command`; `unsandboxed(...)` isn't one, as it names what runs outside the sandbox.
 _AGY_RULE = re.compile(r"([a-z_]+)\((.*)\)\Z")
@@ -3913,7 +3926,8 @@ def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
     `command(gh pr checks)`: a program and one or more words after it, each of letters, digits,
     `.`, `_` or `-` (not an option, a path, a quote or a `*`), of a program that doesn't run
     another (AGY_COMMAND_RUNNERS, under any of its agy_prog_names, and
-    AGY_RUNNER_SUBCOMMANDS). Dropped: a bare program (`command(cp)` allows `cp` with any
+    AGY_RUNNER_SUBCOMMANDS), and never of one that writes, moves or deletes files
+    (AGY_FILE_WRITERS). Dropped: a bare program (`command(cp)` allows `cp` with any
     arguments), a command with an option or a path, approved for one concrete call
     (`command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but the
     worker's own `commands` (`command(muster)` allows `muster run -- <anything>`)."""
@@ -3929,7 +3943,7 @@ def agy_user_rule_kept(rule, commands=AGY_ALLOWED_COMMANDS):
         return " ".join(words) in commands
     if len(words) < 2 or not all(_AGY_SUBCOMMAND_WORD.match(w) for w in words):
         return False
-    if names & AGY_COMMAND_RUNNERS:
+    if names & (AGY_COMMAND_RUNNERS | AGY_FILE_WRITERS):
         return False
     # A rule that stops short of the subcommand (`command(uv tool)`) lets it out too.
     return not any(sub[0] in names and all(w == x for w, x in zip(words[1:], sub[1:]))

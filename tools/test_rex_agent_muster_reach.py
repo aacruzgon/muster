@@ -538,6 +538,21 @@ class UsersBroadRulesTest(Base):
         self.assertEqual([r for r in allow if r in odd], [])
         self.assertEqual(allow[:len(kept)], kept)
 
+    def test_no_rule_for_a_program_that_changes_files_is_kept(self):
+        # The user's decision (2026-12-22), whatever the rule's shape: in subcommand form the
+        # words are file names, and agy lets more of them follow.
+        forms = ["command(%s a.txt b.txt)" % p for p in (
+            "cp", "mv", "rm", "rmdir", "touch", "tee", "ln", "install", "rsync", "dd", "mkdir",
+            "chmod", "chown", "truncate", "sed", "awk", "ed", "tar", "gzip", "scp", "ditto")]
+        forms += ["command(touch x)", "command(rm build)", "command(Cp a.txt b.txt)",
+                  "command(RM x)", "command(gcp a b)", "command(grm x)", "command(gsed p x)",
+                  "command(gawk x y)", "command(Gtouch x)", "command(vim9 notes)"]
+        for rule in forms:
+            self.assertFalse(self.ra.agy_user_rule_kept(rule), rule)
+        allow = self.allow(forms + self.KEPT)["allow"]
+        self.assertEqual([r for r in allow if r in forms], [])
+        self.assertEqual(allow[:len(self.KEPT)], self.KEPT)
+
     def test_the_users_own_file_is_left_alone(self):
         self.allow(self.USERS)
         with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json")) as f:

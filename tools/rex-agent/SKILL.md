@@ -287,14 +287,21 @@ other and the orchestrator.
     doesn't run another (`sh`, `bash`, `env`, `xargs`, `ssh`, `sudo`, `find`, `python3`, ...:
     `AGY_COMMAND_RUNNERS`, and `npm exec`, `npm x`, `uv tool run`). The program's name is read
     without capitals (the Mac's disk ignores case), a version or build suffix (`python3.13`,
-    `python3.14t`, `python3-intel64`) or Homebrew's `g` (`gtimeout`). It drops a bare program (`command(cp)` allowed `cp /etc/hosts
-    <outside>`), a rule with an option, a path, a quote or a `*` (approved for one call:
-    `command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but its own
-    `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
-    <outside>`). Of your other rules it keeps `read_file`, `write_file`, `read_url`, `execute_url` and `mcp`,
-    and all your deny rules; a rule that doesn't parse as `kind(target)` of one of these kinds
-    (`Command(x)`, `command (x)`, `unsandboxed(x)`) is dropped.
-    Needed a dropped rule in a worker? Add its subcommand form to your settings.
+    `python3.14t`, `python3-intel64`) or Homebrew's `g` (`gtimeout`). By the user's decision it
+    also keeps **no rule for a program that writes, moves or deletes files**, whatever the rule's
+    shape (`command(cp a.txt b.txt)` allows `cp a.txt b.txt <any folder>`): `cp`, `mv`, `rm`,
+    `rmdir`, `touch`, `tee`, `ln`, `install`, `rsync`, `dd`, `mkdir`, `chmod`, `chown`,
+    `truncate`, the in-place editors (`sed`, `awk`, `ed`; `perl` and `ruby` are runners), editors
+    and archivers (`AGY_FILE_WRITERS` holds the whole list). Programs whose work is something
+    else but that can write, such as `git`, `cargo` and `gh`, are kept in subcommand form. It
+    drops a bare program (`command(cp)` allowed `cp /etc/hosts <outside>`), a rule with an
+    option, a path, a quote or a `*` (approved for one call: `command(rm -rf /tmp/x)` allows
+    `rm -rf /tmp/x ~`), and every `muster` rule but its own `command(muster <subcommand>)` list
+    (`command(muster)` allowed `muster run -- touch <outside>`). Of your other rules it keeps
+    `read_file`, `write_file`, `read_url`, `execute_url` and `mcp`, and all your deny rules; a
+    rule that doesn't parse as `kind(target)` of one of these kinds (`Command(x)`, `command (x)`,
+    `unsandboxed(x)`) is dropped. Needed a dropped command in a worker? Add its subcommand form
+    to your settings (which gets nothing for a runner, a file writer or `muster`).
     The same file is written at spawn, `resume` and `revive`, whatever `agy_models` says, and
     no `--agy-arg` gets around it: a `--settings` is refused (agy reads the last one, so it
     would put your own file, broad rules and all, in the worker's place), and so is an
