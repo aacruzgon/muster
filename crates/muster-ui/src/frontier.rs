@@ -27,6 +27,11 @@ use crate::snapshot::{Answer, Snapshot};
 /// `truncated`; a depth that cut one would not be told.
 pub const DEPTH: u32 = 512;
 
+/// How far a closed epic's graph is walked: it is read only for its own tasks, its subtasks
+/// and theirs, and the whole walk would follow `blocks` through every phase before and
+/// after it. One whose subtasks go this deep isn't counted.
+pub const EPIC_DEPTH: u32 = 4;
+
 /// The most graphs read: one request each, the first time, so a big ready queue doesn't
 /// stall the view. The rest are counted.
 pub const GRAPH_ROOTS: usize = 100;
@@ -65,12 +70,13 @@ pub struct GraphRead {
 pub struct RootRead {
     /// The task.
     pub root: TaskId,
-    /// Each of its tasks' revisions: a link added or removed moves both ends', so the
-    /// graph stands while these do.
+    /// Each of its tasks' revisions, a closed epic's own alone: a link added or removed
+    /// moves both ends', so the graph stands while these do.
     pub revs: BTreeMap<TaskId, Revision>,
-    /// Its `blocks` and `parent_of` edges.
+    /// Its `blocks` and `parent_of` edges; of a closed epic, those of its own tasks.
     pub links: Vec<LinkView>,
-    /// The server left edges out to keep the answer small.
+    /// The server left edges out to keep the answer small, or a closed epic's subtasks go
+    /// past [`EPIC_DEPTH`].
     #[serde(default)]
     pub truncated: bool,
 }
@@ -127,14 +133,14 @@ pub fn roots<'a>(tasks: &'a [TaskView], ready: &[TaskId], now: Timestamp) -> Vec
     out.into_iter().map(|(_, t)| t).collect()
 }
 
-/// Reads the graph of each of [`roots`] with `get`, keeping those of `previous` whose
-/// tasks haven't changed. A read that fails keeps what was read, in this pass and before,
-/// with why, and asks for no more.
+/// Reads the graph of each of [`roots`] with `get`, which is given the depth to ask for,
+/// keeping those of `previous` whose tasks haven't changed. A read that fails keeps what
+/// was read, in this pass and before, with why, and asks for no more.
 ///
 /// # Errors
 /// The first read that fails, when it leaves nothing at all.
 pub fn read_with(
-    mut get: impl FnMut(&TaskId) -> Result<Graph, ClientError>,
+    mut get: impl FnMut(&TaskId, u32) -> Result<Graph, ClientError>,
     tasks: &[TaskView],
     ready: &[TaskId],
     now: Timestamp,
@@ -144,36 +150,28 @@ pub fn read_with(
     let held: BTreeMap<&TaskId, &RootRead> = previous
         .map(|p| p.roots.iter().map(|r| (&r.root, r)).collect())
         .unwrap_or_default();
-    let wanted = roots(tasks, ready, now);
-    let mut not_read = 0;
-    let mut out = Vec::with_capacity(wanted.len().min(GRAPH_ROOTS));
+    let mut out = Vec::new();
     let mut failed = None;
-    for (i, task) in wanted.into_iter().enumerate() {
-        // A closed epic's graph only counts its band, which says so itself without it.
-        let missed = usize::from(!is_closed(task));
-        if i >= GRAPH_ROOTS {
-            not_read += missed;
-            continue;
-        }
+    for task in roots(tasks, ready, now).into_iter().take(GRAPH_ROOTS) {
+        // Of the closed tasks only epics are read.
+        let closed = is_closed(task);
         let kept = held.get(&task.id).copied();
-        if let Some(kept) = kept.filter(|k| unchanged(k, &revs)) {
+        if let Some(kept) = kept.filter(|k| unchanged(k, &revs, closed)) {
             out.push(kept.clone());
             continue;
         }
         if failed.is_none() {
-            match get(&task.id) {
+            match get(&task.id, if closed { EPIC_DEPTH } else { DEPTH }) {
                 Ok(graph) => {
-                    out.push(root_read(graph, &revs));
+                    out.push(root_read(graph, &revs, closed));
                     continue;
                 }
                 Err(e) => failed = Some(e),
             }
         }
-        match kept {
-            Some(kept) => out.push(kept.clone()),
-            None => not_read += missed,
-        }
+        out.extend(kept.cloned());
     }
+    let not_read = unread(tasks, ready, now, &out);
     let (at, failure) = match failed {
         Some(e) if out.is_empty() => return Err(e),
         Some(e) => (previous.map_or(now, |p| p.at), Some(why(&e))),
@@ -203,10 +201,10 @@ pub fn read(
     previous: Option<&GraphRead>,
 ) -> Answer<GraphRead> {
     Answer::of(read_with(
-        |id| {
+        |id, depth| {
             client.read(
                 &format!("/tasks/{id}/graph"),
-                &[("depth", &DEPTH.to_string())],
+                &[("depth", &depth.to_string())],
             )
         },
         &snapshot.tasks,
@@ -228,29 +226,74 @@ pub fn or_kept(read: Answer<GraphRead>, kept: Option<&GraphRead>) -> Answer<Grap
     }
 }
 
-fn root_read(graph: Graph, revs: &BTreeMap<&TaskId, Revision>) -> RootRead {
-    let named = graph
-        .links
-        .iter()
-        .flat_map(|l| [&l.from, &l.to])
-        .chain([&graph.root]);
-    let revs = named
+/// `graph` as it is kept; of a `closed` epic's, only what its own tasks' revisions vouch
+/// for, so that work elsewhere doesn't have it read again.
+fn root_read(graph: Graph, revs: &BTreeMap<&TaskId, Revision>, closed: bool) -> RootRead {
+    let Graph {
+        root,
+        mut links,
+        mut truncated,
+        ..
+    } = graph;
+    if closed {
+        let own = own_tasks(&root, &links);
+        truncated |= own.values().any(|depth| *depth >= EPIC_DEPTH);
+        links = links
+            .iter()
+            .filter(|l| own.contains_key(&l.from) || own.contains_key(&l.to))
+            .cloned()
+            .collect();
+    }
+    let revs = vouching(&root, &links, closed)
+        .into_iter()
         .filter_map(|id| revs.get(id).map(|rev| (id.clone(), *rev)))
         .collect();
     RootRead {
-        root: graph.root,
+        root,
         revs,
-        links: graph.links,
-        truncated: graph.truncated,
+        links,
+        truncated,
     }
 }
 
-/// Whether every task `read` names is still at the revision it was read at.
-fn unchanged(read: &RootRead, revs: &BTreeMap<&TaskId, Revision>) -> bool {
-    read.links
+/// `root` and its subtasks and theirs along `links`, each with how far under it it is.
+fn own_tasks<'a>(root: &'a TaskId, links: &'a [LinkView]) -> BTreeMap<&'a TaskId, u32> {
+    let mut children: BTreeMap<&TaskId, Vec<&TaskId>> = BTreeMap::new();
+    for link in links {
+        if link.kind.known() == Some(&LinkKind::ParentOf) {
+            children.entry(&link.from).or_default().push(&link.to);
+        }
+    }
+    let mut out = BTreeMap::from([(root, 0)]);
+    let mut queue = VecDeque::from([(root, 0)]);
+    while let Some((at, depth)) = queue.pop_front() {
+        for child in children.get(at).into_iter().flatten() {
+            if !out.contains_key(child) {
+                out.insert(child, depth + 1);
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The tasks whose revisions say that a graph's `links` still stand: all it names, or a
+/// `closed` epic's own, which every link kept of it touches.
+fn vouching<'a>(root: &'a TaskId, links: &'a [LinkView], closed: bool) -> BTreeSet<&'a TaskId> {
+    if closed {
+        return own_tasks(root, links).into_keys().collect();
+    }
+    links
         .iter()
         .flat_map(|l| [&l.from, &l.to])
-        .chain([&read.root])
+        .chain([root])
+        .collect()
+}
+
+/// Whether every task that vouches for `read` is still at the revision it was read at.
+fn unchanged(read: &RootRead, revs: &BTreeMap<&TaskId, Revision>, closed: bool) -> bool {
+    vouching(&read.root, &read.links, closed)
+        .into_iter()
         .all(|id| read.revs.get(id).is_some_and(|at| revs.get(id) == Some(at)))
 }
 
@@ -404,7 +447,8 @@ pub struct Frontier<'a> {
     /// Every task but the epics: its display status, and whether it is drawn, for the
     /// minimap.
     pub all: Vec<(&'a TaskId, Display, bool)>,
-    /// A graph was cut short, so a count of what a task holds up may be low.
+    /// An open task's graph was cut short, so a count of what a task holds up may be low. A
+    /// closed epic's holds nothing up: its own band says that it isn't counted.
     pub truncated: bool,
     /// Whether the graphs were read: without them there is no edge, epic or count here.
     pub known: bool,
@@ -795,9 +839,9 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         total: all.len(),
         closed_folded,
         all,
-        truncated: roots_read().any(|r| r.truncated),
+        truncated: roots_read().any(|r| r.truncated && open.contains(&r.root)),
         known: read.is_some(),
-        unread: read.map_or(0, |r| unread(snapshot, r)),
+        unread: read.map_or(0, |r| unread_now(snapshot, r)),
         epics_known: tasks
             .iter()
             .filter(|(_, t)| is_epic(t))
@@ -806,19 +850,24 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     }
 }
 
-/// How many open tasks of [`roots`] have no graph in `read`: as the reader counted them, or
-/// by the tasks now when it read those (a snapshot file may hold fewer than it needs). A
-/// poll newer than the read has already asked for the next.
-fn unread(snapshot: &Snapshot, read: &GraphRead) -> usize {
-    if snapshot.answered_at.is_some_and(|polled| polled > read.at) {
-        return read.not_read;
-    }
-    let held: BTreeSet<&TaskId> = read.roots.iter().map(|r| &r.root).collect();
-    roots(&snapshot.tasks, &snapshot.ready, snapshot.taken_at)
+/// How many open tasks of [`roots`] have no graph in `read`.
+fn unread(tasks: &[TaskView], ready: &[TaskId], now: Timestamp, read: &[RootRead]) -> usize {
+    let held: BTreeSet<&TaskId> = read.iter().map(|r| &r.root).collect();
+    roots(tasks, ready, now)
         .into_iter()
         .filter(|t| !is_closed(t) && !held.contains(&t.id))
         .count()
-        .max(read.not_read)
+}
+
+/// [`unread`] as the reader counted it, or by the tasks now when it read those (a snapshot
+/// file may hold fewer than it needs). A poll newer than the read has already asked for
+/// the next.
+fn unread_now(snapshot: &Snapshot, read: &GraphRead) -> usize {
+    if snapshot.answered_at.is_some_and(|polled| polled > read.at) {
+        return read.not_read;
+    }
+    let (tasks, ready) = (&snapshot.tasks, &snapshot.ready);
+    unread(tasks, ready, snapshot.taken_at, &read.roots).max(read.not_read)
 }
 
 #[cfg(test)]
@@ -881,7 +930,7 @@ mod tests {
         let now: Timestamp = NOW.parse().expect("a time");
         let mut asked = Vec::new();
         let read = read_with(
-            |root| {
+            |root, _| {
                 asked.push(root.clone());
                 Ok(graph(&root.to_string(), LINKS))
             },
@@ -954,13 +1003,13 @@ mod tests {
         let busy = || ClientError::Server(Problem::new(ExitCode::Busy, "busy").expect("a problem"));
         let mut asked = 0;
         // Nothing held: the busy answer is the error.
-        assert!(read_with(|_| Err(busy()), &all, &[id("mus-1")], now, None).is_err());
+        assert!(read_with(|_, _| Err(busy()), &all, &[id("mus-1")], now, None).is_err());
         // The epic's graph held, the ready task's not: one asked, the other counted.
         let mut half = first.clone();
         half.roots.truncate(1);
         half.roots[0].revs.clear();
         let kept = read_with(
-            |_| {
+            |_, _| {
                 asked += 1;
                 Err(busy())
             },

@@ -2,14 +2,14 @@
 //! is drawn and what was read, and what wasn't is said. The worlds are small, and their
 //! graphs are read by the UI's own reader from a walk like the server's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::tz::TimeZone;
 use muster::client::ClientError;
 use muster_api::{Graph, Problem, TaskView};
 use muster_core::{ExitCode, TaskId};
 use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
-use muster_ui::frontier::{self, DEPTH, GRAPH_ROOTS, GraphRead};
+use muster_ui::frontier::{self, GRAPH_ROOTS, GraphRead};
 use muster_ui::graphic::{CellSize, Graphic};
 use muster_ui::model::Model;
 use muster_ui::screens::Screen;
@@ -95,40 +95,46 @@ impl World {
         self
     }
 
-    /// `GET /v1/tasks/{root}/graph?depth=`: up from the root and down from it, [`DEPTH`]
-    /// hops each.
-    fn graph(&self, root: &TaskId) -> Graph {
+    /// `GET /v1/tasks/{root}/graph?depth=`: up from the root and down from it, `depth` hops
+    /// each, a hop of both at a time, until one more link would pass 512 tasks.
+    fn graph(&self, root: &TaskId, depth: u32) -> Graph {
         let root = root.to_string();
+        let mut ends: BTreeMap<(bool, &str), Vec<_>> = BTreeMap::new();
+        for link in &self.links {
+            ends.entry((true, &link.2)).or_default().push(link);
+            ends.entry((false, &link.1)).or_default().push(link);
+        }
         let mut found = BTreeSet::new();
-        for up in [true, false] {
-            let mut seen = BTreeSet::from([root.as_str()]);
-            let mut ring = vec![root.as_str()];
-            for _ in 0..DEPTH {
-                let mut next = Vec::new();
-                for link in &self.links {
-                    let (here, there) = if up {
-                        (link.2.as_str(), link.1.as_str())
-                    } else {
-                        (link.1.as_str(), link.2.as_str())
-                    };
-                    if ring.contains(&here) {
-                        found.insert(link);
-                        if seen.insert(there) {
-                            next.push(there);
-                        }
+        let mut tasks = BTreeSet::from([root.as_str()]);
+        let mut seen = BTreeSet::from([(true, root.as_str()), (false, root.as_str())]);
+        let mut ring: Vec<(bool, &str)> = seen.iter().copied().collect();
+        let mut truncated = false;
+        'walk: for _ in 0..depth {
+            let mut next = Vec::new();
+            for (up, here) in ring {
+                for link in ends.get(&(up, here)).into_iter().flatten() {
+                    let there = if up { &link.1 } else { &link.2 };
+                    if tasks.len() == 512 && !tasks.contains(there.as_str()) {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    tasks.insert(there);
+                    found.insert(*link);
+                    if seen.insert((up, there)) {
+                        next.push((up, there.as_str()));
                     }
                 }
-                if next.is_empty() {
-                    break;
-                }
-                ring = next;
             }
+            ring = next;
         }
         let links: Vec<_> = found
             .into_iter()
             .map(|(kind, from, to)| json!({ "kind": kind, "from": from, "to": to }))
             .collect();
-        serde_json::from_value(json!({ "root": root, "tasks": [], "links": links })).unwrap()
+        serde_json::from_value(
+            json!({ "root": root, "tasks": [], "links": links, "truncated": truncated }),
+        )
+        .unwrap()
     }
 
     fn tasks(&self) -> Vec<TaskView> {
@@ -147,9 +153,9 @@ impl World {
         s.tasks = self.tasks();
         s.ready = self.ready_ids();
         let read = frontier::read_with(
-            |id| {
+            |id, depth| {
                 asked.push(id.clone());
-                Ok(self.graph(id))
+                Ok(self.graph(id, depth))
             },
             &s.tasks,
             &s.ready,
@@ -479,7 +485,6 @@ fn unblocks_counts_open_tasks_alone() {
 fn every_problem_with_the_links_is_said_at_once() {
     let mut s = pairs(3).snapshot();
     let read = answered(&mut s);
-    read.not_read = 2;
     read.roots.truncate(1);
     read.failure = Some("connection refused".to_owned());
     for cols in [80, 120, 171] {
@@ -496,13 +501,13 @@ fn a_failure_part_way_keeps_the_graphs_already_read() {
     let now = NOW.parse().unwrap();
     let mut left = 2;
     let half = frontier::read_with(
-        |id| {
+        |id, depth| {
             if left == 0 {
                 let gone = Problem::new(ExitCode::Internal, "store gone").unwrap();
                 return Err(ClientError::Server(gone));
             }
             left -= 1;
-            Ok(w.graph(id))
+            Ok(w.graph(id, depth))
         },
         &tasks,
         &ready,
@@ -514,9 +519,9 @@ fn a_failure_part_way_keeps_the_graphs_already_read() {
     assert_eq!(half.failure.as_deref(), Some("store gone"));
     let mut asked = Vec::new();
     let whole = frontier::read_with(
-        |id| {
+        |id, depth| {
             asked.push(id.to_string());
-            Ok(w.graph(id))
+            Ok(w.graph(id, depth))
         },
         &tasks,
         &ready,
@@ -624,4 +629,128 @@ fn nothing_is_lost_between_shown_and_folded() {
             }
         }
     }
+}
+
+/// `n` closed epics of ten closed tasks from `mus-1000`, each task blocking the same one of
+/// the next epic, as finished phases do.
+fn phases(w: &mut World, n: usize) {
+    for epic in 0..n {
+        let first = 1000 + epic * 20;
+        w.closed(first, "epic", OLD);
+        for task in first + 1..=first + 10 {
+            w.closed(task, "task", OLD).parent(first, task);
+            if epic > 0 {
+                w.blocks(task - 20, task);
+            }
+        }
+    }
+}
+
+#[test]
+fn closed_phases_leave_the_open_works_figures_whole() {
+    let mut w = World::default();
+    w.ready(1).open(2).open(3).chain(1, 3);
+    phases(&mut w, 60);
+    // The last phase has work open again, so its band shows, with its count.
+    let s = w.claimed(4).parent(1000 + 59 * 20, 4).snapshot();
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        hasnt(&page, "cut short");
+        hasnt(&page, "a longer one may be unread");
+        has(&page, "unblocks 2");
+        hasnt(&page, "unblocks 2+");
+        has(&page, "no epic");
+        hasnt(&page, "no epic read");
+        has(&page, "10/11 closed");
+    }
+}
+
+#[test]
+fn an_epic_whose_graph_was_cut_says_it_is_not_counted() {
+    for closed in [true, false] {
+        let mut w = World::default();
+        w.ready(1).open(2).open(3).chain(1, 3);
+        if closed {
+            w.closed(1000, "epic", OLD);
+        } else {
+            w.task(1000, &json!({ "kind": "epic" }));
+        }
+        w.claimed(1001).parent(1000, 1001);
+        for n in 1002..=1600 {
+            w.closed(n, "task", OLD).parent(1000, n);
+        }
+        let s = w.snapshot();
+        for cols in WIDTHS {
+            let page = page(&s, cols, &Options::default());
+            has(&page, "not counted");
+            hasnt(&page, "/511 closed");
+            hasnt(&page, "/600 closed");
+            // Nothing open hangs on a closed epic's graph; on an open one's, a chain may.
+            assert_eq!(page.contains("cut short"), !closed, "{page}");
+            assert_eq!(page.contains("unblocks 2+"), !closed, "{page}");
+        }
+    }
+}
+
+#[test]
+fn a_closed_epics_subtasks_count_as_deep_as_they_are_read() {
+    // mus-50 over mus-1 over mus-2, and so on.
+    for (deep, said) in [(3, "2/3 closed"), (4, "not counted")] {
+        let mut w = World::default();
+        w.closed(50, "epic", OLD).parent(50, 1);
+        for n in 1..deep {
+            w.closed(n, "task", OLD).parent(n, n + 1);
+        }
+        let s = w.claimed(deep).snapshot();
+        has(&page(&s, 171, &Options::default()), said);
+    }
+}
+
+#[test]
+fn a_closed_epic_is_read_again_only_when_its_own_tasks_change() {
+    let mut w = World::default();
+    phases(&mut w, 12);
+    // The open phase, five of its ten tasks claimed.
+    let last = 1000 + 12 * 20;
+    w.task(last, &json!({ "kind": "epic" }));
+    for n in last + 1..=last + 10 {
+        if n <= last + 5 {
+            w.claimed(n);
+        } else {
+            w.ready(n);
+        }
+        w.parent(last, n).blocks(n - 20, n);
+    }
+    let (mut s, _) = w.read();
+    let first = answered(&mut s).clone();
+    let again = |moved: usize| {
+        let mut tasks = w.tasks.clone();
+        let id = format!("mus-{moved}");
+        let task = tasks.iter_mut().find(|t| t["id"] == id.as_str()).unwrap();
+        task["rev"] = json!(4);
+        let tasks: Vec<TaskView> = serde_json::from_value(tasks.into()).unwrap();
+        let mut asked = Vec::new();
+        frontier::read_with(
+            |id, depth| {
+                asked.push(id.to_string());
+                Ok(w.graph(id, depth))
+            },
+            &tasks,
+            &w.ready_ids(),
+            NOW.parse().unwrap(),
+            Some(&first),
+        )
+        .unwrap();
+        asked
+    };
+    // A lease renewed: the claim's own graph and its epic's.
+    let claim = last + 1;
+    assert_eq!(
+        again(claim),
+        [format!("mus-{claim}"), format!("mus-{last}")]
+    );
+    // A closed task of the first phase: that epic's, and what follows from the task.
+    let asked = again(1001);
+    assert!(asked.contains(&"mus-1000".to_owned()), "{asked:?}");
+    assert!(!asked.contains(&"mus-1020".to_owned()), "{asked:?}");
 }
