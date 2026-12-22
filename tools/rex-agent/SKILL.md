@@ -299,17 +299,23 @@ other and the orchestrator.
     allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
     all your deny rules and all your `ask` rules (an `ask` rule only makes a worker stop and ask,
     so not copying it would lose that restriction; your decision, 2026-12-22), and no other key of
-    `permissions`: an allowlist of one kind, so a kind agy adds later is dropped too. It inherits **no `command(...)`
-    rule**, whatever its shape: a matched
-    command runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches
-    any command whose first words are X, with any arguments after them (`command(cp)` allowed
+    `permissions`: an allowlist of one kind, so a kind agy adds later is dropped too. It inherits
+    **no `command(...)` rule**, whatever its shape: a matched command runs outside the worker's
+    sandbox without a prompt, and agy's `command(X)` matches any command whose first words are X,
+    with any arguments after them (`command(cp)` allowed
     `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
     only command rules a worker has are its own `command(muster <subcommand>)` list. It inherits
     **no `write_file(...)` rule** either: one also opens the terminal sandbox (a sandboxed `rm`
     in that folder worked with the rule and failed without it, agy 1.6.1). The only
     `write_file` allow rules it gets are the ones above, for its git files and share folder. A
     rule that doesn't parse as `kind(target)` of `read_file` (`Read_file(x)`, `read_file (x)`) is
-    dropped, and so is a rule of any other kind. It inherits **none of `read_url`, `execute_url`
+    dropped, and so is a rule of any other kind. A `read_file` rule is dropped too when its target
+    holds a parenthesis or a newline, or when anything follows its closing parenthesis. That covers
+    a path with parentheses, agy's `regex:` targets with groups (`read_file(regex:x(a|b))`), and a
+    string of two rules (`read_file(/a) command(cp)`; how agy reads that string is not measured).
+    Telling those from two rules would need a parser that guesses how agy reads a target. A
+    headless worker is then refused that path at the prompt, and an interactive one waits there.
+    It inherits **none of `read_url`, `execute_url`
     or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
     `read_url` domain joins the sandbox's network allowlist, so a sandboxed `curl` could send data
     there; `execute_url` lets the browser subagent open pages on the domain, and the docs don't say
