@@ -272,8 +272,15 @@ other and the orchestrator.
     new files and edits files in other git repositories without asking**, one with uncommitted
     changes too, so your other checkouts and other workers' worktrees are reachable. In a folder
     outside any repository it also created a new file and appended to one without asking, but
-    refused to edit or overwrite a file there. It refused a new file, an append and an edit under
-    a hidden folder, in a repository or not, and an edit of another repository's `.git/config`.
+    refused to edit or overwrite a file there. Measured under a hidden folder,
+    `/Volumes/P7/worktrees/.agent-share/`: it refused a new file and an edit, in another repository
+    or in a plain folder, and an append in a plain folder. An append in a repository, an overwrite
+    and a `.git/config` edit weren't tried there. The same cases under
+    `/Volumes/P7/worktrees/audit-350b-probe/`, with no hidden folder in the path, were written: a
+    new file in either place, an append in a plain folder, and an edit in another repository, clean
+    or with uncommitted changes. In that run an edit or an overwrite in a plain folder, and an edit
+    of another repository's `.git/config`, were refused. Neither folder was in a git repository:
+    both sit directly in `/Volumes/P7/worktrees`, which git reports as none.
     Deny rules still apply. So trusting only the worker's folders doesn't confine its file tools.
     (`--mode accept-edits` refused a new file outside, and an edit in another repository.)
     `spawn` and `resume` rebuild the hooks folder's `.agents/` and `.agent/` from scratch. On Linux
