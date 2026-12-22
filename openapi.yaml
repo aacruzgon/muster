@@ -4190,9 +4190,7 @@ components:
           description: Inline body template.
         exclude:
           type: string
-          description: Who can't claim the spawned task
-          enum:
-          - authors
+          description: 'Who can''t claim the spawned task: authors; a set of names that grows in /v1'
         labels:
           type: array
           items:

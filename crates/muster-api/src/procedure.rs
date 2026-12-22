@@ -122,8 +122,8 @@ pub struct SpawnView {
     pub body: String,
     /// Optional claim exclusion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = schema::exclusion, required = false)]
-    pub exclude: Option<SpawnExclusion>,
+    #[schema(schema_with = schema::exclusion_view, required = false)]
+    pub exclude: Option<Growing<SpawnExclusion>>,
 }
 
 /// One gate in the procedure.

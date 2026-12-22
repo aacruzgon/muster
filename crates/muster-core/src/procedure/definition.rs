@@ -89,7 +89,11 @@ pub enum StepBy {
     Person,
 }
 
-/// Who can't claim the task a step spawns.
+/// Who can't claim the task a step spawns: a set that grows in `/v1`, whose values this build
+/// enforces. A definition that names another is refused, since its exclusion wouldn't be kept.
+///
+/// Not `#[non_exhaustive]`, on purpose: the store matches it exhaustively, so a new value
+/// doesn't compile until the store says whom it excludes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnExclusion {

@@ -1257,6 +1257,10 @@ fn a_value_a_newer_server_added_is_kept_by_name() {
         ),
         (json!({"target": "pager:me"}), reread::<PushView>),
         (
+            json!({"title": "Audit", "labels": [], "body": "b", "exclude": "reviewers"}),
+            reread::<SpawnView>,
+        ),
+        (
             json!({"task": task, "matched": ["title", "labels"]}),
             reread::<SearchHitView>,
         ),
@@ -1284,6 +1288,12 @@ fn a_value_a_newer_server_added_is_kept_by_name() {
     // A request still takes only the values this build knows.
     let note = json!({"kind": "plan", "body": "b"});
     assert!(serde_json::from_value::<NoteBody>(note).is_err());
+    let spawn = |exclude: &str| {
+        let spawn = json!({"title": "Audit", "body": "b", "exclude": exclude});
+        serde_json::from_value::<SpawnBody>(spawn)
+    };
+    assert!(spawn("authors").is_ok());
+    assert!(spawn("reviewers").is_err());
     // And a value that isn't a name at all is refused, grown set or not.
     let mut not_a_name = serde_json::to_value(TaskView::from(&held_task())).unwrap();
     not_a_name["status"] = json!(3);
@@ -1651,7 +1661,7 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
 /// The places in `/v1` responses of the growing sets, after checking that
 /// `docs/versioning.md` still lists exactly these sets, each as worded here.
 fn growing_places() -> BTreeSet<&'static str> {
-    let declared: [(&str, &[&str]); 13] = [
+    let declared: [(&str, &[&str]); 14] = [
         (
             "a task's status, kind and outcome",
             &[
@@ -1706,6 +1716,11 @@ fn growing_places() -> BTreeSet<&'static str> {
                 "StartView/properties/evidence/additionalProperties",
                 "RunView/properties/ended",
             ],
+        ),
+        // A string with no `enum` in an answer, as a push target is.
+        (
+            "who can't claim a spawned task (a procedure step's `exclude`)",
+            &[],
         ),
         (
             "and an export line's `record`",
@@ -1774,7 +1789,6 @@ fn closed_response_enums_are_pinned_and_growing_sets_match_versioning() {
             "MachineSampleView/properties/memory_level",
             &["normal", "warn", "critical"],
         ),
-        ("SpawnView/properties/exclude", &["authors"]),
         ("TaskShape", &["muster.task/1"]),
     ]
     .into();
@@ -1843,11 +1857,6 @@ fn closed_enums_with_hand_written_schemas_have_no_new_variants() {
             "RenewMode",
             serde_variants::<RenewMode>(one()),
             &["extended", "revived"],
-        ),
-        (
-            "SpawnExclusion",
-            serde_variants::<muster_core::SpawnExclusion>(one()),
-            &["authors"],
         ),
         (
             "RepoView",
