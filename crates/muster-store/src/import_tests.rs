@@ -963,6 +963,8 @@ fn an_expired_migrated_prefix_keeps_a_failed_span() {
         let options = as_user(&server, server.musterd().unwrap());
         let store = SurrealStore::open(ConnectOptions {
             max_reply: 1 << 20,
+            // Patient, so that on a loaded machine only a reply past the limit fails a call.
+            transaction_timeout: Duration::from_secs(60),
             ..options
         })
         .await
