@@ -1443,6 +1443,7 @@ fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<Graph
             if let Answer::Answered(read) = &read {
                 kept = Some(read.clone());
             }
+            let read = crate::frontier::or_kept(read, kept.as_ref());
             if tx.send(read).is_err() {
                 return;
             }

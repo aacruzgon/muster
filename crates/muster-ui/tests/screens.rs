@@ -2110,5 +2110,11 @@ fn the_graph_says_when_its_edges_are_not_there() {
         s.graph = graph;
         let page = text(&s, Screen::GraphText, 80, 200);
         assert!(page.contains(said), "no {said:?} in\n{page}");
+        // What wasn't read is never said to be absent.
+        assert!(
+            !page.contains("no epic") && !page.contains("no open chain"),
+            "{page}"
+        );
+        assert!(page.contains("mus · epic not read"), "{page}");
     }
 }

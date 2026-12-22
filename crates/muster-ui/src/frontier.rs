@@ -48,6 +48,10 @@ pub struct GraphRead {
     /// [`GRAPH_ROOTS`], or the server stayed busy.
     #[serde(default)]
     pub not_read: usize,
+    /// Why the last attempt failed, when it did: these are then the graphs read at
+    /// [`GraphRead::at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// One task's graph, and the revisions of its tasks when it was read.
@@ -150,6 +154,7 @@ pub fn read_with(
             at: now,
             roots: out,
             not_read,
+            failure: None,
         }),
     }
 }
@@ -168,6 +173,18 @@ pub fn read(
         snapshot.taken_at,
         previous,
     ))
+}
+
+/// What the view shows after `read`: a failed one leaves the graphs of `kept`, with why,
+/// rather than a graph with no edges, which would say there are none.
+pub fn or_kept(read: Answer<GraphRead>, kept: Option<&GraphRead>) -> Answer<GraphRead> {
+    match (read, kept) {
+        (Answer::Failed(why), Some(kept)) => Answer::Answered(GraphRead {
+            failure: Some(why),
+            ..kept.clone()
+        }),
+        (read, _) => read,
+    }
 }
 
 fn root_read(graph: Graph, revs: &BTreeMap<&TaskId, Revision>) -> RootRead {
@@ -324,6 +341,9 @@ pub struct Frontier<'a> {
     pub all: Vec<(&'a TaskId, Display, bool)>,
     /// A graph was cut short, so a count of what a task holds up may be low.
     pub truncated: bool,
+    /// Whether the graphs were read: without them, a task with no edge or no epic here
+    /// may well have one.
+    pub known: bool,
 }
 
 /// How many open tasks `id` blocks, directly or through other tasks.
@@ -621,6 +641,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         Some(Answer::Answered(read)) if read.roots.iter().any(|r| r.truncated)
     );
     let total = tasks.values().filter(|t| !is_epic(t)).count();
+    let known = matches!(snapshot.graph, Some(Answer::Answered(_)));
     Frontier {
         critical: longest_chain(&open, &edges),
         nodes,
@@ -632,6 +653,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         closed_folded,
         all,
         truncated,
+        known,
     }
 }
 
@@ -646,7 +668,7 @@ mod tests {
     use muster_core::{ExitCode, TaskId};
     use serde_json::json;
 
-    use super::{GraphRead, frontier, read_with};
+    use super::{GraphRead, frontier, or_kept, read_with};
     use crate::model::Model;
     use crate::snapshot::{Answer, Snapshot};
 
@@ -753,6 +775,18 @@ mod tests {
         .expect("a task");
         let (_, asked) = read(&all, Some(&second));
         assert_eq!(asked, [id("mus-9"), id("mus-1")]);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_graphs_read_before_and_says_so() {
+        let (first, _) = read(&tasks(), None);
+        let failed = || Answer::Failed("no answer".to_owned());
+        let Answer::Answered(kept) = or_kept(failed(), Some(&first)) else {
+            panic!("the graphs read before stay");
+        };
+        assert_eq!(kept.roots, first.roots);
+        assert_eq!(kept.failure.as_deref(), Some("no answer"));
+        assert_eq!(or_kept(failed(), None), failed());
     }
 
     #[test]

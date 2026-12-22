@@ -120,6 +120,14 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
             Ink::Fg3,
         )),
         Some(Answer::Failed(why)) => Some((format!("▲ links not read: {why}"), Ink::Warn)),
+        Some(Answer::Answered(read)) if read.failure.is_some() => Some((
+            format!(
+                "▲ links as of {}: {}",
+                m.clock(read.at),
+                read.failure.as_deref().unwrap_or_default()
+            ),
+            Ink::Warn,
+        )),
         Some(Answer::Answered(read)) if read.not_read > 0 => Some((
             format!("▲ links of {} tasks not read", read.not_read),
             Ink::Warn,
@@ -443,7 +451,7 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options)
     let col_x = |k: usize| graph_x + to_u16(k) * (lay.node_w + GAP);
     draw_edges(c, f, options, &lay, window, &col_x);
     for (band, &(top, height)) in f.bands.iter().zip(&lay.bands) {
-        draw_label(c, band, left, top, height, window);
+        draw_label(c, band, f.known, (left, top, height), window);
         for id in &band.tasks {
             let (Some(node), Some(&k)) = (f.nodes.get(*id), lay.column.get(*id)) else {
                 continue;
@@ -586,10 +594,16 @@ fn draw_edges<'a>(
 }
 
 /// A band's name: its epic and how much of it is closed.
-fn draw_label(c: &mut Canvas, band: &Band<'_>, x: u16, top: usize, height: usize, window: Window) {
+fn draw_label(
+    c: &mut Canvas,
+    band: &Band<'_>,
+    known: bool,
+    (x, top, height): (u16, usize, usize),
+    window: Window,
+) {
     let room = LABEL_W - 1;
     let (name, title) = band.epic.map_or_else(
-        || (band.project.to_string(), "no epic".to_owned()),
+        || (band.project.to_string(), no_epic(known).to_owned()),
         |e| (e.id.to_string(), e.title.as_str().to_owned()),
     );
     for row in top..top + height {
@@ -610,6 +624,17 @@ fn draw_label(c: &mut Canvas, band: &Band<'_>, x: u16, top: usize, height: usize
             }
         }
     }
+}
+
+/// What a band without an epic is called: that the epic wasn't read, when it wasn't.
+const fn no_epic(known: bool) -> &'static str {
+    if known { "no epic" } else { "epic not read" }
+}
+
+/// What is said instead of the critical path or the leverage when there is none: that
+/// there is none, or that the edges weren't read.
+const fn nothing(known: bool, none: &'static str) -> &'static str {
+    if known { none } else { "links not read" }
 }
 
 /// A task: its glyph and id with what it holds up, then its title, on a panel.
@@ -889,7 +914,7 @@ fn draw_panel(
         col.line("est. not available yet", Pen::new(Ink::Fg3));
         col.line("task lengths aren't served", Pen::new(Ink::Fg3));
     } else {
-        col.line("no open chain", Pen::new(Ink::Fg3));
+        col.line(nothing(f.known, "no open chain"), Pen::new(Ink::Fg3));
     }
     col.y += 1;
 
@@ -902,7 +927,10 @@ fn draw_panel(
         );
     }
     if f.leverage.is_empty() {
-        col.line("nothing blocks open work", Pen::new(Ink::Fg3));
+        col.line(
+            nothing(f.known, "nothing blocks open work"),
+            Pen::new(Ink::Fg3),
+        );
     }
     col.y += 1;
 
@@ -1076,7 +1104,10 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
     out.push(Line::blank());
     out.push(Line::of("CRITICAL PATH", Pen::bold(Ink::Fg2)));
     if f.critical.is_empty() {
-        out.push(Line::of(" no open chain", Pen::new(Ink::Fg3)));
+        out.push(Line::of(
+            format!(" {}", nothing(f.known, "no open chain")),
+            Pen::new(Ink::Fg3),
+        ));
     } else {
         out.extend(
             chain_lines(f, room.saturating_sub(2))
@@ -1098,12 +1129,15 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
         });
     }
     if f.leverage.is_empty() {
-        out.push(Line::of(" nothing blocks open work", Pen::new(Ink::Fg3)));
+        out.push(Line::of(
+            format!(" {}", nothing(f.known, "nothing blocks open work")),
+            Pen::new(Ink::Fg3),
+        ));
     }
     for band in &f.bands {
         out.push(Line::blank());
         let name = band.epic.map_or_else(
-            || format!("{} · no epic", band.project),
+            || format!("{} · {}", band.project, no_epic(f.known)),
             |e| format!("{} {}", e.id, e.title.as_str()),
         );
         let closed = band
