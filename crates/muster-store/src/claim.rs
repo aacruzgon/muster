@@ -579,12 +579,13 @@ async fn release_one(
             (state_json(old), released(to)?, Some(last_claim), None)
         }
         HolderDecision::Revive { to, last_claim } => {
-            // The expired claim is revived and ended in this commit; its lease isn't known,
-            // so the `revived` event names its agent and epoch only.
+            // `decide_holder_action` never answers this for a release: of an expired claim it
+            // answers `ReleaseExpired`, below, which revives nothing. Were it to, the expired
+            // claim would be revived and ended in this commit; its lease isn't known, so the
+            // `revived` event names its agent and epoch only.
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
-            recorded_author(&loaded, &last.agent, by.now)?;
             let revived = json!({
                 "status": Status::InProgress,
                 "claim": {"agent": last.agent, "epoch": last.epoch},
