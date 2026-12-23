@@ -17,11 +17,15 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use std::time::Duration;
+
 use jiff::SignedDuration;
+use muster_store::{ConnectOptions, Connection, Credentials, Password, Store, migrate};
 use muster_testkit::mem::{MemClock, MemStore};
+use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
 use musterd::config::Config;
-use musterd::{AppState, serve};
+use musterd::{AppState, Backoff, serve, start_store};
 
 /// The machine token the rig's machine, `mac`, presents.
 pub(crate) const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
@@ -67,6 +71,19 @@ fn one_line(text: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {text:?}"))
 }
 
+/// What the rig's server keeps its tasks in.
+#[derive(Debug)]
+enum Backend {
+    /// T0's `MemStore`, which keeps no procedures.
+    Mem(Arc<MemStore>),
+    /// The real store on a throwaway SurrealDB 4.0.1, which `muster procedure`, `step` and
+    /// `decision` need: the server lives as long as the rig.
+    Surreal(
+        #[expect(dead_code, reason = "held so the database lives as long as the rig")]
+        Box<ScratchServer>,
+    ),
+}
+
 /// A server, a clock and a throwaway home for the binary.
 #[derive(Debug)]
 pub(crate) struct Rig {
@@ -74,7 +91,7 @@ pub(crate) struct Rig {
     _runtime: tokio::runtime::Runtime,
     server: String,
     clock: MemClock,
-    store: Arc<MemStore>,
+    store: Backend,
     home: tempfile::TempDir,
 }
 
@@ -88,7 +105,60 @@ impl Rig {
             .unwrap();
         let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
         let store = Arc::new(MemStore::new(clock.clone()));
-        let addr = serve_on_loopback(&runtime, &clock, &store);
+        let addr = serve_on_loopback(&runtime, &clock, Arc::clone(&store));
+        Self::serving(runtime, clock, addr, Backend::Mem(store))
+    }
+
+    /// The same over the real store, on a migrated throwaway SurrealDB 4.0.1, for the
+    /// procedure commands, which `MemStore` doesn't keep. `None` without a `surreal` binary,
+    /// unless `MUSTER_REQUIRE_SURREAL=1`, which makes that a failure.
+    pub(crate) fn surreal() -> Option<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
+        let server = runtime.block_on(ScratchServer::start_or_skip(Storage::Memory))?;
+        let login = |login: &Login| {
+            ConnectOptions::new(
+                format!("ws://{}", server.address()),
+                NAMESPACE,
+                DATABASE,
+                Credentials::Database {
+                    username: login.username.clone(),
+                    password: Password::new(login.password.clone()),
+                },
+            )
+        };
+        let store = runtime.block_on(async {
+            let admin = Connection::open(&login(server.muster_admin().unwrap()))
+                .await
+                .unwrap();
+            let _ = migrate::migrate(&admin).await.unwrap();
+            let backoff = Backoff {
+                first: Duration::from_millis(50),
+                max: Duration::from_millis(200),
+            };
+            start_store(login(server.musterd().unwrap()), backoff)
+                .await
+                .unwrap()
+        });
+        let addr = serve_on_loopback(&runtime, &clock, Arc::new(store));
+        Some(Self::serving(
+            runtime,
+            clock,
+            addr,
+            Backend::Surreal(Box::new(server)),
+        ))
+    }
+
+    fn serving(
+        runtime: tokio::runtime::Runtime,
+        clock: MemClock,
+        addr: SocketAddr,
+        store: Backend,
+    ) -> Self {
         let rig = Self {
             _runtime: runtime,
             server: format!("http://{addr}"),
@@ -115,7 +185,10 @@ impl Rig {
             health,
         };
         let until = now + jiff::SignedDuration::from_mins(4);
-        let _ = self.store.deliver(vec![
+        let Backend::Mem(store) = &self.store else {
+            panic!("the rig writes notices into MemStore only");
+        };
+        let _ = store.deliver(vec![
             notice(
                 muster_core::NoticeKind::LeaseExpiring,
                 Some("uwb-1"),
@@ -296,10 +369,10 @@ impl Rig {
 }
 
 /// Serves `musterd`'s router over `store` on a loopback port.
-fn serve_on_loopback(
+fn serve_on_loopback<S: Store + 'static>(
     runtime: &tokio::runtime::Runtime,
     clock: &MemClock,
-    store: &Arc<MemStore>,
+    store: Arc<S>,
 ) -> SocketAddr {
     let config = Config::parse(
         r#"
@@ -328,7 +401,7 @@ database_user = "musterd"
         )])),
     ));
     let shared = clock.clone();
-    let state = AppState::new(Arc::clone(store), config).with_clock(Arc::new(move || shared.now()));
+    let state = AppState::new(store, config).with_clock(Arc::new(move || shared.now()));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();

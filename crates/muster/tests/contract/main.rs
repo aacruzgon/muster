@@ -10,6 +10,8 @@
 //! - `follow_ups` is what C3 settled after C2's audit.
 //! - `launcher` is `muster run`, which prints no document: its claim, exit mapping,
 //!   renewal and signals.
+//! - `procedures` is the procedure commands and `muster run`'s `work` step, over the real
+//!   store on a throwaway SurrealDB, since `MemStore` keeps no runs.
 //! - `requests` checks every request the cases send, and the export's lines, against
 //!   `muster-api`'s document.
 //! - `token_fd` checks that every holder write gives with `--token-fd` what it gives with
@@ -21,6 +23,7 @@ mod coverage;
 mod follow_ups;
 mod golden;
 mod launcher;
+mod procedures;
 mod requests;
 mod rig;
 mod schemas;

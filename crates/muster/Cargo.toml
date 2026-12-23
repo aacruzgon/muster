@@ -42,6 +42,8 @@ path = "src/main.rs"
 [dev-dependencies]
 muster-testkit = { workspace = true, features = ["embedded"] }
 musterd = { path = "../musterd" }
+# The contract rig's real store, for the procedure commands `MemStore` doesn't keep.
+muster-store.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 proptest.workspace = true
 insta.workspace = true

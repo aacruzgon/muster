@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::cases::{EXPORT_GOLDEN, GOLDENS};
 use super::golden;
+use super::procedures::PROCEDURE_GOLDENS;
 use super::rig::Rig;
 use super::validate::validate;
 
@@ -14,7 +15,7 @@ fn check(schema: &str, instance: &serde_json::Value) -> Result<(), String> {
 
 #[test]
 fn every_golden_is_valid_against_the_schema_its_command_prints() {
-    for (name, schema, _) in GOLDENS {
+    for (name, schema, _) in GOLDENS.iter().chain(PROCEDURE_GOLDENS) {
         let golden = golden::read(name);
         check(schema, &golden)
             .unwrap_or_else(|e| panic!("{name} against `muster schema {schema}`: {e}"));
@@ -101,7 +102,24 @@ fn places(value: &serde_json::Value, at: String, into: &mut Vec<(String, serde_j
 /// Whether the schema leaves `at` open, so that any value is valid there: an event's
 /// `before` and `after` are the fields it changed, whatever they are (`HistoryView`).
 fn open_at(at: &str) -> bool {
-    at.contains("/before") || at.contains("/after")
+    at.contains("/before") || at.contains("/after") || evidence_value_at(at)
+}
+
+/// Whether `at` is a reported evidence field's value, which is an integer or a string,
+/// whichever the definition says: a run's start, or a step's accepted fields.
+fn evidence_value_at(at: &str) -> bool {
+    at.rsplit_once('/').is_some_and(|(parent, _)| {
+        parent.ends_with("/procedure/start") || parent.ends_with("/fields")
+    })
+}
+
+/// Whether the object at `at` is a map from names to values of one type, not a record: a
+/// definition's evidence rules, a run's rounds, start and evidence, and a step's fields. A new
+/// key there takes a value of that type, not just any.
+fn map_at(at: &str) -> bool {
+    ["/evidence", "/fields", "/rounds", "/procedure/start"]
+        .iter()
+        .any(|end| at.ends_with(end))
 }
 
 /// Every golden, broken one place at a time, fails its schema: a value of the wrong type
@@ -109,7 +127,7 @@ fn open_at(at: &str) -> bool {
 /// newer server's would be, but in an actor, whose one field says which it is.
 #[test]
 fn every_golden_broken_in_any_one_place_is_invalid_and_grown_in_one_is_valid() {
-    for (name, schema, _) in GOLDENS {
+    for (name, schema, _) in GOLDENS.iter().chain(PROCEDURE_GOLDENS) {
         let golden = golden::read(name);
         let mut all = Vec::new();
         places(&golden, String::new(), &mut all);
@@ -138,10 +156,17 @@ fn every_golden_broken_in_any_one_place_is_invalid_and_grown_in_one_is_valid() {
                 } else {
                     broken.pointer_mut(&at).unwrap()
                 };
-                object
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("undeclared".into(), json!(1));
+                let object = object.as_object_mut().unwrap();
+                let grown = if map_at(&at) {
+                    // An empty map has no value to copy the type of.
+                    let Some(first) = object.values().next().cloned() else {
+                        continue;
+                    };
+                    first
+                } else {
+                    json!(1)
+                };
+                object.insert("undeclared".into(), grown);
                 if at.ends_with("/actor") {
                     assert!(
                         check(schema, &broken).is_err(),

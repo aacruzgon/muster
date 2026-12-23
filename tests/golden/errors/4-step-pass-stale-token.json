@@ -1,0 +1,7 @@
+{
+  "code": 4,
+  "detail": "lease lost: another agent holds the task",
+  "status": 409,
+  "title": "Lease lost",
+  "type": "https://muster.local/errors/lease-lost"
+}
