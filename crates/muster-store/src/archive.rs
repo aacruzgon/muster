@@ -3,10 +3,12 @@
 //!
 //! The two are separate calls so the archive job writes the selected events out, compressed,
 //! encrypted and synced, before it deletes them. Both work from one cut-off,
-//! [`event_archive_cutoff`] of `musterd`'s clock, and both leave two of every task's events
-//! in the database, whatever their age: its newest (the highest `(task_rev, task_seq)`) and
-//! its newest that records its status ([`muster_core::EventVerb::records_status`]), by the
-//! predicates the schema's `append_only` guard also checks (`superseded!`).
+//! [`event_archive_cutoff`] of `musterd`'s clock, and both leave up to four of every task's
+//! events in the database, whatever their age: its newest (the highest
+//! `(task_rev, task_seq)`), and its newest that records its status
+//! ([`muster_core::EventVerb::records_status`]), its procedure run (`records_run`) and its
+//! decisions (`records_decisions`), which `verify` compares the task with. The schema's
+//! `append_only` guard checks the same predicates (`superseded!`).
 //!
 //! The delete writes the cut-off to `event_archive:run`, deletes the events and removes that
 //! record again, in one transaction: the guard allows a delete only below that record's
@@ -69,30 +71,51 @@ macro_rules! newer_event {
     };
 }
 
-/// [`newer_event!`], counting only the later events that record the task's status.
-macro_rules! newer_status_event {
+/// The verbs that record where their task's run stands ([`muster_core::EventVerb::records_run`]).
+macro_rules! run_verbs {
     () => {
+        "['procedure_started', 'step_reported', 'step_passed', 'step_failed', 'step_reset', \
+         'step_breached', 'procedure_detached', 'procedure_ended']"
+    };
+}
+
+/// The verbs that record their task's decisions
+/// ([`muster_core::EventVerb::records_decisions`]).
+macro_rules! decision_verbs {
+    () => {
+        "['decision_raised', 'decision_answered']"
+    };
+}
+
+/// [`newer_event!`], counting only the later events whose verb is in `$verbs`.
+macro_rules! newer_of {
+    ($verbs:expr) => {
         concat!(
             "(SELECT VALUE id FROM event WHERE task = $parent.task AND verb IN ",
-            status_verbs!(),
+            $verbs,
             " AND (task_rev > $parent.task_rev \
              OR (task_rev = $parent.task_rev AND task_seq > $parent.task_seq)) LIMIT 1) != []"
         )
     };
 }
 
+/// Whether an event of one of `$verbs` has a later one of them. Any other event passes.
+macro_rules! superseded_among {
+    ($verbs:expr) => {
+        concat!(" AND (verb NOT IN ", $verbs, " OR ", newer_of!($verbs), ")")
+    };
+}
+
 /// Whether the archive may take an old event about a task: a later event is there, and if it
-/// records the task's status, a later one that does too. A task-less event has no task to
-/// keep it, and is archived like any other once it is old.
+/// records the task's status, its run or its decisions, a later one that does too. A task-less
+/// event has no task to keep it, and is archived like any other once it is old.
 macro_rules! superseded {
     () => {
         concat!(
             newer_event!(),
-            " AND (verb NOT IN ",
-            status_verbs!(),
-            " OR ",
-            newer_status_event!(),
-            ")"
+            superseded_among!(status_verbs!()),
+            superseded_among!(run_verbs!()),
+            superseded_among!(decision_verbs!())
         )
     };
 }
@@ -119,8 +142,8 @@ const SELECT: &str = "SELECT *, record::id(id) AS key, \
      FROM $ids ORDER BY at, id";
 
 /// The first of `$ids` the archive may not delete: one no older than the cut-off, or its
-/// task's newest event or newest status-recording event. An id no longer there isn't
-/// selected.
+/// task's newest event, or the newest that records its status, its run or its decisions. An id
+/// no longer there isn't selected.
 const RETAINED: &str = concat!(
     "SELECT VALUE record::id(id) FROM $ids WHERE at >= $cutoff OR (task != NONE AND !(",
     superseded!(),
@@ -366,7 +389,8 @@ mod tests {
 
     use super::MARKER;
 
-    const MIGRATION: &str = include_str!("../../../schema/migrations/0003_event_archive.surql");
+    /// The guard as the last migration that defines it leaves it.
+    const GUARD: &str = include_str!("../../../schema/migrations/0012_procedures.surql");
 
     /// With its whitespace collapsed, so that SQL wrapped differently still compares.
     fn flat(s: &str) -> String {
@@ -376,12 +400,23 @@ mod tests {
     /// The guard tests the same predicates on `$before` that the archive tests on `$parent`.
     #[test]
     fn the_guard_keeps_events_by_the_archives_tests() {
-        for predicate in [newer_event!(), newer_status_event!()] {
+        let last = crate::schema::MIGRATIONS
+            .iter()
+            .rfind(|m| m.text().contains("append_only ON event"));
+        assert_eq!(last.unwrap().text(), GUARD);
+        for predicate in [
+            newer_event!(),
+            newer_of!(status_verbs!()),
+            newer_of!(run_verbs!()),
+            newer_of!(decision_verbs!()),
+        ] {
             let guard = flat(&predicate.replace("$parent", "$before"));
-            assert!(flat(MIGRATION).contains(&guard), "{guard}");
+            assert!(flat(GUARD).contains(&guard), "{guard}");
         }
-        let verbs = format!("$before.verb NOT IN {}", status_verbs!());
-        assert!(flat(MIGRATION).contains(&flat(&verbs)), "{verbs}");
+        for verbs in [status_verbs!(), run_verbs!(), decision_verbs!()] {
+            let verbs = format!("$before.verb NOT IN {verbs}");
+            assert!(flat(GUARD).contains(&flat(&verbs)), "{verbs}");
+        }
     }
 
     /// The guard allows the cut-offs the delete checks for before it writes the marker.
@@ -392,13 +427,13 @@ mod tests {
             .and_then(|(_, rest)| rest.strip_suffix("];"))
             .unwrap()
             .replace("$cutoff", "event_archive:run.cutoff");
-        assert!(flat(MIGRATION).contains(&flat(&checked)), "{checked}");
+        assert!(flat(GUARD).contains(&flat(&checked)), "{checked}");
     }
 
-    /// The SQL lists exactly the verbs of the schema that record a status, and the schema's
+    /// Each list in the SQL is exactly the verbs that record what it is about, and the schema's
     /// verbs are [`EventVerb::ALL`], so what is built from `ALL` misses none.
     #[test]
-    fn the_status_verbs_are_the_cores() {
+    fn the_listed_verbs_are_the_cores() {
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("../../../schema/expected.json")).unwrap();
         let field = expected["tables"]["event"]["fields"]["verb"]
@@ -407,28 +442,20 @@ mod tests {
         let schema: BTreeSet<&str> = field.split('\'').skip(1).step_by(2).collect();
         let core: BTreeSet<&str> = EventVerb::ALL.iter().map(|v| v.as_str()).collect();
         assert_eq!(schema, core);
-        let status: Vec<String> = field
-            .split('\'')
-            .skip(1)
-            .step_by(2)
-            .filter(|name| {
-                serde_json::from_value::<EventVerb>((*name).into())
-                    .unwrap()
-                    .records_status()
-            })
-            .map(|name| format!("'{name}'"))
-            .collect();
-        let listed: Vec<&str> = status_verbs!()
-            .trim_matches(['[', ']'])
-            .split(", ")
-            .collect();
-        let sorted = |mut v: Vec<String>| {
-            v.sort();
-            v
-        };
-        assert_eq!(
-            sorted(listed.into_iter().map(str::to_owned).collect()),
-            sorted(status)
-        );
+        type Records = fn(EventVerb) -> bool;
+        let lists: [(&str, Records); 3] = [
+            (status_verbs!(), EventVerb::records_status),
+            (run_verbs!(), EventVerb::records_run),
+            (decision_verbs!(), EventVerb::records_decisions),
+        ];
+        for (listed, records) in lists {
+            let listed: BTreeSet<&str> = listed.split('\'').skip(1).step_by(2).collect();
+            let recording: BTreeSet<&str> = EventVerb::ALL
+                .into_iter()
+                .filter(|verb| records(*verb))
+                .map(EventVerb::as_str)
+                .collect();
+            assert_eq!(listed, recording);
+        }
     }
 }
