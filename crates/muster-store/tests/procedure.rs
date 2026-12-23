@@ -816,6 +816,35 @@ fn a_void_round_reaches_a_spawned_tasks_own_run() {
     });
 }
 
+/// A verdict that revives its expired claim gives the audit back to its holder, so if the audit
+/// follows a run of its own, started at a `work` step after the claim ended, that run records
+/// the holder as an author, as any revival there does.
+#[test]
+fn a_verdict_that_revives_a_work_steps_holder_records_it() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let fixing = json!({"name": "fixing", "step": [{"name": "fix", "kind": "work"}]});
+        define(&store, &fixing).await;
+        let (task, _, audit) = at_audit(&store, "its own run").await;
+        let held = claim(&store, AUDITOR, &audit).await;
+        let late = later(7200);
+        let _ = store.expire_leases(late).await.unwrap();
+        let mut own = start("fixing");
+        own.evidence.clear();
+        let started = store
+            .start_procedure(&when(ORCH, late), &audit, &own, &response)
+            .await;
+        assert!(run_of(&fresh(started.unwrap())).authors.is_empty());
+        let verdict = with(passing(&task, "audit", &sha(1)), token(&held));
+        let _ = send(&store, &when(AUDITOR, late), verdict).await.unwrap();
+        let audit = store.task(&audit).await.unwrap();
+        assert_eq!(audit.claim().unwrap().agent, agent(AUDITOR));
+        assert!(run_of(&audit).authors.contains(&agent(AUDITOR)));
+    });
+}
+
 /// The board lists live runs only, the longest at its step first, by project, procedure and
 /// step.
 #[test]

@@ -888,15 +888,19 @@ pub(crate) async fn void_rounds(
 ) -> Result<(), Fail> {
     let mut next = first;
     while let Some(id) = next.take() {
-        let old = load(tx, &id).await?.task;
+        let loaded = load(tx, &id).await?;
+        let old = &loaded.task;
         if let Some(lease) = revive.take() {
-            let claim = revived_claim(&old, by.now, lease)?;
-            let new = changed(&old, |parts| {
+            let claim = revived_claim(old, by.now, lease)?;
+            // The task may be at a `work` step of its own run.
+            let run = with_author(&loaded, &claim.agent, by.now).map_err(StoreError::from)?;
+            let new = changed(old, |parts| {
                 parts.state = TaskState::InProgress(claim);
                 parts.last_claim = None;
+                parts.procedure = run.or(parts.procedure.take());
             })?;
             write_task(tx, &new).await?;
-            let (was, is) = (state_json(&old), state_json(&new));
+            let (was, is) = (state_json(old), state_json(&new));
             by.event(
                 tx,
                 &mut Place::of(&new),
@@ -908,8 +912,8 @@ pub(crate) async fn void_rounds(
         } else if old.claim().is_some() {
             tx.run(Stmt::new(BUMP).bind(TASK, task_record(&id))).await?;
         } else if old.status() != Status::Closed {
-            let last_claim = taken_back(&old, Outcome::Superseded, by.now)?;
-            next = crate::lifecycle::supersede(tx, by, &old, last_claim)
+            let last_claim = taken_back(old, Outcome::Superseded, by.now)?;
+            next = crate::lifecycle::supersede(tx, by, old, last_claim)
                 .await?
                 .1;
         }
