@@ -1234,7 +1234,8 @@ enum Build {
     Ready,
     /// Any other status: still building.
     Building,
-    /// `error`, with the database's message if it gave one.
+    /// `error`, with the database's message if it gave one, or `aborted`: 4.0.1 withdraws that
+    /// generation of the build and nothing resumes it.
     Failed(Option<String>),
 }
 
@@ -1251,6 +1252,9 @@ fn index_state(info: &Value) -> Build {
             Some(Value::String(e)) => Some(e.clone()),
             _ => None,
         }),
+        Some(Value::String(s)) if s == "aborted" => {
+            Build::Failed(Some("the build was aborted".to_owned()))
+        }
         _ => Build::Building,
     }
 }
@@ -2309,6 +2313,21 @@ mod tests {
                 .unwrap();
             assert_eq!(report.applied, [SchemaVersion(3)]);
         });
+    }
+
+    #[test]
+    fn an_index_build_is_waited_for_until_it_is_over() {
+        let state = |status: &str| {
+            index_state(&Value::from_t(
+                serde_json::json!({ "building": { "status": status } }),
+            ))
+        };
+        for status in ["started", "cleaning", "indexing"] {
+            assert_eq!(state(status), Build::Building, "{status}");
+        }
+        assert_eq!(state("ready"), Build::Ready);
+        assert_eq!(state("error"), Build::Failed(None));
+        assert!(matches!(state("aborted"), Build::Failed(Some(_))));
     }
 
     /// A build an earlier run left failed isn't waited for, and doesn't stop the next run, whose
