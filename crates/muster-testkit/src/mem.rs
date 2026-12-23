@@ -1235,7 +1235,8 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
 /// The words of `text`, lowercased, with a plural `s` dropped and stopwords left out
 /// ([`muster_core::STOPWORDS`]): a stand-in for the SurrealDB analyzer (`fn::search_words`,
 /// the `blank` and `class` tokenizers, `lowercase`, `snowball(english)`) that gets the common
-/// cases right.
+/// cases right. A body and each note are read as far as the real one indexes them
+/// ([`muster_core::indexed_part`]), by the caller.
 fn terms(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && !muster_core::is_stopword(w))
@@ -1447,12 +1448,12 @@ impl Store for MemStore {
                 .notes
                 .iter()
                 .filter(|n| n.note.task == task.id)
-                .map(|n| terms(&n.note.body))
+                .map(|n| terms(muster_core::indexed_part(&n.note.body)))
                 .collect();
             if let Some((score, matched)) = task_search(
                 &query,
                 &terms(task.title.as_str()),
-                &terms(&task.body),
+                &terms(muster_core::indexed_part(&task.body)),
                 &notes,
             ) {
                 // Highest summed score first, then by id, as the trait promises.

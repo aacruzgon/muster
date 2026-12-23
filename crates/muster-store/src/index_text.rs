@@ -9,12 +9,14 @@
 //! [`crate::Store::index_texts`] is chosen the same way, from the tasks' and the kept notes'
 //! lengths, before any text is read. Lengths are SurrealDB's `string::len`, in characters,
 //! which a text's bytes are never fewer than, so reading notes until their characters reach
-//! the cap reads at least the cap's bytes. Each read is one snapshot.
+//! the cap reads at least the cap's bytes. Of a body and of each note only the first
+//! [`INDEXED_CHARS`] characters are read, which is all the index holds, and count towards the
+//! cap and a page's budget. Each read is one snapshot.
 
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 
-use muster_core::{NOTES_BYTES, ProjectKey, TaskId, TaskNumber, TaskText};
+use muster_core::{INDEXED_CHARS, NOTES_BYTES, ProjectKey, TaskId, TaskNumber, TaskText};
 use serde::Deserialize;
 use surrealdb::types::{RecordId, RecordIdKey, SurrealValue, Value};
 
@@ -31,6 +33,7 @@ const FROM_NUMBER: Param = Param::new("from_number");
 const PAGE: Param = Param::new("page");
 const FIRST: Param = Param::new("first");
 const LAST: Param = Param::new("last");
+const CAP: Param = Param::new("cap");
 
 /// The project exists.
 const PROJECT_EXISTS: &str = "SELECT VALUE id FROM $id";
@@ -38,10 +41,11 @@ const PROJECT_EXISTS: &str = "SELECT VALUE id FROM $id";
 /// range after `$from_number`, as `TASKS_IN_PROJECT` reads it (a paged range scan, in key
 /// order, with no `ORDER BY`; the rows are sorted again here all the same).
 const TEXT_SIZES_IN_PROJECT: &str = "SELECT record::id(id) AS key, \
-    string::len(title) + string::len(body) AS size \
+    string::len(title) + math::min([string::len(body), $cap]) AS size \
     FROM task:[$project_key, $from_number]>..[$project_key, ..] LIMIT $page";
 /// The title and body of the tasks of `$ids`.
-const TEXTS_BY_ID: &str = "SELECT record::id(id) AS key, title, body FROM $ids";
+const TEXTS_BY_ID: &str =
+    "SELECT record::id(id) AS key, title, string::slice(body, 0, $cap) AS body FROM $ids";
 /// The place and length of each note of one task, through `note_task`.
 const NOTE_SIZES_OF: &str = "SELECT id, task, task_rev, task_seq, string::len(body) AS size \
     FROM note WHERE task = $id";
@@ -49,7 +53,8 @@ const NOTE_SIZES_OF: &str = "SELECT id, task, task_rev, task_seq, string::len(bo
 const NOTE_SIZES_IN_RANGE: &str = "SELECT id, task, task_rev, task_seq, \
     string::len(body) AS size FROM note WHERE task >= $first AND task <= $last";
 /// The bodies of the notes of `$notes`.
-const NOTE_BODIES: &str = "SELECT task, task_rev, task_seq, body FROM $notes";
+const NOTE_BODIES: &str =
+    "SELECT task, task_rev, task_seq, string::slice(body, 0, $cap) AS body FROM $notes";
 
 #[derive(Debug, Deserialize)]
 struct SizeRow {
@@ -97,6 +102,11 @@ fn task_of(record: &RecordId) -> Result<TaskId, Fail> {
     Ok(task_id(key)?)
 }
 
+/// [`INDEXED_CHARS`], as a query binds it.
+fn indexed_chars() -> i64 {
+    i64::try_from(INDEXED_CHARS).unwrap_or(i64::MAX)
+}
+
 fn decode<T: for<'de> Deserialize<'de>>(row: serde_json::Value) -> Result<T, Fail> {
     serde_json::from_value(row).map_err(|e| BadRecord::Fields(e).into())
 }
@@ -121,7 +131,8 @@ fn kept_notes(sizes: Vec<NoteSize>) -> Result<Kept, Fail> {
                 if total >= cap {
                     break;
                 }
-                total = total.saturating_add(u64::try_from(note.size).unwrap_or(0) + 1);
+                let size = note.size.min(indexed_chars());
+                total = total.saturating_add(u64::try_from(size).unwrap_or(0) + 1);
                 kept.push((note.id, (task.clone(), note.task_rev, note.task_seq)));
             }
             (task, (kept, total.min(cap)))
@@ -134,7 +145,10 @@ async fn note_bodies(tx: &Tx, notes: Vec<RecordId>) -> Result<BTreeMap<Place, St
     if notes.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut res = tx.run(Stmt::new(NOTE_BODIES).bind(NOTES, notes)).await?;
+    let stmt = Stmt::new(NOTE_BODIES)
+        .bind(NOTES, notes)
+        .bind(CAP, indexed_chars());
+    let mut res = tx.run(stmt).await?;
     let rows: Vec<NoteBody> = res.take(0)?;
     rows.into_iter()
         .map(|n| Ok(((task_of(&n.task)?, n.task_rev, n.task_seq), n.body)))
@@ -147,7 +161,10 @@ async fn texts(tx: &Tx, ids: &[TaskId], kept: Kept) -> Result<Vec<TaskText>, Fai
         return Ok(Vec::new());
     }
     let records: Vec<RecordId> = ids.iter().map(task_record).collect();
-    let mut res = tx.run(Stmt::new(TEXTS_BY_ID).bind(IDS, records)).await?;
+    let stmt = Stmt::new(TEXTS_BY_ID)
+        .bind(IDS, records)
+        .bind(CAP, indexed_chars());
+    let mut res = tx.run(stmt).await?;
     let rows: Vec<serde_json::Value> = res.take(0)?;
     let mut read = BTreeMap::new();
     for row in rows {
@@ -227,7 +244,8 @@ pub(crate) async fn index_texts(
                         Stmt::new(TEXT_SIZES_IN_PROJECT)
                             .bind(PROJECT_KEY, project.as_str().to_owned())
                             .bind(FROM_NUMBER, from)
-                            .bind(PAGE, i64::from(INDEX_PAGE.get())),
+                            .bind(PAGE, i64::from(INDEX_PAGE.get()))
+                            .bind(CAP, indexed_chars()),
                     )
                     .await?;
                 let rows: Vec<serde_json::Value> = res.take(0)?;

@@ -1399,7 +1399,8 @@ pub trait Store: Send + Sync {
         }
     }
     /// Each task's text as the search index holds it ([`TaskText`], docs/search-index.md): its
-    /// title, its body and its newest notes up to [`muster_core::NOTES_BYTES`], for each of
+    /// title, its body and its newest notes up to [`muster_core::NOTES_BYTES`] (of the body and
+    /// of each note, the [`muster_core::indexed_part`]), for each of
     /// `ids` that exists, in that order, from one snapshot; a task that doesn't exist is left
     /// out. `musterd`'s indexer reads a task again after each write to it.
     fn task_texts(

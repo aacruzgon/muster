@@ -31,7 +31,7 @@ use muster_core::TaskText;
 
 /// The version of the index's schema and analyzer. An index of another format is built again:
 /// a change to either, such as a new stopword, changes the terms the index must hold.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// The memory tantivy's writer may fill before it writes a segment, in bytes, while
 /// `musterd` keeps the index current: tantivy's least, 15 MB, and a little more.
