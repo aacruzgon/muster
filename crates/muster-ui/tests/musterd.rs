@@ -232,7 +232,6 @@ fn project(client: &Client, key: &str) {
 fn more_than_a_page(server: &Server) -> usize {
     const WRITERS: usize = 8;
     let count = usize::try_from(MAX_TASKS.get()).unwrap() + 1;
-    let started = Instant::now();
     thread::scope(|scope| {
         for writer in 0..WRITERS {
             scope.spawn(move || {
@@ -245,7 +244,6 @@ fn more_than_a_page(server: &Server) -> usize {
             });
         }
     });
-    eprintln!("bulk: {:?}", started.elapsed());
     count
 }
 
@@ -473,8 +471,12 @@ fn a_snapshot_of_a_real_musterd_has_what_the_screens_read() {
     // under `musterd`'s own store observer, which a request has too.
     tasks += work(&server);
     tasks += conflict(&server);
-    server.scrape("pushes and notices", |s| {
-        s.has("muster_pushes_total") && s.has("muster_notices_total")
+    // Every notice of the lapsed lease, the last written: the watchers' and the worker's,
+    // whose inbox the health timer's one pass below has to count.
+    let told = f64::from(u32::try_from(WATCHERS + 1).unwrap());
+    server.scrape("pushes and the lapsed lease's notices", |s| {
+        let expired = s.sum_by("muster_notices_total", "kind", "expired");
+        s.has("muster_pushes_total") && expired.is_some_and(|n| n >= told)
     });
     server.runtime.spawn(reaper::run(server.state.clone()));
     // The health timer's first pass is at once, and sets the gauges that need a read. It
