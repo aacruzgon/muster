@@ -12,16 +12,16 @@ usage:
       As `call`, but prints `pid=<child>` as soon as the token is written, before it
       waits for the child, so the test can look at the child while it runs.
   python3 -I token_socket.py race|race-trusting MUSTER TOKEN TRIALS ARG...    (Linux only)
-      As `call`, TRIALS times, against an attacker of the same user (this process)
-      that stops each child right after its exec, takes a copy of every descriptor it
-      can (pidfd_getfd, /proc/<pid>/fd/N) while it is dumpable, keeps trying for as long
-      as the child lives, tries to take what comes over every socket it copied, and over
-      every AF_UNIX socket copy tries to send the caller a socket of its own. Prints one
-      line of counts.
+      As `call`, TRIALS times, against an attacker of the same user (this process).
+      Each child is stopped at its exec, before its first instruction (`spawn_held`), so
+      the attacker is in the window every time, whatever the machine's load. It takes a
+      copy of every descriptor it can (pidfd_getfd, /proc/<pid>/fd/N), lets the child go
+      on, keeps trying for as long as the child lives, tries to take what comes over
+      every socket it copied, and over every AF_UNIX socket copy tries to send the caller
+      a socket of its own. Prints one line of counts; `held` is the calls in which the
+      child was still stopped, and still MUSTER, once the first copies were taken.
       `race-trusting` is the control: its caller writes the token into the first socket
-      it gets, without the peer check, so the attacker should get it. There TRIALS is a
-      cap: it stops at the first call in which the attacker takes the token over a
-      socket of its own.
+      it gets, without the peer check, so the attacker should get it every time.
 
   `claim --token-socket 3`, the token on its way out (TOKEN is the one the test's server
   answers the claim with; OUT is where the child's standard output is written):
@@ -34,16 +34,16 @@ usage:
       As `claim`, but the caller closes the socket once it has taken it, then prints
       `dropped` and makes the file OUT.dropped, before the counts.
   python3 -I token_socket.py race-claim|race-claim-stdout MUSTER TOKEN TRIALS ARG... (Linux only)
-      `race` for a claim: the attacker stops each child right after its exec, copies every
+      `race` for a claim: the attacker, with each child stopped at its exec, copies every
       descriptor it can, standard output's pipe included, and reads every copy for as long
       as the child lives. The caller reads the child's standard output only once it has
       exited. `race-claim-stdout` is the control: a plain `claim`, which prints the token
       on standard output, so the attacker should get it there.
 
   python3 -I token_socket.py probe                                          (Linux only)
-      Checks whether this sandbox allows copying a dumpable child's descriptors via
-      `pidfd_getfd` and `/proc/<pid>/fd/N`. Prints `ok=1`, or `ok=0 reason=<...>` if
-      the sandbox refuses either.
+      Checks whether this sandbox allows stopping a child at its exec (`ptrace`), and
+      copying a dumpable child's descriptors via `pidfd_getfd` and `/proc/<pid>/fd/N`.
+      Prints `ok=1`, or `ok=0 reason=<...>` if the sandbox refuses one of them.
 
 The child's environment is this process's, which the test sets.
 """
@@ -85,28 +85,94 @@ def peer(sock):
     return pid, uid
 
 
-def spawn(muster, args, stdout_pipe=False, with_socket=True):
+libc = ctypes.CDLL(None, use_errno=True)
+SYS_PIDFD_GETFD = 438
+PTRACE_TRACEME, PTRACE_DETACH = 0, 17
+# A held child's exit code where it may not be traced: this plus ptrace's errno.
+NOT_TRACED = 100
+
+
+def ptrace(request, pid, data):
+    return libc.ptrace(
+        ctypes.c_long(request), ctypes.c_long(pid), ctypes.c_void_p(0), ctypes.c_void_p(data)
+    )
+
+
+class NotHeld(Exception):
+    """The child didn't stop at its exec. `refused` is ptrace's errno if it said no."""
+
+    def __init__(self, status):
+        code = os.waitstatus_to_exitcode(status) if not os.WIFSTOPPED(status) else None
+        self.refused = code - NOT_TRACED if code is not None and code > NOT_TRACED else None
+        super().__init__(f"the child didn't stop at its exec (wait status {status:#x})")
+
+
+def spawn_held(file, argv, dups):
+    """`file argv...` with each `(fd, number)` of `dups` in place, stopped by SIGSTOP at
+    its exec: it is the new program, dumpable, and has run none of its instructions.
+
+    A SIGSTOP sent after a plain spawn races the child to the end of that window, and on
+    a machine starved of CPU nearly always loses. A traced process stops by itself at its
+    exec, so the child asks to be traced, and is let go of with the SIGSTOP to take next:
+    from then on nothing traces it, and only a SIGCONT starts it."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            for fd, number in dups:
+                os.dup2(fd, number)
+            if ptrace(PTRACE_TRACEME, 0, 0) != 0:
+                os._exit(NOT_TRACED + ctypes.get_errno())
+            os.execvpe(file, argv, os.environ)
+        finally:
+            os._exit(NOT_TRACED)
+    for sig in (signal.SIGTRAP, signal.SIGSTOP):
+        _, status = os.waitpid(pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(status):
+            raise NotHeld(status)
+        if os.WSTOPSIG(status) != sig or (
+            sig == signal.SIGTRAP and ptrace(PTRACE_DETACH, pid, signal.SIGSTOP) != 0
+        ):
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise NotHeld(status)
+    return pid
+
+
+def is_held(pid, program):
+    """Whether `pid` is stopped by a signal and running `program`."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rpartition(") ")[2][:1]
+        return state == "T" and os.path.samefile(f"/proc/{pid}/exe", program)
+    except OSError:
+        return False
+
+
+def spawn(muster, args, stdout_pipe=False, with_socket=True, held=False):
     """`muster args... --token-socket 3`: the child, the caller's end of the pair, and
     with `stdout_pipe` the read end of a pipe on the child's standard output.
-    Without `with_socket`, `muster args...` and no socket."""
-    actions, close_after = [], []
+    Without `with_socket`, `muster args...` and no socket. With `held`, the child is
+    stopped at its exec (`spawn_held`)."""
+    dups = []
     caller = None
     if with_socket:
         caller, child_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         moved = high(os.dup(child_end.fileno()))
         child_end.close()
-        actions.append((os.POSIX_SPAWN_DUP2, moved, 3))
-        close_after.append(moved)
+        dups.append((moved, 3))
         args = [*args, "--token-socket", "3"]
     out = None
     if stdout_pipe:
         out, write = os.pipe()
         os.set_inheritable(out, False)
         write = high(write)
-        actions.append((os.POSIX_SPAWN_DUP2, write, 1))
-        close_after.append(write)
-    pid = os.posix_spawn(muster, [muster, *args], dict(os.environ), file_actions=actions)
-    for fd in close_after:
+        dups.append((write, 1))
+    if held:
+        pid = spawn_held(muster, [muster, *args], dups)
+    else:
+        actions = [(os.POSIX_SPAWN_DUP2, fd, number) for fd, number in dups]
+        pid = os.posix_spawn(muster, [muster, *args], dict(os.environ), file_actions=actions)
+    for fd, _number in dups:
         os.close(fd)
     return pid, caller, out
 
@@ -227,20 +293,17 @@ def call(muster, token, args, hold=False):
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
 
 
-libc = ctypes.CDLL(None, use_errno=True)
-SYS_PIDFD_GETFD = 438
-
-
 def getfd(pidfd, n):
     fd = libc.syscall(SYS_PIDFD_GETFD, pidfd, n, 0)
     return fd if fd >= 0 else None
 
 
 def probe():
-    """Checks whether this sandbox allows copying a dumpable child's descriptors via
-    `pidfd_getfd` (for sockets) and `/proc/<pid>/fd/N` (to open a pipe's read end).
-    Prints `ok=1` when both work, or `ok=0 reason=<...>` when the sandbox refuses
-    either; raises on any unexpected error."""
+    """Checks whether this sandbox allows stopping a child at its exec (`spawn_held`) and
+    copying a dumpable child's descriptors via `pidfd_getfd` (for sockets) and
+    `/proc/<pid>/fd/N` (to open a pipe's read end). Prints `ok=1` when all of it works,
+    or `ok=0 reason=<...>` when the sandbox refuses a part; raises on any unexpected
+    error."""
     sock_a, sock_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     pipe_r, pipe_w = os.pipe()
     os.set_inheritable(pipe_r, False)
@@ -251,15 +314,16 @@ def probe():
     sock_moved = high(os.dup(sock_b.fileno()))
     sock_b.close()
     pipe_moved = high(pipe_w)
-    actions = [
-        (os.POSIX_SPAWN_DUP2, sock_moved, 3),
-        (os.POSIX_SPAWN_DUP2, pipe_moved, 1),
-    ]
     pid = None
     pidfd = copied_sock = copied_pipe = None
     try:
         try:
-            pid = os.posix_spawnp("sleep", ["sleep", "30"], dict(os.environ), file_actions=actions)
+            pid = spawn_held("sleep", ["sleep", "30"], [(sock_moved, 3), (pipe_moved, 1)])
+        except NotHeld as e:
+            if e.refused in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                print(f"ok=0 reason=ptrace:{errno.errorcode[e.refused]}")
+                return
+            raise
         finally:
             os.close(sock_moved)
             os.close(pipe_moved)
@@ -352,20 +416,13 @@ def has_token(data, token):
     return any(token[i:i + 8] in data for i in range(len(token) - 7))
 
 
-def attacker(pid, token, counts, stop, stdout_id=None):
-    """Copies what it can of `pid`'s descriptors, for as long as it lives: reads every
-    copied socket, pipe and file, tries to send a forged socket over every AF_UNIX
-    socket copy, and reads any descriptor received over a copied socket (counted under
-    `socket`). `stdout_id`, if given, is `(st_dev, st_ino)` of the child's standard
+def attacker(pid, muster, token, counts, stop, stdout_id=None):
+    """Copies what it can of `pid`'s descriptors, first while it is held at `muster`'s
+    exec, then, once let go, for as long as it lives: reads every copied socket, pipe
+    and file, tries to send a forged socket over every AF_UNIX socket copy, and reads any
+    descriptor received over a copied socket (counted under `socket`). `stdout_id`, if given, is `(st_dev, st_ino)` of the child's standard
     output pipe, so thefts from it are counted under `stdout` rather than `pipe`."""
-    try:
-        pidfd = os.pidfd_open(pid)
-    except OSError:
-        try:
-            os.kill(pid, signal.SIGCONT)
-        except ProcessLookupError:
-            pass
-        return
+    pidfd = os.pidfd_open(pid)
     tried = set()
     stolen_by = {source: bytearray() for source in STOLEN_SOURCES}
     forged = []
@@ -474,8 +531,7 @@ def attacker(pid, token, counts, stop, stdout_id=None):
                     counts["window_copies"] += 1
                 elif startup_file(pid, fd):
                     # A file the child's loader or runtime opens read-only before `main`
-                    # hides it (the SIGSTOP can land while it is still in ld.so):
-                    # copyable, and harmless.
+                    # hides it: copyable, and harmless.
                     counts["late_files"] += 1
                 else:
                     # Anything else copied after the child went on: the token could
@@ -484,6 +540,8 @@ def attacker(pid, token, counts, stop, stdout_id=None):
                 use(fd, st)
         if first:
             first = False
+            # Still stopped, so every copy above was taken in the window.
+            counts["held"] += int(is_held(pid, muster))
             try:
                 os.kill(pid, signal.SIGCONT)
             except ProcessLookupError:
@@ -539,56 +597,66 @@ def attacker(pid, token, counts, stop, stdout_id=None):
         counts["stolen"] += 1
 
 
+def attack(pid, muster, token, counts, stdout_id=None):
+    """The attacker on `pid`, started; and what waits for `pid` and then the attacker to
+    end, and gives `pid`'s wait status."""
+    stop = threading.Event()
+
+    def run():
+        try:
+            attacker(pid, muster, token, counts, stop, stdout_id)
+        except BaseException:
+            # It may not have let the child go, and `end` waits for that one's exit.
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+            raise
+
+    thief = threading.Thread(target=run, daemon=True)
+    thief.start()
+
+    def end():
+        _, status = os.waitpid(pid, 0)
+        stop.set()
+        thief.join(WAIT)
+        if thief.is_alive():
+            sys.exit(f"the attacker didn't finish within {WAIT} s, so its counts are short")
+        return status
+
+    return end
+
+
 def race(muster, token, trials, args, trusting):
-    """`trials` calls against the attacker. A `trusting` caller's calls are the control,
-    and `trials` their cap: it stops once the attacker has taken the token over a socket
-    it forged. A call misses when the child hides itself before SIGSTOP lands, which is
-    chance; every call missing is not."""
-    counts = {k: 0 for k in ("trials", "written", "refused", "unwritten", "window_copies", "late_copies",
+    """`trials` calls against the attacker. A `trusting` caller's are the control."""
+    counts = {k: 0 for k in ("held", "written", "refused", "unwritten", "window_copies", "late_copies",
                              "late_files", "forged_sent", "stolen_sockets", "stolen",
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES))}
     exits = []
     for _ in range(trials):
-        pid, caller, _ = spawn(muster, args)
-        # Stopped right after its exec: the dumpable window, held open.
-        os.kill(pid, signal.SIGSTOP)
-        stop = threading.Event()
-        thief = threading.Thread(target=attacker, args=(pid, token, counts, stop), daemon=True)
-        thief.start()
+        pid, caller, _ = spawn(muster, args, held=True)
+        end = attack(pid, muster, token, counts)
         careful_caller(pid, caller, token, counts, trusting)
-        _, status = os.waitpid(pid, 0)
-        stop.set()
-        thief.join(5)
-        exits.append(os.waitstatus_to_exitcode(status))
-        counts["trials"] += 1
-        if trusting and counts["stolen_from_forged"]:
-            break
+        exits.append(os.waitstatus_to_exitcode(end()))
     counts["exits"] = ",".join(sorted({str(e) for e in exits}))
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
 
 
 def race_claim(muster, token, trials, args, plain):
-    counts = {k: 0 for k in ("got", "refused", "window_copies", "late_copies", "late_files",
+    counts = {k: 0 for k in ("held", "got", "refused", "window_copies", "late_copies", "late_files",
                              "forged_sent", "stolen_sockets", "stolen",
                              *(f"stolen_from_{s}" for s in STOLEN_SOURCES), "stdout_token")}
     exits = []
     for _ in range(trials):
-        pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain)
-        os.kill(pid, signal.SIGSTOP)
+        pid, caller, stdout = spawn(muster, args, stdout_pipe=True, with_socket=not plain, held=True)
         stdout_stat = os.fstat(stdout)
         stdout_id = (stdout_stat.st_dev, stdout_stat.st_ino)
-        stop = threading.Event()
-        thief = threading.Thread(
-            target=attacker, args=(pid, token, counts, stop, stdout_id), daemon=True
-        )
-        thief.start()
+        end = attack(pid, muster, token, counts, stdout_id)
         if not plain:
             read = claim_reader(pid, caller, counts)
             counts["got"] += int(read == token + b"\n")
         # Standard output only once the child is gone: the attacker reads first.
-        _, status = os.waitpid(pid, 0)
-        stop.set()
-        thief.join(5)
+        status = end()
         counts["stdout_token"] += int(token in drain(stdout))
         exits.append(os.waitstatus_to_exitcode(status))
     counts["exits"] = ",".join(sorted({str(e) for e in exits}))

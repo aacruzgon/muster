@@ -294,9 +294,10 @@ fn may_open_a_childs_memory() -> bool {
     opens.is_ok()
 }
 
-/// Whether this sandbox lets a process copy a dumpable child's descriptors via
-/// `pidfd_getfd` and `/proc/<pid>/fd/N`: probed once up front on a dumpable child of the
-/// test's own, so a broken attacker that copies nothing fails rather than skipping.
+/// Whether this sandbox lets a process stop a child at its exec (`ptrace`) and copy a
+/// dumpable child's descriptors via `pidfd_getfd` and `/proc/<pid>/fd/N`: probed once up
+/// front on a dumpable child of the test's own, so a broken attacker that copies nothing
+/// fails rather than skipping.
 #[cfg(target_os = "linux")]
 fn may_copy_a_childs_descriptors(python: &str) -> bool {
     use std::sync::OnceLock;
@@ -337,9 +338,13 @@ fn may_copy_a_childs_descriptors(python: &str) -> bool {
     if let Err(reason) = result {
         assert!(
             !require_token_fd(),
-            "MUSTER_REQUIRE_TOKEN_FD=1 but this sandbox lets no process copy its child's descriptors ({reason})"
+            "MUSTER_REQUIRE_TOKEN_FD=1 but this sandbox lets no process stop its child at its exec \
+             and copy its descriptors ({reason})"
         );
-        eprintln!("skipped: this sandbox lets no process copy its child's descriptors ({reason})");
+        eprintln!(
+            "skipped: this sandbox lets no process stop its child at its exec and copy its \
+             descriptors ({reason})"
+        );
         return false;
     }
     true
@@ -492,11 +497,16 @@ fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
 }
 
 /// `--token-socket` against an attacker of the same user, as #558's audit found one: it
-/// stops each child right after its exec, copies every descriptor it can while the
-/// child is dumpable (`pidfd_getfd`, `/proc/<pid>/fd/N`), keeps trying for as long as the
-/// child lives, takes whatever comes over a socket it copied and sends the caller sockets
-/// of its own. The careful caller refuses those by their peer's pid, and the token never
-/// reaches the attacker.
+/// copies every descriptor it can while the child is dumpable (`pidfd_getfd`,
+/// `/proc/<pid>/fd/N`), keeps trying for as long as the child lives, takes whatever comes
+/// over a socket it copied and sends the caller sockets of its own. The careful caller
+/// refuses those by their peer's pid, and the token never reaches the attacker.
+///
+/// The attacker doesn't race the child to the window: the script has the kernel stop each
+/// child at its exec, before its first instruction, and the child goes on only once the
+/// attacker has taken its copies. `held` counts the trials in which the child was still
+/// stopped then, so a trial that missed the window fails the test, however loaded the
+/// machine is (#736).
 #[cfg(target_os = "linux")]
 #[test]
 fn an_attacker_in_the_window_never_gets_the_token() {
@@ -515,9 +525,11 @@ fn an_attacker_in_the_window_never_gets_the_token() {
     let c = counts(&run, &out);
     eprintln!("{out}");
     let stderr = &run.stderr;
-    // The attack got in: it held a copy of the child's socket from the window.
+    // The attack got in, every time: the child was stopped in the window while its
+    // descriptors were copied, and a socket was sent over the copy of its own.
+    assert_eq!(c["held"], trials, "{out}\nstderr: {stderr}");
     assert_ne!(c["window_copies"], "0", "{out}\nstderr: {stderr}");
-    assert_ne!(c["forged_sent"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["forged_sent"], trials, "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen_sockets"], "0", "{out}\nstderr: {stderr}");
     // Every socket it sent was refused, and every call got its token.
@@ -532,19 +544,9 @@ fn an_attacker_in_the_window_never_gets_the_token() {
 }
 
 /// The control for the test above: the same attacker against a caller that writes the
-/// token into the first socket it gets, without checking its peer, takes the token. So
-/// the attacker is able, and the peer check is what stops it.
-///
-/// A trial misses by chance, when the binary hides itself before the attacker's SIGSTOP
-/// lands, so the script tries until one lands, up to 1000 trials. Measured on the Debian
-/// PC: with no added load, a trial missed 0 times in 2000 for `renew` and once in 2000
-/// for `claim`. With two CPUs and four busy loops, a trial missed 0.4% of the time for
-/// `renew` and 5.7% for `claim`. Starved (niced, on one CPU with four busy loops), the
-/// miss rate was 96% in one set of runs, and landings were rarer still in another: one
-/// in 1,429 trials in one run, none in 150 in another. So landings can be rarer than
-/// 1 in 1,000 there, and then 1000 misses can come from a healthy attacker on a badly
-/// starved machine, not only from a broken one. Heavy starvation is tracked in #736. A
-/// failing starved run can take about 5.5 minutes, against 5 to 8 seconds normally.
+/// token into the first socket it gets, without checking its peer, takes the token, every
+/// time: its socket is sent before the child goes on, so it is the first to come. So the
+/// attacker is able, and the peer check is what stops it.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
@@ -553,21 +555,19 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
         return;
     }
     let m = Muster::configured();
+    let trials = "5";
     let (run, out) = socket_caller(
         &m,
         python,
-        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "1000"],
+        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, trials],
         &["renew", "uwb-1"],
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
-    assert_ne!(c["window_copies"], "0", "{out}\nstderr: {}", run.stderr);
-    assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
-    assert_ne!(
-        c["stolen_from_forged"], "0",
-        "{out}\nstderr: {}",
-        run.stderr
-    );
+    let stderr = &run.stderr;
+    assert_eq!(c["held"], trials, "{out}\nstderr: {stderr}");
+    assert_eq!(c["stolen"], trials, "{out}\nstderr: {stderr}");
+    assert_eq!(c["stolen_from_forged"], trials, "{out}\nstderr: {stderr}");
 }
 
 /// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
@@ -878,8 +878,9 @@ fn an_attacker_in_the_window_never_gets_a_claims_token() {
     let c = counts(&run, &out);
     eprintln!("{out}");
     let stderr = &run.stderr;
+    assert_eq!(c["held"], trials, "{out}\nstderr: {stderr}");
     assert_ne!(c["window_copies"], "0", "{out}\nstderr: {stderr}");
-    assert_ne!(c["forged_sent"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["forged_sent"], trials, "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen_sockets"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["refused"], c["forged_sent"], "{out}\nstderr: {stderr}");
@@ -903,6 +904,7 @@ fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
         return;
     }
     let m = claiming(|| {});
+    let trials = "5";
     let (run, out) = socket_caller(
         &m,
         python,
@@ -910,21 +912,18 @@ fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
             "race-claim-stdout",
             env!("CARGO_BIN_EXE_muster"),
             TOKEN,
-            "5",
+            trials,
         ],
         &["--json", "claim", "uwb-1"],
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
-    assert_ne!(c["window_copies"], "0", "{out}\nstderr: {}", run.stderr);
-    assert_eq!(c["exits"], "0", "{out}\nstderr: {}", run.stderr);
-    assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
+    let stderr = &run.stderr;
+    assert_eq!(c["held"], trials, "{out}\nstderr: {stderr}");
+    assert_eq!(c["exits"], "0", "{out}\nstderr: {stderr}");
+    assert_eq!(c["stolen"], trials, "{out}\nstderr: {stderr}");
     // Require the standard-output pipe path specifically: the plain child is dumpable,
     // so the attacker can occasionally steal the token off the TCP answer too, which
     // must not let this control pass if pipe reading is broken.
-    assert_ne!(
-        c["stolen_from_stdout"], "0",
-        "{out}\nstderr: {}",
-        run.stderr
-    );
+    assert_eq!(c["stolen_from_stdout"], trials, "{out}\nstderr: {stderr}");
 }
