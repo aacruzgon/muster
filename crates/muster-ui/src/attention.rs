@@ -284,6 +284,10 @@ pub struct Attention {
     pub inboxes: Vec<(String, f64)>,
     /// The UI's own rules that hold now: the orchestrator silent with work waiting.
     pub silent: Option<String>,
+    /// The interrupt per project (docs/ui/DESIGN.md, section 12), when it holds: a
+    /// worker holds a claim there and the first responder is quiet while another
+    /// orchestrator is live. Never together with `silent`, which needs no one live.
+    pub quiet_projects: Vec<String>,
     /// Deferred tasks: scheduled to come back, with when.
     pub scheduled: Vec<(TaskId, Timestamp, String)>,
 }
@@ -385,6 +389,7 @@ impl Attention {
             written: scrape.as_ref().and_then(|s| s.sum("muster_notices_total")),
             inboxes,
             silent: silent(m),
+            quiet_projects: quiet_projects(m),
             scheduled,
         })
     }
@@ -405,6 +410,29 @@ fn silent(m: &Model<'_>) -> Option<String> {
             m.ago(r.last_seen)
         )
     })
+}
+
+/// Each project whose worker runs with no live orchestrator watching it, while another
+/// is live: the case the rule above misses, since it looks at all of them at once. With
+/// one orchestrator there is no other, so it never holds.
+fn quiet_projects(m: &Model<'_>) -> Vec<String> {
+    if !m.team.orchestrators.iter().any(|o| o.member.live(m.now)) {
+        return Vec::new();
+    }
+    m.team
+        .uncovered(m.now)
+        .filter_map(|(p, first)| {
+            let first = &first?.member;
+            let claims = p.holding.len();
+            let plural = if claims == 1 { "claim" } else { "claims" };
+            Some(format!(
+                "{}: {} silent {}, {claims} {plural} held",
+                p.key,
+                first.agent,
+                m.ago(first.last_seen?)
+            ))
+        })
+        .collect()
 }
 
 fn on_you(task: &TaskView) -> bool {

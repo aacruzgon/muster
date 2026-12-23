@@ -9,13 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::Timestamp;
 use muster_core::{AgentId, ProjectKey};
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, TOO_OLD, chip, health_spans, health_words, idle_words, keys_and_address,
-    liveness, more_marker, responder_words, tab_row,
+    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, keys_and_address, liveness,
+    more_marker, tab_row, team,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
@@ -313,7 +312,7 @@ fn wide(
     rows: &mut Vec<AgentId>,
 ) -> (u16, Column) {
     tab_row(m, c, Screen::Agents);
-    attention_line(m, c);
+    team::tab_line(m, c);
     let width = c.width();
     let left_w = (width * 34 / 100).clamp(42, 56);
     let right_x = left_w + 4;
@@ -337,261 +336,12 @@ fn wide(
     (most, column)
 }
 
-/// The idle workers as the overview counts and words them, in a short line's pen.
-fn idle(m: &Model<'_>) -> (String, Pen) {
-    let (words, ink) = idle_words(m, true);
-    let ink = match m.crew {
-        Yours::Known(_) => Ink::Fg,
-        _ => ink,
-    };
-    (words, Pen::new(ink))
-}
-
-/// How the attention line's counts are drawn; each form in [`FORMS`] is shorter than
-/// the one before it.
-struct Form {
-    /// Between two counts, and before `+N`.
-    gap: &'static str,
-    /// Between the health and the label.
-    before: &'static str,
-    label: &'static str,
-    /// Whether the blocked say how many of them are on you, which the chip covers.
-    on_you: bool,
-}
-
-/// The first is only for a pane of 130 columns or more.
-const FORMS: [Form; 4] = [
-    Form {
-        gap: "   ",
-        before: "    ",
-        label: "1st responder ",
-        on_you: true,
-    },
-    Form {
-        gap: " ",
-        before: "  ",
-        label: "1st ",
-        on_you: true,
-    },
-    Form {
-        gap: " ",
-        before: " ",
-        label: "1st ",
-        on_you: true,
-    },
-    Form {
-        gap: " ",
-        before: " ",
-        label: "1st ",
-        on_you: false,
-    },
-];
-
-/// The attention line between the chip and the name, as `form` draws it.
-fn counted(m: &Model<'_>, form: &Form) -> Vec<(String, Pen)> {
-    let k = m.counts;
-    let gap = form.gap;
-    let (idle, idle_pen) = idle(m);
-    let on_you = if form.on_you && k.on_you > 0 {
-        format!(" ({} on you)", k.on_you)
-    } else {
-        String::new()
-    };
-    let mut spans = vec![
-        (format!("{} working", k.working), Pen::new(Ink::Fg)),
-        (format!("{gap}idle "), Pen::new(Ink::Fg2)),
-        (idle, idle_pen),
-        (format!("{gap}ready "), Pen::new(Ink::Fg2)),
-        (k.ready.to_string(), Pen::new(Ink::Fg)),
-        (format!("{gap}blocked "), Pen::new(Ink::Fg2)),
-        (k.blocked.to_string(), Pen::new(Ink::Fg)),
-        (on_you, Pen::new(Ink::You)),
-        (format!("{gap}health "), Pen::new(Ink::Fg2)),
-    ];
-    spans.extend(health_spans(m));
-    spans.push((form.before.to_owned(), Pen::new(Ink::Fg2)));
-    spans.push((form.label.to_owned(), Pen::new(Ink::Fg2)));
-    spans
-}
-
-/// Who the attention line names, and what follows the name.
-struct Named {
-    who: String,
-    ink: Ink,
-    /// The project the named one answers for, said only where it all fits.
-    project: Option<ProjectKey>,
-    /// The other current orchestrators, counted after the name.
-    others: usize,
-    /// How long ago it was seen, when there are no others to count.
-    age: String,
-}
-
-impl Named {
-    fn alone(who: String, ink: Ink, age: String) -> Self {
-        Self {
-            who,
-            ink,
-            project: None,
-            others: 0,
-            age,
-        }
-    }
-
-    /// What follows the name in a form of `gap`.
-    fn after(&self, gap: &str) -> String {
-        if self.others > 0 {
-            format!("{gap}+{}", self.others)
-        } else {
-            self.age.clone()
-        }
-    }
-}
-
-/// Who answers for what needs you, as the attention line names it.
-fn named(m: &Model<'_>) -> Named {
-    // Where who is 1st isn't known, the overview's words for it.
-    if !m.team.responders_known() {
-        let (words, ink) = responder_words(m, true);
-        return Named::alone(words, ink, String::new());
-    }
-    let current: Vec<&Orchestrator> = m.team.current().collect();
-    if current.is_empty() {
-        return none_current(m);
-    }
-    let (named, project) = answering(m, &current);
-    let live = named.member.live(m.now);
-    let ink = if live { Ink::Agent } else { Ink::Fg2 };
-    let who = named.member.agent.to_string();
-    let others = current.len() - 1;
-    // With one orchestrator alone there is no other to tell it from, so no project is
-    // said: how long ago it was seen is, as the overview says it.
-    if others == 0 {
-        let quiet = if live { "" } else { "quiet " };
-        let age = named.member.last_seen;
-        let age = age.map_or_else(String::new, |at| format!(" · {quiet}{}", m.ago(at)));
-        return Named::alone(who, ink, age);
-    }
-    Named {
-        who,
-        ink,
-        project,
-        others,
-        age: String::new(),
-    }
-}
-
-/// The attention line of this tab: the counts, and who answers for what needs you.
-///
-/// Where it doesn't all fit, the name is the last thing cut: `for <project>` goes
-/// first, then the gaps close, then `(N on you)` goes, then the age.
-fn attention_line(m: &Model<'_>, c: &mut Canvas) {
-    let x = chip(m, c, 1, 1) + 3;
-    let named = named(m);
-    let width = c.width();
-    let room = |form: &Form| {
-        let taken: u16 = counted(m, form).iter().map(|(t, _)| cells(t)).sum();
-        width.saturating_sub(x + taken + 1)
-    };
-    let forms = &FORMS[usize::from(width < 130)..];
-    let shortest = &FORMS[FORMS.len() - 1];
-    // The longest form that holds the name whole, with what follows it or without.
-    let holds = |after: bool| {
-        forms.iter().find(|f| {
-            let after = if after {
-                named.after(f.gap)
-            } else {
-                String::new()
-            };
-            room(f) >= cells(&named.who) + cells(&after)
-        })
-    };
-    let (form, after) = if let Some(form) = holds(true) {
-        (form, named.after(form.gap))
-    } else if named.others > 0 {
-        // The count of the others stays, and the name is cut before it.
-        (shortest, named.after(shortest.gap))
-    } else {
-        (holds(false).unwrap_or(shortest), String::new())
-    };
-    let room = room(form);
-    let project = named
-        .project
-        .as_ref()
-        .map(|p| format!(" for {p}"))
-        .filter(|p| cells(&named.who) + cells(p) + cells(&after) <= room);
-
-    let mut x = x;
-    for (text, pen) in counted(m, form) {
-        x = c.text(x, 1, &text, pen);
-    }
-    let x = c.text_in(
-        x,
-        1,
-        &named.who,
-        room.saturating_sub(cells(&after)),
-        Pen::new(named.ink),
-    );
-    let x = project.map_or(x, |p| c.text(x, 1, &p, Pen::new(Ink::Fg2)));
-    let after_ink = if named.others > 0 {
-        Ink::Fg3
-    } else {
-        named.ink
-    };
-    c.text(x, 1, &after, Pen::new(after_ink));
-}
-
-/// With no current orchestrator there is none to name: how long since any was seen.
-fn none_current(m: &Model<'_>) -> Named {
-    let seen = m.team.orchestrators.iter();
-    let last = seen.filter_map(|o| o.member.last_seen).max();
-    let age = last.map_or_else(String::new, |at| format!(" · quiet {}", m.ago(at)));
-    Named::alone("none current".to_owned(), Ink::Fg3, age)
-}
-
-/// Of the current orchestrators, the one the attention line names: the first
-/// responder of the project of the top item that needs you, else the one seen last.
-fn answering<'o>(
-    m: &Model<'_>,
-    current: &[&'o Orchestrator],
-) -> (&'o Orchestrator, Option<ProjectKey>) {
-    let top = m.needs_you.first().and_then(|n| {
-        let project = &n.id.project;
-        let first = m
-            .team
-            .projects
-            .iter()
-            .find(|p| p.key == *project)?
-            .first
-            .as_ref()?;
-        let named = current.iter().find(|o| o.member.agent == *first)?;
-        Some((*named, Some(project.clone())))
-    });
-    top.unwrap_or_else(|| {
-        let mut latest = current[0];
-        for o in current {
-            if o.member.last_seen > latest.member.last_seen {
-                latest = o;
-            }
-        }
-        (latest, None)
-    })
-}
-
 fn left_column(page: &mut Page<'_, '_>, options: &Options) {
     orchestrators(page, options);
     people(page);
     untied(page);
     grid(page);
     rules(page);
-}
-
-/// `active 1m ago`, or `quiet 3 d`.
-fn activity(m: &Model<'_>, member: &Member) -> String {
-    match member.last_seen {
-        Some(at) if member.live(m.now) => format!("active {} ago", m.ago(at)),
-        Some(at) => format!("quiet {}", m.ago(at)),
-        None => "not recorded".to_owned(),
-    }
 }
 
 /// `claude · opus 5.5`, or what of it there is.
@@ -672,7 +422,7 @@ fn card(page: &mut Page<'_, '_>, o: &Orchestrator) {
             o.member.agent.to_string(),
             Pen::bold(ink),
         )
-        .right(w, activity(m, &o.member), Pen::new(ink));
+        .right(w, team::activity(m, &o.member), Pen::new(ink));
     let what = Line::default()
         .put(2, w.saturating_sub(2), make(&o.member), Pen::new(Ink::Fg2))
         .then(w, " · machine ", Pen::new(Ink::Fg3))
@@ -796,27 +546,17 @@ fn receipt(page: &mut Page<'_, '_>) {
     if m.team.inferred {
         return;
     }
-    let active: Vec<&ProjectTeam> = m.team.projects.iter().filter(|p| p.active()).collect();
     let mut warned = false;
-    for p in &active {
-        let first = p.first.as_ref().and_then(|a| m.team.orchestrator(a));
-        let words = match first {
-            None => format!("▲ {}: no first responder", p.key),
-            Some(o) if !o.member.live(m.now) => format!(
-                "▲ {}: first responder quiet {}",
-                p.key,
-                o.member.last_seen.map_or_else(String::new, |at| m.ago(at))
-            ),
-            Some(_) => continue,
-        };
+    for (p, first) in m.team.uncovered(m.now) {
+        let words = format!("▲ {}", team::warning(m, p, first));
         page.wrapped(0, &words, Pen::new(Ink::Warn));
         warned = true;
     }
     if !warned {
-        let words = if active.is_empty() {
-            "✓ no project has active work"
-        } else {
+        let words = if m.team.projects.iter().any(ProjectTeam::active) {
             "✓ every project with active work has a live one"
+        } else {
+            "✓ no project has active work"
         };
         page.wrapped(0, words, Pen::new(Ink::Fg2));
     }
@@ -861,7 +601,7 @@ fn others(page: &mut Page<'_, '_>, options: &Options) {
                 o.member.agent.to_string(),
                 Pen::new(Ink::Fg2),
             )
-            .right(w, activity(m, &o.member), Pen::new(Ink::Fg3));
+            .right(w, team::activity(m, &o.member), Pen::new(Ink::Fg3));
         page.row(&o.member.agent, [line]);
     }
 }
@@ -1336,18 +1076,6 @@ fn newest_note(m: &Model<'_>, s: &Strip, mut line: Line, at: u16, w: u16) -> Lin
     line.put(at, room, text, Pen::new(Ink::Fg2))
 }
 
-/// A clock time today, else the date.
-fn when(m: &Model<'_>, at: Timestamp) -> String {
-    let day = |t: Timestamp| t.to_zoned_datetime(m.tz.clone()).date();
-    if day(at) == day(m.now) {
-        m.clock(at)
-    } else {
-        at.to_zoned_datetime(m.tz.clone())
-            .strftime("%b %-d")
-            .to_string()
-    }
-}
-
 /// A worker with no claim: what it is, how long ago it was seen, and the task that
 /// places it.
 fn past_row(page: &mut Page<'_, '_>, past: &Past) {
@@ -1372,7 +1100,7 @@ fn past_row(page: &mut Page<'_, '_>, past: &Past) {
         "no claim · last held {}, {} {}",
         past.task,
         past.how,
-        when(m, past.at)
+        team::when(m, past.at)
     );
     let at = cols.agent + 1;
     let room = w.saturating_sub(at);
@@ -1416,7 +1144,9 @@ fn finished(page: &mut Page<'_, '_>, all: &[&Past], expand: bool) {
         .iter()
         .filter_map(|p| p.member.last_seen)
         .max()
-        .map_or_else(String::new, |at| format!(" · last seen {}", when(m, at)));
+        .map_or_else(String::new, |at| {
+            format!(" · last seen {}", team::when(m, at))
+        });
     let n = all.len();
     let tail = format!("{last}    e");
     let head = format!("+ {n} finished · ");
@@ -1636,15 +1366,6 @@ fn by_machine(page: &mut Page<'_, '_>, expand: bool) {
     }
 }
 
-/// Teal while the orchestrator was seen lately, gray once quiet.
-fn orchestrator_ink(m: &Model<'_>, o: &Orchestrator) -> Ink {
-    if o.member.live(m.now) {
-        Ink::Agent
-    } else {
-        Ink::Fg2
-    }
-}
-
 /// The head of the projects under no orchestrator, grouped by one.
 fn unanswered(m: &Model<'_>) -> &'static str {
     if m.team.responders_known() {
@@ -1669,7 +1390,7 @@ fn by_orchestrator(page: &mut Page<'_, '_>, expand: bool) {
         }
         left.retain(|p| p.first.as_ref() != Some(&o.member.agent));
         let w = page.w;
-        let ink = orchestrator_ink(m, o);
+        let ink = team::ink(m, o);
         page.push(
             Line::default()
                 .put(0, w, o.member.agent.to_string(), Pen::bold(ink))
@@ -1690,44 +1411,23 @@ fn by_orchestrator(page: &mut Page<'_, '_>, expand: bool) {
 /// The paused projects in one gray line, `short` for the narrow form.
 fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
     let m = page.m;
-    let paused: Vec<&ProjectTeam> = m
-        .team
-        .projects
-        .iter()
-        .filter(|p| p.paused && p.listed())
-        .collect();
+    let paused = team::paused(m);
     if paused.is_empty() {
         return;
     }
-    let since = |p: &ProjectTeam| {
-        p.first
-            .as_ref()
-            .and_then(|a| m.team.orchestrator(a))
-            .and_then(|o| Some((o.member.agent.clone(), o.member.last_seen?)))
-    };
     let words = if let [p] = paused.as_slice()
         && !short
     {
-        let first = since(p).map_or_else(
+        let first = team::first_seen_last(m, p).map_or_else(
             || "1st none".to_owned(),
-            |(agent, at)| format!("its 1st {agent} quiet since {}", when(m, at)),
+            |(agent, at)| format!("its 1st {agent} quiet since {}", team::when(m, at)),
         );
         format!(
             "{} · {} ready · no worker's claim · {first}",
             p.key, p.ready
         )
     } else {
-        paused
-            .iter()
-            .map(|p| {
-                let first = since(p).map_or_else(
-                    || "1st none".to_owned(),
-                    |(_, at)| format!("1st quiet since {}", when(m, at)),
-                );
-                format!("{} · {} ready · {first}", p.key, p.ready)
-            })
-            .collect::<Vec<_>>()
-            .join("   ")
+        team::paused_words(m, &paused)
     };
     let fold = if expand { "" } else { "    e" };
     let w = page.w;
@@ -1999,7 +1699,7 @@ fn narrow_chrome(m: &Model<'_>, c: &mut Canvas) {
         c.text_right(end, 0, dot, Pen::new(ink));
     }
     let k = m.counts;
-    let (idle, idle_pen) = idle(m);
+    let (idle, idle_pen) = team::idle(m);
     let at = c.spans(
         1,
         1,
@@ -2102,7 +1802,7 @@ fn narrow_lines(page: &mut Page<'_, '_>, options: &Options) {
                     .partition(|p| p.first.as_ref() == Some(&o.member.agent));
                 left = rest;
                 if !mine.is_empty() {
-                    let ink = orchestrator_ink(m, o);
+                    let ink = team::ink(m, o);
                     page.text(0, o.member.agent.to_string(), Pen::bold(ink));
                 }
                 for p in mine {

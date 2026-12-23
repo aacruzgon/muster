@@ -9,11 +9,13 @@ use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
-    more_marker, not_yet, push_words, responder_words, section, unread_words, window,
+    more_marker, not_yet, push_words, responder_words, section, team, unread_words, window,
 };
 use crate::canvas::{Canvas, List, Pen, Pixels, Target};
 use crate::graphic::{Axis, Graphic, Tone};
-use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
+use crate::model::{
+    Attention, ComingKind, Display, Freshness, LEASE, Model, Orchestrator, Strip, short,
+};
 use crate::theme::Ink;
 
 /// The one column: where it starts, how wide it is, and the last row it may use.
@@ -184,18 +186,21 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 }
 
 /// The agents, in at most `rows` rows: their head, a strip each and the first
-/// responder. When the strips don't fit, the list scrolls, as in the wide form.
+/// responder, or with several current orchestrators a line for each. When the strips don't fit, the list scrolls, as in the wide form.
 fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 {
     let top = y;
     let total = m.strips.len();
     let n = total.to_string();
     section(c, col.x, y, col.room, "AGENTS", &[(&n, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
-    // Apart from the strips: the head, the first responder and the blank under it.
+    let several = m.team.several();
+    let lines = several.as_ref().map_or(1, Vec::len);
+    // Apart from the strips: the head, those lines and the blank under them.
+    let apart = u16::try_from(lines + 2).unwrap_or(u16::MAX);
     let shown = window(
         total,
         2,
-        rows.saturating_sub(3),
+        rows.saturating_sub(apart),
         2,
         LEAST_STRIPS,
         c.agents_from(),
@@ -213,21 +218,59 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 
         more_marker(c, col.x, y, col.room, total - shown.end, false);
         y += 1;
     }
-    let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
-    let (responder, ink) = responder_words(m, true);
-    c.text_in(
-        at,
-        y,
-        &responder,
-        col.end().saturating_sub(at),
-        Pen::new(ink),
-    );
+    if let Some(current) = several {
+        for o in current {
+            orchestrator(m, c, col, y, o);
+            y += 1;
+        }
+        y -= 1;
+    } else {
+        let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
+        let (responder, ink) = responder_words(m, true);
+        c.text_in(
+            at,
+            y,
+            &responder,
+            col.end().saturating_sub(at),
+            Pen::new(ink),
+        );
+    }
     c.drew_agents(List {
         area: Rect::new(col.x, top, col.room, (y + 1).saturating_sub(top)),
         first: u16::try_from(shown.start).unwrap_or(u16::MAX),
         most: u16::try_from(total - shown.len()).unwrap_or(u16::MAX),
     });
     y + 2
+}
+
+/// `orchestrator orchestrator build-box ops web · 3m`: a current orchestrator's name
+/// without its machine, the machine, its projects and how long ago it was seen. Where
+/// it doesn't all fit, the projects and the machine are cut, then the age goes.
+fn orchestrator(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, o: &Orchestrator) {
+    let cells = |s: &str| u16::try_from(crate::canvas::width(s)).unwrap_or(u16::MAX);
+    let at = c.text(col.x, y, "orchestrator ", Pen::new(Ink::Fg3));
+    let name = o.member.agent.name();
+    let (second, projects) = team::answers(o);
+    let mark = if second { " 2nd" } else { "" };
+    let about = format!(" {} {}{mark}", o.member.agent.machine(), projects.join(" "));
+    let age = format!(" · {}", team::age(m, &o.member));
+    let room = col.end().saturating_sub(at);
+    let age = if cells(name).saturating_add(cells(&age)) <= room {
+        age
+    } else {
+        String::new()
+    };
+    let end = col.end().saturating_sub(cells(&age));
+    let pen = Pen::new(team::ink(m, o));
+    let next = c.text_in(at, y, name, end.saturating_sub(at), pen);
+    let next = c.text_in(
+        next,
+        y,
+        &about,
+        end.saturating_sub(next),
+        Pen::new(Ink::Fg2),
+    );
+    c.text(next, y, &age, Pen::new(Ink::Fg2));
 }
 
 /// Where a narrow strip's lease bar starts.

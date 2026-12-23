@@ -173,8 +173,21 @@ fn status_line(m: &Model<'_>, c: &mut Canvas, a: &Attention) {
         |p| format!("push: {p}"),
     );
     let x = c.text(x + 4, 1, &push, Pen::new(Ink::Fg3));
-    if let Some(silent) = &a.silent {
-        c.text(x + 4, 1, &format!("● {silent}"), Pen::bold(Ink::Alarm));
+    let interrupts: Vec<String> = a
+        .silent
+        .iter()
+        .chain(&a.quiet_projects)
+        .map(|i| format!("● {i}"))
+        .collect();
+    if !interrupts.is_empty() {
+        let room = c.width().saturating_sub(x + 4);
+        c.text_in(
+            x + 4,
+            1,
+            &interrupts.join("  "),
+            room,
+            Pen::bold(Ink::Alarm),
+        );
     }
 }
 

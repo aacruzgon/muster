@@ -15,6 +15,7 @@ mod narrow;
 mod overview;
 mod sheet;
 pub mod task;
+mod team;
 
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
@@ -324,46 +325,6 @@ fn failing_lines(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, room: u16, m
         y += 1;
     }
     y
-}
-
-/// The attention line, the second row of every screen.
-fn attention_line(model: &Model<'_>, c: &mut Canvas) {
-    let k = model.counts;
-    let x = chip(model, c, 1, 1) + 3;
-    let on_you = if k.on_you > 0 {
-        format!(" ({} on you)", k.on_you)
-    } else {
-        String::new()
-    };
-    let x = c.spans(
-        x,
-        1,
-        &[
-            (&format!("{} working", k.working), Pen::new(Ink::Fg)),
-            ("   ready ", Pen::new(Ink::Fg2)),
-            (&k.ready.to_string(), Pen::new(Ink::Fg)),
-            ("   claimed ", Pen::new(Ink::Fg2)),
-            (&k.claimed.to_string(), Pen::new(Ink::Fg)),
-            ("   blocked ", Pen::new(Ink::Fg2)),
-            (&k.blocked.to_string(), Pen::new(Ink::Fg)),
-            (&on_you, Pen::new(Ink::You)),
-            ("   deferred ", Pen::new(Ink::Fg2)),
-            (&k.deferred.to_string(), Pen::new(Ink::Fg)),
-            ("   closed today ", Pen::new(Ink::Fg2)),
-            (&k.closed_today.to_string(), Pen::new(Ink::Fg)),
-            ("   health ", Pen::new(Ink::Fg2)),
-        ],
-    );
-    let x = health_words(model, c, x, 1);
-    let (responder, ink) = responder_words(model, true);
-    c.spans(
-        x + 4,
-        1,
-        &[
-            ("1st responder ", Pen::new(Ink::Fg2)),
-            (&responder, Pen::new(ink)),
-        ],
-    );
 }
 
 /// `ok`, `ok · 1 warn`, `2 fail`: the checks in words, coloured only when not ok.

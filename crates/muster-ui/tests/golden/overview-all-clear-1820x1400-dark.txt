@@ -1,5 +1,5 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
-  ✓ nothing needs you    7 working   ready 5   claimed 7   blocked 0   deferred 2   closed today 33   health ok    1st responder …
+  ✓ nothing needs you    7 working ready 5 claimed 7 blocked 0 deferred 2 closed today 33 health ok  1st mac:alancruz-ad · 1m
 
  Nothing needs you.                         │ AGENTS 7 · calm: one line each ────────────────────────────────────────────────────
  checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago
