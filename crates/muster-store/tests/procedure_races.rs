@@ -448,7 +448,6 @@ async fn race<S>(
         &real,
         &control,
         &kept,
-        serial,
     ))
     .await;
     assert_eq!(seen, serial, "{name}'s control, one after the other");
@@ -474,7 +473,6 @@ async fn one_after_the_other<S>(
     real: &impl Fn(&S) -> (Act, Act),
     control: &impl Fn(&S) -> (Act, Act),
     kept: &impl AsyncFn(&Ring, &S, Judge) -> Result<(), String>,
-    serial: Serial,
 ) -> Serial {
     let mut held = Vec::new();
     for judge in [Judge::Store, Judge::Hand] {
