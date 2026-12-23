@@ -1264,6 +1264,9 @@ def pane_alive(meta):
 
 
 PANE_GRACE = 2.0  # seconds a gone pane gets before a worker counts as gone (pane_gone)
+# A pane check went unanswered for a whole grace period and none has been answered since: later
+# ones don't wait for Rex again, so `status` with Rex down doesn't wait per worker (#732).
+REX_SILENT = False
 
 
 def pane_gone(d, meta, grace=None):
@@ -1274,11 +1277,15 @@ def pane_gone(d, meta, grace=None):
     report its held messages as undelivered (#242). A new pane is checked until the period
     ends, not once: its first check may fail while Rex is slow to answer. A check Rex couldn't
     answer doesn't count: it is made again, and a pane Rex never answered for isn't gone. No
-    pane recorded: not gone."""
+    pane recorded: not gone. Once a whole grace period has passed without an answer (REX_SILENT),
+    a check Rex can't answer is made once, until it answers again."""
+    global REX_SILENT
     if not meta.get("block"):
         return False, meta
     first, alive = meta.get("block"), pane_alive(meta)
-    if alive:
+    if alive is not None:
+        REX_SILENT = False
+    if alive or (alive is None and REX_SILENT):
         return False, meta
     deadline = time.time() + (PANE_GRACE if grace is None else grace)
     while time.time() < deadline:
@@ -1288,8 +1295,11 @@ def pane_gone(d, meta, grace=None):
             meta = fresh
         if meta.get("block") != first or alive is None:
             alive = pane_alive(meta)
+            if alive is not None:
+                REX_SILENT = False
             if alive:
                 return False, meta
+    REX_SILENT = alive is None
     return alive is False, meta
 
 
@@ -4489,7 +4499,7 @@ def agy_sessions(include_discovered=True):
         rec = read_json(p)
         if not isinstance(rec, dict) or not rec.get("session") or not rec.get("block"):
             continue
-        if not pane_alive(rec):
+        if pane_alive(rec) is False:  # no answer isn't gone
             try:
                 os.remove(p)
             except OSError:
@@ -6034,20 +6044,26 @@ def snapshot(name, check_pane=True):
         else:
             # A live worker with a claim: restart its lease keeper if it died (#167).
             ensure_lease_keeper(d, name)
-    if check_pane and state == "blocked" and meta.get("block") and meta.get("agent", "claude") in ("claude", "agy"):
+    read_pane = check_pane and not REX_SILENT and meta.get("block")
+    if read_pane and state == "blocked" and meta.get("agent", "claude") in ("claude", "agy"):
         # Approving a prompt fires no hook, so the Notification hook's "blocked" would stay
         # until Stop; Rex's program status says when the worker is back at work.
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "working":
             st = set_status(d, "working")
             state = "working"
-    if check_pane and state == "working" and meta.get("block"):
+    if read_pane and state == "working":
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "blocked":
             why = ps.get("msg") or ps.get("kind") or "waiting on a prompt"
             st = set_status(d, "blocked", message="%s (answer in the pane)" % why)
             state = "blocked"
-    if state == "working" and st.get("turn", 0) == 0 and meta.get("block") \
+    if read_pane and state != "closed" and meta.get("agent") == "codex" \
+            and os.path.exists(os.path.join(d, CODEX_GAVE_UP)) and pane_alive(meta):
+        with contextlib.suppress(FileNotFoundError):  # another `status` restarts it then
+            os.unlink(os.path.join(d, CODEX_GAVE_UP))
+            ensure_codex_watcher(d, name, meta)
+    if read_pane and state == "working" and st.get("turn", 0) == 0 \
             and time.time() - meta.get("created", 0) > 5 and screen_has_trust_prompt(meta):
         st = dict(st, state="blocked", message="folder trust prompt: answer it in the pane")
         state = "blocked"
@@ -6362,6 +6378,14 @@ def final_text(items):
     return ((finals or msgs or [{}])[-1].get("text") or "").strip()
 
 
+CODEX_SILENT_SECONDS = 3600  # a Codex watcher gives up after this long without Rex answering
+CODEX_GAVE_UP = "watcher-gave-up"  # in its run dir: the next `status` that reaches Rex restarts it
+
+
+class WatchOver(Exception):
+    """Why a Codex worker's watcher is done."""
+
+
 def cmd_codex_watch(a):
     """Runs in the background for a Codex worker: records its state and reports, and pushes
     each report to the orchestrator, from the Codex daemon's events (outside Codex's sandbox)."""
@@ -6374,13 +6398,33 @@ def cmd_codex_watch(a):
     log = lambda msg: open(os.path.join(d, "events.log"), "a").write(
         "%s watcher %s\n" % (time.strftime("%H:%M:%S"), msg))
     last_pane_check = time.time()
+    silent_since = None  # monotonic time of the first of the checks Rex hasn't answered
+
+    def check_pane():
+        """Raise WatchOver once Rex says the pane is gone, or has answered no check for
+        CODEX_SILENT_SECONDS. Only the first is a death."""
+        nonlocal silent_since
+        alive = pane_alive(meta)
+        if alive is None:
+            now = time.monotonic()  # not the wall clock: a Mac's sleep isn't silence
+            silent_since = now if silent_since is None else silent_since
+            if now - silent_since >= CODEX_SILENT_SECONDS:
+                write_atomic(os.path.join(d, CODEX_GAVE_UP), "")
+                raise WatchOver("Rex hasn't answered for %d min" % (CODEX_SILENT_SECONDS // 60))
+            return
+        silent_since = None
+        if alive is False:
+            if load_status(d).get("state") != "closed":
+                set_status(d, "exited", message="the worker's pane or program is gone")
+            raise WatchOver("pane gone")
+
     while True:
         if time.time() - last_pane_check > 15:
             last_pane_check = time.time()
-            if pane_alive(meta) is False:
-                if load_status(d).get("state") != "closed":
-                    set_status(d, "exited", message="the worker's pane or program is gone")
-                log("pane gone; stopping")
+            try:
+                check_pane()
+            except WatchOver as e:
+                log("%s; stopping" % e)
                 return
         try:
             c = Codex(sock=meta.get("codex_sock"))
@@ -6402,8 +6446,7 @@ def cmd_codex_watch(a):
                     set_status(d, "blocked", message="the watcher found no Codex thread for this "
                                "worker; check its pane (a trust or login prompt?)")
                     deadline = time.time() + 180
-                if pane_alive(meta) is False:
-                    raise EOFError("pane gone")
+                check_pane()
                 time.sleep(2)
             c.result("thread/resume", {"threadId": thread, "excludeTurns": True})
             # Catch a turn that finished before we subscribed (or while disconnected).
@@ -6415,8 +6458,7 @@ def cmd_codex_watch(a):
             while True:
                 m = c.backlog.pop(0) if c.backlog else c.recv(15)
                 if m is None:
-                    if pane_alive(meta) is False:
-                        raise EOFError("pane gone")
+                    check_pane()
                     continue
                 method = m.get("method") or ""
                 p = m.get("params") or {}
@@ -6446,12 +6488,10 @@ def cmd_codex_watch(a):
                     codex_turn_started(d, a.name, meta, thread)
                 elif method == "turn/completed":
                     finish_codex_turn(d, meta, state, cx_file, p.get("turn") or {})
+        except WatchOver as e:
+            log("%s; stopping" % e)
+            return
         except EOFError as e:
-            if "pane gone" in str(e):
-                if load_status(d).get("state") != "closed":
-                    set_status(d, "exited", message="the worker's pane or program is gone")
-                log("pane gone; stopping")
-                return
             log("disconnected: %s" % e)
         except (CodexError, OSError, ValueError) as e:
             log("error: %s" % e)

@@ -937,13 +937,145 @@ class UnansweredPaneCheckTest(DeliverBase):
         self.assertEqual(seen, ["working", "working"])
         self.assertEqual(self.ra.load_status(d)["state"], "exited")
 
+    def watch(self, name, alive, thread="th-1", daemon=True, clock=None):
+        """Run NAME's Codex watcher until it ends, with `alive` answering its pane checks and a
+        daemon that never sends anything (or isn't there). THREAD None: none is found."""
+        d = self.ra.run_dir(name)
+        if thread:
+            self.ra.write_json(os.path.join(d, "codex.json"), {"thread": thread})
+        real, calls = time.time, []
+
+        class Daemon:
+            def __init__(self, **kw):
+                if not daemon:
+                    raise OSError("no daemon")
+                self.backlog = []
+
+            def result(self, *a, **kw):
+                return {"data": []}
+
+            def recv(self, timeout):
+                return None
+
+            def close(self):
+                pass
+
+        def check(meta):
+            calls.append(self.ra.load_status(d)["state"])
+            if len(calls) > 50:
+                self.fail("the watcher doesn't end")
+            return alive(len(calls))
+
+        ticks = [0]
+
+        def later():  # past the watcher's 15 s between pane checks
+            ticks[0] += 20
+            return real() + ticks[0]
+
+        with mock.patch.object(self.ra, "pane_alive", check), \
+                mock.patch.object(self.ra, "Codex", Daemon), \
+                mock.patch.object(self.ra, "find_codex_thread", lambda *a: None), \
+                mock.patch.object(self.ra.time, "time", later if not daemon else real), \
+                mock.patch.object(self.ra.time, "monotonic", clock or time.monotonic), \
+                mock.patch.object(self.ra.time, "sleep", lambda s: None):
+            self.ra.cmd_codex_watch(argparse.Namespace(name=name))
+        return calls
+
+    def test_the_codex_watchers_waits_keep_a_worker_rex_cannot_be_asked_about(self):
+        # While it looks for the thread, and while it waits for the thread's events.
+        for name, thread in (("w1", None), ("w2", "th-1")):
+            with self.subTest(thread=thread):
+                d, _ = self.make_run(name, agent="codex")
+                self.ra.set_status(d, "working")
+                calls = self.watch(name, lambda n: None if n == 1 else False, thread=thread)
+                self.assertEqual(calls, ["working", "working"])
+                self.assertEqual(self.ra.load_status(d)["state"], "exited")
+
+    def test_the_codex_watcher_ends_after_an_hour_without_an_answer_from_rex(self):
+        self.assertEqual(self.ra.CODEX_SILENT_SECONDS, 3600)
+        for name, daemon in (("s1", True), ("s2", False)):
+            with self.subTest(daemon=daemon):
+                d, _ = self.make_run(name, agent="codex")
+                self.ra.set_status(d, "working")
+                clock = [0]
+
+                def monotonic():
+                    clock[0] += 600
+                    return clock[0]
+
+                # Five unanswered checks, then an answer, which starts the hour again.
+                calls = self.watch(name, lambda n: True if n == 6 else None, daemon=daemon,
+                                   clock=monotonic)
+                self.assertEqual(len(calls), 6 + 7)
+                # Silence isn't a death: the worker stays as it was.
+                self.assertEqual(self.ra.load_status(d)["state"], "working")
+                with open(os.path.join(d, "events.log")) as f:
+                    self.assertIn("watcher Rex hasn't answered for 60 min", f.read())
+                # Once Rex answers again, `status` starts a new watcher, once.
+                started = []
+                with self.rex_exits(0, '{"child": {"pid": 1}}'), \
+                        mock.patch.object(self.ra, "ensure_codex_watcher",
+                                          lambda dd, n, m: started.append(n)):
+                    self.ra.snapshot(name)
+                    self.ra.snapshot(name)
+                self.assertEqual(started, [name])
+
+    def test_a_status_with_rex_down_waits_for_it_once_not_for_each_worker(self):
+        for name in ("q1", "q2"):
+            d, _ = self.make_run(name)
+            self.ra.set_status(d, "working")
+        asked, slept, code, real_sleep = [], [], [4], time.sleep
+
+        def rex(*a, check=True, timeout=None):
+            asked.append(a[-1] if a[0] == "block" else a[0])
+            return argparse.Namespace(returncode=code[0], stdout='{"child": {"pid": 1}}',
+                                      stderr="")
+
+        def sleep(s):
+            slept.append(s)
+            real_sleep(s)
+
+        with mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "PANE_GRACE", 0.3), \
+                mock.patch.object(self.ra.time, "sleep", sleep), \
+                mock.patch.object(self.ra, "live_claim", lambda dd: {"task": "t-1"}), \
+                mock.patch.object(self.ra, "muster_release_dead",
+                                  lambda *a: self.fail("released")), \
+                mock.patch.object(self.ra, "ensure_lease_keeper", lambda dd, n: None):
+            self.ra.snapshot("q1")
+            self.assertTrue(slept)
+            del asked[:], slept[:]
+            self.assertEqual(self.ra.snapshot("q2")["state"], "working")
+            # One check for the state and one for the claim; no screen or status read.
+            self.assertEqual((asked, slept), (["process", "process"], []))
+            code[0] = 0
+            self.ra.snapshot("q2")  # Rex answers again,
+            code[0] = 4
+            del slept[:]
+            self.ra.snapshot("q2")  # so the next silence gets its grace period again
+            self.assertTrue(slept)
+
+    def test_an_agy_session_record_outlives_a_check_rex_cannot_answer(self):
+        path = os.path.join(self.ra.AGY_SESSIONS, "agy-abc.json")
+        os.makedirs(self.ra.AGY_SESSIONS)
+        self.ra.write_json(path, {"name": "agy-abc", "session": "session:s", "block": "block:b"})
+        with self.rex_exits(4):
+            got = self.ra.agy_sessions(include_discovered=False)
+        self.assertEqual([r["name"] for r in got], ["agy-abc"])
+        self.assertTrue(os.path.exists(path))
+        with self.rex_exits(3):
+            self.assertEqual(self.ra.agy_sessions(include_discovered=False), [])
+        self.assertFalse(os.path.exists(path))
+
+
 class StatusNoCheckTest(DeliverBase):
     """`status --no-check`, which the Rex picker asks another host's task ids with."""
 
     def test_status_no_check_reads_the_runs_without_waiting_on_any_pane(self):
         # Two gone workers cost a checking `status` 2 s each, past the Rex picker's 4 s limit.
+        # Over 5 s old and on turn 0: a checking `status` also reads its screen for a trust prompt.
         for name in ("n1", "n2"):
-            d, _ = self.make_run(name)
+            d, _ = self.make_run(name, created=time.time() - 60)
             self.ra.set_status(d, "working")
             self.ra.write_json(os.path.join(d, "muster.json"), {"task": "t-" + name})
         out = io.StringIO()
