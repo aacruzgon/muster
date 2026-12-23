@@ -1295,8 +1295,6 @@ def pane_gone(d, meta, grace=None):
             meta = fresh
         if meta.get("block") != first or alive is None:
             alive = pane_alive(meta)
-            if alive is not None:
-                REX_SILENT = False
             if alive:
                 return False, meta
     REX_SILENT = alive is None
