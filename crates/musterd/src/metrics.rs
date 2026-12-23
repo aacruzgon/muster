@@ -634,7 +634,7 @@ fn write_gauges(text: &mut String, gauges: &Gauges) {
 
 /// `muster_inbox_unread`: the [`INBOX_UNREAD_SERIES_LIMIT`] deepest inboxes by name, and
 /// the rest summed under [`INBOX_UNREAD_OTHER_LABEL`], which no agent id can be, since every
-/// id has a `:`.
+/// id has a `:`; `muster_inbox_unread_other_inboxes` counts the inboxes in that sum.
 fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
     if inboxes.is_empty() {
         return;
@@ -652,6 +652,7 @@ fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
     {
         let sum: u64 = rest.iter().map(|inbox| inbox.unread).sum();
         let _ = writeln!(text, "{name}{{agent=\"{INBOX_UNREAD_OTHER_LABEL}\"}} {sum}");
+        gauge(text, "muster_inbox_unread_other_inboxes", "", rest.len());
     }
 }
 
@@ -848,6 +849,7 @@ database_user = "musterd"
             r#"muster_inbox_unread{agent="mac:w49"} 51"#,
             // The three past the 50 deepest: 50, 49 and 48.
             r#"muster_inbox_unread{agent="other"} 147"#,
+            "muster_inbox_unread_other_inboxes 3",
         ] {
             assert!(
                 output.lines().any(|line| line == expected),
