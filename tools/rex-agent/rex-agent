@@ -4572,7 +4572,10 @@ def agy_pane_deliver(rec, text, defer_if_busy=True):
     into the session's inbox and starts `agy-flush` to deliver as soon as the pane is idle."""
     if not rec or not rec.get("session") or not rec.get("block"):
         return False, "no Rex pane recorded for it"
-    if not pane_alive(rec):
+    alive = pane_alive(rec)
+    if alive is None:
+        return False, "Rex didn't answer, so it wasn't sent"
+    if not alive:
         return False, "its pane or program is gone"
     name = rec.get("name")
     ps = rex_program_status(rec)

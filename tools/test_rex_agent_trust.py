@@ -1070,6 +1070,14 @@ class UnansweredPaneCheckTest(DeliverBase):
         calls = self.watch("s3", answers.get, clock=lambda: next(clock))
         self.assertEqual(len(calls), 8)
 
+    def test_a_tell_to_an_agy_session_says_rex_did_not_answer(self):
+        rec = {"name": "agy-abc", "session": "session:s", "block": "block:b"}
+        for code, why in ((4, "Rex didn't answer"), (3, "its pane or program is gone")):
+            with self.subTest(code=code), self.rex_exits(code):
+                ok, note = self.ra.agy_pane_deliver(rec, "hi")
+                self.assertFalse(ok)
+                self.assertIn(why, note)
+
     def test_an_agy_session_record_outlives_a_check_rex_cannot_answer(self):
         path = os.path.join(self.ra.AGY_SESSIONS, "agy-abc.json")
         os.makedirs(self.ra.AGY_SESSIONS)
@@ -1287,7 +1295,6 @@ class CodexWatcherRestartTest(DeliverBase):
         for self.pane in (False, None):
             self.ra.snapshot("n2")
         self.assertEqual(self.started, [])
-
 
     def test_a_tell_starts_a_watcher_that_gave_up(self):
         self.codex("t1", codex_sock=os.path.join(self.tmp.name, "sock"), state="done")
