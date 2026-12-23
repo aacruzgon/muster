@@ -607,3 +607,393 @@ async fn the_answer_that_ends_a_run_hands_its_task_to_the_search_index() {
     assert_eq!(rig.show("uwb-1").await["status"], json!("closed"));
     assert_eq!(hits().await, 1);
 }
+
+// ---- The notices of a run ------------------------------------------------------------
+
+const HEAD_2: &str = "2222222222222222222222222222222222222222";
+
+/// A webhook's receiver on loopback: it refuses its first `refused` posts, and keeps the
+/// notices of the others.
+#[derive(Clone)]
+struct Phone {
+    refused: Arc<AtomicU32>,
+    got: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+async fn receive(
+    axum::extract::State(phone): axum::extract::State<Phone>,
+    axum::Json(batch): axum::Json<Value>,
+) -> axum::http::StatusCode {
+    let less = |n: u32| n.checked_sub(1);
+    let refused = phone
+        .refused
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+    if refused.is_ok() {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    let notices = batch["notices"].as_array().unwrap().clone();
+    phone.got.lock().unwrap().extend(notices);
+    axum::http::StatusCode::NO_CONTENT
+}
+
+impl Phone {
+    /// The phone and its URL.
+    async fn new() -> (Self, String) {
+        let phone = Self {
+            refused: Arc::new(AtomicU32::new(0)),
+            got: Arc::default(),
+        };
+        let app = Router::new()
+            .route("/", axum::routing::post(receive))
+            .with_state(phone.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (phone, url)
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.got.lock().unwrap().iter().map(line).collect()
+    }
+}
+
+/// A notice as its kind and its line.
+fn line(notice: &Value) -> String {
+    let text = |key: &str| notice[key].as_str().unwrap();
+    format!("{}: {}", text("kind"), text("summary"))
+}
+
+/// Asks `read` until it answers `true`.
+async fn until(what: &str, read: impl AsyncFn() -> bool) {
+    for _ in 0..200 {
+        if read().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
+}
+
+impl Rig {
+    /// The procedure `pr`, `who` subscribed to `kinds`, and the notifier running from now on.
+    async fn announcing(&self, subscribers: &[(&str, &[&str])]) {
+        let path = "/projects/uwb/procedures";
+        self.call(ORCH, "defineProcedure", path, Some(pr()), 200)
+            .await;
+        for (who, kinds) in subscribers {
+            let body = json!({ "notices": kinds });
+            self.call(who, "subscribe", "/subscriptions", Some(body), 200)
+                .await;
+        }
+        let cursor = self.dir.path().join("cursor");
+        notifier::write_cursor(&cursor, Versionstamp::at(Timestamp::now()).unwrap()).unwrap();
+        tokio::spawn(notifier::run(self.state.clone()));
+    }
+
+    async fn follow(&self, title: &str) {
+        let task = json!({"project": "uwb", "title": title, "procedure": "pr",
+            "evidence": {"issue": 9}});
+        self.call(ORCH, "createTask", "/tasks", Some(task), 201)
+            .await;
+    }
+
+    async fn inbox(&self, who: &str) -> Vec<String> {
+        let inbox = self
+            .call(who, "listInbox", "/inbox?after=0", None, 200)
+            .await;
+        inbox["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(line)
+            .collect()
+    }
+
+    /// Waits for `last` in `who`'s inbox. The notifier writes in the order of the commits, so
+    /// everything it says of an earlier one is written by then.
+    async fn told(&self, who: &str, last: &str) {
+        let what = format!("{who} is told {last:?}");
+        until(&what, async || {
+            self.inbox(who).await.iter().any(|l| l == last)
+        })
+        .await;
+    }
+
+    /// Waits until subscribers to `ready`, which `mac:orch` is, were told `times` times that
+    /// `task` is. It is only said of a task that is ready when the notifier reads the event,
+    /// so whoever would claim it waits for this first.
+    async fn ready(&self, task: &str, times: usize) {
+        let ready = format!("ready: {task}: ready");
+        let what = format!("{task} is ready {times} times");
+        until(&what, async || {
+            let told = self.inbox(ORCH).await;
+            told.iter().filter(|line| **line == ready).count() == times
+        })
+        .await;
+    }
+
+    /// Claims `task` once it was said to be ready.
+    async fn take(&self, who: &str, task: &str) -> Value {
+        self.ready(task, 1).await;
+        self.claim(who, task).await
+    }
+
+    async fn built(&self, task: &str, head: &str, token: Option<&Value>) {
+        let mut body = json!({"outcome": "pass", "evidence": {"head": head}, "report": "built"});
+        match token {
+            Some(token) => body["token"] = token.clone(),
+            None => body["force"] = json!(true),
+        }
+        self.report(WORKER, task, "build", body, 200).await;
+    }
+
+    async fn green(&self, task: &str, head: &str) {
+        let body = json!({"outcome": "pass", "evidence": {"head": head}});
+        self.report(ORCH, task, "ci", body, 200).await;
+    }
+
+    async fn raise(&self, task: &str, question: &str, to: &str) {
+        let path = format!("/tasks/{task}/decisions");
+        let body = json!({"question": question, "to": to});
+        self.call(WORKER, "raiseDecision", &path, Some(body), 200)
+            .await;
+    }
+
+    async fn answer(&self, who: &str, decision: &str, body: Value) {
+        let path = format!("/tasks/{decision}");
+        self.call(who, "answerDecision", &path, Some(body), 200)
+            .await;
+    }
+}
+
+/// One run from its claim to its close, sent back once: every notice of it, to whom, once and
+/// in order. The auditor holds its audit throughout, and its own passing verdict, which ends
+/// the audit's round, isn't told to it as the run going back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_tells_its_subscribers_its_holder_and_who_decides_once_each() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    let person: &[&str] = &["decision"];
+    rig.announcing(&[(ORCH, &["step", "ready"]), (PERSON, person)])
+        .await;
+    rig.follow("Fix it").await;
+    let working = rig.take(WORKER, "uwb-1").await;
+    rig.built("uwb-1", HEAD, Some(&working)).await;
+    let red = json!({"outcome": "fail", "reason": "clippy\nfails"});
+    rig.report(ORCH, "uwb-1", "ci", red, 200).await;
+    rig.built("uwb-1", HEAD_2, Some(&working)).await;
+    rig.raise("uwb-1", "Ship it?", "person").await;
+    rig.raise("uwb-1", "Squash?", ORCH).await;
+    rig.raise("uwb-1", "Rename?", "person").await;
+    rig.answer(PERSON, "uwb-1/decisions/3", json!({"answer": "no"}))
+        .await;
+    rig.green("uwb-1", HEAD_2).await;
+    let auditing = rig.take(AUDITOR, "uwb-2").await;
+    let verdict = json!({"outcome": "pass", "evidence": {"head": HEAD_2}, "token": auditing});
+    rig.report(AUDITOR, "uwb-1", "audit", verdict, 200).await;
+    rig.answer(ORCH, "uwb-1/decisions/2", json!({"answer": "no"}))
+        .await;
+    rig.answer(PERSON, "uwb-1/decisions/1", json!({"answer": "yes"}))
+        .await;
+    let merged = json!({"outcome": "pass", "evidence": {"head": HEAD_2}});
+    rig.report(ORCH, "uwb-1", "merge", merged, 200).await;
+
+    let done = "step: uwb-1 pr: merge → done (head 2222222)";
+    rig.told(ORCH, done).await;
+    assert_eq!(
+        rig.inbox(ORCH).await,
+        [
+            "ready: uwb-1: ready",
+            "step: uwb-1 pr: build → ci (head 1111111)",
+            "step: uwb-1 pr: ci failed → build (head 1111111): clippy fails",
+            "step: uwb-1 pr: build → ci (head 2222222)",
+            "decision: uwb-1: decision 2: Squash?",
+            "ready: uwb-2: ready",
+            "step: uwb-1 pr: ci → audit (head 2222222)",
+            "step: uwb-1 pr: audit → decisions (head 2222222)",
+            "step: uwb-1 pr: decisions → merge (head 2222222)",
+            done,
+        ]
+    );
+    assert_eq!(
+        rig.inbox(WORKER).await,
+        [
+            "sent_back: uwb-1: sent back to build (round 2): clippy fails",
+            "answered: uwb-1: decision 3 answered: no",
+            "answered: uwb-1: decision 2 answered: no",
+            "answered: uwb-1: decision 1 answered: yes",
+            "taken_back: uwb-1: the claim was taken back",
+        ]
+    );
+    assert_eq!(
+        rig.inbox(PERSON).await,
+        [
+            "decision: uwb-1: decision 1: Ship it?",
+            "decision: uwb-1: decision 3: Rename?",
+            "decision: uwb-1: decision 1 holds the run at decisions",
+        ]
+    );
+    assert_eq!(rig.show("uwb-2").await["status"], json!("in_progress"));
+    assert_eq!(rig.inbox(AUDITOR).await, [""; 0]);
+}
+
+/// A run that nobody holds and that goes back to its `work` step makes its task ready again,
+/// and whatever else voids an audit's round tells the audit's holder why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_sent_back_is_ready_again_and_a_voided_audit_tells_its_holder() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    rig.announcing(&[(ORCH, &["ready"])]).await;
+    rig.follow("Fix it").await;
+    rig.ready("uwb-1", 1).await;
+    rig.built("uwb-1", HEAD, None).await;
+    rig.green("uwb-1", HEAD).await;
+    rig.take("mac:a1", "uwb-2").await;
+    let head = json!({"outcome": "head", "evidence": {"head": HEAD_2}});
+    rig.report(ORCH, "uwb-1", "audit", head, 200).await;
+    let red = json!({"outcome": "fail", "reason": "red"});
+    rig.report(ORCH, "uwb-1", "ci", red, 200).await;
+    rig.ready("uwb-1", 2).await;
+    rig.built("uwb-1", HEAD_2, None).await;
+    rig.green("uwb-1", HEAD_2).await;
+    rig.take("mac:a2", "uwb-3").await;
+    let retry = json!({"outcome": "retry"});
+    rig.report(ORCH, "uwb-1", "audit", retry, 200).await;
+    rig.take("mac:a3", "uwb-4").await;
+    let detach = json!({"reason": "by hand"});
+    let path = "/tasks/uwb-1/procedure/detach";
+    rig.call(ORCH, "detachProcedure", path, Some(detach), 200)
+        .await;
+
+    // Sent back by an answer, with the audit's holder's verdict behind it, and then abandoned.
+    rig.follow("Again").await;
+    let working = rig.take(WORKER, "uwb-5").await;
+    rig.built("uwb-5", HEAD, Some(&working)).await;
+    rig.green("uwb-5", HEAD).await;
+    let auditing = rig.take("mac:a4", "uwb-6").await;
+    rig.raise("uwb-5", "Ship it?", "person").await;
+    let verdict = json!({"outcome": "pass", "evidence": {"head": HEAD}, "token": auditing});
+    rig.report("mac:a4", "uwb-5", "audit", verdict, 200).await;
+    let back = json!({"answer": "rename it", "send_back": true});
+    rig.answer(PERSON, "uwb-5/decisions/1", back).await;
+    rig.built("uwb-5", HEAD, Some(&working)).await;
+    rig.green("uwb-5", HEAD).await;
+    rig.take("mac:a5", "uwb-7").await;
+    let close = json!({"outcome": "wontfix", "token": working});
+    rig.call(WORKER, "closeTask", "/tasks/uwb-5/close", Some(close), 200)
+        .await;
+
+    let abandoned = "sent_back: uwb-7: its round is void (audit round 2 of uwb-5): \
+                     the run was abandoned";
+    rig.told("mac:a5", abandoned).await;
+    assert_eq!(rig.inbox("mac:a5").await, [abandoned]);
+    for (who, line) in [
+        (
+            "mac:a1",
+            "uwb-2: its round is void (audit round 1 of uwb-1): new head 2222222",
+        ),
+        (
+            "mac:a2",
+            "uwb-3: its round is void (audit round 2 of uwb-1): the step was retried",
+        ),
+        (
+            "mac:a3",
+            "uwb-4: its round is void (audit round 3 of uwb-1): by hand",
+        ),
+    ] {
+        assert_eq!(
+            rig.inbox(who).await,
+            [format!("sent_back: {line}")],
+            "{who}"
+        );
+    }
+    assert_eq!(rig.inbox("mac:a4").await, [""; 0], "its verdict passed");
+    assert_eq!(
+        rig.inbox(WORKER).await,
+        [
+            "answered: uwb-5: decision 1 answered, and the run sent back: rename it",
+            "sent_back: uwb-5: sent back to build (round 2): rename it",
+        ]
+    );
+    // uwb-1 once when it was made and once when it was sent back, held by nobody; uwb-5, which
+    // was held, only when it was made.
+    let ready = [
+        "uwb-1", "uwb-2", "uwb-1", "uwb-3", "uwb-4", "uwb-5", "uwb-6", "uwb-7",
+    ];
+    let ready = ready.map(|task| format!("ready: {task}: ready"));
+    assert_eq!(rig.inbox(ORCH).await, ready);
+}
+
+/// A failure that leads to a `decision` step goes on from there by itself, in the same commit:
+/// the holder is told where that left the run, with the failure's reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_through_a_decision_step_sends_the_holder_back_to_work() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    rig.announcing(&[(ORCH, &["ready"])]).await;
+    let asks = json!({"name": "asks", "step": [
+        {"name": "ask", "kind": "decision", "next": "build"},
+        {"name": "build", "kind": "work", "next": "ci"},
+        {"name": "ci", "kind": "check", "by": "anyone", "on_fail": "ask"}]});
+    let path = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", path, Some(asks), 200)
+        .await;
+    let task = json!({"project": "uwb", "title": "Fix it", "procedure": "asks"});
+    rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+        .await;
+    let working = rig.take(WORKER, "uwb-1").await;
+    let built = json!({"outcome": "pass", "report": "built", "token": working});
+    rig.report(WORKER, "uwb-1", "build", built, 200).await;
+    let red = json!({"outcome": "fail", "reason": "red"});
+    rig.report(ORCH, "uwb-1", "ci", red, 200).await;
+    let back = "sent_back: uwb-1: sent back to build (round 2): red";
+    rig.told(WORKER, back).await;
+    assert_eq!(rig.inbox(WORKER).await, [back]);
+}
+
+/// A webhook that takes only urgent notices gets a decision and a breach, and no other step.
+/// The breach's first push is refused: the retry reads its urgency from its event again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_for_urgent_notices_gets_decisions_and_breaches() {
+    let (phone, url) = Phone::new().await;
+    let hook = format!(
+        "push.webhook.phone.url = \"{url}\"\npush.webhook.phone.secret = \"{}\"\n\
+         push.webhook.phone.min_urgency = \"urgent\"\n",
+        "s".repeat(32)
+    );
+    let Some(rig) = rig_with(&hook).await else {
+        return;
+    };
+    let wait = jiff::SignedDuration::from_millis(100);
+    let schedule = musterd::config::RetrySchedule::new(wait, &[wait, wait, wait]).unwrap();
+    rig.state.notices().set_retry(schedule);
+    let target = json!({"target": "webhook:phone"});
+    rig.call(PERSON, "setPush", "/push", Some(target), 200)
+        .await;
+    rig.announcing(&[(PERSON, &["step", "decision"])]).await;
+    rig.follow("Fix it").await;
+    rig.built("uwb-1", HEAD, None).await;
+    rig.raise("uwb-1", "Ship it?", "person").await;
+    rig.green("uwb-1", HEAD).await;
+    let decision = "decision: uwb-1: decision 1: Ship it?";
+    until("the decision is pushed", async || {
+        phone.lines() == [decision]
+    })
+    .await;
+    rig.told(PERSON, "step: uwb-1 pr: ci → audit (head 1111111)")
+        .await;
+    phone.refused.store(1, Ordering::SeqCst);
+    // Merged while the audit was still to come.
+    let merged = json!({"outcome": "pass", "evidence": {"head": HEAD}});
+    rig.report(ORCH, "uwb-1", "merge", merged, 200).await;
+    let breach = "step: uwb-1 pr: breached at audit (head 1111111)";
+    until("the breach is pushed", async || {
+        phone.lines() == [decision, breach]
+    })
+    .await;
+    assert_eq!(phone.refused.load(Ordering::SeqCst), 0, "refused once");
+    assert_eq!(rig.inbox(PERSON).await.len(), 4);
+}

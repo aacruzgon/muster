@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, HistoryEntry, Lease,
-    Link, NewNotice, Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, Priority, Project,
-    ProjectKey, ProjectName, PushTarget, RepoMatch, SearchText, Subscription, Task, TaskId,
-    TaskKind, Title, Versionstamp,
+    AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, EventVerb,
+    HistoryEntry, Lease, Link, NewNotice, Note, NoteKind, Notice, NoticeKind, NoticeNumber,
+    Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RepoMatch, SearchText,
+    Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -3906,6 +3906,105 @@ async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
         .await
         .unwrap();
     assert_eq!(quiet.len(), 0);
+}
+
+/// No notice of any kind comes of an event an import wrote, whatever its verb, though each of
+/// these makes at least one when no import wrote it (docs/procedures.md, "Export, import and
+/// restore").
+#[tokio::test]
+async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:reader", None, &NoticeKind::SUBSCRIBER).await;
+    let task = fx.task().await;
+    let _ = fx.claim("mac:holder", &task).await;
+    let ready = fx.task().await;
+    let now = fx.clock.now();
+    let subscriptions = fx.mem.subscriptions(now).await.unwrap();
+    let mut sets = fx
+        .mem
+        .changes_since(Versionstamp::ZERO, super::PAGE)
+        .await
+        .unwrap();
+    let mut set = sets.pop().unwrap();
+    assert_eq!(set.entries[0].task.as_ref().unwrap().id, ready);
+    let held = serde_json::json!({"claim": {"agent": "mac:holder"}});
+    let run = serde_json::json!({"step": "ci", "round": 1, "ended": null});
+    let decision = serde_json::json!({"decision": {"n": 1, "question": "?", "options": [],
+        "to": "person", "by": "mac:holder", "at": now, "answer": "yes"}, "decisions": []});
+    let at = |id: &TaskId| muster_core::EventTask {
+        id: id.clone(),
+        ..set.entries[0].task.clone().unwrap()
+    };
+    let (of_task, of_ready) = (at(&task), at(&ready));
+    let mut kinds = BTreeSet::new();
+    for verb in EventVerb::ALL {
+        let after = match verb {
+            _ if verb.records_run() => &run,
+            _ if verb.records_decisions() => &decision,
+            _ => &held,
+        };
+        let entry = &mut set.entries[0];
+        entry.verb = verb;
+        entry.before = Some(held.clone());
+        entry.after = Some(after.clone());
+        let becomes_ready = matches!(
+            verb,
+            EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened
+        );
+        entry.task = Some(if becomes_ready { &of_ready } else { &of_task }.clone());
+        let normal = super::changeset_notices(&*fx.mem, &set, &subscriptions, now)
+            .await
+            .unwrap();
+        kinds.extend(normal.iter().map(|(n, _)| n.kind));
+        let silent = matches!(
+            verb,
+            EventVerb::Edited
+                | EventVerb::Revived
+                | EventVerb::Deferred
+                | EventVerb::Linked
+                | EventVerb::Unlinked
+                | EventVerb::ProcedureStarted
+                | EventVerb::StepReported
+        );
+        assert_eq!(normal.is_empty(), silent, "{verb:?}");
+        set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
+        let quiet = super::changeset_notices(&*fx.mem, &set, &subscriptions, now)
+            .await
+            .unwrap();
+        assert!(quiet.is_empty(), "{verb:?}: {quiet:?}");
+    }
+    for kind in [NoticeKind::Step, NoticeKind::Decision, NoticeKind::Answered] {
+        assert!(kinds.contains(&kind), "{kinds:?}");
+    }
+}
+
+/// A task's history is read a page at a time, to its end or to the event asked about: a run's
+/// reports can make the whole of it more than one reply may hold.
+#[tokio::test]
+async fn a_history_of_several_pages_is_read_up_to_its_event() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    let _ = fx.claim("mac:holder", &task).await;
+    let pages = super::PAGE.get() * 2;
+    for _ in 0..pages {
+        fx.note("mac:orch", &task).await;
+    }
+    let events = fx.mem.events(&task).await.unwrap();
+    assert!(events.len() > pages as usize);
+    let holder = async |event: &EventId| {
+        let past = super::past(&*fx.mem, &task, event).await.unwrap();
+        past.holder.map(|holder| holder.to_string())
+    };
+    let last = &events.last().unwrap().id;
+    assert_eq!(holder(last).await.as_deref(), Some("mac:holder"));
+    assert_eq!(holder(&events[0].id).await, None, "it stops at the event");
+    let mut read = 0;
+    let count = super::each_event(&*fx.mem, &task, |_| {
+        read += 1;
+        true
+    });
+    count.await.unwrap();
+    assert_eq!(read, events.len());
 }
 
 /// A read cut short isn't the feed's end: the notifier's next goes on past its last change

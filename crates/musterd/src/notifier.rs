@@ -14,9 +14,10 @@
 //! the feed from the overlap to the end, which after a burst of writes ran to gigabytes
 //! (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
-//! subscribers), and which tasks it left ready, and writes the notices into the inboxes
-//! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
-//! notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
+//! subscribers; [`muster_core::run_notices`] and [`muster_core::decision_notices`] for a
+//! procedure's run and a task's decisions), and which tasks it left ready, and writes the
+//! notices into the inboxes ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction,
+//! each written once). The notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
 //! `notifier_batch`, 5 seconds) and are then pushed to each recipient's target at once
 //! ([`crate::push`]). Each recipient's push runs on its own, so one that hangs
 //! holds back only that recipient's next batch, never another's (#219), and the feed reads
@@ -69,7 +70,7 @@
 //! `musterd` accepts a write.
 
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -80,12 +81,16 @@ use std::time::Duration;
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, EventFacts, EventVerb, HistoryEntry, LinkKind, NewNotice, Notice, NoticeKind,
-    NoticeNumber, PushBatch, PushTarget, Readiness, ReadinessFacts, Revision, SpawnRound, Status,
-    Subscription, Task, TaskId, Versionstamp, assess, deferral_source, event_notices, event_source,
-    ready_notices, revision_source, snapshot_blocked_on, snapshot_holder,
+    AgentId, DecisionAddressee, EventFacts, EventVerb, HistoryEntry, LinkKind, NewNotice, Notice,
+    NoticeKind, NoticeNumber, Past, PushBatch, PushTarget, Readiness, ReadinessFacts, Revision,
+    RunFacts, RunLabel, RunMove, SpawnRound, Status, Subscription, Task, TaskId, Versionstamp,
+    assess, decision_notices, deferral_source, event_notices, event_source, is_imported,
+    ready_notices, revision_source, run_notices, snapshot_holder,
 };
-use muster_store::{ChangeSet, FeedPaging, Owing, PendingPush, PushSettled, Store, StoreResult};
+use muster_store::{
+    ChangeSet, FeedPaging, HistoryRequest, Owing, PendingPush, PushSettled, ShowRequest, Store,
+    StoreResult,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskRun, JoinSet};
 
@@ -706,13 +711,11 @@ impl<S: Store + 'static> Notifier<S> {
         if notices.is_empty() {
             return Ok(());
         }
-        // Urgency is the notice's and its source event's (a block's `after`).
-        let mut blocked_on = HashMap::new();
-        for (notice, entry) in &notices {
-            if let Some(entry) = entry {
-                blocked_on.insert(key(notice), snapshot_blocked_on(entry.after.as_ref()));
-            }
-        }
+        // Urgency is the notice's and its source event's (a block's `after`, a breach's verb).
+        let sources: HashMap<NoticeKey, &HistoryEntry> = notices
+            .iter()
+            .filter_map(|(notice, entry)| Some((key(notice), (*entry)?)))
+            .collect();
         let new: Vec<NewNotice> = notices.into_iter().map(|(n, _)| n).collect();
         // The batch window is the process's own time, not a moment anything records.
         let now = Timestamp::now();
@@ -735,17 +738,16 @@ impl<S: Store + 'static> Notifier<S> {
             }
             self.state.notices().wake();
             for notice in written {
-                let on = blocked_on
+                let source = sources
                     .get(&(
                         notice.agent.clone(),
                         notice.kind,
                         notice.task.clone(),
                         notice.source.clone(),
                     ))
-                    .copied()
-                    .flatten();
+                    .copied();
                 let item = Outgoing {
-                    urgent: urgent(&notice, on),
+                    urgent: urgent(&notice, source),
                     notice,
                 };
                 let agent = item.notice.agent.clone();
@@ -1407,9 +1409,9 @@ async fn read_back<S: Store + 'static>(
         let tries = mine.iter().map(|owed| owed.tries).max().unwrap_or(0);
         let mut items = Vec::with_capacity(mine.len());
         for PendingPush { notice, .. } in mine {
-            let on = blocked_on(state.feed_store(), &notice).await;
+            let source = source_event(state.feed_store(), &notice).await;
             items.push(Outgoing {
-                urgent: urgent(&notice, on),
+                urgent: urgent(&notice, source.as_ref()),
                 notice,
             });
         }
@@ -1487,7 +1489,8 @@ async fn settle<S: Store>(
 /// had, and the numbers of those to give up: tried `most_tries` times, or made
 /// [`PUSH_RETRY_WINDOW`] before `now` or earlier. Without `most_tries` check only age
 /// and prepare nothing to send. Each keeps the urgency it was written with:
-/// a `blocked` is urgent when its source event blocked the task on a person.
+/// a `blocked` is urgent when its source event blocked the task on a person, and a `step` when
+/// its source event is a breach.
 async fn owed_items<S: Store>(
     store: &S,
     page: Vec<PendingPush>,
@@ -1507,29 +1510,35 @@ async fn owed_items<S: Store>(
             continue;
         }
         most = most.max(tries);
-        let on = blocked_on(store, &notice).await;
+        let source = source_event(store, &notice).await;
         items.push(Outgoing {
-            urgent: urgent(&notice, on),
+            urgent: urgent(&notice, source.as_ref()),
             notice,
         });
     }
     (items, most, given_up)
 }
 
-/// What a `blocked` notice's source event blocked its task on, from the task's history; none
-/// for another kind, or when the history can't be read.
-async fn blocked_on<S: Store>(store: &S, notice: &Notice) -> Option<muster_core::BlockedOn> {
-    if notice.kind != NoticeKind::Blocked {
+/// The event a notice came from, from its task's history, for the kinds whose urgency it says
+/// (`blocked` and `step`); none for another kind, or when the history can't be read.
+async fn source_event<S: Store>(store: &S, notice: &Notice) -> Option<HistoryEntry> {
+    if !matches!(notice.kind, NoticeKind::Blocked | NoticeKind::Step) {
         return None;
     }
     let (Some(task), Some(event)) = (&notice.task, &notice.event) else {
         return None;
     };
-    let events = store.events(task).await.ok()?;
-    events
-        .iter()
-        .find(|e| e.id == *event)
-        .and_then(|e| snapshot_blocked_on(e.after.as_ref()))
+    let mut found = None;
+    each_event(store, task, |entry| {
+        let is_it = entry.id == *event;
+        if is_it {
+            found = Some(entry);
+        }
+        !is_it
+    })
+    .await
+    .ok()?;
+    found
 }
 
 // ---- The facts ----------------------------------------------------------------------
@@ -1604,8 +1613,58 @@ pub async fn ready_scan<S: Store>(
     store.ready_revisions(now).await
 }
 
+/// The most text one page of a task's history holds: a run's reports alone can take a whole
+/// history past the SDK's reply limit (docs/concurrency.md, "No reply past the SDK's limit").
+const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(4 << 20).expect("not zero");
+
+/// Gives `next` each event of `task`'s history, in commit order, until it answers `false`. The
+/// history is read in pages bounded by their text ([`HISTORY_BYTES`]).
+async fn each_event<S: Store>(
+    store: &S,
+    task: &TaskId,
+    mut next: impl FnMut(HistoryEntry) -> bool,
+) -> StoreResult<()> {
+    let mut after = None;
+    loop {
+        let request = ShowRequest {
+            notes: None,
+            events: Some(HistoryRequest { after, limit: PAGE }),
+            bytes: HISTORY_BYTES,
+        };
+        let page = store.show(task, &request).await?;
+        for entry in page.events {
+            if !next(entry) {
+                return Ok(());
+            }
+        }
+        after = page.events_next;
+        if after.is_none() {
+            return Ok(());
+        }
+    }
+}
+
+/// What `task`'s history says up to `event`, with it; nothing if the task is gone.
+async fn past<S: Store>(
+    store: &S,
+    task: &TaskId,
+    event: &muster_core::EventId,
+) -> StoreResult<Past> {
+    let mut past = Past::default();
+    let read = each_event(store, task, |entry| {
+        past.then(&entry);
+        entry.id != *event
+    });
+    match read.await {
+        Ok(()) | Err(muster_store::StoreError::NotFound(_)) => Ok(past),
+        Err(e) => Err(e),
+    }
+}
+
 /// The notices one change set makes, with the event each came from: each event's own
-/// ([`muster_core::event_notices`]), and a `ready` for each task a close left ready.
+/// ([`muster_core::event_notices`], [`muster_core::decision_notices`] and, for a run's,
+/// [`run_event_notices`]), and a `ready` for each task a close left ready. An event an import
+/// wrote makes none of any kind.
 async fn changeset_notices<'a, S: Store>(
     store: &S,
     set: &'a ChangeSet,
@@ -1615,7 +1674,7 @@ async fn changeset_notices<'a, S: Store>(
     let mut out = Vec::new();
     for entry in &set.entries {
         // Imported history is visible on the feed but never goes to an inbox.
-        if entry.after.as_ref().is_some_and(|a| a["imported"] == true) {
+        if is_imported(entry) {
             continue;
         }
         let Some(task) = entry.task.as_ref().map(|t| &t.id) else {
@@ -1636,9 +1695,13 @@ async fn changeset_notices<'a, S: Store>(
             holder: holder.as_ref(),
             ready,
         };
-        for notice in event_notices(&facts, subscriptions, now) {
-            out.push((notice, Some(entry)));
+        let mut notices = event_notices(&facts, subscriptions, now);
+        notices.extend(decision_notices(entry, subscriptions, now));
+        if let Some(change) = RunMove::of(entry) {
+            let of_run = run_event_notices(store, set, entry, task, &change, subscriptions, now);
+            notices.extend(of_run.await?);
         }
+        out.extend(notices.into_iter().map(|notice| (notice, Some(entry))));
         if entry.verb == EventVerb::Closed {
             for link in store.links(task, NonZeroU32::MIN).await? {
                 if link.kind() == LinkKind::Blocks && link.from() == task {
@@ -1661,6 +1724,82 @@ async fn changeset_notices<'a, S: Store>(
     Ok(out)
 }
 
+/// The notices of `entry`, a run's event about `task` that says `change`
+/// ([`muster_core::run_notices`]), with the facts it takes: the run and its open decisions as
+/// the task's history has them at the event, the definition the run pinned, where the commit
+/// left the run, and who holds the task and the one the event made void.
+async fn run_event_notices<S: Store>(
+    store: &S,
+    set: &ChangeSet,
+    entry: &HistoryEntry,
+    task: &TaskId,
+    change: &RunMove,
+    subscriptions: &[Subscription],
+    now: Timestamp,
+) -> StoreResult<Vec<NewNotice>> {
+    let past = past(store, task, &entry.id).await?;
+    let current = match store.task(task).await {
+        Ok(task) => task,
+        Err(muster_store::StoreError::NotFound(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    // An import's `procedure_started` doesn't name the run it brought: the task does.
+    let run = past
+        .run
+        .or_else(|| current.procedure.as_deref().and_then(RunLabel::of));
+    let definition = match &run {
+        Some(run) => {
+            let version = Some(run.version);
+            match store.get_procedure(&task.project, &run.name, version).await {
+                Ok(found) => Some(found.definition),
+                Err(muster_store::StoreError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
+        }
+        None => None,
+    };
+    let landing = set
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let about = e.task.as_ref().filter(|t| &t.id == task)?;
+            Some((about.position, RunMove::of(e)?))
+        })
+        .max_by_key(|(position, _)| *position)
+        .map_or_else(|| change.clone(), |(_, last)| last);
+    // A round that is void stays so and its task can't be claimed again, so whoever holds it
+    // now held it then.
+    let voided_holder = match change.voided() {
+        Some(voided) => match store.task(voided).await {
+            Ok(voided) => voided.claim().map(|claim| claim.agent.clone()),
+            Err(muster_store::StoreError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    // An open decision is never dropped from its task, so one that was open then and isn't
+    // there now has been answered since.
+    let asks_person = current
+        .decisions
+        .iter()
+        .filter(|d| past.open.contains(&d.n) && d.to == DecisionAddressee::Person)
+        .map(|d| d.n)
+        .collect();
+    let ready = change.sends_back() && ready_task(store, task, now).await?.is_some();
+    let facts = RunFacts {
+        entry,
+        change,
+        landing: &landing,
+        run: run.as_ref(),
+        definition: definition.as_ref(),
+        holder: past.holder.as_ref(),
+        voided_holder: voided_holder.as_ref(),
+        asks_person: &asks_person,
+        ready,
+    };
+    Ok(run_notices(&facts, subscriptions, now))
+}
+
 /// The holder of `task`'s claim when a commit began: from the `before` of an event of the
 /// same change set that ended the claim, or else from the task's history before `event`.
 async fn commit_holder<S: Store>(
@@ -1679,25 +1818,7 @@ async fn commit_holder<S: Store>(
     }
     // Otherwise the task's history up to the event says who held it: a claim or a revive
     // starts a holder, an event that ends the claim ends it.
-    let events = match store.events(task).await {
-        Ok(events) => events,
-        Err(muster_store::StoreError::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut holder = None;
-    for e in &events {
-        if e.id == *event {
-            break;
-        }
-        match e.verb {
-            EventVerb::Claimed | EventVerb::Revived => holder = snapshot_holder(e.after.as_ref()),
-            EventVerb::Expired | EventVerb::Released | EventVerb::Closed | EventVerb::Blocked => {
-                holder = None;
-            }
-            _ => {}
-        }
-    }
-    Ok(holder)
+    Ok(past(store, task, event).await?.holder)
 }
 
 #[cfg(test)]

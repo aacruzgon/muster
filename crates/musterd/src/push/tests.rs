@@ -16,7 +16,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, HealthChange, HealthLevel, NewNotice, Notice, NoticeKind, NoticeNumber, PushTarget,
     WebhookName,
@@ -166,6 +166,19 @@ fn notice(n: u64, kind: NoticeKind, task: &str, source: &str, at: Timestamp) -> 
         health: None,
     }
     .numbered(NoticeNumber::new(n))
+}
+
+/// An event about a task, as a notice's source.
+fn event(verb: EventVerb, after: Option<serde_json::Value>) -> HistoryEntry {
+    HistoryEntry {
+        id: muster_core::EventId::new("ev").unwrap(),
+        task: None,
+        actor: muster_core::Actor::Agent(agent("mac:orch")),
+        verb,
+        before: None,
+        after,
+        at: noon(),
+    }
 }
 
 fn health(n: u64, level: HealthLevel, detail: &str, at: Timestamp) -> Notice {
@@ -471,11 +484,45 @@ fn kinds_and_urgency_filter_one_notice_at_a_time() {
     assert!(eligible(&urgent_only, &lease(4), noon()));
     // Urgency: health into fail, blocked on a person, lease_expiring.
     let blocked = notice(5, NoticeKind::Blocked, "uwb-1", "ev", noon());
-    assert!(urgent(&blocked, Some(muster_core::BlockedOn::Person)));
-    assert!(!urgent(&blocked, Some(muster_core::BlockedOn::External)));
+    let on = |on: &str| {
+        let after = serde_json::json!({"blocked": {"reason": "r", "on": on}});
+        event(EventVerb::Blocked, Some(after))
+    };
+    assert!(urgent(&blocked, Some(&on("person"))));
+    assert!(!urgent(&blocked, Some(&on("external"))));
     assert!(!urgent(&blocked, None));
     assert!(urgent(&fail.notice, None));
     assert!(!urgent(&warn.notice, None));
+}
+
+/// A decision and a breach's `step` are urgent, and a run's other notices aren't. Quiet hours
+/// hold the urgent ones too: only `health` entering `fail` may pass them.
+#[test]
+fn a_decision_and_a_breach_are_urgent_and_wait_out_quiet_hours() {
+    let of = |kind| notice(1, kind, "uwb-1", "ev", noon());
+    let breach = event(EventVerb::StepBreached, None);
+    let step = of(NoticeKind::Step);
+    assert!(urgent(&step, Some(&breach)));
+    for verb in EventVerb::ALL {
+        let source = event(verb, None);
+        let is_a_breach = verb == EventVerb::StepBreached;
+        assert_eq!(urgent(&step, Some(&source)), is_a_breach, "{verb:?}");
+        assert!(urgent(&of(NoticeKind::Decision), Some(&source)));
+        assert!(!urgent(&of(NoticeKind::Answered), Some(&source)));
+        assert!(!urgent(&of(NoticeKind::SentBack), Some(&source)));
+    }
+    assert!(!urgent(&step, None));
+    let quiet = hook(
+        "min_urgency = \"urgent\"\nquiet = \"16:00-18:00\"\nquiet_timezone = \"UTC\"\n\
+         quiet_allow_health_fail = true",
+    );
+    let after = noon() + SignedDuration::from_hours(2);
+    for kind in [NoticeKind::Decision, NoticeKind::Step] {
+        let item = |at| out(notice(1, kind, "uwb-1", "ev", at), true);
+        assert!(eligible(&quiet, &item(after), after), "{kind}");
+        assert!(!eligible(&quiet, &item(noon()), noon()), "{kind}");
+        assert!(!eligible(&quiet, &item(noon()), after), "{kind}");
+    }
 }
 
 /// `23:00-08:00` in Toronto: 23:00 is quiet, 08:00 isn't; both the notice's creation and
