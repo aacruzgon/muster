@@ -299,11 +299,14 @@ other and the orchestrator.
     allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
     all your deny rules and all your `ask` rules (your decision, 2026-12-22: not copying one would
     lose its restriction). An `ask` rule makes an interactive worker stop and ask; a headless one
-    can't ask, so it is refused. Agy ranks Ask above Allow, so an `ask` rule such as
-    `command(muster)` also overrides the worker's own `muster` allow rules. Both follow from agy's
-    docs and from other headless denials; neither was measured with an `ask` rule. It keeps no other
-    key of `permissions`, and its allow rules are an allowlist of one kind, so a kind agy adds later
-    is dropped too. It inherits **no `command(...)` rule**, whatever its shape: a matched command
+    can't ask, so it is refused. Agy ranks Ask above Allow from agy 1.6.2 on: before 1.6.2, a saved
+    `allow` rule overrode an `ask` rule for the same target (agy's 1.6.2 changelog). So on 1.6.2 or
+    later an `ask` rule such as `command(muster)` also overrides the worker's own `muster` allow
+    rules. The ranking follows from that changelog, and the refusal from agy's docs and other
+    headless denials; neither was measured with an `ask` rule. It keeps no other key of
+    `permissions`. The allow rules it inherits from yours are an allowlist of one kind, so a kind
+    agy adds later is dropped too; its settings file also holds the worker's own `write_file` and
+    `command` rules. It inherits **no `command(...)` rule**, whatever its shape: a matched command
     runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches any command
     whose first words are X,
     with any arguments after them (`command(cp)` allowed
@@ -322,8 +325,10 @@ other and the orchestrator.
     workspace without asking since 1.5.14 (not measured here), so there an `ask` or `deny` rule is
     what the worker's settings can add to stop the read. agy's changelog lists other protections
     that still apply, such as protected configuration files; the terminal sandbox also blocks reads
-    of some folders. In `accept-edits`, a headless worker was refused such a read (one run),
-    and by the docs an interactive one is prompted.
+    of some folders. A dropped `read_file` rule can still block a sandboxed command's read in auto
+    mode (agy's changelog, 1.5.22, has `read_file` and `write_file` rules feeding the terminal
+    sandbox; not measured here). In `accept-edits`, a headless worker was refused such a read
+    (one run), and by the docs an interactive one is prompted.
     It inherits **none of `read_url`, `execute_url`
     or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
     `read_url` domain joins the sandbox's network allowlist, so a sandboxed `curl` could send data
@@ -345,8 +350,9 @@ other and the orchestrator.
     touch <outside>` but ran `cp /etc/hosts <outside>` three times out of three, with no allow
     rule at all. `--mode accept-edits` refuses (headless) or prompts for every such command
     without a rule, `gh` and `git push` among them (the sandbox has no network); workers stay in
-    `--mode auto` by the user's decision. agy 1.6.1, which the Mac has now, still ran that `cp`
-    with no rule (1 of 1), and `accept-edits` refused it.
+    `--mode auto` by the user's decision. agy 1.6.1, which the Mac ran then (both machines run
+    1.6.2 now; checked 2026-12-22), still ran that `cp` with no rule (1 of 1), and `accept-edits`
+    refused it.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.
