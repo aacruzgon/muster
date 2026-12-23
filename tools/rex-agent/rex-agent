@@ -5894,6 +5894,8 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
                         rt.append(entry)
                         write_json(rt_file, rt)
                         note += "; its reply comes back to you"
+                    with contextlib.suppress(OSError):  # the message is sent all the same
+                        restart_codex_watcher(run_dir(target), target, meta)
                     return "codex worker %s: %s" % (target, note)
                 except (CodexError, OSError, EOFError) as e:
                     why = str(e)

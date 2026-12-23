@@ -1280,6 +1280,16 @@ class CodexWatcherRestartTest(DeliverBase):
         self.assertEqual(self.started, [])
 
 
+    def test_a_tell_starts_a_watcher_that_gave_up(self):
+        self.codex("t1", codex_sock=os.path.join(self.tmp.name, "sock"), state="done")
+        with mock.patch.object(self.ra, "codex_deliver", lambda *a, **kw: "started a turn"), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None):
+            note = self.ra.deliver("t1", "go on", sender="orch")
+        self.assertEqual(note, "codex worker t1: started a turn")
+        self.assertEqual(self.started, ["t1"])
+
+
 class StatusNoCheckTest(DeliverBase):
     """`status --no-check`, which the Rex picker asks another host's task ids with."""
 
