@@ -2860,6 +2860,83 @@ mod tests {
         assert!(ask_rx.try_recv().is_ok(), "not read after a good poll");
     }
 
+    /// What a poll didn't read is kept from the snapshot on screen, rather than lost.
+    #[test]
+    fn a_poll_follows_what_is_on_screen_rather_than_replacing_it() {
+        let mut view = still(None, None);
+        let polls = super::Waiting::default();
+        view.fresh = Some(std::sync::Arc::clone(&polls));
+        let at = view.snapshot.taken_at;
+        view.snapshot.samples.push(crate::snapshot::VitalSample {
+            at,
+            read_p95_ms: Some(3.0),
+            write_p95_ms: None,
+            memory: None,
+        });
+        let sampled = view.snapshot.samples.len();
+        super::leave(&polls, Snapshot::empty(at));
+        assert!(view.take_polls());
+        assert_eq!(view.snapshot.samples.len(), sampled, "the history is gone");
+    }
+
+    /// The poll's thread ends once the view is gone, rather than reading the server on for
+    /// no one.
+    #[test]
+    fn the_poll_reader_stops_once_the_view_is_gone() {
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::thread;
+        use std::time::Duration;
+
+        use muster::client::{Client, Policy};
+        use muster::config::{Environment, Settings};
+
+        // A server that isn't there: a port nothing listens on.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|l| l.local_addr())
+            .expect("a port")
+            .port();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let conf = dir.path().join("muster");
+        std::fs::create_dir(&conf).expect("made");
+        let config = format!("server = \"http://127.0.0.1:{port}\"\nmachine = \"mac\"\n");
+        std::fs::write(conf.join("config.toml"), config).expect("written");
+        let token = conf.join("token");
+        std::fs::write(&token, "stub-token\n").expect("written");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+        let settings = Settings::load(&Environment {
+            xdg_config_home: Some(dir.path().to_owned()),
+            ..Environment::default()
+        })
+        .expect("settings");
+        let client = || {
+            let policy = Policy {
+                unreachable: Duration::ZERO,
+                ..Policy::default()
+            };
+            Client::with_policy(
+                settings.server.clone(),
+                settings.token.clone(),
+                "mac:muster-ui".parse().expect("an agent"),
+                None,
+                policy,
+            )
+        };
+        let (waiting, ask) = super::spawn_reads(client(), client(), Duration::from_secs(600));
+        let end = Instant::now() + Duration::from_secs(30);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("no poll", &|| super::take(&waiting).is_some());
+        drop(waiting);
+        // The next poll finds no one to leave it for, and the reader's end of `ask` goes
+        // with its thread.
+        until("the reader still reads", &|| ask.send(()).is_err());
+    }
+
     /// While the loop is held, in a write to a stalled pane say, one snapshot waits for
     /// it however many polls go by, and taking it is as taking each in turn.
     #[test]
