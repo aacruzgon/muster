@@ -993,3 +993,84 @@ fn a_bad_key_in_an_import_marker_skips_only_itself() {
         );
     });
 }
+
+/// Re-audit of #665 (F1, GitHub #693): once the migrated prefix has expired, its empty page
+/// is not the end of the feed, because the compact feed follows it. A failed compact-feed
+/// span must survive the empty prefix page on the next call, so the reader reads the large
+/// commits one at a time instead of failing on every retry.
+#[test]
+fn an_expired_migrated_prefix_keeps_a_failed_span() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate_with(
+            &admin,
+            &crate::schema::MIGRATIONS[..10],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            server
+                .sql("CREATE event SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();")
+                .await
+                .unwrap();
+        }
+        let _ = migrate::migrate(&admin).await.unwrap();
+        // Stands for 30 days gone by: the compact feed's own first change sets have expired, so
+        // the first it still holds are stamped past the boundary.
+        server
+            .sql("UPDATE background_change:legacy SET prefix_end = (time::millis(time::now()) + 1500) * 65536 RETURN NONE")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        let options = as_user(&server, server.musterd().unwrap());
+        let store = SurrealStore::open(ConnectOptions {
+            max_reply: 1 << 20,
+            // Patient, so that on a loaded machine only a reply past the limit fails a call.
+            transaction_timeout: Duration::from_secs(60),
+            ..options
+        })
+        .await
+        .unwrap();
+        let limit = NonZeroU32::new(100).unwrap();
+        let paging = crate::FeedPaging::background();
+        let first = store
+            .changes_since_paged(Versionstamp::ZERO, limit, &paging)
+            .await
+            .unwrap();
+        let since = first[0].versionstamp;
+        server
+            .sql("DELETE background_legacy RETURN NONE")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            server
+                .sql(
+                    "CREATE event SET actor = 'admin', machine = 'musterd', verb = 'edited', \
+                     at = time::now(), after = { text: string::repeat('m', 614400) } RETURN NONE",
+                )
+                .await
+                .unwrap();
+        }
+        let mut log = Vec::new();
+        for _ in 0..8 {
+            let read = store.changes_since_paged(since, limit, &paging).await;
+            let done = read.is_ok();
+            log.push(read.map(|sets| sets.len()).map_err(|_| "failed"));
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            log,
+            [Err("failed"), Ok(2)],
+            "first call passes the limit, retry reads both one at a time: {log:?}"
+        );
+        assert!(!paging.cut_short());
+    });
+}

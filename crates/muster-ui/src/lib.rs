@@ -41,7 +41,7 @@ use anyhow::Context as _;
 use clap::Parser as _;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster::client::{Client, Reads};
+use muster::client::{Client, Policy, Reads};
 use muster::config::{Environment, Settings, agent_id};
 use muster_core::{AgentKind, TaskId};
 
@@ -133,6 +133,11 @@ pub fn run() -> anyhow::Result<()> {
 /// it is neither a person at a terminal nor a coding agent.
 pub const VIEWER: &str = "muster-ui";
 
+/// The pause between a request's tries while the server can't be reached, jittered by
+/// half either way: longer than the CLI's, which answers a person or an agent waiting,
+/// where the view just polls again.
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
 /// The CLI's clients, from its configuration: one reading as this machine's viewer,
 /// and one reading as you, `<machine>:human`, passively, for your push target and inbox
 /// alone.
@@ -141,16 +146,27 @@ fn clients() -> anyhow::Result<(Client, Client)> {
     let settings = Settings::load(&env).context("reading muster's config.toml")?;
     let identity = agent_id(settings.machine.clone(), Some(VIEWER)).context("naming the viewer")?;
     let you = agent_id(settings.machine, None).context("naming you")?;
-    let viewer = Client::new(
+    let policy = Policy {
+        backoff: RETRY_PAUSE,
+        ..Policy::default()
+    };
+    let viewer = Client::with_policy(
         settings.server.clone(),
         settings.token.clone(),
         identity,
         None,
+        policy,
     );
     // Passive: the server doesn't record you for these reads, so polling them doesn't make
     // you look present (GitHub #218).
-    let you = Client::new(settings.server, settings.token, you, Some(AgentKind::Human))
-        .with_reads(Reads::Passive);
+    let you = Client::with_policy(
+        settings.server,
+        settings.token,
+        you,
+        Some(AgentKind::Human),
+        policy,
+    )
+    .with_reads(Reads::Passive);
     Ok((viewer, you))
 }
 

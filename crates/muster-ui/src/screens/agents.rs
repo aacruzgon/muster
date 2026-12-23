@@ -14,7 +14,7 @@ use ratatui_core::layout::Rect;
 
 use super::{
     NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, keys_and_address, liveness,
-    more_marker, tab_row, team,
+    more_marker, tab_row, team, too_narrow,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
@@ -240,6 +240,10 @@ impl<'a, 'm> Page<'a, 'm> {
 /// Draws the tab in the form `screen` names, `options` as the keys left them; keeps
 /// `options.from` within the lines there are.
 pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &mut Options) -> Drawn {
+    // The live view comes in here, not through [`super::draw`], which asks the same.
+    if too_narrow(c) {
+        return Drawn::default();
+    }
     let mut rows = Vec::new();
     let (most, left) = if screen == Screen::Agents && c.width() >= NARROW_BELOW {
         let (most, left) = wide(m, c, options, &mut rows);
