@@ -73,8 +73,8 @@ fn moved(verb: EventVerb, from: &str, to: &str, more: (Json, Json)) -> HistoryEn
 struct Case {
     entry: HistoryEntry,
     last: bool,
-    /// Where the commit found the run, if not where the event did.
-    origin: Option<Option<&'static str>>,
+    /// Where the commit found the run.
+    origin: Option<String>,
     back: Option<Back>,
     holder: Option<&'static str>,
     voided_holder: Option<&'static str>,
@@ -85,9 +85,9 @@ struct Case {
 impl Case {
     fn of(entry: HistoryEntry) -> Self {
         Self {
+            origin: RunMove::of(&entry).unwrap().origin().map(str::to_owned),
             entry,
             last: true,
-            origin: None,
             back: None,
             holder: None,
             voided_holder: None,
@@ -109,7 +109,7 @@ impl Case {
             entry: &self.entry,
             change: &change,
             last: self.last,
-            origin: self.origin.unwrap_or(change.origin()),
+            origin: self.origin.as_deref(),
             run: Some(&run),
             definition: Some(&definition()),
             back: self.back.as_ref(),
@@ -281,10 +281,10 @@ fn a_run_that_comes_to_work_makes_its_task_ready() {
     assert_eq!(back.lines(NoticeKind::Ready), said);
     // It was ready before the commit too, or the commit started the run.
     for origin in [Some("build"), None] {
-        arrives.origin = Some(origin);
+        arrives.origin = origin.map(str::to_owned);
         assert_eq!(arrives.lines(NoticeKind::Ready), [""; 0], "{origin:?}");
     }
-    arrives.origin = None;
+    arrives.origin = Some("decisions".to_owned());
     arrives.last = false;
     assert_eq!(arrives.lines(NoticeKind::Ready), [""; 0], "it went on");
     for (verb, from, to, more) in [
