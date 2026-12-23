@@ -295,9 +295,11 @@ local exec_calls = array()
 local pick_calls = array()
 local api_calls = array()
 local client_calls = array()
+local log_calls = array()
 
 rex = {
   json = { decode = decode_fn, encode = json.encode },
+  log = function(msg) log_calls[#log_calls + 1] = msg end,
   match = { name = "<name>" },
   action = function(spec) actions[spec.name] = spec end,
   set = function(k, v) settings[k] = v end,
@@ -415,6 +417,7 @@ write_result({
   pick_calls = pick_calls,
   api_calls = api_calls,
   client_calls = client_calls,
+  log_calls = log_calls,
   has_resume_rule = settings["resume.trust.rex-agent"] ~= nil,
 })
 """
@@ -1334,7 +1337,8 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(
             read["argv"][5], f"return loadfile({json.dumps(AGENTS_LUA)})('agents').agent_panes()"
         )
-        self.assertEqual(status["argv"][1:], ["--host", "debian", "status", "--json"])
+        # --no-check: pane checks there would take 2 s for each worker whose pane is gone.
+        self.assertEqual(status["argv"][1:], ["--host", "debian", "status", "--json", "--no-check"])
         self.assertLessEqual(read["opts"]["timeout"] + status["opts"]["timeout"], 10)
 
         listed = self.run_lua(self.debian_up(mode="action", action_name="agents_list"))
@@ -1379,6 +1383,9 @@ class AgentsLuaTest(unittest.TestCase):
              "Error: connecting to Rex server: no such host"),
             ({"ok": False, "timed_out": True, "stdout": "", "stderr": ""}, "no answer in 5 s"),
             ({"ok": True, "code": 0, "stdout": "{bad", "stderr": ""}, "rex gave no list of panes"),
+            # A JSON object is no list either, though it decodes to a table as a list does.
+            ({"ok": True, "code": 0, "stdout": '{"a":1}\n', "stderr": ""},
+             "rex gave no list of panes"),
         ]
         for answer, why in cases:
             with self.subTest(why=why):
@@ -1396,6 +1403,59 @@ class AgentsLuaTest(unittest.TestCase):
                     self.MAC_LINES + ["Debian wasn't reached: " + why],
                 )
 
+    def test_an_answer_that_is_no_list_is_logged_and_an_empty_one_is_no_agents(self):
+        def answer(text):
+            scenario = self.debian_up()
+            scenario["rex_exec"]["debian do"] = {"ok": True, "code": 0, "stdout": text, "stderr": ""}
+            return self.go(scenario)
+
+        out = answer('{"error":"no"}\n')
+        self.assertEqual(out["log_calls"], [
+            'agents: `rex do` on debian answered with no list of panes: {"error":"no"}',
+        ])
+        # Rex prints an empty Lua table as {}: a Debian with no agents is no failure.
+        for text in ("{}\n", "[]\n"):
+            with self.subTest(text=text):
+                out = answer(text)
+                self.assertEqual([i["id"] for i in out["pick_calls"][0]["items"]], ["1", "2"])
+                self.assertEqual(out["log_calls"], [])
+
+    def test_rows_and_the_note_use_the_configured_name(self):
+        scenario = self.debian_up(debian="pc")
+        scenario["rex_exec"] = {"pc do": scenario["rex_exec"]["debian do"]}
+        out = self.go(scenario)
+        self.assertEqual(out["pick_calls"][0]["items"][2]["title"],
+                         "⚠︎ needs you · Claude · pc › agents › m-there")
+        status = next(c for c in out["exec_calls"] if c["argv"][0] == "/fake/bin/rex-agent")
+        self.assertEqual(status["argv"][1:3], ["--host", "pc"])
+
+        scenario["rex_exec"] = {"pc do": {"ok": False, "timed_out": True}}
+        items = self.go(scenario)["pick_calls"][0]["items"]
+        self.assertEqual(items[-1]["title"], "pc wasn't reached")
+
+    def test_a_long_error_from_rex_is_capped_at_200_characters(self):
+        stderr = "Error: " + "é" * 400
+        down = dict(self.mac_server(), debian="debian",
+                    rex_exec={"debian do": {"ok": False, "code": 1, "stdout": "", "stderr": stderr}})
+        why = self.go(down)["pick_calls"][0]["items"][-1]["subtitle"]
+        self.assertEqual(why, stderr[:199] + "…")
+
+    def test_debians_rows_without_their_string_ids_are_dropped(self):
+        good = self.debian_pane("d1", "good")
+        bad = []
+        for key in ("session_id", "window_id", "block_id"):
+            for value in (7, None):
+                pane = self.debian_pane("d2", "bad")
+                if value is None:
+                    del pane[key]
+                else:
+                    pane[key] = value
+                bad.append(pane)
+        scenario = self.debian_up()
+        scenario["rex_exec"]["debian do"] = self.ok(bad + ["junk", good])
+        titles = [i["title"] for i in self.go(scenario)["pick_calls"][0]["items"]]
+        self.assertEqual(titles[2:], ["… working · Claude · Debian › agents › good"])
+
     def test_no_agents_anywhere_but_an_unreached_debian_says_so(self):
         out = self.go({"debian": "debian", "rex_exec": {"debian do": {"ok": False, "timed_out": True}}})
         self.assertEqual(out["result"], "no agents; Debian wasn't reached: no answer in 5 s")
@@ -1409,6 +1469,9 @@ class AgentsLuaTest(unittest.TestCase):
         ):
             with self.subTest(answer=answer):
                 out = self.go(self.debian_up(status_exec=answer))
+                # A call that failed says why in Rex's log.
+                self.assertEqual([m.startswith("agents: no task ids from debian: ")
+                                  for m in out["log_calls"]], [] if answer["ok"] else [True])
                 items = out["pick_calls"][0]["items"]
                 self.assertEqual([i["id"] for i in items], ["1", "2", "3", "4", "5"])
                 self.assertEqual(items[2]["subtitle"], "approve")
@@ -1423,8 +1486,16 @@ class AgentsLuaTest(unittest.TestCase):
         out = self.go(self.debian_up(status_exec=self.ok(status)))
         self.assertEqual(out["pick_calls"][0]["items"][2]["detail"], "uwb-5")
 
+    def test_a_refused_status_logs_the_reason_not_the_usage_text(self):
+        stderr = "usage: rex-agent [-h] {" + "spawn," * 60 + "}\nrex-agent: error: unrecognized arguments: --no-check\n"
+        answer = {"ok": False, "code": 2, "stdout": "", "stderr": stderr}
+        self.assertEqual(self.go(self.debian_up(status_exec=answer))["log_calls"], [
+            "agents: no task ids from debian: rex-agent: error: unrecognized arguments: --no-check",
+        ])
+
     def test_debians_text_loses_its_control_characters(self):
-        pane = self.debian_pane("d1", "w\x1b[31m", msg="a\x07b\u202ec", session="s\nt")
+        pane = self.debian_pane("d1", "w\x1b[31m", msg="a\x07b\u202ec", session="s\nt",
+                                app="Cl\u202eaude\x07")
         scenario = self.debian_up()
         scenario["rex_exec"]["debian do"] = self.ok([pane])
         item = self.go(scenario)["pick_calls"][0]["items"][2]
@@ -1442,6 +1513,9 @@ class AgentsLuaTest(unittest.TestCase):
         self.assertEqual(titles[0], "… working · Claude · agents › mac-tab")
         self.assertEqual(len(titles), 4)
         self.assertEqual(out["api_calls"], [])
+        # The Mac's read is time-boxed too: with Debian's two calls it fits an action's 30 s.
+        local = next(c for c in out["exec_calls"] if c["argv"][1:2] == ["do"])
+        self.assertLessEqual(local["opts"]["timeout"], 5)
         focus = out["exec_calls"][-1]["argv"]
         self.assertEqual(focus[1:4], ["api", "call", "session.focus_block"])
         self.assertEqual(json.loads(focus[4]), {"session_id": "m-s", "block_id": "b9"})
