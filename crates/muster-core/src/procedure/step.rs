@@ -99,10 +99,14 @@ pub struct StepEvent {
     /// event for each `decision` step it passes, and a commit with a large report in each is a
     /// change set no reader of the feed can take (docs/concurrency.md, "No reply past the
     /// SDK's limit"). Only a `work` step's pass changes the report, so the store writes it in
-    /// that pass's event, the change's first `step_passed`.
+    /// that pass's event, the one with [`gave_report`](Self::gave_report): not always the
+    /// change's first `step_passed`, since a new head may enter a `decision` step that passes on
+    /// its own before the `work` step.
     pub after: Run,
     /// The supplied reason, when there is one.
     pub reason: Option<String>,
+    /// Whether this is the pass of a `work` step, which gave the change's report.
+    pub gave_report: bool,
 }
 
 /// The effects to write atomically. An empty event list means a repeat.
@@ -233,6 +237,7 @@ impl StepChange {
             verb,
             after,
             reason: reason.map(str::to_owned),
+            gave_report: false,
         });
     }
 
@@ -838,6 +843,11 @@ impl Evaluation<'_> {
         );
         change.advance(self, index)?;
         change.event(EventVerb::StepPassed, None);
+        if self.path[index].kind == StepKind::Work
+            && let Some(event) = change.events.last_mut()
+        {
+            event.gave_report = true;
+        }
         Ok(())
     }
 

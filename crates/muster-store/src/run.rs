@@ -790,8 +790,9 @@ pub(crate) async fn run_events(
         if let Some(reason) = &event.reason {
             to.insert("reason".to_owned(), json!(reason));
         }
-        // The pass that gave the report is the change's first.
-        if event.verb == EventVerb::StepPassed
+        // The pass of the `work` step that gave the report: a new head may have passed a
+        // `decision` step before it.
+        if event.gave_report
             && let Some(report) = report.take()
         {
             from.insert("report".to_owned(), json!(old_report));
