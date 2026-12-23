@@ -56,8 +56,19 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 1] =
-    [("listEvents", 503, "stub in routes/later.rs (roadmap R4)")];
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 11] = [
+    ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
+    ("defineProcedure", 503, "procedure transactions, muster-288"),
+    ("getProcedure", 503, "procedure transactions, muster-288"),
+    ("listProcedures", 503, "procedure transactions, muster-288"),
+    ("reportStep", 503, "procedure transactions, muster-288"),
+    ("checkGate", 503, "procedure transactions, muster-288"),
+    ("raiseDecision", 503, "procedure transactions, muster-288"),
+    ("answerDecision", 503, "procedure transactions, muster-288"),
+    ("listRuns", 503, "procedure transactions, muster-288"),
+    ("startProcedure", 503, "procedure transactions, muster-288"),
+    ("detachProcedure", 503, "procedure transactions, muster-288"),
+];
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in
 /// `components.responses.Problem` and `docs/cli-and-api.md`.
@@ -99,6 +110,9 @@ impl SpecOperation {
             .replace("{kind}", "blocks")
             .replace("{to}", "uwb-2")
             .replace("{key}", "uwb")
+            .replace("{name}", "pr")
+            .replace("{step}", "build")
+            .replace("{n}", "1")
             .replace("{address}", "mac%3Aw1");
         Req::new(Method::from_bytes(self.method.as_bytes()).unwrap(), path)
     }
@@ -2569,12 +2583,13 @@ async fn exercise_unimplemented_error_paths(
     .await;
 
     // The remaining stubs still validate authentication and their Problem responses.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 1] = [(
-        "listEvents",
-        Req::get("/v1/events"),
-        StatusCode::SERVICE_UNAVAILABLE,
-    )];
-    for (op_id, req, current_status) in unimplemented_reqs {
+    for (op_id, status, _) in UNIMPLEMENTED_SUCCESS {
+        let op = &CONTRACT.operations[op_id];
+        let mut req = op.request();
+        if op.method == "POST" {
+            req = req.key(srv.fresh_key()).json(&json!({}));
+        }
+        let current_status = StatusCode::from_u16(status).unwrap();
         srv.check(
             op_id,
             req.clone().no_token(),

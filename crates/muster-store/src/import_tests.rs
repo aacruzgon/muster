@@ -264,7 +264,13 @@ fn background_upgrade_preserves_the_prefix_without_reading_old_imports() {
               after = { imported: true, status: 'open', body: string::repeat('x', 16000) }; \
             COMMIT; \
             CREATE event:later SET actor = 'admin', machine = 'musterd', verb = 'edited', at = time::now();").await.unwrap();
-        let _ = migrate::migrate(&admin).await.unwrap();
+        let _ = migrate::migrate_with(
+            &admin,
+            &crate::schema::MIGRATIONS[..11],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
         // Resume the same migration after its data writes but before its version record.
         server.sql("DELETE schema_migration:11").await.unwrap();
         let _ = migrate::migrate(&admin).await.unwrap();

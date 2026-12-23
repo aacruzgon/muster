@@ -5,6 +5,8 @@ mod growing;
 mod machine;
 mod operation;
 mod problem;
+mod procedure;
+pub use procedure::*;
 mod response;
 mod schema;
 mod version;
@@ -94,6 +96,29 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
 /// written out by `cargo xtask openapi` (D4).
 #[derive(OpenApi)]
 #[openapi(components(schemas(
+    FieldValue,
+    StartBody,
+    SpawnBody,
+    StepBody,
+    ProcedureBody,
+    StartView,
+    SpawnView,
+    StepView,
+    DefinitionView,
+    ProcedureView,
+    ProcedureList,
+    StartProcedureBody,
+    DetachProcedureBody,
+    ReportStepBody,
+    RaiseDecisionBody,
+    AnswerDecisionBody,
+    DecisionView,
+    EvidenceView,
+    RunView,
+    ServesView,
+    GateView,
+    RunSummary,
+    RunList,
     TaskShape,
     TaskView,
     ClaimView,

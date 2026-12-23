@@ -228,6 +228,9 @@ enum Kind {
     Record(String),
     Array(Box<Self>),
     Set(Box<Self>),
+    /// `{ task: record<task>, round: int }`: an object of exactly these keys, of which only
+    /// an optional one may be absent.
+    Fields(Vec<(String, Self)>),
     Either(Vec<Self>),
 }
 
@@ -261,6 +264,9 @@ impl Kind {
             }
             *rest = after;
             return Some(Self::Literal(literal.to_owned()));
+        }
+        if eat(rest, '{') {
+            return Self::fields(rest);
         }
         let word = word(rest)?;
         Some(match word {
@@ -299,6 +305,23 @@ impl Kind {
         })
     }
 
+    /// The rest of an object's keys and their types, after its `{`.
+    fn fields(rest: &mut &str) -> Option<Self> {
+        let mut fields = Vec::new();
+        loop {
+            *rest = rest.trim_start();
+            let key = word(rest)?.to_owned();
+            if !eat(rest, ':') {
+                return None;
+            }
+            fields.push((key, Self::either(rest)?));
+            if !eat(rest, ',') {
+                break;
+            }
+        }
+        eat(rest, '}').then_some(Self::Fields(fields))
+    }
+
     /// The kind without `none`: `None` if that is all it was.
     fn required(&self) -> Option<Self> {
         match self {
@@ -335,6 +358,23 @@ impl Kind {
             }
             Self::Array(element) => Self::all_hold("type::is_array", element, x, depth),
             Self::Set(element) => Self::all_hold("type::is_set", element, x, depth),
+            Self::Fields(fields) => {
+                let key = format!("$e{depth}");
+                let names: Vec<String> = fields.iter().map(|(k, _)| format!("'{k}'")).collect();
+                let mut all = vec![
+                    format!("type::is_object({x})"),
+                    format!(
+                        "object::keys({x}).all(|{key}| {key} IN [{}])",
+                        names.join(", ")
+                    ),
+                ];
+                all.extend(
+                    fields
+                        .iter()
+                        .map(|(k, kind)| kind.holds(&format!("{x}.`{k}`"), depth + 1)),
+                );
+                format!("({})", all.join(" AND "))
+            }
             Self::Either(kinds) => {
                 let any: Vec<String> = kinds.iter().map(|kind| kind.holds(x, depth)).collect();
                 format!("({})", any.join(" OR "))
@@ -480,8 +520,23 @@ mod tests {
     }
 
     #[test]
+    fn an_object_literal_tests_its_keys_and_each_value() {
+        assert_eq!(
+            check("t", "x", "none | { a: int, b: none | string }").fails,
+            "!((`x` = NONE) OR (type::is_object(`x`) \
+             AND object::keys(`x`).all(|$e0| $e0 IN ['a', 'b']) \
+             AND (type::of(`x`.`a`) IN ['int', 'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32']) \
+             AND ((`x`.`b` = NONE) OR type::is_string(`x`.`b`))))"
+        );
+    }
+
+    #[test]
     fn a_definition_verify_cant_express_is_refused() {
         for definition in [
+            "{  }",
+            "{ a }",
+            "{ a: int",
+            "{ a: int, }",
             "decimal",
             "array<string, 3>",
             "'it\\'s'",

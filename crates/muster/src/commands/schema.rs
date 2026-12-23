@@ -212,8 +212,24 @@ mod tests {
         }
     }
 
+    /// The operations whose commands aren't built: step 4 of docs/procedures.md ("Building
+    /// it") adds the commands and their names here together.
+    const NOT_BUILT: &[&str] = &[
+        "defineProcedure",
+        "listProcedures",
+        "getProcedure",
+        "startProcedure",
+        "detachProcedure",
+        "reportStep",
+        "checkGate",
+        "raiseDecision",
+        "answerDecision",
+        "listRuns",
+    ];
+
     /// The table can't drift from the API: every operation's response is the schema of
-    /// its command's name, and the one operation with no body (`unlink`) is named.
+    /// its command's name, and the one operation with no body (`unlink`) is named. An
+    /// operation whose command isn't built has no name yet.
     #[test]
     fn every_operation_of_the_api_has_its_commands_name() {
         for op in OPERATIONS {
@@ -231,6 +247,10 @@ mod tests {
                 words.join("-")
             };
             let known = component(&name);
+            if NOT_BUILT.contains(&op.id) {
+                assert_eq!(known, None, "{} is named: drop it from NOT_BUILT", op.id);
+                continue;
+            }
             match op.response {
                 // `show --events` folds the events into the task's `TaskDetail`,
                 // `watch` prints the stream's items, not the subscription it makes, and

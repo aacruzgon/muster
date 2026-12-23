@@ -12,6 +12,7 @@ use muster_core::{
 use muster_store::{
     AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, Store, SurrealStore,
 };
+use muster_testkit::procedure::largest_run;
 use muster_testkit::surreal::ScratchServer;
 use serde_json::json;
 
@@ -20,7 +21,7 @@ use super::{
 };
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};
-use crate::admin::verify::{VerifyError, status_verbs};
+use crate::admin::verify::{LARGEST_RUN, RUN_PAGE as PAGE, VerifyError, status_verbs};
 use crate::admin::{Admin, sql::Endpoint};
 
 /// Writes through the store at least one of everything the schema holds: every table, every
@@ -302,10 +303,13 @@ async fn a_database_the_store_wrote_passes() {
     };
     everything(&store(&rig, &server).await).await;
     // Every live table has a row, except the uncommitted archive marker. A fresh database
-    // also has no migrated legacy prefix; only an upgrade populates that table.
+    // also has no migrated legacy prefix; only an upgrade populates that table. This fixture defines no procedures.
     let info = rows(&server, "INFO FOR DB").await;
     for table in info["tables"].as_object().unwrap().keys() {
-        if matches!(table.as_str(), "event_archive" | "background_legacy") {
+        if matches!(
+            table.as_str(),
+            "event_archive" | "background_legacy" | "procedure"
+        ) {
             continue;
         }
         let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
@@ -725,6 +729,179 @@ async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
     assert_eq!(error.exit_code(), ExitCode::Internal);
 }
 
+/// `ready` and a claim pass over a task whose run the store can't read, so `verify` names it:
+/// a run that doesn't decode, and a live one whose definition or step isn't there. A sound run,
+/// an ended one of a definition that is gone and a task with none are no finding.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_the_store_cant_read_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let run = |number: u32, change: &str| {
+        let run = format!(
+            "object::extend({{ name: 'pr', version: 1, step: 'build', \
+             since: '2026-11-24T12:00:00Z', round: 1, rounds: {{ build: 1 }}, heads: [], \
+             start: {{ issue: 541 }}, evidence: {{}}, authors: ['mac:a'], breaches: 0, \
+             report: 'built' }}, {change})"
+        );
+        task_row(number, &[("procedure", &run)])
+    };
+    let sound = [
+        run(201, "{}"),
+        run(202, "{ version: 9, ended: 'detached' }"),
+        task_row(203, &[]),
+    ];
+    let bad = [
+        "{ version: 9 }",
+        "{ step: 'audit' }",
+        "{ report: 5 }",
+        "{ evidence: 'none' }",
+        "{ start: { n: [1] } }",
+        "{ authors: ['nobody'] }",
+        "{ since: 'today' }",
+        "{ name: NONE, version: NONE }",
+        "{ name: { a: 1 }, version: [NULL] }",
+    ];
+    let mut bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
+    // As a damaged import leaves it: the check must go on past a project that is no record.
+    bad.push(run(220, "{}").replace("project: project:uwb", "project: 'uwb'"));
+    let time = "d'2026-11-25T10:00:00Z'";
+    server
+        .sql(&format!(
+            "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, repos: [], \
+             created_at: {time} }}; \
+             CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
+             version = 1, defined_by = 'mac:a', defined_at = {time}, \
+             definition = {{ step: [{{ name: 'build', kind: 'work' }}] }}; {}{}",
+            sound.concat(),
+            bad.concat()
+        ))
+        .await
+        .unwrap();
+    let line = run_finding(&rig, &server).await;
+    let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
+    let ids = ids.collect::<Vec<_>>().join(", ");
+    assert!(
+        line.ends_with(&format!(" 10 record(s): {ids}, ...")),
+        "{line}"
+    );
+}
+
+/// The one line `verify` prints about runs the store can't read.
+async fn run_finding(rig: &Rig, server: &ScratchServer) -> String {
+    let (tasks, events) = counts(server).await;
+    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
+    let out = ran.out.clone();
+    let error = chain(ran.err());
+    let found: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("a procedure run"))
+        .collect();
+    let [line] = found.as_slice() else {
+        panic!("{out}{error}");
+    };
+    (*line).to_owned()
+}
+
+/// The store decodes every step of a live run's definition, its `kind` and its spawned task's
+/// `exclude` with its name, so one it can't read is a finding for each live run of that
+/// definition, whichever step the run is at. An ended run's definition isn't read. (The
+/// re-audit of `4dd7fd1c` in PR #595: only the names were checked.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_whose_steps_the_store_cant_read_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let build = "{ name: 'build', kind: 'work' }";
+    let steps = [
+        // Read.
+        format!("[{build}, {{ name: 'audit', kind: 'task', task: {{ exclude: 'authors' }} }}]"),
+        format!("[{build}, {{ name: 'audit', kind: 'task', task: {{ title: 'A' }} }}]"),
+        // Not read.
+        "[{ name: 'build', kind: 'later' }]".to_owned(),
+        "[{ name: 'build' }]".to_owned(),
+        format!("[{build}, {{ name: 'audit', kind: 'later' }}]"),
+        format!("[{build}, {{ name: 'audit', kind: 'task', task: {{ exclude: 'nobody' }} }}]"),
+        format!("[{build}, {{ kind: 'work' }}]"),
+        format!("[{build}, 5]"),
+        "'build'".to_owned(),
+    ];
+    let time = "d'2026-11-25T10:00:00Z'";
+    let mut rows = vec![format!(
+        "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, \
+         repos: [], created_at: {time} }};"
+    )];
+    for (number, steps) in (1..).zip(&steps) {
+        let run = |end: &str| {
+            format!(
+                "{{ name: 'pr', version: {number}, step: 'build', since: '2026-11-24T12:00:00Z', \
+                 round: 1, rounds: {{ build: 1 }}, heads: [], start: {{}}, evidence: {{}}, \
+                 authors: ['mac:a'], breaches: 0{end} }}"
+            )
+        };
+        rows.push(format!(
+            "CREATE procedure:['uwb', 'pr', {number}] SET project = project:uwb, name = 'pr', \
+             version = {number}, defined_by = 'mac:a', defined_at = {time}, \
+             definition = {{ step: {steps} }}; {}{}",
+            task_row(number, &[("procedure", &run(""))]),
+            task_row(100 + number, &[("procedure", &run(", ended: 'done'"))]),
+        ));
+    }
+    server.sql(&rows.concat()).await.unwrap();
+    let line = run_finding(&rig, &server).await;
+    let ids = (3..8).map(|n| format!("task:['uwb', {n}]"));
+    let ids = ids.collect::<Vec<_>>().join(", ");
+    assert!(
+        line.ends_with(&format!(" 7 record(s): {ids}, ...")),
+        "{line}"
+    );
+}
+
+/// `verify` reads runs a page at a time, and a page of the largest a valid definition allows
+/// fits in the longest answer it takes, in four-byte text and in three-byte. One more than a
+/// page is read here, and the finding names the one on the second page. (The re-audit of
+/// `4dd7fd1c` in PR #595: 50 to a page came to 24 MB, and `verify` said it couldn't reach
+/// SurrealDB.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_the_largest_runs_is_read() {
+    for text in ["\u{1f980}", "\u{2713}"] {
+        let Some((server, rig)) = migrated().await else {
+            return;
+        };
+        let mut run = largest_run(text);
+        let size = run.to_string().len();
+        assert!(size <= LARGEST_RUN, "{size}");
+        run.as_object_mut().unwrap().remove("ended");
+        let steps: Vec<_> = (0..16)
+            .map(|n| json!({"name": format!("{n:0>64}"), "kind": "record"}))
+            .collect();
+        let time = "d'2026-11-25T10:00:00Z'";
+        server
+            .sql(&format!(
+                "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', \
+                 next_number: 300, repos: [], created_at: {time} }}; \
+                 CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
+                 version = 1, defined_by = 'mac:a', defined_at = {time}, definition = {};",
+                json!({"step": steps})
+            ))
+            .await
+            .unwrap();
+        let last = u32::try_from(PAGE).unwrap() + 1;
+        for number in 1..=last {
+            if number == last {
+                run["step"] = json!("gone");
+            }
+            let row = task_row(number, &[("procedure", &run.to_string())]);
+            server.sql(&format!("OPTION IMPORT; {row}")).await.unwrap();
+        }
+        let line = run_finding(&rig, &server).await;
+        assert!(
+            line.ends_with(&format!(" 1 record(s): task:['uwb', {last}]")),
+            "{line}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     let Some((server, rig)) = migrated().await else {
@@ -738,7 +915,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 11\n"
+         verify: the database records no schema migration, the manifest 12\n"
     );
     assert!(ran.result.is_err());
 }
@@ -751,7 +928,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 12, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 13, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -760,7 +937,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
-    assert!(chain(error).contains("this binary checks schema 11"));
+    assert!(chain(error).contains("this binary checks schema 12"));
 }
 
 #[tokio::test]
@@ -789,7 +966,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 11"), "{shown}");
+    assert!(shown.contains("this binary checks schema 12"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's

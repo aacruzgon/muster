@@ -33,8 +33,8 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use muster_core::{
     Actor, AgentId, BlockedOn, EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition,
-    InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness, ReadinessFacts,
-    Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
+    InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness, Revision, Status,
+    SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
@@ -73,13 +73,24 @@ const TO_SEQ: Param = Param::new("to_seq");
 const READY_PAGE: i64 = 200;
 
 /// [`Task::text_len`] of a task row, in SurrealQL: `string::len` counts characters, as
-/// `text_len` does. `labels` is a set, which `array::join` takes only as an array. A macro, so
-/// that `concat!` splices it into the queries' literals.
+/// `text_len` does. `labels` is a set, which `array::join` takes only as an array.
+/// `encoding::json::encode` writes the compact JSON `text_len` counts of a run, as it does of an
+/// event's snapshots, and takes a value of any type, so a malformed run fails its own decode and
+/// not the page. No closures (`array::map`): 4.0.1 spends time on one for every row, even where
+/// the `IF` around it skips it. A macro, so that `concat!` splices it into the queries' literals.
 macro_rules! text_len {
     () => {
         "string::len(title) + string::len(body) + string::len(array::join(<array> labels, '')) \
         + string::len(array::join(acceptance, '')) + string::len(array::join(files, '')) \
-        + string::len(blocked.reason ?? '') + string::len(report ?? '')"
+        + string::len(blocked.reason ?? '') + string::len(report ?? '') \
+        + (IF procedure = NONE AND decisions = NONE { 0 } ELSE { \
+            (IF procedure = NONE { 0 } ELSE { string::len(encoding::json::encode( \
+                [procedure.report, procedure.start, IF type::is_object(procedure.evidence) { \
+                    object::values(procedure.evidence).fields } ELSE { [] }])) }) \
+            + (IF decisions = NONE { 0 } ELSE { \
+                string::len(array::join(decisions.question, '')) \
+                + string::len(array::join(array::flatten(decisions.options), '')) \
+                + string::len(array::join(decisions[WHERE answer != NONE].answer, '')) }) })"
     };
 }
 pub(crate) use text_len;
@@ -167,11 +178,15 @@ const SIZED_BY_ID: &str = concat!(
 // SurrealDB 4.0.1 seeks both columns of `task_status` only with grouped equality pairs
 // (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
 const READY_IN_PROJECT: &str = concat!(
-    "SELECT *, record::id(id) AS key, ",
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, ",
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
@@ -194,18 +209,22 @@ const READY_IN_PROJECT: &str = concat!(
 // read for the page's rows only. Inside the status pages they were read for every one of the
 // `$upto` rows of each status, so a page further in cost more (GitHub #345).
 const READY_EVERYWHERE: &str = concat!(
-    "SELECT *, id<-blocks<-task.status AS blocker_statuses, \
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "id<-blocks<-task.status AS blocker_statuses, \
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key, ",
     text_len!(),
     " AS size \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, ",
     text_len!(),
     " AS size \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
@@ -310,6 +329,9 @@ pub(crate) enum BadRecord {
     /// A record's fields don't fit their types.
     #[error("a stored record doesn't decode")]
     Fields(#[source] serde_json::Error),
+    /// A live run names a step absent from its definition.
+    #[error("missing pinned procedure step")]
+    ProcedureStep,
     /// A record's key isn't what its table's ids are.
     #[error("a record key that isn't a {0}'s")]
     Key(&'static str),
@@ -440,6 +462,21 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
     let id = task_id(serde_json::from_value(key).map_err(BadRecord::Fields)?)?;
     fields.remove("project");
     fields.insert("id".to_owned(), serde_json::Value::String(id.to_string()));
+    // The SDK renders a record link as SQL in JSON. A task key contains only a
+    // project slug (which needs no string escapes) and a positive integer.
+    if let Some(parent) = fields.get_mut("serves").and_then(|v| v.get_mut("task")) {
+        let (project, number) = parent
+            .as_str()
+            .and_then(|id| id.strip_prefix("task:['"))
+            .and_then(|id| id.strip_suffix(']'))
+            .and_then(|id| id.split_once("',"))
+            .ok_or(BadRecord::Key("serves.task"))?;
+        let number = number
+            .trim()
+            .parse()
+            .map_err(|_| BadRecord::Key("serves.task"))?;
+        *parent = serde_json::Value::String(task_id((project.to_owned(), number))?.to_string());
+    }
     let record: TaskRecord =
         serde_json::from_value(serde_json::Value::Object(fields)).map_err(BadRecord::Fields)?;
     Task::try_from(record).map_err(BadTask::Invariant)
@@ -448,10 +485,8 @@ pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
 /// A task and what `ready` needs to judge it. The task comes without its large fields
 /// ([`READY_IN_PROJECT`]'s `OMIT`), so it is never handed out: `size` is what they held.
 struct Candidate {
-    task: Task,
+    loaded: crate::commit::Loaded,
     size: u64,
-    blocker_statuses: Vec<Status>,
-    parent_defer_until: Option<Timestamp>,
 }
 
 /// Splits a candidate row into the task and the facts read beside it. The fields the query
@@ -460,26 +495,12 @@ fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
     let serde_json::Value::Object(mut fields) = row else {
         return Err(BadRecord::NotObject.into());
     };
-    let mut extra = |name: &str| {
-        fields
-            .remove(name)
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()))
-    };
-    let blocker_statuses: Vec<Status> =
-        serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
-    let parent_defer: Vec<Option<Timestamp>> =
-        serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
     let size: u64 = serde_json::from_value(fields.remove("size").unwrap_or_default())
         .map_err(BadRecord::Fields)?;
-    fields.insert("body".to_owned(), serde_json::Value::String(String::new()));
-    for omitted in ["acceptance", "files"] {
-        fields.insert(omitted.to_owned(), serde_json::Value::Array(Vec::new()));
-    }
+    crate::procedure::without_large_fields(&mut fields);
     Ok(Candidate {
-        task: stored_task(serde_json::Value::Object(fields))?,
+        loaded: crate::commit::decode_loaded(serde_json::Value::Object(fields))?,
         size,
-        blocker_statuses,
-        parent_defer_until: parent_defer.into_iter().flatten().next(),
     })
 }
 
@@ -505,9 +526,28 @@ pub(crate) async fn ready(
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let found = ready_listed(&tx, project, labels, now, limit, bytes).await?;
-                let ids: Vec<TaskId> = found.into_iter().map(|t| t.id).collect();
-                tasks_by_id(&tx, &ids).await
+                // A record that is wrong only in a field the candidates leave out is found
+                // here, when it is read whole: the list is made again without it.
+                let mut broken = BTreeSet::new();
+                loop {
+                    let found =
+                        ready_listed(&tx, project, labels, now, limit, bytes, &broken).await?;
+                    let ids: Vec<TaskId> = found.into_iter().map(|t| t.id).collect();
+                    let known = broken.len();
+                    let mut tasks = Vec::new();
+                    for (id, task) in decoded_by_id(&tx, &ids).await? {
+                        match task {
+                            Ok(task) => tasks.push(task),
+                            Err(bad) => {
+                                log_not_ready(&id.to_string(), &bad);
+                                broken.insert(id);
+                            }
+                        }
+                    }
+                    if broken.len() == known {
+                        return Ok(tasks);
+                    }
+                }
             }
             .await;
             (tx, result)
@@ -525,7 +565,9 @@ pub(crate) async fn ready_revisions(
     store
         .read(|tx| async move {
             let result = async {
-                let found = ready_listed(&tx, None, &[], now, usize::MAX, u64::MAX).await?;
+                let found =
+                    ready_listed(&tx, None, &[], now, usize::MAX, u64::MAX, &BTreeSet::new())
+                        .await?;
                 let mut ready: Vec<(TaskId, Revision)> = found
                     .into_iter()
                     .filter(|t| t.status() == Status::Open)
@@ -540,9 +582,9 @@ pub(crate) async fn ready_revisions(
         .await
 }
 
-/// The tasks `ready` lists, in its order, without their large fields (body, report, acceptance
-/// and files read as empty: never to be handed out): candidates are judged until `limit` are
-/// ready or their sizes reach `bytes`.
+/// The tasks `ready` lists, in its order, without their large fields
+/// ([`crate::procedure::large_fields`] read as empty: never to be handed out): candidates are judged until `limit` are
+/// ready or their sizes reach `bytes`. The tasks of `broken` are passed over.
 async fn ready_listed(
     tx: &Tx,
     project: Option<&ProjectKey>,
@@ -550,6 +592,7 @@ async fn ready_listed(
     now: Timestamp,
     limit: usize,
     bytes: u64,
+    broken: &BTreeSet<TaskId>,
 ) -> Result<Vec<Task>, Fail> {
     let at = to_datetime(now)?;
     let mut found = Vec::new();
@@ -574,27 +617,16 @@ async fn ready_listed(
             // of the list stands, so one bad record can't hide all the work.
             let c = match candidate(row) {
                 Ok(c) => c,
-                Err(BadTask::Invariant(violation)) => {
-                    tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
-                    continue;
-                }
-                Err(BadTask::Decode(bad)) => {
-                    let error: &dyn core::error::Error = &bad;
-                    tracing::error!(%key, error, "a task record doesn't decode; not ready");
+                Err(bad) => {
+                    log_not_ready(&key, &bad);
                     continue;
                 }
             };
-            let facts = ReadinessFacts {
-                status: c.task.status(),
-                kind: c.task.kind,
-                claim: c.task.claim(),
-                blocker_statuses: &c.blocker_statuses,
-                defer_until: c.task.defer_until,
-                parent_defer_until: c.parent_defer_until,
-                now,
-            };
-            if matches!(assess(&facts), Readiness::Ready(_)) {
-                found.push(c.task);
+            if broken.contains(&c.loaded.task.id) {
+                continue;
+            }
+            if matches!(assess(&c.loaded.facts(now)), Readiness::Ready(_)) {
+                found.push(c.loaded.task);
                 total = total.saturating_add(c.size);
                 if found.len() >= limit || total >= bytes {
                     return Ok(found);
@@ -605,6 +637,19 @@ async fn ready_listed(
             return Ok(found);
         }
         start += READY_PAGE;
+    }
+}
+
+/// Logs why `ready` passes a record over.
+fn log_not_ready(key: &str, bad: &BadTask) {
+    match bad {
+        BadTask::Invariant(violation) => {
+            tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
+        }
+        BadTask::Decode(bad) => {
+            let error: &dyn core::error::Error = bad;
+            tracing::error!(%key, error, "a task record doesn't decode; not ready");
+        }
     }
 }
 
@@ -629,6 +674,18 @@ pub(crate) async fn task(store: &SurrealStore, id: &TaskId) -> StoreResult<Task>
 /// The tasks of `ids`, read whole, in that order. They were found in the same snapshot, so
 /// one missing is [`Missing::Task`] as for [`task`].
 async fn tasks_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Task>, Fail> {
+    decoded_by_id(tx, ids)
+        .await?
+        .into_iter()
+        .map(|(_, task)| task.map_err(Fail::from))
+        .collect()
+}
+
+/// A task found by its id, or why its record isn't one.
+type Decoded = (TaskId, Result<Task, BadTask>);
+
+/// As [`tasks_by_id`], a record that doesn't decode or breaks an invariant in its place.
+async fn decoded_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Decoded>, Fail> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -636,12 +693,13 @@ async fn tasks_by_id(tx: &Tx, ids: &[TaskId]) -> Result<Vec<Task>, Fail> {
     let mut res = tx.run(Stmt::new(TASKS_BY_ID).bind(IDS, records)).await?;
     let mut read = std::collections::BTreeMap::new();
     for row in rows(&mut res, 0)? {
-        let task = stored_task(row).map_err(Fail::from)?;
-        read.insert(task.id.clone(), task);
+        let id = task_id(decode(row["key"].clone())?)?;
+        read.insert(id, stored_task(row));
     }
     ids.iter()
         .map(|id| {
             read.remove(id)
+                .map(|task| (id.clone(), task))
                 .ok_or_else(|| not_found(Missing::Task(id.clone())))
         })
         .collect()

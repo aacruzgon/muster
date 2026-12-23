@@ -94,7 +94,7 @@ fn lint(document: &Value, schema: &Value, at: &str) -> Result<(), String> {
                     return fail(&format!("the validator doesn't know the format {value}"));
                 }
             }
-            "minLength" | "maxLength" | "minItems" => need(value.is_u64())?,
+            "minLength" | "maxLength" | "minItems" | "maxProperties" => need(value.is_u64())?,
             "minimum" | "maximum" => need(value.is_number())?,
             "uniqueItems" => need(value.is_boolean())?,
             "properties" => {
@@ -106,7 +106,7 @@ fn lint(document: &Value, schema: &Value, at: &str) -> Result<(), String> {
                 }
             }
             "additionalProperties" if value.is_boolean() => {}
-            "additionalProperties" | "items" => lint(document, value, &here)?,
+            "additionalProperties" | "propertyNames" | "items" => lint(document, value, &here)?,
             "oneOf" | "allOf" => {
                 let list = value
                     .as_array()
@@ -187,7 +187,11 @@ fn check(document: &Value, schema: &Value, instance: &Value, at: &str) -> Result
             "minLength" | "maxLength" | "minimum" | "maximum" => {
                 bound(keyword, value, instance, at)?;
             }
-            "properties" | "required" | "additionalProperties" => {
+            "properties"
+            | "required"
+            | "additionalProperties"
+            | "propertyNames"
+            | "maxProperties" => {
                 if let Some(object) = instance.as_object() {
                     object_keyword(document, schema, keyword, value, object, at)?;
                 }
@@ -262,6 +266,25 @@ fn object_keyword(
     at: &str,
 ) -> Result<(), String> {
     match keyword {
+        "maxProperties" => {
+            let limit = value
+                .as_u64()
+                .ok_or("a maxProperties that isn't a number")?;
+            let held = u64::try_from(object.len()).unwrap_or(u64::MAX);
+            if held > limit {
+                return Err(format!("{at}: {held} properties, maxProperties {limit}"));
+            }
+        }
+        "propertyNames" => {
+            for name in object.keys() {
+                check(
+                    document,
+                    value,
+                    &Value::String(name.clone()),
+                    &format!("{at}.{name}"),
+                )?;
+            }
+        }
         "properties" => {
             for (name, sub) in value.as_object().ok_or("properties that isn't an object")? {
                 if let Some(inner) = object.get(name) {
@@ -489,6 +512,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_object_with_too_many_properties_is_refused() {
+        let schema = json!({"type": "object", "maxProperties": 2});
+        let two = json!({"a": 1, "b": 2});
+        assert_eq!(check(&Value::Null, &schema, &two, "$"), Ok(()));
+        let three = json!({"a": 1, "b": 2, "c": 3});
+        let refused = check(&Value::Null, &schema, &three, "$").unwrap_err();
+        assert!(
+            refused.contains("3 properties, maxProperties 2"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn patterns_of_the_shapes_muster_api_writes() {
         let id = "^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$";
         assert!(matches(id, "uwb-17").unwrap());
@@ -626,6 +662,9 @@ mod tests {
         ] {
             assert!(validate(&doc, &schema, &bad).is_err(), "{bad}");
         }
+        let keys = json!({"propertyNames": {"maxLength": 2}});
+        validate(&doc, &keys, &json!({"id": 1})).unwrap();
+        assert!(validate(&doc, &keys, &json!({"long": 1})).is_err());
         let unknown = json!({"type": "string", "contains": {}});
         assert!(
             validate(&doc, &unknown, &json!("x"))

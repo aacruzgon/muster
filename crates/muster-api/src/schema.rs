@@ -83,26 +83,11 @@ pub(crate) const NOTE_KINDS: [NoteKind; 4] = [
     NoteKind::Report,
 ];
 /// Every notice kind.
-pub(crate) const NOTICE_KINDS: [NoticeKind; 9] = NoticeKind::ALL;
+pub(crate) const NOTICE_KINDS: [NoticeKind; 13] = NoticeKind::ALL;
 /// The notice kinds a subscription may name.
-pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 6] = NoticeKind::SUBSCRIBER;
+pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 8] = NoticeKind::SUBSCRIBER;
 /// Every event verb.
-pub(crate) const EVENT_VERBS: [EventVerb; 14] = [
-    EventVerb::Created,
-    EventVerb::Edited,
-    EventVerb::Claimed,
-    EventVerb::Revived,
-    EventVerb::Released,
-    EventVerb::Expired,
-    EventVerb::Closed,
-    EventVerb::Blocked,
-    EventVerb::Unblocked,
-    EventVerb::Reopened,
-    EventVerb::Deferred,
-    EventVerb::Linked,
-    EventVerb::Unlinked,
-    EventVerb::NoteAdded,
-];
+pub(crate) const EVENT_VERBS: [EventVerb; 24] = EventVerb::ALL;
 /// Everywhere a search can match, in the order `matched` lists them.
 pub(crate) const SEARCH_FIELDS: [SearchField; 3] =
     [SearchField::Title, SearchField::Body, SearchField::Notes];
@@ -423,4 +408,62 @@ param_schemas! {
     InboxWaitParam => inbox_wait;
     /// An instant's schema.
     TimestampParam => timestamp;
+}
+
+pub(crate) fn step_kind() -> Object {
+    use muster_core::StepKind::{Check, Decision, Record, Task, Work};
+    one_of(&[Work, Check, Task, Decision, Record], "The gate's kind")
+}
+
+pub(crate) fn reporter() -> Object {
+    use muster_core::StepBy::{Anyone, Holder, NotAuthor, Person, TaskHolder};
+    or_null(one_of(
+        &[Holder, Anyone, NotAuthor, TaskHolder, Person],
+        "Who may report this step",
+    ))
+}
+
+/// Who can't claim a spawned task, in a definition sent: only what this server enforces.
+pub(crate) fn exclusion_or_null() -> Object {
+    or_null(one_of(
+        &[muster_core::SpawnExclusion::Authors],
+        "Who can't claim the spawned task",
+    ))
+}
+
+/// The same in an answer: a name with no `enum`, so a new one reaches an old client.
+pub(crate) fn exclusion_view() -> Object {
+    text(
+        "Who can't claim the spawned task: authors; a set of names that grows in /v1",
+        None,
+    )
+}
+
+pub(crate) fn run_end() -> Object {
+    use muster_core::RunEnd::{Abandoned, Breached, Detached, Done};
+    or_null(one_of(
+        &[Done, Abandoned, Detached, Breached],
+        "How the run ended",
+    ))
+}
+
+/// The evidence fields a definition sent to the server may require: their number and names are
+/// `muster_core::ProcedureDef::validate`'s rules. An answer's ([`evidence_rules`]) names no
+/// limit, so a later release may raise it.
+pub(crate) fn evidence_rules_body() -> Object {
+    let name = text("The field's name", Some("^[A-Za-z0-9_-]{1,64}$"));
+    ObjectBuilder::from(evidence_rules())
+        .max_properties(Some(32))
+        .property_names(Some(name))
+        .description(Some("Required evidence fields and their types, at most 32"))
+        .build()
+}
+pub(crate) fn evidence_rules() -> Object {
+    use muster_core::EvidenceKind::{Int, Sha, Task, Text};
+    ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .additional_properties(Some(utoipa::openapi::schema::AdditionalProperties::RefOr(
+            one_of(&[Int, Sha, Text, Task], "Type of the required field").into(),
+        )))
+        .build()
 }

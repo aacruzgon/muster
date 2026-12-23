@@ -8,7 +8,7 @@ use muster_core::ExitCode;
 use muster_testkit::surreal::ScratchServer;
 
 use super::verify::{counts, everything};
-use super::{Rig, chain, migrated, store};
+use super::{Rig, chain, migrated, new_task, project, store, task};
 use crate::admin::error::AdminError;
 use crate::admin::sql::Endpoint;
 use crate::admin::surreal_cli::{self, Login, SERVER_PORTS, SurrealCliError, ThrowawayServer};
@@ -19,6 +19,12 @@ use crate::admin::{Admin, ROOT_USER, sql::Sql};
 async fn exported() -> Option<(ScratchServer, Rig, PathBuf, PathBuf)> {
     let (server, rig) = migrated().await?;
     everything(&store(&rig, &server).await).await;
+    let (export, manifest) = export_of(&server, &rig).await;
+    Some((server, rig, export, manifest))
+}
+
+/// The database as it is, exported as `muster_backup`, and its manifest.
+async fn export_of(server: &ScratchServer, rig: &Rig) -> (PathBuf, PathBuf) {
     let export = rig.dir.path().join("export.surql");
     let backup = server.muster_backup().unwrap();
     surreal_cli::export(
@@ -32,9 +38,9 @@ async fn exported() -> Option<(ScratchServer, Rig, PathBuf, PathBuf)> {
     )
     .await
     .unwrap();
-    let (tasks, events) = counts(&server).await;
+    let (tasks, events) = counts(server).await;
     let manifest = rig.manifest(tasks, events);
-    Some((server, rig, export, manifest))
+    (export, manifest)
 }
 
 fn restore_test(export: &Path, manifest: &Path) -> Admin {
@@ -84,6 +90,72 @@ async fn a_faithful_export_passes_without_a_configuration() {
     rig.config = rig.dir.path().join("absent.toml");
     let out = rig.run(restore_test(&export, &manifest)).await.ok();
     assert!(out.starts_with("verify passed: "), "{out}");
+}
+
+/// The `procedure` table's guard and the task table's round event let an import create their
+/// records: a database with a definition, a live run, the task it spawned and decisions is
+/// restored (docs/procedures.md, "Export, import and restore"). Written as the schema takes
+/// them, since the store's procedure transactions are muster-288's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_with_definitions_runs_and_decisions_passes() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let uwb = project(&store, "uwb").await;
+    let parent = task(&store, new_task(&uwb, "Build")).await;
+    let child = task(&store, new_task(&uwb, "Audit")).await;
+    assert_eq!([parent.to_string(), child.to_string()], ["uwb-1", "uwb-2"]);
+    server
+        .sql(
+            "CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', version = 1, \
+               defined_by = 'mac:orch', defined_at = time::now(), definition = { name: 'pr', \
+               step: [{ name: 'audit', kind: 'task', task: { title: 'Audit', body: '' } }] }; \
+             UPDATE task:['uwb', 1] SET decisions = [{ n: 1, question: 'why?', options: ['a'], \
+               to: 'person', by: 'mac:a', at: time::now() }], procedure = { name: 'pr', \
+               version: 1, step: 'audit', since: '2026-12-12T00:00:00Z', round: 1, \
+               rounds: { audit: 1 }, heads: [], start: { issue: 303 }, evidence: {}, \
+               authors: ['mac:a'], awaits: 'uwb-2', breaches: 0 }; \
+             UPDATE task:['uwb', 2] SET serves = { task: task:['uwb', 1], step: 'audit', round: 1 };",
+        )
+        .await
+        .unwrap();
+    let (export, manifest) = export_of(&server, &rig).await;
+    let text = std::fs::read_to_string(&export).unwrap();
+    for held in ["procedure:['uwb', 'pr', 1]", "awaits: 'uwb-2'", "why?"] {
+        assert!(text.contains(held), "the export lacks {held}");
+    }
+    let out = rig.run(restore_test(&export, &manifest)).await.ok();
+    assert!(out.starts_with("verify passed: "), "{out}");
+
+    // An import applies no field types, so `verify` finds a record that doesn't fit them.
+    let restored = async |whole: &str, broken: &str| {
+        assert!(text.contains(whole), "the export lacks {whole}");
+        let bad = rig.dir.path().join("bad.surql");
+        std::fs::write(&bad, text.replace(whole, broken)).unwrap();
+        let ran = rig.run(restore_test(&bad, &manifest)).await;
+        (ran.out.clone(), ran.err())
+    };
+    for (field, whole, broken) in [
+        ("decisions", "n: 1, options", "n: 'one', options"),
+        ("serves", "{ round: 1, step", "{ step"),
+    ] {
+        let (out, error) = restored(whole, broken).await;
+        assert!(
+            out.contains(&format!("verify: task.{field} doesn't fit"))
+                && matches!(error, AdminError::ChecksFailed { .. }),
+            "{broken}: {out}{}",
+            chain(error)
+        );
+    }
+    // A key the type doesn't have is refused by the import itself, as an undeclared field is.
+    let asked = "question: 'why?'";
+    let (out, error) = restored(asked, &format!("{asked}, surprise: true")).await;
+    assert!(
+        matches!(error, AdminError::Surreal(SurrealCliError::Failed { .. })),
+        "{out}{}",
+        chain(error)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

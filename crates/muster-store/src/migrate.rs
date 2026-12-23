@@ -1592,21 +1592,21 @@ mod tests {
         run(|| async {
             let conn = conn().await;
             let mut future = schema::MIGRATIONS.to_vec();
-            future.push(Migration::new(SchemaVersion(12), "0012_future", ""));
+            future.push(Migration::new(SchemaVersion(13), "0013_future", ""));
             let _ = migrate_with(&conn, &future, quick()).await.unwrap();
             let e = migrate(&conn).await.unwrap_err();
             assert!(
                 matches!(
                     e,
                     MigrateError::DatabaseNewer {
-                        database: SchemaVersion(12),
-                        binary: SchemaVersion(11),
+                        database: SchemaVersion(13),
+                        binary: SchemaVersion(12),
                     }
                 ),
                 "{e:?}"
             );
             // Nothing was applied or recorded on the way.
-            assert_eq!(applied(&conn).await.unwrap().len(), 12);
+            assert_eq!(applied(&conn).await.unwrap().len(), 13);
         });
     }
 
@@ -2235,7 +2235,7 @@ mod tests {
             assert_eq!(SchemaSnapshot::expected(), &found);
             assert_eq!(schema_drift(&conn).await.unwrap(), []);
             // Every table the schema defines is in it, with its fields, and the guards.
-            assert_eq!(SchemaSnapshot::expected().table_names().count(), 18);
+            assert_eq!(SchemaSnapshot::expected().table_names().count(), 19);
         });
     }
 

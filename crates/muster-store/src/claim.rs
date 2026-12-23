@@ -48,8 +48,8 @@ use crate::commit::{
 use crate::read::BadTask;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
-    ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, ReadyQuery, Renewed,
-    Respond, StoreError, StoreResult, WriteContext, Written,
+    ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, NotImplemented,
+    PendingTask, ReadyQuery, Renewed, Respond, StoreError, StoreResult, WriteContext, Written,
 };
 
 const TASK: Param = Param::new("task");
@@ -77,26 +77,38 @@ const REV: Param = Param::new("rev");
 /// claimed is read whole: a page of 50 candidates with 1 MiB bodies was a 50 MiB reply, near the
 /// SDK's 64 MiB limit on one message, past which the SDK resets the connection every request
 /// shares (GitHub #459).
-pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
+pub(super) const CANDIDATES_IN_PROJECT: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 /// Across every project, each live status is read on its own in `task_status_first`'s order and
 /// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`, which says why
 /// they are two `FROM` targets and not an array function's arguments), so a page reads
 /// `$upto = $start + $page` rows of each status, not every live task (GitHub #102), and reads the
 /// graph fields for the page's rows only (GitHub #345).
-pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, \
+pub(super) const CANDIDATES_EVERYWHERE: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "\
     id<-blocks<-task.status AS blocker_statuses, \
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
-    OMIT body, report, acceptance, files \
-    FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto) \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 
 /// How many candidates one page of a claim of the next ready task reads.
 const CANDIDATE_PAGE: i64 = 50;
@@ -148,7 +160,7 @@ pub(crate) async fn claim(
                     claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
                 }
                 ClaimTarget::NextReady(query) => {
-                    let loaded = first_ready(&tx, query, ctx.now).await?;
+                    let loaded = first_ready(&tx, query, ctx).await?;
                     claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
                 }
             }
@@ -279,7 +291,10 @@ pub(crate) async fn expire_leases(
                 let result = async {
                     let by = Commit::system(SystemActor::Reaper, now)?;
                     let loaded = load(&tx, id).await?;
-                    let decision = decide_expiry(&loaded.task, now);
+                    let decision = muster_core::expiry_for_round(
+                        decide_expiry(&loaded.task, now),
+                        loaded.facts(now).spawn_round,
+                    );
                     expire(&tx, &by, &loaded.task, decision).await
                 }
                 .await;
@@ -332,9 +347,12 @@ pub(crate) async fn expire_all(
             .write(|tx| async move {
                 let result = async {
                     let by = Commit::system(SystemActor::Admin, now)?;
-                    let task = load(&tx, id).await?.task;
-                    let decision = decide_expire_all(&task);
-                    expire(&tx, &by, &task, decision).await
+                    let loaded = load(&tx, id).await?;
+                    let decision = muster_core::expiry_for_round(
+                        decide_expire_all(&loaded.task),
+                        loaded.facts(now).spawn_round,
+                    );
+                    expire(&tx, &by, &loaded.task, decision).await
                 }
                 .await;
                 (tx, result)
@@ -348,6 +366,37 @@ pub(crate) async fn expire_all(
 // ---------------------------------------------------------------------------------------------
 // The decisions, applied
 // ---------------------------------------------------------------------------------------------
+
+/// Whether `holder` would hold a task whose live run is at a `work` step and doesn't record it
+/// as an author.
+fn unrecorded_author(loaded: &Loaded, holder: &muster_core::AgentId, now: Timestamp) -> bool {
+    loaded.facts(now).run_step == Some(muster_core::StepKind::Work)
+        && !loaded
+            .task
+            .procedure
+            .as_deref()
+            .is_some_and(|run| run.authors.contains(holder))
+}
+
+/// Refuses to make `holder` the holder of a task whose live run is at a `work` step, unless the
+/// run already records it as an author: by a claim, and by a renewal, a close or a block that
+/// revives its expired claim. muster-288 replaces this refusal with
+/// [`muster_core::Run::add_author`], the run written in the same commit: an agent that held the
+/// `work` step and isn't recorded could audit its own work.
+pub(crate) fn recorded_author(
+    loaded: &Loaded,
+    holder: &muster_core::AgentId,
+    now: Timestamp,
+) -> Result<(), Fail> {
+    if unrecorded_author(loaded, holder, now) {
+        return Err(StoreError::Unavailable(Box::new(NotImplemented {
+            task: PendingTask::Procedures,
+            operation: "recording the holder of a work step as an author",
+        }))
+        .into());
+    }
+    Ok(())
+}
 
 /// Claims `loaded` for `claimant`, deciding with [`decide_claim`].
 async fn claim_one(
@@ -393,6 +442,7 @@ async fn claim_one(
             })
         }
         ClaimDecision::Take { mode, last_claim } => {
+            recorded_author(&loaded, claimant, by.now)?;
             let epoch = old
                 .claim_epoch()
                 .next()
@@ -477,6 +527,7 @@ async fn renew_one(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
+            recorded_author(&loaded, &last.agent, by.now)?;
             let claim = Claim {
                 agent: last.agent.clone(),
                 token: last.token.clone(),
@@ -528,8 +579,10 @@ async fn release_one(
             (state_json(old), released(to)?, Some(last_claim), None)
         }
         HolderDecision::Revive { to, last_claim } => {
-            // The expired claim is revived and ended in this commit; its lease isn't known,
-            // so the `revived` event names its agent and epoch only.
+            // `decide_holder_action` never answers this for a release: of an expired claim it
+            // answers `ReleaseExpired`, below, which revives nothing. Were it to, the expired
+            // claim would be revived and ended in this commit; its lease isn't known, so the
+            // `revived` event names its agent and epoch only.
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
@@ -538,6 +591,9 @@ async fn release_one(
                 "claim": {"agent": last.agent, "epoch": last.epoch},
             });
             (revived.clone(), released(to)?, last_claim, Some(revived))
+        }
+        HolderDecision::Supersede { last_claim } => {
+            return crate::lifecycle::supersede(tx, by, old, last_claim).await;
         }
         HolderDecision::ReleaseExpired { last_claim } => {
             (state_json(old), old.state().clone(), Some(last_claim), None)
@@ -587,13 +643,20 @@ async fn expire(
     old: &Task,
     decision: ExpiryDecision,
 ) -> Result<Option<ExpiredLease>, Fail> {
-    let ExpiryDecision::Expire {
-        to,
-        holder,
-        last_claim,
-    } = decision
-    else {
-        return Ok(None);
+    let (to, holder, last_claim) = match decision {
+        ExpiryDecision::Keep => return Ok(None),
+        ExpiryDecision::Supersede { holder, last_claim } => {
+            crate::lifecycle::supersede(tx, by, old, Some(last_claim)).await?;
+            return Ok(Some(ExpiredLease {
+                task: old.id.clone(),
+                holder,
+            }));
+        }
+        ExpiryDecision::Expire {
+            to,
+            holder,
+            last_claim,
+        } => (to, holder, last_claim),
     };
     let state = released(to)?;
     let new = changed(old, |p| {
@@ -624,8 +687,10 @@ async fn expire(
 /// `ready`'s order inside the write's transaction. An unknown project is [`Missing::Project`],
 /// and nothing ready is [`Missing::ReadyTask`]. A candidate whose record doesn't decode or
 /// breaks an invariant is logged and passed over, as `ready` passes it over, so one bad record
-/// can't stop every claim.
-async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Loaded, Fail> {
+/// can't stop every claim. One the claimer may not take is passed over too: an excluded
+/// author's, and one [`recorded_author`] would refuse. (Once muster-288 records the claimer,
+/// what is left of the second is a run that already has 64 other authors.)
+async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<Loaded, Fail> {
     let labels: Vec<String> = query.labels.iter().cloned().collect();
     if let Some(project) = &query.project {
         let mut res = tx
@@ -652,10 +717,17 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
             let key = row["key"].to_string();
-            let Some(loaded) = claimable(&key, decode_loaded(without_large_fields(row))) else {
+            let Some(loaded) = claimable(&key, judged(row)) else {
                 continue;
             };
-            if matches!(assess(&loaded.facts(now)), Readiness::Ready(_)) {
+            let facts = loaded.facts(ctx.now);
+            if matches!(assess(&facts), Readiness::Ready(_))
+                && !matches!(
+                    decide_claim(&ctx.agent, &facts, loaded.task.last_claim()),
+                    ClaimDecision::Refuse(_)
+                )
+                && !unrecorded_author(&loaded, &ctx.agent, ctx.now)
+            {
                 // The same snapshot, read whole: what the claim writes and hands out. A record
                 // that breaks an invariant only in a field the candidates leave out (a report
                 // on an open task) is passed over here, as it was when they were read whole.
@@ -689,16 +761,12 @@ fn claimable(key: &str, decoded: Result<Loaded, BadTask>) -> Option<Loaded> {
     }
 }
 
-/// A candidate row with the fields its query leaves out (`OMIT`) put back empty, so it decodes;
-/// a task read so is judged, never written or handed out.
-fn without_large_fields(mut row: Json) -> Json {
+/// A candidate's row, which comes without its large fields, as a task to judge.
+fn judged(mut row: Json) -> Result<Loaded, BadTask> {
     if let Json::Object(fields) = &mut row {
-        fields.insert("body".to_owned(), Json::String(String::new()));
-        for omitted in ["acceptance", "files"] {
-            fields.insert(omitted.to_owned(), Json::Array(Vec::new()));
-        }
+        crate::procedure::without_large_fields(fields);
     }
-    row
+    decode_loaded(row)
 }
 
 /// A row's task id, from its `key` (`['uwb', 17]`).

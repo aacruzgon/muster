@@ -374,6 +374,12 @@ impl Revision {
 /// tie the claim epoch to the claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskParts {
+    /// The pinned procedure run.
+    pub procedure: Option<Box<crate::Run>>,
+    /// The parent task and round served by this task.
+    pub serves: Option<crate::Serves>,
+    /// Questions and answers on this task.
+    pub decisions: Vec<crate::Decision>,
     /// `uwb-17`.
     pub id: TaskId,
     /// The title.
@@ -414,6 +420,12 @@ pub struct TaskParts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TaskRecord", into = "TaskRecord")]
 pub struct Task {
+    /// The pinned procedure run.
+    pub procedure: Option<Box<crate::Run>>,
+    /// The parent task and round served by this task.
+    pub serves: Option<crate::Serves>,
+    /// Questions and answers on this task.
+    pub decisions: Vec<crate::Decision>,
     /// `uwb-17`.
     pub id: TaskId,
     /// The title.
@@ -499,6 +511,9 @@ impl Task {
             }
         }
         Ok(Self {
+            procedure: parts.procedure,
+            serves: parts.serves,
+            decisions: parts.decisions,
             id: parts.id,
             title: parts.title,
             body: parts.body,
@@ -520,6 +535,9 @@ impl Task {
     /// Every field, for changing the task and building it again with [`Task::new`].
     pub fn into_parts(self) -> TaskParts {
         TaskParts {
+            procedure: self.procedure,
+            serves: self.serves,
+            decisions: self.decisions,
             id: self.id,
             title: self.title,
             body: self.body,
@@ -564,8 +582,8 @@ impl Task {
     }
 
     /// How much text it holds, in characters: its title, body, labels, acceptance criteria,
-    /// file hints, blocked reason and closing report, the fields a write can make as large as
-    /// its request. A page of tasks is cut by the sum of these as well as by a count (GitHub
+    /// file hints, blocked reason and closing report, its run's report and evidence, and its
+    /// decisions: the fields a write can make as large as its request. A page of tasks is cut by the sum of these as well as by a count (GitHub
     /// #393). The store counts the same with SurrealQL's `string::len`, which counts
     /// characters too.
     pub fn text_len(&self) -> u64 {
@@ -582,6 +600,16 @@ impl Task {
                 .closure()
                 .and_then(|c| c.report.as_deref())
                 .map_or(0, chars)
+            + self.procedure.as_deref().map_or(0, crate::Run::text_len)
+            + self
+                .decisions
+                .iter()
+                .map(|d| {
+                    chars(&d.question)
+                        + all(&mut d.options.iter())
+                        + d.answer.as_deref().map_or(0, chars)
+                })
+                .sum::<u64>()
     }
 }
 
@@ -595,6 +623,15 @@ impl Task {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
+    /// The pinned procedure run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure: Option<Box<crate::Run>>,
+    /// The parent task and round served by this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<crate::Serves>,
+    /// Questions and answers on this task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::Decision>,
     /// `uwb-17`.
     pub id: TaskId,
     /// The title.
@@ -676,6 +713,9 @@ impl TryFrom<TaskRecord> for Task {
             _ => return Err(StatusAndClaim),
         };
         Self::new(TaskParts {
+            procedure: w.procedure,
+            serves: w.serves,
+            decisions: w.decisions,
             id: w.id,
             title: w.title,
             body: w.body,
@@ -705,6 +745,9 @@ impl From<Task> for TaskRecord {
             TaskState::Closed(c) => (None, None, Some(c.outcome), c.report),
         };
         Self {
+            procedure: t.procedure,
+            serves: t.serves,
+            decisions: t.decisions,
             id: t.id,
             title: t.title,
             body: t.body,
@@ -736,6 +779,9 @@ mod tests {
     fn text_len_counts_the_characters_of_every_text_field() {
         let t0: Timestamp = "2026-11-24T00:00:00Z".parse().unwrap();
         let parts = |state| TaskParts {
+            procedure: None,
+            serves: None,
+            decisions: Vec::new(),
             id: "uwb-1".parse().unwrap(),
             title: Title::new("ñame").unwrap(),
             body: "✓ ok".to_owned(),
@@ -765,6 +811,28 @@ mod tests {
             report: Some("done".to_owned()),
         });
         assert_eq!(Task::new(parts(closed)).unwrap().text_len(), 18);
+        // A run's report and evidence, as compact JSON: ["ñ ok",{"pr":5},[{"n":"ñ"}]].
+        let mut following = parts(TaskState::Open);
+        following.procedure = Some(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "name": "pr", "version": 1, "step": "ci", "since": t0, "round": 1,
+                "rounds": {"build": 1, "ci": 1}, "heads": [], "start": {"pr": 5},
+                "evidence": {"build": {"fields": {"n": "ñ"}, "by": "mac:a", "at": t0, "round": 1}},
+                "report": "ñ ok", "authors": ["mac:a"], "breaches": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(Task::new(following).unwrap().text_len(), 14 + 29);
+        // A question (3), its options (2 + 1) and its answer (3).
+        let mut asked = parts(TaskState::Open);
+        asked.decisions = vec![
+            serde_json::from_value(serde_json::json!({
+                "n": 1, "question": "ñ?!", "options": ["ab", "✓"], "to": "person",
+                "by": "mac:a", "at": t0, "answer": "yes"
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(Task::new(asked).unwrap().text_len(), 14 + 3 + 3 + 3);
     }
 
     #[test]
@@ -833,6 +901,9 @@ mod tests {
 
     fn parts(state: TaskState, claim_epoch: u32, last_claim: Option<LastClaim>) -> TaskParts {
         TaskParts {
+            procedure: None,
+            serves: None,
+            decisions: Vec::new(),
             id: "uwb-17".parse().unwrap(),
             title: Title::new("Fix the parser").unwrap(),
             body: String::new(),
