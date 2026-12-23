@@ -124,6 +124,11 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "importTasks" => bind(op.method, import::import::<S>),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),
+        "defineProcedure" | "startProcedure" | "detachProcedure" | "reportStep"
+        | "raiseDecision" | "answerDecision" => bind(op.method, later::procedure_post),
+        "listProcedures" | "getProcedure" | "checkGate" | "listRuns" => {
+            bind(op.method, later::procedure_get)
+        }
         _ => bind(op.method, unrouted),
     }
 }

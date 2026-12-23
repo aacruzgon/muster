@@ -40,11 +40,19 @@ pub enum NoticeKind {
     TakenBack,
     /// To the holder: another agent added a note to the task.
     NoteAdded,
+    /// A run changed step or ended.
+    Step,
+    /// A decision needs its addressee.
+    Decision,
+    /// The asker's question was answered.
+    Answered,
+    /// A holder's work was sent back or its round voided.
+    SentBack,
 }
 
 impl NoticeKind {
     /// Every kind, in the order docs/notices.md lists them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::LeaseExpiring,
         Self::TakenBack,
         Self::Expired,
@@ -54,25 +62,32 @@ impl NoticeKind {
         Self::Closed,
         Self::Claimed,
         Self::Health,
+        Self::Step,
+        Self::Decision,
+        Self::Answered,
+        Self::SentBack,
     ];
     /// What a subscription asks for when it names no kind: every subscriber kind but
     /// `claimed` and `health`, which a subscription names only on purpose.
     pub const DEFAULT: [Self; 4] = [Self::Ready, Self::Blocked, Self::Closed, Self::Expired];
     /// The kinds a subscription may name.
-    pub const SUBSCRIBER: [Self; 6] = [
+    pub const SUBSCRIBER: [Self; 8] = [
         Self::Ready,
         Self::Blocked,
         Self::Closed,
         Self::Expired,
         Self::Claimed,
         Self::Health,
+        Self::Step,
+        Self::Decision,
     ];
     /// The kinds the holder of a claim is sent, with no subscription.
-    pub const HOLDER: [Self; 4] = [
+    pub const HOLDER: [Self; 5] = [
         Self::LeaseExpiring,
         Self::TakenBack,
         Self::Expired,
         Self::NoteAdded,
+        Self::SentBack,
     ];
 
     /// Whether a subscription may name this kind. The holder-only kinds follow the claim
@@ -80,7 +95,11 @@ impl NoticeKind {
     pub const fn subscribable(self) -> bool {
         !matches!(
             self,
-            Self::LeaseExpiring | Self::TakenBack | Self::NoteAdded
+            Self::LeaseExpiring
+                | Self::TakenBack
+                | Self::NoteAdded
+                | Self::Answered
+                | Self::SentBack
         )
     }
 
@@ -101,6 +120,10 @@ impl NoticeKind {
             Self::LeaseExpiring => "lease_expiring",
             Self::TakenBack => "taken_back",
             Self::NoteAdded => "note_added",
+            Self::Step => "step",
+            Self::Decision => "decision",
+            Self::Answered => "answered",
+            Self::SentBack => "sent_back",
         }
     }
 }
@@ -460,9 +483,11 @@ mod tests {
                 NoticeKind::SUBSCRIBER.contains(&kind),
                 "{kind}"
             );
-            // Every kind goes to the holder or to subscribers; `expired` to both.
+            // Answered goes directly to the asker.
             assert!(
-                NoticeKind::HOLDER.contains(&kind) || kind.subscribable(),
+                NoticeKind::HOLDER.contains(&kind)
+                    || kind.subscribable()
+                    || kind == NoticeKind::Answered,
                 "{kind}"
             );
         }

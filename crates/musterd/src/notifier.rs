@@ -1560,6 +1560,8 @@ async fn ready_task<S: Store>(
         }
     }
     let readiness = assess(&ReadinessFacts {
+        run_step: None,
+        spawn_round: muster_core::SpawnRound::None,
         status: task.status(),
         kind: task.kind,
         claim: task.claim(),

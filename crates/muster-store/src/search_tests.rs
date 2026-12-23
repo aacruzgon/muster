@@ -553,6 +553,7 @@ fn a_search_reads_each_field_through_its_index_one_response_at_a_time() {
                     assert!(
                         plan.lines().any(|line| line.contains("BitmapIndexScan ")
                             && (line.contains("index: task_status, access: [project:a]")
+                                || line.contains("index: task_run, access: [project:a]")
                                 || line.contains("index: note_task, access: >task:['a', 0]"))),
                         "{context}:\n{plan}"
                     );

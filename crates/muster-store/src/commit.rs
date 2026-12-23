@@ -15,8 +15,8 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, EventVerb, LastClaim, NoteKind, ReadinessFacts, Status, SystemActor, Task, TaskId,
-    TaskParts,
+    AgentId, EventVerb, LastClaim, NoteKind, ReadinessFacts, SpawnExclusion, Status, SystemActor,
+    Task, TaskId, TaskParts,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
@@ -41,8 +41,12 @@ const BODY: Param = Param::new("body");
 /// A task with the facts readiness needs beside it: the statuses of the tasks that block it
 /// (`<-blocks<-task`) and its parent's deferral (`<-parent_of<-task`, at most one), read in
 /// the same statement, so in the same snapshot.
-const LOAD: &str = "SELECT *, record::id(id) AS key, <-blocks<-task.status AS blocker_statuses, \
-    <-parent_of<-task.defer_until AS parent_defer FROM ONLY $task";
+const LOAD: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, <-blocks<-task.status AS blocker_statuses, \
+    <-parent_of<-task.defer_until AS parent_defer FROM ONLY $task"
+);
 
 const EVENT: &str = "CREATE event SET task = $task, task_rev = $task_rev, task_seq = $task_seq, \
     actor = $actor, machine = $machine, verb = $verb, before = $before_fields, \
@@ -60,6 +64,9 @@ const NOTE: &str = "CREATE note SET task = $task, author = $author, kind = $kind
 /// A task as stored, with the facts readiness needs, read in one snapshot.
 pub(crate) struct Loaded {
     pub(crate) task: Task,
+    run_step: Option<muster_core::StepKind>,
+    excluded_authors: Option<std::collections::BTreeSet<AgentId>>,
+    live_spawn: bool,
     pub(crate) blocker_statuses: Vec<Status>,
     pub(crate) parent_defer_until: Option<Timestamp>,
 }
@@ -68,6 +75,16 @@ impl Loaded {
     /// The facts [`muster_core::assess`] and [`muster_core::decide_claim`] judge, at `now`.
     pub(crate) fn facts(&self, now: Timestamp) -> ReadinessFacts<'_> {
         ReadinessFacts {
+            run_step: self.run_step,
+            spawn_round: if self.task.serves.is_none() {
+                muster_core::SpawnRound::None
+            } else if self.live_spawn {
+                muster_core::SpawnRound::Live {
+                    excluded_authors: self.excluded_authors.as_ref(),
+                }
+            } else {
+                muster_core::SpawnRound::Void
+            },
             status: self.task.status(),
             kind: self.task.kind,
             claim: self.task.claim(),
@@ -111,11 +128,73 @@ pub(crate) fn decode_loaded(row: Json) -> Result<Loaded, BadTask> {
         serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
     let parent_defer: Vec<Option<Timestamp>> =
         serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
+    let parent_run = fields
+        .remove("parent_run")
+        .map_or(Ok(None), parent_run)
+        .map_err(BadRecord::Fields)?;
+    let own_steps = fields.remove("run_steps");
+    let parent_steps = fields.remove("parent_steps");
+    let task = stored_task(Json::Object(fields))?;
+    let run_step = task
+        .procedure
+        .as_deref()
+        .filter(|r| r.ended.is_none())
+        .map(|r| pinned_step(own_steps, r).map(|step| step.kind))
+        .transpose()?;
+    let live_parent = task
+        .serves
+        .as_ref()
+        .zip(parent_run)
+        .and_then(|(serves, run)| serves.is_live(&task.id, &run).then_some(run));
+    let live_spawn = live_parent.is_some();
+    let excluded_authors = if let Some(run) = live_parent {
+        pinned_step(parent_steps, &run)?
+            .exclude
+            .map(|SpawnExclusion::Authors| run.authors)
+    } else {
+        None
+    };
     Ok(Loaded {
-        task: stored_task(Json::Object(fields))?,
+        task,
+        run_step,
+        live_spawn,
+        excluded_authors,
         blocker_statuses,
         parent_defer_until: parent_defer.into_iter().flatten().next(),
     })
+}
+
+/// The run a task serves, from the fields the rules read of it
+/// ([`crate::procedure::procedure_fields`]): the rest is put back empty, for the decode. It is
+/// judged, never written or handed out.
+fn parent_run(mut row: Json) -> Result<Option<muster_core::Run>, serde_json::Error> {
+    if let Json::Object(run) = &mut row {
+        for map in ["rounds", "start", "evidence"] {
+            run.insert(map.to_owned(), json!({}));
+        }
+        run.insert("heads".to_owned(), json!([]));
+        run.insert("breaches".to_owned(), json!(0));
+    }
+    serde_json::from_value(row)
+}
+
+/// What the rules read of a step of a pinned definition
+/// ([`crate::procedure::procedure_fields`]).
+#[derive(serde::Deserialize)]
+struct PinnedStep {
+    name: String,
+    kind: muster_core::StepKind,
+    exclude: Option<SpawnExclusion>,
+}
+
+/// Resolve the current step against the run's immutable version.
+fn pinned_step(steps: Option<Json>, run: &muster_core::Run) -> Result<PinnedStep, BadRecord> {
+    let steps: Vec<PinnedStep> =
+        serde_json::from_value(steps.unwrap_or_default()).map_err(BadRecord::Fields)?;
+    steps
+        .into_iter()
+        .find(|s| s.name == run.step)
+        .ok_or(BadRecord::ProcedureStep)
 }
 
 // ---------------------------------------------------------------------------------------------

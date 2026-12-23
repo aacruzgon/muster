@@ -379,7 +379,23 @@ const MORE: &[(&str, Case)] = &[
 /// `push` and the stream, R4's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
-const NOT_SENT_YET: &[&str] = &["listEvents", "streamEvents", "unsubscribe", "clearPush"];
+const NOT_SENT_YET: &[&str] = &[
+    // Procedure commands are implemented in step 4 of docs/procedures.md.
+    "defineProcedure",
+    "listProcedures",
+    "getProcedure",
+    "startProcedure",
+    "detachProcedure",
+    "reportStep",
+    "checkGate",
+    "raiseDecision",
+    "answerDecision",
+    "listRuns",
+    "listEvents",
+    "streamEvents",
+    "unsubscribe",
+    "clearPush",
+];
 
 #[test]
 fn every_request_the_cli_sends_is_valid_against_the_document() {

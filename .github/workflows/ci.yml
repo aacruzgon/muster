@@ -128,6 +128,11 @@ jobs:
           echo "MUSTER_AGE_KEYGEN_BIN=$dir/age-keygen" >> "$GITHUB_ENV"
           echo "MUSTER_REQUIRE_AGE=1" >> "$GITHUB_ENV"
       - name: Test
+        env:
+          # Make any skip in crates/muster/tests/token_fd.rs (missing python3, or a
+          # sandbox refusing /proc/<pid>/mem, pidfd_getfd or /proc/<pid>/fd/N) fail
+          # instead of passing silently.
+          MUSTER_REQUIRE_TOKEN_FD: "1"
         run: cargo test --workspace --all-features --locked
       # deploy/backup/test_backup.py, in this job because it runs restore-test with the musterd
       # the Test step built (cargo builds a package's binary for its integration tests), against
@@ -264,7 +269,13 @@ jobs:
           cp openapi.yaml "$dir/revision.yaml"
           cp .github/oasdiff-levels.txt "$dir/levels.txt"
           cd "$dir" || exit 1
-          set -- breaking base.yaml revision.yaml --severity-levels levels.txt \
+          # OpenAPI has one itemSchema per status and media type, even when a
+          # query opts into extra records. Compare the stream main could ask for.
+          for spec in base revision; do
+            ./oasdiff upgrade --allow-external-refs=false -f json "$spec.yaml" > "$spec.json"
+          done
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/compare-export-records.py" base.json revision.json
+          set -- breaking base.json revision.json --severity-levels levels.txt \
             --match-path '^/v1/' --allow-external-refs=false
           ./oasdiff "$@" --fail-on WARN
 

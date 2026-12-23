@@ -187,7 +187,14 @@ pub(crate) async fn reopen(
         .write_once(ctx, respond, |tx| async move {
             let result = async {
                 let by = Commit::agent(ctx)?;
-                let old = read(&tx, task).await?;
+                let loaded = load(&tx, task).await?;
+                if matches!(
+                    loaded.facts(ctx.now).spawn_round,
+                    muster_core::SpawnRound::Void
+                ) {
+                    return Err(StoreError::NotReady(muster_core::NotReady::VoidRound).into());
+                }
+                let old = loaded.task;
                 let mut place =
                     reopen_as(&tx, &by, &old, Action::Reopen, EventVerb::Reopened).await?;
                 let _ =
@@ -369,6 +376,7 @@ async fn holder_action(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
+            crate::claim::recorded_author(loaded, &last.agent, by.now)?;
             let revived = json!({
                 "status": Status::InProgress,
                 "claim": {"agent": last.agent, "epoch": last.epoch},
@@ -376,7 +384,12 @@ async fn holder_action(
             (revived.clone(), to, last_claim, Some(revived))
         }
         // Only a release ends a claim the reaper already ended without acting.
-        HolderDecision::ReleaseExpired { .. } => return Err(LifecycleFailure::Decision.into()),
+        HolderDecision::Supersede { last_claim } => {
+            return supersede(tx, by, old, last_claim).await;
+        }
+        HolderDecision::ReleaseExpired { .. } => {
+            return Err(LifecycleFailure::Decision.into());
+        }
     };
     let state = op.state(to, by.now)?;
     let new = changed(old, |p| {
@@ -404,6 +417,34 @@ async fn holder_action(
     )
     .await?;
     op.bump().run(tx, &old.id).await?;
+    Ok(place)
+}
+
+/// Closes a spawned task when its void round's claim ends.
+pub(crate) async fn supersede(
+    tx: &Tx,
+    by: &Commit,
+    old: &Task,
+    last: Option<muster_core::LastClaim>,
+) -> Result<Place, Fail> {
+    let new = changed(old, |p| {
+        p.state = TaskState::Closed(Closure {
+            outcome: Outcome::Superseded,
+            report: None,
+        });
+        p.last_claim = last;
+    })?;
+    settle(tx, &new).await?;
+    let mut place = Place::of(&new);
+    by.event(
+        tx,
+        &mut place,
+        EventVerb::Closed,
+        Some(state_json(old)),
+        Some(state_json(&new)),
+    )
+    .await?;
+    Bump::Dependants.run(tx, &old.id).await?;
     Ok(place)
 }
 

@@ -1021,7 +1021,7 @@ fn a_commit_to_a_table_with_no_change_feed_is_never_reported() {
         let Some((_server, store)) = setup().await else {
             return;
         };
-        let (quiet, ()) = feed_commits(async {
+        let (quiet, ()) = feed_commits(Box::pin(async {
             seen(&store, "mac:w1").await;
             let _ = store
                 .create_project(
@@ -1049,7 +1049,7 @@ fn a_commit_to_a_table_with_no_change_feed_is_never_reported() {
             // No lease is due, and no claim is held to end.
             assert_eq!(store.expire_leases(Timestamp::now()).await.unwrap(), []);
             assert_eq!(store.expire_all(Timestamp::now()).await.unwrap(), []);
-        })
+        }))
         .await;
         assert_eq!(quiet, []);
     });

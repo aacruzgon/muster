@@ -51,6 +51,12 @@ fn with_fd3(m: &Muster, args: &[&str], env: &[(&str, &str)], fd3: &str) -> Run {
     through_sh(m, r#"exec "$0" "$@" 3<&0 0</dev/null"#, args, env, fd3)
 }
 
+/// Whether tests that skip on a missing `python3` or a restrictive Linux sandbox must
+/// fail instead (`MUSTER_REQUIRE_TOKEN_FD=1`, set in CI).
+fn require_token_fd() -> bool {
+    std::env::var("MUSTER_REQUIRE_TOKEN_FD").as_deref() == Ok("1")
+}
+
 /// `python3`, or `None` (with a note) where there is none.
 fn python() -> Option<&'static str> {
     let found = Command::new("python3")
@@ -58,6 +64,10 @@ fn python() -> Option<&'static str> {
         .status()
         .is_ok_and(|s| s.success());
     if !found {
+        assert!(
+            !require_token_fd(),
+            "MUSTER_REQUIRE_TOKEN_FD=1 but no python3 3.9 or later was found"
+        );
         eprintln!("skipped: no python3 3.9 or later");
     }
     found.then_some("python3")
@@ -265,7 +275,8 @@ fn connected(hang: &std::net::TcpListener) -> std::net::TcpStream {
 }
 
 /// Whether this test may open a dumpable child's memory: if not, a refusal below would be
-/// the sandbox's doing, not the binary's, and the test is skipped.
+/// the sandbox's doing, not the binary's, and the test is skipped unless
+/// `MUSTER_REQUIRE_TOKEN_FD=1`.
 #[cfg(target_os = "linux")]
 fn may_open_a_childs_memory() -> bool {
     let mut control = Command::new("sleep").arg("30").spawn().unwrap();
@@ -273,9 +284,64 @@ fn may_open_a_childs_memory() -> bool {
     control.kill().unwrap();
     control.wait().unwrap();
     if let Err(e) = &opens {
+        assert!(
+            !require_token_fd(),
+            "MUSTER_REQUIRE_TOKEN_FD=1 but this sandbox lets no process open its child's memory ({e})"
+        );
         eprintln!("skipped: this sandbox lets no process open its child's memory ({e})");
     }
     opens.is_ok()
+}
+
+/// Whether this sandbox lets a process copy a dumpable child's descriptors via
+/// `pidfd_getfd` and `/proc/<pid>/fd/N`: probed once up front on a dumpable child of the
+/// test's own, so a broken attacker that copies nothing fails rather than skipping.
+#[cfg(target_os = "linux")]
+fn may_copy_a_childs_descriptors(python: &str) -> bool {
+    use std::sync::OnceLock;
+
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = PROBE.get_or_init(|| {
+        let out = Command::new(python)
+            .args(["-I", &script(), "probe"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            out.status.success(),
+            "descriptor-copy probe failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            out.status
+        );
+        let c: std::collections::BTreeMap<String, String> = stdout
+            .lines()
+            .last()
+            .unwrap_or_else(|| panic!("descriptor-copy probe printed nothing: {stderr}"))
+            .split_whitespace()
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        match c.get("ok").map(String::as_str) {
+            Some("1") => Ok(()),
+            Some("0") => Err(c
+                .get("reason")
+                .cloned()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| panic!("probe returned ok=0 without reason: {stdout}"))),
+            _ => panic!("unexpected probe output: {stdout}\nstderr: {stderr}"),
+        }
+    });
+    if let Err(reason) = result {
+        assert!(
+            !require_token_fd(),
+            "MUSTER_REQUIRE_TOKEN_FD=1 but this sandbox lets no process copy its child's descriptors ({reason})"
+        );
+        eprintln!("skipped: this sandbox lets no process copy its child's descriptors ({reason})");
+        return false;
+    }
+    true
 }
 
 /// What another process of the same user (this test) sees of a running `muster` that has
@@ -434,6 +500,9 @@ fn the_token_over_a_socket_is_in_no_file_another_process_can_read() {
 #[test]
 fn an_attacker_in_the_window_never_gets_the_token() {
     let Some(python) = python() else { return };
+    if !may_copy_a_childs_descriptors(python) {
+        return;
+    }
     let m = Muster::configured();
     let trials = "20";
     let (run, out) = socket_caller(
@@ -444,12 +513,10 @@ fn an_attacker_in_the_window_never_gets_the_token() {
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
-    if c["window_copies"] == "0" {
-        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
-        return;
-    }
     let stderr = &run.stderr;
     // The attack got in: it held a copy of the child's socket from the window.
+    assert_ne!(c["window_copies"], "0", "{out}\nstderr: {stderr}");
+    assert_ne!(c["forged_sent"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen_sockets"], "0", "{out}\nstderr: {stderr}");
     // Every socket it sent was refused, and every call got its token.
@@ -470,20 +537,25 @@ fn an_attacker_in_the_window_never_gets_the_token() {
 #[test]
 fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
     let Some(python) = python() else { return };
+    if !may_copy_a_childs_descriptors(python) {
+        return;
+    }
     let m = Muster::configured();
     let (run, out) = socket_caller(
         &m,
         python,
-        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "5"],
+        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "10"],
         &["renew", "uwb-1"],
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
-    if c["window_copies"] == "0" {
-        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
-        return;
-    }
+    assert_ne!(c["window_copies"], "0", "{out}\nstderr: {}", run.stderr);
     assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
+    assert_ne!(
+        c["stolen_from_forged"], "0",
+        "{out}\nstderr: {}",
+        run.stderr
+    );
 }
 
 /// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
@@ -780,6 +852,9 @@ fn a_claim_is_made_by_a_process_already_hidden() {
 #[test]
 fn an_attacker_in_the_window_never_gets_a_claims_token() {
     let Some(python) = python() else { return };
+    if !may_copy_a_childs_descriptors(python) {
+        return;
+    }
     let m = claiming(|| {});
     let trials = "20";
     let (run, out) = socket_caller(
@@ -790,11 +865,9 @@ fn an_attacker_in_the_window_never_gets_a_claims_token() {
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
-    if c["window_copies"] == "0" {
-        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
-        return;
-    }
     let stderr = &run.stderr;
+    assert_ne!(c["window_copies"], "0", "{out}\nstderr: {stderr}");
+    assert_ne!(c["forged_sent"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["stolen_sockets"], "0", "{out}\nstderr: {stderr}");
     assert_eq!(c["refused"], c["forged_sent"], "{out}\nstderr: {stderr}");
@@ -814,6 +887,9 @@ fn an_attacker_in_the_window_never_gets_a_claims_token() {
 #[test]
 fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
     let Some(python) = python() else { return };
+    if !may_copy_a_childs_descriptors(python) {
+        return;
+    }
     let m = claiming(|| {});
     let (run, out) = socket_caller(
         &m,
@@ -828,10 +904,15 @@ fn the_same_attacker_reads_a_plain_claims_token_off_standard_output() {
     );
     let c = counts(&run, &out);
     eprintln!("{out}");
-    if c["window_copies"] == "0" {
-        eprintln!("skipped: this sandbox lets no process copy its child's descriptors");
-        return;
-    }
+    assert_ne!(c["window_copies"], "0", "{out}\nstderr: {}", run.stderr);
     assert_eq!(c["exits"], "0", "{out}\nstderr: {}", run.stderr);
     assert_ne!(c["stolen"], "0", "{out}\nstderr: {}", run.stderr);
+    // Require the standard-output pipe path specifically: the plain child is dumpable,
+    // so the attacker can occasionally steal the token off the TCP answer too, which
+    // must not let this control pass if pipe reading is broken.
+    assert_ne!(
+        c["stolen_from_stdout"], "0",
+        "{out}\nstderr: {}",
+        run.stderr
+    );
 }

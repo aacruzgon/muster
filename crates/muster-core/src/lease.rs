@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, ClaimToken};
 use crate::lifecycle::{Action, ClaimMode, RuleViolation, transition};
-use crate::readiness::{NotReady, Readiness, ReadinessFacts, assess};
+use crate::readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
 use crate::task::{Claim, ClaimEnd, LastClaim, Outcome, Status, Task};
 
 /// How long leases last and how often they are renewed and reaped. Each field
@@ -356,6 +356,11 @@ pub enum HolderDecision {
         /// The holder's claim, as released.
         last_claim: LastClaim,
     },
+    /// Close a void spawned task as superseded when its claim ends.
+    Supersede {
+        /// The dead claim, if the task ever had a claim.
+        last_claim: Option<LastClaim>,
+    },
     /// The holder releases a claim the reaper already ended: the task stays as it
     /// is, and its `last_claim` becomes this, the expired claim as released, so the
     /// token is dead and a renewal still in flight can't revive it. The write touches
@@ -429,6 +434,25 @@ pub enum HolderRefusal {
 /// # Errors
 /// Why the action is refused.
 pub fn decide_holder_action(
+    action: HolderAction,
+    credential: &Credential,
+    task: &Task,
+    readiness: Readiness,
+    now: Timestamp,
+) -> Result<HolderDecision, HolderRefusal> {
+    let decision = ordinary_holder_action(action, credential, task, readiness, now)?;
+    if readiness == Readiness::NotReady(NotReady::VoidRound)
+        && task.status() != Status::Closed
+        && matches!(action, HolderAction::Release | HolderAction::Block)
+    {
+        return Ok(HolderDecision::Supersede {
+            last_claim: last_claim_after(task.claim(), task.last_claim(), Status::Closed),
+        });
+    }
+    Ok(decision)
+}
+
+fn ordinary_holder_action(
     action: HolderAction,
     credential: &Credential,
     task: &Task,
@@ -544,6 +568,16 @@ pub fn decide_claim(
     facts: &ReadinessFacts<'_>,
     last_claim: Option<&LastClaim>,
 ) -> ClaimDecision {
+    if let SpawnRound::Live {
+        excluded_authors: Some(authors),
+    } = facts.spawn_round
+        && authors.contains(claimant)
+    {
+        return ClaimDecision::Refuse(NotReady::ProcedureAuthor);
+    }
+    if matches!(facts.spawn_round, SpawnRound::Void) {
+        return ClaimDecision::Refuse(NotReady::VoidRound);
+    }
     let readiness = assess(facts);
     if let Some(c) = facts.claim
         && c.agent == *claimant
@@ -632,6 +666,13 @@ pub enum ExpiryDecision {
         /// can revive it if nobody claims the task first.
         last_claim: LastClaim,
     },
+    /// Close the void spawned task as superseded, ending its claim permanently.
+    Supersede {
+        /// The agent whose claim ends.
+        holder: AgentId,
+        /// The dead claim.
+        last_claim: LastClaim,
+    },
     /// Nothing to end, and nothing is written: nobody holds the task (released,
     /// closed or reaped since the pass looked), or, for the reaper, its lease is live
     /// again (renewed).
@@ -659,6 +700,24 @@ pub fn decide_expiry(task: &Task, now: Timestamp) -> ExpiryDecision {
 /// at once for anyone to claim.
 pub fn decide_expire_all(task: &Task) -> ExpiryDecision {
     end_as_expired(task, |_| true)
+}
+
+/// Applies the spawned-round rule to an expiration or expire-all decision.
+pub fn expiry_for_round(decision: ExpiryDecision, round: SpawnRound<'_>) -> ExpiryDecision {
+    match (decision, round) {
+        (
+            ExpiryDecision::Expire {
+                holder,
+                mut last_claim,
+                ..
+            },
+            SpawnRound::Void,
+        ) => {
+            last_claim.ended = ClaimEnd::Released;
+            ExpiryDecision::Supersede { holder, last_claim }
+        }
+        (decision, _) => decision,
+    }
 }
 
 /// Ends `task`'s claim as expired if it holds one that `ends`.
@@ -710,6 +769,9 @@ mod tests {
     }
     fn task(state: TaskState, e: u32, last_claim: Option<LastClaim>) -> Task {
         Task::new(TaskParts {
+            procedure: None,
+            serves: None,
+            decisions: Vec::new(),
             id: "uwb-17".parse().unwrap(),
             title: Title::new("t").unwrap(),
             body: String::new(),
@@ -1032,6 +1094,7 @@ mod tests {
             | HolderDecision::Revive { to, last_claim } => (to, last_claim),
             HolderDecision::Force { to, last_claim, .. } => (to, Some(last_claim)),
             HolderDecision::ReleaseExpired { last_claim } => (task.status(), Some(last_claim)),
+            HolderDecision::Supersede { last_claim } => (Status::Closed, last_claim),
         };
         let state = match to {
             Status::Open => TaskState::Open,
@@ -1339,6 +1402,8 @@ mod tests {
     fn a_holder_repeating_its_claim_on_its_own_expired_lease_is_refused_once_it_cant_be_claimed() {
         let mine = claim('a', 1, "2026-11-24T00:15:00Z");
         let facts = ReadinessFacts {
+            run_step: None,
+            spawn_round: crate::SpawnRound::None,
             status: Status::InProgress,
             kind: TaskKind::Task,
             claim: Some(&mine),
@@ -1367,6 +1432,8 @@ mod tests {
     fn a_holder_repeating_its_claim_on_its_own_expired_lease_keeps_its_token() {
         let mine = claim('a', 1, "2026-11-24T00:15:00Z");
         let facts = ReadinessFacts {
+            run_step: None,
+            spawn_round: crate::SpawnRound::None,
             status: Status::InProgress,
             kind: TaskKind::Task,
             claim: Some(&mine),
@@ -1397,6 +1464,8 @@ mod tests {
         let other: AgentId = "mac:b".parse().unwrap();
         let older = last('c', 1, ClaimEnd::Released);
         let open = ReadinessFacts {
+            run_step: None,
+            spawn_round: crate::SpawnRound::None,
             status: Status::Open,
             kind: TaskKind::Task,
             claim: None,
@@ -1423,6 +1492,8 @@ mod tests {
         // instant too.
         let mine = claim('a', 2, NOW);
         let lapsed = ReadinessFacts {
+            run_step: None,
+            spawn_round: crate::SpawnRound::None,
             status: Status::InProgress,
             claim: Some(&mine),
             ..open
@@ -1474,7 +1545,39 @@ mod tests {
                 parts.last_claim = Some(last_claim.clone());
                 Task::new(parts).unwrap()
             }
+            ExpiryDecision::Supersede { last_claim, .. } => {
+                let mut parts = task.clone().into_parts();
+                parts.state = TaskState::Closed(crate::Closure {
+                    outcome: Outcome::Superseded,
+                    report: None,
+                });
+                parts.last_claim = Some(last_claim.clone());
+                Task::new(parts).unwrap()
+            }
             ExpiryDecision::Keep => task.clone(),
+        }
+    }
+
+    #[test]
+    fn void_round_release_and_expiry_end_the_claim_permanently() {
+        let held = task(TaskState::InProgress(claim('a', 1, NOW)), 1, None);
+        let void = Readiness::NotReady(NotReady::VoidRound);
+        let token = Credential::Token(tok('a'));
+        let released =
+            decide_holder_action(HolderAction::Release, &token, &held, void, t(NOW)).unwrap();
+        assert!(
+            matches!(released, HolderDecision::Supersede { last_claim: Some(last) } if last.ended == ClaimEnd::Released)
+        );
+        for decision in [decide_expiry(&held, t(NOW)), decide_expire_all(&held)] {
+            let closed = apply_expiry(&held, &expiry_for_round(decision, SpawnRound::Void));
+            assert_eq!(
+                closed.state().closure().unwrap().outcome,
+                Outcome::Superseded
+            );
+            assert!(matches!(
+                check_holder(&tok('a'), &closed, void, t(NOW)),
+                Holding::Lost(_)
+            ));
         }
     }
 

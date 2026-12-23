@@ -244,8 +244,9 @@ other and the orchestrator.
   guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
   after workspaces so `agy`'s working directory stays `cwd`, and never touching
   `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
-  folders only and allowing, through rules added to your own permissions, reads (`read_file(...)`)
-  of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
+  folders only and allowing, through `permissions.allow` rules in that file (your kept `read_file`
+  rules, then the ones rex-agent adds; your own settings file is never changed), reads
+  (`read_file(...)`) of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
   `<repo>/.git` (without them an `agy` worker in `--mode auto` stopped at "Allow access to this
   file? Read: <worktree>/.git"), and writes (`write_file(...)`) to exactly what `git commit`
   needs: `<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `<repo>/.git/refs` and
@@ -271,8 +272,15 @@ other and the orchestrator.
     new files and edits files in other git repositories without asking**, one with uncommitted
     changes too, so your other checkouts and other workers' worktrees are reachable. In a folder
     outside any repository it also created a new file and appended to one without asking, but
-    refused to edit or overwrite a file there. It refused a new file, an append and an edit under
-    a hidden folder, in a repository or not, and an edit of another repository's `.git/config`.
+    refused to edit or overwrite a file there. Measured under a hidden folder,
+    `/Volumes/P7/worktrees/.agent-share/`: it refused a new file and an edit, in another repository
+    or in a plain folder, and an append in a plain folder. An append in a repository, an overwrite
+    and a `.git/config` edit weren't tried there. The same cases under
+    `/Volumes/P7/worktrees/audit-350b-probe/`, with no hidden folder in the path, were written: a
+    new file in either place, an append in a plain folder, and an edit in another repository, clean
+    or with uncommitted changes. In that run an edit or an overwrite in a plain folder, and an edit
+    of another repository's `.git/config`, were refused. Neither folder was in a git repository:
+    both sit directly in `/Volumes/P7/worktrees`, which git reports as none.
     Deny rules still apply. So trusting only the worker's folders doesn't confine its file tools.
     (`--mode accept-edits` refused a new file outside, and an edit in another repository.)
     `spawn` and `resume` rebuild the hooks folder's `.agents/` and `.agent/` from scratch. On Linux
@@ -289,17 +297,39 @@ other and the orchestrator.
     your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
     can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). Of your
     allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
-    all your deny rules: an allowlist of one kind, so a kind agy adds later is dropped too. It
-    inherits **no `command(...)` rule**, whatever its shape: a matched
-    command runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches
-    any command whose first words are X, with any arguments after them (`command(cp)` allowed
+    all your deny rules and all your `ask` rules (your decision, 2026-12-22: not copying one would
+    lose its restriction). An `ask` rule makes an interactive worker stop and ask; a headless one
+    can't ask, so it is refused. Agy ranks Ask above Allow from agy 1.6.2 on: before 1.6.2, a saved
+    `allow` rule overrode an `ask` rule for the same target (agy's 1.6.2 changelog). So on 1.6.2 or
+    later an `ask` rule such as `command(muster)` also overrides the worker's own `muster` allow
+    rules. The ranking follows from that changelog, and the refusal from agy's docs and other
+    headless denials; neither was measured with an `ask` rule. It keeps no other key of
+    `permissions`. The allow rules it inherits from yours are an allowlist of one kind, so a kind
+    agy adds later is dropped too; its settings file also holds the worker's own `write_file` and
+    `command` rules. It inherits **no `command(...)` rule**, whatever its shape: a matched command
+    runs outside the worker's sandbox without a prompt, and agy's `command(X)` matches any command
+    whose first words are X,
+    with any arguments after them (`command(cp)` allowed
     `cp /etc/hosts <outside>`, `command(muster)` allowed `muster run -- touch <outside>`). The
     only command rules a worker has are its own `command(muster <subcommand>)` list. It inherits
     **no `write_file(...)` rule** either: one also opens the terminal sandbox (a sandboxed `rm`
     in that folder worked with the rule and failed without it, agy 1.6.1). The only
     `write_file` allow rules it gets are the ones above, for its git files and share folder. A
     rule that doesn't parse as `kind(target)` of `read_file` (`Read_file(x)`, `read_file (x)`) is
-    dropped, and so is a rule of any other kind. It inherits **none of `read_url`, `execute_url`
+    dropped, and so is a rule of any other kind. A `read_file` rule is dropped too when its target
+    holds a parenthesis or a newline, or when anything follows its closing parenthesis. That covers
+    a path with parentheses, agy's `regex:` targets with groups (`read_file(regex:x(a|b))`), and a
+    string of two rules (`read_file(/a) command(cp)`; how agy reads that string is not measured).
+    Telling those from two rules would need a parser that guesses how agy reads a target. What
+    that changes depends on the mode. By agy's docs, `--mode auto` reads files outside the
+    workspace without asking since 1.5.14 (not measured here), so there an `ask` or `deny` rule is
+    what the worker's settings can add to stop the read. agy's changelog lists other protections
+    that still apply, such as protected configuration files; the terminal sandbox also blocks reads
+    of some folders. A dropped `read_file` rule can still block a sandboxed command's read in auto
+    mode (agy's changelog, 1.5.22, has `read_file` and `write_file` rules feeding the terminal
+    sandbox; not measured here). In `accept-edits`, a headless worker was refused such a read
+    (one run), and by the docs an interactive one is prompted.
+    It inherits **none of `read_url`, `execute_url`
     or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a
     `read_url` domain joins the sandbox's network allowlist, so a sandboxed `curl` could send data
     there; `execute_url` lets the browser subagent open pages on the domain, and the docs don't say
@@ -320,8 +350,9 @@ other and the orchestrator.
     touch <outside>` but ran `cp /etc/hosts <outside>` three times out of three, with no allow
     rule at all. `--mode accept-edits` refuses (headless) or prompts for every such command
     without a rule, `gh` and `git push` among them (the sandbox has no network); workers stay in
-    `--mode auto` by the user's decision. agy 1.6.1, which the Mac has now, still ran that `cp`
-    with no rule (1 of 1), and `accept-edits` refused it.
+    `--mode auto` by the user's decision. agy 1.6.1, which the Mac ran then (both machines run
+    1.6.2 now; checked 2026-12-22), still ran that `cp` with no rule (1 of 1), and `accept-edits`
+    refused it.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.

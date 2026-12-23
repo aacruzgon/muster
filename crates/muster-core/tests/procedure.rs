@@ -1,0 +1,1160 @@
+//! `decide_step` against a model of the design (docs/procedures.md, "Gates"), and the rules a
+//! random walk seldom meets, each on its own.
+//!
+//! The model ([`Ledger`]) keeps its own record of the head, the authors, the accepted passes and
+//! the live audit, from the requests the rules accepted. It never reads them from the run, which
+//! is what `decide_step` itself wrote: a rule that forgets to record an author would otherwise
+//! be judged by its own omission.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use muster_core::{
+    AgentId, Claim, ClaimEpoch, ClaimMode, ClaimToken, Credential, Decision, DecisionAddressee,
+    Evidence, GateActor, GateError, Priority, ProcedureDef, ProcedureError, Readiness, Revision,
+    Run, RunEnd, Serves, StepAction, StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState,
+    Title, check_gate, decide_step,
+};
+use serde_json::{Value, json};
+
+/// The steps of [`definition`], in order.
+const PATH: [&str; 6] = ["build", "ci", "audit", "decisions", "merge", "issue"];
+/// The agent that holds the run's task.
+const WORKER: &str = "mac:worker";
+/// An agent that holds nothing and wrote nothing.
+const REPORTER: &str = "mac:reporter";
+const AGENTS: [&str; 6] = [
+    WORKER,
+    "mac:helper",
+    "mac:auditor-1",
+    "mac:auditor-2",
+    "mac:auditor-3",
+    REPORTER,
+];
+
+fn agent(name: &str) -> AgentId {
+    name.parse().unwrap()
+}
+
+/// The claim token numbered `n`: 0 is the run's task's, `n + 1` the `n`th audit's.
+fn token(n: usize) -> ClaimToken {
+    ClaimToken::from_hex(format!("{n:064x}")).unwrap()
+}
+
+fn holding(n: usize) -> Credential {
+    Credential::Token(token(n))
+}
+
+/// A head: 40 hex digits.
+fn sha(n: u64) -> String {
+    format!("{n:040x}")
+}
+
+fn held(id: &str, holder: &str, token: ClaimToken) -> Task {
+    let now = "2026-12-12T00:00:00Z".parse().unwrap();
+    let claim = Claim {
+        agent: agent(holder),
+        token,
+        epoch: ClaimEpoch::NEVER.next().unwrap(),
+        claimed_at: now,
+        lease_until: "2026-12-13T00:00:00Z".parse().unwrap(),
+    };
+    Task::new(TaskParts {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
+        id: id.parse().unwrap(),
+        title: Title::new("Review").unwrap(),
+        body: String::new(),
+        kind: TaskKind::Task,
+        priority: Priority::DEFAULT,
+        claim_epoch: claim.epoch,
+        state: TaskState::InProgress(claim),
+        last_claim: None,
+        labels: BTreeSet::new(),
+        acceptance: vec![],
+        files: vec![],
+        defer_until: None,
+        rev: Revision::FIRST,
+        created_at: now,
+        updated_at: now,
+    })
+    .unwrap()
+}
+
+/// The design's PR procedure.
+fn definition_json() -> Value {
+    json!({
+        "name": "pr", "head": "head", "on_new_head": "ci", "step": [
+            {"name": "build", "kind": "work", "evidence": {"head": "sha"}, "next": "ci"},
+            {"name": "ci", "kind": "check", "by": "not_author", "evidence": {"head": "sha"},
+             "on_fail": "build", "next": "audit"},
+            {"name": "audit", "kind": "task", "evidence": {"head": "sha"},
+             "task": {"title": "Audit {title}", "body": "{head}", "exclude": "authors"},
+             "on_fail": "build", "next": "decisions"},
+            {"name": "decisions", "kind": "decision", "on_fail": "build", "next": "merge"},
+            {"name": "merge", "kind": "record", "by": "not_author", "evidence": {"head": "sha"},
+             "breach": true, "next": "issue"},
+            {"name": "issue", "kind": "record", "by": "not_author", "evidence": {"closed": "int"}}
+        ]
+    })
+}
+
+fn definition() -> ProcedureDef {
+    let definition: ProcedureDef = serde_json::from_value(definition_json()).unwrap();
+    definition.validate().unwrap();
+    definition
+}
+
+fn position(step: &str) -> usize {
+    PATH.iter().position(|s| *s == step).unwrap()
+}
+
+/// What a pass of `step` at `head` reports.
+fn evidence(step: &str, head: &str) -> Evidence {
+    let fields = match step {
+        "issue" => json!({"closed": 541}),
+        "decisions" => json!({}),
+        _ => json!({"head": head}),
+    };
+    serde_json::from_value(fields).unwrap()
+}
+
+/// One unanswered question.
+fn question() -> Decision {
+    serde_json::from_value(json!({
+        "n": 1, "question": "Which?", "options": [], "to": "person", "by": REPORTER,
+        "at": "2026-12-12T00:00:00Z"
+    }))
+    .unwrap()
+}
+
+/// A run and the tasks it spawned, stored as the store would store them.
+struct World {
+    parent: Task,
+    definition: ProcedureDef,
+    run: Run,
+    audits: Vec<(Task, Serves)>,
+    open: Vec<Decision>,
+}
+
+impl World {
+    fn new() -> Self {
+        let parent = held("pr-1", WORKER, token(0));
+        let definition = definition();
+        let run = Run::start(
+            &parent,
+            &definition,
+            1,
+            Evidence::new(),
+            &[],
+            &agent(REPORTER),
+            parent.created_at,
+        )
+        .unwrap()
+        .run;
+        Self {
+            parent,
+            definition,
+            run,
+            audits: Vec::new(),
+            open: Vec::new(),
+        }
+    }
+
+    /// Decides `action`, with the `spawned`th audit as the spawned task the store found.
+    fn decide(
+        &self,
+        who: &str,
+        credential: &Credential,
+        spawned: Option<usize>,
+        action: StepAction<'_>,
+    ) -> Result<StepChange, GateError> {
+        let ready = Readiness::Ready(ClaimMode::Fresh);
+        let facts = StepFacts {
+            task: &self.parent,
+            definition: &self.definition,
+            run: &self.run,
+            decisions: &self.open,
+            readiness: ready,
+            spawned: spawned.map(|n| (&self.audits[n].0, &self.audits[n].1, ready)),
+            now: self.parent.created_at,
+        };
+        let actor = GateActor {
+            agent: &agent(who),
+            launcher: None,
+            credential,
+        };
+        decide_step(&facts, actor, action)
+    }
+
+    /// Stores what a change says, `auditor` claiming the task it spawns, if any.
+    fn store(&mut self, change: StepChange, auditor: &str) {
+        self.run = change.run;
+        if let Some(spawn) = change.spawn {
+            let n = self.audits.len();
+            let task = held(&format!("pr-{}", n + 2), auditor, token(n + 1));
+            self.run.awaits = Some(task.id.clone());
+            self.audits.push((task, spawn.serves));
+        }
+    }
+
+    /// The step's pass by the one who may give it, stored.
+    fn pass(&mut self, step: &str, head: &str, auditor: &str) {
+        let last = self.audits.len();
+        let (who, credential, spawned) = match step {
+            "build" => (WORKER.to_owned(), holding(0), None),
+            "audit" => {
+                let holder = self.audits[last - 1].0.claim().unwrap().agent.to_string();
+                (holder, holding(last), Some(last - 1))
+            }
+            _ => (REPORTER.to_owned(), Credential::NoToken, None),
+        };
+        let fields = evidence(step, head);
+        let change = self
+            .decide(&who, &credential, spawned, passing(step, &fields))
+            .unwrap();
+        self.store(change, auditor);
+    }
+
+    /// A run that has passed every step before `step` at `head`.
+    fn at(step: &str, head: &str) -> Self {
+        let mut world = Self::new();
+        for earlier in &PATH[..position(step)] {
+            if *earlier != "decisions" {
+                world.pass(earlier, head, "mac:auditor-1");
+            }
+        }
+        assert_eq!(world.run.step, step);
+        world
+    }
+}
+
+fn passing<'a>(step: &'a str, evidence: &'a Evidence) -> StepAction<'a> {
+    StepAction::Pass {
+        step,
+        evidence,
+        report: Some("built"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model
+// ---------------------------------------------------------------------------------------------
+
+/// xorshift64: the same walks on every run.
+struct Dice(u64);
+
+impl Dice {
+    /// A number below `n`.
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from((self.0 >> 11) % n as u64).unwrap()
+    }
+}
+
+/// What a request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Pass,
+    Fail,
+    Head,
+    Retry,
+    Detach,
+    /// The last open decision was answered, or a caller claims so.
+    Answered,
+    SendBack,
+}
+
+/// One request, valid or not.
+#[derive(Debug)]
+struct Request {
+    ask: Ask,
+    who: String,
+    credential: Credential,
+    /// The audit whose token it sends, or the live one, as the store finds it.
+    spawned: Option<usize>,
+    step: String,
+    head: String,
+}
+
+/// What the test itself knows of the run, from the requests that were accepted.
+#[derive(Debug, Default)]
+struct Ledger {
+    head: Option<String>,
+    authors: BTreeSet<String>,
+    /// Each standing pass, with the head it was for and who gave it.
+    passes: BTreeMap<String, (Option<String>, String)>,
+    /// The audit of the current round.
+    live: Option<usize>,
+}
+
+impl Ledger {
+    /// Whether the run is where the standing passes say: at the first step without one.
+    fn step(&self) -> Option<&'static str> {
+        PATH.into_iter()
+            .find(|step| !self.passes.contains_key(*step))
+    }
+
+    /// Sends the run back to `step`: its pass and every later one no longer stand.
+    fn back_to(&mut self, step: &str) {
+        self.passes
+            .retain(|passed, _| position(passed) < position(step));
+    }
+
+    /// Whether the design lets the request's sender report `step`.
+    fn check_reporter(&self, request: &Request) {
+        let Request {
+            who, credential, ..
+        } = request;
+        match request.step.as_str() {
+            "build" => assert!(
+                *credential == holding(0)
+                    || (request.ask == Ask::Pass && *credential == Credential::Force),
+                "neither the holder nor a forced pass: {request:?}"
+            ),
+            "audit" => {
+                assert!(!self.authors.contains(who), "an author's verdict");
+                let live = self.live.expect("a verdict with no live round");
+                assert_eq!(*credential, holding(live + 1), "a void round's verdict");
+            }
+            "decisions" => panic!("nobody reports a decision step: {request:?}"),
+            _ => {
+                assert!(!self.authors.contains(who), "an author reported a check");
+                assert_ne!(*credential, Credential::Force, "a forced check");
+            }
+        }
+    }
+
+    /// Follows an accepted request, asserting that the design accepts it.
+    fn accept(&mut self, request: &Request, world: &World, change: &StepChange) {
+        let at = self.step().expect("a request accepted after the end");
+        let breached = change.run.ended == Some(RunEnd::Breached);
+        let Request { who, step, .. } = request;
+        let head = Some(request.head.clone());
+        match request.ask {
+            Ask::Pass if breached => {
+                assert_eq!(step, "merge", "only `merge` declares a breach");
+                assert!(at != "merge" || self.head != head, "a breach in order");
+                self.check_reporter(request);
+            }
+            Ask::Pass => {
+                assert_eq!(step, at, "a pass out of order");
+                self.check_reporter(request);
+                if step == "build" {
+                    self.head = head;
+                } else if step != "issue" {
+                    assert_eq!(self.head, head, "a pass for a stale head");
+                }
+                self.passes
+                    .insert(step.clone(), (self.head.clone(), who.clone()));
+            }
+            Ask::Fail => {
+                assert_eq!(step, at, "a failure out of order");
+                assert_eq!(self.head, head, "a failure of a stale head");
+                self.check_reporter(request);
+                self.back_to("build");
+            }
+            Ask::Head => {
+                self.head = head;
+                if matches!(request.credential, Credential::Token(_)) {
+                    self.authors.insert(who.clone());
+                }
+                self.back_to("ci");
+            }
+            Ask::Retry => {
+                assert_eq!(step, at, "a retry of another step");
+                self.back_to(step);
+            }
+            Ask::Detach => assert_eq!(change.run.ended, Some(RunEnd::Detached)),
+            Ask::Answered => assert_eq!(at, "decisions"),
+            Ask::SendBack => {
+                assert_eq!(at, "decisions");
+                self.back_to("build");
+            }
+        }
+        // A `decision` step passes on its own once nothing is open.
+        if self.step() == Some("decisions") && !breached && world.open.is_empty() {
+            self.passes
+                .insert("decisions".into(), (self.head.clone(), who.clone()));
+        }
+        self.check(world, change);
+    }
+
+    /// The run a change writes says what the ledger says, and names the round it voids.
+    fn check(&self, world: &World, change: &StepChange) {
+        let run = &change.run;
+        assert_eq!(run.head, self.head);
+        let authors: BTreeSet<String> = run.authors.iter().map(ToString::to_string).collect();
+        assert_eq!(authors, self.authors);
+        if world.run.awaits.is_some() && (run.awaits.is_none() || change.spawn.is_some()) {
+            assert_eq!(change.void, world.run.awaits, "a voided round isn't named");
+        }
+        if run.ended == Some(RunEnd::Breached) {
+            return;
+        }
+        let passes: BTreeMap<String, (Option<String>, String)> = run
+            .evidence
+            .iter()
+            .map(|(step, given)| {
+                // Only a step that names a head says which one it passed.
+                let head = given.fields.get("head").map_or_else(
+                    || self.passes.get(step).and_then(|(head, _)| head.clone()),
+                    |head| Some(serde_json::from_value(json!(head)).unwrap()),
+                );
+                (step.clone(), (head, given.by.to_string()))
+            })
+            .collect();
+        assert_eq!(passes, self.passes, "the passes that stand");
+        match self.step() {
+            Some(step) => {
+                assert_eq!(run.step, step);
+                assert_ne!(run.ended, Some(RunEnd::Done));
+            }
+            None => assert_eq!(run.ended, Some(RunEnd::Done)),
+        }
+    }
+}
+
+/// Draws a request: most name the current step and head, and any agent may send any of the
+/// credentials it could hold, those of void rounds included.
+fn draw(dice: &mut Dice, world: &World, ledger: &Ledger) -> Request {
+    let other = sha(dice.roll(8) as u64);
+    let head = ledger
+        .head
+        .clone()
+        .filter(|_| dice.roll(3) > 0)
+        .unwrap_or(other);
+    let step = if dice.roll(4) > 0 {
+        world.run.step.clone()
+    } else {
+        PATH[dice.roll(PATH.len())].to_owned()
+    };
+    let anyone = AGENTS[dice.roll(AGENTS.len())].to_owned();
+    let an_audit = if dice.roll(3) > 0 {
+        ledger.live
+    } else {
+        (!world.audits.is_empty()).then(|| dice.roll(world.audits.len()))
+    };
+    let (who, credential, spawned) = match (dice.roll(6), an_audit) {
+        (0, _) => (anyone, Credential::Force, ledger.live),
+        (1 | 2, _) => (anyone, Credential::NoToken, ledger.live),
+        (3 | 4, Some(n)) => {
+            let holder = world.audits[n].0.claim().unwrap().agent.to_string();
+            (holder, holding(n + 1), Some(n))
+        }
+        _ => (WORKER.to_owned(), holding(0), ledger.live),
+    };
+    let ask = match dice.roll(40) {
+        0..=3 => Ask::Head,
+        4..=5 => Ask::Fail,
+        6 => Ask::Retry,
+        7 if dice.roll(4) == 0 => Ask::Detach,
+        8..=11 => Ask::Answered,
+        12..=13 => Ask::SendBack,
+        _ => Ask::Pass,
+    };
+    Request {
+        ask,
+        who,
+        credential,
+        spawned,
+        step,
+        head,
+    }
+}
+
+fn send(world: &World, request: &Request) -> Result<StepChange, GateError> {
+    let fields = evidence(&request.step, &request.head);
+    let action = match request.ask {
+        Ask::Pass => passing(&request.step, &fields),
+        Ask::Fail => StepAction::Fail {
+            step: &request.step,
+            head: Some(&request.head),
+            reason: "failed",
+        },
+        Ask::Head => StepAction::Head(&request.head),
+        Ask::Retry => StepAction::Retry(&request.step),
+        Ask::Detach => StepAction::Detach("by hand"),
+        Ask::Answered => StepAction::DecisionsAnswered,
+        Ask::SendBack => StepAction::SendBack("not this way"),
+    };
+    world.decide(&request.who, &request.credential, request.spawned, action)
+}
+
+/// How often the walks reached each ending and each refusal.
+#[derive(Debug, Default)]
+struct Tally {
+    done: u32,
+    breached: u32,
+    detached: u32,
+    refused: BTreeMap<&'static str, u32>,
+}
+
+/// Walks one run to its end, or for 80 requests.
+fn walk(dice: &mut Dice, tally: &mut Tally) {
+    let mut world = World::new();
+    let mut ledger = Ledger::default();
+    // The holder of the `work` step the run starts at.
+    ledger.authors.insert(WORKER.to_owned());
+    for _ in 0..80 {
+        if dice.roll(12) == 0 && position(&world.run.step) < position("decisions") {
+            world.open = vec![question()];
+        }
+        let request = draw(dice, &world, &ledger);
+        let asked = world.open.clone();
+        if request.ask == Ask::Answered && dice.roll(2) == 0 {
+            world.open.clear();
+        }
+        let change = match send(&world, &request) {
+            Ok(change) => change,
+            Err(error) => {
+                // Nothing was written, the answer included.
+                world.open = asked;
+                let name = match error {
+                    GateError::Author => "author",
+                    GateError::VoidRound => "void round",
+                    GateError::Force => "force",
+                    GateError::OpenDecisions => "open decisions",
+                    _ => "another",
+                };
+                *tally.refused.entry(name).or_default() += 1;
+                continue;
+            }
+        };
+        if change.events.is_empty() {
+            assert_eq!(change.run, world.run, "a repeat changed the run");
+            world.open = asked;
+            continue;
+        }
+        ledger.accept(&request, &world, &change);
+        if let Some(spawn) = &change.spawn {
+            assert_eq!(spawn.serves.step, "audit");
+            ledger.live = Some(world.audits.len());
+        } else if change.run.awaits.is_none() {
+            ledger.live = None;
+        }
+        // Who claims the audit: usually an agent `decide_claim` allows. One time in eight an
+        // author holds it all the same, and its verdict must still be refused.
+        let free: Vec<&str> = AGENTS
+            .into_iter()
+            .filter(|a| !ledger.authors.contains(*a) || dice.roll(8) == 0)
+            .collect();
+        let auditor = free
+            .get(dice.roll(free.len().max(1)))
+            .copied()
+            .unwrap_or("mac:late");
+        world.store(change, auditor);
+        match world.run.ended {
+            Some(RunEnd::Done) => {
+                assert!(world.open.is_empty(), "ended with an open decision");
+                for step in ["ci", "audit", "merge"] {
+                    let (head, by) = &ledger.passes[step];
+                    assert_eq!(*head, ledger.head, "{step} passed another head");
+                    assert!(!ledger.authors.contains(by), "an author passed {step}");
+                }
+                tally.done += 1;
+                return;
+            }
+            Some(RunEnd::Breached) => {
+                tally.breached += 1;
+                return;
+            }
+            Some(_) => {
+                tally.detached += 1;
+                return;
+            }
+            None => {}
+        }
+    }
+}
+
+/// No sequence of requests ends a run without every gate's evidence for the final head, and no
+/// author's verdict is ever accepted: 4,000 walks from a fixed seed, each accepted request
+/// checked against the ledger.
+#[test]
+fn a_run_only_ends_with_every_gate_passed_for_its_head_by_someone_else() {
+    let mut dice = Dice(0x4e91_b15a_8367_21c3);
+    let mut tally = Tally::default();
+    for _ in 0..4000 {
+        walk(&mut dice, &mut tally);
+    }
+    // The walks reach every ending and every refusal the claims are about.
+    assert!(
+        tally.done > 400 && tally.breached > 100 && tally.detached > 100,
+        "{tally:?}"
+    );
+    for refusal in ["author", "void round", "force", "open decisions"] {
+        assert!(tally.refused.get(refusal) > Some(&100), "{tally:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Each rule on its own
+// ---------------------------------------------------------------------------------------------
+
+/// An auditor that pushes a fix joins the authors, so neither its verdict on the head it
+/// pushed nor its report of that head's checks is taken.
+#[test]
+fn an_auditor_that_pushes_a_fix_cannot_pass_its_own_head() {
+    let (first, fix) = (sha(1), sha(2));
+    let mut world = World::at("audit", &first);
+    let auditor = "mac:auditor-1";
+    let change = world
+        .decide(auditor, &holding(1), Some(0), StepAction::Head(&fix))
+        .unwrap();
+    assert_eq!(change.void, Some(world.audits[0].0.id.clone()));
+    world.store(change, "");
+    assert_eq!(world.run.step, "ci");
+    assert!(world.run.authors.contains(&agent(auditor)));
+    let fields = evidence("ci", &fix);
+    assert_eq!(
+        world.decide(auditor, &Credential::NoToken, None, passing("ci", &fields)),
+        Err(GateError::Author)
+    );
+    // Even if it held the new round's task.
+    world.pass("ci", &fix, auditor);
+    assert_eq!(
+        world.decide(auditor, &holding(2), Some(1), passing("audit", &fields)),
+        Err(GateError::Author)
+    );
+    // The same head reported by someone who holds nothing names no author.
+    let world = World::at("audit", &first);
+    let change = world
+        .decide(REPORTER, &Credential::NoToken, None, StepAction::Head(&fix))
+        .unwrap();
+    assert_eq!(change.run.authors, world.run.authors);
+}
+
+#[test]
+fn an_author_reports_no_check_and_no_record() {
+    let head = sha(1);
+    for step in ["ci", "merge", "issue"] {
+        let world = World::at(step, &head);
+        let fields = evidence(step, &head);
+        for credential in [Credential::NoToken, holding(0)] {
+            let refused = world.decide(WORKER, &credential, None, passing(step, &fields));
+            assert_eq!(refused, Err(GateError::Author), "{step}");
+        }
+        let passed = world.decide(REPORTER, &Credential::NoToken, None, passing(step, &fields));
+        assert!(passed.is_ok(), "{step}: {passed:?}");
+    }
+}
+
+/// A verdict counts for the round its task was spawned for only: not after a retry, and not
+/// for a spawned task the store found that serves another step or run.
+#[test]
+fn a_void_rounds_verdict_is_refused() {
+    let head = sha(1);
+    let mut world = World::at("audit", &head);
+    let change = world
+        .decide(
+            REPORTER,
+            &Credential::NoToken,
+            None,
+            StepAction::Retry("audit"),
+        )
+        .unwrap();
+    world.store(change, "mac:auditor-2");
+    let fields = evidence("audit", &head);
+    let verdicts = [
+        passing("audit", &fields),
+        StepAction::Fail {
+            step: "audit",
+            head: Some(&head),
+            reason: "bugs",
+        },
+    ];
+    for verdict in verdicts {
+        let void = world.decide("mac:auditor-1", &holding(1), Some(0), verdict);
+        assert_eq!(void, Err(GateError::VoidRound));
+        let live = world.decide("mac:auditor-2", &holding(2), Some(1), verdict);
+        assert!(live.is_ok(), "{live:?}");
+        let absent = world.decide("mac:auditor-2", &holding(2), None, verdict);
+        assert_eq!(absent, Err(GateError::VoidRound));
+    }
+    let serves = world.audits[1].1.clone();
+    for wrong in [
+        Serves {
+            step: "ci".into(),
+            ..serves.clone()
+        },
+        Serves {
+            task: "pr-9".parse().unwrap(),
+            ..serves
+        },
+    ] {
+        world.audits[1].1 = wrong;
+        let refused = world.decide("mac:auditor-2", &holding(2), Some(1), verdicts[0]);
+        assert_eq!(refused, Err(GateError::VoidRound));
+    }
+}
+
+fn forced(world: &World, action: StepAction<'_>) -> Result<StepChange, GateError> {
+    let live = world.audits.len().checked_sub(1);
+    world.decide(REPORTER, &Credential::Force, live, action)
+}
+
+/// `--force` passes a `work` step and takes back an earlier head, and nothing else.
+#[test]
+fn force_passes_only_a_work_step() {
+    let head = sha(1);
+    for step in PATH {
+        let mut world = World::new();
+        if step == "decisions" {
+            world = World::at("audit", &head);
+            world.open = vec![question()];
+            world.pass("audit", &head, "");
+        } else if step != "build" {
+            world = World::at(step, &head);
+        }
+        assert_eq!(world.run.step, step);
+        let fields = evidence(step, &head);
+        let passed = forced(&world, passing(step, &fields));
+        if step == "build" {
+            assert_eq!(passed.unwrap().run.step, "ci");
+        } else {
+            assert_eq!(passed, Err(GateError::Force), "{step}");
+        }
+        let failing = StepAction::Fail {
+            step,
+            head: None,
+            reason: "failed",
+        };
+        for action in [
+            failing,
+            StepAction::Retry(step),
+            StepAction::DecisionsAnswered,
+            StepAction::SendBack("no"),
+            StepAction::Detach("no"),
+        ] {
+            assert_eq!(forced(&world, action), Err(GateError::Force), "{action:?}");
+        }
+    }
+    let mut world = World::at("audit", &head);
+    let change = forced(&world, StepAction::Head(&sha(2))).unwrap();
+    world.store(change, "");
+    let earlier = StepAction::Head(&head);
+    let unforced = world.decide(REPORTER, &Credential::NoToken, None, earlier);
+    assert_eq!(unforced, Err(GateError::StaleHead));
+    assert_eq!(forced(&world, earlier).unwrap().run.head, Some(head));
+}
+
+/// Only a step that declares `breach` records a report out of order, or of another head; any
+/// other step's changes nothing.
+#[test]
+fn only_a_breach_step_can_breach() {
+    let (head, other) = (sha(1), sha(2));
+    let pass = |world: &World, step: &str, head: &str| {
+        let fields = evidence(step, head);
+        world.decide(REPORTER, &Credential::NoToken, None, passing(step, &fields))
+    };
+    let world = World::at("audit", &head);
+    for step in ["ci", "issue"] {
+        // `ci` has passed this head, so another reporter's same report is a repeat of it; with
+        // another head it is stale.
+        let refused = pass(&world, step, &other);
+        assert!(
+            matches!(refused, Err(GateError::WrongStep { .. })),
+            "{step}: {refused:?}"
+        );
+    }
+    let early = pass(&world, "merge", &head).unwrap();
+    assert_eq!(early.run.ended, Some(RunEnd::Breached));
+    assert_eq!((early.run.breaches, early.run.awaits), (1, None));
+    assert_eq!(early.void, Some(world.audits[0].0.id.clone()));
+
+    let world = World::at("merge", &head);
+    let another = pass(&world, "merge", &other).unwrap();
+    assert_eq!(another.run.ended, Some(RunEnd::Breached));
+    assert_eq!(pass(&world, "merge", &head).unwrap().run.step, "issue");
+    assert_eq!(
+        pass(&World::at("ci", &head), "ci", &other),
+        Err(GateError::StaleHead)
+    );
+}
+
+/// A `decision` step waits while any decision is open, passes on its own once none is, and a
+/// send-back returns the run to the step it fails to.
+#[test]
+fn a_decision_step_waits_for_every_answer() {
+    let head = sha(1);
+    let mut world = World::at("audit", &head);
+    world.open = vec![question()];
+    world.pass("audit", &head, "");
+    assert_eq!(world.run.step, "decisions");
+    let person =
+        |world: &World, action| world.decide("mac:human", &Credential::NoToken, None, action);
+    assert_eq!(
+        person(&world, StepAction::DecisionsAnswered),
+        Err(GateError::OpenDecisions)
+    );
+    let back = person(&world, StepAction::SendBack("rework it")).unwrap();
+    assert_eq!(back.run.step, "build");
+    assert!(back.run.evidence.is_empty(), "{:?}", back.run.evidence);
+    let none = Evidence::new();
+    assert_eq!(
+        person(&world, passing("decisions", &none)),
+        Err(GateError::Reporter)
+    );
+    world.open.clear();
+    let answered = person(&world, StepAction::DecisionsAnswered).unwrap();
+    assert_eq!(answered.run.step, "merge");
+}
+
+/// A change to a run that no request makes.
+type Damage = fn(&mut Run);
+
+/// A gate needs each earlier step's pass, of its current round and of the current head: a run
+/// that lacks one, however it came to, neither passes nor is reported as reached.
+#[test]
+fn a_gate_needs_every_earlier_pass_of_this_round_and_head() {
+    let head = sha(1);
+    let damage: [(&str, Damage); 3] = [
+        ("missing", |run| {
+            run.evidence.remove("ci");
+        }),
+        ("of an earlier round", |run| {
+            run.rounds.insert("ci".into(), 2);
+        }),
+        ("of another head", |run| {
+            let stale = evidence("ci", &sha(2));
+            run.evidence.get_mut("ci").unwrap().fields = stale;
+        }),
+    ];
+    for (what, damage) in damage {
+        let mut world = World::at("merge", &head);
+        let gate = |world: &World| {
+            let ready = Readiness::Ready(ClaimMode::Fresh);
+            let facts = StepFacts {
+                task: &world.parent,
+                definition: &world.definition,
+                run: &world.run,
+                decisions: &[],
+                readiness: ready,
+                spawned: None,
+                now: world.parent.created_at,
+            };
+            check_gate(&facts, "merge")
+        };
+        assert_eq!(gate(&world), Ok(()));
+        damage(&mut world.run);
+        let missing = GateError::EarlierGate("ci".into());
+        assert_eq!(gate(&world), Err(missing.clone()), "{what}");
+        let fields = evidence("merge", &head);
+        let passed = world.decide(
+            REPORTER,
+            &Credential::NoToken,
+            None,
+            passing("merge", &fields),
+        );
+        assert_eq!(passed, Err(missing), "{what}");
+    }
+}
+
+/// A person, an agent named `human` that no launcher started, answers any decision; an agent
+/// answers only one addressed to it.
+#[test]
+fn only_its_addressee_or_a_person_answers_a_decision() {
+    let to_person = DecisionAddressee::Person;
+    let to_agent = DecisionAddressee::Agent(agent("mac:orch"));
+    for (caller, launcher, person, addressed) in [
+        ("mac:human", None, true, true),
+        ("pc:human", None, true, true),
+        // A worker that calls itself human was started by a launcher.
+        ("mac:human", Some("rex-agent"), false, false),
+        ("mac:orch", None, false, true),
+        ("mac:orch", Some("rex-agent"), false, true),
+        ("pc:orch", None, false, false),
+        (WORKER, None, false, false),
+    ] {
+        let caller = agent(caller);
+        let context = format!("{caller} from {launcher:?}");
+        assert_eq!(to_person.may_answer(&caller, launcher), person, "{context}");
+        assert_eq!(
+            to_agent.may_answer(&caller, launcher),
+            addressed,
+            "{context}"
+        );
+    }
+}
+
+/// The definition with one change, and what `validate` says of it.
+fn validated(change: impl FnOnce(&mut Value)) -> Result<(), ProcedureError> {
+    let mut definition = definition_json();
+    change(&mut definition);
+    let definition: ProcedureDef = serde_json::from_value(definition).unwrap();
+    let verdict = definition.validate();
+    // A run can't start on a definition that isn't valid.
+    let parent = held("pr-1", WORKER, token(0));
+    let started = Run::start(
+        &parent,
+        &definition,
+        1,
+        Evidence::new(),
+        &[],
+        &agent(REPORTER),
+        parent.created_at,
+    );
+    assert_eq!(
+        started.map(drop),
+        verdict.clone().map_err(GateError::Definition)
+    );
+    verdict
+}
+
+#[test]
+fn a_definition_needs_one_pass_path_and_failures_that_go_back() {
+    assert_eq!(validated(|_| {}), Ok(()));
+    for steps in [0, 17] {
+        let step = |n: usize| json!({"name": format!("s{n}"), "kind": "decision"});
+        let steps: Vec<Value> = (0..steps).map(step).collect();
+        assert_eq!(
+            validated(|d| d["step"] = json!(steps)),
+            Err(ProcedureError::StepCount)
+        );
+    }
+    let long = "n".repeat(65);
+    for name in ["", "a b", "a/b", "ñ", long.as_str()] {
+        let refused = Err(ProcedureError::Name(name.into()));
+        assert_eq!(validated(|d| d["name"] = json!(name)), refused);
+        assert_eq!(validated(|d| d["step"][5]["name"] = json!(name)), refused);
+    }
+    assert_eq!(
+        validated(|d| d["step"][5]["name"] = json!("ci")),
+        Err(ProcedureError::DuplicateStep("ci".into()))
+    );
+    for edge in ["next", "on_fail"] {
+        assert_eq!(
+            validated(|d| d["step"][2][edge] = json!("nowhere")),
+            Err(ProcedureError::UnknownStep("nowhere".into()))
+        );
+    }
+    // A loop, and a step nothing leads to.
+    for next in ["build", "issue"] {
+        assert_eq!(
+            validated(|d| d["step"][3]["next"] = json!(next)),
+            Err(ProcedureError::PassPath)
+        );
+    }
+    for target in ["ci", "merge"] {
+        assert_eq!(
+            validated(|d| d["step"][1]["on_fail"] = json!(target)),
+            Err(ProcedureError::FailurePath("ci".into()))
+        );
+    }
+}
+
+#[test]
+fn a_definitions_gates_heads_and_templates_are_checked() {
+    let gates: [(usize, &str, Value); 8] = [
+        (0, "by", json!("anyone")),
+        (0, "breach", json!(true)),
+        (1, "by", Value::Null),
+        (1, "by", json!("task_holder")),
+        (1, "breach", json!(true)),
+        (2, "task", Value::Null),
+        (3, "evidence", json!({"n": "int"})),
+        (4, "task", json!({"title": "T", "body": ""})),
+    ];
+    for (step, field, value) in gates {
+        assert_eq!(
+            validated(|d| d["step"][step][field] = value.clone()),
+            Err(ProcedureError::Gate(PATH[step].into())),
+            "{field} = {value}"
+        );
+    }
+    // A head field needs a reset step, a `sha` in some step, and no check of it before the
+    // reset.
+    let heads: [fn(&mut Value); 5] = [
+        |d| d["on_new_head"] = Value::Null,
+        |d| d["head"] = Value::Null,
+        |d| d["head"] = json!("commit"),
+        |d| d["step"][4]["evidence"]["head"] = json!("text"),
+        |d| d["on_new_head"] = json!("audit"),
+    ];
+    for change in heads {
+        assert_eq!(validated(change), Err(ProcedureError::Head));
+    }
+    // A template names only what an earlier step recorded.
+    let long = "b".repeat(64 * 1024 + 1);
+    for (field, text) in [
+        ("title", "Audit {closed}"),
+        ("title", " "),
+        ("body", "{head"),
+        ("body", "head}"),
+        ("body", long.as_str()),
+    ] {
+        assert_eq!(
+            validated(|d| d["step"][2]["task"][field] = json!(text)),
+            Err(ProcedureError::Template("audit".into())),
+            "{field}"
+        );
+    }
+}
+
+/// `n` evidence fields of type `text`, each name as long as a name may be.
+fn text_fields(n: usize) -> Value {
+    let fields = (0..n).map(|i| (format!("{i:0>64}"), json!("text")));
+    Value::Object(fields.collect())
+}
+
+/// 16 `record` steps, `s0` to `s15`, that each need `fields` of evidence, as the start does.
+fn wide_definition(fields: usize) -> Value {
+    let step = |n: usize| {
+        let mut step = json!({"name": format!("s{n}"), "kind": "record", "by": "anyone",
+            "evidence": text_fields(fields)});
+        if n < 15 {
+            step["next"] = json!(format!("s{}", n + 1));
+        }
+        step
+    };
+    let steps: Vec<Value> = (0..16).map(step).collect();
+    json!({"name": "wide", "start": {"evidence": text_fields(fields)}, "step": steps})
+}
+
+/// A step and the start each need at most 32 evidence fields, with names as steps have.
+#[test]
+fn a_definitions_evidence_fields_are_limited_and_named() {
+    let long = "n".repeat(65);
+    for (at, step) in [("[start]", None), ("ci", Some(1))] {
+        let with = |evidence: Value| {
+            validated(|d| match step {
+                Some(n) => d["step"][n]["evidence"] = evidence,
+                None => d["start"] = json!({"evidence": evidence}),
+            })
+        };
+        let refused = Err(ProcedureError::EvidenceCount(at.into()));
+        assert_eq!(with(text_fields(33)), refused, "{at}");
+        for name in ["", "a b", "a/b", "{x}", "ñ", long.as_str()] {
+            let refused = Err(ProcedureError::Name(name.into()));
+            assert_eq!(with(json!({ name: "text" })), refused, "{at}");
+        }
+    }
+    // Every step and the start at the limit, and past it. The last is the audit's case: 17
+    // blocks of 6,800 fields, which let one run hold about 67 MiB.
+    for (fields, valid) in [(32, true), (33, false), (6_800, false)] {
+        let wide: ProcedureDef = serde_json::from_value(wide_definition(fields)).unwrap();
+        assert_eq!(wide.validate().is_ok(), valid, "{fields}");
+    }
+}
+
+/// The largest evidence a valid definition lets a run hold, every value 200 four-byte
+/// characters and each pass naming the head beside its own fields, and with it 64 heads and 64
+/// authors: under 500 KB (docs/procedures.md, "The run").
+#[test]
+fn a_runs_evidence_is_bounded_by_its_definition() {
+    let mut wide = wide_definition(32);
+    wide["head"] = json!("head");
+    wide["on_new_head"] = json!("s0");
+    let first = wide["step"][0]["evidence"].as_object_mut().unwrap();
+    first.remove(&format!("{:0>64}", 31));
+    first.insert("head".into(), json!("sha"));
+    let definition: ProcedureDef = serde_json::from_value(wide).unwrap();
+    let head = format!("{:064x}", 64);
+    let full = |fields: usize| -> Evidence {
+        let value = "\u{1f980}".repeat(200);
+        let fields = (0..fields).map(|i| (format!("{i:0>64}"), json!(value)));
+        serde_json::from_value(Value::Object(fields.collect())).unwrap()
+    };
+    let mut world = World::new();
+    world.definition = definition;
+    let (parent, reporter) = (&world.parent, agent(REPORTER));
+    let started = Run::start(
+        parent,
+        &world.definition,
+        1,
+        full(32),
+        &[],
+        &reporter,
+        parent.created_at,
+    );
+    world.run = started.unwrap().run;
+    for n in 1..=64 {
+        let action = StepAction::Head(&format!("{n:064x}"));
+        world.run = world
+            .decide(REPORTER, &Credential::NoToken, None, action)
+            .unwrap()
+            .run;
+    }
+    for n in 0..64 {
+        let name = format!("m{n:0>31}:{n:0>48}");
+        world.run.add_author(&agent(&name)).unwrap();
+    }
+    for n in 0..16 {
+        let mut fields = full(if n == 0 { 31 } else { 32 });
+        fields.insert("head".into(), serde_json::from_value(json!(head)).unwrap());
+        let step = format!("s{n}");
+        let action = passing(&step, &fields);
+        world.run = world
+            .decide(REPORTER, &Credential::NoToken, None, action)
+            .unwrap()
+            .run;
+    }
+    assert_eq!(world.run.ended, Some(RunEnd::Done));
+    assert_eq!(world.run.evidence.len(), 16);
+    let bytes = serde_json::to_vec(&world.run).unwrap().len();
+    assert!((470_000..500_000).contains(&bytes), "{bytes}");
+}
+
+/// A run takes 64 authors and no more: a 65th agent's claim, pass or head is refused, while
+/// one recorded already is still taken.
+#[test]
+fn a_65th_author_is_refused() {
+    let mut world = World::new();
+    assert_eq!(world.run.authors, BTreeSet::from([agent(WORKER)]));
+    for n in 2..=64 {
+        let author = agent(&format!("mac:author-{n}"));
+        assert_eq!(world.run.add_author(&author), Ok(()), "{n}");
+    }
+    let full = world.run.clone();
+    assert_eq!(full.authors.len(), 64);
+    let refused = world.run.add_author(&agent("mac:author-65"));
+    assert_eq!(refused, Err(GateError::AuthorLimit));
+    assert_eq!(world.run.add_author(&agent("mac:author-64")), Ok(()));
+    assert_eq!(world.run, full);
+
+    // The holder of the run's task reports a head as its author.
+    world.parent = held("pr-1", "mac:author-65", token(0));
+    let head = sha(1);
+    let action = StepAction::Head(&head);
+    let refused = world.decide("mac:author-65", &holding(0), None, action);
+    assert_eq!(refused, Err(GateError::AuthorLimit));
+    world.parent = held("pr-1", "mac:author-64", token(0));
+    let taken = world.decide("mac:author-64", &holding(0), None, action);
+    assert_eq!(taken.unwrap().run.head, Some(head));
+}
+
+/// A run sees 64 heads and no more; it can still go back to one it has seen.
+#[test]
+fn a_65th_head_is_refused() {
+    let mut world = World::new();
+    for n in 1..=64 {
+        let action = StepAction::Head(&sha(n));
+        let change = world.decide(REPORTER, &Credential::NoToken, None, action);
+        world.store(change.unwrap(), "");
+    }
+    assert_eq!(world.run.heads.len(), 64);
+    let (seen, new) = (sha(1), sha(65));
+    for credential in [Credential::NoToken, Credential::Force] {
+        let refused = world.decide(REPORTER, &credential, None, StepAction::Head(&new));
+        assert_eq!(refused, Err(GateError::HeadLimit));
+    }
+    // A pass of the `work` step that names a new head reports it too.
+    let fields = evidence("build", &new);
+    let refused = world.decide(WORKER, &holding(0), None, passing("build", &fields));
+    assert_eq!(refused, Err(GateError::HeadLimit));
+    let back = forced(&world, StepAction::Head(&seen)).unwrap();
+    assert_eq!((back.run.heads.len(), back.run.head), (64, Some(seen)));
+}
+
+/// `exclude` is a set that grows, and a definition takes only the values this build enforces:
+/// one it doesn't know would leave the exclusion unkept.
+#[test]
+fn a_definition_with_an_unknown_exclusion_is_refused() {
+    let mut definition = definition_json();
+    definition["step"][2]["task"]["exclude"] = json!("reviewers");
+    let refused = serde_json::from_value::<ProcedureDef>(definition).unwrap_err();
+    assert!(refused.to_string().contains("reviewers"), "{refused}");
+}

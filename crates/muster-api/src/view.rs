@@ -79,6 +79,15 @@ pub struct BlockedView {
 /// A task as the API shows it: the stored record's flat shape, without tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TaskView {
+    /// The pinned procedure run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure: Option<crate::RunView>,
+    /// The round served by a spawned task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<crate::ServesView>,
+    /// Questions raised on the task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::DecisionView>,
     /// `muster.task/1`.
     pub schema: TaskShape,
     /// The id.
@@ -142,6 +151,9 @@ impl From<&Task> for TaskView {
     fn from(t: &Task) -> Self {
         let state = t.state();
         Self {
+            procedure: t.procedure.as_deref().map(Into::into),
+            serves: t.serves.as_ref().map(Into::into),
+            decisions: t.decisions.iter().map(Into::into).collect(),
             schema: TaskShape::V1,
             id: t.id.clone(),
             title: t.title.clone(),

@@ -18,3 +18,22 @@ pub(super) async fn events(_: Seen) -> ApiResult<Response> {
         "the event feed isn't built yet (roadmap task R4)",
     ))
 }
+
+/// Procedure operations awaiting the store and server implementation.
+pub(super) async fn procedure_post(
+    _: Seen,
+    _: super::support::Write<serde_json::Value>,
+) -> ApiResult<Response> {
+    Err(ApiError::new(
+        ExitCode::Unreachable,
+        "procedure operations await muster-288",
+    ))
+}
+
+/// Procedure operations awaiting the store and server implementation.
+pub(super) async fn procedure_get(_: Seen) -> ApiResult<Response> {
+    Err(ApiError::new(
+        ExitCode::Unreachable,
+        "procedure operations await muster-288",
+    ))
+}
