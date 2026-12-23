@@ -480,7 +480,7 @@ impl View {
 
     fn run(&mut self, inputs: &Receiver<(Instant, Input)>, quit: &Quit) -> anyhow::Result<()> {
         let mut dirty = true;
-        'live: loop {
+        loop {
             if let Some(asked) = quit.asked() {
                 if let Asked::Signal(signal) = asked {
                     self.signal = Some(signal);
@@ -488,35 +488,15 @@ impl View {
                 break;
             }
             match inputs.recv_timeout(self.wait()) {
-                Ok(first) => {
-                    // What has queued up is taken together, so a flood of reports costs
-                    // one turn's reads and one frame, not one each.
-                    for (_, input) in iter::once(first).chain(inputs.try_iter()).take(BATCH) {
-                        match self.input(input)? {
-                            Step::Quit => break 'live,
-                            Step::Redraw => dirty = true,
-                            Step::Stay => {}
-                        }
-                    }
-                }
+                Ok(first) => match self.take_inputs(first, inputs)? {
+                    Step::Quit => break,
+                    Step::Redraw => dirty = true,
+                    Step::Stay => {}
+                },
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            let mut polled = false;
-            if let Some(rx) = &self.fresh {
-                while let Ok(next) = rx.try_recv() {
-                    self.snapshot = self.snapshot.followed_by(next);
-                    dirty = true;
-                    polled = true;
-                }
-            }
-            // Not of a server that just didn't answer: each read would be tried in vain.
-            if polled && self.snapshot.failure.is_none() {
-                // A detail screen's tasks are read again; those whose revision hasn't
-                // moved are kept, so this costs nothing on a still board.
-                self.ask_focus();
-                self.ask_graph();
-            }
+            dirty |= self.take_polls();
             if let Some(rx) = &self.graph.read {
                 while let Ok(read) = rx.try_recv() {
                     self.snapshot.graph = Some(read);
@@ -557,6 +537,43 @@ impl View {
             }
         }
         Ok(())
+    }
+
+    /// Takes `first` and what has queued up behind it, up to [`BATCH`], together: a flood
+    /// of reports then costs one turn's reads and one frame, not one each.
+    fn take_inputs(
+        &mut self,
+        first: (Instant, Input),
+        rest: &Receiver<(Instant, Input)>,
+    ) -> anyhow::Result<Step> {
+        let mut step = Step::Stay;
+        for (_, input) in iter::once(first).chain(rest.try_iter()).take(BATCH) {
+            match self.input(input)? {
+                Step::Quit => return Ok(Step::Quit),
+                Step::Redraw => step = Step::Redraw,
+                Step::Stay => {}
+            }
+        }
+        Ok(step)
+    }
+
+    /// Takes what the poll has read since the last turn; true when it had read anything.
+    fn take_polls(&mut self) -> bool {
+        let mut polled = false;
+        if let Some(rx) = &self.fresh {
+            while let Ok(next) = rx.try_recv() {
+                self.snapshot = self.snapshot.followed_by(next);
+                polled = true;
+            }
+        }
+        // Not of a server that just didn't answer: each read would be tried in vain.
+        if polled && self.snapshot.failure.is_none() {
+            // A detail screen's tasks are read again; those whose revision hasn't
+            // moved are kept, so this costs nothing on a still board.
+            self.ask_focus();
+            self.ask_graph();
+        }
+        polled
     }
 
     /// How long the loop may sleep: a tick, or less while a resize settles.
@@ -2439,6 +2456,116 @@ mod tests {
         drop(ask_tx);
         drop(rx);
         reader.join().expect("the reader ends");
+    }
+
+    #[test]
+    fn the_pause_doubles_while_polls_fail_up_to_the_most() {
+        use std::time::Duration;
+
+        use super::{MOST_PAUSE, pause};
+        let secs = Duration::from_secs;
+        let every = secs(2);
+        let pauses: Vec<u64> = (0..8).map(|n| pause(every, n).as_secs()).collect();
+        assert_eq!(pauses, [2, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(pause(every, u32::MAX), MOST_PAUSE);
+        // `--every` longer than the most is kept.
+        for failures in [0, 1, 5] {
+            assert_eq!(pause(secs(60), failures), secs(60));
+        }
+    }
+
+    /// The reader waits longer between polls while they fail, and reads at its usual pace
+    /// again after a good one.
+    #[test]
+    fn failing_polls_are_spaced_out_until_one_is_answered() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let every = Duration::from_millis(100);
+        let (tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<()>();
+        let (at_tx, at) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut polls = 0;
+            super::reads(
+                |now, _| {
+                    polls += 1;
+                    let _ = at_tx.send(Instant::now());
+                    // Five polls fail, then the server is back.
+                    if polls <= 5 {
+                        Err(muster::client::ClientError::Status(503))
+                    } else {
+                        Ok(Snapshot::empty(now))
+                    }
+                },
+                |now| super::ForYou {
+                    agent: "mac:human".parse().expect("an agent"),
+                    at: now,
+                    push: crate::snapshot::Answer::TooOld,
+                    inbox: crate::snapshot::Answer::TooOld,
+                    last_read: None,
+                },
+                |_, _| crate::snapshot::Answer::TooOld,
+                every,
+                &tx,
+                &ask_rx,
+            );
+        });
+        let times: Vec<Instant> = (0..7)
+            .map(|_| at.recv_timeout(Duration::from_secs(20)).expect("a poll"))
+            .collect();
+        drop(ask_tx);
+        drop(rx);
+        reader.join().expect("the reader ends");
+        let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        for (gap, times) in gaps.iter().zip([1, 2, 4, 8, 16]) {
+            assert!(*gap >= every * times, "{gaps:?}");
+        }
+        assert!(gaps[5] < every * 8, "{gaps:?}");
+    }
+
+    #[test]
+    fn what_has_queued_up_is_taken_in_one_turn() {
+        let mut view = still(None, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..100 {
+            tx.send((Instant::now(), super::Input::Attributes))
+                .expect("queued");
+        }
+        tx.send((Instant::now(), super::Input::Key('t')))
+            .expect("queued");
+        let first = rx.recv().expect("queued");
+        assert_eq!(view.take_inputs(first, &rx).expect("taken"), Step::Redraw);
+        assert!(rx.try_recv().is_err(), "left for another turn");
+        assert!(view.text_form, "the last one was acted on");
+    }
+
+    /// A poll that failed reads no detail: each read would be tried in vain.
+    #[test]
+    fn details_are_read_again_only_after_a_good_poll() {
+        let mut view = still(None, None);
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        view.fresh = Some(poll_rx);
+        view.focus_ask = Some(ask_tx);
+        view.details.push((
+            crate::focus::Focus::Task("mus-88".parse().expect("an id")),
+            0,
+        ));
+        let failed = view
+            .snapshot
+            .clone()
+            .failed(view.snapshot.taken_at, "gone".to_owned());
+        assert!(!view.take_polls(), "nothing was read");
+        poll_tx.send(failed).expect("sent");
+        assert!(view.take_polls());
+        assert!(ask_rx.try_recv().is_err(), "read after a failed poll");
+        poll_tx
+            .send(Snapshot::empty(view.snapshot.taken_at))
+            .expect("sent");
+        assert!(view.take_polls());
+        assert!(ask_rx.try_recv().is_ok(), "not read after a good poll");
     }
 
     /// A history read that fails (one busy task read, under the server's read gate, #472)
