@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use axum::http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use muster_core::ExitCode;
@@ -18,8 +18,9 @@ use tokio::time::timeout;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a query may take: `verify` reads whole tables.
 const QUERY_TIMEOUT: Duration = Duration::from_mins(10);
-/// The longest answer read. No admin query asks for more than counts and a few ids.
-const MAX_ANSWER: usize = 16 * 1024 * 1024;
+/// The longest answer read. Most admin queries ask for counts and ids; `verify` sizes its pages
+/// of runs from this.
+pub(crate) const MAX_ANSWER: usize = 16 * 1024 * 1024;
 
 /// Where SurrealDB listens, from `musterd.toml`'s `database_url`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +89,12 @@ pub(crate) enum SqlError {
         /// The address.
         url: String,
     },
+    /// The answer is longer than [`MAX_ANSWER`], so the rest of it wasn't read.
+    #[error(
+        "SurrealDB answered with more than the {} MiB an admin command reads",
+        MAX_ANSWER >> 20
+    )]
+    TooLarge,
     /// The sign-in was refused.
     #[error("SurrealDB refused the sign-in of {user} (HTTP {status})")]
     SignIn {
@@ -123,7 +130,7 @@ impl SqlError {
                 ExitCode::Unreachable
             }
             Self::Endpoint(_) | Self::Refused { .. } | Self::Statement { .. } => ExitCode::BadInput,
-            Self::Unexpected => ExitCode::Internal,
+            Self::TooLarge | Self::Unexpected => ExitCode::Internal,
         }
     }
 }
@@ -293,7 +300,13 @@ async fn send(
         let body = Limited::new(response.into_body(), MAX_ANSWER)
             .collect()
             .await
-            .map_err(unreachable)?
+            .map_err(|e| {
+                if e.is::<LengthLimitError>() {
+                    SqlError::TooLarge
+                } else {
+                    unreachable(e)
+                }
+            })?
             .to_bytes();
         drop(sender);
         driver.abort();
@@ -354,6 +367,41 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    /// Answers one request on a loopback port with a body of `length` bytes.
+    async fn answering(length: usize) -> Endpoint {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _read = stream.read(&mut request).await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // The client hangs up on a body it won't take.
+            let _sent = stream.write_all(&vec![b' '; length]).await;
+        });
+        Endpoint::loopback(port)
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_limit_says_so_and_not_that_the_server_is_gone() {
+        let ask = async |length| {
+            let endpoint = answering(length).await;
+            let request = Request::builder().method(Method::POST).uri("/sql");
+            send(&endpoint, request, String::new(), SIGN_IN_TIMEOUT).await
+        };
+        let (_, body) = ask(MAX_ANSWER).await.unwrap();
+        assert_eq!(body.len(), MAX_ANSWER);
+        let error = ask(MAX_ANSWER + 1).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "SurrealDB answered with more than the 16 MiB an admin command reads"
+        );
+        assert_eq!(error.exit_code(), ExitCode::Internal);
     }
 
     #[test]

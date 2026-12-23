@@ -43,6 +43,8 @@ pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
 pub(crate) use history::HistoryGap;
 #[cfg(test)]
 pub(crate) use history::status_verbs;
+#[cfg(test)]
+pub(crate) use runs::{LARGEST_RUN, PAGE as RUN_PAGE};
 
 /// How many records that fail a check are named.
 const SAMPLE: usize = 5;

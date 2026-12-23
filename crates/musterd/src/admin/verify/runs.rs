@@ -10,13 +10,19 @@ use muster_core::Run;
 use serde_json::Value;
 
 use super::{Failing, Finding, SAMPLE, VerifyError, first};
-use crate::admin::sql::Sql;
+use crate::admin::sql::{MAX_ANSWER, Sql};
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
 pub(super) const TABLES: [&str; 2] = ["task", "procedure"];
 
-/// How many runs one query reads. Without its report a run is under 500 KB.
-const PAGE: usize = 50;
+/// The largest run a valid definition allows, in bytes of JSON without its report
+/// (docs/procedures.md, "The run").
+pub(crate) const LARGEST_RUN: usize = 500_000;
+
+/// How many runs one query reads, 16: as many of the largest as fit in half of [`MAX_ANSWER`].
+/// The other half is room for what is read beside each run, its id and its definition's steps,
+/// which is a few KB.
+pub(crate) const PAGE: usize = MAX_ANSWER / 2 / LARGEST_RUN;
 
 /// The tasks with a run. A `procedure` that isn't an object is the field check's.
 const WITH_RUN: &str = "SELECT VALUE id FROM task WHERE type::is_object(procedure) ORDER BY id";

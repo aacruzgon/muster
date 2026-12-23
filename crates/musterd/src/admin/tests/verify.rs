@@ -12,6 +12,7 @@ use muster_core::{
 use muster_store::{
     AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, Store, SurrealStore,
 };
+use muster_testkit::procedure::largest_run;
 use muster_testkit::surreal::ScratchServer;
 use serde_json::json;
 
@@ -20,7 +21,7 @@ use super::{
 };
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};
-use crate::admin::verify::{VerifyError, status_verbs};
+use crate::admin::verify::{LARGEST_RUN, RUN_PAGE as PAGE, VerifyError, status_verbs};
 use crate::admin::{Admin, sql::Endpoint};
 
 /// Writes through the store at least one of everything the schema holds: every table, every
@@ -777,22 +778,74 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         ))
         .await
         .unwrap();
-    let (tasks, events) = counts(&server).await;
-    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
-    let found: Vec<&str> = ran
-        .out
-        .lines()
-        .filter(|line| line.contains("a procedure run"))
-        .collect();
-    let [line] = found.as_slice() else {
-        panic!("{}", ran.out);
-    };
+    let line = run_finding(&rig, &server).await;
     let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
     let ids = ids.collect::<Vec<_>>().join(", ");
     assert!(
         line.ends_with(&format!(" 10 record(s): {ids}, ...")),
         "{line}"
     );
+}
+
+/// The one line `verify` prints about runs the store can't read.
+async fn run_finding(rig: &Rig, server: &ScratchServer) -> String {
+    let (tasks, events) = counts(server).await;
+    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
+    let out = ran.out.clone();
+    let error = chain(ran.err());
+    let found: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("a procedure run"))
+        .collect();
+    let [line] = found.as_slice() else {
+        panic!("{out}{error}");
+    };
+    (*line).to_owned()
+}
+
+/// `verify` reads runs a page at a time, and a page of the largest a valid definition allows
+/// fits in the longest answer it takes, in four-byte text and in three-byte. One more than a
+/// page is read here, and the finding names the one on the second page. (The re-audit of
+/// `4dd7fd1c` in PR #595: 50 to a page came to 24 MB, and `verify` said it couldn't reach
+/// SurrealDB.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_the_largest_runs_is_read() {
+    for text in ["\u{1f980}", "\u{2713}"] {
+        let Some((server, rig)) = migrated().await else {
+            return;
+        };
+        let mut run = largest_run(text);
+        let size = run.to_string().len();
+        assert!(size <= LARGEST_RUN, "{size}");
+        run.as_object_mut().unwrap().remove("ended");
+        let steps: Vec<_> = (0..16)
+            .map(|n| json!({"name": format!("{n:0>64}"), "kind": "record"}))
+            .collect();
+        let time = "d'2026-11-25T10:00:00Z'";
+        server
+            .sql(&format!(
+                "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', \
+                 next_number: 300, repos: [], created_at: {time} }}; \
+                 CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', \
+                 version = 1, defined_by = 'mac:a', defined_at = {time}, definition = {};",
+                json!({"step": steps})
+            ))
+            .await
+            .unwrap();
+        let last = u32::try_from(PAGE).unwrap() + 1;
+        for number in 1..=last {
+            if number == last {
+                run["step"] = json!("gone");
+            }
+            let row = task_row(number, &[("procedure", &run.to_string())]);
+            server.sql(&format!("OPTION IMPORT; {row}")).await.unwrap();
+        }
+        let line = run_finding(&rig, &server).await;
+        assert!(
+            line.ends_with(&format!(" 1 record(s): task:['uwb', {last}]")),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
