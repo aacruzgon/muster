@@ -45,7 +45,7 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
 
 /// `musterd`'s routes on a migrated scratch server, with the document they are checked against.
 struct Rig {
-    _server: ScratchServer,
+    server: ScratchServer,
     dir: tempfile::TempDir,
     app: Router,
     state: AppState<SurrealStore>,
@@ -88,7 +88,7 @@ async fn rig() -> Option<Rig> {
     let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../openapi.yaml");
     let spec = yaml_serde::from_str(&std::fs::read_to_string(spec).unwrap()).unwrap();
     let rig = Rig {
-        _server: server,
+        server,
         dir,
         app,
         state,
@@ -523,7 +523,7 @@ async fn a_task_spawned_for_a_void_round_is_not_announced_as_ready() {
         .await;
     let reopened = "UPDATE task:['uwb', 3] SET status = 'open', outcome = NONE, closed_at = NONE, \
                     report = NONE;";
-    rig._server.sql(reopened).await.unwrap();
+    rig.server.sql(reopened).await.unwrap();
     let cursor = rig.dir.path().join("cursor");
     notifier::write_cursor(&cursor, Versionstamp::at(Timestamp::now()).unwrap()).unwrap();
     let running = tokio::spawn(notifier::run(rig.state.clone()));

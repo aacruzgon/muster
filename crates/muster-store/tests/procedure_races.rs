@@ -441,8 +441,43 @@ async fn race<S>(
         assert!(why.is_err(), "{name}'s control, run {n}, kept the rule");
         broken += 1;
     }
+    let seen = Box::pin(one_after_the_other(
+        &ring,
+        name,
+        2 * runs,
+        &scene,
+        &real,
+        &control,
+        &kept,
+        serial,
+    ))
+    .await;
+    assert_eq!(seen, serial, "{name}'s control, one after the other");
+    eprintln!(
+        "{name}: {runs} races {orders:?}; the control broke the rule in {broken} of {runs}, and \
+         one after the other it keeps it: {seen:?}"
+    );
+    gave_ups.report(name);
+    orders
+}
+
+/// Runs the store's two writes and then the control's one after the other, in each order the
+/// row has, and says whether the control kept the rule in each. The store's must.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pieces of a race, as `race` takes them"
+)]
+async fn one_after_the_other<S>(
+    ring: &Ring,
+    name: &str,
+    mut at: u32,
+    scene: &impl AsyncFn(&SurrealStore, u32) -> S,
+    real: &impl Fn(&S) -> (Act, Act),
+    control: &impl Fn(&S) -> (Act, Act),
+    kept: &impl AsyncFn(&Ring, &S, Judge) -> Result<(), String>,
+    serial: Serial,
+) -> Serial {
     let mut held = Vec::new();
-    let mut at = 2 * runs;
     for judge in [Judge::Store, Judge::Hand] {
         for flipped in [false, true] {
             if flipped && serial.second_then_first.is_none() {
@@ -461,7 +496,7 @@ async fn race<S>(
                 (first, second)
             };
             let seen = ring.serially(first, second).await;
-            let why = kept(&ring, &scene, judge).await;
+            let why = kept(ring, &scene, judge).await;
             if judge == Judge::Store {
                 assert_eq!(
                     why,
@@ -473,17 +508,10 @@ async fn race<S>(
             }
         }
     }
-    let seen = Serial {
+    Serial {
         first_then_second: held[0],
         second_then_first: held.get(1).copied(),
-    };
-    assert_eq!(seen, serial, "{name}'s control, one after the other");
-    eprintln!(
-        "{name}: {runs} races {orders:?}; the control broke the rule in {broken} of {runs}, and \
-         one after the other it keeps it: {seen:?}"
-    );
-    gave_ups.report(name);
-    orders
+    }
 }
 
 /// The run of `task` as stored.
