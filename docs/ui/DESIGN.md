@@ -193,7 +193,7 @@ The per-project interrupt is the one place the design is louder than today, on p
 - **With one**, it names that one with how long ago it was seen, as today's line does: `1st responder mac:orchestrator · 23 s`, or `· quiet 12m` in gray.
 - **With none**, it says `none current · quiet 5 d`, how long since any orchestrator was seen, or `none current` alone when there is none at all.
 
-The Agents tab's line does this now; the overview's changes with U8.
+The Agents tab's line does this now; the overview's changes with U8. Where the tab's line doesn't all fit, the name is the last thing cut: `for <project>` goes first, then the gaps close, then `(N on you)`, which the chip at the line's left covers, then the age (`+N` stays). Each is there wherever there is room for it.
 
 **The overview, with several orchestrators.** With one current orchestrator nothing changes but whom the attention line names. With more:
 

@@ -14,8 +14,8 @@ use muster_core::{AgentId, ProjectKey};
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, keys_and_address, liveness,
-    more_marker, responder_words, tab_row,
+    NARROW_BELOW, Screen, TOO_OLD, chip, health_spans, health_words, idle_words, keys_and_address,
+    liveness, more_marker, responder_words, tab_row,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
@@ -347,90 +347,205 @@ fn idle(m: &Model<'_>) -> (String, Pen) {
     (words, Pen::new(ink))
 }
 
-/// The attention line of this tab: the counts, and who answers for what needs you.
-fn attention_line(m: &Model<'_>, c: &mut Canvas) {
+/// How the attention line's counts are drawn; each form in [`FORMS`] is shorter than
+/// the one before it.
+struct Form {
+    /// Between two counts, and before `+N`.
+    gap: &'static str,
+    /// Between the health and the label.
+    before: &'static str,
+    label: &'static str,
+    /// Whether the blocked say how many of them are on you, which the chip covers.
+    on_you: bool,
+}
+
+/// The first is only for a pane of 130 columns or more.
+const FORMS: [Form; 4] = [
+    Form {
+        gap: "   ",
+        before: "    ",
+        label: "1st responder ",
+        on_you: true,
+    },
+    Form {
+        gap: " ",
+        before: "  ",
+        label: "1st ",
+        on_you: true,
+    },
+    Form {
+        gap: " ",
+        before: " ",
+        label: "1st ",
+        on_you: true,
+    },
+    Form {
+        gap: " ",
+        before: " ",
+        label: "1st ",
+        on_you: false,
+    },
+];
+
+/// The attention line between the chip and the name, as `form` draws it.
+fn counted(m: &Model<'_>, form: &Form) -> Vec<(String, Pen)> {
     let k = m.counts;
-    let x = chip(m, c, 1, 1) + 3;
+    let gap = form.gap;
     let (idle, idle_pen) = idle(m);
-    let on_you = if k.on_you > 0 {
+    let on_you = if form.on_you && k.on_you > 0 {
         format!(" ({} on you)", k.on_you)
     } else {
         String::new()
     };
-    // A pane too narrow for the whole line closes its gaps up.
-    let (gap, label) = if c.width() >= 130 {
-        ("   ", "1st responder ")
-    } else {
-        (" ", "1st ")
-    };
-    let x = c.spans(
-        x,
-        1,
-        &[
-            (&format!("{} working", k.working), Pen::new(Ink::Fg)),
-            (&format!("{gap}idle "), Pen::new(Ink::Fg2)),
-            (&idle, idle_pen),
-            (&format!("{gap}ready "), Pen::new(Ink::Fg2)),
-            (&k.ready.to_string(), Pen::new(Ink::Fg)),
-            (&format!("{gap}blocked "), Pen::new(Ink::Fg2)),
-            (&k.blocked.to_string(), Pen::new(Ink::Fg)),
-            (&on_you, Pen::new(Ink::You)),
-            (&format!("{gap}health "), Pen::new(Ink::Fg2)),
-        ],
-    );
-    let x = health_words(m, c, x, 1) + cells(gap) + 1;
-    let x = c.text(x, 1, label, Pen::new(Ink::Fg2));
-    let room = c.width().saturating_sub(x + 1);
+    let mut spans = vec![
+        (format!("{} working", k.working), Pen::new(Ink::Fg)),
+        (format!("{gap}idle "), Pen::new(Ink::Fg2)),
+        (idle, idle_pen),
+        (format!("{gap}ready "), Pen::new(Ink::Fg2)),
+        (k.ready.to_string(), Pen::new(Ink::Fg)),
+        (format!("{gap}blocked "), Pen::new(Ink::Fg2)),
+        (k.blocked.to_string(), Pen::new(Ink::Fg)),
+        (on_you, Pen::new(Ink::You)),
+        (format!("{gap}health "), Pen::new(Ink::Fg2)),
+    ];
+    spans.extend(health_spans(m));
+    spans.push((form.before.to_owned(), Pen::new(Ink::Fg2)));
+    spans.push((form.label.to_owned(), Pen::new(Ink::Fg2)));
+    spans
+}
+
+/// Who the attention line names, and what follows the name.
+struct Named {
+    who: String,
+    ink: Ink,
+    /// The project the named one answers for, said only where it all fits.
+    project: Option<ProjectKey>,
+    /// The other current orchestrators, counted after the name.
+    others: usize,
+    /// How long ago it was seen, when there are no others to count.
+    age: String,
+}
+
+impl Named {
+    fn alone(who: String, ink: Ink, age: String) -> Self {
+        Self {
+            who,
+            ink,
+            project: None,
+            others: 0,
+            age,
+        }
+    }
+
+    /// What follows the name in a form of `gap`.
+    fn after(&self, gap: &str) -> String {
+        if self.others > 0 {
+            format!("{gap}+{}", self.others)
+        } else {
+            self.age.clone()
+        }
+    }
+}
+
+/// Who answers for what needs you, as the attention line names it.
+fn named(m: &Model<'_>) -> Named {
     // Where who is 1st isn't known, the overview's words for it.
     if !m.team.responders_known() {
         let (words, ink) = responder_words(m, true);
-        c.text_in(x, 1, &words, room, Pen::new(ink));
-        return;
+        return Named::alone(words, ink, String::new());
     }
     let current: Vec<&Orchestrator> = m.team.current().collect();
     if current.is_empty() {
-        c.text_in(x, 1, &none_current(m), room, Pen::new(Ink::Fg3));
-        return;
+        return none_current(m);
     }
     let (named, project) = answering(m, &current);
     let live = named.member.live(m.now);
     let ink = if live { Ink::Agent } else { Ink::Fg2 };
-    let name = named.member.agent.to_string();
+    let who = named.member.agent.to_string();
     let others = current.len() - 1;
-    // What follows the name, which is cut before it is: the count of the others, or
-    // with one orchestrator alone how long ago it was seen, as the overview says it.
-    let (after, after_ink) = if others > 0 {
-        (format!("{gap}+{others}"), Ink::Fg3)
-    } else {
+    // With one orchestrator alone there is no other to tell it from, so no project is
+    // said: how long ago it was seen is, as the overview says it.
+    if others == 0 {
         let quiet = if live { "" } else { "quiet " };
         let age = named.member.last_seen;
         let age = age.map_or_else(String::new, |at| format!(" · {quiet}{}", m.ago(at)));
-        (age, ink)
+        return Named::alone(who, ink, age);
+    }
+    Named {
+        who,
+        ink,
+        project,
+        others,
+        age: String::new(),
+    }
+}
+
+/// The attention line of this tab: the counts, and who answers for what needs you.
+///
+/// Where it doesn't all fit, the name is the last thing cut: `for <project>` goes
+/// first, then the gaps close, then `(N on you)` goes, then the age.
+fn attention_line(m: &Model<'_>, c: &mut Canvas) {
+    let x = chip(m, c, 1, 1) + 3;
+    let named = named(m);
+    let width = c.width();
+    let room = |form: &Form| {
+        let taken: u16 = counted(m, form).iter().map(|(t, _)| cells(t)).sum();
+        width.saturating_sub(x + taken + 1)
     };
-    // The project goes before the name is cut. With one orchestrator there is none to
-    // tell it from, so none is said.
-    let project = project
-        .filter(|_| others > 0)
+    let forms = &FORMS[usize::from(width < 130)..];
+    let shortest = &FORMS[FORMS.len() - 1];
+    // The longest form that holds the name whole, with what follows it or without.
+    let holds = |after: bool| {
+        forms.iter().find(|f| {
+            let after = if after {
+                named.after(f.gap)
+            } else {
+                String::new()
+            };
+            room(f) >= cells(&named.who) + cells(&after)
+        })
+    };
+    let (form, after) = if let Some(form) = holds(true) {
+        (form, named.after(form.gap))
+    } else if named.others > 0 {
+        // The count of the others stays, and the name is cut before it.
+        (shortest, named.after(shortest.gap))
+    } else {
+        (holds(false).unwrap_or(shortest), String::new())
+    };
+    let room = room(form);
+    let project = named
+        .project
+        .as_ref()
         .map(|p| format!(" for {p}"))
-        .filter(|p| cells(&name) + cells(p) + cells(&after) <= room);
+        .filter(|p| cells(&named.who) + cells(p) + cells(&after) <= room);
+
+    let mut x = x;
+    for (text, pen) in counted(m, form) {
+        x = c.text(x, 1, &text, pen);
+    }
     let x = c.text_in(
         x,
         1,
-        &name,
+        &named.who,
         room.saturating_sub(cells(&after)),
-        Pen::new(ink),
+        Pen::new(named.ink),
     );
     let x = project.map_or(x, |p| c.text(x, 1, &p, Pen::new(Ink::Fg2)));
+    let after_ink = if named.others > 0 {
+        Ink::Fg3
+    } else {
+        named.ink
+    };
     c.text(x, 1, &after, Pen::new(after_ink));
 }
 
 /// With no current orchestrator there is none to name: how long since any was seen.
-fn none_current(m: &Model<'_>) -> String {
+fn none_current(m: &Model<'_>) -> Named {
     let seen = m.team.orchestrators.iter();
-    match seen.filter_map(|o| o.member.last_seen).max() {
-        Some(at) => format!("none current · quiet {}", m.ago(at)),
-        None => "none current".to_owned(),
-    }
+    let last = seen.filter_map(|o| o.member.last_seen).max();
+    let age = last.map_or_else(String::new, |at| format!(" · quiet {}", m.ago(at)));
+    Named::alone("none current".to_owned(), Ink::Fg3, age)
 }
 
 /// Of the current orchestrators, the one the attention line names: the first

@@ -368,19 +368,26 @@ fn attention_line(model: &Model<'_>, c: &mut Canvas) {
 
 /// `ok`, `ok · 1 warn`, `2 fail`: the checks in words, coloured only when not ok.
 fn health_words(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
+    health_spans(model)
+        .iter()
+        .fold(x, |at, (text, pen)| c.text(at, y, text, *pen))
+}
+
+/// [`health_words`] before it is written, for a line that measures itself first.
+fn health_spans(model: &Model<'_>) -> Vec<(String, Pen)> {
     let (_, warn, fail) = model.check_levels();
     if model.checks.is_empty() {
-        return c.text(x, y, "unknown", Pen::new(Ink::Fg3));
+        return vec![("unknown".to_owned(), Pen::new(Ink::Fg3))];
     }
-    let mut x = if fail > 0 {
-        c.text(x, y, &format!("{fail} fail"), Pen::bold(Ink::Alarm))
+    let mut spans = vec![if fail > 0 {
+        (format!("{fail} fail"), Pen::bold(Ink::Alarm))
     } else {
-        c.text(x, y, "ok", Pen::new(Ink::Fg))
-    };
+        ("ok".to_owned(), Pen::new(Ink::Fg))
+    }];
     if warn > 0 {
-        x = c.text(x, y, &format!(" · {warn} warn"), Pen::new(Ink::Warn));
+        spans.push((format!(" · {warn} warn"), Pen::new(Ink::Warn)));
     }
-    x
+    spans
 }
 
 /// The key row, the last row of every screen, with the view's address.

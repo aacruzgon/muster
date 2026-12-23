@@ -664,6 +664,76 @@ fn with_several_the_attention_line_names_who_answers_for_what_needs_you() {
     );
 }
 
+/// Two checks at warn, for the longer `health ok · 2 warn`.
+fn warned(v: &mut Value) {
+    for check in [0, 1] {
+        v["doctor"]["checks"][check]["level"] = json!("warn");
+    }
+}
+
+#[test]
+fn on_a_narrow_pane_the_attention_line_keeps_the_name_over_the_rest() {
+    // Something on you, a health warning, and the one orchestrator quiet.
+    let mut v = serde_json::to_value(alone(12)).unwrap();
+    warned(&mut v);
+    let s: Snapshot = serde_json::from_value(v).unwrap();
+    let line = |cols| attention(&s, cols, "mac:").0;
+    // 100 columns is the narrowest pane the line is drawn on: the text form names
+    // nobody there.
+    for cols in 100..=171 {
+        let line = line(cols);
+        assert!(line.contains("health ok · 2 warn"), "{cols}: {line}");
+        assert!(line.contains("mac:orchestrator"), "{cols}: {line}");
+    }
+    assert!(!line(99).contains("mac:orchestrator"), "{}", line(99));
+    // The age goes before the name is cut, and `(1 on you)` before the age.
+    let at_100 = line(100);
+    assert!(at_100.ends_with(" 1st mac:orchestrator"), "{at_100}");
+    assert!(!at_100.contains("on you)"), "{at_100}");
+    let at_104 = line(104);
+    assert!(at_104.ends_with(" 1st mac:orchestrator"), "{at_104}");
+    assert!(at_104.contains("(1 on you)"), "{at_104}");
+    let at_108 = line(108);
+    assert!(at_108.ends_with("mac:orchestrator · quiet 12m"), "{at_108}");
+    assert!(!at_108.contains("on you)"), "{at_108}");
+    let at_130 = line(130);
+    assert!(at_130.ends_with("mac:orchestrator · quiet 12m"), "{at_130}");
+    assert!(at_130.contains("(1 on you)"), "{at_130}");
+}
+
+#[test]
+fn a_name_too_long_for_the_line_is_cut_after_all_else_is_given_up() {
+    let s = world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            a["watching"] = json!([]);
+        }
+        let mac = agent(v, "mac:orchestrator");
+        mac["agent"] = json!("mac:orchestrator-of-every-project-on-this-server");
+        mac["watching"] = json!(["app", "ops"]);
+        mac["last_seen"] = ago(3);
+        warned(v);
+    });
+    let (line, _) = attention(&s, 100, "mac:");
+    assert!(line.contains("1st mac:orchestrator-of-"), "{line}");
+    assert!(line.ends_with('…'), "{line}");
+    assert!(!line.contains("on you)"), "{line}");
+}
+
+#[test]
+fn a_narrow_pane_keeps_none_current_whole_before_its_age() {
+    let s = world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            a["watching"] = json!([]);
+        }
+        agent(v, "mac:alancruz-ad")["watching"] = json!(["uwb"]);
+        warned(v);
+    });
+    let (line, _) = attention(&s, 100, "none");
+    assert!(line.ends_with("1st none current"), "{line}");
+    let (line, _) = attention(&s, 101, "none");
+    assert!(line.ends_with("1st none current · quiet 5 d"), "{line}");
+}
+
 #[test]
 fn an_idle_worker_run_by_hand_says_the_idle_count_leaves_it_out() {
     const SAID: &str = "no launcher, not in the idle count";
