@@ -566,35 +566,91 @@ fn with_nothing_on_you_the_attention_line_names_the_orchestrator_seen_last() {
     }
 }
 
+/// The attention line on a pane of `cols`, and the ink `name` is in there.
+fn attention(s: &Snapshot, cols: u16, name: &str) -> (String, Option<ratatui_core::style::Color>) {
+    let (frame, _) = frame(s, cols, 57, &mut Options::default());
+    let line: String = (0..cols).map(|x| frame.cells[(x, 1)].symbol()).collect();
+    let ink = line.find(name).map(|at| {
+        let x = u16::try_from(line[..at].chars().count()).unwrap();
+        frame.cells[(x, 1)].fg
+    });
+    (line.trim_end().to_owned(), ink)
+}
+
+/// Wireframe 12's world with `mac:orchestrator` the only one that watches anything,
+/// last seen `minutes` ago, and an agent tied to no project seen after it.
+fn alone(minutes: i64) -> Snapshot {
+    world(|v| {
+        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+            a["watching"] = json!([]);
+        }
+        let mac = agent(v, "mac:orchestrator");
+        // The project of the top item that needs you among them.
+        mac["watching"] = json!(["app", "ops"]);
+        mac["last_seen"] = ago(minutes);
+        agent(v, "mac:scratch-1")["last_seen"] = ago(0);
+    })
+}
+
 #[test]
-fn the_attention_line_names_only_a_current_orchestrator() {
-    // One orchestrator, and an agent tied to no project seen after it.
+fn with_one_orchestrator_the_attention_line_names_it_and_its_age() {
+    let theme = Theme::new(Mode::Light);
+    for (minutes, age, ink) in [(3, "3m", Ink::Agent), (12, "quiet 12m", Ink::Fg2)] {
+        for cols in [171, 130, 100] {
+            let (line, shown) = attention(&alone(minutes), cols, "mac:");
+            assert!(line.ends_with(&format!(" · {age}")), "{cols}: {line}");
+            assert_eq!(shown, Some(theme.cell(ink)), "{cols}: {line}");
+            // The age reads in the name's ink.
+            let (_, shown) = attention(&alone(minutes), cols, age);
+            assert_eq!(shown, Some(theme.cell(ink)), "{cols}: {line}");
+            // No other to count, and no project to tell it from another by.
+            assert!(!line.contains('+') && !line.contains(" for "), "{line}");
+        }
+        let (line, _) = attention(&alone(minutes), 171, "mac:");
+        let said = format!("1st responder mac:orchestrator · {age}");
+        assert!(line.ends_with(&said), "{line}");
+    }
+}
+
+#[test]
+fn with_no_current_orchestrator_the_attention_line_says_how_long_since_one_was_seen() {
+    // Only two ended sessions watch anything, both a paused project.
     let s = world(|v| {
         for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
-            if a["agent"] != "mac:orchestrator" {
-                a["watching"] = json!([]);
-            }
+            a["watching"] = json!([]);
         }
-        agent(v, "mac:orchestrator")["last_seen"] = ago(3);
+        for id in ["mac:alancruz-ad", "mac:alancruz-7f"] {
+            agent(v, id)["watching"] = json!(["uwb"]);
+        }
         agent(v, "mac:scratch-1")["last_seen"] = ago(0);
     });
-    let attention = |s: &Snapshot| {
-        let (text, _) = page(s, 171, 57, &mut Options::default());
-        text.lines().nth(1).expect("the attention line").to_owned()
-    };
-    let line = attention(&s);
+    assert_eq!(team(&s).current().count(), 0);
+    let (line, _) = attention(&s, 171, "none");
+    // The one seen last, three days ago; the other was five.
     assert!(
-        line.ends_with("1st responder mac:orchestrator"),
-        "no other to count: {line}"
+        line.ends_with("1st responder none current · quiet 3 d"),
+        "{line}"
     );
-    // None current: nobody to name.
+    // No agent watches anything: nobody to name, and no age to give.
     let s = world(|v| {
         for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
             a["watching"] = json!([]);
         }
     });
-    let line = attention(&s);
+    let (line, _) = attention(&s, 171, "none");
     assert!(line.ends_with("1st responder none current"), "{line}");
+}
+
+#[test]
+fn with_several_the_attention_line_names_who_answers_for_what_needs_you() {
+    // ops-15 needs you, and ops is build-box's; mac's comes first on the tab.
+    let (_, count) = attention(&fixture("agents"), 171, "+1");
+    assert_eq!(count, Some(Theme::new(Mode::Light).cell(Ink::Fg3)));
+    let (line, _) = attention(&fixture("agents"), 171, "build-box:");
+    assert!(
+        line.ends_with("1st responder build-box:orchestrator for ops   +1"),
+        "{line}"
+    );
 }
 
 #[test]

@@ -389,35 +389,48 @@ fn attention_line(m: &Model<'_>, c: &mut Canvas) {
     }
     let current: Vec<&Orchestrator> = m.team.current().collect();
     if current.is_empty() {
-        c.text_in(x, 1, "none current", room, Pen::new(Ink::Fg3));
+        c.text_in(x, 1, &none_current(m), room, Pen::new(Ink::Fg3));
         return;
     }
     let (named, project) = answering(m, &current);
-    let ink = if named.member.live(m.now) {
-        Ink::Agent
-    } else {
-        Ink::Fg2
-    };
+    let live = named.member.live(m.now);
+    let ink = if live { Ink::Agent } else { Ink::Fg2 };
     let name = named.member.agent.to_string();
     let others = current.len() - 1;
-    let more = if others > 0 {
-        format!("{gap}+{others}")
+    // What follows the name, which is cut before it is: the count of the others, or
+    // with one orchestrator alone how long ago it was seen, as the overview says it.
+    let (after, after_ink) = if others > 0 {
+        (format!("{gap}+{others}"), Ink::Fg3)
     } else {
-        String::new()
+        let quiet = if live { "" } else { "quiet " };
+        let age = named.member.last_seen;
+        let age = age.map_or_else(String::new, |at| format!(" · {quiet}{}", m.ago(at)));
+        (age, ink)
     };
-    // The project goes before the name is cut, and the count never does.
+    // The project goes before the name is cut. With one orchestrator there is none to
+    // tell it from, so none is said.
     let project = project
+        .filter(|_| others > 0)
         .map(|p| format!(" for {p}"))
-        .filter(|p| cells(&name) + cells(p) + cells(&more) <= room);
+        .filter(|p| cells(&name) + cells(p) + cells(&after) <= room);
     let x = c.text_in(
         x,
         1,
         &name,
-        room.saturating_sub(cells(&more)),
+        room.saturating_sub(cells(&after)),
         Pen::new(ink),
     );
     let x = project.map_or(x, |p| c.text(x, 1, &p, Pen::new(Ink::Fg2)));
-    c.text(x, 1, &more, Pen::new(Ink::Fg3));
+    c.text(x, 1, &after, Pen::new(after_ink));
+}
+
+/// With no current orchestrator there is none to name: how long since any was seen.
+fn none_current(m: &Model<'_>) -> String {
+    let seen = m.team.orchestrators.iter();
+    match seen.filter_map(|o| o.member.last_seen).max() {
+        Some(at) => format!("none current · quiet {}", m.ago(at)),
+        None => "none current".to_owned(),
+    }
 }
 
 /// Of the current orchestrators, the one the attention line names: the first

@@ -183,11 +183,18 @@ A worker that holds a claim in two projects at once (an auditor with a task in e
 - **A project with active work whose first responder is quiet**, while another orchestrator is live: an interrupt naming the project ("ops: build-box:orchestrator silent 12m, 3 claims held"). It holds only while a claim is held there, so it ends when the work does, and it can't stand on a paused project.
 - **A project with active work and no first responder at all:** a warning on the receipt, naming the project, since it is the gap below rather than a silence.
 
-The per-project interrupt is the one place the design is louder than today, on purpose: it fires where a worker is running with no live orchestrator watching its project, which today's rule misses whenever any other orchestrator is live. Ready tasks alone never fire it, nor a person's or an orchestrator's own claim, nor a paused project; and with a single orchestrator it can't fire at all, since it needs another one live, so the UI then behaves exactly as today.
+The per-project interrupt is the one place the design is louder than today, on purpose: it fires where a worker is running with no live orchestrator watching its project, which today's rule misses whenever any other orchestrator is live. Ready tasks alone never fire it, nor a person's or an orchestrator's own claim, nor a paused project; and with a single orchestrator it can't fire at all, since it needs another one live, so the interrupts are then exactly today's.
 
-**The overview, with several orchestrators.** With one current orchestrator nothing changes. With more:
+**The attention line** names a current orchestrator and no other agent: one with no subscription, seen later, is never named.
 
-- **The attention line** names the first responder of the project of the top "needs you" item when that one is current (`1st responder build-box:orchestrator for ops +1`); otherwise, and with nothing needing you, the current orchestrator seen last; `+N` counts the other current orchestrators.
+- **With several current ones**, it names the first responder of the project of the top "needs you" item when that one is current (`1st responder build-box:orchestrator for ops +1`); otherwise, and with nothing needing you, the current orchestrator seen last; `+N` counts the other current orchestrators.
+- **With one**, it names that one with how long ago it was seen, as today's line does: `1st responder mac:orchestrator · 23 s`, or `· quiet 12m` in gray.
+- **With none**, it says `none current · quiet 5 d`, how long since any orchestrator was seen, or `none current` alone when there is none at all.
+
+The Agents tab's line does this now; the overview's changes with U8.
+
+**The overview, with several orchestrators.** With one current orchestrator nothing changes but whom the attention line names. With more:
+
 - **The agents column** has one band per current orchestrator, at most three, then `+N more → 3 Agents`, each one line: its name, `1st ·` and its projects, and how recently it was seen. Workers' strips stay one per claim, sorted by attention; their task ids already name the project. Idle workers keep their count beside the ready queue.
 - **WATCHING FOR YOU's `1st` row** becomes one line per current orchestrator: its projects, its name, its age.
 - **The all-clear's receipt** says "first responders active · app, ops, web", checked for each project with active work, lists the paused ones on one gray line, and warns "ops: first responder quiet 12m" when a project with active work has none live.
@@ -229,6 +236,8 @@ A link from each worker to the orchestrator that spawned it (`Muster-Agent-Paren
 4. **What `/v1/agents` shows of another agent's subscriptions:** the project keys it watches (`watching`, `watching_every_project`), and nothing more (beyond the fact, implied, that it has such a subscription).
 5. **The worker-to-orchestrator link** (`Muster-Agent-Parent`): not now. *(Taken by default.)*
 6. **Past workers on the tab:** the 7-day fold covers *finished* workers, those with no claim last seen between 10 minutes and 7 days ago, folded per project; retired agents (unseen 30 days) never appear on the tab, and `muster agents --retired` still lists them. Not a fold of agents retired in the last 7 days.
+
+**Decided on the tab's pull request (2026-12-22),** [PR #704](https://github.com/aacruzgon/muster/pull/704): the attention line keeps naming the current orchestrator with one or none, and keeps its age (`quiet 12m`).
 
 ## 5. Interactions
 
