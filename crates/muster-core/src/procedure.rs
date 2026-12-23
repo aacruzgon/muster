@@ -1,9 +1,11 @@
 //! Definitions and pure rules for procedures (docs/procedures.md).
 
+mod decision;
 mod definition;
 mod run;
 mod step;
 
+pub use decision::{DECISION_BYTES, DECISIONS, DecisionError, answer_decision, raise_decision};
 pub use definition::{
     Evidence, EvidenceKind, EvidenceRules, EvidenceValue, ProcedureDef, ProcedureError,
     SpawnDefinition, SpawnExclusion, StartDefinition, StepBy, StepDefinition, StepKind,
