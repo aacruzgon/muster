@@ -157,7 +157,7 @@ pub(super) async fn read(
                 return Ok(found);
             }
         };
-        paging.read_pages(&[&rows], budget);
+        paging.read_pages(&[&rows]);
         let full = rows.len() >= usize::try_from(size.get()).unwrap_or(usize::MAX);
         let last = rows
             .last()

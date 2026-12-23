@@ -1294,7 +1294,7 @@ async fn newest_stamp_at_or_after(
                     let size = sizes.size(budget, paging.page, since);
                     let mut res = tx.run(Stmt::show_changes(table, since, size)).await?;
                     let rows: Vec<ChangeRow> = res.take(0)?;
-                    sizes.read_pages(&[&rows], budget);
+                    sizes.read_pages(&[&rows]);
                     pages += 1;
                     read += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:

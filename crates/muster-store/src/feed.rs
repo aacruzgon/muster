@@ -24,9 +24,9 @@
 //! of the largest change set the reader's last page held, and at most twice as many as that
 //! page held. A page that fails anyway leaves the read with the commits it had, and the
 //! reader's pages ask for one change set each until they are past where it failed. A page also
-//! fits the budget with the large commits the reader has already read that it can reach, so
-//! going back over a burst, as `musterd`'s readers do at each poll, doesn't pass the limit
-//! again (GitHub #721). Each reader
+//! fits the budget with the commits the reader has already read that it can reach, so going
+//! back over a burst, as `musterd`'s readers do at each poll, doesn't pass the limit again
+//! (GitHub #721). Each reader
 //! keeps its own sizes, so that one reading small commits never sizes another's read of large
 //! ones.
 //!
@@ -505,10 +505,10 @@ const GROWTH: u32 = 2;
 /// call, or several that each go on from where the last ended) a burst of large commits costs
 /// a reader at most one reply past the limit, unless a single change set is past it. A reader
 /// that goes back over a burst it has read, as `musterd`'s followers do over the overlap at
-/// each poll (ADR 0004), doesn't pass the limit for it again: it keeps the large commits it
-/// has read, each table's apart, by stamp, and a page also fits the budget with those it can
-/// reach. So only a burst the reader hasn't read can cost it a reply past the limit, unless it
-/// has read over 4,096 large commits of the same table since (GitHub #721).
+/// each poll (ADR 0004), doesn't pass the limit for it again: it keeps the sizes of the last
+/// commits it has read, each table's apart, by stamp, and a page also fits the budget with
+/// those it can reach. So only a burst the reader hasn't read can cost it a reply past the
+/// limit, unless it has read over 4,096 commits of the same table since (GitHub #721).
 ///
 /// Each reader keeps its own ([`crate::Store::changes_since_paged`]): the notifier, each
 /// `GET /v1/stream`, the search index's keeper, the clock guard. Shared, a reader of small
@@ -561,16 +561,16 @@ struct PagingState {
     careful: Option<Careful>,
     /// Whether the last read stopped before it had the commits asked for or the feed's end.
     cut_short: bool,
-    /// The large commits the reader has read, for a page that starts before them again.
+    /// The commits the reader has read, for a page that starts before them again.
     known: Known,
 }
 
-/// The most large commits of each table a reader remembers ([`Known`]): 64 KiB a table at
-/// most. Only commits over a thousandth of the budget count (8 KiB in production), so these
-/// are at least 32 MiB of commits, many times what a reader goes back over.
+/// The most commits of each table a reader remembers ([`Known`]): 64 KiB a table, 128 KiB a
+/// reader, at most. At about 800 commits a second of one table, that is the 5 s a poll goes
+/// back over.
 const REMEMBERED: usize = 4096;
 
-/// The large commits a reader has read, by stamp, each table's apart, with the size of their
+/// The last commits a reader has read, by stamp, each table's apart, with the size of their
 /// change sets in bytes, so that a page that starts before them again is sized for them
 /// (GitHub #721).
 ///
@@ -579,30 +579,28 @@ const REMEMBERED: usize = 4096;
 /// which at the head of the feed held small commits, would meet a burst it has already read
 /// with as many change sets as the small ones fit, and pass the limit again at each poll.
 ///
-/// A commit is large when its change set is over a thousandth of the budget. A page holds at
-/// most a thousand change sets, so the small ones on a page come to the budget at most, and
-/// a page whose large known commits fit the budget too is a reply of a quarter of the limit at
-/// most. Each table's are kept apart, since a table's page of `n` change sets holds the first
-/// `n` of that table's, which can lie far past the first `n` commits. Only commits the reader
-/// has read are known: a burst it hasn't read yet still costs it the one reply past the limit
-/// a pass allows.
+/// Every commit is kept, small or large, so that a page asks for as many of the small ones
+/// before a large one as fit, not one at a time. A table's page of `n` change sets holds the
+/// first `n` of that table's from where it starts, which can lie far past the first `n`
+/// commits, so each table's are kept apart. A page whose change sets are all known therefore
+/// comes to the budget at most (an eighth of the limit), or is one change set, which alone
+/// can be past the budget. Only commits the reader has read are known: a burst it hasn't read
+/// yet, a commit that becomes visible late, or one older than the [`REMEMBERED`] it keeps,
+/// only take a page's slots, and the page is sized for them as before, so such a burst still
+/// costs the one reply past the limit a pass allows.
 #[derive(Debug, Default)]
 struct Known {
     /// Each table's, in the order [`FeedPaging::read_pages`] is given them, oldest first, one
-    /// entry a stamp.
+    /// entry a stamp: the stamp and the change set's size.
     tables: [VecDeque<(u64, u64)>; 2],
 }
 
 impl Known {
-    /// A change set of `size` bytes of table `table` was read at `stamp`; under `budget`'s
-    /// thousandth, it is small and not kept.
-    fn read(&mut self, table: usize, stamp: u64, size: u64, budget: u64) {
+    /// A change set of `size` bytes of table `table` was read at `stamp`.
+    fn read(&mut self, table: usize, stamp: u64, size: u64) {
         let Some(known) = self.tables.get_mut(table) else {
             return;
         };
-        if size <= budget / u64::from(MAX_CHANGE_SETS.get()) {
-            return;
-        }
         match known.binary_search_by_key(&stamp, |&(at, _)| at) {
             // A page read again.
             Ok(at) => {
@@ -610,19 +608,25 @@ impl Known {
                     commit.1 = commit.1.max(size);
                 }
             }
+            // Full, and older than every commit kept: it would be the one let go.
+            Err(0) if known.len() >= REMEMBERED => {}
             Err(at) => {
-                known.insert(at, (stamp, size));
-                if known.len() > REMEMBERED {
+                // Let the oldest go first, so the queue never holds more than it keeps.
+                let at = if known.len() >= REMEMBERED {
                     known.pop_front();
-                }
+                    at - 1
+                } else {
+                    at
+                };
+                known.insert(at, (stamp, size));
             }
         }
     }
 
     /// How many change sets a page from stamp `from` may ask for, at most `size`, so that in
-    /// each table the large commits known that it can reach come to `budget`: a table's page of
-    /// `n` change sets holds at most the first `n` of that table's known at or past `from`.
-    /// Never fewer than one.
+    /// each table the commits known that it can reach come to `budget`: a table's page of `n`
+    /// change sets holds at most the first `n` of that table's known at or past `from`. Never
+    /// fewer than one.
     fn fit(&self, from: u64, budget: u64, size: u32) -> u32 {
         self.tables
             .iter()
@@ -721,9 +725,9 @@ impl FeedPaging {
     }
 
     /// The change sets the next page asks for, to come to about `budget` bytes, at most `cap`.
-    /// A page from stamp `from` also fits the budget with the large commits the reader has
-    /// read at or past `from` ([`Known`]), so that going back over a burst never sizes a page
-    /// for the small commits read since.
+    /// A page from stamp `from` also fits the budget with the commits the reader has read at
+    /// or past `from` ([`Known`]), so that going back over a burst never sizes a page for the
+    /// small commits read since.
     pub(crate) fn size(&self, budget: u64, cap: NonZeroU32, from: Versionstamp) -> NonZeroU32 {
         let state = self.lock();
         let next = match (state.careful, state.largest) {
@@ -749,18 +753,16 @@ impl FeedPaging {
         self.lock().cut_short = true;
     }
 
-    /// Pages were read at once from one stamp, one of each table's feed: `pages`, sized for
-    /// `budget`. Only commits size the next: a table's definition, the first change set of
-    /// its feed, is a few bytes, and a first page that held only the two would have sized the
-    /// next for a thousand of the commits after them. The large ones are kept ([`Known`]).
-    pub(crate) fn read_pages(&self, pages: &[&[ChangeRow]], budget: u64) {
+    /// Pages were read at once from one stamp, one of each table's feed: `pages`. Only
+    /// commits size the next: a table's definition, the first change set of its feed, is a
+    /// few bytes, and a first page that held only the two would have sized the next for a
+    /// thousand of the commits after them. Every commit's size is kept ([`Known`]).
+    pub(crate) fn read_pages(&self, pages: &[&[ChangeRow]]) {
         {
             let mut state = self.lock();
             for (table, page) in pages.iter().enumerate() {
                 for row in page.iter().filter(|row| !row.only_defines()) {
-                    state
-                        .known
-                        .read(table, row.versionstamp, row.size(), budget);
+                    state.known.read(table, row.versionstamp, row.size());
                 }
             }
         }
@@ -1168,7 +1170,7 @@ where
         }
         let events = ahead[0].page(full);
         let tasks = ahead[1].page(full);
-        paging.read_pages(&[events, tasks], budget);
+        paging.read_pages(&[events, tasks]);
         // A full page says nothing past its last stamp: a commit above it may be in either
         // table's feed without being in this read. Only what is at or below the end of every
         // full page is complete.
@@ -1318,9 +1320,6 @@ mod paging_tests {
 
     /// Past every stamp these tests read: no commit read lies ahead of a page from it.
     const PAST: Versionstamp = Versionstamp::from_raw(u64::MAX);
-
-    /// A budget no change set here passes a thousandth of: none is kept as a large commit.
-    const UNNOTED: u64 = u64::MAX;
 
     fn n(v: u32) -> NonZeroU32 {
         NonZeroU32::new(v).unwrap()
@@ -1473,7 +1472,7 @@ mod paging_tests {
                 versionstamp: stamp,
                 changes: vec![Value::None],
             };
-            paging.read_pages(&[&[row], &[]], UNNOTED);
+            paging.read_pages(&[&[row], &[]]);
         };
         paging.failed(Versionstamp::from_raw(100), n(4));
         one(100);
@@ -1501,7 +1500,7 @@ mod paging_tests {
             changes: vec![Value::None],
         };
         // A commit of the task table alone, far past the events.
-        let one = |event: u64| paging.read_pages(&[&[row(event)], &[row(200)]], UNNOTED);
+        let one = |event: u64| paging.read_pages(&[&[row(event)], &[row(200)]]);
         paging.failed(Versionstamp::from_raw(100), n(4));
         one(100);
         one(101);
@@ -1513,8 +1512,8 @@ mod paging_tests {
         assert_eq!(size(), n(1), "103 is still to read");
         one(103);
         assert_eq!(size(), n(1), "none of the task table's is read yet");
-        paging.read_pages(&[&[], &[row(200)]], UNNOTED);
-        paging.read_pages(&[&[], &[]], UNNOTED);
+        paging.read_pages(&[&[], &[row(200)]]);
+        paging.read_pages(&[&[], &[]]);
         assert_eq!(size(), n(2), "the span is read");
     }
 
@@ -1559,9 +1558,9 @@ mod paging_tests {
             let size = || paging.size(1000, MAX_CHANGE_SETS, PAST);
             let read = |burst: &[ChangeRow], alone: &[ChangeRow]| {
                 if burst_of_events {
-                    paging.read_pages(&[burst, alone], UNNOTED);
+                    paging.read_pages(&[burst, alone]);
                 } else {
-                    paging.read_pages(&[alone, burst], UNNOTED);
+                    paging.read_pages(&[alone, burst]);
                 }
             };
             paging.failed(Versionstamp::from_raw(100), n(3));
@@ -1588,9 +1587,9 @@ mod paging_tests {
             let read = |stamp: u64| {
                 let page = [row(stamp, 1)];
                 if events_end {
-                    paging.read_pages(&[&[], &page], UNNOTED);
+                    paging.read_pages(&[&[], &page]);
                 } else {
-                    paging.read_pages(&[&page, &[]], UNNOTED);
+                    paging.read_pages(&[&page, &[]]);
                 }
             };
             paging.failed(Versionstamp::from_raw(100), n(3));
@@ -1603,7 +1602,7 @@ mod paging_tests {
             paging.failed(Versionstamp::from_raw(200), n(50));
             read(200);
             assert_eq!(size(), n(1));
-            paging.read_pages(&[&[], &[]], UNNOTED);
+            paging.read_pages(&[&[], &[]]);
             assert_eq!(size(), n(2), "both ended");
         }
     }
@@ -1723,7 +1722,7 @@ mod paging_tests {
                     paging.failed(Versionstamp::from_raw(from), size);
                     continue 'calls;
                 }
-                paging.read_pages(&[&pages[0], &pages[1]], REPLY / 8);
+                paging.read_pages(&[&pages[0], &pages[1]]);
                 let end = pages
                     .iter()
                     .filter(|page| page.len() >= full)
@@ -1868,6 +1867,142 @@ mod paging_tests {
             .collect();
         rows_read[idx] += rows.len();
         rows
+    }
+
+    /// `Known::fit` is the most change sets, at most the size asked, whose first known
+    /// commits at or past the page's start come to the budget in each table, and at least one:
+    /// against brute force over small random sets of commits, read in any order, some twice.
+    #[test]
+    fn known_fit_is_the_most_that_fit_in_each_table() {
+        let mut rolls = Rolls(0x0814_0721_0001);
+        let budget = 1000;
+        for _ in 0..50_000 {
+            let mut known = super::Known::default();
+            let mut all: [std::collections::BTreeMap<u64, u64>; 2] = Default::default();
+            for _ in 0..rolls.below(14) {
+                let table = usize::try_from(rolls.below(2)).unwrap();
+                let (stamp, size) = (rolls.below(20), rolls.below(1500));
+                known.read(table, stamp, size);
+                let kept = all[table].entry(stamp).or_default();
+                *kept = (*kept).max(size);
+            }
+            let from = rolls.below(22);
+            let size = 1 + u32::try_from(rolls.below(8)).unwrap();
+            let fits = |n: u32| {
+                all.iter().all(|table| {
+                    table
+                        .range(from..)
+                        .take(usize::try_from(n).unwrap())
+                        .map(|(_, bytes)| bytes)
+                        .sum::<u64>()
+                        <= budget
+                })
+            };
+            let want = (1..=size).rev().find(|n| fits(*n)).unwrap_or(1);
+            assert_eq!(
+                known.fit(from, budget, size),
+                want,
+                "from {from}, size {size}: {all:?}"
+            );
+        }
+    }
+
+    /// A reader keeps the newest [`super::REMEMBERED`] commits of each table, sorted, one entry
+    /// a stamp, however they are read: in order, backwards, or again; and its queue never
+    /// grows past them.
+    #[test]
+    fn a_reader_keeps_its_newest_commits_of_each_table_and_no_more() {
+        let mut known = super::Known::default();
+        let kept = u64::try_from(super::REMEMBERED).unwrap();
+        for stamp in (0..10_000).rev().chain(5_000..20_000).chain(19_000..19_500) {
+            known.read(0, stamp, 50);
+        }
+        known.read(1, 7, 50);
+        let stamps: Vec<u64> = known.tables[0].iter().map(|&(at, _)| at).collect();
+        assert_eq!(stamps, (20_000 - kept..20_000).collect::<Vec<_>>());
+        assert!(
+            known.tables[0].capacity() <= super::REMEMBERED,
+            "a queue of {} entries",
+            known.tables[0].capacity()
+        );
+        assert_eq!(known.tables[1], [(7, 50)], "each table's apart");
+        // Older than every commit kept: not kept, and nothing let go for it.
+        known.read(0, 3, 50);
+        assert_eq!(known.tables[0].front(), Some(&(20_000 - kept, 50)));
+        assert_eq!(known.tables[0].len(), super::REMEMBERED);
+    }
+
+    /// A reader that has read the feed and reads it again from its start, as a poll goes back
+    /// over the overlap, with the production loop: every page it asks for of more than one
+    /// change set comes to the budget, however large a commit it holds (here twice the budget,
+    /// a quarter of the limit, so no page fails), and the small commits before and after it are
+    /// read many to a page, not one at a time; and it reads every commit once, in order. The
+    /// budget is production's, 8 MiB, so the small commits are far under a thousandth of it.
+    /// Remembering only commits over a thousandth of the budget took one query a small commit
+    /// (GitHub #721's audit); remembering none asked for pages holding the large commit and
+    /// the small ones after it.
+    #[tokio::test]
+    async fn rereading_a_known_feed_fits_every_page_and_reads_small_commits_many_to_a_page() {
+        const BUDGET: u64 = 8 << 20;
+        for (large, small) in [(0, 10), (1, 10), (0, 1), (1, 1)] {
+            let mut feed: Vec<Commit> = (1..=651)
+                .map(|stamp| Commit {
+                    stamp,
+                    wrote: [Some(small), Some(small)],
+                })
+                .collect();
+            feed[500].wrote[large] = Some(2 * usize::try_from(BUDGET).unwrap());
+            let paging = FeedPaging::new();
+            let mut passes = Vec::new();
+            for _ in 0..3 {
+                let mut read = Vec::new();
+                let mut pages: Vec<(usize, u64)> = Vec::new();
+                let (mut queries, mut rows_read) = ([0; 2], [0; 2]);
+                loop {
+                    let from = read.last().map_or(1, |last: &u64| last + 1);
+                    let sets = super::collect_change_sets(
+                        &paging,
+                        BUDGET,
+                        || false,
+                        Versionstamp::from_raw(from),
+                        n(100),
+                        |table, since, size| {
+                            let rows =
+                                slice_feed(&feed, table, since, size, &mut queries, &mut rows_read);
+                            pages.push((rows.len(), rows.iter().map(ChangeRow::size).sum()));
+                            async move { Ok(rows) }
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let done = sets.len() < 100;
+                    read.extend(sets.iter().map(|set| set.versionstamp.get()));
+                    if done {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    read,
+                    (1..=651).collect::<Vec<_>>(),
+                    "every commit once, in order"
+                );
+                passes.push((queries[0] + queries[1], pages));
+            }
+            for (pass, (queries, pages)) in passes.iter().enumerate().skip(1) {
+                let over: Vec<_> = pages
+                    .iter()
+                    .filter(|(rows, bytes)| *rows > 1 && *bytes > BUDGET)
+                    .collect();
+                assert!(
+                    over.is_empty(),
+                    "large in table {large}, pass {pass}: pages past the budget {over:?}"
+                );
+                assert!(
+                    *queries <= 60,
+                    "large in table {large}, pass {pass}: {queries} queries for 651 commits"
+                );
+            }
+        }
     }
 
     /// During a careful walk (and when a table has ended), `collect_change_sets` skips
