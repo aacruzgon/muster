@@ -9,13 +9,16 @@
 //! behind it is still read. A pane that stops reading is given up on by the view's writes
 //! ([`super::out`]); if the view is held up elsewhere, [`Quit`] ends the process itself.
 
-use std::io::{self, Read as _, Write as _};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::io::{self, Write as _};
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use rustix::termios::{self, OptionalActions, Termios};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
@@ -95,9 +98,12 @@ impl Pane {
         // A panic's message is printed by the hook, before the pane is dropped: give the
         // pane back first, or the message goes to the alternate screen and is lost.
         let restore = saved.clone();
+        let view = thread::current().id();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            give_back(&restore);
+            // The view's panic ends it, so its input is left alone first; after another
+            // thread's the view runs on, and still needs it.
+            give_back(&restore, thread::current().id() == view);
             previous(info);
         }));
         Ok(Self { saved })
@@ -115,22 +121,29 @@ const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\
 pub(crate) const LEAVE: &str = "\x1b[?2048l\x1b[?2031l\x1b[?1004l\
 \x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 
-/// Resets the pane's modes and its line discipline. Nothing more can be done if the
-/// pane is already gone, so failures are ignored; running it twice is harmless.
-fn give_back(saved: &Termios) {
+/// Resets the pane's modes and its line discipline, for a view that is `ending` after
+/// its input is let go of. Nothing more can be done if the pane is already gone, so
+/// failures are ignored; running it twice is harmless.
+fn give_back(saved: &Termios, ending: bool) {
     out::restore(LEAVE);
+    // Read until now, so what the pane sent before its reports were off isn't left for
+    // the shell.
+    if ending {
+        INPUT.let_go();
+    }
     let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
 }
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        give_back(&self.saved);
+        give_back(&self.saved, true);
     }
 }
 
 /// Gives the pane back and ends the process, with the view held up. The line discipline
 /// first, which never blocks; then the modes.
 fn leave_anyway(saved: &Termios, asked: Asked) {
+    INPUT.let_go();
     let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
     out::abandon(LEAVE);
     if let Asked::Signal(signal) = asked {
@@ -301,6 +314,71 @@ pub(crate) const MESSAGE_MAX: usize = 160;
 /// after it.
 const SEQUENCE_WAIT: Duration = Duration::from_millis(50);
 
+/// How long one wait for input lasts before the reader looks whether to stop.
+const READ_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 50_000_000,
+};
+
+/// The reader's hold on the pane's input, which it can be made to let go of.
+///
+/// It must be out of the input before line mode comes back. Left in a read then, under
+/// input that never stops, it waits in the kernel where no signal reaches it, SIGKILL
+/// included, and the process can't end: line mode drops what it has no room for, so the
+/// kernel is never done taking the input in.
+#[derive(Debug)]
+struct Hold {
+    let_go: AtomicBool,
+    /// Held by the reader while it waits for input or reads it.
+    reading: Mutex<()>,
+}
+
+/// The hold on standard input.
+static INPUT: Hold = Hold::new();
+
+impl Hold {
+    const fn new() -> Self {
+        Self {
+            let_go: AtomicBool::new(false),
+            reading: Mutex::new(()),
+        }
+    }
+
+    /// Reads what `from` has into `buf`, waiting for some; none once let go of, or when
+    /// there is no more to read.
+    fn read(&self, from: impl AsFd, buf: &mut [u8]) -> Option<usize> {
+        loop {
+            let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.let_go.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut ready = [PollFd::new(&from, PollFlags::IN)];
+            match poll(&mut ready, Some(&READ_WAIT)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+            match rustix::io::read(&from, &mut *buf) {
+                Err(Errno::INTR | Errno::AGAIN) => {}
+                Ok(0) | Err(_) => return None,
+                Ok(n) => return Some(n),
+            }
+        }
+    }
+
+    /// Ends the reads, and waits for one in progress: a [`READ_WAIT`] at most, and not
+    /// for ever should the reader be stuck already.
+    fn let_go(&self) {
+        self.let_go.store(true, Ordering::SeqCst);
+        let end = Instant::now() + HELD_WAIT;
+        while matches!(self.reading.try_lock(), Err(TryLockError::WouldBlock))
+            && Instant::now() < end
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 /// Starts the reader: one thread owns standard input and passes on what it reads;
 /// another parses it and sends the inputs on, stamped with when they arrived. `q`, Ctrl-C
 /// and the signals are noted in `quit` as they arrive.
@@ -309,13 +387,9 @@ pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
     signals(tx.clone(), quit.clone());
     let (bytes_tx, bytes_rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(READS);
     thread::spawn(move || {
-        let mut stdin = io::stdin();
+        let stdin = io::stdin();
         let mut buf = [0_u8; 4096];
-        loop {
-            let n = match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
+        while let Some(n) = INPUT.read(&stdin, &mut buf) {
             if bytes_tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
                 return;
             }
@@ -795,6 +869,41 @@ mod tests {
             assert_eq!(used, bytes.len(), "{head:?}");
             assert_ne!(inputs, []);
         }
+    }
+
+    #[test]
+    fn input_let_go_of_is_read_no_more() {
+        use std::io::Write as _;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::Duration;
+
+        use super::Hold;
+
+        let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut terminal = &theirs;
+        let hold = Arc::new(Hold::new());
+        let (tx, read) = mpsc::channel();
+        let reader = Arc::clone(&hold);
+        let from = mine.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0_u8; 16];
+            while let Some(n) = reader.read(&from, &mut buf) {
+                let _ = tx.send(buf[..n].to_vec());
+            }
+        });
+        terminal.write_all(b"a").unwrap();
+        let wait = Duration::from_secs(20);
+        assert_eq!(read.recv_timeout(wait), Ok(b"a".to_vec()));
+        hold.let_go();
+        // Out of the input already, not merely told to leave it.
+        assert!(hold.reading.try_lock().is_ok(), "still reading");
+        terminal.write_all(b"b").unwrap();
+        // The reader ends, having taken nothing more.
+        assert_eq!(
+            read.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
