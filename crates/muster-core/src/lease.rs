@@ -30,13 +30,16 @@ pub struct LeasePolicy {
 impl LeasePolicy {
     /// The default lease length when neither `[leases] lease` nor `--lease` sets one (15 m).
     pub const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(15);
-    /// The default renewal interval, and the default `warn_before` when `[leases] warn_before`
-    /// is absent (5 m).
+    /// The default renewal interval (5 m), and the default
+    /// [`warn_before`](Self::warn_before) when neither `[leases] warn_before` nor
+    /// `[leases] renew_every` is set.
     pub const DEFAULT_RENEW_EVERY: SignedDuration = SignedDuration::from_mins(5);
     /// The default interval between reaper passes (30 s).
     pub const DEFAULT_REAPER_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
-    /// The default time before expiry when `lease_expiring` is sent (`[leases] warn_before`
-    /// when absent: [`LeasePolicy::DEFAULT_RENEW_EVERY`], 5 m).
+    /// The default time before expiry when `lease_expiring` is sent when neither
+    /// `[leases] warn_before` nor `[leases] renew_every` is set
+    /// ([`Self::DEFAULT_RENEW_EVERY`], 5 m). When `[leases] warn_before` is absent
+    /// alone, [`Self::warn_before`] returns the configured `renew_every`.
     pub const DEFAULT_WARN_BEFORE: SignedDuration = Self::DEFAULT_RENEW_EVERY;
 
     /// How much lease is left when the holder is warned: `warn_before` as configured, or
@@ -1934,5 +1937,27 @@ mod tests {
         let p: LeasePolicy = serde_json::from_str(r#"{"lease":"PT20M"}"#).unwrap();
         assert_eq!(p.lease, SignedDuration::from_mins(20));
         assert_eq!(p.reaper_interval, LeasePolicy::default().reaper_interval);
+    }
+
+    #[test]
+    fn warn_before_falls_back_to_configured_renew_every() {
+        let default = LeasePolicy::default();
+        assert_eq!(default.warn_before(), LeasePolicy::DEFAULT_WARN_BEFORE);
+        assert_eq!(default.warn_before(), LeasePolicy::DEFAULT_RENEW_EVERY);
+
+        let custom_renew = LeasePolicy {
+            renew_every: SignedDuration::from_mins(3),
+            warn_before: None,
+            ..default
+        };
+        assert_eq!(custom_renew.warn_before(), SignedDuration::from_mins(3));
+        assert_ne!(custom_renew.warn_before(), LeasePolicy::DEFAULT_WARN_BEFORE);
+
+        let explicit = LeasePolicy {
+            renew_every: SignedDuration::from_mins(3),
+            warn_before: Some(SignedDuration::from_mins(4)),
+            ..default
+        };
+        assert_eq!(explicit.warn_before(), SignedDuration::from_mins(4));
     }
 }
