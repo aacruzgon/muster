@@ -5,9 +5,10 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use muster_api::{CheckLevel, DoctorReport, Growing, ServerStatus};
 use muster_core::ExitCode;
+pub use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 
 use super::shared::{self, Host};
 use super::{Context, Output};
@@ -109,7 +110,7 @@ fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError> {
 }
 
 fn clock_skew(server: Timestamp, before: Timestamp, after: Timestamp) -> LocalCheck {
-    let tolerance = SignedDuration::from_secs(2);
+    let tolerance = CLOCK_SKEW_TOLERANCE;
     let lower = server.duration_since(after);
     let upper = server.duration_since(before);
     let (level, detail) = if lower > tolerance {
@@ -125,7 +126,10 @@ fn clock_skew(server: Timestamp, before: Timestamp, after: Timestamp) -> LocalCh
     } else {
         (
             CheckLevel::Ok,
-            "server clock is within 2 s of the CLI clock".to_owned(),
+            format!(
+                "server clock is within {} s of the CLI clock",
+                tolerance.as_secs()
+            ),
         )
     };
     LocalCheck {
@@ -303,6 +307,8 @@ fn drift_details(journal: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
 
     #[test]

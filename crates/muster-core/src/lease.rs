@@ -28,6 +28,17 @@ pub struct LeasePolicy {
 }
 
 impl LeasePolicy {
+    /// The default lease length when neither `[leases] lease` nor `--lease` sets one (15 m).
+    pub const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(15);
+    /// The default renewal interval, and the default `warn_before` when `[leases] warn_before`
+    /// is absent (5 m).
+    pub const DEFAULT_RENEW_EVERY: SignedDuration = SignedDuration::from_mins(5);
+    /// The default interval between reaper passes (30 s).
+    pub const DEFAULT_REAPER_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
+    /// The default time before expiry when `lease_expiring` is sent (`[leases] warn_before`
+    /// when absent: [`LeasePolicy::DEFAULT_RENEW_EVERY`], 5 m).
+    pub const DEFAULT_WARN_BEFORE: SignedDuration = Self::DEFAULT_RENEW_EVERY;
+
     /// How much lease is left when the holder is warned: `warn_before` as configured, or
     /// one renewal interval (docs/notices.md, "Notice kinds").
     pub fn warn_before(&self) -> SignedDuration {
@@ -38,9 +49,9 @@ impl LeasePolicy {
 impl Default for LeasePolicy {
     fn default() -> Self {
         Self {
-            lease: SignedDuration::from_mins(15),
-            renew_every: SignedDuration::from_mins(5),
-            reaper_interval: SignedDuration::from_secs(30),
+            lease: Self::DEFAULT_LEASE,
+            renew_every: Self::DEFAULT_RENEW_EVERY,
+            reaper_interval: Self::DEFAULT_REAPER_INTERVAL,
             warn_before: None,
         }
     }

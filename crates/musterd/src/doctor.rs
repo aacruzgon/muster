@@ -11,6 +11,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
+use muster_core::doctor::{
+    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, DRILL_FAIL_AGE, MACHINES_HEARD_WITHIN, MEMORY_FAIL_PERCENT,
+    MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN, NOTIFIER_LAG_P99_WARN,
+    P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99, WRITE_LATENCY_P95, WRITE_LATENCY_P99,
+};
 use muster_core::{
     ClockCheck, INBOX_PAGE, LeasePolicy, MachineSample, MachineState, NoticeKind, Subscription,
     assess_machine, subscribers,
@@ -37,16 +42,9 @@ const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 const MIN_BATCHES: u64 = 10;
 const MIN_REX_FAILURES: u64 = 5;
 const MIN_REX_SPAN: Duration = Duration::from_hours(1);
-/// The machines `machine_pressure` names: those with a sample in the last hour. One silent
-/// for longer has stopped reporting, or sleeps, and drops out.
-const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// The reads run together. Leave room for the round trip inside the CLI's 2.5 s
 /// attempt even when every read stalls. The readiness probe keeps its shorter limit.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
-const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
-const BACKUP_FAIL_AGE: SignedDuration = SignedDuration::from_hours(6);
-const P7_COPY_WARN_AGE: SignedDuration = SignedDuration::from_hours(26);
-const DRILL_FAIL_AGE: SignedDuration = SignedDuration::from_hours(8 * 24);
 
 /// The authenticated doctor endpoint.
 pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
@@ -498,23 +496,39 @@ fn conflict_check(hour: &Hour) -> CheckResult {
     )
 }
 
+fn duration_ms(d: SignedDuration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn latencies(hour: &Hour) -> [CheckResult; 4] {
     [
-        latency(hour, DoctorCheck::ReadLatency, ["ready", "show"], 95, 50),
+        latency(
+            hour,
+            DoctorCheck::ReadLatency,
+            ["ready", "show"],
+            95,
+            READ_LATENCY_P95,
+        ),
         latency(
             hour,
             DoctorCheck::ReadLatencyP99,
             ["ready", "show"],
             99,
-            100,
+            READ_LATENCY_P99,
         ),
-        latency(hour, DoctorCheck::WriteLatency, ["claim", "close"], 95, 100),
+        latency(
+            hour,
+            DoctorCheck::WriteLatency,
+            ["claim", "close"],
+            95,
+            WRITE_LATENCY_P95,
+        ),
         latency(
             hour,
             DoctorCheck::WriteLatencyP99,
             ["claim", "close"],
             99,
-            200,
+            WRITE_LATENCY_P99,
         ),
     ]
 }
@@ -524,8 +538,9 @@ fn latency(
     name: DoctorCheck,
     commands: [&'static str; 2],
     percentile: u8,
-    threshold: u64,
+    threshold: SignedDuration,
 ) -> CheckResult {
+    let threshold_ms = duration_ms(threshold);
     let mut level = CheckLevel::Ok;
     let details = commands.map(|command| {
         let histogram = hour.counts.timings.get(&Timing::Request(command));
@@ -533,7 +548,8 @@ fn latency(
         let Some(histogram) = histogram.filter(|_| n >= MIN_REQUESTS) else {
             return format!("{command}: too few requests to judge p{percentile} ({n})");
         };
-        if u128::from(histogram.within_ms(threshold)) * 100 < u128::from(n) * u128::from(percentile)
+        if u128::from(histogram.within_ms(threshold_ms)) * 100
+            < u128::from(n) * u128::from(percentile)
         {
             level = CheckLevel::Warn;
         }
@@ -572,18 +588,21 @@ fn notifier_lag_checks(hour: &Hour) -> [CheckResult; 2] {
         };
         check(name, level, format!("{found} ({})", hour.coverage()))
     };
+    let p95_warn_ms = duration_ms(NOTIFIER_LAG_P95_WARN);
+    let p95_fail_ms = duration_ms(NOTIFIER_LAG_P95_FAIL);
+    let p99_warn_ms = duration_ms(NOTIFIER_LAG_P99_WARN);
     [
         judge(DoctorCheck::NotifierLag, 95, MIN_NOTICES_P95, &|| {
-            if !within(95, 60_000) {
+            if !within(95, p95_fail_ms) {
                 CheckLevel::Fail
-            } else if !within(95, 15_000) {
+            } else if !within(95, p95_warn_ms) {
                 CheckLevel::Warn
             } else {
                 CheckLevel::Ok
             }
         }),
         judge(DoctorCheck::NotifierLagP99, 99, MIN_NOTICES_P99, &|| {
-            if within(99, 60_000) {
+            if within(99, p99_warn_ms) {
                 CheckLevel::Ok
             } else {
                 CheckLevel::Warn
@@ -800,10 +819,14 @@ pub(crate) fn machine_pressure_check(
         return check(
             DoctorCheck::MachinePressure,
             CheckLevel::Ok,
-            "no machine reported its load in the last hour: muster host report --every 1m runs \
-             the reporter",
+            format!(
+                "no machine reported its load in the last hour: muster host report --every {:#} \
+                 runs the reporter",
+                MachineSample::EVERY,
+            ),
         );
     }
+    let sustained_mins = MachineState::SUSTAINED.as_mins();
     let mut pressed = Vec::new();
     let mut quiet = Vec::new();
     let mut calm = 0_usize;
@@ -818,14 +841,16 @@ pub(crate) fn machine_pressure_check(
                 now.duration_since(last).as_mins()
             )),
             MachineState::TooFew { samples } => {
-                quiet.push(format!("{machine} has {samples} samples in 10 min"));
+                quiet.push(format!(
+                    "{machine} has {samples} samples in {sustained_mins} min"
+                ));
             }
             // Calm: no sample has no last, and a state a newer core adds isn't pressure.
             _ => calm += 1,
         }
     }
     if !pressed.is_empty() {
-        let pressed = format!("{} for 10 min", pressed.join("; "));
+        let pressed = format!("{} for {sustained_mins} min", pressed.join("; "));
         let detail: Vec<String> = core::iter::once(pressed).chain(quiet).collect();
         return check(
             DoctorCheck::MachinePressure,
@@ -904,9 +929,11 @@ fn memory_check(memory: &[host::Memory]) -> Option<CheckResult> {
         .filter_map(|sample| {
             let limit = sample.limit?;
             let used = u128::from(sample.working_set) * 100;
-            if used > u128::from(limit) * 95 {
+            if used > u128::from(limit) * u128::from(MEMORY_FAIL_PERCENT) {
                 level = CheckLevel::Fail;
-            } else if used > u128::from(limit) * 80 && level != CheckLevel::Fail {
+            } else if used > u128::from(limit) * u128::from(MEMORY_WARN_PERCENT)
+                && level != CheckLevel::Fail
+            {
                 level = CheckLevel::Warn;
             }
             Some(format!(

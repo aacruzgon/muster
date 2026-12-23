@@ -242,7 +242,7 @@ fn die_of(signal: u8) {
 
 /// Claims, runs and records, and how to end.
 fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
-    if ctx.agent().name() == "human" {
+    if ctx.agent().name() == crate::config::HUMAN {
         return Err(RunError::NoAgent.into());
     }
     // The command inherits this mask: std no longer clears it for a child.

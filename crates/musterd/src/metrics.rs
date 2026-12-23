@@ -13,7 +13,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use jiff::Timestamp;
-use muster_api::{Method as ApiMethod, OPERATIONS};
+use muster_api::{
+    INBOX_UNREAD_OTHER_LABEL, INBOX_UNREAD_SERIES_LIMIT, Method as ApiMethod, OPERATIONS,
+};
 use muster_core::{ExitCode, Machine, RenewMode};
 use muster_store::UnreadInbox;
 use muster_store::telemetry::{StoreEvent, with_observer};
@@ -36,9 +38,6 @@ const BUCKET_MS: [u64; 17] = [
 const LAG_BUCKET_MS: [u64; 11] = [
     1_000, 2_500, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000, 60_000, 120_000, 300_000,
 ];
-
-/// The most agents `muster_inbox_unread` names; the rest are summed under `other`.
-const UNREAD_SERIES: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Counter {
@@ -633,8 +632,9 @@ fn write_gauges(text: &mut String, gauges: &Gauges) {
     }
 }
 
-/// `muster_inbox_unread`: the [`UNREAD_SERIES`] deepest inboxes by name, and the rest summed
-/// under `other`, which no agent id can be, since every id has a `:`.
+/// `muster_inbox_unread`: the [`INBOX_UNREAD_SERIES_LIMIT`] deepest inboxes by name, and
+/// the rest summed under [`INBOX_UNREAD_OTHER_LABEL`], which no agent id can be, since every
+/// id has a `:`.
 fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
     if inboxes.is_empty() {
         return;
@@ -643,12 +643,15 @@ fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
     let mut deepest: Vec<&UnreadInbox> = inboxes.iter().collect();
     deepest.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| a.agent.cmp(&b.agent)));
     let _ = writeln!(text, "# TYPE {name} gauge");
-    for inbox in deepest.iter().take(UNREAD_SERIES) {
+    for inbox in deepest.iter().take(INBOX_UNREAD_SERIES_LIMIT) {
         let _ = writeln!(text, "{name}{{agent=\"{}\"}} {}", inbox.agent, inbox.unread);
     }
-    if let Some(rest) = deepest.get(UNREAD_SERIES..).filter(|rest| !rest.is_empty()) {
+    if let Some(rest) = deepest
+        .get(INBOX_UNREAD_SERIES_LIMIT..)
+        .filter(|rest| !rest.is_empty())
+    {
         let sum: u64 = rest.iter().map(|inbox| inbox.unread).sum();
-        let _ = writeln!(text, "{name}{{agent=\"other\"}} {sum}");
+        let _ = writeln!(text, "{name}{{agent=\"{INBOX_UNREAD_OTHER_LABEL}\"}} {sum}");
     }
 }
 
@@ -854,7 +857,39 @@ database_user = "musterd"
         let series = output
             .lines()
             .filter(|line| line.starts_with("muster_inbox_unread{"));
-        assert_eq!(series.count(), 51);
+        assert_eq!(series.count(), INBOX_UNREAD_SERIES_LIMIT + 1);
+    }
+
+    #[test]
+    fn histogram_buckets_have_exact_edges_for_every_doctor_threshold() {
+        use muster_core::doctor::{
+            NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN, NOTIFIER_LAG_P99_WARN, READ_LATENCY_P95,
+            READ_LATENCY_P99, WRITE_LATENCY_P95, WRITE_LATENCY_P99,
+        };
+
+        for threshold in [
+            READ_LATENCY_P95,
+            READ_LATENCY_P99,
+            WRITE_LATENCY_P95,
+            WRITE_LATENCY_P99,
+        ] {
+            let ms = u64::try_from(threshold.as_millis()).unwrap();
+            assert!(
+                BUCKET_MS.contains(&ms),
+                "BUCKET_MS is missing latency threshold {ms} ms"
+            );
+        }
+        for threshold in [
+            NOTIFIER_LAG_P95_WARN,
+            NOTIFIER_LAG_P95_FAIL,
+            NOTIFIER_LAG_P99_WARN,
+        ] {
+            let ms = u64::try_from(threshold.as_millis()).unwrap();
+            assert!(
+                LAG_BUCKET_MS.contains(&ms),
+                "LAG_BUCKET_MS is missing notifier lag threshold {ms} ms"
+            );
+        }
     }
 
     #[test]

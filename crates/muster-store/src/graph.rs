@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use muster_core::{AgentId, BlockedOn, Link, LinkKind, Status, TaskId, TaskKind, Title};
-
-const MAX_TASKS: usize = 512;
-const MAX_LINKS: usize = 2048;
+use muster_core::{
+    AgentId, BlockedOn, GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, Link, LinkKind, Status, TaskId, TaskKind,
+    Title,
+};
 
 /// The answer to [`crate::Store::graph`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl Side {
 /// sibling is in the graph only if a one-way path reaches it.
 ///
 /// Each hop offers the links of the two frontiers, in any order. Even a dense frontier needs
-/// only the first `MAX_LINKS + 1` distinct links in key order: either they fit or one proves
+/// only the first `GRAPH_MAX_LINKS + 1` distinct links in key order: either they fit or one proves
 /// the graph is truncated.
 #[derive(Debug)]
 pub struct GraphWalk {
@@ -134,7 +134,7 @@ impl GraphWalk {
             if !self.found.contains_key(&key) {
                 let ends = [link.from(), link.to()];
                 let new = ends.iter().filter(|t| !self.tasks.contains(**t)).count();
-                if self.found.len() == MAX_LINKS || self.tasks.len() + new > MAX_TASKS {
+                if self.found.len() == GRAPH_MAX_LINKS || self.tasks.len() + new > GRAPH_MAX_TASKS {
                     self.truncated = true;
                     return false;
                 }
@@ -161,7 +161,7 @@ impl GraphWalk {
 }
 
 /// Each direction of each kind can contribute at most this many rows to one hop.
-pub(crate) const HOP_ROWS: usize = MAX_LINKS + 1;
+pub(crate) const HOP_ROWS: usize = GRAPH_MAX_LINKS + 1;
 
 #[cfg(test)]
 mod tests {
@@ -200,10 +200,10 @@ mod tests {
         links.extend(
             (2..42)
                 .flat_map(|from| (100..151).map(move |to| blocks(from, to)))
-                .take(MAX_LINKS - 40),
+                .take(GRAPH_MAX_LINKS - 40),
         );
         let whole = walked(&links, 2);
-        assert_eq!(whole.links.len(), MAX_LINKS);
+        assert_eq!(whole.links.len(), GRAPH_MAX_LINKS);
         assert!(!whole.truncated);
 
         links.push(blocks(41, 200));
@@ -218,7 +218,7 @@ mod tests {
         let mut links: Vec<_> = (2..=512).map(|n| blocks(1, n)).collect();
         links.push(blocks(2, 3));
         let walked = walked(&links, 2);
-        assert_eq!(walked.tasks.len(), MAX_TASKS);
+        assert_eq!(walked.tasks.len(), GRAPH_MAX_TASKS);
         assert_eq!(walked.links.len(), 512);
         assert!(!walked.truncated);
     }
@@ -253,9 +253,9 @@ mod tests {
             links.extend(children.clone().map(|c| blocks(c, task)));
         }
         links.extend((100..129).map(|task| parent(2 + task % 10, task)));
-        assert_eq!(links.len(), MAX_LINKS + 1);
+        assert_eq!(links.len(), GRAPH_MAX_LINKS + 1);
         let walked = walked(&links, 2);
-        assert_eq!(walked.links.len(), MAX_LINKS);
+        assert_eq!(walked.links.len(), GRAPH_MAX_LINKS);
         assert!(walked.truncated);
     }
 }
