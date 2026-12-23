@@ -18,10 +18,10 @@
 //! after the other, in each order ([`Serial`]); each row says. Where it does in both, it breaks
 //! the rule only by being raced. Where it does in one order or in neither, the hand-written side
 //! leaves out a write the rule needs (the audit a detach closes, the claim's bump of the served
-//! task), so it shows that two writes with nothing in common both commit; the evidence that
-//! the store's own write excludes the race is the store with that write taken out, which
-//! docs/procedures.md, "Concurrency", gives for each row. The store's own two writes keep the
-//! rule in every order, one after the other too.
+//! task), so it shows that two writes with nothing in common both commit. Where a store mutant
+//! fails the race, docs/procedures.md, "Concurrency", says which and what it shows; six races
+//! have none, and their control is the evidence that the race could see a skew. The store's
+//! own two writes keep the rule in every order, one after the other too.
 //!
 //! The reaper's expiry has no `respond` to hold it, so there the other write is held while the
 //! expiry runs to its commit.
@@ -364,21 +364,20 @@ enum Judge {
 struct Serial {
     /// The first write, then the second.
     first_then_second: bool,
-    /// The second, then the first; `None` if the row has no such order, as an expiry can't be
-    /// the second of two writes that end the claim it ends.
-    second_then_first: Option<bool>,
+    /// The second, then the first.
+    second_then_first: bool,
 }
 
 impl Serial {
     /// The control is serializable: it breaks the rule only when its writes overlap.
     const BOTH: Self = Self {
         first_then_second: true,
-        second_then_first: Some(true),
+        second_then_first: true,
     };
     /// It breaks the rule even one after the other, and the row says what it does show.
     const NEITHER: Self = Self {
         first_then_second: false,
-        second_then_first: Some(false),
+        second_then_first: false,
     };
 }
 
@@ -480,9 +479,6 @@ async fn one_after_the_other<S>(
     let mut held = Vec::new();
     for judge in [Judge::Store, Judge::Hand] {
         for flipped in [false, true] {
-            if flipped && serial.second_then_first.is_none() {
-                continue;
-            }
             let scene = scene(&ring.store, at).await;
             at += 1;
             let (first, second) = if judge == Judge::Store {
@@ -510,7 +506,7 @@ async fn one_after_the_other<S>(
     }
     Serial {
         first_then_second: held[0],
-        second_then_first: held.get(1).copied(),
+        second_then_first: held[1],
     }
 }
 
@@ -879,7 +875,7 @@ fn a_verdict_meeting_the_close_of_its_task_needs_its_claim() {
             // close breaks the rule here, and a close before it doesn't.
             Serial {
                 first_then_second: false,
-                second_then_first: Some(true),
+                second_then_first: true,
             },
         )
         .await;
@@ -952,7 +948,7 @@ fn an_author_naming_itself_never_claims_the_audit_after() {
             // the head breaks the rule, whose test is the served task's bump.
             Serial {
                 first_then_second: false,
-                second_then_first: Some(true),
+                second_then_first: true,
             },
         )
         .await;
@@ -1065,7 +1061,7 @@ fn a_release_meeting_a_void_round_leaves_no_open_task() {
             // audit open, which is not a detach the store makes.
             Serial {
                 first_then_second: false,
-                second_then_first: Some(true),
+                second_then_first: true,
             },
         )
         .await;
@@ -1094,7 +1090,7 @@ fn an_expiry_meeting_a_void_round_leaves_no_open_task() {
                 },
                 Serial {
                     first_then_second: false,
-                    second_then_first: Some(true),
+                    second_then_first: true,
                 },
             )
             .await;
@@ -1183,9 +1179,9 @@ fn a_verdict_meeting_its_claims_expiry_keeps_the_claim() {
                 let run = stored_run(ring, task).await;
                 assert_eq!(run.step, "merge");
                 let audit = ring.store.task(audit).await.unwrap();
-                // Held by the one who will close it. If the verdict came first, the reaper has
-                // nothing to end: the verdict revived nothing and the audit ends closed, which
-                // is as safe; the race holds the verdict second, so it is never so there.
+                // Held by the one who will close it. If the verdict came first, the reaper
+                // ends the lapsed claim and closes the audit, which no run waits for any more.
+                // That is as safe; the race never has it, since its expiry is always first.
                 rule(
                     audit.status() == Status::Closed
                         || audit.claim().is_some_and(|claim| claim.token == held.token),
@@ -1202,7 +1198,7 @@ fn a_verdict_meeting_its_claims_expiry_keeps_the_claim() {
             // and closes it.
             Serial {
                 first_then_second: false,
-                second_then_first: Some(true),
+                second_then_first: true,
             },
         )
         .await;
