@@ -13,6 +13,11 @@ pub const DECISIONS: usize = 20;
 /// The most bytes a decision's question and options take together, and the most its answer
 /// takes.
 pub const DECISION_BYTES: usize = 8 * 1024;
+/// The most options a question suggests. They are choices to read in a line each, so ten is
+/// more than a person weighs; the cap is what keeps the byte limit meaningful, since a request
+/// can carry thousands of options of no text at all, and every write of the run writes all of
+/// the task's decisions again.
+pub const DECISION_OPTIONS: usize = 10;
 
 /// Why a decision isn't raised or answered.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -24,6 +29,12 @@ pub enum DecisionError {
     /// An answer of nothing but spaces.
     #[error("a decision needs an answer")]
     NoAnswer,
+    /// An option of nothing but spaces.
+    #[error("an option needs text")]
+    NoOption,
+    /// More than [`DECISION_OPTIONS`] options.
+    #[error("a question takes at most {DECISION_OPTIONS} options")]
+    TooManyOptions,
     /// The question with its options is past [`DECISION_BYTES`].
     #[error("a question and its options take at most {DECISION_BYTES} bytes")]
     QuestionSize,
@@ -75,6 +86,12 @@ pub fn raise_decision(
 ) -> Result<Vec<Decision>, DecisionError> {
     if question.trim().is_empty() {
         return Err(DecisionError::NoQuestion);
+    }
+    if options.len() > DECISION_OPTIONS {
+        return Err(DecisionError::TooManyOptions);
+    }
+    if options.iter().any(|option| option.trim().is_empty()) {
+        return Err(DecisionError::NoOption);
     }
     if question.len() + options.iter().map(String::len).sum::<usize>() > DECISION_BYTES {
         return Err(DecisionError::QuestionSize);

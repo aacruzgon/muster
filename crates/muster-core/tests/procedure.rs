@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use muster_core::{
     AgentId, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, DECISION_BYTES,
-    DECISIONS, Decision, DecisionAddressee, DecisionError, EventVerb, Evidence, GateActor,
-    GateError, HolderAction, HolderRefusal, LastClaim, LeaseLost, NotReady, Outcome, Priority,
-    ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd, Serves, StepAction, StepChange,
-    StepFacts, Task, TaskKind, TaskParts, TaskState, Title, answer_decision, check_gate,
-    decide_holder_action, decide_step, raise_decision,
+    DECISION_OPTIONS, DECISIONS, Decision, DecisionAddressee, DecisionError, EventVerb, Evidence,
+    GateActor, GateError, HolderAction, HolderRefusal, LastClaim, LeaseLost, NotReady, Outcome,
+    Priority, ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd, Serves, StepAction,
+    StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState, Title, answer_decision,
+    check_gate, decide_holder_action, decide_step, raise_decision,
 };
 use serde_json::{Value, json};
 
@@ -1485,6 +1485,42 @@ fn a_tasks_decisions_are_limited() {
         Err(DecisionError::QuestionSize)
     );
     assert_eq!(raised(&[], None, " ", &[]), Err(DecisionError::NoQuestion));
+}
+
+/// An option costs bytes of text, so the 8 KiB means nothing if an option can have none: a
+/// request of 50,000 empty options is about 150 KB of JSON that every later write of the run
+/// writes again, 20 times over (the audit of #755 timed `answer` and `procedure start` out with
+/// 12 such questions). An empty option is refused and the number of options capped.
+#[test]
+fn a_question_takes_no_empty_option_and_few_options() {
+    let empties = vec![String::new(); 50_000];
+    assert_eq!(
+        raised(&[], None, "Which?", &empties),
+        Err(DecisionError::TooManyOptions)
+    );
+    assert_eq!(
+        raised(&[], None, "Which?", &[String::new()]),
+        Err(DecisionError::NoOption)
+    );
+    let blank = vec!["a".to_owned(), " \n".to_owned()];
+    assert_eq!(
+        raised(&[], None, "Which?", &blank),
+        Err(DecisionError::NoOption)
+    );
+    let ten = vec!["a".to_owned(); DECISION_OPTIONS];
+    assert_eq!(raised(&[], None, "Which?", &ten).unwrap()[0].options, ten);
+    let eleven = vec!["a".to_owned(); DECISION_OPTIONS + 1];
+    assert_eq!(
+        raised(&[], None, "Which?", &eleven),
+        Err(DecisionError::TooManyOptions)
+    );
+    // Whatever the options, a task's decisions stay small: 20 questions of 8 KiB each.
+    let mut held = Vec::new();
+    for _ in 0..DECISIONS {
+        held = raised(&held, None, "Which?", &ten).unwrap();
+    }
+    let json = serde_json::to_string(&held).unwrap();
+    assert!(json.len() < DECISIONS * 1024, "{}", json.len());
 }
 
 /// A question waits for an answer at the run's `decision` step, so it is taken up to there and
