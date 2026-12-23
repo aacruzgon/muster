@@ -1291,10 +1291,10 @@ async fn newest_stamp_at_or_after(
                 // commit wrote: a page asks for as many as fit the budget (GitHub #459).
                 let sizes = FeedPaging::new();
                 loop {
-                    let size = sizes.size(budget, paging.page);
+                    let size = sizes.size(budget, paging.page, since);
                     let mut res = tx.run(Stmt::show_changes(table, since, size)).await?;
                     let rows: Vec<ChangeRow> = res.take(0)?;
-                    sizes.read_pages(&[&rows]);
+                    sizes.read_pages(&[&rows], budget);
                     pages += 1;
                     read += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:
