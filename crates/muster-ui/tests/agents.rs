@@ -759,6 +759,17 @@ fn the_project_the_named_one_answers_for_is_said_only_where_it_all_fits() {
 }
 
 #[test]
+fn the_count_of_the_others_stays_when_the_name_must_be_cut() {
+    let s = world(warned);
+    for cols in 100..=110 {
+        let (line, _) = attention(&s, cols, "+1");
+        assert!(line.ends_with(" +1"), "{cols}: {line}");
+    }
+    let (line, _) = attention(&s, 100, "+1");
+    assert!(line.ends_with("… +1"), "{line}");
+}
+
+#[test]
 fn a_live_orchestrator_with_no_active_work_is_current() {
     // It watches the paused project alone.
     let s = world(|v| agent(v, "mac:alancruz-ad")["last_seen"] = ago(1));
