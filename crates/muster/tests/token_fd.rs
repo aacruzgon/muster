@@ -536,10 +536,15 @@ fn an_attacker_in_the_window_never_gets_the_token() {
 /// the attacker is able, and the peer check is what stops it.
 ///
 /// A trial misses by chance, when the binary hides itself before the attacker's SIGSTOP
-/// lands, so the script tries until one lands, up to 1000. A trial missed about 1 time in
-/// 100 on the Debian PC under contention, and 96 in 100 with the test starved of CPU
-/// (niced, on one CPU with four busy loops); even there all 1000 miss by chance about
-/// once in 10^16 runs, so that many misses mean a broken attacker.
+/// lands, so the script tries until one lands, up to 1000 trials. Measured on the Debian
+/// PC: with no added load, a trial missed 0 times in 2000 for `renew` and once in 2000
+/// for `claim`. With two CPUs and four busy loops, a trial missed 0.4% of the time for
+/// `renew` and 5.7% for `claim`. Starved (niced, on one CPU with four busy loops), the
+/// miss rate was 96% in one set of runs, and landings were rarer still in another: one
+/// in 1,429 trials in one run, none in 150 in another. So landings can be rarer than
+/// 1 in 1,000 there, and then 1000 misses can come from a healthy attacker on a badly
+/// starved machine, not only from a broken one. Heavy starvation is tracked in #736. A
+/// failing starved run can take about 5.5 minutes, against 5 to 8 seconds normally.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
