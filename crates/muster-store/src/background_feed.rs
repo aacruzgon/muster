@@ -12,7 +12,7 @@ use crate::surreal::{Fail, FeedTable, Param, Stmt, Tx};
 
 use super::{
     BadFeed, CallDeadline, ChangeRow, DEFINITIONS, EventRecord, FeedPaging, MAX_CHANGE_SETS,
-    Prefix, entries, page, wire_size,
+    Prefix, TABLE_ENDED, entries, page, wire_size,
 };
 
 /// One compact record: either a normal event, or an import's new projects.
@@ -203,6 +203,11 @@ async fn legacy(
     );
     let mut result = paging.page(since, limit, read).await?;
     let rows: Vec<Legacy> = result.take(0)?;
+    // An empty prefix (all of it expired) isn't the feed's end: the compact feed follows, and
+    // the paging must not take this page for it, which would end a failed page's span there.
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let largest = |past| {
         rows.iter()
             .filter(|row| row.stamp >= past)
@@ -228,7 +233,7 @@ async fn legacy(
     paging.read(
         largest(0),
         count(0),
-        past.map(|past| (count(past), largest(past))),
+        past.map(|past| ([count(past), TABLE_ENDED], largest(past))),
     );
     if let Some(last) = rows.last() {
         paging.read_to(last.stamp);

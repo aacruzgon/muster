@@ -447,9 +447,9 @@ async fn a_pass_reads_the_unread_inboxes_once() {
 async fn each_check_is_listed_once_in_a_pass() {
     let fx = Fx::new();
     let checks = fx.checks().await;
-    let mut names: Vec<_> = checks.iter().filter_map(super::wire_name).collect();
+    let mut names: Vec<_> = checks.iter().map(super::wire_name).collect();
     let listed = names.len();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), listed, "{checks:?}");
 }

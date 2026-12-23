@@ -66,6 +66,10 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The agent name for the person at a terminal (`<machine>:human`): used when neither
+    /// `--agent` nor `MUSTER_AGENT` gives one, and inferred as [`AgentKind::Human`] when
+    /// no `Muster-Agent-Kind` header is sent.
+    pub const HUMAN: &str = "human";
     /// The shortest interval between two updates of `last_seen`.
     pub const LAST_SEEN_EVERY: SignedDuration = SignedDuration::from_mins(1);
     /// How long without a request before an agent is marked retired.

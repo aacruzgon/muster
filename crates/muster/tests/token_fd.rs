@@ -103,6 +103,7 @@ fn socket_caller(m: &Muster, python: &str, mode: &[&str], args: &[&str]) -> (Run
     let out = tempfile::NamedTempFile::new().unwrap();
     command.stdout(out.reopen().unwrap());
     let run = m.run_command_keeping_stdout(command, "");
+    assert_eq!(run.code, Some(0), "token_socket.py failed:\n{}", run.stderr);
     let text = std::fs::read_to_string(out.path()).unwrap();
     (run, text)
 }
@@ -533,6 +534,17 @@ fn an_attacker_in_the_window_never_gets_the_token() {
 /// The control for the test above: the same attacker against a caller that writes the
 /// token into the first socket it gets, without checking its peer, takes the token. So
 /// the attacker is able, and the peer check is what stops it.
+///
+/// A trial misses by chance, when the binary hides itself before the attacker's SIGSTOP
+/// lands, so the script tries until one lands, up to 1000 trials. Measured on the Debian
+/// PC: with no added load, a trial missed 0 times in 2000 for `renew` and once in 2000
+/// for `claim`. With two CPUs and four busy loops, a trial missed 0.4% of the time for
+/// `renew` and 5.7% for `claim`. Starved (niced, on one CPU with four busy loops), the
+/// miss rate was 96% in one set of runs, and landings were rarer still in another: one
+/// in 1,429 trials in one run, none in 150 in another. So landings can be rarer than
+/// 1 in 1,000 there, and then 1000 misses can come from a healthy attacker on a badly
+/// starved machine, not only from a broken one. Heavy starvation is tracked in #736. A
+/// failing starved run can take about 5.5 minutes, against 5 to 8 seconds normally.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
@@ -544,7 +556,7 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
     let (run, out) = socket_caller(
         &m,
         python,
-        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "10"],
+        &["race-trusting", env!("CARGO_BIN_EXE_muster"), TOKEN, "1000"],
         &["renew", "uwb-1"],
     );
     let c = counts(&run, &out);

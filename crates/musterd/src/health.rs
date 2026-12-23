@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use muster_api::{CheckLevel, CheckResult};
+use muster_api::{CheckLevel, CheckResult, Growing};
 use muster_core::{HealthChange, HealthLevel, NewNotice, NoticeKind, subscribers};
 use muster_store::Store;
 use tokio::time::MissedTickBehavior;
@@ -139,16 +139,14 @@ impl Watch {
     /// sent.
     fn observe(&mut self, checks: &[CheckResult], at: Timestamp) {
         for result in checks {
-            let Some(check) = wire_name(result) else {
-                continue;
-            };
+            let check = wire_name(result);
             let level = match result.level {
                 CheckLevel::Ok => HealthLevel::Ok,
                 CheckLevel::Warn => HealthLevel::Warn,
                 CheckLevel::Fail => HealthLevel::Fail,
             };
-            let levels = self.levels.entry(check.clone()).or_default();
-            let Some(change) = levels.find(&check, level, &result.detail) else {
+            let levels = self.levels.entry(check.to_owned()).or_default();
+            let Some(change) = levels.find(check, level, &result.detail) else {
                 continue;
             };
             if self.unsent.len() == MOST_UNSENT {
@@ -195,10 +193,10 @@ impl Watch {
 }
 
 /// The check's name as the API spells it, such as `notifier_lag`.
-fn wire_name(result: &CheckResult) -> Option<String> {
-    match serde_json::to_value(&result.check) {
-        Ok(serde_json::Value::String(name)) => Some(name),
-        _ => None,
+fn wire_name(result: &CheckResult) -> &str {
+    match &result.check {
+        Growing::Known(check) => check.as_str(),
+        Growing::Unknown(name) => name.as_str(),
     }
 }
 

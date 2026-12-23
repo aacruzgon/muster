@@ -15,7 +15,9 @@ use muster_core::{Status, TaskId};
 use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
-use super::{NARROW_BELOW, Screen, keys_and_address, not_yet, section, share_cell, tab_row};
+use super::{
+    NARROW_BELOW, Screen, keys_and_address, not_yet, section, share_cell, tab_row, too_narrow,
+};
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::graphic::Graphic;
 use crate::markdown;
@@ -48,6 +50,9 @@ pub fn draw(
     text: bool,
     scroll: u16,
 ) -> u16 {
+    if too_narrow(c) {
+        return 0;
+    }
     let address = format!("@{id}");
     let Some(p) = Provenance::new(m, id) else {
         tab_row(m, c, from);

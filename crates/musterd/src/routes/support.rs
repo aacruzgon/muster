@@ -19,7 +19,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use muster_api::{HEADER_IDEMPOTENCY_KEY, Method as ApiMethod, OPERATIONS, PROBLEM_JSON};
-use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, Link, LinkKind, TaskId};
+use muster_core::{Agent, AgentId, AgentKind, ExitCode, IdempotencyKey, Link, LinkKind, TaskId};
 use muster_store::{AgentReport, RequestHash, Store, StoredResponse, WriteContext, Written};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -92,7 +92,7 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
 /// The kind of an agent that sends none (docs/cli-and-api.md, "The HTTP API"): the unnamed
 /// agent at a terminal, `<machine>:human`, is a person; any other agent is `other`.
 fn kind_when_none_sent(agent: &AgentId) -> AgentKind {
-    if agent.name() == "human" {
+    if agent.name() == Agent::HUMAN {
         AgentKind::Human
     } else {
         AgentKind::Other

@@ -47,4 +47,4 @@
  ■ on you                                   │ 48 % of N9                                22m ≤ 2 h
                                             │
                                             │ 30 checks: 29 ok · 1 warn → 5 Health
-  1  overview    2  graph    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit           at @overview
+  1  overview   2  graph   3  agents   4  inbox   5  health   6  debrief   t  text form   r  read now   q  quit      at @overview

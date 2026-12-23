@@ -2119,3 +2119,80 @@ fn the_graph_says_when_its_edges_are_not_there() {
         assert!(page.contains("mus · epic not read"), "{page}");
     }
 }
+
+#[test]
+fn the_agents_text_twin_names_each_projects_agents_and_who_answers() {
+    let s = fixture("agents");
+    let page = text(&s, Screen::AgentsText, 54, 57);
+    let order = [
+        "8 working · idle 2 · ready 9",
+        "ORCHESTRATORS 2",
+        "◑ orchestrator mac        app web 2nd",
+        "◑ orchestrator build-box  ops web",
+        "+ 3 other sessions: quiet, 1st only of paused  e",
+        "APP  1st orchestrator mac · 3 holding · ready 4",
+        "◑ app-login    mac        claude app-41",
+        "◑ app-csv      mac        codex  app-44",
+        "◑ pr212-audit  mac        claude app-47",
+        "○ app-onboard  mac        agy       idle 4m · app-38",
+        "+ 2 finished",
+        "OPS  1st orchestrator build-box · 3 holding ◆ 1",
+        "◑ ops-backup   build-box  claude ops-17",
+        "◑ ops-tls      build-box  codex  ops-19  waiting #88",
+        "◑ ops-alerts   build-box  agy    ops-21    quiet 34m",
+        "WEB  1st orchestrator build-box · 2 holding",
+        "+1 watching · ready 1",
+        "◑ web-forms    mac        claude web-12",
+        "○ web-perf     build-box  codex      idle 7m · web-7",
+        "+ 1 finished",
+        "paused  uwb · 2 ready · 1st quiet since Dec 9",
+        "PEOPLE AND VIEWS 4",
+        "human        mac",
+        "person · acted 38m",
+        "muster-ui    mac",
+        "muster-host  build-box, mac",
+        "NOT TIED TO A PROJECT 1",
+        "○ scratch-1    mac",
+        "other · seen 22m",
+        "@agents",
+    ];
+    let mut from = 0;
+    for said in order {
+        let at = page[from..]
+            .find(said)
+            .unwrap_or_else(|| panic!("no {said:?} after byte {from} in\n{page}"));
+        from += at + said.len();
+    }
+    // Below 100 columns the tab is its text form; from there, the two columns.
+    assert_eq!(
+        text(&s, Screen::Agents, 99, 57),
+        text(&s, Screen::AgentsText, 99, 57)
+    );
+    let wide = text(&s, Screen::Agents, 171, 57);
+    for said in [
+        "3 Agents",
+        "1st responder build-box:orchestrator for ops   +1",
+        "ORCHESTRATORS 2 · first responder per project",
+        "first responder   app   web 2nd",
+        "3 holding · 1 idle · 2 finished",
+        "because          subscribed to app and web",
+        "✓ every project with active work has a live one",
+        "PEOPLE AND VIEWS 4 · never a responder",
+        "no subscription, no claim yet: listed, never 1st",
+        "MACHINES × PROJECTS agents",
+        "HOW MUSTER KNOWS",
+        "PROJECTS 3 · grouped by project (g: by machine, by orchestrator)",
+        "◆ 1 on you: ops-15",
+        "+1 watching",
+        "4m progress limiter wired per account; 12/12 tests pass",
+        "no claim · last held app-38, closed done 17:31",
+        "+ 2 finished · mac:app-search, mac:app-i18n · last seen Dec 12    e",
+        "waiting · PR #88",
+        "no claim · last held web-7, released 17:35",
+        "paused  uwb · 2 ready · no worker's claim · its 1st mac:alancruz-ad quiet since Dec 9",
+        "idle workers 2 · ready queue 9 · workers on build-box 5, on mac 5",
+        "at @agents",
+    ] {
+        assert!(wide.contains(said), "no {said:?} in\n{wide}");
+    }
+}

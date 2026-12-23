@@ -8,15 +8,20 @@
 //! every few seconds where the terminal doesn't report its scheme; the mouse (SGR in
 //! pixels, mode 1016) clicks tabs, keys, cards and strips and highlights what it is
 //! over. SIGTERM, SIGHUP and SIGINT leave as a quit does.
+//!
+//! The server is read on threads of its own, so no key waits on it; while it doesn't
+//! answer, it is asked less often.
 
 mod cells;
 mod kitty;
+mod out;
 mod term;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Write as _;
+use std::iter;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -30,9 +35,9 @@ use muster_core::{AgentId, TaskId};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 
-use self::kitty::Images;
 pub use self::kitty::Medium;
-use self::term::{Input, Pane, PaneSize};
+use self::kitty::{Files, Images};
+use self::term::{Asked, Input, Pane, PaneSize, Quit};
 use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::focus::Focus;
 use crate::frontier::{GraphRead, MOST_HOPS};
@@ -130,6 +135,14 @@ const WARNING_FOR: Duration = Duration::from_secs(15);
 /// How many lines the wheel scrolls.
 const WHEEL_LINES: i32 = 3;
 
+/// The longest the reader waits between polls of a server that doesn't answer, unless
+/// `--every` is longer.
+const MOST_PAUSE: Duration = Duration::from_secs(30);
+
+/// The most queued inputs one turn of the loop takes before it draws and reads the
+/// server's answers.
+const BATCH: usize = 256;
+
 /// Asks for the background colour (OSC 11).
 const ASK_BACKGROUND: &str = "\x1b]11;?\x1b\\";
 
@@ -146,15 +159,43 @@ const ASK_PIXEL_MOUSE: &str = "\x1b[?1016$p";
 /// When the pane can't be taken or written.
 pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     let pane = Pane::enter()?;
-    let inputs = term::reader();
-    let mut view = View::start(source, options, &inputs)?;
-    let result = view.run(&inputs);
-    let signal = view.signal;
-    // An error or a signal leaves the same way a quit does: our images deleted, then
-    // the pane given back. The temporary files go when `view` drops, on a panic too.
-    view.close();
-    drop(view);
+    // The temporary image files, which a forced exit must remove: it drops nothing.
+    let files = Files::default();
+    let kept = files.clone();
+    let quit = pane.quit(move || {
+        kept.remove_all();
+        // The next such report says why: the view's own trace is its main thread's.
+        if let Some(mut trace) = trace_file() {
+            let _ = writeln!(trace, "end: asked, but held up: left without the view");
+        }
+    });
+    let inputs = term::reader(quit.clone());
+    let mut signal = None;
+    let mut result = View::start(source, options, &inputs, files).and_then(|mut view| {
+        let result = view.run(&inputs, &quit);
+        signal = view.signal;
+        match (&result, signal) {
+            _ if out::stuck() => {
+                view.trace(format_args!("end: asked, but the pane takes nothing"));
+            }
+            (Err(e), _) => view.trace(format_args!("end: {e:#}")),
+            (Ok(()), Some(signal)) => view.trace(format_args!("end: signal {signal}")),
+            (Ok(()), None) => view.trace(format_args!("end: quit")),
+        }
+        // An error or a signal leaves the same way a quit does: our images deleted, then
+        // the pane given back. The temporary files go when `view` drops, on a panic too.
+        view.close();
+        result
+    });
     drop(pane);
+    // A pane given up on is the end that was asked for, not a failure; the signal that
+    // asked may have come while the view was still writing.
+    if out::stuck() {
+        result = Ok(());
+    }
+    if let Some(Asked::Signal(asked)) = quit.asked() {
+        signal = Some(asked);
+    }
     if let Some(signal) = signal {
         // Ends the process as the signal would have, now the pane is back: whoever
         // sent it sees the status it expects. It returns only if that fails.
@@ -229,6 +270,8 @@ struct View {
     focus_read: Option<Receiver<Dossiers>>,
     /// The dependency graph: what is asked of it and its reader.
     graph: GraphPane,
+    /// The Agents tab: its grouping, folds, scroll and selection.
+    team: TeamPane,
     /// The first strip the agents' list shows, kept while the screen is elsewhere.
     agents_from: u16,
     /// The agents' list in the frame on screen, for the keys and the wheel.
@@ -254,6 +297,68 @@ struct View {
     redraw: Option<&'static str>,
     /// The last background the pane answered, so the trace notes a change once.
     background: Option<f64>,
+}
+
+/// The Agents tab as the view keeps it.
+#[derive(Debug, Default)]
+struct TeamPane {
+    /// Its grouping, folds, scroll and selection.
+    options: screens::agents::Options,
+    /// What the frame on screen holds: how far it scrolls and its rows.
+    drawn: screens::agents::Drawn,
+}
+
+impl TeamPane {
+    /// Moves the selection `way` rows; past either end, the lines scroll by one.
+    fn select(&mut self, way: i32) -> bool {
+        let rows = self.drawn.rows.len();
+        let next = match self.options.selected {
+            _ if rows == 0 => None,
+            None if way > 0 => Some(0),
+            None => None,
+            Some(at) if way > 0 => (at + 1 < rows).then_some(at + 1),
+            Some(at) => at.checked_sub(1),
+        };
+        match next {
+            Some(next) => {
+                self.options.selected = Some(next);
+                self.options.follow = true;
+                true
+            }
+            // The columns have lines with no row to select: past the last row the
+            // right one goes on, then the left one; before the first, the reverse.
+            None if way > 0 => self.scroll(way) || self.scroll_left(way),
+            None => self.scroll_left(way) || self.scroll(way),
+        }
+    }
+
+    /// Scrolls the lines by `lines`; whether they moved.
+    fn scroll(&mut self, lines: i32) -> bool {
+        let next = i32::from(self.options.from)
+            .saturating_add(lines)
+            .clamp(0, i32::from(self.drawn.most));
+        let next = u16::try_from(next).unwrap_or(0);
+        let moved = next != self.options.from;
+        self.options.from = next;
+        moved
+    }
+
+    /// Scrolls the wide form's left column by `lines`; whether it moved.
+    fn scroll_left(&mut self, lines: i32) -> bool {
+        let most = self.drawn.left.map_or(0, |left| left.most);
+        let next = i32::from(self.options.left_from)
+            .saturating_add(lines)
+            .clamp(0, i32::from(most));
+        let next = u16::try_from(next).unwrap_or(0);
+        let moved = next != self.options.left_from;
+        self.options.left_from = next;
+        moved
+    }
+
+    /// The selected row's agent.
+    fn selected(&self) -> Option<&AgentId> {
+        self.drawn.rows.get(self.options.selected?)
+    }
 }
 
 /// The graph as the view keeps it.
@@ -319,6 +424,7 @@ impl View {
         source: Source,
         options: Options,
         inputs: &Receiver<(Instant, Input)>,
+        files: Files,
     ) -> anyhow::Result<Self> {
         let pinned = options.mode.is_some();
         let mut probe = String::new();
@@ -329,7 +435,7 @@ impl View {
         probe.push_str(ASK_PIXEL_MOUSE);
         // The graphics query ends with DA1, which every terminal answers last.
         probe.push_str(kitty::PROBE);
-        write_now(&probe)?;
+        out::write(&probe)?;
         let mut graphics = false;
         let mut background = None;
         let mut scheme = None;
@@ -392,12 +498,13 @@ impl View {
             focus_ask: r.focus_ask,
             focus_read: r.focus_read,
             graph: GraphPane::new(r.graph_ask, r.graph_read),
+            team: TeamPane::default(),
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
             config: options.config,
             reads: Kept::open(options.reads),
-            images: Images::new(medium),
+            images: Images::new(medium, files),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
             in_flight: None,
@@ -436,11 +543,17 @@ impl View {
         self.redraw = Some(why);
     }
 
-    fn run(&mut self, inputs: &Receiver<(Instant, Input)>) -> anyhow::Result<()> {
+    fn run(&mut self, inputs: &Receiver<(Instant, Input)>, quit: &Quit) -> anyhow::Result<()> {
         let mut dirty = true;
         loop {
+            if let Some(asked) = quit.asked() {
+                if let Asked::Signal(signal) = asked {
+                    self.signal = Some(signal);
+                }
+                break;
+            }
             match inputs.recv_timeout(self.wait()) {
-                Ok((_, input)) => match self.input(input)? {
+                Ok(first) => match self.take_inputs(first, inputs)? {
                     Step::Quit => break,
                     Step::Redraw => dirty = true,
                     Step::Stay => {}
@@ -448,20 +561,7 @@ impl View {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            let mut polled = false;
-            if let Some(rx) = &self.fresh {
-                while let Ok(next) = rx.try_recv() {
-                    self.snapshot = self.snapshot.followed_by(next);
-                    dirty = true;
-                    polled = true;
-                }
-            }
-            if polled {
-                // A detail screen's tasks are read again; those whose revision hasn't
-                // moved are kept, so this costs nothing on a still board.
-                self.ask_focus();
-                self.ask_graph();
-            }
+            dirty |= self.take_polls();
             if let Some(rx) = &self.graph.read {
                 while let Ok(read) = rx.try_recv() {
                     self.snapshot.graph = Some(read);
@@ -502,6 +602,43 @@ impl View {
             }
         }
         Ok(())
+    }
+
+    /// Takes `first` and what has queued up behind it, up to [`BATCH`], together: a flood
+    /// of reports then costs one turn's reads and one frame, not one each.
+    fn take_inputs(
+        &mut self,
+        first: (Instant, Input),
+        rest: &Receiver<(Instant, Input)>,
+    ) -> anyhow::Result<Step> {
+        let mut step = Step::Stay;
+        for (_, input) in iter::once(first).chain(rest.try_iter()).take(BATCH) {
+            match self.input(input)? {
+                Step::Quit => return Ok(Step::Quit),
+                Step::Redraw => step = Step::Redraw,
+                Step::Stay => {}
+            }
+        }
+        Ok(step)
+    }
+
+    /// Takes what the poll has read since the last turn; true when it had read anything.
+    fn take_polls(&mut self) -> bool {
+        let mut polled = false;
+        if let Some(rx) = &self.fresh {
+            while let Ok(next) = rx.try_recv() {
+                self.snapshot = self.snapshot.followed_by(next);
+                polled = true;
+            }
+        }
+        // Not of a server that just didn't answer: each read would be tried in vain.
+        if polled && self.snapshot.failure.is_none() {
+            // A detail screen's tasks are read again; those whose revision hasn't
+            // moved are kept, so this costs nothing on a still board.
+            self.ask_focus();
+            self.ask_graph();
+        }
+        polled
     }
 
     /// How long the loop may sleep: a tick, or less while a resize settles.
@@ -696,7 +833,7 @@ impl View {
     /// Asks the pane for its background; the answer comes as an input.
     fn ask_background(&mut self) -> anyhow::Result<()> {
         self.follow.asked = Instant::now();
-        write_now(ASK_BACKGROUND)?;
+        out::write(ASK_BACKGROUND)?;
         Ok(())
     }
 
@@ -791,8 +928,22 @@ impl View {
     }
 
     /// A turn of the wheel over `(col, row)`, `way` -1 up and 1 down: an opened task
-    /// scrolls wherever the pointer is, the agents' list only under it.
+    /// scrolls wherever the pointer is, the agents' list only under it; on the Agents
+    /// tab, the column under it that has more.
     fn wheel(&mut self, way: i32, col: u16, row: u16) -> Step {
+        if self.on_team() {
+            let over_left = self
+                .team
+                .drawn
+                .left
+                .is_some_and(|left| left.most > 0 && left.area.contains((col, row).into()));
+            let moved = if over_left {
+                self.team.scroll_left(way * WHEEL_LINES)
+            } else {
+                self.team.scroll(way * WHEEL_LINES)
+            };
+            return if moved { Step::Redraw } else { Step::Stay };
+        }
         if self.opened.is_some() || !self.details.is_empty() || self.screen.view() == Screen::Graph
         {
             self.scroll(way * WHEEL_LINES)
@@ -814,6 +965,13 @@ impl View {
             None => self.details.last_mut().map(|(_, scroll)| scroll),
         };
         let Some(scroll) = top else {
+            if self.screen.view() == Screen::Agents {
+                return if self.team.select(lines) {
+                    Step::Redraw
+                } else {
+                    Step::Stay
+                };
+            }
             if self.screen.view() == Screen::Graph {
                 let next = i32::from(self.graph.options.from)
                     .saturating_add(lines)
@@ -852,7 +1010,7 @@ impl View {
     fn close(&mut self) {
         let mut out = String::new();
         self.images.clear(&mut out);
-        let _ = write_now(&out);
+        let _ = out::write(&out);
     }
 
     /// Acts on a key.
@@ -887,11 +1045,13 @@ impl View {
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
             '+' | '=' | '-' | 'c' | 'e' | 'p' if self.on_graph() => return self.graph_key(k),
+            'g' | 'e' | '\r' | '↵' if self.on_team() => return self.team_key(k),
             '1' => self.screen = Screen::Overview,
             '2' => {
                 self.screen = Screen::Graph;
                 self.ask_graph();
             }
+            '3' => self.screen = Screen::Agents,
             '4' => self.screen = Screen::Inbox,
             '5' => self.screen = Screen::Health,
             '6' => self.screen = Screen::Debrief,
@@ -910,17 +1070,36 @@ impl View {
                 self.text_form = !self.text_form;
                 return Step::Redraw;
             }
-            '3' => {
-                self.note = Some((
-                    "that view comes later (Phase 4); 1, 2, 4, 5 and 6 are built".to_owned(),
-                    Instant::now() + NOTE_FOR,
-                ));
-            }
             _ => return Step::Stay,
         }
         // A view's key leaves the task and the details a click opened.
         self.opened = None;
         self.details.clear();
+        Step::Redraw
+    }
+
+    /// Whether the Agents tab is what the keys act on: nothing is opened over it.
+    fn on_team(&self) -> bool {
+        self.screen.view() == Screen::Agents && self.opened.is_none() && self.details.is_empty()
+    }
+
+    /// The Agents tab's own keys: the grouping, the folds, and the selected row's agent.
+    fn team_key(&mut self, k: char) -> Step {
+        let options = &mut self.team.options;
+        match k {
+            'g' => options.group = options.group.next(),
+            'e' => options.expand = !options.expand,
+            _ => {
+                return match self.team.selected().cloned() {
+                    Some(agent) => self.open(Focus::Agent(agent)),
+                    None => Step::Stay,
+                };
+            }
+        }
+        // The rows are others now: none stays selected, from the top.
+        options.selected = None;
+        options.from = 0;
+        options.left_from = 0;
         Step::Redraw
     }
 
@@ -1001,7 +1180,7 @@ impl View {
     fn frame(&mut self) -> anyhow::Result<()> {
         let started = Instant::now();
         let composed = self.compose()?;
-        write_now(&composed.out)?;
+        out::write(&composed.out)?;
         self.in_flight = Some(Instant::now());
         self.trace_frame(started, &composed);
         Ok(())
@@ -1112,6 +1291,9 @@ impl View {
             let options = &mut self.graph.options;
             self.graph.most = screens::graph::draw_with(&model, &mut canvas, screen, options);
             options.from = options.from.min(self.graph.most);
+        } else if screen.view() == Screen::Agents {
+            let options = &mut self.team.options;
+            self.team.drawn = screens::agents::draw_with(&model, &mut canvas, screen, options);
         } else {
             screens::draw(screen, &model, &mut canvas);
         }
@@ -1119,6 +1301,9 @@ impl View {
             let address = match (&self.opened, self.details.last()) {
                 (Some((id, _)), _) => format!("@task/{id}"),
                 (None, Some((focus, _))) => focus.address(),
+                (None, None) if screen.view() == Screen::Agents => {
+                    self.team.options.group.address().to_owned()
+                }
                 (None, None) => screen.address().to_owned(),
             };
             draw_note(&mut canvas, note, &address);
@@ -1343,13 +1528,6 @@ fn trace_file() -> Option<std::fs::File> {
         .ok()
 }
 
-/// Writes `text` to the pane at once.
-fn write_now(text: &str) -> std::io::Result<()> {
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(text.as_bytes())?;
-    stdout.flush()
-}
-
 /// Starts [`reads`] over `client` and `you` on its own thread: the snapshots it sends,
 /// and the sender that asks it to read now.
 fn spawn_reads(
@@ -1479,8 +1657,16 @@ fn spawn_graph(client: Client) -> (mpsc::Sender<GraphAsk>, Receiver<Answer<Graph
     (ask_tx, rx)
 }
 
+/// How long until the next poll, after `failures` polls in a row that failed: `every`
+/// after none or one, then twice as long each time, up to [`MOST_PAUSE`].
+fn pause(every: Duration, failures: u32) -> Duration {
+    let times = 1_u32 << failures.saturating_sub(1).min(16);
+    every.saturating_mul(times).min(MOST_PAUSE.max(every))
+}
+
 /// The reader thread: a snapshot every `every`, or at once when asked (`r`), sent to the
-/// loop. GET requests only. A failed read sends the last answers marked stale. Your push
+/// loop. GET requests only. A failed read sends the last answers marked stale, and the
+/// next waits longer while they go on failing ([`pause`]). Your push
 /// target and inbox are read as you (`you`) with every good read: `you` reads passively
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
@@ -1500,6 +1686,7 @@ fn reads(
     // The last history answered: a failed one (one busy task read is enough) is no cache,
     // and dropping this would read every changed task again on the next poll.
     let mut kept: Option<History> = None;
+    let mut failures = 0_u32;
     loop {
         let now = Timestamp::now();
         let mut next = match fetch(now, &last) {
@@ -1520,11 +1707,18 @@ fn reads(
             last = next.clone();
             last.samples.clear();
         }
+        failures = if next.failure.is_some() {
+            failures.saturating_add(1)
+        } else {
+            0
+        };
         if tx.send(next).is_err() {
             return;
         }
-        match ask.recv_timeout(every) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        match ask.recv_timeout(pause(every, failures)) {
+            // `r` pressed several times during one slow poll reads once more, not once each.
+            Ok(()) => while ask.try_recv().is_ok() {},
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -1794,12 +1988,13 @@ mod tests {
             focus_ask: None,
             focus_read: None,
             graph: super::GraphPane::default(),
+            team: super::TeamPane::default(),
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
             config,
             reads: super::Kept::default(),
-            images: Images::new(Medium::Inline),
+            images: Images::new(Medium::Inline, super::Files::default()),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
             in_flight: None,
@@ -1927,6 +2122,11 @@ mod tests {
                 "{cols}: {shown}"
             );
         }
+        // On a pane too narrow or too low for it, it is cut, not a panic.
+        for (cols, rows) in (0..=16).flat_map(|c| [0, 1, 2, 10].map(|r| (c, r))) {
+            let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::TextOnly);
+            draw_note(&mut canvas, &note, "@overview");
+        }
         // On a wide pane it stays in the key row.
         let mut canvas = Canvas::new(200, 20, Theme::new(Mode::Dark), Pixels::TextOnly);
         draw_note(&mut canvas, &note, "@overview");
@@ -2038,14 +2238,168 @@ mod tests {
             );
             assert_eq!(view.screen, Screen::Overview);
         }
-        // The views still to come say so, and change nothing.
+    }
+
+    #[test]
+    fn three_shows_the_agents_whose_keys_group_fold_select_and_open() {
+        use screens::agents::Group;
+
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/agents.json"))
+            .expect("the fixture");
         assert_eq!(view.key('3'), Step::Redraw);
-        assert_eq!(view.screen, Screen::Overview);
-        assert!(
-            view.note
-                .as_ref()
-                .is_some_and(|(n, _)| n.contains("1, 2, 4, 5 and 6"))
+        assert_eq!(view.screen, Screen::Agents);
+        assert_eq!(view.screen.text_form(), Screen::AgentsText);
+        assert_eq!(Screen::AgentsText.view(), Screen::Agents);
+        // Before a frame there is no row to select or to open.
+        assert_eq!(view.key('j'), Step::Stay);
+        assert_eq!(view.key('\r'), Step::Stay);
+        view.compose().expect("a frame");
+        assert_eq!(view.key('k'), Step::Stay, "none selected: nothing above");
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(view.team.options.selected, Some(1));
+        view.compose().expect("a frame");
+        assert_eq!(view.key('k'), Step::Redraw);
+        assert_eq!(view.team.options.selected, Some(0));
+        view.compose().expect("a frame");
+        // Enter opens the selected agent; Escape comes back to the tab.
+        assert_eq!(view.key('\r'), Step::Redraw);
+        let agent = "mac:orchestrator".parse().expect("an id");
+        assert_eq!(
+            view.details.last(),
+            Some(&(crate::focus::Focus::Agent(agent), 0))
         );
+        assert_eq!(view.back(), Step::Redraw);
+        assert_eq!(view.screen, Screen::Agents);
+        // `g` goes round the groupings and `e` opens the folds, each from the top.
+        for group in [Group::Machine, Group::Orchestrator, Group::Project] {
+            assert_eq!(view.key('g'), Step::Redraw);
+            assert_eq!(view.team.options.group, group);
+            assert_eq!(view.team.options.selected, None);
+        }
+        assert_eq!(view.key('e'), Step::Redraw);
+        assert!(view.team.options.expand);
+        // The wheel scrolls the column under it, as far as the frame drawn allows.
+        view.compose().expect("a frame");
+        assert!(view.team.drawn.most > 0);
+        assert_eq!(wheel(&mut view, false, 60, 5), Step::Stay);
+        assert_eq!(wheel(&mut view, true, 60, 5), Step::Redraw);
+        assert!(view.team.options.from > 0);
+        assert_eq!(view.team.options.left_from, 0);
+        // Elsewhere the tab's keys do nothing.
+        view.key('5');
+        assert_eq!(view.key('g'), Step::Stay);
+        assert_eq!(view.key('\r'), Step::Stay);
+    }
+
+    /// The Agents tab on a pane of `cols` by `rows`, a frame drawn.
+    fn agents_tab(cols: u16, rows: u16) -> View {
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/agents.json"))
+            .expect("the fixture");
+        view.size.cols = cols;
+        view.size.rows = rows;
+        view.key('3');
+        view.compose().expect("a frame");
+        view
+    }
+
+    /// The left column's scroll and the furthest it goes, then the right one's.
+    fn scrolls(view: &View) -> [(u16, u16); 2] {
+        let left = view.team.drawn.left.expect("the wide form");
+        [
+            (view.team.options.left_from, left.most),
+            (view.team.options.from, view.team.drawn.most),
+        ]
+    }
+
+    #[test]
+    fn the_wheel_over_the_agents_left_column_reaches_its_end() {
+        let mut view = agents_tab(100, 35);
+        let [(0, most), _] = scrolls(&view) else {
+            panic!("the column starts at its top");
+        };
+        assert!(most > 0, "the column overflows 35 rows");
+        while wheel(&mut view, true, 1, 10) == Step::Redraw {
+            view.compose().expect("a frame");
+        }
+        assert_eq!(scrolls(&view)[0], (most, most));
+        assert_eq!(scrolls(&view)[1].0, 0, "the other column stays");
+        while wheel(&mut view, false, 1, 10) == Step::Redraw {}
+        assert_eq!(view.team.options.left_from, 0);
+    }
+
+    #[test]
+    fn g_takes_the_agents_left_column_back_to_its_top() {
+        let mut view = agents_tab(100, 35);
+        assert_eq!(wheel(&mut view, true, 1, 10), Step::Redraw);
+        assert!(view.team.options.left_from > 0);
+        assert_eq!(view.key('g'), Step::Redraw);
+        assert_eq!(view.team.options.left_from, 0);
+    }
+
+    #[test]
+    fn k_with_no_row_selected_scrolls_the_left_column_before_the_right_one() {
+        let mut view = agents_tab(100, 35);
+        view.team.options.left_from = 2;
+        view.team.options.from = 2;
+        assert_eq!(view.key('k'), Step::Redraw);
+        let [(left, _), (right, _)] = scrolls(&view);
+        assert_eq!((left, right), (1, 2));
+    }
+
+    #[test]
+    fn j_past_the_last_agent_reaches_the_end_of_both_columns() {
+        for (cols, rows) in [(100, 35), (130, 50), (171, 40)] {
+            let mut view = agents_tab(cols, rows);
+            let mut presses = 0;
+            while view.key('j') == Step::Redraw {
+                view.compose().expect("a frame");
+                presses += 1;
+                assert!(presses < 500, "{cols}x{rows}: it goes on for ever");
+            }
+            for (from, most) in scrolls(&view) {
+                assert_eq!(from, most, "{cols}x{rows}");
+            }
+            while view.key('k') == Step::Redraw {
+                view.compose().expect("a frame");
+                presses += 1;
+                assert!(presses < 1000, "{cols}x{rows}: it goes on for ever");
+            }
+            assert_eq!(view.team.options.selected, Some(0), "{cols}x{rows}");
+            for (from, _) in scrolls(&view) {
+                assert_eq!(from, 0, "{cols}x{rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_that_moves_the_selected_agent_keeps_it_selected() {
+        let mut view = agents_tab(171, 57);
+        // Past the left column's rows, into the projects'.
+        for _ in 0..12 {
+            view.key('j');
+            view.compose().expect("a frame");
+        }
+        let selected = view.team.selected().cloned().expect("a row");
+        // A claim by a person listed above it adds no row; a new untied agent does.
+        let mut list = serde_json::to_value(&view.snapshot).expect("the snapshot");
+        let agents = list["agents"]["answered"]["agents"]
+            .as_array_mut()
+            .expect("the agents");
+        let mut new = agents
+            .iter()
+            .find(|a| a["agent"] == "mac:scratch-1")
+            .expect("an untied agent")
+            .clone();
+        new["agent"] = serde_json::json!("build-box:aaa");
+        agents.push(new);
+        let before = view.team.options.selected;
+        view.snapshot = serde_json::from_value(list).expect("a snapshot");
+        view.compose().expect("a frame");
+        assert_ne!(view.team.options.selected, before, "its row moved");
+        assert_eq!(view.team.selected(), Some(&selected));
     }
 
     /// The wheel over (`col`, `row`), `down` or up, as the pane reports it.
@@ -2136,7 +2490,7 @@ mod tests {
     fn a_refused_temporary_file_is_sent_inline_then_text_forms_and_never_loops() {
         let mut view = still(None, None);
         view.graphics = true;
-        view.images = Images::new(Medium::TempFile);
+        view.images = Images::new(Medium::TempFile, super::Files::default());
         view.shown = Some(ratatui_core::buffer::Buffer::empty(
             ratatui_core::layout::Rect::new(0, 0, 1, 1),
         ));
@@ -2187,7 +2541,7 @@ mod tests {
         view.trace = Some(std::fs::File::create(&path).expect("created"));
         view.follow.pinned = false;
         view.graphics = true;
-        view.images = Images::new(Medium::TempFile);
+        view.images = Images::new(Medium::TempFile, super::Files::default());
         view.size = PaneSize {
             cols: 1,
             rows: 1,
@@ -2280,7 +2634,7 @@ mod tests {
         assert_eq!(view.theme.mode(), Mode::Dark);
         // Two files refused from one frame: the second was sent before the switch.
         view.graphics = true;
-        view.images = Images::new(Medium::TempFile);
+        view.images = Images::new(Medium::TempFile, super::Files::default());
         let first = send_one(&mut view);
         let second = send_one(&mut view);
         assert_eq!(view.input(refusal(first)).expect("handled"), Step::Redraw);
@@ -2370,6 +2724,116 @@ mod tests {
         drop(ask_tx);
         drop(rx);
         reader.join().expect("the reader ends");
+    }
+
+    #[test]
+    fn the_pause_doubles_while_polls_fail_up_to_the_most() {
+        use std::time::Duration;
+
+        use super::{MOST_PAUSE, pause};
+        let secs = Duration::from_secs;
+        let every = secs(2);
+        let pauses: Vec<u64> = (0..8).map(|n| pause(every, n).as_secs()).collect();
+        assert_eq!(pauses, [2, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(pause(every, u32::MAX), MOST_PAUSE);
+        // `--every` longer than the most is kept.
+        for failures in [0, 1, 5] {
+            assert_eq!(pause(secs(60), failures), secs(60));
+        }
+    }
+
+    /// The reader waits longer between polls while they fail, and reads at its usual pace
+    /// again after a good one.
+    #[test]
+    fn failing_polls_are_spaced_out_until_one_is_answered() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let every = Duration::from_millis(100);
+        let (tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<()>();
+        let (at_tx, at) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut polls = 0;
+            super::reads(
+                |now, _| {
+                    polls += 1;
+                    let _ = at_tx.send(Instant::now());
+                    // Five polls fail, then the server is back.
+                    if polls <= 5 {
+                        Err(muster::client::ClientError::Status(503))
+                    } else {
+                        Ok(Snapshot::empty(now))
+                    }
+                },
+                |now| super::ForYou {
+                    agent: "mac:human".parse().expect("an agent"),
+                    at: now,
+                    push: crate::snapshot::Answer::TooOld,
+                    inbox: crate::snapshot::Answer::TooOld,
+                    last_read: None,
+                },
+                |_, _| crate::snapshot::Answer::TooOld,
+                every,
+                &tx,
+                &ask_rx,
+            );
+        });
+        let times: Vec<Instant> = (0..7)
+            .map(|_| at.recv_timeout(Duration::from_secs(20)).expect("a poll"))
+            .collect();
+        drop(ask_tx);
+        drop(rx);
+        reader.join().expect("the reader ends");
+        let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        for (gap, times) in gaps.iter().zip([1, 2, 4, 8, 16]) {
+            assert!(*gap >= every * times, "{gaps:?}");
+        }
+        assert!(gaps[5] < every * 8, "{gaps:?}");
+    }
+
+    #[test]
+    fn what_has_queued_up_is_taken_in_one_turn() {
+        let mut view = still(None, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..100 {
+            tx.send((Instant::now(), super::Input::Attributes))
+                .expect("queued");
+        }
+        tx.send((Instant::now(), super::Input::Key('t')))
+            .expect("queued");
+        let first = rx.recv().expect("queued");
+        assert_eq!(view.take_inputs(first, &rx).expect("taken"), Step::Redraw);
+        assert!(rx.try_recv().is_err(), "left for another turn");
+        assert!(view.text_form, "the last one was acted on");
+    }
+
+    /// A poll that failed reads no detail: each read would be tried in vain.
+    #[test]
+    fn details_are_read_again_only_after_a_good_poll() {
+        let mut view = still(None, None);
+        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        view.fresh = Some(poll_rx);
+        view.focus_ask = Some(ask_tx);
+        view.details.push((
+            crate::focus::Focus::Task("mus-88".parse().expect("an id")),
+            0,
+        ));
+        let failed = view
+            .snapshot
+            .clone()
+            .failed(view.snapshot.taken_at, "gone".to_owned());
+        assert!(!view.take_polls(), "nothing was read");
+        poll_tx.send(failed).expect("sent");
+        assert!(view.take_polls());
+        assert!(ask_rx.try_recv().is_err(), "read after a failed poll");
+        poll_tx
+            .send(Snapshot::empty(view.snapshot.taken_at))
+            .expect("sent");
+        assert!(view.take_polls());
+        assert!(ask_rx.try_recv().is_ok(), "not read after a good poll");
     }
 
     /// A history read that fails (one busy task read, under the server's read gate, #472)
