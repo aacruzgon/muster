@@ -841,7 +841,8 @@ pub enum StoreError {
     #[error("idempotency key reused with a different request")]
     KeyReused,
     /// The archive's delete named an event the retention keeps: one no older than the
-    /// cut-off, or its task's newest event or newest status-recording event. Nothing was
+    /// cut-off, or its task's newest event, or the newest that records its status, its run or
+    /// its decisions. Nothing was
     /// deleted.
     #[error(
         "event {0} is kept by the 365-day retention, or as its task's newest event or newest \
@@ -1581,8 +1582,8 @@ pub trait Store: Send + Sync {
     /// anything is deleted, never the database's clock and never per row.
     ///
     /// Refuses the whole call with [`StoreError::Retained`], deleting nothing, if one of `ids`
-    /// is no older than the cut-off, or is its task's newest event or newest status-recording
-    /// event. An id that is no longer there is skipped, so a delete repeated after a crash
+    /// is no older than the cut-off, or is its task's newest event, or the newest that records
+    /// its status, its procedure run or its decisions. An id that is no longer there is skipped, so a delete repeated after a crash
     /// deletes the rest and no more. Answers how many events it deleted.
     ///
     /// A store with a database of its own also refuses with [`StoreError::ArchiveClock`] when

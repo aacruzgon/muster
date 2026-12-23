@@ -4,11 +4,13 @@
 //!
 //! **Revisions.** A commit that records an event about a task bumps the task's `rev` and
 //! stores it in the event, so no event is ever ahead of its task. The converse doesn't hold:
-//! two writes bump `rev` and record nothing. A renewal that extends a lease does, and only a
+//! three writes bump `rev` and record nothing. A renewal that extends a lease does, and only a
 //! task that has been claimed has one. A close, block, reopen or deferral does it to the tasks
-//! it blocks or parents. So a task may be ahead of its newest event only if it was claimed, or
-//! has a blocker or a parent; an unlink records an event on both ends, so one that no longer
-//! has either is level with its events again.
+//! it blocks or parents. A claim, a close or a reopen of a task that serves a procedure run
+//! does it to the task that follows the run. So a task may be ahead of its newest event only if
+//! it was claimed, has a blocker or a parent, or is served; an unlink records an event on both
+//! ends, so one that no longer has a blocker or a parent is level with its events again, while
+//! a task keeps whom it serves for good.
 //!
 //! **State.** Every commit that changes a task's `status`, or its `claim_epoch`, records an
 //! event whose `after` holds the new status: one of [`status_verbs`]. The writes that record
@@ -63,6 +65,7 @@ fn query() -> String {
          WHERE task != NONE GROUP BY task; \
          SELECT VALUE out FROM blocks; \
          SELECT VALUE out FROM parent_of; \
+         SELECT VALUE serves.task FROM task WHERE serves != NONE; \
          SELECT id, rev, claim_epoch, status FROM task ORDER BY id; \
          SELECT task, task_rev, task_seq, verb, after.status AS status, \
          after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch, \
@@ -103,8 +106,8 @@ impl HistoryGap {
             Self::NoEvent => "no event, though every task keeps at least its newest",
             Self::Behind => "rev behind the newest event's task_rev, as in a torn export",
             Self::Ahead => {
-                "rev ahead of the newest event's task_rev, though never claimed and with no \
-                 blocker or parent, as in a torn export"
+                "rev ahead of the newest event's task_rev, though never claimed, with no blocker \
+                 or parent and served by no task, as in a torn export"
             }
             Self::NoStatusEvent => {
                 "no event that records its status, though every task keeps its newest"
@@ -229,16 +232,17 @@ impl State<'_> {
 /// One finding for each way tasks disagree with their events.
 pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let results = sql.query(&query()).await?;
-    let [newest, blocked, parented, tasks, status_events] = results.as_slice() else {
+    let [newest, blocked, parented, served, tasks, status_events] = results.as_slice() else {
         return Err(VerifyError::Answer);
     };
     let newest: HashMap<&str, u64> = array(newest)?
         .iter()
         .filter_map(|row| Some((row.get("task")?.as_str()?, row.get("newest")?.as_u64()?)))
         .collect();
-    let dependants: HashSet<&str> = array(blocked)?
+    let bumped: HashSet<&str> = array(blocked)?
         .iter()
         .chain(array(parented)?)
+        .chain(array(served)?)
         .filter_map(Value::as_str)
         .collect();
     let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
@@ -284,7 +288,7 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
             rev: task.get("rev").and_then(Value::as_u64),
             newest: newest.get(id).copied(),
             // A `claim_epoch` that isn't 0 may have been claimed.
-            bumped_silently: dependants.contains(id) || claim_epoch != Some(0),
+            bumped_silently: bumped.contains(id) || claim_epoch != Some(0),
         };
         if let Some(gap) = standing.gap() {
             found(gap, &|| match (standing.rev, standing.newest) {

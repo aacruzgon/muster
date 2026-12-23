@@ -10,7 +10,8 @@ use muster_core::{
     TaskId,
 };
 use muster_store::{
-    AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, Store, SurrealStore,
+    AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ProcedureStart,
+    StepOutcome, StepRequest, Store, SurrealStore,
 };
 use muster_testkit::procedure::largest_run;
 use muster_testkit::surreal::ScratchServer;
@@ -807,6 +808,64 @@ async fn a_run_the_store_cant_read_is_a_finding() {
     );
 }
 
+/// A claim, a close and a reopen of the task a run's step spawned each bump the run's task and
+/// record nothing about it (docs/concurrency.md, "Write skew"). So that task is ahead of its
+/// events with nothing torn, even if nobody ever claimed it and nothing blocks it: here its
+/// `work` step was passed by force.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_the_store_wrote_passes_though_its_audit_bumped_its_task() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let uwb = project(&store, "uwb").await;
+    let definition = serde_json::from_value(json!({"name": "pr", "step": [
+        {"name": "build", "kind": "work", "next": "audit"},
+        {"name": "audit", "kind": "task", "task": {"title": "Audit {title}", "body": ""}}
+    ]}))
+    .unwrap();
+    fresh(
+        store
+            .define_procedure(&by("mac:orch"), &uwb, &definition, &answered)
+            .await
+            .unwrap(),
+    );
+    let start = ProcedureStart {
+        name: "pr".to_owned(),
+        evidence: muster_core::Evidence::new(),
+    };
+    let run = new_task(&uwb, "never claimed");
+    let run = fresh(
+        store
+            .create_task_with_run(&by("mac:orch"), run, &start, &answered)
+            .await
+            .unwrap(),
+    );
+    let forced = StepRequest {
+        task: run.id.clone(),
+        step: "build".to_owned(),
+        outcome: StepOutcome::Pass,
+        evidence: muster_core::Evidence::new(),
+        report: Some("by hand".to_owned()),
+        reason: None,
+        credential: Credential::Force,
+        launcher: None,
+        lease: Lease::new(Lease::MIN).unwrap(),
+    };
+    let run = fresh(
+        store
+            .report_step(&by("mac:orch"), forced, &answered)
+            .await
+            .unwrap(),
+    );
+    let audit = run.procedure.as_deref().unwrap().awaits.clone().unwrap();
+    claim(&store, "mac:auditor", &audit).await;
+    assert!(store.task(&run.id).await.unwrap().rev > run.rev, "bumped");
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert!(out.starts_with("verify passed: "), "{out}");
+}
+
 /// The one line `verify` prints about runs the store can't read.
 async fn run_finding(rig: &Rig, server: &ScratchServer) -> String {
     let (tasks, events) = counts(server).await;
@@ -1091,8 +1150,8 @@ async fn a_task_that_disagrees_with_its_events_is_a_finding() {
         ran.out,
         "verify: task: rev behind the newest event's task_rev, as in a torn export, \
          1 record(s): task:['uwb', 1] (rev 0, newest event 1)\n\
-         verify: task: rev ahead of the newest event's task_rev, though never claimed and \
-         with no blocker or parent, as in a torn export, \
+         verify: task: rev ahead of the newest event's task_rev, though never claimed, \
+         with no blocker or parent and served by no task, as in a torn export, \
          1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n\
          verify: task: no event, though every task keeps at least its newest, \
          1 record(s): task:['uwb', 9]\n"
