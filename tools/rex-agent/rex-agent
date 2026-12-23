@@ -6378,8 +6378,12 @@ def final_text(items):
     return ((finals or msgs or [{}])[-1].get("text") or "").strip()
 
 
-CODEX_SILENT_SECONDS = 3600  # a Codex watcher gives up after this long without Rex answering
-CODEX_GAVE_UP = "watcher-gave-up"  # in its run dir: the next `status` that reaches Rex restarts it
+# A Codex watcher gives up when Rex has answered no pane check for this long, and for at least
+# this many checks: they come only in quiet spells, so two can be an hour of events apart.
+CODEX_SILENT_SECONDS = 3600
+CODEX_SILENT_CHECKS = 5
+# In its run dir once it has: a `status` or `tell` that reaches Rex starts another, which removes it.
+CODEX_GAVE_UP = "watcher-gave-up"
 
 
 class WatchOver(Exception):
@@ -6401,20 +6405,22 @@ def cmd_codex_watch(a):
         "%s watcher %s\n" % (time.strftime("%H:%M:%S"), msg))
     last_pane_check = time.time()
     silent_since = None  # monotonic time of the first of the checks Rex hasn't answered
+    unanswered = 0       # how many in a row
 
     def check_pane():
         """Raise WatchOver once Rex says the pane is gone, or has answered no check for
-        CODEX_SILENT_SECONDS. Only the first is a death."""
-        nonlocal silent_since
+        CODEX_SILENT_SECONDS and CODEX_SILENT_CHECKS checks. Only the first is a death."""
+        nonlocal silent_since, unanswered
         alive = pane_alive(meta)
         if alive is None:
             now = time.monotonic()  # not the wall clock: a Mac's sleep isn't silence
             silent_since = now if silent_since is None else silent_since
-            if now - silent_since >= CODEX_SILENT_SECONDS:
+            unanswered += 1
+            if unanswered >= CODEX_SILENT_CHECKS and now - silent_since >= CODEX_SILENT_SECONDS:
                 write_atomic(os.path.join(d, CODEX_GAVE_UP), "")
                 raise WatchOver("Rex hasn't answered for %d min" % (CODEX_SILENT_SECONDS // 60))
             return
-        silent_since = None
+        silent_since, unanswered = None, 0
         if alive is False:
             if load_status(d).get("state") != "closed":
                 set_status(d, "exited", message="the worker's pane or program is gone")

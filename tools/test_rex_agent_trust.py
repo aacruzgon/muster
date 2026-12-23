@@ -1061,6 +1061,15 @@ class UnansweredPaneCheckTest(DeliverBase):
             self.ra.snapshot("q2")  # so the next silence gets its grace period again
             self.assertTrue(slept)
 
+    def test_two_unanswered_checks_an_hour_apart_do_not_end_the_codex_watcher(self):
+        d, _ = self.make_run("s3", agent="codex")
+        self.ra.set_status(d, "working")
+        # Four misses, then an answer, which starts the count again too.
+        clock = iter((0, 1, 2, 3, 10, 3700))
+        answers = {5: True, 8: False}
+        calls = self.watch("s3", answers.get, clock=lambda: next(clock))
+        self.assertEqual(len(calls), 8)
+
     def test_an_agy_session_record_outlives_a_check_rex_cannot_answer(self):
         path = os.path.join(self.ra.AGY_SESSIONS, "agy-abc.json")
         os.makedirs(self.ra.AGY_SESSIONS)

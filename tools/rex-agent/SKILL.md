@@ -173,8 +173,8 @@ other and the orchestrator.
   outside the sandbox) follows the worker's thread on the Codex daemon, records its state and
   reports, pushes them to you, and sends each reply back to any other agent that `tell`-ed it
   (`reply-to.json`). It stops when Rex says the worker's pane is gone, or after an hour in which
-  Rex answered none of its pane checks (then the next `status` or `wait` that reaches Rex starts
-  it again). Codex workers are told to address messages for others in their final message, for
+  Rex answered none of its pane checks, at least five of them (then the next `status`, `wait` or
+  `tell` that reaches Rex starts it again). Codex workers are told to address messages for others in their final message, for
   you to pass on.
 - **Share folder:** each worker gets `<share root>/<name>/` (`$REX_AGENT_SHARE_DIR` in the
   worker): `share_root` in the config, else `<worktree_root>/.agent-share` when a worktree root
