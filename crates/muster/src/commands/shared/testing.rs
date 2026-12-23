@@ -39,18 +39,11 @@ use crate::error::CliError;
 /// The machine token this rig's machine, `mac`, presents.
 const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
 const OWNER: UserId = UserId(1001);
-/// The time a rig's requests are given beyond the CLI's own 2.5 s an attempt and 5 s in all.
-/// The server is a debug build beside the test, and on a loaded machine it took longer than
-/// that over a 20 MB answer (GitHub #749). The CLI's own times are `crate::client`'s to test.
+/// The time a [`Rig::patient`] rig's requests are given beyond the CLI's own 2.5 s an attempt
+/// and 5 s in all. The server is a debug build beside the test, and on a loaded machine it took
+/// longer than that over a 20 MB answer (GitHub #749). The CLI's own times are
+/// `crate::client`'s to test.
 const PATIENCE: Duration = Duration::from_secs(60);
-
-/// `ctx`, its requests given [`PATIENCE`] more.
-fn patient(ctx: Context) -> Context {
-    Context {
-        client: ctx.client.waiting(PATIENCE),
-        ..ctx
-    }
-}
 
 /// The PC, whose address `musterd` binds: its own node is how the owner is known.
 const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
@@ -140,6 +133,8 @@ pub struct Rig {
     pub store: Arc<MemStore>,
     home: tempfile::TempDir,
     proxy: Option<FaultProxy>,
+    /// What a request is given beyond the CLI's own times.
+    patience: Duration,
 }
 
 impl Rig {
@@ -163,6 +158,7 @@ impl Rig {
             store,
             home: tempfile::tempdir().unwrap(),
             proxy: None,
+            patience: Duration::ZERO,
         };
         rig.point_at(addr);
         std::fs::create_dir_all(rig.work()).unwrap();
@@ -179,6 +175,22 @@ impl Rig {
         rig.point_at(proxy.addr());
         rig.proxy = Some(proxy);
         rig
+    }
+
+    /// This rig, its requests given [`PATIENCE`] more: for a test whose answers are big. A
+    /// test of what the CLI does with no answer keeps the CLI's own times.
+    #[must_use]
+    pub fn patient(mut self) -> Self {
+        self.patience = PATIENCE;
+        self
+    }
+
+    /// `ctx`, its requests given this rig's patience.
+    fn with_patience(&self, ctx: Context) -> Context {
+        Context {
+            client: ctx.client.waiting(self.patience),
+            ..ctx
+        }
     }
 
     /// The fault proxy.
@@ -293,7 +305,7 @@ impl Rig {
         let mut output = Vec::new();
         let environment = crate::commands::host::environment(&cli.command, &environment);
         let result = Context::load(&cli.globals, &environment)
-            .map(patient)
+            .map(|ctx| self.with_patience(ctx))
             .and_then(|ctx| {
                 let mut host = Host {
                     stdin: &mut input,
@@ -332,7 +344,7 @@ impl Rig {
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
-        let ctx = patient(Context::load(&cli.globals, &environment).unwrap());
+        let ctx = self.with_patience(Context::load(&cli.globals, &environment).unwrap());
         let (work, cache) = (self.work(), self.cache());
         let (mut input, mut output) = (&b""[..], Vec::new());
         command(
@@ -359,7 +371,7 @@ impl Rig {
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
-        patient(Context::load(&cli.globals, &environment).unwrap())
+        self.with_patience(Context::load(&cli.globals, &environment).unwrap())
     }
 
     /// Adds project `key` through the CLI.
