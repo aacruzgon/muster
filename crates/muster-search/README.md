@@ -1,6 +1,6 @@
 # muster-search
 
-Muster's full-text search index: one [tantivy](https://github.com/quickwit-oss/tantivy) document per task, its title, its body and its notes, read by the `words` analyzer as SurrealDB reads them (stopwords, letters split from digits, lowercase, English stems). `musterd` keeps it current and answers `muster search` from it. A task is a hit when every word of the search is somewhere in it, and hits are ranked by their summed BM25 scores, then by task id. See `docs/search-index.md` in the repository.
+Muster's full-text search index: one [tantivy](https://github.com/quickwit-oss/tantivy) document per task, its title, its body and its notes, read by the `words` analyzer as SurrealDB reads them (stopwords, letters split from digits, lowercase, English stems), of a body and of each note their first 65,536 characters. `musterd` keeps it current and answers `muster search` from it. A task is a hit when every word of the search is somewhere in it, and hits are ranked by their summed BM25 scores, then by task id. See `docs/search-index.md` in the repository.
 
 ```rust
 use core::num::NonZeroU32;
