@@ -362,7 +362,7 @@ pub struct RaiseDecisionBody {
     #[serde(default)]
     #[schema(value_type = String)]
     pub to: DecisionAddressee,
-    /// Possible answers.
+    /// Possible answers: at most 10, none empty.
     #[serde(default)]
     pub options: Vec<String>,
 }

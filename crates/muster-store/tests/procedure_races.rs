@@ -796,13 +796,24 @@ fn a_claim_meeting_a_forced_pass_is_an_authors_or_refused() {
                     Act::Report(ORCH, t0(), forced),
                 )
             },
+            // The claim waits if the run has left `build`, and writes its event and not the
+            // run; the pass writes the run, and names the claimer among its authors if the
+            // claim is there.
             |task| {
-                let pass = format!(
-                    "UPDATE {} SET procedure.step = 'ci', rev += 1;",
-                    record(task)
-                );
+                let served = record(task);
                 let told = format!("{{ status: 'in_progress', claim: {{ agent: '{WORKER}' }} }}");
-                (Act::Hand(event(task, "claimed", &told)), Act::Hand(pass))
+                let claim = guarded(
+                    &format!("(SELECT VALUE procedure.step FROM ONLY {served}) != 'build'"),
+                    "waits",
+                    &event(task, "claimed", &told),
+                );
+                let pass = format!(
+                    "LET $claims = array::len(SELECT VALUE id FROM event WHERE task = {served} \
+                     AND verb = 'claimed'); \
+                     UPDATE {served} SET procedure.step = 'ci', rev += 1; \
+                     IF $claims > 0 {{ UPDATE {served} SET procedure.authors += '{WORKER}'; }};"
+                );
+                (claim, Act::Hand(pass))
             },
             async |ring, task, _| {
                 let run = stored_run(ring, task).await;
@@ -812,7 +823,7 @@ fn a_claim_meeting_a_forced_pass_is_an_authors_or_refused() {
                     format!("claimed: {claimed}, an author: {author}")
                 })
             },
-            Serial::NEITHER,
+            Serial::BOTH,
         )
         .await;
     });
@@ -910,8 +921,16 @@ fn an_author_naming_itself_never_claims_the_audit_after() {
             },
             |(task, audit, old)| {
                 let named = with(new_head(task, &sha(2)), old.clone());
+                // The claim refuses an author, and writes the audit and not the served task.
+                let refuse = format!(
+                    "(SELECT VALUE procedure.authors FROM ONLY {}) CONTAINS '{AUDITOR}'",
+                    record(task)
+                );
+                let Act::Hand(claim) = claim_alone(audit, AUDITOR) else {
+                    unreachable!("a claim by hand")
+                };
                 (
-                    claim_alone(audit, AUDITOR),
+                    guarded(&refuse, "an author", &claim),
                     Act::Report(AUDITOR, t0(), named),
                 )
             },
@@ -928,7 +947,13 @@ fn an_author_naming_itself_never_claims_the_audit_after() {
                     "an author claimed the audit, and its claim never met the run".to_owned()
                 })
             },
-            Serial::NEITHER,
+            // The control's claim by hand refuses an author, but the head report that names
+            // one writes the run, and refuses nothing the claim wrote: so the claim before
+            // the head breaks the rule, whose test is the served task's bump.
+            Serial {
+                first_then_second: false,
+                second_then_first: Some(true),
+            },
         )
         .await;
     });
@@ -1158,8 +1183,12 @@ fn a_verdict_meeting_its_claims_expiry_keeps_the_claim() {
                 let run = stored_run(ring, task).await;
                 assert_eq!(run.step, "merge");
                 let audit = ring.store.task(audit).await.unwrap();
+                // Held by the one who will close it. If the verdict came first, the reaper has
+                // nothing to end: the verdict revived nothing and the audit ends closed, which
+                // is as safe; the race holds the verdict second, so it is never so there.
                 rule(
-                    audit.claim().is_some_and(|claim| claim.token == held.token),
+                    audit.status() == Status::Closed
+                        || audit.claim().is_some_and(|claim| claim.token == held.token),
                     || {
                         format!(
                             "the void audit is {:?}, and nobody holds it",
@@ -1168,10 +1197,12 @@ fn a_verdict_meeting_its_claims_expiry_keeps_the_claim() {
                     },
                 )
             },
-            // The control's verdict doesn't look at the claim, which the expiry has ended.
+            // The control's verdict doesn't look at the claim. After an expiry that has ended
+            // it, the audit is left unheld; before one, the expiry finds the run past the audit
+            // and closes it.
             Serial {
                 first_then_second: false,
-                second_then_first: None,
+                second_then_first: Some(true),
             },
         )
         .await;

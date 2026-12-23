@@ -3761,7 +3761,7 @@ components:
           type: array
           items:
             type: string
-          description: Possible answers.
+          description: 'Possible answers: at most 10, none empty.'
         question:
           type: string
           description: The question.

@@ -54,6 +54,12 @@ struct Rig {
 
 /// `None` to skip.
 async fn rig() -> Option<Rig> {
+    rig_with("").await
+}
+
+/// The same, with `extra` lines at the top of `musterd`'s config; `{dir}` in them is the
+/// rig's temporary directory.
+async fn rig_with(extra: &str) -> Option<Rig> {
     let server = ScratchServer::start_or_skip(Storage::Memory).await?;
     let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
         .await
@@ -67,8 +73,9 @@ async fn rig() -> Option<Rig> {
         .await
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let extra = extra.replace("{dir}", &dir.path().display().to_string());
     let text = format!(
-        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"alans-macbook-pro\"]\n\
+        "{extra}bind = \"127.0.0.1:7070\"\nallowed_peers = [\"alans-macbook-pro\"]\n\
          machine_tokens = \"{}\"\ndatabase_url = \"ws://{}\"\ndatabase_user = \"musterd\"\n\
          notifier_cursor = \"{}\"\nnotifier_batch = \"PT0.01S\"\n",
         dir.path().join("machine-tokens.toml").display(),
@@ -551,4 +558,52 @@ async fn a_task_spawned_for_a_void_round_is_not_announced_as_ready() {
     assert!(!all.contains(&"uwb-3".to_owned()), "{all:?}");
     running.abort();
     let _ = running.await;
+}
+
+/// The answer that ends a run closes its task with the run's report, and the next search finds
+/// it with no wait for the feed: the route hands the task over. The keeper never reads the feed
+/// here, so only that hand-over can bring it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_that_ends_a_run_hands_its_task_to_the_search_index() {
+    let Some(rig) = rig_with("search_index = \"{dir}/search\"\n").await else {
+        return;
+    };
+    rig.state.search().set_poll(Duration::from_secs(3600));
+    drop(tokio::spawn(musterd::search_index::run(rig.state.clone())));
+    tokio::time::timeout(Duration::from_secs(30), rig.state.search().wait_ready())
+        .await
+        .expect("the index is ready in time")
+        .unwrap();
+    let definition = json!({"name": "ask", "step": [
+        {"name": "build", "kind": "work", "next": "decisions"},
+        {"name": "decisions", "kind": "decision"}]});
+    let path = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", path, Some(definition), 200)
+        .await;
+    let task = json!({"project": "uwb", "title": "plain", "procedure": "ask"});
+    rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+        .await;
+    let question = json!({"question": "Which?"});
+    let path = "/tasks/uwb-1/decisions";
+    rig.call(WORKER, "raiseDecision", path, Some(question), 200)
+        .await;
+    let built = json!({"outcome": "pass", "report": "quokka", "force": true});
+    rig.report(WORKER, "uwb-1", "build", built, 200).await;
+    let hits = async || -> usize {
+        let found = rig
+            .call(ORCH, "searchTasks", "/search?q=quokka", None, 200)
+            .await;
+        found["hits"].as_array().unwrap().len()
+    };
+    assert_eq!(
+        hits().await,
+        0,
+        "the report is the run's, not yet the task's"
+    );
+    let answer = json!({"answer": "this"});
+    let path = "/tasks/uwb-1/decisions/1";
+    rig.call(PERSON, "answerDecision", path, Some(answer), 200)
+        .await;
+    assert_eq!(rig.show("uwb-1").await["status"], json!("closed"));
+    assert_eq!(hits().await, 1);
 }
