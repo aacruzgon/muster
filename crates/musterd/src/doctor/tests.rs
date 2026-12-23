@@ -1169,8 +1169,8 @@ async fn machine_pressure_warns_on_a_sustained_strain_and_names_the_quiet_machin
     assert_eq!(none.level, CheckLevel::Ok);
     assert_eq!(
         none.detail,
-        "no machine reported its load in the last 1h: muster host report --every 1m runs the \
-         reporter"
+        "no machine reported its load in the last 60 min: muster host report --every 1m runs \
+         the reporter"
     );
 
     // Two calm machines; a third with too few samples; a fourth silent for 20 minutes.

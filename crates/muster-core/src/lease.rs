@@ -36,10 +36,10 @@ impl LeasePolicy {
     pub const DEFAULT_RENEW_EVERY: SignedDuration = SignedDuration::from_mins(5);
     /// The default interval between reaper passes (30 s).
     pub const DEFAULT_REAPER_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
-    /// The default time before expiry when `lease_expiring` is sent when neither
-    /// `[leases] warn_before` nor `[leases] renew_every` is set
-    /// ([`Self::DEFAULT_RENEW_EVERY`], 5 m). When `[leases] warn_before` is absent
-    /// alone, [`Self::warn_before`] returns the configured `renew_every`.
+    /// How long before expiry `lease_expiring` is sent, when neither `[leases] warn_before`
+    /// nor `[leases] renew_every` is set ([`Self::DEFAULT_RENEW_EVERY`], 5 m). When only
+    /// `[leases] warn_before` is absent, [`Self::warn_before`] returns the configured
+    /// `renew_every`.
     pub const DEFAULT_WARN_BEFORE: SignedDuration = Self::DEFAULT_RENEW_EVERY;
 
     /// How much lease is left when the holder is warned: `warn_before` as configured, or
