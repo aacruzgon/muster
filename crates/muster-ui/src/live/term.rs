@@ -391,7 +391,8 @@ fn pass<T>(tx: &SyncSender<T>, mut input: T, held: bool) -> Option<bool> {
 /// otherwise, so what follows it reads as keys (Alt+`]` then `q` quits).
 pub(crate) fn take(pending: &[u8], waited: bool) -> (Vec<Input>, usize) {
     let (mut inputs, mut used) = parse(pending, false);
-    if waited && used < pending.len() {
+    // With anything before it read, the unfinished one is newer than what waited.
+    if waited && used == 0 && !pending.is_empty() {
         // `parse` stops only at an ESC: Escape when alone, else skipped and the rest
         // read again. A sequence left unfinished there waits its own turn.
         if pending.len() - used == 1 {
@@ -431,9 +432,14 @@ fn signals(tx: mpsc::SyncSender<(Instant, Input)>, quit: Quit) {
     });
 }
 
+/// The longest a sequence may be before it is given up: far more than any reply or report
+/// the view asks for, and the most an unfinished one can hold back.
+const MAX_SEQUENCE: usize = 4096;
+
 /// Parses `bytes` into inputs, and returns them with how many bytes they used. An
 /// unfinished sequence at the end is left for the next read, except a lone ESC at the
-/// end when `at_end`, which is the Escape key.
+/// end when `at_end`, which is the Escape key. A sequence that another ESC interrupts, or
+/// longer than [`MAX_SEQUENCE`], never ends: its ESC is dropped and the rest read.
 pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
     let mut out = Vec::new();
     let mut i = 0;
@@ -458,11 +464,17 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
         };
         match kind {
             b'[' => {
-                let Some(end) = bytes[i + 2..]
+                let rest = &bytes[i + 2..];
+                let Some(end) = rest
                     .iter()
+                    .take(MAX_SEQUENCE)
                     .position(|c| (0x40..=0x7e).contains(c))
                 else {
-                    break;
+                    if rest.len() < MAX_SEQUENCE {
+                        break;
+                    }
+                    i += 1;
+                    continue;
                 };
                 let body = &bytes[i + 2..i + 2 + end];
                 if let Some(input) = csi(body, bytes[i + 2 + end]) {
@@ -473,16 +485,23 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
             b'_' | b']' => {
                 // APC or OSC, ended by ST (ESC \) or, for OSC, BEL.
                 let rest = &bytes[i + 2..];
-                let st = rest.windows(2).position(|w| w == b"\x1b\\");
-                let bel = (kind == b']')
-                    .then(|| rest.iter().position(|c| *c == 0x07))
-                    .flatten();
-                let (end, len) = match (st, bel) {
-                    (Some(s), Some(b)) if b < s => (b, 1),
-                    (Some(s), _) => (s, 2),
-                    (None, Some(b)) => (b, 1),
-                    (None, None) => break,
+                let stop = rest
+                    .iter()
+                    .take(MAX_SEQUENCE)
+                    .position(|&c| c == 0x1b || (kind == b']' && c == 0x07));
+                let len = match stop.map(|end| (rest[end], rest.get(end + 1))) {
+                    Some((0x07, _)) => 1,
+                    Some((_, Some(b'\\'))) => 2,
+                    // The rest of the ST, or of the sequence, is still to come.
+                    Some((_, None)) => break,
+                    None if rest.len() < MAX_SEQUENCE => break,
+                    // Another ESC came first, or it is too long to be one.
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
                 };
+                let end = stop.unwrap_or_default();
                 let body = &rest[..end];
                 if kind == b'_' && body.starts_with(b"G") {
                     out.push(graphics(&body[1..]));
@@ -740,6 +759,31 @@ mod tests {
             take(b"\x1b]5\x1b[<0;3", true),
             (vec![Input::Key(']'), Input::Key('5')], 3)
         );
+    }
+
+    #[test]
+    fn a_sequence_that_never_ends_holds_little_back() {
+        use super::{MAX_SEQUENCE, take};
+        // Another ESC ends it unfinished: a run of them is read as it arrives, and only
+        // the last waits.
+        for head in [&b"\x1b]x"[..], b"\x1b_x"] {
+            let mut bytes = head.repeat(1000);
+            bytes.push(b'q');
+            let (inputs, used) = take(&bytes, false);
+            assert_eq!(used, bytes.len() - head.len() - 1, "{head:?}");
+            assert!(inputs.len() >= 999);
+            let (inputs, used) = take(&bytes[used..], true);
+            assert_eq!(inputs.last(), Some(&Input::Key('q')));
+            assert_eq!(used, head.len() + 1);
+        }
+        // One that goes on and on is given up once it is too long to be a reply.
+        for head in [&b"\x1b]"[..], b"\x1b_", b"\x1b["] {
+            let mut bytes = head.to_vec();
+            bytes.resize(3 * MAX_SEQUENCE, b'1');
+            let (inputs, used) = take(&bytes, false);
+            assert_eq!(used, bytes.len(), "{head:?}");
+            assert_ne!(inputs, []);
+        }
     }
 
     #[test]
