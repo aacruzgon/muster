@@ -816,6 +816,81 @@ fn a_void_round_reaches_a_spawned_tasks_own_run() {
     });
 }
 
+/// A held void audit that follows a run of its own: however its claim ends, the task that run
+/// awaits closes with it. A release, an expiry (by one task's lease, and `expire-all`), a block
+/// and a close by its holder or by force each reach `void_rounds` by their own path
+/// (`release_one`, `expire`, `holder_action`'s `Supersede` arm, `block`, `close`).
+#[test]
+fn a_held_void_audit_with_a_run_of_its_own_closes_it_when_the_claim_ends() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let review = json!({"name": "review", "step": [
+            {"name": "second", "kind": "task", "task": {"title": "Second", "body": ""}}]});
+        define(&store, &review).await;
+        for how in [
+            "release",
+            "expire",
+            "expire_all",
+            "block",
+            "close",
+            "force_close",
+        ] {
+            let (task, _, audit) = at_audit(&store, how).await;
+            let held = claim(&store, AUDITOR, &audit).await;
+            let mut own = start("review");
+            own.evidence.clear();
+            let started = store
+                .start_procedure(&at(ORCH), &audit, &own, &response)
+                .await;
+            let inner = run_of(&fresh(started.unwrap())).awaits.clone().unwrap();
+            let _ = store
+                .detach_procedure(&at(ORCH), &task, "by hand", &response)
+                .await
+                .unwrap();
+            let still = store.task(&inner).await.unwrap();
+            assert_eq!(still.status(), Status::Open, "{how}: held, so still open");
+            match how {
+                "release" => {
+                    let ended = store
+                        .release(&at(AUDITOR), &audit, &held.token, None, &response)
+                        .await;
+                    let _ = ended.unwrap();
+                }
+                "expire" => drop(store.expire_leases(later(7200)).await.unwrap()),
+                "expire_all" => drop(store.expire_all(t0()).await.unwrap()),
+                "block" => {
+                    let block = BlockRequest {
+                        task: audit.clone(),
+                        on: BlockedOn::Person,
+                        reason: "stuck".into(),
+                        credential: token(&held),
+                    };
+                    drop(store.block(&at(AUDITOR), block, &response).await.unwrap());
+                }
+                "close" => {
+                    let by_holder = close(&audit, Outcome::Superseded, token(&held));
+                    drop(
+                        store
+                            .close(&at(AUDITOR), by_holder, &response)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                _ => {
+                    let forced = close(&audit, Outcome::Superseded, Credential::Force);
+                    drop(store.close(&at(ORCH), forced, &response).await.unwrap());
+                }
+            }
+            for id in [&audit, &inner] {
+                let ended = store.task(id).await.unwrap();
+                assert_eq!(ended.status(), Status::Closed, "{how}: {id}");
+            }
+        }
+    });
+}
+
 /// A verdict that revives its expired claim gives the audit back to its holder, so if the audit
 /// follows a run of its own, started at a `work` step after the claim ended, that run records
 /// the holder as an author, as any revival there does.
