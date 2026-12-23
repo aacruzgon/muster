@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use muster_core::{PushTarget, Versionstamp};
 use muster_store::telemetry::StoreEvent;
+use muster_store::{RequestHash, StoredResponse, WriteContext};
 use muster_testkit::mem::{MemClock, MemStore};
 
 use super::*;
@@ -60,6 +61,30 @@ fn hour_with(command: &'static str, fast: u64, slow: u64, edge: u64) -> Hour {
         elapsed: Duration::from_secs(3600),
         since_start: false,
     }
+}
+
+#[test]
+fn duration_ms_rejects_negative_and_overflowing_durations() {
+    assert_eq!(duration_ms(SignedDuration::from_millis(-1)), None);
+    assert_eq!(duration_ms(SignedDuration::from_nanos(-1)), None);
+    assert_eq!(duration_ms(SignedDuration::MIN), None);
+    assert_eq!(duration_ms(SignedDuration::MAX), None);
+    assert_eq!(duration_ms(SignedDuration::ZERO), Some(0));
+    assert_eq!(duration_ms(READ_LATENCY_P95), Some(50));
+    assert_eq!(duration_ms(NOTIFIER_LAG_P95_FAIL), Some(60_000));
+}
+
+#[test]
+#[should_panic(expected = "doctor threshold is non-negative and fits in u64 ms")]
+fn latency_rejects_a_negative_threshold() {
+    let hour = hour_with("ready", 100, 0, 50);
+    let _ = latency(
+        &hour,
+        DoctorCheck::ReadLatency,
+        ["ready", "show"],
+        95,
+        SignedDuration::from_millis(-1),
+    );
 }
 
 #[test]
@@ -1142,10 +1167,10 @@ async fn machine_pressure_warns_on_a_sustained_strain_and_names_the_quiet_machin
 
     let none = run(Vec::new());
     assert_eq!(none.level, CheckLevel::Ok);
-    assert!(
-        none.detail.contains("no machine reported"),
-        "{}",
-        none.detail
+    assert_eq!(
+        none.detail,
+        "no machine reported its load in the last 60 min: muster host report --every 1m runs \
+         the reporter"
     );
 
     // Two calm machines; a third with too few samples; a fourth silent for 20 minutes.
@@ -1183,4 +1208,55 @@ async fn machine_pressure_warns_on_a_sustained_strain_and_names_the_quiet_machin
         "{}",
         failed.detail
     );
+}
+
+#[tokio::test]
+async fn machine_pressure_reads_samples_within_one_hour() {
+    let config = Config::parse(
+        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+         machine_tokens = \"/unused\"\ndatabase_url = \"ws://127.0.0.1:1\"\n\
+         database_user = \"musterd\"\n",
+        std::path::Path::new("/nonexistent/musterd.toml"),
+        None,
+    )
+    .unwrap();
+    let now = time();
+    let store = Arc::new(MemStore::new(MemClock::new(now)));
+    let rsp = |_: &MachineSample| StoredResponse {
+        status: 200,
+        content_type: "application/json".into(),
+        body: Vec::new(),
+    };
+    for (n, machine, ago) in [
+        (0, "edge", SignedDuration::from_hours(1)),
+        (
+            1,
+            "stale",
+            SignedDuration::from_hours(1) + SignedDuration::from_secs(1),
+        ),
+    ] {
+        let ctx = WriteContext {
+            agent: format!("{machine}:muster-host").parse().unwrap(),
+            idempotency: format!("sample-{n}").parse().unwrap(),
+            request_hash: RequestHash([1; 32]),
+            now: now - ago,
+        };
+        let _ = store
+            .record_machine_sample(&ctx, reading(1.0), &rsp)
+            .await
+            .unwrap();
+    }
+    let state = AppState::new(store, config).with_clock(Arc::new(move || now));
+    let results = checks(&state, read_unread(&state), Audience::Doctor).await;
+    let pressure = results
+        .iter()
+        .find(|result| result.check == DoctorCheck::MachinePressure)
+        .unwrap();
+    assert_eq!(pressure.level, CheckLevel::Ok, "{}", pressure.detail);
+    assert!(
+        pressure.detail.contains("edge silent for 60 min"),
+        "{}",
+        pressure.detail
+    );
+    assert!(!pressure.detail.contains("stale"), "{}", pressure.detail);
 }
