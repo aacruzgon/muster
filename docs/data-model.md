@@ -311,7 +311,11 @@ Migration `0012_procedures.surql` adds what [Procedures](procedures.md#contract-
 
 No event on `task` writes another task. On 4.0.1 such an event costs about 2 ms on every write of a task, whether or not its `WHEN` holds: with one, 1,000 creates in one transaction took 3.5 seconds instead of 1.0, and at that rate an import of 10,000 tasks would pass its 30-second deadline. So the transaction that voids a run's round writes the spawned task itself ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)).
 
-`task_run` on `(project, procedure.name, procedure.step)` serves the board of live runs. On 4.0.1 with 500,000 tasks in 50 projects (N4), 10,000 of them with a run, it was built in 1.4 seconds, and the planner sought it by project, name and step, by project and name, and by project alone. A read of the live runs of every project has no prefix to seek and scans the whole table: 122 ms in the same run, on the Mac, with only the fields and indexes the read could use.
+`task_run` on `(project, procedure.name, procedure.step)` serves the board of live runs. On 4.0.1 with 500,000 tasks in 50 projects (N4), 10,000 of them with a run, it was built in 1.4 seconds, and the planner sought it by project, name and step, by project and name, and by project alone. A read of the live runs of every project has no prefix to seek there and would scan the whole table.
+
+So `GET /v1/runs` doesn't use it. A closed task's run has always ended, so the board reads the tasks that aren't closed, through the two status indexes, and keeps those with a live run. That is bounded by the live tasks, where `task_run` is bounded by every run there ever was. Measured on the PC on 2026-12-22, on a scratch 4.0.1 with 500,000 tasks in 50 projects, 25,000 of them not closed, 5,000 with a live run and 100,000 with one that ended: 4 ms for one project and 125 ms for all, against 204 ms for a scan of the table.
+
+Migration `0013_task_serves.surql` adds `task_serves` on `serves.task`. A run names only the task it awaits, so once a round is void nothing leads to its task but this index: an auditor's late report, which presents that task's claim token, is matched to its task through it (0.7 ms in the same measurement).
 
 ## Database guards
 

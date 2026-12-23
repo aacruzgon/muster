@@ -29,7 +29,7 @@ use crate::error::{ApiError, ApiResult};
 const NEXT_CANDIDATES: NonZeroU32 = NonZeroU32::new(5).unwrap();
 
 /// The lease a request asked for, or the policy's default.
-fn lease_of<S>(state: &AppState<S>, asked: Option<Lease>) -> ApiResult<Lease> {
+pub(super) fn lease_of<S>(state: &AppState<S>, asked: Option<Lease>) -> ApiResult<Lease> {
     match asked {
         Some(lease) => Ok(lease),
         None => Lease::new(state.config().leases.lease).map_err(|e| {

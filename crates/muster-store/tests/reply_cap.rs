@@ -19,19 +19,20 @@ use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, IdempotencyKey, Lease, Priority, ProjectName, Revision, Status, Task, TaskId,
-    TaskKind, Title, Versionstamp,
+    AgentId, Credential, IdempotencyKey, Lease, Priority, ProjectName, Revision, Status, Task,
+    TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
     ClaimGranted, ClaimRequest, ClaimTarget, ConnectOptions, Connection, Credentials, FeedPaging,
-    Missing, NewTask, Password, ReadyQuery, RequestHash, Store, StoreError, StoredResponse,
-    SurrealStore, TaskFilter, WriteContext, Written,
+    Missing, NewTask, Password, ProcedureStart, ReadyQuery, RequestHash, StepOutcome, StepRequest,
+    Store, StoreError, StoredResponse, SurrealStore, TaskFilter, WriteContext, Written,
 };
 use muster_testkit::procedure::largest_run;
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
+use serde_json::{Value, json};
 
 /// The tests' limit on one reply.
 const CAP: usize = 1 << 20;
@@ -1261,8 +1262,8 @@ fn a_runs_text_never_makes_a_reply_past_the_limit() {
 /// The largest run a valid definition allows is read whole by every read, at a 64th of
 /// production's limit; and a commit that writes it beside the most events one step request
 /// makes, 17, each with the run before and after, is a change set the feed reads at half of
-/// that limit (docs/concurrency.md). The run has no report, which is as large as a request:
-/// step 2 must not copy that into each event. (The re-audit of PR #595: with no limit on the
+/// that limit (docs/concurrency.md). The run has no report, which is as large as a request and
+/// is in one event only ([`a_runs_report_is_in_one_event_of_its_commit`]). (The re-audit of PR #595: with no limit on the
 /// evidence fields one run could hold about 67 MiB, and each read of it reset the connection.)
 #[test]
 fn the_largest_run_and_its_commit_stay_under_the_limit() {
@@ -1302,6 +1303,104 @@ fn the_largest_run_and_its_commit_stay_under_the_limit() {
         let read = half.changes_since(after, all).await.unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].entries.len(), 17);
+    });
+}
+
+/// A `work` step's report is as large as a request, and its pass may take 14 `decision` steps
+/// with it. The report is in one event of that commit, with the one it replaces, so each commit
+/// of such a run is a change set the feed reads at half of production's limit: the first pass, a
+/// second round's, and the end, which closes the task with the report.
+#[test]
+fn a_runs_report_is_in_one_event_of_its_commit() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let id = small_tasks(&store).await.remove(0);
+        let mut steps = vec![json!({"name": "build", "kind": "work", "next": "d0"})];
+        for n in 0..14 {
+            let next = if n == 13 {
+                "ci".to_owned()
+            } else {
+                format!("d{}", n + 1)
+            };
+            steps.push(json!({"name": format!("d{n}"), "kind": "decision", "next": next}));
+        }
+        steps.push(json!({"name": "ci", "kind": "check", "by": "anyone", "on_fail": "build"}));
+        let definition = serde_json::from_value(json!({"name": "pr", "step": steps})).unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.max_reply = 32 << 20;
+        options.transaction_timeout = PATIENT;
+        let half = SurrealStore::open(options).await.unwrap();
+        let uwb = "uwb".parse().unwrap();
+        let _ = half
+            .define_procedure(&at("mac:orch", t0()), &uwb, &definition, &response)
+            .await
+            .unwrap();
+        let start = ProcedureStart {
+            name: "pr".to_owned(),
+            evidence: muster_core::Evidence::new(),
+        };
+        let _ = half
+            .start_procedure(&at("mac:orch", t0()), &id, &start, &response)
+            .await
+            .unwrap();
+        // As large as a request's body takes, with room for the rest of it.
+        let text = |c: &str| c.repeat((4 << 20) - 1024);
+        let send = async |step: &str, outcome: StepOutcome, report: Option<String>| {
+            let forced = report.is_some();
+            let request = StepRequest {
+                task: id.clone(),
+                step: step.to_owned(),
+                outcome,
+                evidence: muster_core::Evidence::new(),
+                report,
+                reason: (outcome == StepOutcome::Fail).then(|| "red".to_owned()),
+                credential: if forced {
+                    Credential::Force
+                } else {
+                    Credential::NoToken
+                },
+                launcher: None,
+                lease: Lease::new(Lease::MIN).unwrap(),
+            };
+            fresh(
+                half.report_step(&at("mac:orch", t0()), request, &response)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let all = NonZeroU32::new(1000).unwrap();
+        let mut since = Versionstamp::ZERO;
+        let mut reports = Vec::new();
+        for (step, outcome, report, events) in [
+            ("build", StepOutcome::Pass, Some(text("r")), 15),
+            ("ci", StepOutcome::Fail, None, 1),
+            ("build", StepOutcome::Pass, Some(text("s")), 15),
+            ("ci", StepOutcome::Pass, None, 3),
+        ] {
+            // Everything before this commit has been read.
+            for set in half.changes_since(since, all).await.unwrap() {
+                since = set.versionstamp.next().unwrap();
+            }
+            let task = send(step, outcome, report).await;
+            let sets = half.changes_since(since, all).await.unwrap();
+            assert_eq!(sets.len(), 1, "{step}");
+            assert_eq!(sets[0].entries.len(), events, "{step}");
+            let holding = |side: fn(&muster_core::HistoryEntry) -> &Option<Value>| {
+                let held = |e: &&muster_core::HistoryEntry| {
+                    side(e).as_ref().is_some_and(|v| v["report"].is_string())
+                };
+                sets[0].entries.iter().filter(held).count()
+            };
+            reports.push((holding(|e| &e.before), holding(|e| &e.after)));
+            let run = task.procedure.unwrap();
+            assert!(run.report.is_some(), "a failure keeps the report");
+        }
+        // The last is the `closed` event's: the task's report, as any close records it.
+        assert_eq!(reports, [(0, 1), (0, 0), (1, 1), (0, 1)]);
+        let closed = half.task(&id).await.unwrap();
+        assert_eq!(closed.state().closure().unwrap().report, Some(text("s")));
     });
 }
 

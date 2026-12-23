@@ -15,6 +15,9 @@
 //!   blocks its dependants as before. A claim of any of them read the task's status, or its
 //!   deferral, in its snapshot, so the bump makes the two conflict and the claim's retry reads
 //!   the new state (P0.5). A task that is both a dependant and a child is bumped once.
+//! - **Runs** (docs/procedures.md). A close ends the task's live run as `abandoned`, with a
+//!   `procedure_ended` event before its own and the round it awaited void. A close and a reopen
+//!   of a task that serves a run also bump the served task's `rev`.
 //! - **Revive in passing.** A holder whose expired claim the reaper hasn't seen taken over can
 //!   still close or block ([`HolderDecision::Revive`]): a `revived` event, whose `after` names
 //!   the claim's agent and epoch and no `lease_until` (its lease isn't known), comes before the
@@ -37,16 +40,18 @@
 use jiff::Timestamp;
 use muster_core::{
     Action, AgentId, Blocked, BlockedOn, Closure, Credential, EventVerb, HolderAction,
-    HolderDecision, InvariantViolation, LeaseLost, Note, NoteKind, Outcome, Status, Task, TaskId,
-    TaskState, assess, decide_holder_action, transition,
+    HolderDecision, InvariantViolation, LeaseLost, Note, NoteKind, Outcome, Run, Status, Task,
+    TaskId, TaskState, assess, decide_holder_action, transition,
 };
 use serde_json::{Value as Json, json};
-use surrealdb::types::{Object, RecordId, SurrealValue, Value};
+use surrealdb::types::{RecordId, SurrealValue, Value};
 
 use crate::commit::{
-    Commit, Loaded, Place, changed, last_claim_value, load, state_json, task_record, wire,
+    Commit, Loaded, Place, changed, last_claim_value, load, settled, state_json, task_record, wire,
+    write_task,
 };
 use crate::read::stored_task;
+use crate::run::{bump_served, run_events, void_rounds, with_author};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     BlockRequest, CloseRequest, Missing, Respond, StoreError, StoreResult, WriteContext, Written,
@@ -126,7 +131,8 @@ pub(crate) async fn close(
 }
 
 /// [`crate::Store::block`]: decided by [`decide_holder_action`]; each direct dependant's and
-/// child's `rev` is bumped.
+/// child's `rev` is bumped. A void spawned task is closed as `superseded` instead, and the
+/// reason is a [`NoteKind::Progress`] note.
 pub(crate) async fn block(
     store: &SurrealStore,
     ctx: &WriteContext,
@@ -143,8 +149,15 @@ pub(crate) async fn block(
                     on: request.on,
                     reason: request.reason.clone(),
                 };
-                let _ = holder_action(&tx, &by, &loaded, &op, &request.credential).await?;
-                read(&tx, &request.task).await
+                let mut place = holder_action(&tx, &by, &loaded, &op, &request.credential).await?;
+                let blocked = read(&tx, &request.task).await?;
+                // A void spawned task was closed instead, which has no place for the reason.
+                if blocked.status() == Status::Closed {
+                    let kind = NoteKind::Progress;
+                    let _ =
+                        write_note(&tx, &by, &mut place, &ctx.agent, kind, &request.reason).await?;
+                }
+                Ok(blocked)
             }
             .await;
             (tx, result)
@@ -200,6 +213,7 @@ pub(crate) async fn reopen(
                 let _ =
                     write_note(&tx, &by, &mut place, &ctx.agent, NoteKind::Progress, why).await?;
                 Bump::DependantsAndChildren.run(&tx, task).await?;
+                bump_served(&tx, &old).await?;
                 read(&tx, task).await
             }
             .await;
@@ -366,6 +380,7 @@ async fn holder_action(
     {
         return Err(StoreError::DuplicateWithoutEdge.into());
     }
+    let mut run = old.procedure.clone();
     let (before, to, last_claim, revived) = match decision {
         HolderDecision::Apply { to, last_claim } => (state_json(old), to, last_claim, None),
         // The holder is named by `before`, which carries the claim being ended.
@@ -376,7 +391,11 @@ async fn holder_action(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
-            crate::claim::recorded_author(loaded, &last.agent, by.now)?;
+            if let Some(recorded) =
+                with_author(loaded, &last.agent, by.now).map_err(StoreError::from)?
+            {
+                run = Some(recorded);
+            }
             let revived = json!({
                 "status": Status::InProgress,
                 "claim": {"agent": last.agent, "epoch": last.epoch},
@@ -385,18 +404,29 @@ async fn holder_action(
         }
         // Only a release ends a claim the reaper already ended without acting.
         HolderDecision::Supersede { last_claim } => {
-            return supersede(tx, by, old, last_claim).await;
+            let (place, awaited) = supersede(tx, by, old, last_claim).await?;
+            void_rounds(tx, by, awaited, None).await?;
+            return Ok(place);
         }
         HolderDecision::ReleaseExpired { .. } => {
             return Err(LifecycleFailure::Decision.into());
         }
     };
+    // Any close but the run's own ends it: `done` was refused above while it is live.
+    let abandoned = match op {
+        HolderOp::Close { .. } => run.as_deref().and_then(Run::abandon),
+        HolderOp::Block { .. } => None,
+    };
+    if let Some(abandoned) = &abandoned {
+        run = Some(Box::new(abandoned.run.clone()));
+    }
     let state = op.state(to, by.now)?;
     let new = changed(old, |p| {
         p.state = state;
         p.last_claim = last_claim;
+        p.procedure = run;
     })?;
-    settle(tx, &new).await?;
+    settle(tx, old, &new).await?;
     let mut place = Place::of(&new);
     if let Some(revived) = revived {
         by.event(
@@ -408,6 +438,9 @@ async fn holder_action(
         )
         .await?;
     }
+    if let Some(abandoned) = &abandoned {
+        run_events(tx, by, &mut place, old.procedure.as_deref(), abandoned).await?;
+    }
     by.event(
         tx,
         &mut place,
@@ -417,25 +450,38 @@ async fn holder_action(
     )
     .await?;
     op.bump().run(tx, &old.id).await?;
+    if matches!(op, HolderOp::Close { .. }) {
+        bump_served(tx, old).await?;
+    }
+    void_rounds(tx, by, abandoned.and_then(|run| run.void), None).await?;
     Ok(place)
 }
 
-/// Closes a spawned task when its void round's claim ends.
+/// Closes a spawned task whose round is void, when its claim ends or nobody holds it. If it
+/// follows a run of its own, that is abandoned as by any close, and the task it awaited is
+/// returned: its round is void now, and the caller writes it ([`void_rounds`]).
 pub(crate) async fn supersede(
     tx: &Tx,
     by: &Commit,
     old: &Task,
     last: Option<muster_core::LastClaim>,
-) -> Result<Place, Fail> {
+) -> Result<(Place, Option<TaskId>), Fail> {
+    let abandoned = old.procedure.as_deref().and_then(Run::abandon);
     let new = changed(old, |p| {
+        if let Some(abandoned) = &abandoned {
+            p.procedure = Some(Box::new(abandoned.run.clone()));
+        }
         p.state = TaskState::Closed(Closure {
             outcome: Outcome::Superseded,
             report: None,
         });
         p.last_claim = last;
     })?;
-    settle(tx, &new).await?;
+    settle(tx, old, &new).await?;
     let mut place = Place::of(&new);
+    if let Some(abandoned) = &abandoned {
+        run_events(tx, by, &mut place, old.procedure.as_deref(), abandoned).await?;
+    }
     by.event(
         tx,
         &mut place,
@@ -444,8 +490,13 @@ pub(crate) async fn supersede(
         Some(state_json(&new)),
     )
     .await?;
-    Bump::Dependants.run(tx, &old.id).await?;
-    Ok(place)
+    bump_dependants(tx, &old.id).await?;
+    Ok((place, abandoned.and_then(|run| run.void)))
+}
+
+/// Bumps the `rev` of each direct dependant of a task that closes.
+pub(crate) async fn bump_dependants(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
+    Bump::Dependants.run(tx, id).await
 }
 
 /// Moves `old` back to `open` by `action` (an unblock or a reopen, which [`transition`]
@@ -463,7 +514,7 @@ async fn reopen_as(
         return Err(LifecycleFailure::Decision.into());
     }
     let new = changed(old, |p| p.state = TaskState::Open)?;
-    settle(tx, &new).await?;
+    settle(tx, old, &new).await?;
     let mut place = Place::of(&new);
     by.event(
         tx,
@@ -548,31 +599,17 @@ fn not_found(id: &TaskId) -> Fail {
 // Writing the task
 // ---------------------------------------------------------------------------------------------
 
-/// Writes `new`'s status and what it carries, its `last_claim` and its `rev`. `new` holds no
-/// claim; `updated_at` is the schema's `VALUE time::now()`.
-async fn settle(tx: &Tx, new: &Task) -> Result<(), Fail> {
+/// Writes `new`'s status and what it carries, its `last_claim` and its `rev`, and its run if
+/// that differs from `old`'s. `new` holds no claim; `updated_at` is the schema's
+/// `VALUE time::now()`.
+async fn settle(tx: &Tx, old: &Task, new: &Task) -> Result<(), Fail> {
     if new.claim().is_some() {
         return Err(StoreError::Invariant(InvariantViolation::StatusAndClaim).into());
     }
-    let blocked = match new.state().blocked() {
-        Some(b) => {
-            let mut o = Object::new();
-            o.insert("reason", b.reason.clone());
-            o.insert("on", wire(&b.on)?);
-            o.insert("since", to_datetime(b.since)?);
-            Value::Object(o)
-        }
-        None => Value::None,
-    };
-    let (outcome, report) = match new.state().closure() {
-        Some(c) => (
-            wire(&c.outcome)?.into_value(),
-            c.report
-                .clone()
-                .map_or(Value::None, SurrealValue::into_value),
-        ),
-        None => (Value::None, Value::None),
-    };
+    if new.procedure != old.procedure {
+        return write_task(tx, new).await;
+    }
+    let (blocked, outcome, report) = settled(new)?;
     tx.run(
         Stmt::new(SETTLE)
             .bind(TASK, task_record(&new.id))

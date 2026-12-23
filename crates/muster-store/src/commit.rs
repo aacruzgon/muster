@@ -15,8 +15,8 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, EventVerb, LastClaim, NoteKind, ReadinessFacts, SpawnExclusion, Status, SystemActor,
-    Task, TaskId, TaskParts,
+    AgentId, Decision, EventVerb, LastClaim, NoteKind, ReadinessFacts, Revision, SpawnExclusion,
+    Status, SystemActor, Task, TaskId, TaskParts,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
@@ -37,6 +37,16 @@ const AT: Param = Param::new("at");
 const AUTHOR: Param = Param::new("author");
 const KIND: Param = Param::new("kind");
 const BODY: Param = Param::new("body");
+const STATUS: Param = Param::new("status");
+const CLAIM: Param = Param::new("claim");
+const BLOCKED: Param = Param::new("blocked");
+const OUTCOME: Param = Param::new("outcome");
+const REPORT: Param = Param::new("report");
+const LAST_CLAIM: Param = Param::new("last_claim");
+const CLAIM_EPOCH: Param = Param::new("claim_epoch");
+const RUN: Param = Param::new("run");
+const DECISIONS: Param = Param::new("decisions");
+const REV: Param = Param::new("rev");
 
 /// A task with the facts readiness needs beside it: the statuses of the tasks that block it
 /// (`<-blocks<-task`) and its parent's deferral (`<-parent_of<-task`, at most one), read in
@@ -213,6 +223,114 @@ pub(crate) fn changed(old: &Task, change: impl FnOnce(&mut TaskParts)) -> Result
     Ok(Task::new(parts)?)
 }
 
+/// `old` changed by `change` in the commit that has already bumped its revision.
+pub(crate) fn same_commit(old: &Task, change: impl FnOnce(&mut TaskParts)) -> Result<Task, Fail> {
+    let mut parts = old.clone().into_parts();
+    change(&mut parts);
+    Ok(Task::new(parts)?)
+}
+
+/// What a task's life changes of it, in one statement: its status and what that carries, its
+/// claims, its run and its decisions. `updated_at` is the schema's `VALUE time::now()`.
+const WRITE: &str = "UPDATE ONLY $task SET status = $status, claim = $claim, blocked = $blocked, \
+    outcome = $outcome, report = $report, last_claim = $last_claim, claim_epoch = $claim_epoch, \
+    procedure = $run, decisions = $decisions, rev = $rev RETURN NONE";
+
+/// Writes all of [`WRITE`] over a task whose run or decisions changed. It is one statement, so
+/// the run's report is written once however much else the commit changes.
+pub(crate) async fn write_task(tx: &Tx, new: &Task) -> Result<(), Fail> {
+    let claim = match new.claim() {
+        Some(c) => {
+            let mut o = Object::new();
+            o.insert("agent", c.agent.to_string());
+            o.insert("token", c.token.expose().to_owned());
+            o.insert("epoch", c.epoch.get());
+            o.insert("claimed_at", to_datetime(c.claimed_at)?);
+            o.insert("lease_until", to_datetime(c.lease_until)?);
+            Value::Object(o)
+        }
+        None => Value::None,
+    };
+    let (blocked, outcome, report) = settled(new)?;
+    let run = match &new.procedure {
+        Some(run) => wire(run)?.into_value(),
+        None => Value::None,
+    };
+    tx.wrote_feed();
+    tx.run(
+        Stmt::new(WRITE)
+            .bind(TASK, task_record(&new.id))
+            .bind(STATUS, wire(&new.status())?)
+            .bind(CLAIM, claim)
+            .bind(BLOCKED, blocked)
+            .bind(OUTCOME, outcome)
+            .bind(REPORT, report)
+            .bind(LAST_CLAIM, last_claim_value(new.last_claim())?)
+            .bind(CLAIM_EPOCH, new.claim_epoch().get())
+            .bind(RUN, run)
+            .bind(DECISIONS, decisions_value(&new.decisions)?)
+            .bind(REV, new.rev.get()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// A task's `blocked`, `outcome` and `report` as the schema holds them, `NONE` where its status
+/// carries none.
+pub(crate) fn settled(task: &Task) -> Result<(Value, Value, Value), Fail> {
+    let blocked = match task.state().blocked() {
+        Some(b) => {
+            let mut o = Object::new();
+            o.insert("reason", b.reason.clone());
+            o.insert("on", wire(&b.on)?);
+            o.insert("since", to_datetime(b.since)?);
+            Value::Object(o)
+        }
+        None => Value::None,
+    };
+    let (outcome, report) = match task.state().closure() {
+        Some(c) => (
+            wire(&c.outcome)?.into_value(),
+            c.report
+                .clone()
+                .map_or(Value::None, SurrealValue::into_value),
+        ),
+        None => (Value::None, Value::None),
+    };
+    Ok((blocked, outcome, report))
+}
+
+/// `decisions` as the schema's array, whose instants are datetimes, or `NONE` when there are
+/// none.
+fn decisions_value(decisions: &[Decision]) -> Result<Value, Fail> {
+    if decisions.is_empty() {
+        return Ok(Value::None);
+    }
+    let rows = decisions
+        .iter()
+        .map(|d| {
+            let mut o = Object::new();
+            o.insert("n", i64::from(d.n));
+            o.insert("question", d.question.clone());
+            o.insert("options", d.options.clone());
+            o.insert("to", String::from(d.to.clone()));
+            o.insert("by", d.by.to_string());
+            o.insert("at", to_datetime(d.at)?);
+            if let Some(answer) = &d.answer {
+                o.insert("answer", answer.clone());
+            }
+            if let Some(by) = &d.answered_by {
+                o.insert("answered_by", by.to_string());
+            }
+            if let Some(at) = d.answered_at {
+                o.insert("answered_at", to_datetime(at)?);
+            }
+            Ok(Value::Object(o))
+        })
+        .collect::<Result<Vec<Value>, Fail>>()?;
+    Ok(rows.into_value())
+}
+
 /// `last_claim` as the schema's object, or `NONE` when there is none, so the field is absent.
 pub(crate) fn last_claim_value(last: Option<&LastClaim>) -> Result<Value, Fail> {
     let Some(last) = last else {
@@ -336,6 +454,15 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// The first place in the commit that created `id`.
+    pub(crate) fn created(id: &TaskId) -> Self {
+        Self {
+            task: id.clone(),
+            rev: Revision::FIRST.get(),
+            seq: 0,
+        }
+    }
+
     /// The first place in the commit that wrote `task`.
     pub(crate) fn of(task: &Task) -> Self {
         Self {

@@ -12,6 +12,10 @@
 //!   reads the winner's commit (docs/concurrency.md). A claim reads the task's blockers and its
 //!   parent in its own transaction, so a `link a blocks b`, `reopen a` or `block a`, which bump
 //!   `b`'s `rev`, conflicts with a claim of `b`, and the claim's retry sees the new blocker.
+//! - **Runs** (docs/procedures.md). Whoever comes to hold a task at its run's `work` step, by a
+//!   claim or by reviving one, is written into the run's authors with the claim
+//!   ([`with_author`]). A claim of a task that serves a run bumps the served task's `rev`, so
+//!   it conflicts with a report that makes the claimer an author or voids the round.
 //! - **The token.** A new claim's token is 32 bytes from the operating system's CSPRNG
 //!   (`getrandom`), written as 64 lowercase hex digits: `musterd` generates it, as
 //!   [`ClaimToken`] says, not SurrealDB, whose `rand::*` functions turn predictable when its
@@ -43,13 +47,14 @@ use surrealdb::types::RecordId;
 
 use crate::commit::{
     Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, load_decoded,
-    state_json, task_record,
+    state_json, task_record, write_task,
 };
 use crate::read::BadTask;
+use crate::run::{bump_served, void_rounds, with_author};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
-    ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, NotImplemented,
-    PendingTask, ReadyQuery, Renewed, Respond, StoreError, StoreResult, WriteContext, Written,
+    ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, ReadyQuery, Renewed,
+    Respond, StoreError, StoreResult, WriteContext, Written,
 };
 
 const TASK: Param = Param::new("task");
@@ -367,37 +372,6 @@ pub(crate) async fn expire_all(
 // The decisions, applied
 // ---------------------------------------------------------------------------------------------
 
-/// Whether `holder` would hold a task whose live run is at a `work` step and doesn't record it
-/// as an author.
-fn unrecorded_author(loaded: &Loaded, holder: &muster_core::AgentId, now: Timestamp) -> bool {
-    loaded.facts(now).run_step == Some(muster_core::StepKind::Work)
-        && !loaded
-            .task
-            .procedure
-            .as_deref()
-            .is_some_and(|run| run.authors.contains(holder))
-}
-
-/// Refuses to make `holder` the holder of a task whose live run is at a `work` step, unless the
-/// run already records it as an author: by a claim, and by a renewal, a close or a block that
-/// revives its expired claim. muster-288 replaces this refusal with
-/// [`muster_core::Run::add_author`], the run written in the same commit: an agent that held the
-/// `work` step and isn't recorded could audit its own work.
-pub(crate) fn recorded_author(
-    loaded: &Loaded,
-    holder: &muster_core::AgentId,
-    now: Timestamp,
-) -> Result<(), Fail> {
-    if unrecorded_author(loaded, holder, now) {
-        return Err(StoreError::Unavailable(Box::new(NotImplemented {
-            task: PendingTask::Procedures,
-            operation: "recording the holder of a work step as an author",
-        }))
-        .into());
-    }
-    Ok(())
-}
-
 /// Claims `loaded` for `claimant`, deciding with [`decide_claim`].
 async fn claim_one(
     tx: &Tx,
@@ -442,7 +416,7 @@ async fn claim_one(
             })
         }
         ClaimDecision::Take { mode, last_claim } => {
-            recorded_author(&loaded, claimant, by.now)?;
+            let run = with_author(&loaded, claimant, by.now).map_err(StoreError::from)?;
             let epoch = old
                 .claim_epoch()
                 .next()
@@ -460,8 +434,10 @@ async fn claim_one(
                 p.state = TaskState::InProgress(claim);
                 p.last_claim = last_claim;
                 p.claim_epoch = epoch;
+                p.procedure = run.or(p.procedure.take());
             })?;
             put(tx, old, &new).await?;
+            bump_served(tx, old).await?;
             let mut place = Place::of(&new);
             if mode == ClaimMode::TakeOverExpired {
                 // The old claim ended first, by the claimer's request: its `before` is the
@@ -527,7 +503,7 @@ async fn renew_one(
             let Some(last) = old.last_claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
-            recorded_author(&loaded, &last.agent, by.now)?;
+            let run = with_author(&loaded, &last.agent, by.now).map_err(StoreError::from)?;
             let claim = Claim {
                 agent: last.agent.clone(),
                 token: last.token.clone(),
@@ -538,6 +514,7 @@ async fn renew_one(
             let new = changed(old, |p| {
                 p.state = TaskState::InProgress(claim);
                 p.last_claim = last_claim;
+                p.procedure = run.or(p.procedure.take());
             })?;
             put(tx, old, &new).await?;
             let mut place = Place::of(&new);
@@ -593,7 +570,9 @@ async fn release_one(
             (revived.clone(), released(to)?, last_claim, Some(revived))
         }
         HolderDecision::Supersede { last_claim } => {
-            return crate::lifecycle::supersede(tx, by, old, last_claim).await;
+            let (place, awaited) = crate::lifecycle::supersede(tx, by, old, last_claim).await?;
+            void_rounds(tx, by, awaited, None).await?;
+            return Ok(place);
         }
         HolderDecision::ReleaseExpired { last_claim } => {
             (state_json(old), old.state().clone(), Some(last_claim), None)
@@ -646,7 +625,9 @@ async fn expire(
     let (to, holder, last_claim) = match decision {
         ExpiryDecision::Keep => return Ok(None),
         ExpiryDecision::Supersede { holder, last_claim } => {
-            crate::lifecycle::supersede(tx, by, old, Some(last_claim)).await?;
+            let last_claim = Some(last_claim);
+            let (_, awaited) = crate::lifecycle::supersede(tx, by, old, last_claim).await?;
+            void_rounds(tx, by, awaited, None).await?;
             return Ok(Some(ExpiredLease {
                 task: old.id.clone(),
                 holder,
@@ -687,9 +668,8 @@ async fn expire(
 /// `ready`'s order inside the write's transaction. An unknown project is [`Missing::Project`],
 /// and nothing ready is [`Missing::ReadyTask`]. A candidate whose record doesn't decode or
 /// breaks an invariant is logged and passed over, as `ready` passes it over, so one bad record
-/// can't stop every claim. One the claimer may not take is passed over too: an excluded
-/// author's, and one [`recorded_author`] would refuse. (Once muster-288 records the claimer,
-/// what is left of the second is a run that already has 64 other authors.)
+/// can't stop every claim. One the claimer may not take is passed over too: a spawned task that
+/// excludes it as an author, and a task at a `work` step whose run has 64 other authors.
 async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<Loaded, Fail> {
     let labels: Vec<String> = query.labels.iter().cloned().collect();
     if let Some(project) = &query.project {
@@ -726,7 +706,7 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<
                     decide_claim(&ctx.agent, &facts, loaded.task.last_claim()),
                     ClaimDecision::Refuse(_)
                 )
-                && !unrecorded_author(&loaded, &ctx.agent, ctx.now)
+                && with_author(&loaded, &ctx.agent, ctx.now).is_ok()
             {
                 // The same snapshot, read whole: what the claim writes and hands out. A record
                 // that breaks an invariant only in a field the candidates leave out (a report
@@ -785,8 +765,11 @@ fn key_of(row: &Json) -> Result<TaskId, Fail> {
 // ---------------------------------------------------------------------------------------------
 
 /// Writes the claim fields of `new` over `old`: the status and claim, `last_claim`,
-/// `claim_epoch` and the bumped `rev`. `updated_at` is the schema's `VALUE time::now()`.
+/// `claim_epoch` and the bumped `rev`, and its run if the claim changed that. `updated_at` is the schema's `VALUE time::now()`.
 async fn put(tx: &Tx, old: &Task, new: &Task) -> Result<(), Fail> {
+    if new.procedure != old.procedure {
+        return write_task(tx, new).await;
+    }
     let stmt = match (new.claim(), old.claim(), new.status()) {
         (Some(c), _, _) => Stmt::new(HOLD)
             .bind(AGENT, c.agent.to_string())

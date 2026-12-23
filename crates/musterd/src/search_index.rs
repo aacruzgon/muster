@@ -259,9 +259,10 @@ impl Indexer {
     }
 
     /// Reads the feed every `poll` instead of [`POLL`]: a test that must see what the routes'
-    /// writes alone do sets it long.
-    #[cfg(test)]
-    pub(crate) fn set_poll(&self, poll: Duration) {
+    /// writes alone do sets it long. Public for the integration tests, in a build with the
+    /// `test-env` feature, which a release never has.
+    #[cfg(any(test, feature = "test-env"))]
+    pub fn set_poll(&self, poll: Duration) {
         *self.poll.lock().unwrap_or_else(PoisonError::into_inner) = poll;
     }
 

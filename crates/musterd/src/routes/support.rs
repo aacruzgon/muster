@@ -352,6 +352,61 @@ impl<S: Send + Sync> FromRequestParts<S> for LinkPath {
     }
 }
 
+/// `{id}` and `{step}`: a task's run and one of its steps, by name.
+#[derive(Debug, Clone)]
+pub(super) struct StepPath(pub(super) TaskId, pub(super) String);
+
+impl<S: Send + Sync> FromRequestParts<S> for StepPath {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let raw = raw_params(parts, state).await?;
+        Ok(Self(path_param(&raw, "id")?, path_param(&raw, "step")?))
+    }
+}
+
+/// `{key}` and `{name}`: a project's procedure.
+#[derive(Debug, Clone)]
+pub(super) struct ProcedurePath(pub(super) muster_core::ProjectKey, pub(super) String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ProcedurePath {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let raw = raw_params(parts, state).await?;
+        Ok(Self(path_param(&raw, "key")?, path_param(&raw, "name")?))
+    }
+}
+
+/// `{id}` and `{n}`: a task's decision, by its number.
+#[derive(Debug, Clone)]
+pub(super) struct DecisionPath(pub(super) TaskId, pub(super) core::num::NonZeroU32);
+
+impl<S: Send + Sync> FromRequestParts<S> for DecisionPath {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let raw = raw_params(parts, state).await?;
+        let n: String = path_param(&raw, "n")?;
+        let n = n
+            .parse()
+            .map_err(|_| bad_input("n isn't a whole number from 1"))?;
+        Ok(Self(path_param(&raw, "id")?, n))
+    }
+}
+
+/// The launcher the caller names, if it names one.
+#[derive(Debug, Clone)]
+pub(super) struct Launcher(pub(super) Option<String>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Launcher {
+    type Rejection = ApiError;
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, ApiError>> + Send {
+        let caller = parts.extensions.get::<Caller>();
+        std::future::ready(Ok(Self(caller.and_then(|c| c.launcher.clone()))))
+    }
+}
+
 // ---- Writes -------------------------------------------------------------------------
 
 /// The body of a write that takes none: nothing, or `{}`. A field is refused, as

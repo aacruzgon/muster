@@ -155,7 +155,7 @@ impl Run {
     ///
     /// **Whoever comes to hold the run's task at a `work` step must be recorded, in the
     /// transaction that gives it the claim.** [`crate::decide_step`] does it for the holder a
-    /// run finds when it enters the step and for the one that passes it, and can't see a claim
+    /// run finds when it enters the step and for the one that passes or fails it, and can't see a claim
     /// made in between, nor an expired one revived there: by a renewal, or by a close or a
     /// block, which revive the claim and end it in one commit. The store must call this for
     /// each and write the run with the claim (`Store::claim`, `Store::renew`, `Store::close`

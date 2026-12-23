@@ -55,19 +55,23 @@ const METHOD_KEYS: [&str; 9] = [
 /// `musterd` (Phase 2/3/4). Their live `200` tests are marked `#[ignore = "not built yet (roadmap …)"]`
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
+/// The procedure operations are built, and `MemStore`, which this suite runs over, keeps no
+/// runs: here a body with nothing in it is refused, and a read answers 503. Their `200`s are
+/// validated over SurrealDB, by `tests/procedures.rs`.
+///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
 const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 11] = [
     ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
-    ("defineProcedure", 503, "procedure transactions, muster-288"),
-    ("getProcedure", 503, "procedure transactions, muster-288"),
-    ("listProcedures", 503, "procedure transactions, muster-288"),
-    ("reportStep", 503, "procedure transactions, muster-288"),
-    ("checkGate", 503, "procedure transactions, muster-288"),
-    ("raiseDecision", 503, "procedure transactions, muster-288"),
-    ("answerDecision", 503, "procedure transactions, muster-288"),
-    ("listRuns", 503, "procedure transactions, muster-288"),
-    ("startProcedure", 503, "procedure transactions, muster-288"),
-    ("detachProcedure", 503, "procedure transactions, muster-288"),
+    ("defineProcedure", 422, "not in MemStore"),
+    ("getProcedure", 503, "not in MemStore"),
+    ("listProcedures", 503, "not in MemStore"),
+    ("reportStep", 422, "not in MemStore"),
+    ("checkGate", 503, "not in MemStore"),
+    ("raiseDecision", 422, "not in MemStore"),
+    ("answerDecision", 422, "not in MemStore"),
+    ("listRuns", 503, "not in MemStore"),
+    ("startProcedure", 422, "not in MemStore"),
+    ("detachProcedure", 422, "not in MemStore"),
 ];
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in

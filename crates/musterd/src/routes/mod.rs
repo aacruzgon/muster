@@ -53,6 +53,7 @@ mod links;
 mod machines;
 mod meta;
 mod notices;
+mod procedures;
 mod projects;
 mod support;
 mod tasks;
@@ -124,11 +125,16 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "importTasks" => bind(op.method, import::import::<S>),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),
-        "defineProcedure" | "startProcedure" | "detachProcedure" | "reportStep"
-        | "raiseDecision" | "answerDecision" => bind(op.method, later::procedure_post),
-        "listProcedures" | "getProcedure" | "checkGate" | "listRuns" => {
-            bind(op.method, later::procedure_get)
-        }
+        "defineProcedure" => bind(op.method, procedures::define::<S>),
+        "listProcedures" => bind(op.method, procedures::list::<S>),
+        "getProcedure" => bind(op.method, procedures::show::<S>),
+        "startProcedure" => bind(op.method, procedures::start::<S>),
+        "detachProcedure" => bind(op.method, procedures::detach::<S>),
+        "reportStep" => bind(op.method, procedures::report::<S>),
+        "checkGate" => bind(op.method, procedures::gate::<S>),
+        "listRuns" => bind(op.method, procedures::runs::<S>),
+        "raiseDecision" => bind(op.method, procedures::raise::<S>),
+        "answerDecision" => bind(op.method, procedures::answer::<S>),
         _ => bind(op.method, unrouted),
     }
 }
