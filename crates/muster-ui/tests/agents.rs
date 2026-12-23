@@ -380,6 +380,11 @@ fn an_agents_list_not_read_states_nothing_as_fact() {
                 assert!(!text.contains(wrong), "{at}: {wrong:?} in\n{text}");
             }
             assert!(text.contains(&format!("idle {idle}")), "{at}\n{text}");
+            // The wide form's grid and footer: no legend or count of the idle.
+            if cols >= 100 {
+                assert!(text.contains(&format!("□ idle {idle}")), "{at}\n{text}");
+                assert!(!text.contains("· workers"), "{at}\n{text}");
+            }
             if group != Group::Machine {
                 assert!(text.contains("1st not known"), "{at}\n{text}");
                 assert!(text.contains("UWB"), "{at}\n{text}");
@@ -681,6 +686,54 @@ fn an_idle_worker_run_by_hand_says_the_idle_count_leaves_it_out() {
     for cols in [171, 54] {
         let (text, _) = page(&s, cols, 90, &mut open);
         assert!(!text.contains(SAID), "{cols}\n{text}");
+    }
+}
+
+#[test]
+fn the_footer_counts_on_a_machine_no_untied_agent_that_is_quiet_or_unlaunched() {
+    let s = world(|v| {
+        // A launched worker under no project, quiet; beside it one nobody launched.
+        task(v, "app-38")["last_claim"]["agent"] = json!("mac:app-login");
+        agent(v, "mac:app-onboard")["last_seen"] = ago(30);
+        agent(v, "mac:scratch-1")["last_seen"] = ago(0);
+    });
+    assert_eq!(untied(&team(&s)), ["mac:app-onboard", "mac:scratch-1"]);
+    let (text, _) = page(&s, 171, 70, &mut Options::default());
+    assert!(text.contains("on build-box 5, on mac 4"), "{text}");
+}
+
+#[test]
+fn the_left_column_scrolls_back_to_the_row_the_keys_select() {
+    let s = fixture("agents");
+    let mut options = Options::default();
+    for (row, shown) in [(1, "build-box:orchestrator"), (0, "ORCHESTRATORS")] {
+        options.left_from = u16::MAX;
+        options.selected = Some(row);
+        options.follow = true;
+        // Short enough that the column's end shows neither.
+        let (text, _) = page(&s, 171, 24, &mut options);
+        let left = left_of(&text);
+        assert!(left.contains('›') && left.contains(shown), "{row}\n{left}");
+    }
+    // The first row brings back the head above it.
+    assert_eq!(options.left_from, 0);
+}
+
+#[test]
+fn an_agent_with_two_rows_keeps_the_nearer_one_selected() {
+    let s = world(|v| claim(v, "ops-60", "mac:pr212-audit"));
+    let mut options = Options::default();
+    let (_, drawn) = page(&s, 171, 70, &mut options);
+    let at: Vec<usize> = (0..drawn.rows.len())
+        .filter(|&i| drawn.rows[i].name() == "pr212-audit")
+        .collect();
+    assert_eq!(at.len(), 2);
+    for &row in &at {
+        options.selected = Some(row);
+        options.agent = Some(drawn.rows[row].clone());
+        options.follow = false;
+        page(&s, 171, 70, &mut options);
+        assert_eq!(options.selected, Some(row));
     }
 }
 

@@ -2245,6 +2245,25 @@ mod tests {
     }
 
     #[test]
+    fn g_takes_the_agents_left_column_back_to_its_top() {
+        let mut view = agents_tab(100, 35);
+        assert_eq!(wheel(&mut view, true, 1, 10), Step::Redraw);
+        assert!(view.team.options.left_from > 0);
+        assert_eq!(view.key('g'), Step::Redraw);
+        assert_eq!(view.team.options.left_from, 0);
+    }
+
+    #[test]
+    fn k_with_no_row_selected_scrolls_the_left_column_before_the_right_one() {
+        let mut view = agents_tab(100, 35);
+        view.team.options.left_from = 2;
+        view.team.options.from = 2;
+        assert_eq!(view.key('k'), Step::Redraw);
+        let [(left, _), (right, _)] = scrolls(&view);
+        assert_eq!((left, right), (1, 2));
+    }
+
+    #[test]
     fn j_past_the_last_agent_reaches_the_end_of_both_columns() {
         for (cols, rows) in [(100, 35), (130, 50), (171, 40)] {
             let mut view = agents_tab(cols, rows);
