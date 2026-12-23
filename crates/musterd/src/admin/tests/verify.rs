@@ -827,10 +827,10 @@ async fn a_definition_whose_steps_the_store_cant_read_is_a_finding() {
         "'build'".to_owned(),
     ];
     let time = "d'2026-11-25T10:00:00Z'";
-    let mut rows = format!(
+    let mut rows = vec![format!(
         "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, \
          repos: [], created_at: {time} }};"
-    );
+    )];
     for (number, steps) in (1..).zip(&steps) {
         let run = |end: &str| {
             format!(
@@ -839,15 +839,15 @@ async fn a_definition_whose_steps_the_store_cant_read_is_a_finding() {
                  authors: ['mac:a'], breaches: 0{end} }}"
             )
         };
-        rows += &format!(
+        rows.push(format!(
             "CREATE procedure:['uwb', 'pr', {number}] SET project = project:uwb, name = 'pr', \
              version = {number}, defined_by = 'mac:a', defined_at = {time}, \
              definition = {{ step: {steps} }}; {}{}",
             task_row(number, &[("procedure", &run(""))]),
             task_row(100 + number, &[("procedure", &run(", ended: 'done'"))]),
-        );
+        ));
     }
-    server.sql(&rows).await.unwrap();
+    server.sql(&rows.concat()).await.unwrap();
     let line = run_finding(&rig, &server).await;
     let ids = (3..8).map(|n| format!("task:['uwb', {n}]"));
     let ids = ids.collect::<Vec<_>>().join(", ");

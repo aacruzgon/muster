@@ -32,7 +32,6 @@ use muster_testkit::procedure::largest_run;
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
-use serde_json::json;
 
 /// The tests' limit on one reply.
 const CAP: usize = 1 << 20;
