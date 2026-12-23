@@ -936,7 +936,12 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            [SchemaVersion(10), SchemaVersion(11), SchemaVersion(12)]
+            [
+                SchemaVersion(10),
+                SchemaVersion(11),
+                SchemaVersion(12),
+                SchemaVersion(13)
+            ]
         );
         assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.
