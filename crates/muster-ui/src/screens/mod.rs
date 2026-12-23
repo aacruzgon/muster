@@ -15,11 +15,15 @@ mod narrow;
 mod overview;
 mod sheet;
 pub mod task;
+mod team;
 
+use jiff::Timestamp;
 use muster_api::CheckLevel;
+use muster_core::AgentId;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
 
+use crate::attention;
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::model::{Freshness, Model, SEEN_WITHIN, Yours};
 use crate::theme::Ink;
@@ -106,8 +110,26 @@ impl Screen {
 /// graphics).
 pub const NARROW_BELOW: u16 = 100;
 
+/// The narrowest pane a screen is laid out on. A split or a drag can make one narrower
+/// still, where the layouts have no room to work in.
+pub const LEAST_COLS: u16 = 12;
+
+/// On a pane narrower than [`LEAST_COLS`], says so in place of the screen. Every screen
+/// asks this before it lays anything out.
+fn too_narrow(c: &mut Canvas) -> bool {
+    let narrow = c.width() < LEAST_COLS;
+    if narrow {
+        c.text(0, 0, "too narrow", Pen::new(Ink::Fg2));
+        c.text(0, 1, "q quits", Pen::new(Ink::Fg3));
+    }
+    narrow
+}
+
 /// Draws `screen` of `model` on `canvas`.
 pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
+    if too_narrow(canvas) {
+        return;
+    }
     match screen {
         Screen::Overview if canvas.width() < NARROW_BELOW => narrow::draw(model, canvas),
         Screen::Overview => overview::draw(model, canvas),
@@ -239,9 +261,70 @@ fn liveness(model: &Model<'_>) -> (&'static str, String, Ink) {
     }
 }
 
-/// The attention chip: how many things need the human, or that nothing does.
+/// A silent orchestrator, when one of the UI's own interrupt rules holds (07;
+/// docs/ui/DESIGN.md, section 12): what the chip and the head call it, and a line each.
+struct Silent {
+    words: String,
+    lines: Vec<String>,
+}
+
+impl Silent {
+    const GLOBAL: &str = "orchestrator silent";
+
+    /// The rules that hold on a fresh answer: an old one says nothing of who is silent.
+    fn now(model: &Model<'_>) -> Option<Self> {
+        if !matches!(model.freshness, Freshness::Live { .. }) {
+            return None;
+        }
+        if let Some(line) = attention::silent(model) {
+            return Some(Self {
+                words: Self::GLOBAL.to_owned(),
+                lines: vec![line],
+            });
+        }
+        let quiet = attention::quiet_projects(model);
+        let words = match quiet.as_slice() {
+            [] => return None,
+            [(project, _)] => format!("{project} silent"),
+            many => format!("{} projects silent", many.len()),
+        };
+        Some(Self {
+            words,
+            lines: quiet.into_iter().map(|(_, line)| line).collect(),
+        })
+    }
+
+    /// What it adds to a chip that already says something.
+    fn short(&self) -> &str {
+        if self.words == Self::GLOBAL {
+            "silent"
+        } else {
+            &self.words
+        }
+    }
+}
+
+/// The attention chip: how many things need the human, or that nothing does. A silent
+/// orchestrator takes the place of "nothing needs you", and else follows the chip.
 fn chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
     let n = model.needs_you.len();
+    let silent = Silent::now(model);
+    let alarm = Pen::bold(Ink::Pane).on(Ink::Alarm);
+    if let Some(silent) = &silent
+        && n == 0
+        && failing_words(model).is_none()
+    {
+        return c.text(x, y, &format!(" ● {} ", silent.words), alarm);
+    }
+    let end = state_chip(model, c, x, y, n);
+    match silent {
+        Some(silent) => c.text(end + 1, y, &format!(" ● {} ", silent.short()), alarm),
+        None => end,
+    }
+}
+
+/// The chip without the silent orchestrator.
+fn state_chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, n: usize) -> u16 {
     if matches!(model.freshness, Freshness::CannotVouch { .. }) {
         let text = if n == 0 {
             " ● can't vouch ".to_owned()
@@ -285,16 +368,35 @@ fn failing_words(model: &Model<'_>) -> Option<String> {
 }
 
 /// The calm's headline when nothing is blocked on the human, and its ink: the calm
-/// itself, the calm of the last good answer when it can't vouch, or a failing check,
-/// which breaks it (the receipt lists "a health check reaches fail" among what would).
+/// itself, the calm of the last good answer when it can't vouch, or a failing check or
+/// a silent orchestrator, which break it (the receipt lists both among what would).
 fn calm_head(model: &Model<'_>) -> (String, Ink) {
     if !matches!(model.freshness, Freshness::Live { .. }) {
         return ("Nothing needed you then.".to_owned(), Ink::Fg3);
     }
-    match failing_words(model) {
-        Some(words) => (format!("Not calm: {words}."), Ink::Alarm),
-        None => ("Nothing needs you.".to_owned(), Ink::Fg),
+    let silent = Silent::now(model).map(|s| s.words);
+    let broken: Vec<String> = failing_words(model).into_iter().chain(silent).collect();
+    if broken.is_empty() {
+        ("Nothing needs you.".to_owned(), Ink::Fg)
+    } else {
+        (format!("Not calm: {}.", broken.join(", ")), Ink::Alarm)
     }
+}
+
+/// The silent orchestrator under the calm's headline, from row `y`; returns the row
+/// after it, `y` when none is.
+fn silent_lines(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, room: u16) -> u16 {
+    let mut y = y;
+    for line in Silent::now(model).map(|s| s.lines).unwrap_or_default() {
+        for (i, part) in wrap(&line, room.saturating_sub(2)).iter().enumerate() {
+            if i == 0 {
+                c.text(x, y, "●", Pen::bold(Ink::Alarm));
+            }
+            c.text(x + 2, y, part, Pen::bold(Ink::Alarm));
+            y += 1;
+        }
+    }
+    y
 }
 
 /// The failing checks, one line each, `✕ name  detail`, from row `y`, at most `most`;
@@ -324,46 +426,6 @@ fn failing_lines(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, room: u16, m
         y += 1;
     }
     y
-}
-
-/// The attention line, the second row of every screen.
-fn attention_line(model: &Model<'_>, c: &mut Canvas) {
-    let k = model.counts;
-    let x = chip(model, c, 1, 1) + 3;
-    let on_you = if k.on_you > 0 {
-        format!(" ({} on you)", k.on_you)
-    } else {
-        String::new()
-    };
-    let x = c.spans(
-        x,
-        1,
-        &[
-            (&format!("{} working", k.working), Pen::new(Ink::Fg)),
-            ("   ready ", Pen::new(Ink::Fg2)),
-            (&k.ready.to_string(), Pen::new(Ink::Fg)),
-            ("   claimed ", Pen::new(Ink::Fg2)),
-            (&k.claimed.to_string(), Pen::new(Ink::Fg)),
-            ("   blocked ", Pen::new(Ink::Fg2)),
-            (&k.blocked.to_string(), Pen::new(Ink::Fg)),
-            (&on_you, Pen::new(Ink::You)),
-            ("   deferred ", Pen::new(Ink::Fg2)),
-            (&k.deferred.to_string(), Pen::new(Ink::Fg)),
-            ("   closed today ", Pen::new(Ink::Fg2)),
-            (&k.closed_today.to_string(), Pen::new(Ink::Fg)),
-            ("   health ", Pen::new(Ink::Fg2)),
-        ],
-    );
-    let x = health_words(model, c, x, 1);
-    let (responder, ink) = responder_words(model, true);
-    c.spans(
-        x + 4,
-        1,
-        &[
-            ("1st responder ", Pen::new(Ink::Fg2)),
-            (&responder, Pen::new(ink)),
-        ],
-    );
 }
 
 /// `ok`, `ok · 1 warn`, `2 fail`: the checks in words, coloured only when not ok.
@@ -588,20 +650,27 @@ fn unread_words(m: &Model<'_>, short: bool) -> (String, Ink) {
 /// Teal (an agent's voice) while it was seen within [`SEEN_WITHIN`]; gray once it has
 /// been quiet longer, or when there is none.
 fn responder_words(m: &Model<'_>, short: bool) -> (String, Ink) {
+    let words = |agent: &AgentId, kind: &str, last_seen: Timestamp| {
+        let ago = m.ago(last_seen);
+        let live = m.now.duration_since(last_seen) <= SEEN_WITHIN;
+        let ink = if live { Ink::Agent } else { Ink::Fg2 };
+        let text = match (short, live) {
+            (true, true) => format!("{agent} · {ago}"),
+            (true, false) => format!("{agent} · quiet {ago}"),
+            (false, true) => format!("{agent} · {kind} · active {ago} ago"),
+            (false, false) => format!("{agent} · {kind} · quiet {ago}"),
+        };
+        (text, ink)
+    };
+    // One current orchestrator is who the attention line names, so it is named here too.
+    if let Some(member) = m.team.only().map(|o| &o.member)
+        && let Some(last_seen) = member.last_seen
+    {
+        return words(&member.agent, &member.kind, last_seen);
+    }
     match &m.crew {
         Yours::Known(crew) => match &crew.first_responder {
-            Some(r) => {
-                let ago = m.ago(r.last_seen);
-                let live = m.now.duration_since(r.last_seen) <= SEEN_WITHIN;
-                let ink = if live { Ink::Agent } else { Ink::Fg2 };
-                let text = match (short, live) {
-                    (true, true) => format!("{} · {ago}", r.agent),
-                    (true, false) => format!("{} · quiet {ago}", r.agent),
-                    (false, true) => format!("{} · {} · active {ago} ago", r.agent, r.kind),
-                    (false, false) => format!("{} · {} · quiet {ago}", r.agent, r.kind),
-                };
-                (text, ink)
-            }
+            Some(r) => words(&r.agent, &r.kind, r.last_seen),
             None => ("none recorded".to_owned(), Ink::Fg3),
         },
         Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),

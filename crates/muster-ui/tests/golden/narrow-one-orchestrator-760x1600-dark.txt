@@ -1,0 +1,57 @@
+ muster   ◆ 1 need you             ● live · 2 s 17:42
+ 8 working · ready 9 · blocked 1 · health ok
+
+ NEEDS YOU 1 ────────────────────────────────────────
+ ◆ ops-15 blocked on you                          30m
+   Which rota should the disk alerts page: the platf…
+   Which on-call rota do disk alerts page?
+
+ AGENTS 8 ───────────────────────────────────────────
+ ◑ ops-alerts       ops-21                 ■■□□ 8m
+   quiet 34m
+ ◑ web-forms        web-12                 ■■□□ 6m
+   working 33m · note 1m
+ ◑ app-csv          app-44                 ■■□□ 9m
+   working 48m · note 7m
+ ◑ app-login        app-41                 ■■■□ 11m
+   working 1h02m · note 4m
+ ◑ ops-backup       ops-17                 ■■■□ 12m
+   working 57m · note 6m
+ ◑ pr212-audit      app-47                 ■■■□ 13m
+   working 25m · note 2m
+ ◑ web-theme        web-9                  ■■■■ 14m
+   working 40m · note 3m
+ ◑ ops-tls          ops-19                 ■■■□ 10m
+   waiting for review · PR #88 · 21m
+ first responder mac:orchestrator · 1m
+
+ HORIZON ────────────────────────────────────────────
+ now    1 need you
+
+ VITALS gray = normal ───────────────────────────────
+ ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50
+ ▃▃▂▃▃▂▃▃  write p95 38 ms ≤ 100
+
+ WATCHING FOR YOU ───────────────────────────────────
+ answers 2 s · health watch ✓
+ push rex · inbox 0 unread
+
+ SINCE YOU LEFT ─────────────────────────────────────
+ not available yet · kept by the live view
+
+ BOARD ──────────────────────────────────────────────
+ app    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  3/10
+ ops    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  0/6
+ uwb    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  0/2
+ web    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  1/5
+
+
+
+
+
+
+
+
+
+
+  1  overview    5  health    q  quit    at @overview

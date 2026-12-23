@@ -986,6 +986,40 @@ impl Team {
     pub const fn responders_known(&self) -> bool {
         self.listed && !self.inferred
     }
+
+    /// The current orchestrator, when there is exactly one: the overview then names it
+    /// wherever it names a first responder, as the attention line does.
+    pub fn only(&self) -> Option<&Orchestrator> {
+        let mut current = self.current();
+        let one = current.next()?;
+        (self.responders_known() && current.next().is_none()).then_some(one)
+    }
+
+    /// The current orchestrators, when there are two or more: the overview then draws
+    /// a line for each (docs/ui/DESIGN.md, section 12). With one, with none, or where
+    /// what each watches isn't known, it draws as it does for one.
+    pub fn several(&self) -> Option<Vec<&Orchestrator>> {
+        let current: Vec<&Orchestrator> = self.current().collect();
+        (self.responders_known() && current.len() > 1).then_some(current)
+    }
+
+    /// The projects with active work that no live orchestrator answers for, each with
+    /// its first responder, quiet as of `now`, or none when nobody watches it. None
+    /// where the first responders aren't known. A paused project has no active work,
+    /// and a person's or an orchestrator's claim isn't any, so neither is here.
+    pub fn uncovered(
+        &self,
+        now: Timestamp,
+    ) -> impl Iterator<Item = (&ProjectTeam, Option<&Orchestrator>)> {
+        let known = self.responders_known();
+        self.projects
+            .iter()
+            .filter(move |p| known && p.active())
+            .filter_map(move |p| {
+                let first = p.first.as_ref().and_then(|a| self.orchestrator(a));
+                (!first.is_some_and(|o| o.member.live(now))).then_some((p, first))
+            })
+    }
 }
 
 /// Whether an agent is a person, a view or a reporter: listed, never a responder.

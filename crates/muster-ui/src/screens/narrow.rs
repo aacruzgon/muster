@@ -8,12 +8,15 @@ use ratatui_core::layout::Rect;
 use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
-    Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
-    more_marker, not_yet, push_words, responder_words, section, unread_words, window,
+    Screen, Silent, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
+    more_marker, not_yet, push_words, responder_words, section, silent_lines, team, unread_words,
+    window,
 };
 use crate::canvas::{Canvas, List, Pen, Pixels, Target};
 use crate::graphic::{Axis, Graphic, Tone};
-use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
+use crate::model::{
+    Attention, ComingKind, Display, Freshness, LEASE, Model, Orchestrator, Strip, short,
+};
 use crate::theme::Ink;
 
 /// The one column: where it starts, how wide it is, and the last row it may use.
@@ -74,13 +77,8 @@ fn machine_rows(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
     let Column { x, .. } = col;
     c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
-    let at = c.text(x, 0, "muster", Pen::bold(Ink::Fg));
-    let taken = chip(m, c, at + 2, 0) + 1;
-    // The right end gives way to the chip: the words first, then the clock; the dot,
-    // which says live or not, goes last.
     let (dot, state, ink) = liveness(m);
     let clock = m.clock(m.now);
-    let room = col.end().saturating_sub(taken);
     let need = |parts: &[&str]| {
         parts
             .iter()
@@ -88,11 +86,28 @@ fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
             .sum::<u16>()
             + u16::try_from(parts.len()).unwrap_or(0)
     };
+    // A silent orchestrator's chip is long. Where it would take from the liveness,
+    // the name gives way, and then the clock before the words.
+    let silent = Silent::now(m).is_some();
+    let named = x + 8;
+    let keep_name = !silent || {
+        let chip_width = chip(m, &mut c.scratch(), 0, 0);
+        named + chip_width + 1 + need(&[dot, &state, &clock]) <= col.end()
+    };
+    if keep_name {
+        c.text(x, 0, "muster", Pen::bold(Ink::Fg));
+    }
+    let taken = chip(m, c, if keep_name { named } else { x }, 0) + 1;
+    // The right end gives way to the chip: the words first, then the clock; the dot,
+    // which says live or not, goes last.
+    let room = col.end().saturating_sub(taken);
     let mut right = col.end();
     if need(&[dot, &state, &clock]) <= room {
         right = c
             .text_right(right, 0, &clock, Pen::new(Ink::Fg))
             .saturating_sub(1);
+        right = c.text_right(right, 0, &state, Pen::new(ink));
+    } else if silent && need(&[dot, &state]) <= room {
         right = c.text_right(right, 0, &state, Pen::new(ink));
     } else if need(&[dot, &clock]) <= room {
         right = c
@@ -147,6 +162,7 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         } else {
             y + 1
         };
+        let y = silent_lines(m, c, x, y, room);
         let receipt = "0 blocked on a person · asks: not available yet";
         c.text_in(x, y, receipt, room, Pen::new(Ink::Fg3));
         return y + 2;
@@ -184,18 +200,22 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 }
 
 /// The agents, in at most `rows` rows: their head, a strip each and the first
-/// responder. When the strips don't fit, the list scrolls, as in the wide form.
+/// responder, or with several current orchestrators a line for each. When the strips
+/// don't fit, the list scrolls, as in the wide form.
 fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 {
     let top = y;
     let total = m.strips.len();
     let n = total.to_string();
     section(c, col.x, y, col.room, "AGENTS", &[(&n, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
-    // Apart from the strips: the head, the first responder and the blank under it.
+    let several = m.team.several();
+    let lines = several.as_ref().map_or(1, Vec::len);
+    // Apart from the strips: the head, those lines and the blank under them.
+    let apart = u16::try_from(lines + 2).unwrap_or(u16::MAX);
     let shown = window(
         total,
         2,
-        rows.saturating_sub(3),
+        rows.saturating_sub(apart),
         2,
         LEAST_STRIPS,
         c.agents_from(),
@@ -213,21 +233,59 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 
         more_marker(c, col.x, y, col.room, total - shown.end, false);
         y += 1;
     }
-    let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
-    let (responder, ink) = responder_words(m, true);
-    c.text_in(
-        at,
-        y,
-        &responder,
-        col.end().saturating_sub(at),
-        Pen::new(ink),
-    );
+    if let Some(current) = several {
+        for o in current {
+            orchestrator(m, c, col, y, o);
+            y += 1;
+        }
+        y -= 1;
+    } else {
+        let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
+        let (responder, ink) = responder_words(m, true);
+        c.text_in(
+            at,
+            y,
+            &responder,
+            col.end().saturating_sub(at),
+            Pen::new(ink),
+        );
+    }
     c.drew_agents(List {
         area: Rect::new(col.x, top, col.room, (y + 1).saturating_sub(top)),
         first: u16::try_from(shown.start).unwrap_or(u16::MAX),
         most: u16::try_from(total - shown.len()).unwrap_or(u16::MAX),
     });
     y + 2
+}
+
+/// `orchestrator orchestrator build-box ops web · 3m`: a current orchestrator's name
+/// without its machine, the machine, its projects and how long ago it was seen. Where
+/// it doesn't all fit, the projects and the machine are cut, then the age goes.
+fn orchestrator(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, o: &Orchestrator) {
+    let cells = |s: &str| u16::try_from(crate::canvas::width(s)).unwrap_or(u16::MAX);
+    let at = c.text(col.x, y, "orchestrator ", Pen::new(Ink::Fg3));
+    let name = o.member.agent.name();
+    let (second, projects) = team::answers(o);
+    let mark = if second { " 2nd" } else { "" };
+    let about = format!(" {} {}{mark}", o.member.agent.machine(), projects.join(" "));
+    let age = format!(" · {}", team::age(m, &o.member));
+    let room = col.end().saturating_sub(at);
+    let age = if cells(name).saturating_add(cells(&age)) <= room {
+        age
+    } else {
+        String::new()
+    };
+    let end = col.end().saturating_sub(cells(&age));
+    let pen = Pen::new(team::ink(m, o));
+    let next = c.text_in(at, y, name, end.saturating_sub(at), pen);
+    let next = c.text_in(
+        next,
+        y,
+        &about,
+        end.saturating_sub(next),
+        Pen::new(Ink::Fg2),
+    );
+    c.text(next, y, &age, Pen::new(Ink::Fg2));
 }
 
 /// Where a narrow strip's lease bar starts.
