@@ -47,13 +47,7 @@ async fn app() -> Option<(ScratchServer, Router)> {
         first: Duration::from_millis(50),
         max: Duration::from_millis(200),
     };
-    // Indexing up to 4 MiB through the `words` analyzer outlasts the store's 2 s deadline on a
-    // loaded CI runner; this test checks that >1 MiB text is written and found, not the
-    // deadline.
-    let options = ConnectOptions {
-        transaction_timeout: Duration::from_secs(30),
-        ..as_user(&server.address(), server.musterd().unwrap())
-    };
+    let options = as_user(&server.address(), server.musterd().unwrap());
     let store = start_store(options, backoff).await.unwrap();
     let state = tempfile::tempdir().unwrap();
     let text = format!(
@@ -107,16 +101,17 @@ async fn send(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
     )
 }
 
-/// About `bytes` bytes of plain text with stopwords and punctuation, `word` in its middle and at
-/// its end.
+/// About `bytes` bytes of plain text with stopwords and punctuation, `word` at its start, and
+/// `quokka` at its end, far past what search indexes.
 fn long_text(bytes: usize, word: &str) -> String {
     const LINE: &str = "The relay fails in the reaper, and the outage is over. ";
-    let half = LINE.repeat(bytes / 2 / LINE.len());
-    format!("{half}{word} {half}{word}.")
+    let rest = LINE.repeat(bytes / LINE.len());
+    format!("{word} {rest}quokka.")
 }
 
 /// Created with a body of 1.5 MiB and of nearly 4 MiB, edited to one of 1.5 MiB, and noted
-/// with 1.5 MiB and nearly 4 MiB: each write is 201 or 200, and a search finds each text.
+/// with 1.5 MiB and nearly 4 MiB: each write is 201 or 200, at the store's default deadline,
+/// and a search finds each text by the words search indexes, not by the word at its end.
 #[tokio::test(flavor = "multi_thread")]
 async fn bodies_and_notes_over_1_mib_are_written_and_found() {
     let Some((_server, app)) = app().await else {
@@ -167,4 +162,7 @@ async fn bodies_and_notes_over_1_mib_are_written_and_found() {
             .collect();
         assert_eq!(hits, [(&json!(task), &matched)], "{word}");
     }
+    let (status, answer) = send(&app, Method::GET, "/v1/search?project=uwb&q=quokka", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["hits"], json!([]));
 }

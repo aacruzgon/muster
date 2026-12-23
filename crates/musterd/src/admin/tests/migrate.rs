@@ -103,7 +103,8 @@ async fn an_empty_database_is_exported_then_migrated() {
             "applied 0001_init, 0002_task_status_first, 0003_event_archive, 0004_notices, \
              0005_agents, 0006_agy, 0007_machines, 0008_task_status_order, 0009_stopwords, \
              0010_search_long_text, \
-             0011_background_change, 0012_procedures; the database is at schema 12"
+             0011_background_change, 0012_procedures, \
+             0013_search_index_cap; the database is at schema 13"
         ),
         "{out}"
     );
@@ -121,7 +122,8 @@ async fn an_empty_database_is_exported_then_migrated() {
             "0009_stopwords",
             "0010_search_long_text",
             "0011_background_change",
-            "0012_procedures"
+            "0012_procedures",
+            "0013_search_index_cap"
         ])
     );
     let exports = rig.exports();
@@ -154,7 +156,7 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
 
     let out = rig.run(Admin::Migrate).await.ok();
     assert!(
-        out.contains("the database is up to date at schema 12"),
+        out.contains("the database is up to date at schema 13"),
         "{out}"
     );
     assert_eq!(
@@ -171,7 +173,8 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
             "0009_stopwords",
             "0010_search_long_text",
             "0011_background_change",
-            "0012_procedures"
+            "0012_procedures",
+            "0013_search_index_cap"
         ])
     );
     assert_eq!(rows(&server, "INFO FOR DB").await, before);
@@ -224,7 +227,8 @@ async fn it_refuses_while_the_admin_socket_lock_is_held() {
             "0009_stopwords",
             "0010_search_long_text",
             "0011_background_change",
-            "0012_procedures"
+            "0012_procedures",
+            "0013_search_index_cap"
         ])
     );
 }

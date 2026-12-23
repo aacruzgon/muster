@@ -323,7 +323,8 @@ fn notes_are_one_field_and_the_cap_bounds_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut long = TaskText::new(id("lt01-9"), "t", "b");
     let filler = "filler ".repeat(crate::NOTES_BYTES / 7);
-    assert!(long.add_older_note(&filler) || long.notes_cut());
+    while long.add_older_note(&filler) {}
+    assert!(long.notes_cut());
     assert!(!long.add_older_note("zebra"));
     let index = build(
         dir.path(),

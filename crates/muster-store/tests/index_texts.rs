@@ -1,13 +1,14 @@
 //! The text the search index holds, read from SurrealDB (`Store::task_texts` and
 //! `Store::index_texts`, docs/search-index.md), against the trait's own reading of it over
 //! `task` and `notes`, which `MemStore` uses: the same title, body and newest notes up to
-//! `NOTES_BYTES` for each task, a task that doesn't exist left out, and the pages of a project
-//! holding each task once, in number order, within their byte budget.
+//! `NOTES_BYTES` for each task, each note and body cut at `INDEXED_CHARS`, a task that doesn't
+//! exist left out, and the pages of a project holding each task once, in number order, within
+//! their byte budget.
 //!
 //! The tasks and notes are written through both stores' writes, the same in each, so the two
-//! number them alike. Notes include ones whose characters are under the cap but whose bytes are
-//! over it (SurrealDB's lengths are characters), one over the cap alone, and a task with enough
-//! notes that only the newest fit.
+//! number them alike. Notes include ones whose characters are under `NOTES_BYTES` together but
+//! whose bytes are over it (SurrealDB's lengths are characters), one over `INDEXED_CHARS`, a
+//! body over it, and a task with enough notes that only the newest fit.
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -16,37 +17,30 @@ mod runtime;
 mod s6;
 
 use core::num::{NonZeroU32, NonZeroU64};
-use core::time::Duration;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    NOTES_BYTES, NoteKind, Priority, ProjectKey, ProjectName, TaskId, TaskKind, TaskNumber,
-    TaskText, Title,
+    INDEXED_CHARS, NOTES_BYTES, NoteKind, Priority, ProjectKey, ProjectName, TaskId, TaskKind,
+    TaskNumber, TaskText, Title, indexed_part,
 };
 use muster_store::migrate;
-use muster_store::{
-    ConnectOptions, Connection, INDEX_PAGE, Missing, NewTask, Store, StoreError, SurrealStore,
-};
+use muster_store::{Connection, INDEX_PAGE, Missing, NewTask, Store, StoreError, SurrealStore};
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
 use s6::{as_user, ctx, fresh, response};
 
-/// A migrated `surrealkv:` server and a store with a 30 s transaction timeout; `None` to skip.
-/// Writing the >1 MiB notes through the `words` analyzer on SurrealKV outlasts the store's 2 s
-/// deadline on a loaded CI runner; these tests check text assembly and paging, not the deadline.
+/// A migrated `surrealkv:` server and a store on it; `None` to skip.
 async fn setup() -> Option<(ScratchServer, SurrealStore)> {
     let server = ScratchServer::start_or_skip(Storage::SurrealKv).await?;
     let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
         .await
         .unwrap();
     let _ = migrate::migrate(&admin).await.unwrap();
-    let options = ConnectOptions {
-        transaction_timeout: Duration::from_secs(30),
-        ..as_user(&server, server.musterd().unwrap())
-    };
-    let store = SurrealStore::open(options).await.unwrap();
+    let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+        .await
+        .unwrap();
     Some((server, store))
 }
 
@@ -100,12 +94,11 @@ async fn write<S: Store>(store: &S) -> Vec<ProjectKey> {
     }
     let _ = task(store, &a, "No notes", "").await;
     let many = task(store, &a, "Many notes", "body").await;
-    for (n, len) in [
-        ("oldest", 400_000),
-        ("middle", 400_000),
-        ("newest", 400_000),
-    ] {
-        note(store, &many, &format!("{n} {}", "word ".repeat(len / 5))).await;
+    // Twenty notes of 70,000 characters: each is cut at the indexed characters, and about
+    // sixteen of those fill `NOTES_BYTES`.
+    let middle = ["middle"; 18];
+    for n in ["oldest"].iter().chain(&middle).chain(&["newest"]) {
+        note(store, &many, &format!("{n} {}", "word ".repeat(14_000))).await;
     }
     let large = task(store, &b, "One large note", "").await;
     note(store, &large, "small and old").await;
@@ -115,11 +108,12 @@ async fn write<S: Store>(store: &S) -> Vec<ProjectKey> {
         &format!("start {} end", "relay ".repeat(250_000)),
     )
     .await;
-    // 300,000 characters a note, 600,000 bytes: two are under the cap in characters but over
-    // it in bytes.
-    let wide = task(store, &b, "Wide characters", "caf\u{e9}").await;
-    for n in 0..3 {
-        note(store, &wide, &format!("n{n} {}", "\u{e9}".repeat(300_000))).await;
+    // Cut to 65,536 characters a note, about 131,000 bytes: ten are under `NOTES_BYTES` in
+    // characters but over it in bytes. The body is over the indexed characters too.
+    let body = "caf\u{e9} ".repeat(20_000);
+    let wide = task(store, &b, "Wide characters", &body).await;
+    for n in 0..10 {
+        note(store, &wide, &format!("n{n} {}", "\u{e9}".repeat(70_000))).await;
     }
     let base = usize::try_from(INDEX_PAGE.get()).unwrap();
     for n in 0..base + 5 {
@@ -219,15 +213,22 @@ fn surrealdb_reads_each_task_s_text_as_the_trait_reads_it() {
         assert!(many.notes().starts_with("newest ") && many.notes().contains("\nmiddle "));
         assert!(!many.notes().contains("oldest") && many.notes_cut());
         let large = of("b-1");
-        assert!(large.notes().ends_with(" end\n") && !large.notes().contains("start"));
-        assert!(!large.notes().contains("small and old"));
+        let cut = format!("start {} end", "relay ".repeat(250_000));
+        assert_eq!(
+            large.notes(),
+            format!("{}\nsmall and old\n", indexed_part(&cut))
+        );
+        assert!(!large.notes_cut());
         let wide = of("b-2");
-        // n2 whole, and nothing of n1: its characters are one word, longer than the room n2
-        // left, and a word is never kept in part. Three notes' characters fit in 1 MiB, but
-        // two notes' bytes don't.
-        assert!(wide.notes().starts_with("n2 ") && wide.notes_cut());
+        assert_eq!(wide.body.chars().count(), INDEXED_CHARS);
+        // n9 to n2 whole, and nothing of n1 but its line's end: its characters are one word,
+        // longer than the room left, and a word is never kept in part. Ten notes' characters
+        // fit in 1 MiB, but nine notes' bytes don't.
+        assert!(wide.notes().starts_with("n9 ") && wide.notes().contains("\nn2 "));
         assert!(!wide.notes().contains("n1") && !wide.notes().contains("n0"));
-        assert_eq!(wide.notes().len(), "n2 ".len() + 600_000 + 2);
+        assert!(wide.notes_cut());
+        let each = "n2 ".len() + 2 * (INDEXED_CHARS - "n2 ".len());
+        assert_eq!(wide.notes().len(), 8 * (each + 1) + 1);
         for t in &got {
             assert!(t.notes().len() <= NOTES_BYTES, "{}", t.task);
         }

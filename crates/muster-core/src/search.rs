@@ -189,6 +189,40 @@ impl fmt::Display for SearchText {
     }
 }
 
+/// The most of a task's body, and of each of its notes, that search indexes: its first
+/// characters, this many (GitHub #659; decided by the user on 2026-12-22, "index less"). The
+/// whole text is stored and shown; a search doesn't find a word past here.
+///
+/// Every write indexes its text inside the store's 2 s deadline, and a replaced body is read
+/// twice, to take the old terms out and put the new ones in: a 4 MiB body of base64 or of
+/// words all different took 10 to 24 s on the loaded PC. At this cap it adds about 0.2 s to
+/// the write, and at twice this the worst text passed the deadline (docs/search-index.md,
+/// "The cap on text"). A title is far shorter and is indexed whole.
+///
+/// The number is in migration `0013_search_index_cap` too; a test keeps the two equal.
+pub const INDEXED_CHARS: usize = 1 << 16;
+
+/// The part of a body or a note that search indexes: its first [`INDEXED_CHARS`] characters
+/// (Unicode scalar values, as SurrealDB's `string::slice` counts them), so never a part of a
+/// character. A word the cut splits is indexed as far as the cut.
+///
+/// ```
+/// use muster_core::{INDEXED_CHARS, indexed_part};
+///
+/// assert_eq!(indexed_part("after the outage"), "after the outage");
+/// let long = "\u{e9}".repeat(INDEXED_CHARS + 1);
+/// assert_eq!(indexed_part(&long), "\u{e9}".repeat(INDEXED_CHARS));
+/// ```
+pub fn indexed_part(text: &str) -> &str {
+    // No more bytes than characters allowed: all of it, without counting.
+    if text.len() <= INDEXED_CHARS {
+        return text;
+    }
+    text.char_indices()
+        .nth(INDEXED_CHARS)
+        .map_or(text, |(at, _)| &text[..at])
+}
+
 /// Where a search hit matched: the fields in which any word of the search text was
 /// found. A task is a hit only when every word appears somewhere in it, so a hit's
 /// fields together cover every word, and one hit may name several fields. The order

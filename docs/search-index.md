@@ -19,8 +19,8 @@ It landed in three pull requests: the index itself (`crates/muster-search`, [#45
 | `id` | The task's id, `lt01-57` | One term, to replace or remove the task's document |
 | `project` | Its project's key | One term, to search one project; a fast field, to order ties |
 | `number` | Its number | A fast field, to order ties |
-| `title`, `body` | Its title and body | The analyzer's terms, with their frequencies |
-| `notes` | Its notes, oldest first, a line each, up to the cap ([Notes](#notes)) | The same |
+| `title`, `body` | Its title and body, the body up to the cap ([The cap on text](#the-cap-on-text)) | The analyzer's terms, with their frequencies |
+| `notes` | Its notes, newest first, a line each, up to the caps ([Notes](#notes)) | The same |
 
 Nothing is stored but the terms, their frequencies and the two fast fields: no positions, no copy of the text. A search names its hits by the fast fields, and `musterd` reads the tasks themselves from SurrealDB, as it does today.
 
@@ -28,13 +28,40 @@ Nothing is stored but the terms, their frequencies and the two fast fields: no p
 
 The index's terms are SurrealDB's, made the same way, step by step (`muster_search::terms`):
 
-1. **`fn::search_words`**: each run of characters that are neither letters nor digits becomes a space, then each stopword that stands as a whole word, in any case, becomes a space. These are the migration's two regexes, run by the `regex` crate, the engine SurrealDB 4.0.1 runs them with, so even its case folding (`ſuch` is the stopword `such`) and its word boundaries (a stopword next to `²` stands alone) are the same. Over 1 MiB, 0010's function reads the text in pieces, which reads as the regexes over the whole text but for a run of 131,072 letters and digits with no space in it; the index reads the whole text.
+1. **`fn::search_words`**: of the text's first 65,536 characters ([The cap on text](#the-cap-on-text)), each run of characters that are neither letters nor digits becomes a space, then each stopword that stands as a whole word, in any case, becomes a space. These are the migration's two regexes, run by the `regex` crate, the engine SurrealDB 4.0.1 runs them with, so even its case folding (`ſuch` is the stopword `such`) and its word boundaries (a stopword next to `²` stands alone) are the same.
 2. **The `blank` and `class` tokenizers**: the text is split at spaces, and each piece again where letters give way to digits or digits to letters. Since the stopwords went first, `the1` keeps `the` (its terms are `the` and `1`), `p0` is `p` and `0`, and `IPv6` is `ipv` and `6`: the differences the audit of #448 found in S7's prototype, which split first.
 3. **`lowercase` and `snowball(english)`**: `to_lowercase`, then the English stemmer of `rust-stemmers` 1.2.0, the crate and version SurrealDB's filter calls.
 
 The one difference is deliberate: tantivy drops a term over 65,530 bytes, which SurrealDB keeps, so the index cuts such a term to its first 65,530 bytes, at a character boundary, in the text and in a search alike. A search for a word that long then also finds a word with the same first 64 KiB.
 
-Tests check this against SurrealDB itself (`crates/muster-store/tests/analyzer_terms.rs`): the index's terms equal `search::analyze('words', ...)`'s, in order, for the 44 inputs of the audits of 0009 and 0010, 14 cases of letters next to digits, every stopword alone and next to digits, 300 random texts and texts of 1 KB to 4 MiB. The analyzer has a version, `muster_search::FORMAT`: an index of another format is built again, so a change to the stopwords or the analyzer reaches every document.
+Tests check this against SurrealDB itself (`crates/muster-store/tests/analyzer_terms.rs`): the index's terms equal `search::analyze('words', ...)`'s, in order, for the 44 inputs of the audits of 0009 and 0010, 14 cases of letters next to digits, every stopword alone and next to digits, 300 random texts, texts of 1 KB to 4 MiB and text on either side of the cap. The analyzer has a version, `muster_search::FORMAT`: an index of another format is built again, so a change to the stopwords or the analyzer reaches every document.
+
+### The cap on text
+
+Search indexes a task's body and each of its notes **up to its first 65,536 characters** (`muster_core::INDEXED_CHARS`; decided by the user on 2026-12-22, "index less", [GitHub #659](https://github.com/aacruzgon/muster/issues/659)). The whole text is still stored and shown; a search doesn't find a word past there. A character is a Unicode scalar value, as SurrealDB's `string::slice` counts, so the cut is never inside one; it is 64 KiB of ASCII and at most 256 KiB of any text. A word the cut splits is indexed as far as the cut. A title is at most 200 characters, so it is indexed whole.
+
+Why a cap: SurrealDB's full-text indexes are still kept ([Data model](data-model.md#stopwords)), and indexing is part of the write, inside a store call's 2 seconds ([Concurrency](concurrency.md#retries-and-timeouts)). Replacing a body analyzes both the old and the new. With all of the text indexed, a 3 MiB body of base64 couldn't be replaced even on an idle Mac, and a retry didn't help (the audit of [#645](https://github.com/aacruzgon/muster/pull/645)).
+
+The one rule is applied in two places, which tests hold together: `fn::search_words` (migration `0013_search_index_cap`, so SurrealDB's indexes) and `TaskText`, which the store fills for this index with only the capped text read from the database. Migration 0013 builds `task_body` and `note_text` again, and this index's format changed with it, so text written before is indexed as text written since.
+
+**Measured** on 2026-12-23 on the PC, SurrealDB 4.0.1 alone in a transient user unit, at load 18 to 31 from CI and another worker's build. Each write is one transaction like the store's: a 4 MiB record with a full-text index, and an event and its mirror that hold the old and new text. Whole text indexed, on `surrealkv:` with `sync=every`, seconds:
+
+| 4 MiB of | Create | Replace | Note |
+| --- | --- | --- | --- |
+| prose | 0.90 | 0.94 | 0.87 |
+| base64 | 4.3 | 9.8 (max 10.0) | 5.0 |
+| words all different | 8.8 | 24 (max 36) | 9.6 (max 23) |
+
+A replace of the same 4 MiB on the memory engine, the caps taken in turn so that the load fell on each alike, median and max of 6, seconds:
+
+| Characters indexed | Words all different | 4-byte letters | 3-byte letters | base64 |
+| --- | --- | --- | --- | --- |
+| 1 (storing it alone) | 0.33 / 0.47 | 0.31 / 0.42 | 0.29 / 0.31 | 0.28 / 0.35 |
+| 32,768 | 0.36 / 0.85 | 0.42 / 0.45 | 0.37 / 0.41 | 0.33 / 0.45 |
+| **65,536** | 0.35 / 0.44 | 0.46 / 0.53 | 0.49 / 0.57 | 0.36 / 0.53 |
+| 131,072 | 0.51 / 0.55 | 0.68 / 1.30 | 0.69 / 0.79 | 0.40 / 2.42 |
+
+So the cap adds about 0.2 s at most to storing the text. At twice it, on `surrealkv:` at the same load, a replace of 4-byte letters took 1.7 s at the median and 3.0 s at most, past the deadline, and at four times 2.4 and 3.0 s. The `surrealkv:` runs had stalls of up to 7.5 s at every cap from 32,768, which the back-to-back 4 MiB writes themselves caused: they are the disk's, not the analyzer's, and the runs in memory had none.
 
 ### A search
 
@@ -50,7 +77,7 @@ A test builds the index from the store's export of random corpora in two project
 
 ### Notes
 
-A task's notes are one field (decision 3), so a document is replaced whole, and every write to a task reads its notes again. Notes are unbounded in number and each may be 4 MiB, so the index holds at most **1 MiB** of a task's notes (`muster_core::NOTES_BYTES`): **the newest** (decided by the user on 2026-12-14), the note that crosses the cap keeping its end, cut where a word starts, and the older ones left out. So a note just added is always searchable, and a search doesn't find a word that is only in a task's notes older than its newest MiB. `muster_core::TaskText` holds the rule, once: the store reads a task's notes newest first into it, and the index indexes what it kept.
+A task's notes are one field (decision 3), so a document is replaced whole, and every write to a task reads its notes again. Of each note it reads the first 65,536 characters ([The cap on text](#the-cap-on-text)). Notes are unbounded in number, so the index holds at most **1 MiB** of a task's notes (`muster_core::NOTES_BYTES`): **the newest** (decided by the user on 2026-12-14), the note that crosses the cap keeping its end, cut where a word starts, and the older ones left out. So a note just added is always searchable, and a search doesn't find a word that is only in a task's notes older than its newest MiB. `muster_core::TaskText` holds the rule, once: the store reads a task's notes newest first into it, and the index indexes what it kept.
 
 Notes as one field also change what matches in one case: a word the analyzer splits (`p0-2`, whose terms are `p`, `0` and `2`) matches a task whose notes hold its terms in two notes (`p0` in one, `2` in a later one), which SurrealDB, holding each note apart, doesn't match (`crates/muster-store/tests/search.rs`, `a_word_split_over_two_notes_matches_in_the_index_only`). A word of one term, and every word in a title or a body, match as they do today.
 
@@ -62,7 +89,7 @@ Why 1 MiB: indexing one document takes memory in proportion to its text, measure
 | A new word each time (the most terms) | 33 MiB | 90 MiB | 165 MiB | 303 MiB |
 | A letter and a digit by turns (the most tokens) | 19 MiB | 31 MiB | 47 MiB | 79 MiB |
 
-So prose costs about 4 MiB of memory a MiB of text, and text whose every word is new about 18 to 19 MiB a MiB, most of it tantivy's table of the document's terms. A task's body may be 4 MiB as well, so the largest document is 4 MiB of body and 1 MiB of notes: at most about 100 MiB at the peak, which `musterd` gets back after the commit, against about 165 MiB with a cap of 4 MiB. The user took the cap of 1 MiB with the newest notes kept (2026-12-14).
+So prose costs about 4 MiB of memory a MiB of text, and text whose every word is new about 18 to 19 MiB a MiB, most of it tantivy's table of the document's terms. A task's body was indexed whole then, up to 4 MiB, so the largest document was 4 MiB of body and 1 MiB of notes: at most about 100 MiB at the peak. Since the cap on text, a body is at most 256 KiB, so the largest document is about 1.25 MiB of text and at most about 25 MiB at the peak, which `musterd` gets back after the commit, against about 165 MiB with a cap of 4 MiB. The user took the cap of 1 MiB with the newest notes kept (2026-12-14).
 
 An analyzer that made every token at once instead of one at a time took 140 MiB for 4 MiB of letters and digits by turns, two million tokens, before tantivy indexed any of it; the analyzer hands tantivy one term at a time.
 
@@ -76,7 +103,7 @@ At N4 the index is 27 MB, and a build needs twice that while the old generation 
 
 ## Reading the text
 
-The store reads a task's text for the index (`Store::task_texts` and `Store::index_texts`): its title, its body and its newest notes up to the cap. On SurrealDB each read takes the notes' places and lengths first (`string::len`, through the `note_task` index), picks each task's newest notes until their lengths reach the cap, and only then reads those notes' bodies, so `musterd` never holds more of a task's notes than the cap and the one note that crosses it. Lengths are characters, which a text's bytes are never fewer than, so reading until the characters reach the cap reads at least the cap's bytes. `index_texts` reads one project's tasks after a number, a page at a time (at most 200, and as many as fit in a byte budget, chosen from the lengths before any text is read), each task once and in number order, from the project's record range as `list` reads it; a build adds each page's tasks as they come, and tantivy's builder doesn't check for a task added twice, so the read is what keeps each task to one document. Both reads have a default in the `Store` trait, over `task`, `notes` and `tasks`, which `MemStore` uses, and a test checks SurrealDB's against it (`crates/muster-store/tests/index_texts.rs`).
+The store reads a task's text for the index (`Store::task_texts` and `Store::index_texts`): its title, its body and its newest notes up to the cap. On SurrealDB each read takes the notes' places and lengths first (`string::len`, through the `note_task` index), picks each task's newest notes until their lengths reach the cap, and only then reads those notes' bodies, so `musterd` never holds more of a task's notes than the cap and the one note that crosses it. Lengths are characters, which a text's bytes are never fewer than, so reading until the characters reach the cap reads at least the cap's bytes. `index_texts` reads one project's tasks after a number, a page at a time (at most 200, and as many as fit in a byte budget, chosen from the lengths before any text is read), each task once and in number order, from the project's record range as `list` reads it; a build adds each page's tasks as they come, and tantivy's builder doesn't check for a task added twice, so the read is what keeps each task to one document. Of a body and of each note they read only the first 65,536 characters (`string::slice`). Both reads have a default in the `Store` trait, over `task`, `notes` and `tasks`, which `MemStore` uses, and a test checks SurrealDB's against it (`crates/muster-store/tests/index_texts.rs`).
 
 ## The keeper
 
@@ -97,7 +124,7 @@ The store reads a task's text for the index (`Store::task_texts` and `Store::ind
 `GET /v1/search` asks the keeper for the index (`Indexer::fresh`), searches it on a blocking thread, then reads the hits' tasks from the store as before: the hits that fit in 4 MiB of task text, 8 tasks at a time, all within the store's 2 seconds from the search's start, with the same timeout message ([CLI and API](cli-and-api.md#search)).
 
 - **A turn.** A search takes one of the four turns task lists and histories share (wait up to 1 s, then busy, 503, exit 5): what it holds is its hits' tasks, up to 4 MiB, as a page of tasks does. The one-at-a-time cap on searches across every project was for SurrealDB's search, which held every project's hits; the index's search holds its top hits only.
-- **Fresh, within a bound.** A search waits at most 1 s, half the store's 2 s, for the keeper to take in the writes handed over before it. Past that, or when a task's text couldn't be read again in that time, it is answered busy, "the search index is still taking in recent writes: try again" (503, exit 5), never with an answer that leaves them out. At N4 the wait is milliseconds; indexing the largest document a task can make (a 3.9 MB body of words all new, and 1 MiB of notes) took 2 to 8 s on the loaded PC, and searches in that time were answered busy.
+- **Fresh, within a bound.** A search waits at most 1 s, half the store's 2 s, for the keeper to take in the writes handed over before it. Past that, or when a task's text couldn't be read again in that time, it is answered busy, "the search index is still taking in recent writes: try again" (503, exit 5), never with an answer that leaves them out. At N4 the wait is milliseconds. Before the cap on text, indexing the largest document a task could make (a 3.9 MB body of words all new, and 1 MiB of notes) took 2 to 8 s on the loaded PC, and searches in that time were answered busy; the largest document is now about a quarter of that.
 - **While it builds**, a search is answered 503 (exit 6), "the search index is building: try again in a minute"; a keeper that failed and is trying again is 503 too, with its reason.
 - **An unknown project is 404**, as before: the route reads the project first, since the index can't tell a project with no match from one that doesn't exist.
 - **A hit the database no longer holds is left out.** Tasks aren't deleted, so the index names one only between a restore and its rebuild.
