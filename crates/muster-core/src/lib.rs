@@ -2,6 +2,7 @@
 
 mod agent;
 mod brief;
+pub mod doctor;
 mod error;
 mod event;
 mod feed;
@@ -39,7 +40,7 @@ pub use lease::{
     decide_expiry, decide_holder_action, decide_renewal,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
-pub use link::{Link, LinkError, LinkKind};
+pub use link::{GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, Link, LinkError, LinkKind};
 pub use machine::{
     GpuReading, MachineReading, MachineReadingError, MachineSample, MachineState, MemoryLevel,
     Strain, assess_machine,

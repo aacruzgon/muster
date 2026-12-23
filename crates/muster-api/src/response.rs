@@ -1,5 +1,6 @@
 //! Query parameters of `/v1`'s reads, and response bodies other than the views.
 
+use core::fmt;
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
@@ -585,6 +586,50 @@ pub enum DoctorCheck {
     /// Machines whose samples show CPU, memory, disk or GPU memory strained for the last
     /// 10 minutes (`muster_core::assess_machine`; docs/operations.md, "Machines").
     MachinePressure,
+}
+
+impl DoctorCheck {
+    /// The check's wire name in `/v1/doctor` and health notices, such as `notifier_lag`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Schema => "schema",
+            Self::SchemaDefinitions => "schema_definitions",
+            Self::StaleClaims => "stale_claims",
+            Self::HourlyExport => "hourly_export",
+            Self::RestoreTest => "restore_test",
+            Self::P7Copy => "p7_copy",
+            Self::Drill => "drill",
+            Self::DiskFree => "disk_free",
+            Self::Lingering => "lingering",
+            Self::ClockFeed => "clock_feed",
+            Self::TailscaleKeys => "tailscale_keys",
+            Self::ConflictRate => "conflict_rate",
+            Self::SecretScan => "secret_scan",
+            Self::ReadLatency => "read_latency",
+            Self::ReadLatencyP99 => "read_latency_p99",
+            Self::WriteLatency => "write_latency",
+            Self::WriteLatencyP99 => "write_latency_p99",
+            Self::NotifierLag => "notifier_lag",
+            Self::NotifierLagP99 => "notifier_lag_p99",
+            Self::NotifierCursor => "notifier_cursor",
+            Self::UnreadInboxes => "unread_inboxes",
+            Self::Reaper => "reaper",
+            Self::StoreDeadline => "store_deadline",
+            Self::Memory => "memory",
+            Self::Restarts => "restarts",
+            Self::PushFailures => "push_failures",
+            Self::PendingPushes => "pending_pushes",
+            Self::HealthWatch => "health_watch",
+            Self::MachinePressure => "machine_pressure",
+        }
+    }
+}
+
+impl fmt::Display for DoctorCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// One doctor result.

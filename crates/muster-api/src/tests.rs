@@ -1499,6 +1499,8 @@ fn doctor_check_wire_names_and_schema_match_operations() {
     ];
 
     for (variant, wire) in expected {
+        assert_eq!(variant.as_str(), wire, "{variant:?}");
+        assert_eq!(variant.to_string(), wire, "{variant:?}");
         let serialized = serde_json::to_value(variant).unwrap();
         assert_eq!(serialized, json!(wire), "{variant:?}");
         let parsed: DoctorCheck = serde_json::from_value(serialized.clone()).unwrap();
