@@ -987,6 +987,14 @@ impl Team {
         self.listed && !self.inferred
     }
 
+    /// The current orchestrator, when there is exactly one: the overview then names it
+    /// wherever it names a first responder, as the attention line does.
+    pub fn only(&self) -> Option<&Orchestrator> {
+        let mut current = self.current();
+        let one = current.next()?;
+        (self.responders_known() && current.next().is_none()).then_some(one)
+    }
+
     /// The current orchestrators, when there are two or more: the overview then draws
     /// a line for each (docs/ui/DESIGN.md, section 12). With one, with none, or where
     /// what each watches isn't known, it draws as it does for one.

@@ -377,7 +377,7 @@ fn none_current(m: &Model<'_>) -> Named {
 
 /// Of the current orchestrators, the one the attention line names: the first
 /// responder of the project of the top item that needs you, else the one seen last.
-fn answering<'o>(
+pub(super) fn answering<'o>(
     m: &Model<'_>,
     current: &[&'o Orchestrator],
 ) -> (&'o Orchestrator, Option<ProjectKey>) {

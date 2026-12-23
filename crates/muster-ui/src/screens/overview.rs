@@ -506,25 +506,29 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
 }
 
 /// The receipt's lines on who answers. With several current orchestrators, a check of
-/// each project with active work; else the one first responder's, and with none
-/// current, a warning for each project with active work, since nobody watches it.
+/// each project with active work; else the one first responder's, and a warning for
+/// each project with active work that nobody watches.
 fn responder_checks(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
     let source = || "GET /v1/agents".to_owned();
-    let warnings = m.team.uncovered(m.now).map(|(p, first)| {
-        let mut words = team::warning(m, p, first);
-        if first.is_some() {
-            let claims = p.holding.len();
-            let plural = if claims == 1 { "claim" } else { "claims" };
-            words = format!("{words}, {claims} {plural}");
-        }
-        (Some(CheckLevel::Warn), words, source())
-    });
-    if m.team.several().is_none() {
-        let mut out = vec![responder_check(m)];
-        if m.team.current().next().is_none() {
-            out.extend(warnings);
-        }
-        return out;
+    let several = m.team.several().is_some();
+    let warnings = m
+        .team
+        .uncovered(m.now)
+        // With one, the line on it says it is quiet.
+        .filter(move |(_, first)| several || first.is_none())
+        .map(|(p, first)| {
+            let mut words = team::warning(m, p, first);
+            if first.is_some() {
+                let claims = p.holding.len();
+                let plural = if claims == 1 { "claim" } else { "claims" };
+                words = format!("{words}, {claims} {plural}");
+            }
+            (Some(CheckLevel::Warn), words, source())
+        });
+    if !several {
+        return std::iter::once(responder_check(m))
+            .chain(warnings)
+            .collect();
     }
     let warnings: Vec<_> = warnings.collect();
     let active = || m.team.projects.iter().filter(|p| p.active());
@@ -1056,8 +1060,17 @@ fn bands(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
         return y + 1;
     };
+    let mut shown: Vec<&Orchestrator> = current.iter().copied().take(BANDS).collect();
+    // The one the attention line names always has a band: the last, where its own
+    // would be past it.
+    let named = team::answering(m, &current).0;
+    if shown.iter().all(|o| o.member.agent != named.member.agent)
+        && let Some(last) = shown.last_mut()
+    {
+        *last = named;
+    }
     let mut y = y;
-    for o in current.iter().take(BANDS) {
+    for o in shown {
         band(m, c, o, x, y, w);
         y += 1;
     }

@@ -131,58 +131,16 @@ fn the_narrow_form_has_a_line_per_current_orchestrator() {
     says(&p, &["orchestrator orchestrator ma… · 1m"], &[]);
 }
 
-#[test]
-fn one_orchestrator_is_drawn_as_today_but_for_whom_the_line_names() {
-    // An agent with no subscription, seen later, is today's first responder.
-    let later = |v: &mut Value| {
-        let mut a = agent(v, "mac:scratch-1").clone();
-        a["agent"] = json!("mac:zed");
-        a["name"] = json!("zed");
-        a["last_seen"] = ago(0);
-        v["agents"]["answered"]["agents"]
-            .as_array_mut()
-            .unwrap()
-            .push(a);
-    };
-    let as_today = |v: &mut Value| {
-        for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
-            let a = a.as_object_mut().unwrap();
-            a.remove("watching");
-            a.remove("watching_every_project");
-        }
-    };
-    for change in [later, |v: &mut Value| {
-        not_blocked(v);
-        later_seen(v);
-    }] {
-        let new = one(change);
-        let old = one(|v| {
-            change(v);
-            as_today(v);
-        });
-        for size in SIZES {
-            let (new, old) = (page(&new, size), page(&old, size));
-            // All but the attention line, which a narrow form doesn't name anyone on.
-            let body = |p: &str| {
-                p.lines()
-                    .enumerate()
-                    .filter(|(y, _)| *y != 1 || size.0 < 100)
-                    .map(|(_, l)| l.to_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            assert_eq!(body(&new), body(&old), "{size:?}");
-        }
-        let line = attention(&new, Screen::Overview, 171);
-        assert!(
-            line.ends_with("1st responder mac:orchestrator · 1m"),
-            "{line}"
-        );
-        let line = attention(&old, Screen::Overview, 171);
-        assert!(line.ends_with("1st responder mac:zed · 0 s"), "{line}");
+/// The one world as a server without `watching` answers, which draws today's.
+fn as_today(v: &mut Value) {
+    for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
+        let a = a.as_object_mut().unwrap();
+        a.remove("watching");
+        a.remove("watching_every_project");
     }
 }
 
+/// An agent with no subscription, seen later: today's first responder.
 fn later_seen(v: &mut Value) {
     let mut a = agent(v, "mac:scratch-1").clone();
     a["agent"] = json!("mac:zed");
@@ -192,6 +150,95 @@ fn later_seen(v: &mut Value) {
         .as_array_mut()
         .unwrap()
         .push(a);
+}
+
+#[test]
+fn one_orchestrator_is_drawn_as_today_where_today_names_it() {
+    for change in [|_: &mut Value| {}, not_blocked] {
+        let new = one(change);
+        let old = one(|v| {
+            change(v);
+            as_today(v);
+        });
+        for size in SIZES {
+            assert_eq!(page(&new, size), page(&old, size), "{size:?}");
+        }
+    }
+}
+
+#[test]
+fn one_orchestrator_is_named_wherever_a_first_responder_is() {
+    let s = one(|v| {
+        not_blocked(v);
+        later_seen(v);
+    });
+    let line = attention(&s, Screen::Overview, 171);
+    assert!(
+        line.ends_with("1st responder mac:orchestrator · 1m"),
+        "{line}"
+    );
+    for cols in [171, 130, 100] {
+        let p = words(&page(&s, (cols, 57)));
+        says(
+            &p,
+            &[
+                // The band, and WATCHING FOR YOU's row.
+                "◑ first responder mac:orchestrator",
+                "1st mac:orchestrator",
+                // The receipt's line stays today's: it is the silence rule's check.
+                "✓ first responder active · mac:zed",
+            ],
+            &["first responder mac:zed", "1st mac:zed"],
+        );
+    }
+    says(
+        &page(&s, (54, 90)),
+        &["first responder mac:orchestrator · 1m"],
+        &["mac:zed"],
+    );
+}
+
+/// `mac:orchestrator` watches `app` alone, and no other session watches anything, so
+/// the workers in `ops` and `web` have nobody.
+fn only_app(v: &mut Value) {
+    watch(v, "mac:orchestrator", &["app"]);
+    for other in OTHERS {
+        let id = match other {
+            "night-run" => "build-box:night-run".to_owned(),
+            other => format!("mac:{other}"),
+        };
+        watch(v, &id, &[]);
+    }
+}
+
+#[test]
+fn one_orchestrator_is_warned_of_a_busy_project_it_doesnt_watch() {
+    let s = one(|v| {
+        not_blocked(v);
+        only_app(v);
+    });
+    for cols in [171, 130, 100] {
+        says(
+            &page(&s, (cols, 57)),
+            &[
+                "✓ first responder active · mac:orch",
+                "▲ ops: no first responder",
+                "▲ web: no first responder",
+            ],
+            &["▲ app", "uwb: no first responder"],
+        );
+    }
+    // Quiet, its one line says so: no project repeats it.
+    let quiet = one(|v| {
+        not_blocked(v);
+        agent(v, "mac:orchestrator")["last_seen"] = ago(12);
+        agent(v, "build-box:orchestrator")["last_seen"] = ago(13);
+    });
+    says(
+        &page(&quiet, (171, 57)),
+        &["▲ first responder quiet 12m · mac:orchestrator"],
+        &["▲ app", "▲ ops", "▲ web"],
+    );
 }
 
 #[test]
@@ -666,4 +713,29 @@ fn words_of_column(page: &str) -> String {
         .collect();
     let words = column.join(" ");
     words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_named_orchestrator_always_has_a_band() {
+    // Fourth of the four (the newest of those first nowhere), and seen last, so the
+    // line names it.
+    let s = four(|v| {
+        not_blocked(v);
+        agent(v, "build-box:orch-4")["first_seen"] = ago(50);
+        agent(v, "build-box:orch-4")["last_seen"] = ago(0);
+    });
+    for cols in [171, 130, 100] {
+        let line = attention(&s, Screen::Overview, cols);
+        assert!(line.contains("build-box:orch-4"), "{line}");
+        says(
+            &words(&page(&s, (cols, 57))),
+            &[
+                "◑ mac:orchestrator 1st · app",
+                "◑ build-box:orchestrator 1st · ops · web",
+                "◑ build-box:orch-4 2nd · ops",
+                "+1 more → 3 Agents",
+            ],
+            &["◑ mac:orch-3"],
+        );
+    }
 }

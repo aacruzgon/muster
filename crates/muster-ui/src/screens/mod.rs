@@ -17,7 +17,9 @@ mod sheet;
 pub mod task;
 mod team;
 
+use jiff::Timestamp;
 use muster_api::CheckLevel;
+use muster_core::AgentId;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
 
@@ -630,20 +632,27 @@ fn unread_words(m: &Model<'_>, short: bool) -> (String, Ink) {
 /// Teal (an agent's voice) while it was seen within [`SEEN_WITHIN`]; gray once it has
 /// been quiet longer, or when there is none.
 fn responder_words(m: &Model<'_>, short: bool) -> (String, Ink) {
+    let words = |agent: &AgentId, kind: &str, last_seen: Timestamp| {
+        let ago = m.ago(last_seen);
+        let live = m.now.duration_since(last_seen) <= SEEN_WITHIN;
+        let ink = if live { Ink::Agent } else { Ink::Fg2 };
+        let text = match (short, live) {
+            (true, true) => format!("{agent} · {ago}"),
+            (true, false) => format!("{agent} · quiet {ago}"),
+            (false, true) => format!("{agent} · {kind} · active {ago} ago"),
+            (false, false) => format!("{agent} · {kind} · quiet {ago}"),
+        };
+        (text, ink)
+    };
+    // One current orchestrator is who the attention line names, so it is named here too.
+    if let Some(member) = m.team.only().map(|o| &o.member)
+        && let Some(last_seen) = member.last_seen
+    {
+        return words(&member.agent, &member.kind, last_seen);
+    }
     match &m.crew {
         Yours::Known(crew) => match &crew.first_responder {
-            Some(r) => {
-                let ago = m.ago(r.last_seen);
-                let live = m.now.duration_since(r.last_seen) <= SEEN_WITHIN;
-                let ink = if live { Ink::Agent } else { Ink::Fg2 };
-                let text = match (short, live) {
-                    (true, true) => format!("{} · {ago}", r.agent),
-                    (true, false) => format!("{} · quiet {ago}", r.agent),
-                    (false, true) => format!("{} · {} · active {ago} ago", r.agent, r.kind),
-                    (false, false) => format!("{} · {} · quiet {ago}", r.agent, r.kind),
-                };
-                (text, ink)
-            }
+            Some(r) => words(&r.agent, &r.kind, r.last_seen),
             None => ("none recorded".to_owned(), Ink::Fg3),
         },
         Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),
