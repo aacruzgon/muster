@@ -6059,11 +6059,8 @@ def snapshot(name, check_pane=True):
             why = ps.get("msg") or ps.get("kind") or "waiting on a prompt"
             st = set_status(d, "blocked", message="%s (answer in the pane)" % why)
             state = "blocked"
-    if read_pane and state != "closed" and meta.get("agent") == "codex" \
-            and os.path.exists(os.path.join(d, CODEX_GAVE_UP)) and pane_alive(meta):
-        with contextlib.suppress(FileNotFoundError):  # another `status` restarts it then
-            os.unlink(os.path.join(d, CODEX_GAVE_UP))
-            ensure_codex_watcher(d, name, meta)
+    if read_pane and meta.get("agent") == "codex":
+        restart_codex_watcher(d, name, meta)
     if read_pane and state == "working" and st.get("turn", 0) == 0 \
             and time.time() - meta.get("created", 0) > 5 and screen_has_trust_prompt(meta):
         st = dict(st, state="blocked", message="folder trust prompt: answer it in the pane")
@@ -6391,6 +6388,8 @@ def cmd_codex_watch(a):
     """Runs in the background for a Codex worker: records its state and reports, and pushes
     each report to the orchestrator, from the Codex daemon's events (outside Codex's sandbox)."""
     d = need_run(a.name)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(d, CODEX_GAVE_UP))
     meta = read_json(os.path.join(d, "meta.json"))
     cx_file = os.path.join(d, "codex.json")
     state = read_json(cx_file, {}) or {}
@@ -6961,7 +6960,7 @@ def cmd_revive(a):
             # `rex-agent resume NAME` points meta.json at the new pane, restarts the helpers and
             # registers itself with Rex, so the next restart brings the worker back on its own.
             meta.update(session=session, placement="tab")
-            write_json(os.path.join(d, "meta.json"), meta)
+            write_meta_keeping_watcher(d, meta)
             out = rex("window", "new", "-s", session, name, "-c", meta["cwd"], "--focus=false",
                       "--json", "--", SELF, "resume", name)
             res = json.loads(out.stdout)
@@ -6979,17 +6978,52 @@ def cmd_revive(a):
         print("nothing to revive" if not a.names else "", end="\n" if not a.names else "")
 
 
-def ensure_codex_watcher(d, name, meta):
-    """Start the Codex worker's watcher unless its recorded one is still running."""
-    wpid = meta.get("watcher_pid")
-    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
-        return
-    log = open(os.path.join(d, "watcher.log"), "a")
-    w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         start_new_session=True, close_fds=True)
-    meta["watcher_pid"] = w.pid
-    write_json(os.path.join(d, "meta.json"), meta)
+@contextlib.contextmanager
+def codex_watcher_lock(d):
+    """Held to start or stop a Codex worker's watcher, and to write back a meta.json read a
+    while ago, so `watcher_pid` names the one watcher there is. Not reentrant."""
+    import fcntl
+    with open(os.path.join(d, "watcher.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def ensure_codex_watcher(d, name, meta, restart=False):
+    """Start the Codex worker's watcher unless its recorded one is still running. `restart`
+    (for a watcher that gave up) also leaves a worker that is closed or being closed alone."""
+    path = os.path.join(d, "meta.json")
+    with codex_watcher_lock(d):
+        if restart and (load_status(d).get("state") == "closed" or closing_in_progress(d)):
+            return
+        fresh = read_json(path) or meta  # another caller may have started one since
+        wpid = fresh.get("watcher_pid")
+        if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
+            return
+        log = open(os.path.join(d, "watcher.log"), "a")
+        w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True, close_fds=True)
+        meta["watcher_pid"] = fresh["watcher_pid"] = w.pid
+        write_json(path, fresh)
+
+
+def restart_codex_watcher(d, name, meta):
+    """Start another watcher for one that gave up on a silent Rex (CODEX_GAVE_UP), once Rex
+    says the worker's pane is alive. The marker stays until the new watcher runs, so a call
+    made while the old one is still exiting doesn't lose the restart."""
+    if os.path.exists(os.path.join(d, CODEX_GAVE_UP)) and pane_alive(meta):
+        ensure_codex_watcher(d, name, meta, restart=True)
+
+
+def write_meta_keeping_watcher(d, meta):
+    """Write meta.json from a copy read a while ago (`resume`, `revive`), keeping the watcher a
+    `status` may have started since: losing its pid would get a second one started."""
+    path = os.path.join(d, "meta.json")
+    with codex_watcher_lock(d):
+        wpid = (read_json(path, {}) or {}).get("watcher_pid")
+        if wpid:
+            meta["watcher_pid"] = wpid
+        write_json(path, meta)
 
 
 def cmd_run(a):
@@ -7024,7 +7058,7 @@ def cmd_resume(a):
     # Its hooks' files from before don't say it is past its trust prompts this time (#242).
     meta["resumed_at"] = time.time()
     meta.pop("claude_pid", None)
-    write_json(os.path.join(d, "meta.json"), meta)
+    write_meta_keeping_watcher(d, meta)
     start_trust_watch(d, a.name, meta)
     if meta.get("agent") == "codex":
         if strip_codex_remote(cmd, meta) != cmd:
@@ -7169,7 +7203,8 @@ def cmd_close(a):
         closing = os.path.join(d, CLOSING_MARK)
         write_atomic(closing, "%d\n%s" % (os.getpid(), proc_start(os.getpid())))
         try:
-            stop_codex_watcher(meta, a.name)
+            with codex_watcher_lock(d):  # a restart under way records its watcher first
+                stop_codex_watcher(read_json(os.path.join(d, "meta.json")) or meta, a.name)
             turn_note, stopped = codex_stop_turn(meta, d)
             if stopped:
                 # A `tell` that passed its check just before the marker may have started a turn

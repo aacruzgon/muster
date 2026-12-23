@@ -13,8 +13,10 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1013,9 +1015,13 @@ class UnansweredPaneCheckTest(DeliverBase):
                     self.assertIn("watcher Rex hasn't answered for 60 min", f.read())
                 # Once Rex answers again, `status` starts a new watcher, once.
                 started = []
+
+                def start(dd, n, m, restart=False):  # as the new watcher does, at its start
+                    started.append(n)
+                    os.unlink(os.path.join(dd, self.ra.CODEX_GAVE_UP))
+
                 with self.rex_exits(0, '{"child": {"pid": 1}}'), \
-                        mock.patch.object(self.ra, "ensure_codex_watcher",
-                                          lambda dd, n, m: started.append(n)):
+                        mock.patch.object(self.ra, "ensure_codex_watcher", start):
                     self.ra.snapshot(name)
                     self.ra.snapshot(name)
                 self.assertEqual(started, [name])
@@ -1066,6 +1072,212 @@ class UnansweredPaneCheckTest(DeliverBase):
         with self.rex_exits(3):
             self.assertEqual(self.ra.agy_sessions(include_discovered=False), [])
         self.assertFalse(os.path.exists(path))
+
+
+class CodexWatcherRestartTest(DeliverBase):
+    """A Codex watcher that gave up on a silent Rex leaves `watcher-gave-up`, and `status` or
+    `tell` starts another: one, however many ask at once, and none for a worker being closed."""
+
+    def setUp(self):
+        super().setUp()
+        self.live, self.started, self.killed = {}, [], []
+        self.pane, self.on_popen = True, None
+        test, ra = self, self.ra
+
+        class Watcher:
+            def __init__(self, cmd, **kw):
+                time.sleep(0.02)  # long enough for another caller to get here too
+                self.pid = 900000 + len(test.started)
+                test.started.append(cmd[-1])
+                test.live[self.pid] = " ".join(cmd)
+                if test.on_popen:
+                    test.on_popen()
+
+        class Subprocess:
+            Popen = Watcher
+
+            def __getattr__(self, name):
+                return getattr(subprocess, name)
+
+        for name, fake in (("subprocess", Subprocess()),
+                           ("pid_alive", lambda p: int(p) in self.live or int(p) == os.getpid()),
+                           ("proc_command", lambda p: self.live.get(int(p), "")),
+                           ("proc_start", lambda p: "started"),
+                           ("pane_alive", lambda m: self.pane),
+                           ("rex_program_status", lambda m: None),
+                           ("screen_has_trust_prompt", lambda m: False)):
+            patch = mock.patch.object(ra, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def codex(self, name, gave_up=True, state="working", **meta):
+        meta = dict({"agent": "codex", "cwd": self.tmp.name, "launch": ["env", "codex"]}, **meta)
+        d, _ = self.make_run(name, **meta)
+        self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "th-1"})
+        self.ra.set_status(d, state)
+        if gave_up:
+            open(os.path.join(d, self.ra.CODEX_GAVE_UP), "w").close()
+        return d
+
+    def recorded(self, d):
+        return self.ra.read_json(os.path.join(d, "meta.json")).get("watcher_pid")
+
+    def resume(self, name, whoami=lambda: None, daemon=lambda: None):
+        def rex(*a, check=True, timeout=None):
+            whoami()
+            ids = {"session_id": "session:s", "block_id": "block:b"}
+            return argparse.Namespace(returncode=0, stdout=json.dumps(ids), stderr="")
+
+        with mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "start_codex_daemon", lambda *a: daemon()), \
+                mock.patch.object(self.ra, "codex_extra_roots", lambda *a: None), \
+                mock.patch.object(self.ra, "exec_worker", lambda *a: None):
+            self.ra.cmd_resume(argparse.Namespace(name=name))
+
+    def close(self, name, stop_turn=lambda: None):
+        def stopped(meta, d):
+            stop_turn()
+            return "", True
+
+        def kill(pid, sig):
+            self.killed.append(pid)
+            self.live.pop(pid, None)
+
+        with mock.patch.object(self.ra, "codex_stop_turn", stopped), \
+                mock.patch.object(self.ra, "close_worker_pane", lambda *a: ""), \
+                mock.patch.object(self.ra, "keeper_pid", lambda *a: None), \
+                mock.patch.object(self.ra, "CLOSE_SETTLE", 0), \
+                mock.patch.object(self.ra.os, "kill", kill), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_close(argparse.Namespace(name=name, done=False, blocked=None,
+                                                 remove_worktree=False, force=False))
+
+    def test_statuses_at_once_start_one_watcher_where_two_unlinks_can_succeed(self):
+        d = self.codex("c1")
+        real, ready = os.unlink, threading.Barrier(6)
+
+        def unlink(path, *a, **kw):  # APFS: two processes deleting one file can both succeed
+            with contextlib.suppress(FileNotFoundError):
+                real(path, *a, **kw)
+
+        def alive(meta):
+            ready.wait(5)
+            return True
+
+        with mock.patch.object(self.ra.os, "unlink", unlink), \
+                mock.patch.object(self.ra, "pane_alive", alive), \
+                mock.patch.object(self.ra, "pane_gone", lambda d, meta: (False, meta)):
+            threads = [threading.Thread(target=self.ra.snapshot, args=("c1",)) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(self.started, ["c1"])
+        self.assertEqual(self.recorded(d), 900000)
+
+    def test_a_status_while_resume_starts_the_worker_leaves_it_one_watcher(self):
+        # Before `resume` writes meta.json (Rex restores a pane under its old id), and after.
+        for name, when in (("r1", "whoami"), ("r2", "daemon")):
+            with self.subTest(when=when):
+                d = self.codex(name)
+                del self.started[:]
+                self.resume(name, **{when: lambda: self.ra.snapshot(name) and None})
+                self.assertEqual(self.started, [name])
+                self.assertIn(self.recorded(d), self.live)
+
+    def test_a_revive_keeps_the_watcher_a_status_started_meanwhile(self):
+        d = self.codex("v1", window="w1")
+
+        def command(name, dd, meta):
+            self.ra.snapshot("v1")
+            return ["codex"], ""
+
+        def rex(*a, check=True, timeout=None):
+            return argparse.Namespace(returncode=0, stdout='{"window_id": "w2"}', stderr="")
+
+        with mock.patch.object(self.ra, "revive_command", command), \
+                mock.patch.object(self.ra, "revive_pool_reserve", lambda *a: (None, "", False)), \
+                mock.patch.object(self.ra, "release_pool", lambda r: None), \
+                mock.patch.object(self.ra, "session_layout", lambda s: ([], [])), \
+                mock.patch.object(self.ra, "pane_process", lambda *a: {}), \
+                mock.patch.object(self.ra, "is_plain_shell", lambda i: True), \
+                mock.patch.object(self.ra, "REVIVE_SETTLE", 0), \
+                mock.patch.object(self.ra, "rex", rex), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_revive(argparse.Namespace(names=["v1"], session=None, dry_run=False))
+        self.assertEqual(self.started, ["v1"])
+        self.assertEqual(self.recorded(d), 900000)
+
+    def test_a_status_while_close_stops_the_turn_starts_no_watcher(self):
+        d = self.codex("k1")
+        self.close("k1", stop_turn=lambda: self.ra.snapshot("k1"))
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.ra.load_status(d)["state"], "closed")
+
+    def test_close_stops_a_watcher_a_status_is_starting(self):
+        d = self.codex("k2")
+        closing = threading.Thread(target=self.close, args=("k2",))
+
+        def close_meanwhile():  # the watcher runs, its pid not yet in meta.json
+            closing.start()
+            closing.join(0.5)
+
+        self.on_popen = close_meanwhile
+        self.ra.snapshot("k2")
+        closing.join(10)
+        self.assertEqual(self.killed, [900000])
+        self.assertEqual(self.ra.load_status(d)["state"], "closed")
+
+    def test_a_status_as_the_watcher_gives_up_does_not_lose_the_restart(self):
+        d = self.codex("l1", gave_up=False, watcher_pid=4242)
+        self.live[4242] = "rex-agent codex-watch l1"
+        real = self.ra.write_atomic
+
+        def write(path, *a, **kw):
+            real(path, *a, **kw)
+            if path.endswith(self.ra.CODEX_GAVE_UP):  # written, and the watcher not yet gone
+                self.pane = True
+                self.ra.snapshot("l1")
+                self.pane = None
+
+        class Daemon:
+            def __init__(self, **kw):
+                self.backlog = []
+
+            def result(self, *a, **kw):
+                return {"data": []}
+
+            def recv(self, timeout):
+                return None
+
+            def close(self):
+                pass
+
+        clock = iter(range(0, 10 ** 6, 1000))
+        self.pane = None
+        with mock.patch.object(self.ra, "write_atomic", write), \
+                mock.patch.object(self.ra, "Codex", Daemon), \
+                mock.patch.object(self.ra.time, "monotonic", lambda: next(clock)):
+            self.ra.cmd_codex_watch(argparse.Namespace(name="l1"))
+        del self.live[4242]
+        self.pane = True
+        self.ra.snapshot("l1")
+        self.assertEqual(self.started, ["l1"])
+        # The new watcher removes the marker as it starts.
+        self.assertTrue(os.path.exists(os.path.join(d, self.ra.CODEX_GAVE_UP)))
+        self.pane = False
+        with mock.patch.object(self.ra, "Codex", Daemon):
+            with mock.patch.object(self.ra.time, "time", iter(range(0, 10 ** 6, 20)).__next__):
+                self.ra.cmd_codex_watch(argparse.Namespace(name="l1"))
+        self.assertFalse(os.path.exists(os.path.join(d, self.ra.CODEX_GAVE_UP)))
+
+    def test_no_watcher_for_a_closed_worker_or_a_pane_that_is_not_alive(self):
+        self.codex("n1", state="closed")
+        self.ra.snapshot("n1")
+        self.codex("n2", state="done")
+        for self.pane in (False, None):
+            self.ra.snapshot("n2")
+        self.assertEqual(self.started, [])
 
 
 class StatusNoCheckTest(DeliverBase):
