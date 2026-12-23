@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use clap::builder::TypedValueParser;
 use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use muster_core::{
-    AgentId, ClaimToken, ExitCode, IdError, InboxWait, Lease, Machine, ProjectKey, PushTarget,
-    SearchText, TaskId,
+    AgentId, ClaimToken, DecisionAddressee, ExitCode, IdError, InboxWait, Lease, Machine,
+    ProjectKey, PushTarget, SearchText, TaskId,
 };
 
 use crate::config::EnvClaim;
@@ -159,6 +159,15 @@ pub enum Command {
     Push(PushArgs),
     /// The agents Muster has recorded, every machine's, with the tasks each holds.
     Agents(AgentsArgs),
+    /// A project's procedures, and the runs its tasks follow.
+    #[command(subcommand)]
+    Procedure(ProcedureCommand),
+    /// Report a step of a task's run: a pass, a failure, a new head or a retry.
+    #[command(subcommand)]
+    Step(StepCommand),
+    /// Raise a question on a task, or answer one.
+    #[command(subcommand)]
+    Decision(DecisionCommand),
     /// Manage projects and the repo-to-project mapping.
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -282,6 +291,266 @@ pub struct CreateArgs {
     /// The parent epic.
     #[arg(long)]
     pub parent: Option<TaskId>,
+    /// Start a run of the project's procedure of this name, in the same write: a start
+    /// that is refused creates no task.
+    #[arg(long, value_name = "NAME")]
+    pub procedure: Option<String>,
+    /// The run's start evidence, one `KEY=VALUE` per flag, typed by the procedure's
+    /// definition.
+    #[arg(long, value_name = "KEY=VALUE", requires = "procedure")]
+    pub evidence: Vec<EvidenceArg>,
+}
+
+/// One `--evidence KEY=VALUE`. The value is everything after the first `=`, and its type
+/// (`int`, `sha`, `text` or `task`) is the definition's, which the command reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceArg {
+    /// The field's name.
+    pub key: String,
+    /// Its value, as given.
+    pub value: String,
+}
+
+impl core::str::FromStr for EvidenceArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once('=') {
+            Some((key, value)) if !key.is_empty() => Ok(Self {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            }),
+            _ => Err("evidence is KEY=VALUE, such as pr=17".to_owned()),
+        }
+    }
+}
+
+/// `muster procedure`.
+#[derive(Debug, Subcommand)]
+pub enum ProcedureCommand {
+    /// Define the next version of a procedure in the project, from a TOML file; a task
+    /// step's `body` names a file, read and sent inline.
+    Define(ProcedureDefineArgs),
+    /// The project's procedures, the latest version of each; with `--runs`, the live runs.
+    List(ProcedureListArgs),
+    /// One of the project's procedures: its latest version, or `--version`'s.
+    Show(ProcedureShowArgs),
+    /// Start a run of the project's procedure on a task that has no live run.
+    Start(ProcedureStartArgs),
+    /// End a task's live run as detached, and leave the task as it is.
+    Detach(ProcedureDetachArgs),
+    /// Exit 0 if the task's run could pass STEP now, every earlier gate passed for its head;
+    /// exit 1 with the reason otherwise. It writes nothing.
+    Gate(ProcedureGateArgs),
+}
+
+/// `muster procedure define`.
+#[derive(Debug, Args)]
+pub struct ProcedureDefineArgs {
+    /// The definition, a TOML file.
+    pub file: PathBuf,
+}
+
+/// `muster procedure list`.
+#[derive(Debug, Args)]
+pub struct ProcedureListArgs {
+    /// List the live runs instead, every project's when none is found.
+    #[arg(long)]
+    pub runs: bool,
+    /// Only the runs at this step.
+    #[arg(long, requires = "runs")]
+    pub step: Option<String>,
+}
+
+/// `muster procedure show`.
+#[derive(Debug, Args)]
+pub struct ProcedureShowArgs {
+    /// The procedure's name.
+    pub name: String,
+    /// This version, such as the one a run pins; the latest when absent.
+    #[arg(long, value_name = "N")]
+    pub version: Option<NonZeroU32>,
+}
+
+/// `muster procedure start`.
+#[derive(Debug, Args)]
+pub struct ProcedureStartArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The procedure's name, in the task's project.
+    pub name: String,
+    /// Start evidence, one `KEY=VALUE` per flag.
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub evidence: Vec<EvidenceArg>,
+}
+
+/// `muster procedure detach`.
+#[derive(Debug, Args)]
+pub struct ProcedureDetachArgs {
+    /// The task.
+    pub id: TaskId,
+    /// Why; `-` reads it from stdin.
+    #[arg(long)]
+    pub reason: String,
+}
+
+/// `muster procedure gate`.
+#[derive(Debug, Args)]
+pub struct ProcedureGateArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The step to ask about, such as `merge`.
+    pub step: String,
+}
+
+/// `muster step`.
+#[derive(Debug, Subcommand)]
+pub enum StepCommand {
+    /// Pass the step the run is at, with its evidence, and a `work` step's report.
+    Pass(StepPassArgs),
+    /// Fail the step the run is at: the run goes back to the step's `on_fail`.
+    Fail(StepFailArgs),
+    /// Report the run's new head; a run past `on_new_head` goes back there.
+    Head(StepHeadArgs),
+    /// Enter the run's current step again as a new round: a `task` step makes a new task.
+    Retry(StepRetryArgs),
+}
+
+/// The claim token a step report sends: the task's own claim, or the claim on the task the
+/// run's `task` step created.
+///
+/// `MUSTER_TOKEN` isn't read by clap: the command sends it when `MUSTER_TASK` names this
+/// task or the task its run awaits, and never under `--force`. `Cli::parse_with_claim`
+/// reads `--token-fd`'s or `--token-socket`'s descriptor into [`StepTokenArgs::token`].
+#[derive(Debug, Args)]
+pub struct StepTokenArgs {
+    /// The claim token; when absent, `MUSTER_TOKEN` if `MUSTER_TASK` names this task or the
+    /// task its run's `task` step created.
+    #[arg(long, value_parser = ClaimTokenParser)]
+    pub token: Option<ClaimToken>,
+    /// Read the claim token from inherited file descriptor FD (3 or above), as for `close`.
+    /// Refused with `--token`.
+    #[arg(long, value_name = "FD", conflicts_with = "token", value_parser = fd_number)]
+    pub token_fd: Option<i32>,
+    /// Get the claim token over a socket, as for `close`. Refused with `--token` or
+    /// `--token-fd`.
+    #[arg(long, value_name = "FD", conflicts_with_all = ["token", "token_fd"],
+          value_parser = fd_number)]
+    pub token_socket: Option<i32>,
+}
+
+/// `muster step pass`.
+#[derive(Debug, Args)]
+pub struct StepPassArgs {
+    /// The task following the run.
+    pub id: TaskId,
+    /// The step the run is at.
+    pub step: String,
+    /// The claim token.
+    #[command(flatten)]
+    pub token: StepTokenArgs,
+    /// The step's evidence, one `KEY=VALUE` per flag, typed by the run's definition.
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub evidence: Vec<EvidenceArg>,
+    /// A `work` step's report, which the run's end closes the task with; `-` reads it
+    /// from stdin.
+    #[arg(long)]
+    pub report: Option<String>,
+    /// Pass a `work` step without the claim token, as for a dead worker's task. Refused
+    /// with a token flag; a `MUSTER_TOKEN` in the environment is ignored.
+    #[arg(long, conflicts_with_all = ["token", "token_fd", "token_socket"])]
+    pub force: bool,
+}
+
+/// `muster step fail`.
+#[derive(Debug, Args)]
+pub struct StepFailArgs {
+    /// The task following the run.
+    pub id: TaskId,
+    /// The step the run is at.
+    pub step: String,
+    /// The claim token.
+    #[command(flatten)]
+    pub token: StepTokenArgs,
+    /// Fields of a pass, of which only the head is used.
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub evidence: Vec<EvidenceArg>,
+    /// Why it failed; `-` reads it from stdin.
+    #[arg(long)]
+    pub reason: String,
+}
+
+/// `muster step head`.
+#[derive(Debug, Args)]
+pub struct StepHeadArgs {
+    /// The task following the run.
+    pub id: TaskId,
+    /// The new head: 40 or 64 lowercase hex digits.
+    #[arg(long)]
+    pub head: String,
+    /// The claim token, which makes its holder an author of the head.
+    #[command(flatten)]
+    pub token: StepTokenArgs,
+    /// Go back to a head the run has seen before, as for a branch reset to an earlier
+    /// commit. Refused with a token flag.
+    #[arg(long, conflicts_with_all = ["token", "token_fd", "token_socket"])]
+    pub force: bool,
+}
+
+/// `muster step retry`.
+#[derive(Debug, Args)]
+pub struct StepRetryArgs {
+    /// The task following the run.
+    pub id: TaskId,
+    /// The step the run is at.
+    pub step: String,
+}
+
+/// `muster decision`.
+#[derive(Debug, Subcommand)]
+pub enum DecisionCommand {
+    /// Raise a question on a task, for a person or a named agent to answer.
+    Raise(DecisionRaiseArgs),
+    /// Answer a question raised on a task.
+    Answer(DecisionAnswerArgs),
+}
+
+/// `muster decision raise`.
+#[derive(Debug, Args)]
+pub struct DecisionRaiseArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The question; `-` reads it from stdin.
+    #[arg(long)]
+    pub question: String,
+    /// Who must answer: `person` (the default), or an agent as `MACHINE:NAME`.
+    #[arg(long, value_name = "ADDRESSEE", value_parser = addressee)]
+    pub to: Option<DecisionAddressee>,
+    /// A possible answer, one per flag: at most 10, none empty.
+    #[arg(long)]
+    pub option: Vec<String>,
+}
+
+/// `muster decision answer`.
+#[derive(Debug, Args)]
+pub struct DecisionAnswerArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The decision's number on the task.
+    pub n: NonZeroU32,
+    /// The answer; `-` reads it from stdin.
+    #[arg(long)]
+    pub answer: String,
+    /// Fail the `decision` step the run waits at, in the same write: the run goes back to
+    /// its `on_fail`.
+    #[arg(long)]
+    pub send_back: bool,
+}
+
+/// A `--to`: `person`, or an agent's full id.
+fn addressee(s: &str) -> Result<DecisionAddressee, String> {
+    DecisionAddressee::try_from(s.to_owned())
+        .map_err(|_| "`person`, or an agent as MACHINE:NAME, such as mac:orch".to_owned())
 }
 
 /// `muster edit`.
@@ -821,6 +1090,18 @@ impl Cli {
                 }
                 Command::Block(a)
             }
+            Command::Step(mut step) => {
+                // Only the descriptors here: which task's claim `MUSTER_TOKEN` is for, this
+                // task's or the one its run awaits, the command finds out from the run.
+                if let StepCommand::Pass(StepPassArgs { token, .. })
+                | StepCommand::Fail(StepFailArgs { token, .. })
+                | StepCommand::Head(StepHeadArgs { token, .. }) = &mut step
+                    && let Some(t) = token_from_descriptor(token.token_fd, token.token_socket)?
+                {
+                    token.token = Some(t);
+                }
+                Command::Step(step)
+            }
             Command::Renew(mut a) => {
                 a.token.with_env_token(env, "renew")?;
                 Command::Renew(a)
@@ -1074,6 +1355,157 @@ mod tests {
             panic!("not run");
         };
         assert_eq!(args.command, ["sh", "-c", "x", "--json", "--next"]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every procedure, step and decision command line, one assertion each"
+    )]
+    fn the_procedure_commands_take_what_the_design_names_and_refuse_the_rest() {
+        assert!(parses(&["procedure", "define", "pr.toml"]));
+        assert!(parses(&["procedure", "list"]));
+        assert!(parses(&["procedure", "list", "--runs", "--step", "ci"]));
+        // `--step` filters runs only.
+        assert!(!parses(&["procedure", "list", "--step", "ci"]));
+        assert!(parses(&["procedure", "show", "pr", "--version", "2"]));
+        assert!(!parses(&["procedure", "show", "pr", "--version", "0"]));
+        assert!(parses(&[
+            "procedure",
+            "start",
+            "uwb-1",
+            "pr",
+            "--evidence",
+            "issue=303"
+        ]));
+        assert!(!parses(&[
+            "procedure",
+            "start",
+            "uwb-1",
+            "pr",
+            "--evidence",
+            "issue"
+        ]));
+        assert!(!parses(&["procedure", "detach", "uwb-1"]));
+        assert!(parses(&["procedure", "gate", "uwb-1", "merge"]));
+        // `--evidence` starts a run, so it needs the procedure.
+        assert!(parses(&[
+            "create",
+            "t",
+            "--procedure",
+            "pr",
+            "--evidence",
+            "issue=1"
+        ]));
+        assert!(!parses(&["create", "t", "--evidence", "issue=1"]));
+        assert!(parses(&[
+            "step", "pass", "uwb-1", "build", "--force", "--report", "-"
+        ]));
+        assert!(!parses(&[
+            "step", "pass", "uwb-1", "build", "--force", "--token", TOKEN
+        ]));
+        assert!(!parses(&[
+            "step",
+            "pass",
+            "uwb-1",
+            "build",
+            "--force",
+            "--token-fd",
+            "3"
+        ]));
+        // A failure needs its reason, and is never forced.
+        assert!(!parses(&["step", "fail", "uwb-1", "ci"]));
+        assert!(!parses(&[
+            "step", "fail", "uwb-1", "ci", "--reason", "r", "--force"
+        ]));
+        assert!(parses(&[
+            "step", "head", "uwb-1", "--head", "abc", "--force"
+        ]));
+        assert!(!parses(&["step", "head", "uwb-1"]));
+        assert!(!parses(&[
+            "step", "retry", "uwb-1", "audit", "--token", TOKEN
+        ]));
+        assert!(parses(&[
+            "decision",
+            "raise",
+            "uwb-1",
+            "--question",
+            "-",
+            "--option",
+            "a"
+        ]));
+        assert!(parses(&[
+            "decision",
+            "raise",
+            "uwb-1",
+            "--question",
+            "q",
+            "--to",
+            "person"
+        ]));
+        assert!(parses(&[
+            "decision",
+            "raise",
+            "uwb-1",
+            "--question",
+            "q",
+            "--to",
+            "mac:orch"
+        ]));
+        // An agent is named in full: a bare name could be another machine's agent.
+        assert!(!parses(&[
+            "decision",
+            "raise",
+            "uwb-1",
+            "--question",
+            "q",
+            "--to",
+            "orch"
+        ]));
+        assert!(parses(&[
+            "decision",
+            "answer",
+            "uwb-1",
+            "1",
+            "--answer",
+            "-",
+            "--send-back"
+        ]));
+        assert!(!parses(&[
+            "decision", "answer", "uwb-1", "0", "--answer", "a"
+        ]));
+    }
+
+    #[test]
+    fn a_step_report_reads_its_token_descriptor_and_leaves_muster_token_to_the_command() {
+        let step = |args: &[&str], env: &EnvClaim| match with_env(args, env).unwrap().command {
+            Command::Step(
+                StepCommand::Pass(StepPassArgs { token, .. })
+                | StepCommand::Fail(StepFailArgs { token, .. })
+                | StepCommand::Head(StepHeadArgs { token, .. }),
+            ) => token.token.map(|t| t.expose().to_owned()),
+            other => panic!("{other:?}"),
+        };
+        // Whose claim `MUSTER_TOKEN` is, the command finds out from the run.
+        assert_eq!(
+            step(&["step", "pass", "uwb-1", "build"], &env_for_uwb_1()),
+            None
+        );
+        #[cfg(unix)]
+        for args in [
+            &["step", "pass", "uwb-1", "build"][..],
+            &["step", "fail", "uwb-1", "ci", "--reason", "r"],
+            &["step", "head", "uwb-1", "--head", "abc"],
+        ] {
+            let fd = pipe_with(&format!("{OTHER}\n")).to_string();
+            let mut args = args.to_vec();
+            args.extend(["--token-fd", &fd]);
+            assert_eq!(
+                step(&args, &env_for_uwb_1()),
+                Some(OTHER.to_owned()),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
