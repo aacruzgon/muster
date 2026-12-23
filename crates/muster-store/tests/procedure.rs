@@ -56,6 +56,11 @@ fn a_run_goes_from_its_tasks_creation_to_its_close() {
             return;
         };
         let task = following(&store, "Fix it").await;
+        assert_eq!(
+            rev(&store, &task).await,
+            1,
+            "a task and its run, one revision"
+        );
         let working = claim(&store, WORKER, &task).await;
         let head = sha(1);
         let build = with(passing(&task, "build", &head), token(&working));
@@ -888,6 +893,84 @@ fn a_held_void_audit_with_a_run_of_its_own_closes_it_when_the_claim_ends() {
                 assert_eq!(ended.status(), Status::Closed, "{how}: {id}");
             }
         }
+    });
+}
+
+/// The report is written in the event of the `work` step's pass, even when a new head passed a
+/// `decision` step on its way, in an event before it.
+#[test]
+fn a_report_is_written_in_the_work_steps_event() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let rework = json!({"name": "rework", "head": "head", "on_new_head": "ask", "step": [
+            {"name": "ask", "kind": "decision", "next": "build"},
+            {"name": "build", "kind": "work", "evidence": {"head": "sha"}, "next": "audit"},
+            {"name": "audit", "kind": "task", "task": {"title": "Audit", "body": ""}}]});
+        define(&store, &rework).await;
+        let mut own = start("rework");
+        own.evidence.clear();
+        let task = create(&store, "reworked").await;
+        let started = store
+            .start_procedure(&at(ORCH), &task, &own, &response)
+            .await;
+        let _ = started.unwrap();
+        let held = claim(&store, WORKER, &task).await;
+        let mut build = with(passing(&task, "build", &sha(1)), token(&held));
+        build.evidence = evidence(json!({"head": sha(1)}));
+        let _ = send(&store, &at(WORKER), build).await.unwrap();
+        let history = events(&server, &task).await;
+        // The pass of `build` is the last event, and the only one that tells the report. Before
+        // it, the new head reset the run to `ask`, which passed on its own.
+        let verbs = verbs(&history);
+        assert_eq!(
+            verbs[verbs.len() - 3..],
+            ["step_reset", "step_passed", "step_passed"]
+        );
+        let told: Vec<usize> = (0..history.len())
+            .filter(|n| history[*n]["after"]["report"].as_str().is_some())
+            .collect();
+        assert_eq!(told, [history.len() - 1], "{history:?}");
+        assert_eq!(history[told[0]]["after"]["step"], json!("audit"));
+    });
+}
+
+/// A run's end closes its task as `done`, which makes ready what the task blocked: its `rev`
+/// moves, as any close's does, so a claim of it that read it as blocked conflicts.
+#[test]
+fn a_runs_end_bumps_what_its_task_blocked() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let solo = json!({"name": "solo", "step": [{"name": "build", "kind": "work"}]});
+        define(&store, &solo).await;
+        let mut own = start("solo");
+        own.evidence.clear();
+        let task = fresh(
+            store
+                .create_task_with_run(&at(ORCH), new_task("blocker"), &own, &response)
+                .await
+                .unwrap(),
+        )
+        .id;
+        let waiting = create(&store, "waiting").await;
+        let link =
+            muster_core::Link::new(muster_core::LinkKind::Blocks, task.clone(), waiting.clone());
+        let _ = fresh(
+            store
+                .link(&at(ORCH), link.unwrap(), &response)
+                .await
+                .unwrap(),
+        );
+        let before = rev(&store, &waiting).await;
+        let held = claim(&store, WORKER, &task).await;
+        let mut build = with(passing(&task, "build", &sha(1)), token(&held));
+        build.evidence.clear();
+        let ended = send(&store, &at(WORKER), build).await.unwrap();
+        assert_eq!(ended.status(), Status::Closed);
+        assert_eq!(rev(&store, &waiting).await, before + 1);
     });
 }
 

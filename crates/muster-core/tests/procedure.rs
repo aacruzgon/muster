@@ -1406,6 +1406,70 @@ fn no_event_carries_the_report_and_the_last_names_the_spawned_task() {
     assert_eq!(named.last(), Some(&true));
 }
 
+/// The report is the `work` step's, so it is written in that step's event even when the pass
+/// carries a new head that enters a `decision` step first: that step passes on its own, in an
+/// event before the work step's.
+#[test]
+fn the_work_steps_event_gives_the_report_after_a_new_head_passes_a_decision() {
+    let steps = json!([
+        {"name": "ask", "kind": "decision", "next": "build"},
+        {"name": "build", "kind": "work", "evidence": {"head": "sha"}, "next": "audit"},
+        {"name": "audit", "kind": "task", "task": {"title": "Audit", "body": ""}}
+    ]);
+    let mut world = World::new();
+    let named = json!({"name": "pr", "head": "head", "on_new_head": "ask", "step": steps});
+    world.definition = serde_json::from_value(named).unwrap();
+    world.definition.validate().unwrap();
+    world.run.step = "build".into();
+    world.run.head = Some(sha(1));
+    world.run.heads.insert(sha(1));
+    let at_two = evidence("build", &sha(2));
+    let change = world
+        .decide(WORKER, &holding(0), None, passing("build", &at_two))
+        .unwrap();
+    let gave: Vec<(EventVerb, bool)> = change
+        .events
+        .iter()
+        .map(|e| (e.verb, e.gave_report))
+        .collect();
+    assert_eq!(
+        gave,
+        [
+            (EventVerb::StepReset, false),
+            (EventVerb::StepPassed, false),
+            (EventVerb::StepPassed, true),
+        ],
+        "the decision's pass is the first and gives no report"
+    );
+    assert_eq!(change.run.report.as_deref(), Some("built"));
+}
+
+/// Whoever fails a `work` step did the work, so the run records them as an author, as a pass
+/// does: the one who sends the work back may not audit it either.
+#[test]
+fn a_failed_work_step_records_its_holder_as_an_author() {
+    let steps = json!([
+        {"name": "first", "kind": "work", "next": "second"},
+        {"name": "second", "kind": "work", "on_fail": "first"}
+    ]);
+    let mut world = World::new();
+    world.definition = serde_json::from_value(json!({"name": "pr", "step": steps})).unwrap();
+    world.definition.validate().unwrap();
+    world.run.step = "second".into();
+    world.run.authors.clear();
+    // The claim ended, and the failure revives it, so the run has not met its holder before:
+    // only the failure can name it an author.
+    world.parent = ended(&world.parent, ClaimEnd::Expired);
+    let fail = StepAction::Fail {
+        step: "second",
+        head: None,
+        reason: "not this way",
+    };
+    let change = world.decide(WORKER, &holding(0), None, fail).unwrap();
+    assert_eq!(change.run.step, "first");
+    assert!(change.run.authors.contains(&agent(WORKER)));
+}
+
 /// A live run keeps its task from being closed as `done`, by its holder and by `--force`; any
 /// other outcome goes through, and abandons the run with the round it awaits.
 #[test]

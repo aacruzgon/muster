@@ -471,3 +471,84 @@ async fn a_task_whose_run_waits_is_not_announced_as_ready() {
     running.abort();
     let _ = running.await;
 }
+
+/// A task spawned for a round that is void isn't announced as ready when its last blocker
+/// closes. The store never leaves one `open`: it is closed, or held until its holder closes it.
+/// So this one is made by hand, as a restored or damaged database could have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_spawned_for_a_void_round_is_not_announced_as_ready() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    let subscription = json!({"notices": ["ready"]});
+    rig.call(ORCH, "subscribe", "/subscriptions", Some(subscription), 200)
+        .await;
+    let definition = pr();
+    let path = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", path, Some(definition), 200)
+        .await;
+    for (title, extra) in [
+        ("blocker", json!({})),
+        (
+            "follows",
+            json!({"procedure": "pr", "evidence": {"issue": 9}}),
+        ),
+    ] {
+        let mut task = json!({"project": "uwb", "title": title});
+        task.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+            .await;
+    }
+    let built = json!({"outcome": "pass", "evidence": {"head": HEAD}, "report": "built",
+        "force": true});
+    rig.report(WORKER, "uwb-2", "build", built, 200).await;
+    let green = json!({"outcome": "pass", "evidence": {"head": HEAD}});
+    rig.report(ORCH, "uwb-2", "ci", green, 200).await;
+    // uwb-3 is the audit. Its round goes void with the run, which closes it; then it is made
+    // `open` again by hand, behind the blocker.
+    let detach = json!({"reason": "by hand"});
+    let path = "/tasks/uwb-2/procedure/detach";
+    rig.call(ORCH, "detachProcedure", path, Some(detach), 200)
+        .await;
+    let link = json!({"kind": "blocks", "to": "uwb-3"});
+    rig.call(ORCH, "linkTask", "/tasks/uwb-1/links", Some(link), 201)
+        .await;
+    let plain = json!({"project": "uwb", "title": "plain"});
+    rig.call(ORCH, "createTask", "/tasks", Some(plain), 201)
+        .await;
+    let link = json!({"kind": "blocks", "to": "uwb-4"});
+    rig.call(ORCH, "linkTask", "/tasks/uwb-1/links", Some(link), 201)
+        .await;
+    let reopened = "UPDATE task:['uwb', 3] SET status = 'open', outcome = NONE, closed_at = NONE, \
+                    report = NONE;";
+    rig._server.sql(reopened).await.unwrap();
+    let cursor = rig.dir.path().join("cursor");
+    notifier::write_cursor(&cursor, Versionstamp::at(Timestamp::now()).unwrap()).unwrap();
+    let running = tokio::spawn(notifier::run(rig.state.clone()));
+    let close = json!({"outcome": "wontfix"});
+    rig.call(ORCH, "closeTask", "/tasks/uwb-1/close", Some(close), 200)
+        .await;
+    let announced = async || -> Vec<String> {
+        let inbox = rig
+            .call(ORCH, "listInbox", "/inbox?after=0", None, 200)
+            .await;
+        let notices = inbox["notices"].as_array().unwrap().iter();
+        notices
+            .map(|n| n["task"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // The close's notices are written together, so uwb-3's would be here with uwb-4's.
+    for _ in 0..100 {
+        if announced().await.iter().any(|t| t == "uwb-4") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let all = announced().await;
+    assert!(all.contains(&"uwb-4".to_owned()), "{all:?}");
+    assert!(!all.contains(&"uwb-3".to_owned()), "{all:?}");
+    running.abort();
+    let _ = running.await;
+}
