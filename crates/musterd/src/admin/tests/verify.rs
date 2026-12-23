@@ -994,7 +994,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 13\n"
+         verify: the database records no schema migration, the manifest 14\n"
     );
     assert!(ran.result.is_err());
 }
@@ -1007,7 +1007,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 14, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 15, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -1016,7 +1016,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
-    assert!(chain(error).contains("this binary checks schema 13"));
+    assert!(chain(error).contains("this binary checks schema 14"));
 }
 
 #[tokio::test]
@@ -1045,7 +1045,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 13"), "{shown}");
+    assert!(shown.contains("this binary checks schema 14"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's
