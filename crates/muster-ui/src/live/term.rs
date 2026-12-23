@@ -8,9 +8,14 @@
 //! has taken nothing for [`HELD_WAIT`] loses the input it has no room for, so a quit
 //! behind it is still read. A pane that stops reading is given up on by the view's writes
 //! ([`super::out`]); if the view is held up elsewhere, [`Quit`] ends the process itself.
+//!
+//! A panic's message goes to the pane by those writes too, with the reset of its modes,
+//! and line mode comes back only once the view is ending.
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io::{self, Write as _};
 use std::os::fd::AsFd;
+use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
@@ -101,10 +106,16 @@ impl Pane {
         let view = thread::current().id();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            // The view's panic ends it, so its input is left alone first; after another
-            // thread's the view runs on, and still needs it.
-            give_back(&restore, thread::current().id() == view);
-            previous(info);
+            // The view's panic ends it; after another thread's the view runs on.
+            let ending = thread::current().id() == view;
+            if errors_to_pane() {
+                // Written by the view's own writes: a blocking one, on a pane that takes
+                // nothing, would hold the terminal and keep every later reset out.
+                give_back(&restore, ending, &format!("{LEAVE}{}", report(info)));
+            } else {
+                give_back(&restore, ending, LEAVE);
+                previous(info);
+            }
         }));
         Ok(Self { saved })
     }
@@ -121,22 +132,43 @@ const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\
 pub(crate) const LEAVE: &str = "\x1b[?2048l\x1b[?2031l\x1b[?1004l\
 \x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 
-/// Resets the pane's modes and its line discipline, for a view that is `ending` after
-/// its input is let go of. Nothing more can be done if the pane is already gone, so
-/// failures are ignored; running it twice is harmless.
-fn give_back(saved: &Termios, ending: bool) {
-    out::restore(LEAVE);
+/// Resets the pane's modes, by writing `leave`, and for a view that is `ending` its line
+/// discipline, after its input is let go of. A view that runs on goes on reading, so it
+/// keeps the raw mode: left in a read when line mode came back, the reader could keep the
+/// process from ending ([`Hold`]). Nothing more can be done if the pane is already gone,
+/// so failures are ignored; running it twice is harmless.
+fn give_back(saved: &Termios, ending: bool, leave: &str) {
+    out::restore(leave);
     // Read until now, so what the pane sent before its reports were off isn't left for
     // the shell.
     if ending {
         INPUT.let_go();
+        let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
     }
-    let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
+}
+
+/// Whether standard error is the pane itself, rather than sent elsewhere (`2>log`).
+fn errors_to_pane() -> bool {
+    let errors = termios::ttyname(io::stderr(), Vec::new()).ok();
+    errors.is_some_and(|e| termios::ttyname(io::stdout(), Vec::new()).is_ok_and(|o| o == e))
+}
+
+/// A panic in words, as Rust's own hook says it, with the backtrace `RUST_BACKTRACE`
+/// asks for. Each line ends with a carriage return: the pane may still be raw.
+fn report(info: &PanicHookInfo<'_>) -> String {
+    let thread = thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    let mut text = format!("thread '{name}' {info}\n");
+    let trace = Backtrace::capture();
+    if trace.status() == BacktraceStatus::Captured {
+        text = format!("{text}stack backtrace:\n{trace}");
+    }
+    text.replace('\n', "\r\n")
 }
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        give_back(&self.saved, true);
+        give_back(&self.saved, true, LEAVE);
     }
 }
 
@@ -695,7 +727,344 @@ fn background(body: &[u8]) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, parse};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{self, LocalModes};
+
+    use super::{INPUT, Input, LEAVE, parse};
+
+    /// The case a child process of these tests runs on a pane of its own.
+    const CASE: &str = "MUSTER_UI_TEST_PANE";
+    /// The directory where it and the test leave marks for each other.
+    const MARKS: &str = "MUSTER_UI_TEST_MARKS";
+
+    /// What runs in the child: the real pane on real standard input and output, in a
+    /// process whose panic hook and input are its own. Run with the other tests, it does
+    /// nothing.
+    #[test]
+    fn in_a_pane() {
+        let (Ok(case), Some(marks)) = (std::env::var(CASE), std::env::var_os(MARKS)) else {
+            return;
+        };
+        let marks = Path::new(&marks);
+        let pane = super::Pane::enter().expect("the pane taken");
+        match case.as_str() {
+            "drop" => {
+                let watch = watch_let_go(marks);
+                drop(pane);
+                finish(watch);
+                assert!(!raw(), "the pane is still raw");
+            }
+            "view panic" => {
+                let watch = watch_let_go(marks);
+                assert!(catch_unwind(|| panic!("the view broke")).is_err());
+                finish(watch);
+                assert!(!raw(), "the pane is still raw");
+            }
+            "other panic" => {
+                let watch = watch_let_go(marks);
+                assert!(thread::spawn(|| panic!("a reader broke")).join().is_err());
+                finish(watch);
+                assert!(raw(), "line mode is back under a view that runs on");
+                drop(pane);
+                assert!(!raw(), "the pane is still raw");
+            }
+            "forced exit" => {
+                let _watch = watch_let_go(marks);
+                pane.quit(|| {}).ask(super::Asked::Key);
+                // The view, held up: the process ends without it.
+                thread::sleep(Duration::from_secs(60));
+            }
+            "stalled panic" => {
+                let _inputs = super::reader(pane.quit(|| {}));
+                mark(marks, "ready");
+                until("never told to go", || marks.join("go").exists());
+                mark(marks, "panicking");
+                let ended = catch_unwind(AssertUnwindSafe(move || {
+                    let _pane = pane;
+                    // Far more than a pane that reads nothing has room for.
+                    panic!("{}", "x".repeat(1 << 20));
+                }));
+                // Straight out: the test harness's own words would wait on the pane.
+                signal_hook::low_level::exit(if ended.is_err() { 7 } else { 1 });
+            }
+            other => panic!("no case {other}"),
+        }
+    }
+
+    fn raw() -> bool {
+        !termios::tcgetattr(io::stdin())
+            .expect("the pane's modes")
+            .local_modes
+            .contains(LocalModes::ICANON)
+    }
+
+    /// A pseudo-terminal: the terminal's end, and what opens the program's.
+    fn pty() -> (File, impl Fn() -> File) {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a pseudo-terminal");
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).expect("set");
+        grantpt(&master).expect("granted");
+        unlockpt(&master).expect("unlocked");
+        let name = ptsname(&master, Vec::new()).expect("a name");
+        let noctty = i32::try_from(OpenptFlags::NOCTTY.bits()).expect("a flag");
+        let open = move || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(noctty)
+                .open(name.to_str().expect("UTF-8"))
+                .expect("the program end")
+        };
+        (File::from(master), open)
+    }
+
+    fn mark(marks: &Path, name: &str) {
+        std::fs::write(marks.join(name), "").expect("marked");
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Marks, in `let go`, whether the pane was still raw when its input was let go of.
+    /// It holds what the input is read under, so whoever lets go waits for it, and is
+    /// seen waiting. No reader runs meanwhile.
+    fn watch_let_go(marks: &Path) -> (mpsc::Sender<()>, JoinHandle<()>) {
+        let seen = marks.join("let go");
+        let (held, holding) = mpsc::channel();
+        let (over, ended) = mpsc::channel::<()>();
+        let watch = thread::spawn(move || {
+            let _reading = INPUT.reading.lock().expect("not poisoned");
+            held.send(()).expect("awaited");
+            while !INPUT.let_go.load(Ordering::SeqCst) {
+                if ended.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::write(seen, if raw() { "raw" } else { "cooked" }).expect("marked");
+        });
+        holding.recv().expect("held");
+        (over, watch)
+    }
+
+    fn finish((over, watch): (mpsc::Sender<()>, JoinHandle<()>)) {
+        drop(over);
+        watch.join().expect("the watch ends");
+    }
+
+    /// [`in_a_pane`] running a case, and the test's end of its pane.
+    struct InAPane {
+        child: Child,
+        slave: File,
+        /// The pane's end opened once more, for the test to fill without changing how
+        /// the child's writes go.
+        fill: File,
+        marks: tempfile::TempDir,
+        /// Set while the test reads nothing from the pane.
+        stalled: Arc<AtomicBool>,
+        over: Arc<AtomicBool>,
+        /// Returns what was read, and the terminal's end, which keeps the pane open.
+        reading: Option<JoinHandle<(Vec<u8>, File)>>,
+    }
+
+    impl InAPane {
+        fn start(case: &str, errors: Option<&Path>) -> Self {
+            let (master, open) = pty();
+            let (slave, fill) = (open(), open());
+            rustix::io::ioctl_fionbio(&fill, true).expect("non-blocking");
+
+            let marks = tempfile::tempdir().expect("a temporary directory");
+            let stdio = || Stdio::from(slave.try_clone().expect("cloned"));
+            let errors =
+                errors.map_or_else(stdio, |path| Stdio::from(File::create(path).expect("made")));
+            let child = Command::new(std::env::current_exe().expect("this test"))
+                .args(["--exact", "live::term::tests::in_a_pane", "--nocapture"])
+                .env(CASE, case)
+                .env(MARKS, marks.path())
+                .env_remove("RUST_BACKTRACE")
+                .stdin(stdio())
+                .stdout(stdio())
+                .stderr(errors)
+                .spawn()
+                .expect("the child starts");
+
+            let (stalled, over) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+            let reading = {
+                let mut from = master;
+                let (stalled, over) = (Arc::clone(&stalled), Arc::clone(&over));
+                thread::spawn(move || {
+                    let mut all = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    let wait = Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 50_000_000,
+                    };
+                    loop {
+                        if stalled.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(5));
+                        } else if poll(&mut [PollFd::new(&from, PollFlags::IN)], Some(&wait))
+                            != Ok(0)
+                        {
+                            let n = from.read(&mut buf).expect("read");
+                            all.extend_from_slice(&buf[..n]);
+                        } else if over.load(Ordering::SeqCst) {
+                            return (all, from);
+                        }
+                    }
+                })
+            };
+            Self {
+                child,
+                slave,
+                fill,
+                marks,
+                stalled,
+                over,
+                reading: Some(reading),
+            }
+        }
+
+        /// How it ended, everything it wrote, and whether line mode is back.
+        fn end(&mut self) -> (ExitStatus, String, bool) {
+            let end = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                if let Some(status) = self.child.try_wait().expect("waited") {
+                    break status;
+                }
+                assert!(Instant::now() < end, "the child is still running");
+                thread::sleep(Duration::from_millis(10));
+            };
+            self.stalled.store(false, Ordering::SeqCst);
+            self.over.store(true, Ordering::SeqCst);
+            let (out, _master) = self.reading.take().expect("once").join().expect("read");
+            let cooked = termios::tcgetattr(&self.slave)
+                .expect("the pane's modes")
+                .local_modes
+                .contains(LocalModes::ICANON);
+            (status, String::from_utf8_lossy(&out).into_owned(), cooked)
+        }
+
+        /// What the child saw when the input was let go of, if it was.
+        fn let_go(&self) -> Option<String> {
+            std::fs::read_to_string(self.marks.path().join("let go")).ok()
+        }
+    }
+
+    impl Drop for InAPane {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.over.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_dropped_pane_lets_go_of_the_input_before_line_mode_comes_back() {
+        let mut pane = InAPane::start("drop", None);
+        let (status, out, cooked) = pane.end();
+        assert!(status.success() && cooked, "{status:?} {out}");
+        assert_eq!(pane.let_go().as_deref(), Some("raw"), "{out}");
+    }
+
+    #[test]
+    fn the_views_panic_lets_go_of_the_input_and_says_why_on_the_pane() {
+        let mut pane = InAPane::start("view panic", None);
+        let (status, out, cooked) = pane.end();
+        assert!(status.success() && cooked, "{status:?} {out}");
+        assert_eq!(pane.let_go().as_deref(), Some("raw"), "{out}");
+        // The pane's modes reset, then the message, on the screen that stays.
+        let said = out.split_once(LEAVE).map(|(_, after)| after);
+        assert!(
+            said.is_some_and(|s| s.contains("panicked at ") && s.contains("the view broke\r\n")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn another_threads_panic_leaves_the_input_to_the_view() {
+        let mut pane = InAPane::start("other panic", None);
+        let (status, out, cooked) = pane.end();
+        // The child checks that line mode stays off while its view runs on.
+        assert!(status.success() && cooked, "{status:?} {out}");
+        assert_eq!(pane.let_go(), None, "{out}");
+        assert!(out.contains("a reader broke\r\n"), "{out}");
+    }
+
+    #[test]
+    fn a_view_ended_without_itself_lets_go_of_the_input_first() {
+        let mut pane = InAPane::start("forced exit", None);
+        let (status, out, cooked) = pane.end();
+        assert!(status.success() && cooked, "{status:?} {out}");
+        assert_eq!(pane.let_go().as_deref(), Some("raw"), "{out}");
+    }
+
+    #[test]
+    fn a_panic_on_a_stalled_pane_still_resets_its_modes() {
+        let mut pane = InAPane::start("stalled panic", None);
+        let marks = pane.marks.path().to_owned();
+        until("the child never took the pane", || {
+            marks.join("ready").exists()
+        });
+        // Nothing more is read, and what room is left is filled.
+        pane.stalled.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        let wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        while poll(&mut [PollFd::new(&pane.fill, PollFlags::OUT)], Some(&wait)) != Ok(0) {
+            if rustix::io::write(&pane.fill, &[b'a'; 1024]).is_err() {
+                break;
+            }
+        }
+        mark(&marks, "go");
+        until("the child never panicked", || {
+            marks.join("panicking").exists()
+        });
+        // Into the message, which waits for the pane until the view is asked to end.
+        thread::sleep(Duration::from_millis(500));
+        kill_process(Pid::from_child(&pane.child), Signal::TERM).expect("signalled");
+        // Read again only once it has ended, so what it wrote is what fitted.
+        let end = Instant::now() + Duration::from_secs(30);
+        while pane.child.try_wait().expect("waited").is_none() {
+            assert!(Instant::now() < end, "the child is still running");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (status, out, cooked) = pane.end();
+        let tail = &out[out.len().saturating_sub(200)..];
+        assert_eq!(status.code(), Some(7), "{status:?} {tail:?}");
+        assert!(cooked, "the pane is still raw");
+        assert!(out.ends_with(LEAVE), "{tail:?}");
+    }
+
+    #[test]
+    fn a_panics_message_goes_where_standard_error_does() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let log = dir.path().join("errors");
+        let mut pane = InAPane::start("view panic", Some(&log));
+        let (status, out, cooked) = pane.end();
+        assert!(status.success() && cooked, "{status:?} {out}");
+        assert!(!out.contains("the view broke"), "{out}");
+        let said = std::fs::read_to_string(&log).expect("the errors");
+        assert!(said.contains("the view broke"), "{said}");
+    }
 
     #[test]
     fn keys_replies_and_a_lone_escape_are_told_apart() {
@@ -880,8 +1249,13 @@ mod tests {
 
         use super::Hold;
 
-        let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut terminal = &theirs;
+        // A real terminal in raw mode, as the pane is: where `poll` wouldn't answer for
+        // one, the reader would be left in a read, and `let_go` would give up on it.
+        let (mut terminal, open) = pty();
+        let mine = open();
+        let mut raw = termios::tcgetattr(&mine).unwrap();
+        raw.make_raw();
+        termios::tcsetattr(&mine, termios::OptionalActions::Now, &raw).unwrap();
         let hold = Arc::new(Hold::new());
         let (tx, read) = mpsc::channel();
         let reader = Arc::clone(&hold);
