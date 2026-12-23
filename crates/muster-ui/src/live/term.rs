@@ -1,15 +1,29 @@
 //! The pane: raw mode and the alternate screen, its size in cells and pixels, and the
 //! one thread that reads it (the spike's rule: exactly one stdin reader, so no reply is
 //! ever raced for).
+//!
+//! Ending never waits its turn. A request to end (`q`, Ctrl-C or a signal) is noted in
+//! [`Quit`] as it arrives, ahead of whatever input is queued, and the queues are bounded,
+//! so a pane that floods the view can't grow them without end (GitHub #707). A view that
+//! has taken nothing for [`HELD_WAIT`] loses the input it has no room for, so a quit
+//! behind it is still read. A pane that stops reading is given up on by the view's writes
+//! ([`super::out`]); if the view is held up elsewhere, [`Quit`] ends the process itself.
 
-use std::io::{self, Read as _, Write as _};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::io::{self, Write as _};
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use rustix::termios::{self, OptionalActions, Termios};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
+
+use super::out;
 
 /// The pane's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +65,17 @@ pub(crate) struct Pane {
 }
 
 impl Pane {
+    /// Where a request to end this pane's view is noted. A view that hasn't left when
+    /// the pane has taken nothing for [`LEAVE_WAIT`] since one is held up: then `held_up`
+    /// is told, the pane is given back and the process ends, without the view.
+    pub(crate) fn quit(&self, held_up: impl Fn() + Send + Sync + 'static) -> Quit {
+        let saved = self.saved.clone();
+        Quit::new(move |asked| {
+            held_up();
+            leave_anyway(&saved, asked);
+        })
+    }
+
     /// Takes the pane: raw mode, the alternate screen, no cursor, no line wrap.
     ///
     /// # Errors
@@ -73,9 +98,12 @@ impl Pane {
         // A panic's message is printed by the hook, before the pane is dropped: give the
         // pane back first, or the message goes to the alternate screen and is lost.
         let restore = saved.clone();
+        let view = thread::current().id();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            give_back(&restore);
+            // The view's panic ends it, so its input is left alone first; after another
+            // thread's the view runs on, and still needs it.
+            give_back(&restore, thread::current().id() == view);
             previous(info);
         }));
         Ok(Self { saved })
@@ -93,18 +121,122 @@ const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\
 pub(crate) const LEAVE: &str = "\x1b[?2048l\x1b[?2031l\x1b[?1004l\
 \x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 
-/// Resets the pane's modes and its line discipline. Nothing more can be done if the
-/// pane is already gone, so failures are ignored; running it twice is harmless.
-fn give_back(saved: &Termios) {
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(LEAVE.as_bytes());
-    let _ = out.flush();
+/// Resets the pane's modes and its line discipline, for a view that is `ending` after
+/// its input is let go of. Nothing more can be done if the pane is already gone, so
+/// failures are ignored; running it twice is harmless.
+fn give_back(saved: &Termios, ending: bool) {
+    out::restore(LEAVE);
+    // Read until now, so what the pane sent before its reports were off isn't left for
+    // the shell.
+    if ending {
+        INPUT.let_go();
+    }
     let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
 }
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        give_back(&self.saved);
+        give_back(&self.saved, true);
+    }
+}
+
+/// Gives the pane back and ends the process, with the view held up. The line discipline
+/// first, which never blocks; then the modes.
+fn leave_anyway(saved: &Termios, asked: Asked) {
+    INPUT.let_go();
+    let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
+    out::abandon(LEAVE);
+    if let Asked::Signal(signal) = asked {
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+    }
+    signal_hook::low_level::exit(0);
+}
+
+/// How many inputs may wait for the view. A pane that sends faster than the view takes
+/// them then waits, rather than the view's memory growing.
+const QUEUE: usize = 1024;
+
+/// How many reads of the pane, each at most 4 KiB, may wait to be parsed.
+const READS: usize = 16;
+
+/// How long the pane takes nothing, once the view is asked to end, before the process
+/// ends without the view: longer than the view's own writes wait ([`out::STALL`]), so a
+/// view held up by its pane leaves by itself.
+const LEAVE_WAIT: Duration = out::STALL.saturating_mul(3);
+
+/// How long a full queue may give the parser no room before the view counts as held up.
+const HELD_WAIT: Duration = Duration::from_secs(1);
+
+/// What asked the view to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// `q` or Ctrl-C.
+    Key,
+    /// SIGTERM, SIGHUP or SIGINT.
+    Signal(i32),
+}
+
+/// Whether the view was asked to end, shared by the threads that hear it and the loop,
+/// which reads it each turn. Asking starts [`LEAVE_WAIT`], counted again each time the
+/// pane takes bytes, after which `or_else` runs.
+#[derive(Clone)]
+pub(crate) struct Quit {
+    /// 0 until asked, [`Quit::KEY`] for a key, else the signal.
+    asked: Arc<AtomicI32>,
+    or_else: Arc<dyn Fn(Asked) + Send + Sync>,
+}
+
+impl std::fmt::Debug for Quit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Quit").field(&self.asked()).finish()
+    }
+}
+
+impl Quit {
+    const KEY: i32 = -1;
+
+    fn new(or_else: impl Fn(Asked) + Send + Sync + 'static) -> Self {
+        Self {
+            asked: Arc::default(),
+            or_else: Arc::new(or_else),
+        }
+    }
+
+    /// Notes that the view was asked to end. A signal is kept over a key, so the process
+    /// still ends as its sender expects.
+    fn ask(&self, asked: Asked) {
+        let first = match asked {
+            Asked::Signal(signal) => self.asked.swap(signal, Ordering::SeqCst) == 0,
+            Asked::Key => self
+                .asked
+                .compare_exchange(0, Self::KEY, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok(),
+        };
+        if first {
+            out::ask();
+            let quit = self.clone();
+            thread::spawn(move || {
+                loop {
+                    let still = out::still();
+                    if still >= LEAVE_WAIT {
+                        break;
+                    }
+                    thread::sleep(LEAVE_WAIT.saturating_sub(still));
+                }
+                if let Some(asked) = quit.asked() {
+                    (quit.or_else)(asked);
+                }
+            });
+        }
+    }
+
+    /// What asked the view to end, if anything has.
+    pub(crate) fn asked(&self) -> Option<Asked> {
+        match self.asked.load(Ordering::SeqCst) {
+            0 => None,
+            Self::KEY => Some(Asked::Key),
+            signal => Some(Asked::Signal(signal)),
+        }
     }
 }
 
@@ -182,20 +314,82 @@ pub(crate) const MESSAGE_MAX: usize = 160;
 /// after it.
 const SEQUENCE_WAIT: Duration = Duration::from_millis(50);
 
-/// Starts the reader: one thread owns standard input and passes on what it reads;
-/// another parses it and sends the inputs on, stamped with when they arrived.
-pub(crate) fn reader() -> Receiver<(Instant, Input)> {
-    let (tx, rx) = mpsc::channel();
-    signals(tx.clone());
-    let (bytes_tx, bytes_rx) = mpsc::channel::<(Instant, Vec<u8>)>();
-    thread::spawn(move || {
-        let mut stdin = io::stdin();
-        let mut buf = [0_u8; 4096];
+/// How long one wait for input lasts before the reader looks whether to stop.
+const READ_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 50_000_000,
+};
+
+/// The reader's hold on the pane's input, which it can be made to let go of.
+///
+/// It must be out of the input before line mode comes back. Left in a read then, under
+/// input that never stops, it waits in the kernel where no signal reaches it, SIGKILL
+/// included, and the process can't end: line mode drops what it has no room for, so the
+/// kernel is never done taking the input in.
+#[derive(Debug)]
+struct Hold {
+    let_go: AtomicBool,
+    /// Held by the reader while it waits for input or reads it.
+    reading: Mutex<()>,
+}
+
+/// The hold on standard input.
+static INPUT: Hold = Hold::new();
+
+impl Hold {
+    const fn new() -> Self {
+        Self {
+            let_go: AtomicBool::new(false),
+            reading: Mutex::new(()),
+        }
+    }
+
+    /// Reads what `from` has into `buf`, waiting for some; none once let go of, or when
+    /// there is no more to read.
+    fn read(&self, from: impl AsFd, buf: &mut [u8]) -> Option<usize> {
         loop {
-            let n = match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
+            let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.let_go.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut ready = [PollFd::new(&from, PollFlags::IN)];
+            match poll(&mut ready, Some(&READ_WAIT)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+            match rustix::io::read(&from, &mut *buf) {
+                Err(Errno::INTR | Errno::AGAIN) => {}
+                Ok(0) | Err(_) => return None,
+                Ok(n) => return Some(n),
+            }
+        }
+    }
+
+    /// Ends the reads, and waits for one in progress: a [`READ_WAIT`] at most, and not
+    /// for ever should the reader be stuck already.
+    fn let_go(&self) {
+        self.let_go.store(true, Ordering::SeqCst);
+        let end = Instant::now() + HELD_WAIT;
+        while matches!(self.reading.try_lock(), Err(TryLockError::WouldBlock))
+            && Instant::now() < end
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Starts the reader: one thread owns standard input and passes on what it reads;
+/// another parses it and sends the inputs on, stamped with when they arrived. `q`, Ctrl-C
+/// and the signals are noted in `quit` as they arrive.
+pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
+    let (tx, rx) = mpsc::sync_channel(QUEUE);
+    signals(tx.clone(), quit.clone());
+    let (bytes_tx, bytes_rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(READS);
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut buf = [0_u8; 4096];
+        while let Some(n) = INPUT.read(&stdin, &mut buf) {
             if bytes_tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
                 return;
             }
@@ -205,6 +399,8 @@ pub(crate) fn reader() -> Receiver<(Instant, Input)> {
         let mut pending: Vec<u8> = Vec::new();
         // When the unfinished sequence at the head of `pending` began to arrive.
         let mut since = Instant::now();
+        // The view is held up: what it has no room for is dropped.
+        let mut held = false;
         loop {
             let next = if pending.is_empty() {
                 bytes_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -227,14 +423,40 @@ pub(crate) fn reader() -> Receiver<(Instant, Input)> {
                 since = at;
             }
             pending.drain(..used);
+            // Before any is sent, which may wait for room in the queue.
+            if inputs
+                .iter()
+                .any(|i| matches!(i, Input::Key('q') | Input::Interrupt))
+            {
+                quit.ask(Asked::Key);
+            }
             for input in inputs {
-                if tx.send((at, input)).is_err() {
+                let Some(now_held) = pass(&tx, (at, input), held) else {
                     return;
-                }
+                };
+                held = now_held;
             }
         }
     });
     rx
+}
+
+/// Queues `input` for the view, waiting for room. After [`HELD_WAIT`] without any, or at
+/// once while already `held`, it is dropped instead, so what follows it (a `q`) is still
+/// read. Returns whether the view is held up, or none when it is gone.
+fn pass<T>(tx: &SyncSender<T>, mut input: T, held: bool) -> Option<bool> {
+    let since = Instant::now();
+    loop {
+        match tx.try_send(input) {
+            Ok(()) => return Some(false),
+            Err(TrySendError::Disconnected(_)) => return None,
+            Err(TrySendError::Full(back)) => input = back,
+        }
+        if held || since.elapsed() >= HELD_WAIT {
+            return Some(true);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Parses `pending` into inputs, and returns them with how many bytes they used. An
@@ -243,7 +465,8 @@ pub(crate) fn reader() -> Receiver<(Instant, Input)> {
 /// otherwise, so what follows it reads as keys (Alt+`]` then `q` quits).
 pub(crate) fn take(pending: &[u8], waited: bool) -> (Vec<Input>, usize) {
     let (mut inputs, mut used) = parse(pending, false);
-    if waited && used < pending.len() {
+    // With anything before it read, the unfinished one is newer than what waited.
+    if waited && used == 0 && !pending.is_empty() {
         // `parse` stops only at an ESC: Escape when alone, else skipped and the rest
         // read again. A sequence left unfinished there waits its own turn.
         if pending.len() - used == 1 {
@@ -262,8 +485,9 @@ pub(crate) fn take(pending: &[u8], waited: bool) -> (Vec<Input>, usize) {
 /// at once, rather than at the loop's next tick, and SIGTERM, SIGHUP and SIGINT into
 /// [`Input::Signal`], so the view leaves as on a quit and gives the pane back. Without
 /// it (the handlers can't be set) the size is still read every tick, and a signal ends
-/// the process as before.
-fn signals(tx: mpsc::Sender<(Instant, Input)>) {
+/// the process as before. It never waits for room in the queue: a full one wakes the view
+/// anyway, which reads `quit` and the pane's size each turn.
+fn signals(tx: mpsc::SyncSender<(Instant, Input)>, quit: Quit) {
     let Ok(mut signals) = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT]) else {
         return;
     };
@@ -272,18 +496,25 @@ fn signals(tx: mpsc::Sender<(Instant, Input)>) {
             let input = if signal == SIGWINCH {
                 Input::Resized(None)
             } else {
+                quit.ask(Asked::Signal(signal));
                 Input::Signal(signal)
             };
-            if tx.send((Instant::now(), input)).is_err() {
+            if let Err(TrySendError::Disconnected(_)) = tx.try_send((Instant::now(), input)) {
                 return;
             }
         }
     });
 }
 
+/// The longest a sequence may be before it is given up: far more than any reply or report
+/// the view asks for, and the most an unfinished one can hold back.
+const MAX_SEQUENCE: usize = 4096;
+
 /// Parses `bytes` into inputs, and returns them with how many bytes they used. An
 /// unfinished sequence at the end is left for the next read, except a lone ESC at the
-/// end when `at_end`, which is the Escape key.
+/// end when `at_end`, which is the Escape key. A sequence that another ESC interrupts, or
+/// longer than [`MAX_SEQUENCE`], never ends: its ESC is dropped and the rest read, but
+/// for an interrupted CSI's parameters, which are dropped with it.
 pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
     let mut out = Vec::new();
     let mut i = 0;
@@ -308,12 +539,27 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
         };
         match kind {
             b'[' => {
-                let Some(end) = bytes[i + 2..]
+                let rest = &bytes[i + 2..];
+                let Some(end) = rest
                     .iter()
-                    .position(|c| (0x40..=0x7e).contains(c))
+                    .take(MAX_SEQUENCE)
+                    .position(|c| (0x40..=0x7e).contains(c) || *c == 0x1b)
                 else {
-                    break;
+                    if rest.len() < MAX_SEQUENCE {
+                        break;
+                    }
+                    i += 1;
+                    continue;
                 };
+                if rest[end] == 0x1b {
+                    // Another ESC came first: the parameters that did arrive are no
+                    // keys, and what isn't a parameter (a Ctrl-C) is read.
+                    i += 2 + rest[..end]
+                        .iter()
+                        .take_while(|c| (0x20..=0x3f).contains(*c))
+                        .count();
+                    continue;
+                }
                 let body = &bytes[i + 2..i + 2 + end];
                 if let Some(input) = csi(body, bytes[i + 2 + end]) {
                     out.push(input);
@@ -323,16 +569,23 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
             b'_' | b']' => {
                 // APC or OSC, ended by ST (ESC \) or, for OSC, BEL.
                 let rest = &bytes[i + 2..];
-                let st = rest.windows(2).position(|w| w == b"\x1b\\");
-                let bel = (kind == b']')
-                    .then(|| rest.iter().position(|c| *c == 0x07))
-                    .flatten();
-                let (end, len) = match (st, bel) {
-                    (Some(s), Some(b)) if b < s => (b, 1),
-                    (Some(s), _) => (s, 2),
-                    (None, Some(b)) => (b, 1),
-                    (None, None) => break,
+                let stop = rest
+                    .iter()
+                    .take(MAX_SEQUENCE)
+                    .position(|&c| c == 0x1b || (kind == b']' && c == 0x07));
+                let len = match stop.map(|end| (rest[end], rest.get(end + 1))) {
+                    Some((0x07, _)) => 1,
+                    Some((_, Some(b'\\'))) => 2,
+                    // The rest of the ST, or of the sequence, is still to come.
+                    Some((_, None)) => break,
+                    None if rest.len() < MAX_SEQUENCE => break,
+                    // Another ESC came first, or it is too long to be one.
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
                 };
+                let end = stop.unwrap_or_default();
                 let body = &rest[..end];
                 if kind == b'_' && body.starts_with(b"G") {
                     out.push(graphics(&body[1..]));
@@ -590,6 +843,110 @@ mod tests {
             take(b"\x1b]5\x1b[<0;3", true),
             (vec![Input::Key(']'), Input::Key('5')], 3)
         );
+    }
+
+    #[test]
+    fn a_sequence_that_never_ends_holds_little_back() {
+        use super::{MAX_SEQUENCE, take};
+        // Another ESC ends it unfinished: a run of them is read as it arrives, and only
+        // the last waits.
+        for head in [&b"\x1b]x"[..], b"\x1b_x"] {
+            let mut bytes = head.repeat(1000);
+            bytes.push(b'q');
+            let (inputs, used) = take(&bytes, false);
+            assert_eq!(used, bytes.len() - head.len() - 1, "{head:?}");
+            assert!(inputs.len() >= 999);
+            let (inputs, used) = take(&bytes[used..], true);
+            assert_eq!(inputs.last(), Some(&Input::Key('q')));
+            assert_eq!(used, head.len() + 1);
+        }
+        // One that goes on and on is given up once it is too long to be a reply.
+        assert_eq!(MAX_SEQUENCE, 4096);
+        for head in [&b"\x1b]"[..], b"\x1b_", b"\x1b["] {
+            let mut bytes = head.to_vec();
+            bytes.resize(3 * 4096, b'1');
+            let (inputs, used) = take(&bytes, false);
+            assert_eq!(used, bytes.len(), "{head:?}");
+            assert_ne!(inputs, []);
+        }
+    }
+
+    #[test]
+    fn input_let_go_of_is_read_no_more() {
+        use std::io::Write as _;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use std::time::Duration;
+
+        use super::Hold;
+
+        let (mine, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut terminal = &theirs;
+        let hold = Arc::new(Hold::new());
+        let (tx, read) = mpsc::channel();
+        let reader = Arc::clone(&hold);
+        let from = mine.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0_u8; 16];
+            while let Some(n) = reader.read(&from, &mut buf) {
+                let _ = tx.send(buf[..n].to_vec());
+            }
+        });
+        terminal.write_all(b"a").unwrap();
+        let wait = Duration::from_secs(20);
+        assert_eq!(read.recv_timeout(wait), Ok(b"a".to_vec()));
+        hold.let_go();
+        // Out of the input already, not merely told to leave it.
+        assert!(hold.reading.try_lock().is_ok(), "still reading");
+        terminal.write_all(b"b").unwrap();
+        // The reader ends, having taken nothing more.
+        assert_eq!(
+            read.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn an_esc_ends_an_unfinished_csi() {
+        // A report cut short, then a whole one: none of the cut one's bytes are keys.
+        let click = Input::Mouse {
+            code: 0,
+            x: 3,
+            y: 1,
+            down: true,
+        };
+        let bytes = b"\x1b[<35;1\x1b[<0;3;1M";
+        assert_eq!(parse(bytes, false), (vec![click], bytes.len()));
+        // Alt+[, then an arrow.
+        let bytes = b"\x1b[\x1b[A";
+        assert_eq!(parse(bytes, false), (vec![Input::Up], bytes.len()));
+        // What is no part of a CSI is still read, and the last ESC waits for its rest.
+        assert_eq!(
+            parse(b"\x1b[1;\x03\x1b", false),
+            (vec![Input::Interrupt], 5)
+        );
+    }
+
+    #[test]
+    fn a_view_held_up_loses_input_rather_than_the_q_behind_it() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use super::{HELD_WAIT, pass};
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(pass(&tx, 1, false), Some(false));
+        // No room: waited for, then given up, and at once from then on.
+        let began = Instant::now();
+        assert_eq!(pass(&tx, 2, false), Some(true));
+        assert!(began.elapsed() >= HELD_WAIT);
+        let began = Instant::now();
+        assert_eq!(pass(&tx, 3, true), Some(true));
+        assert!(began.elapsed() < Duration::from_millis(500));
+        // Room again: queued, and the next one is waited for again.
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(pass(&tx, 4, true), Some(false));
+        drop(rx);
+        assert_eq!(pass(&tx, 5, false), None);
     }
 
     #[test]

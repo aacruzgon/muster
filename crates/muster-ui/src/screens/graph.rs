@@ -13,7 +13,7 @@ use ratatui_core::layout::Rect;
 
 use super::{
     NARROW_BELOW, Screen, attention_line, chip, keys_and_address, more_marker, section, tab_row,
-    wrap,
+    too_narrow, wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
 use crate::frontier::{Band, Frontier, HOPS, Node, frontier};
@@ -74,6 +74,9 @@ pub fn panel_toggles(cols: u16, pixels: Pixels) -> bool {
 
 /// Draws the graph in `screen`'s form; returns how far it scrolls.
 pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Options) -> u16 {
+    if too_narrow(c) {
+        return 0;
+    }
     let text = screen.is_text() || c.width() < NARROW_BELOW || c.pixels() == Pixels::TextOnly;
     let picture = frontier(m, options.hops, options.expand);
     let most = if text {
