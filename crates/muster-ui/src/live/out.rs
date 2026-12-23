@@ -7,11 +7,14 @@
 //! as long as it takes. Once the view is asked to end, one that takes nothing for
 //! [`STALL`] is given up on: what it hasn't taken is thrown away, which makes room for
 //! the reset of the pane's modes even where nothing is read.
+//!
+//! One thread's text is written whole before another's: a panic on a background thread
+//! resets the pane while the view may be in the middle of a frame.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +51,8 @@ struct Out {
     stuck: AtomicBool,
     /// The process is ending without the view: it must write nothing more.
     abandoned: AtomicBool,
+    /// Held by the thread whose text is being written.
+    writing: Mutex<()>,
 }
 
 /// The pane standard output is.
@@ -85,6 +90,7 @@ impl Out {
             moved: Mutex::new(None),
             stuck: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
+            writing: Mutex::new(()),
         }
     }
 
@@ -130,9 +136,28 @@ impl Out {
         Ok(())
     }
 
+    /// This thread's turn to write. It is waited for while the pane takes the write in
+    /// progress; after [`STALL`] without that it is done without, so a panic inside a
+    /// write doesn't wait for itself.
+    fn turn(&self) -> Option<MutexGuard<'_, ()>> {
+        let since = Instant::now();
+        loop {
+            match self.writing.try_lock() {
+                Ok(turn) => return Some(turn),
+                Err(TryLockError::Poisoned(turn)) => return Some(turn.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let moved = *self.moved();
+            if moved.map_or(since, |m| m.max(since)).elapsed() >= STALL {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Writes `text`, giving the pane up once the view is asked to end and it takes
-    /// nothing for [`STALL`].
-    fn write(&self, to: &File, text: &str) -> io::Result<()> {
+    /// nothing for [`STALL`]. The caller has the turn.
+    fn send(&self, to: &File, text: &str) -> io::Result<()> {
         if self.stuck.load(Ordering::SeqCst) {
             return Err(takes_nothing());
         }
@@ -148,8 +173,14 @@ impl Out {
         wrote
     }
 
+    fn write(&self, to: &File, text: &str) -> io::Result<()> {
+        let _turn = self.turn();
+        self.send(to, text)
+    }
+
     fn restore(&self, to: &File, leave: &str) {
-        if self.write(to, leave).is_err() {
+        let _turn = self.turn();
+        if self.send(to, leave).is_err() {
             self.reset(to, leave);
         }
     }
@@ -389,5 +420,38 @@ mod tests {
         let view = thread::spawn(move || out.write(slave, "a frame"));
         assert_eq!(taken(&master, None), b"\x1b\\\x1b[?2026lLEAVE");
         assert!(!view.is_finished(), "it went on");
+    }
+
+    #[test]
+    fn a_reset_from_another_thread_waits_for_the_frame_being_written() {
+        let (master, slave) = pane();
+        let slave = Arc::new(slave);
+        let out = Arc::new(Out::new());
+        let text = frame();
+        let (writer, to, sent) = (Arc::clone(&out), Arc::clone(&slave), text.clone());
+        let writer = thread::spawn(move || writer.write(&to, &sent));
+        let (tell, begun) = mpsc::channel();
+        let reader = thread::spawn(move || taken(&master, Some(&tell)));
+        begun.recv().expect("the frame is on its way");
+        out.restore(&slave, "LEAVE");
+        writer.join().expect("no panic").expect("written");
+        let got = reader.join().expect("no panic");
+        assert!(got == format!("{text}LEAVE").as_bytes(), "written into");
+    }
+
+    #[test]
+    fn a_reset_inside_a_write_doesnt_wait_for_itself() {
+        let (master, slave) = pane();
+        let (done, restored) = mpsc::channel();
+        thread::spawn(move || {
+            let out = Out::new();
+            let _turn = out.turn();
+            out.restore(&slave, "LEAVE");
+            let _ = done.send(slave);
+        });
+        let _slave = restored
+            .recv_timeout(Duration::from_secs(20))
+            .expect("restored");
+        assert_eq!(taken(&master, None), b"LEAVE");
     }
 }
