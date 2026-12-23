@@ -614,13 +614,13 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
 /// operator reads it over SurrealDB's HTTP API and deletes it by its id.
 #[test]
 fn an_event_too_large_to_read_is_refused_by_name() {
+    // Exceeds both the 960 KiB single-event budget and the 1 MiB WebSocket message cap,
+    // so removing the refusal actually trips the SDK's reply limit.
+    const HUGE_BYTES: usize = 1_100_000;
     run(|| async {
         let Some((server, proxy, store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
             return;
         };
-        // Exceeds both the 960 KiB single-event budget and the 1 MiB WebSocket message cap,
-        // so removing the refusal actually trips the SDK's reply limit.
-        const HUGE_BYTES: usize = 1_100_000;
         seed_event_of_bytes(&server, "first", 0, 16_000).await;
         seed_event_of_bytes(&server, "huge", 1, HUGE_BYTES).await;
         seed_event_of_bytes(&server, "last", 2, 16_000).await;
