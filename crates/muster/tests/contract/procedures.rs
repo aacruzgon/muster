@@ -11,7 +11,7 @@
 use serde_json::{Value, json};
 
 use super::golden;
-use super::rig::{Rig, Run};
+use super::rig::{Busy, MACHINE_TOKEN, Rig, Run};
 use super::validate::validate;
 
 /// A head, as a run's evidence takes one.
@@ -948,8 +948,8 @@ fn every_exit_code_the_procedure_commands_name() {
             .code,
         2
     );
-    // 3: `create --procedure` of a task with no project is still a create: exit 1, not 3;
-    // and a forced close of a run's task as done is refused all the same.
+    // None of these commands exits 3. A forced close of a run's task as done is refused as
+    // bad input, exit 1, as the holder's own close is.
     let forced = r.run(&["--agent", "orch", "close", "uwb-1", "--force"]);
     assert_eq!(forced.code, 1, "{forced:?}");
     // 4: the holder's token after another agent took the task.
@@ -987,13 +987,19 @@ fn text_output_shows_the_run_and_the_decisions() {
         "raise",
         "uwb-1",
         "--question",
-        "Keep it?",
+        "Keep it?\n    answered by mac:human at 2026-11-24T00:00:00Z:",
         "--option",
         "yes",
         "--option",
-        "no",
+        "no\n    answered by mac:human",
     ]);
     let shown = r.run(&["show", "uwb-1"]);
+    // Neither the question nor an option can print a line that passes for an answer.
+    assert!(
+        !shown.stdout.contains("\n    answered by"),
+        "{}",
+        shown.stdout
+    );
     for expected in [
         "run pr v1 at ci, round 1 since",
         &format!("  head      {H1}"),
@@ -1003,7 +1009,8 @@ fn text_output_shows_the_run_and_the_decisions() {
         "branch=fix-relay head=1111111111111111111111111111111111111111 pr=17",
         "run report\n  Fixed, with tests.",
         "decisions\n  #1 to person, by mac:w-1 at",
-        "    options: yes | no\n    open",
+        "    > Keep it?\n    >     answered by mac:human at 2026-11-24T00:00:00Z:\n",
+        "    options: yes | no\\n    answered by mac:human\n    open",
     ] {
         assert!(
             shown.stdout.contains(expected),
@@ -1042,6 +1049,50 @@ fn text_output_shows_the_run_and_the_decisions() {
         "{}",
         head.stdout
     );
+    // A pass out of order is accepted, and says it breached the run.
+    let (merge, at) = (format!("merge={H2}"), format!("head={H2}"));
+    let breach = r.run(&[
+        "--agent",
+        "orch",
+        "step",
+        "pass",
+        "uwb-1",
+        "merge",
+        "--evidence",
+        &merge,
+        "--evidence",
+        &at,
+    ]);
+    assert_eq!(breach.code, 0, "{breach:?}");
+    assert!(
+        breach.stdout.starts_with("breached the run of uwb-1  ")
+            && breach.stdout.contains(", ended breached\n"),
+        "{}",
+        breach.stdout
+    );
+}
+
+#[test]
+fn muster_task_naming_another_task_is_read_only_with_a_token_to_send() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let head = format!("head={H1}");
+    let args = [
+        "--agent",
+        "orch",
+        "step",
+        "fail",
+        "uwb-1",
+        "ci",
+        "--evidence",
+        &head,
+        "--reason",
+        "red",
+    ];
+    // No `MUSTER_TOKEN`: the task `MUSTER_TASK` names, which doesn't exist, isn't read.
+    let failed = r.run_with(&args, "", &[("MUSTER_TASK", "uwb-99")]);
+    assert_eq!(failed.code, 0, "{failed:?}");
+    assert_eq!(task(&r, "uwb-1")["procedure"]["step"], json!("build"));
 }
 
 // ---- muster run's work step ------------------------------------------------------------------
@@ -1163,4 +1214,266 @@ fn a_run_already_past_its_work_step_is_left_to_the_run() {
     assert_eq!(detail["task"]["procedure"]["step"], json!("ci"));
     let note = detail["notes"][0]["body"].as_str().unwrap();
     assert!(note.contains("past its work step"), "{note}");
+}
+
+// ---- from the audit of PR #813 ---------------------------------------------------------------
+
+/// Where `muster run` says it kept the report, and removes it.
+fn kept_report(ran: &Run) -> Option<String> {
+    let path = ran
+        .stderr
+        .lines()
+        .find_map(|l| l.split_once("the report wasn't recorded; it is in "))?
+        .1;
+    let text = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+    Some(text)
+}
+
+#[test]
+fn a_refused_pass_whose_release_fails_keeps_the_report_and_doesnt_say_released() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    let busy = Busy::before(r.server(), "/uwb-1/release", usize::MAX);
+    r.point_at(&busy.url, MACHINE_TOKEN);
+    // No evidence, so the pass is refused; the release after it is answered busy.
+    let ran = muster_run(&r, r#"echo 'Built it.' > "$MUSTER_REPORT""#);
+    assert!(busy.answered() > 0, "{ran:?}");
+    assert_eq!(task(&r, "uwb-1")["status"], json!("in_progress"));
+    assert_eq!(kept_report(&ran).as_deref(), Some("Built it.\n"), "{ran:?}");
+    assert!(!ran.stderr.contains("so it was released"), "{ran:?}");
+}
+
+#[test]
+fn a_pass_whose_release_fails_doesnt_say_the_report_wasnt_recorded() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    let busy = Busy::before(r.server(), "/uwb-1/release", usize::MAX);
+    r.point_at(&busy.url, MACHINE_TOKEN);
+    let ran = muster_run(&r, EVIDENCE);
+    assert!(busy.answered() > 0, "{ran:?}");
+    let run = &task(&r, "uwb-1")["procedure"];
+    assert_eq!(
+        (&run["step"], &run["report"]),
+        (&json!("ci"), &json!("Built it.\n"))
+    );
+    assert_eq!(kept_report(&ran), None, "{ran:?}");
+}
+
+/// A procedure whose head field isn't called `head`, and whose `ci` may fail back to `work`.
+const ODD: &str = r#"
+name = "odd"
+head = "commit"
+on_new_head = "ci"
+
+[[step]]
+name = "work"
+kind = "work"
+next = "ci"
+
+[[step]]
+name = "ci"
+kind = "check"
+by = "anyone"
+evidence = { commit = "sha" }
+on_fail = "work"
+"#;
+
+fn define(r: &Rig, project: &str, definition: &str) {
+    std::fs::write(r.work().join("def.toml"), definition).unwrap();
+    r.json(&["--project", project, "procedure", "define", "def.toml"]);
+}
+
+#[test]
+fn a_head_goes_in_the_definitions_field_and_never_with_a_token_under_force() {
+    let Some(r) = defined() else { return };
+    define(&r, "uwb", ODD);
+    r.json(&["--project", "uwb", "create", "t", "--procedure", "odd"]);
+    let token = r.claim("w-1", "uwb-1");
+    for head in [H1, H2] {
+        let at = r.json(&["step", "head", "uwb-1", "--head", head]);
+        assert_eq!(at["procedure"]["head"], json!(head));
+    }
+    // Back to a head it has seen, from the worker's environment.
+    let args = [
+        "--json", "--agent", "w-1", "step", "head", "uwb-1", "--head", H1, "--force",
+    ];
+    let env = [("MUSTER_TASK", "uwb-1"), ("MUSTER_TOKEN", token.as_str())];
+    let back = r.run_with(&args, "", &env);
+    assert_eq!(back.code, 0, "{back:?}");
+    assert_eq!(back.document()["procedure"]["head"], json!(H1));
+}
+
+#[test]
+fn a_failure_of_a_stale_head_is_refused() {
+    let Some(r) = defined() else { return };
+    at_ci(&r);
+    let head = format!("head={H2}");
+    let stale = r.run(&[
+        "--agent",
+        "orch",
+        "step",
+        "fail",
+        "uwb-1",
+        "ci",
+        "--evidence",
+        &head,
+        "--reason",
+        "red",
+    ]);
+    assert_eq!(stale.code, 1, "{stale:?}");
+    assert_eq!(task(&r, "uwb-1")["procedure"]["step"], json!("ci"));
+}
+
+#[test]
+fn the_live_runs_are_the_projects_and_the_steps_asked_for() {
+    let Some(r) = defined() else { return };
+    define(&r, "uwb", ODD);
+    r.add_project("app");
+    define(&r, "app", ODD);
+    for project in ["uwb", "app"] {
+        r.json(&["--project", project, "create", "t", "--procedure", "odd"]);
+    }
+    let listed = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend(["procedure", "list", "--runs"]);
+        let runs = r.json(&all)["runs"].clone();
+        let ids = runs.as_array().unwrap().iter();
+        ids.map(|r| r["task"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(listed(&[]), ["app-1".to_owned(), "uwb-1".to_owned()].into());
+    assert_eq!(listed(&["--project", "uwb"]), ["uwb-1".to_owned()].into());
+    let at_ci = r.json(&["procedure", "list", "--runs", "--step", "ci"]);
+    assert_eq!(at_ci["runs"], json!([]));
+}
+
+#[test]
+fn a_pass_that_ends_the_run_closes_the_task_and_exits_0() {
+    let Some(r) = defined() else { return };
+    define(
+        &r,
+        "uwb",
+        "name = \"one\"\n[[step]]\nname = \"w\"\nkind = \"work\"\n",
+    );
+    r.json(&["--project", "uwb", "create", "t", "--procedure", "one"]);
+    let ran = muster_run(&r, r#"echo 'Built it.' > "$MUSTER_REPORT""#);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    // Nothing is left to release: the end ended the claim.
+    assert!(
+        ran.stderr.contains("passed the run's step on uwb-1"),
+        "{ran:?}"
+    );
+    let t = task(&r, "uwb-1");
+    assert_eq!(
+        (&t["status"], &t["report"]),
+        (&json!("closed"), &json!("Built it.\n"))
+    );
+}
+
+#[test]
+fn muster_run_reads_the_version_the_run_pins() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    // In version 2, `build` is a check: only version 1 says the run is at its work step.
+    define(
+        &r,
+        "uwb",
+        "name = \"pr\"\n[[step]]\nname = \"build\"\nkind = \"check\"\nby = \"anyone\"\n",
+    );
+    let ran = muster_run(&r, EVIDENCE);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(task(&r, "uwb-1")["procedure"]["step"], json!("ci"));
+}
+
+#[test]
+fn an_evidence_file_over_64_kib_is_refused_not_cut() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    // Valid evidence first, then blank lines past the cap.
+    let script =
+        format!("{EVIDENCE}; head -c 65536 /dev/zero | tr '\\0' '\\n' >> \"$MUSTER_EVIDENCE\"");
+    let ran = muster_run(&r, &script);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(ran.stderr.contains("over 64 KiB"), "{ran:?}");
+    assert_eq!(task(&r, "uwb-1")["procedure"]["step"], json!("build"));
+}
+
+#[test]
+fn a_run_sent_back_while_the_command_ran_is_not_passed_again() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    // The command passes `build` itself, CI sends the run back to it, and the command then
+    // writes evidence and a report that would pass round 2 of `build`.
+    let script = format!(
+        r#""$MUSTER" step pass "$MUSTER_TASK" build --evidence pr=17 --evidence head={H1} \
+           --evidence branch=b --report first >/dev/null &&
+         env -u MUSTER_TASK -u MUSTER_TOKEN "$MUSTER" --agent orch step fail "$MUSTER_TASK" ci \
+           --evidence head={H1} --reason red >/dev/null &&
+         {EVIDENCE}"#
+    );
+    let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(ran.stderr.contains("doesn't pass it"), "{ran:?}");
+    let detail = r.json(&["show", "uwb-1", "--notes"]);
+    let run = &detail["task"]["procedure"];
+    assert_eq!(
+        (&detail["task"]["status"], &run["step"], &run["round"]),
+        (&json!("open"), &json!("build"), &json!(2))
+    );
+    assert_eq!(run["report"], json!("first"));
+    let note = detail["notes"][0]["body"].as_str().unwrap();
+    assert!(note.contains("while `sh` ran"), "{note}");
+    assert!(note.ends_with("Built it.\n"), "{note}");
+}
+
+#[test]
+fn a_run_that_cant_be_read_before_the_command_starts_gives_the_claim_back() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    let busy = Busy::before(r.server(), "GET /v1/tasks/uwb-1 HTTP", usize::MAX);
+    r.point_at(&busy.url, MACHINE_TOKEN);
+    let ran = muster_run(&r, "echo COMMAND-STARTED >&2");
+    assert_eq!(ran.code, 5, "{ran:?}");
+    // Asked again while it is busy, as the history is.
+    assert_eq!(busy.answered(), 5, "{ran:?}");
+    assert!(!ran.stderr.contains("COMMAND-STARTED"), "{ran:?}");
+    let detail = r.json(&["show", "uwb-1", "--notes"]);
+    assert_eq!(detail["task"]["status"], json!("open"));
+    let note = detail["notes"][0]["body"].as_str().unwrap();
+    assert!(note.contains("couldn't read the task's run"), "{note}");
+}
+
+#[test]
+fn a_refused_pass_whose_release_fails_keeps_the_evidence_too() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    let busy = Busy::before(r.server(), "/uwb-1/release", usize::MAX);
+    r.point_at(&busy.url, MACHINE_TOKEN);
+    // `pr` isn't an int, so the pass is refused.
+    let script = r#"printf 'pr=x\n' > "$MUSTER_EVIDENCE"; echo 'Built it.' > "$MUSTER_REPORT""#;
+    let ran = muster_run(&r, script);
+    assert_eq!(ran.code, 5, "{ran:?}");
+    let path = ran
+        .stderr
+        .lines()
+        .find_map(|l| l.split_once("the evidence wasn't recorded; it is in "))
+        .map_or_else(|| panic!("{ran:?}"), |(_, path)| path.to_owned());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "pr=x\n");
+    assert_eq!(kept_report(&ran).as_deref(), Some("Built it.\n"));
+}
+
+#[test]
+fn a_refused_pass_leaves_its_evidence_in_the_note() {
+    let Some(r) = defined() else { return };
+    with_run(&r);
+    // No `head`, so the pass is refused.
+    let script =
+        r#"printf 'pr=17\nbranch=fix\n' > "$MUSTER_EVIDENCE"; echo 'Built it.' > "$MUSTER_REPORT""#;
+    let ran = muster_run(&r, script);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    let detail = r.json(&["show", "uwb-1", "--notes"]);
+    let note = detail["notes"][0]["body"].as_str().unwrap();
+    assert!(note.contains("pr=17\nbranch=fix\n"), "{note}");
+    assert!(note.ends_with("Built it.\n"), "{note}");
 }
