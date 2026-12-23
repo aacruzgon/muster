@@ -27,7 +27,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// The SurrealDB version the workspace pins (ADR 0001).
 pub const PINNED_VERSION: &str = "4.0.1";
@@ -630,10 +630,7 @@ impl ScratchServer {
             if exited || Instant::now() >= deadline {
                 return Err(SurrealError::NotReady { log: log_tail(log) });
             }
-            if sql_over_http(self.addr, basic(&self.root), None, "RETURN 1")
-                .await
-                .is_ok()
-            {
+            if answers_by(deadline, self.addr, basic(&self.root)).await {
                 return Ok(());
             }
             sleep(Duration::from_millis(25)).await;
@@ -776,6 +773,14 @@ async fn check_version(binary: &Path, expected: &str) -> Result<(), SurrealError
     }
 }
 
+/// Whether the server at `addr` answers a query before `deadline`. The deadline holds the
+/// request too: a listener that accepts and never answers would otherwise hold it for
+/// [`ANSWER_TIMEOUT`].
+async fn answers_by(deadline: Instant, addr: SocketAddr, auth: String) -> bool {
+    let query = sql_over_http(addr, auth, None, "RETURN 1");
+    matches!(timeout_at(deadline, query).await, Ok(Ok(_)))
+}
+
 /// One HTTP/1.0 request, so the answer is neither chunked nor kept alive; returns the status
 /// and the body.
 async fn http(
@@ -902,7 +907,27 @@ fn base64(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use core::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, Instant, timeout};
+
+    use super::{answers_by, base64};
+
+    /// A listener that accepts and never answers holds a readiness poll only until the
+    /// deadline, not for `ANSWER_TIMEOUT`.
+    #[tokio::test]
+    async fn a_poll_of_a_silent_listener_ends_at_the_deadline() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let poll = answers_by(deadline, addr, "Basic eDp5".to_owned());
+        // Far past the deadline and far short of `ANSWER_TIMEOUT`, on any machine.
+        let answered = timeout(Duration::from_secs(60), poll).await;
+        assert_eq!(answered.ok(), Some(false));
+    }
 
     #[test]
     fn base64_matches_the_rfc_4648_vectors() {
