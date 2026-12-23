@@ -11,7 +11,8 @@ use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::focus::Focus;
 use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
-use muster_ui::screens::Screen;
+use muster_ui::screens::agents::{Drawn, Options, draw_with};
+use muster_ui::screens::{LEAST_COLS, Screen};
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
 
@@ -19,6 +20,7 @@ use muster_ui::theme::{Mode, Style, Theme};
 fn every_screen_draws_on_a_pane_of_any_size() {
     let mut fixtures = vec![("empty", Snapshot::empty(Timestamp::UNIX_EPOCH))];
     for (name, text) in [
+        ("agents", include_str!("fixtures/agents.json")),
         ("needs-you", include_str!("fixtures/needs-you.json")),
         (
             "since-you-left",
@@ -31,6 +33,7 @@ fn every_screen_draws_on_a_pane_of_any_size() {
         Screen::Overview,
         Screen::Narrow,
         Screen::Graph,
+        Screen::Agents,
         Screen::Inbox,
         Screen::Health,
         Screen::Debrief,
@@ -91,6 +94,37 @@ fn every_screen_draws_on_a_pane_of_any_size() {
                             "{name} {screen:?} {cols}x{rows} {task:?} {focus:?} {pixels:?}"
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The live view draws the Agents tab by `draw_with`, to keep what its keys change, so
+/// that way in turns a narrow pane away too.
+#[test]
+fn the_agents_tab_drawn_by_the_live_views_way_in_says_a_pane_is_too_narrow() {
+    let snapshot: Snapshot =
+        serde_json::from_str(include_str!("fixtures/agents.json")).expect("a fixture");
+    let model = Model::new(&snapshot, snapshot.taken_at, TimeZone::UTC);
+    for screen in [Screen::Agents, Screen::AgentsText] {
+        for cols in 0..LEAST_COLS {
+            for rows in [0, 1, 3, 40] {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::TextOnly);
+                let mut options = Options {
+                    from: 3,
+                    ..Options::default()
+                };
+                let drawn = draw_with(&model, &mut canvas, screen, &mut options);
+                let at = format!("{screen:?} {cols}x{rows}");
+                assert_eq!(drawn, Drawn::default(), "{at}");
+                // Where the reader was is kept for when the pane is wider again.
+                assert_eq!(options.from, 3, "{at}");
+                // Narrower, the words are cut short too.
+                if cols >= 10 && rows > 0 {
+                    let cells = canvas.finish().cells;
+                    let top: String = (0..cols).map(|x| cells[(x, 0)].symbol()).collect();
+                    assert_eq!(top.trim_end(), "too narrow", "{at}");
                 }
             }
         }
