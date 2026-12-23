@@ -9,10 +9,11 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::termios::{LocalModes, Winsize};
 use serde_json::{Value, json};
@@ -25,6 +26,10 @@ const PROBE: &[u8] = b"\x1b[?1016$p";
 
 /// The size most runs have.
 const PANE: (u16, u16) = (120, 40);
+
+/// The keys of an image sent as a temporary file, and of one sent inline.
+const FILE_IMAGE: &[u8] = b",t=t;";
+const INLINE_IMAGE: &[u8] = b",t=d,o=z,";
 
 /// A server that answers the view's reads with an empty board, until it is down: then it
 /// closes each connection without an answer, as a proxy whose upstream is gone does.
@@ -117,8 +122,21 @@ struct View {
     slave: File,
     /// Everything the view has written, while [`View::read`] runs.
     out: Arc<Mutex<Vec<u8>>>,
+    /// How the pane takes it.
+    taking: Arc<Taking>,
     /// The view's configuration, and its temporary directory, `tmp` in it.
     dir: tempfile::TempDir,
+}
+
+/// How the test's end of the pane takes what the view writes, once [`View::read`] runs.
+#[derive(Default)]
+struct Taking {
+    /// Nothing is read.
+    stalled: AtomicBool,
+    /// Bytes read a second, or 0 for as fast as they come.
+    rate: AtomicUsize,
+    /// The view is done with, and so is its reader.
+    over: AtomicBool,
 }
 
 impl View {
@@ -159,6 +177,7 @@ impl View {
             master,
             slave,
             out: Arc::default(),
+            taking: Arc::default(),
             dir,
         }
     }
@@ -171,32 +190,6 @@ impl View {
         self
     }
 
-    /// Reads what the view writes from now on at `rate` bytes a second, until `fast` is
-    /// set, as a thin link does.
-    fn read_slowly(self, rate: usize, fast: &Arc<AtomicBool>) -> Self {
-        let mut from = self.master.try_clone().expect("cloned");
-        let out = Arc::clone(&self.out);
-        let fast = Arc::clone(fast);
-        thread::spawn(move || {
-            let mut buf = vec![0_u8; 65536];
-            loop {
-                let slow = !fast.load(Ordering::SeqCst);
-                let most = if slow { rate / 20 } else { buf.len() };
-                match from.read(&mut buf[..most]) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => out
-                        .lock()
-                        .expect("not poisoned")
-                        .extend_from_slice(&buf[..n]),
-                }
-                if slow {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        });
-        self
-    }
-
     /// The temporary image files left in the view's temporary directory.
     fn images_left(&self) -> usize {
         std::fs::read_dir(self.dir.path().join("tmp"))
@@ -204,37 +197,70 @@ impl View {
             .count()
     }
 
-    /// Reads what the view writes from now on, answering each frame's cursor report.
+    /// Reads what the view writes from now on, as [`Taking`] says, answering each frame's
+    /// cursor report.
     fn read(self) -> Self {
         let mut from = self.master.try_clone().expect("cloned");
         let mut to = self.master.try_clone().expect("cloned");
         let out = Arc::clone(&self.out);
+        let taking = Arc::clone(&self.taking);
+        // An answer's write blocks while the pty's input is full, as it is in a flood, so
+        // it has a thread of its own: a reader held in it would read nothing further.
+        let (answer, answers) = mpsc::channel::<()>();
         thread::spawn(move || {
-            let mut buf = vec![0_u8; 65536];
-            while let Ok(n) = from.read(&mut buf) {
-                if n == 0 {
+            for () in answers {
+                if to.write_all(b"\x1b[1;1R").is_err() {
                     return;
                 }
+            }
+        });
+        thread::spawn(move || {
+            let mut buf = vec![0_u8; 65536];
+            let wait = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            while !taking.over.load(Ordering::SeqCst) {
+                if taking.stalled.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                if poll(&mut [PollFd::new(&from, PollFlags::IN)], Some(&wait)) == Ok(0) {
+                    continue;
+                }
+                let rate = taking.rate.load(Ordering::SeqCst);
+                let most = if rate == 0 { buf.len() } else { rate / 20 };
+                let n = match from.read(&mut buf[..most]) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
                 let chunk = &buf[..n];
                 out.lock().expect("not poisoned").extend_from_slice(chunk);
-                if chunk.windows(4).any(|w| w == b"\x1b[6n") {
-                    let _ = to.write_all(b"\x1b[1;1R");
+                if contains(chunk, b"\x1b[6n") {
+                    let _ = answer.send(());
+                }
+                if rate > 0 {
+                    thread::sleep(Duration::from_millis(50));
                 }
             }
         });
         self
     }
 
+    /// What the view has written.
+    fn out(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.out.lock().expect("not poisoned")
+    }
+
     fn written(&self, bytes: &[u8]) -> bool {
-        let out = self.out.lock().expect("not poisoned");
-        out.windows(bytes.len()).any(|w| w == bytes)
+        contains(&self.out(), bytes)
     }
 
     /// Waits until the screen holds `text`.
     fn shows(&self, text: &str, within: Duration) {
         let end = Instant::now() + within;
         loop {
-            let screen = screen(&self.out.lock().expect("not poisoned"), PANE);
+            let screen = screen(&self.out(), PANE);
             if screen.contains(text) {
                 return;
             }
@@ -248,11 +274,31 @@ impl View {
 
     /// Waits until the view has written the start-up queries.
     fn probed(&self) {
-        let end = Instant::now() + Duration::from_secs(30);
-        while !self.written(PROBE) {
-            assert!(Instant::now() < end, "the view wrote nothing");
-            thread::sleep(Duration::from_millis(5));
+        until("the view wrote nothing", || self.written(PROBE));
+    }
+
+    /// Makes the pane `size` cells, which the view sees at its next tick and answers with
+    /// a whole frame.
+    fn resize(&self, size: (u16, u16)) {
+        rustix::termios::tcsetwinsize(&self.slave, winsize(size)).expect("resized");
+    }
+
+    /// Reads until the view has drawn the board with its images, then takes nothing more
+    /// and resizes the pane, which leaves the view writing a whole frame, far more than a
+    /// pseudo-terminal holds unread. (The first frame won't do: drawn before the server
+    /// answers, it has no image and is small.)
+    fn stall_in_a_whole_frame(&self) {
+        until("no image was drawn", || self.written(FILE_IMAGE));
+        self.taking.stalled.store(true, Ordering::SeqCst);
+        // As a terminal that had taken every file would leave them.
+        let tmp = self.dir.path().join("tmp");
+        for file in std::fs::read_dir(tmp).expect("the directory").flatten() {
+            let _ = std::fs::remove_file(file.path());
         }
+        self.resize((590, 290));
+        // Most of the frame's images are made: it is on its way to the pane.
+        until("no whole frame was started", || self.images_left() >= 20);
+        thread::sleep(Duration::from_millis(500));
     }
 
     fn signal(&self, signal: Signal) {
@@ -289,11 +335,7 @@ impl View {
     /// That the view gave the pane back, its last writes included.
     fn gave_the_pane_back(&self) {
         assert!(self.line_discipline_restored(), "the pane is still raw");
-        let end = Instant::now() + Duration::from_secs(5);
-        while !self.written(LEFT) {
-            assert!(Instant::now() < end, "the alternate screen was not left");
-            thread::sleep(Duration::from_millis(20));
-        }
+        until("the alternate screen was not left", || self.written(LEFT));
     }
 }
 
@@ -301,6 +343,7 @@ impl Drop for View {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.taking.over.store(true, Ordering::SeqCst);
     }
 }
 
@@ -320,14 +363,32 @@ fn pty((cols, rows): (u16, u16)) -> (File, File) {
         .custom_flags(noctty)
         .open(name.to_str().expect("UTF-8"))
         .expect("the program end");
-    let size = Winsize {
+    rustix::termios::tcsetwinsize(&slave, winsize((cols, rows))).expect("sized");
+    (File::from(master), slave)
+}
+
+/// A pane of `size` cells, each 14 by 28 pixels.
+fn winsize((cols, rows): (u16, u16)) -> Winsize {
+    Winsize {
         ws_row: rows,
         ws_col: cols,
         ws_xpixel: cols.saturating_mul(14),
         ws_ypixel: rows.saturating_mul(28),
-    };
-    rustix::termios::tcsetwinsize(&slave, size).expect("sized");
-    (File::from(master), slave)
+    }
+}
+
+fn contains(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|w| w == part)
+}
+
+/// Waits until `done`, and fails with `what` if it isn't within half a minute: far longer
+/// than any of this takes, so a busy machine doesn't fail it.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The screen after `bytes`, from the cursor moves and text the view writes; styles and
@@ -471,12 +532,11 @@ fn a_flood_of_reports_holds_up_neither_sigterm_nor_q() {
 fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
     let server = Server::busy();
     for case in ["SIGTERM", "q", "q behind a full queue"] {
-        // Its first frame is far more than a pseudo-terminal holds unread.
-        let mut view =
-            View::start_with(&server, pty((600, 300)), &["--medium", "file"]).offers_images();
-        thread::sleep(Duration::from_secs(3));
+        let mut view = View::start_with(&server, pty((600, 300)), &["--medium", "file"])
+            .offers_images()
+            .read();
+        view.stall_in_a_whole_frame();
         assert!(!view.line_discipline_restored(), "it has the pane");
-        assert!(view.images_left() > 0, "no image was on its way");
         match case {
             "SIGTERM" => view.signal(Signal::TERM),
             "q" => view.key(b'q'),
@@ -488,14 +548,18 @@ fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
                 });
             }
         }
-        let status = view.ended(Duration::from_secs(5), case);
+        // By design at most 5 s: 1 s for a `q` behind a full queue to be read, 3 s before
+        // the process ends without a view that is busy rather than held in its write, and
+        // 1 s for the reset then. Twice that, for a busy machine.
+        let status = view.ended(Duration::from_secs(10), case);
         if case == "SIGTERM" {
             assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
         } else {
             assert!(status.success(), "{case}: {status:?}");
         }
         assert_eq!(view.images_left(), 0, "{case}");
-        view.read().gave_the_pane_back();
+        view.taking.stalled.store(false, Ordering::SeqCst);
+        view.gave_the_pane_back();
     }
 }
 
@@ -505,15 +569,21 @@ fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
 fn a_slow_pane_is_waited_for_and_given_back() {
     let server = Server::busy();
     for by_key in [false, true] {
-        let fast = Arc::new(AtomicBool::new(false));
-        let mut view = View::start_with(&server, pty((200, 60)), &["--medium", "inline"])
+        let mut view = View::start_with(&server, pty((400, 100)), &["--medium", "inline"])
             .offers_images()
-            .read_slowly(10_000, &fast);
-        let end = Instant::now() + Duration::from_secs(30);
-        while !view.written(b"\x1b[?2026h") {
-            assert!(Instant::now() < end, "no frame was started");
-            thread::sleep(Duration::from_millis(20));
-        }
+            .read();
+        // The board first, not a frame drawn before the server answered.
+        until("no image was drawn", || view.written(INLINE_IMAGE));
+        // From here the pane takes 10 kB a second, and a resize asks for a whole frame.
+        view.taking.rate.store(10_000, Ordering::SeqCst);
+        let mark = view.out().len();
+        view.resize((401, 100));
+        // Into that frame, past what a frame of changes holds, with most of it to come:
+        // more than the 3 s after which a view that took nothing would be ended.
+        until("no whole frame was started", || {
+            view.out().len() > mark + 8192
+        });
+        let asked = view.out().len();
         if by_key {
             view.key(b'q');
         } else {
@@ -525,9 +595,13 @@ fn a_slow_pane_is_waited_for_and_given_back() {
         } else {
             assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
         }
-        fast.store(true, Ordering::SeqCst);
+        view.taking.rate.store(0, Ordering::SeqCst);
         view.gave_the_pane_back();
-        assert!(view.written(b"t=d,o=z"), "no image was in the frame");
+        // The frame on its way arrived whole, rather than cut short for the reset.
+        assert!(
+            contains(&view.out()[asked..], b"\x1b[?2026l\x1b[6n"),
+            "the frame was cut"
+        );
     }
 }
 
@@ -544,10 +618,10 @@ fn a_view_held_in_a_write_is_ended_without_it() {
         std::fs::Permissions::from_mode(0o000),
     )
     .expect("set");
-    let mut view =
-        View::start_with(&server, (master, slave), &["--medium", "file"]).offers_images();
-    thread::sleep(Duration::from_secs(3));
-    assert!(view.images_left() > 0, "no image was on its way");
+    let mut view = View::start_with(&server, (master, slave), &["--medium", "file"])
+        .offers_images()
+        .read();
+    view.stall_in_a_whole_frame();
     view.signal(Signal::TERM);
     let status = view.ended(Duration::from_secs(10), "held in a write");
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
