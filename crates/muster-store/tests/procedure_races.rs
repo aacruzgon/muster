@@ -461,10 +461,6 @@ async fn race<S>(
 
 /// Runs the store's two writes and then the control's one after the other, in each order the
 /// row has, and says whether the control kept the rule in each. The store's must.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the pieces of a race, as `race` takes them"
-)]
 async fn one_after_the_other<S>(
     ring: &Ring,
     name: &str,
