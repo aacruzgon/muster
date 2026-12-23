@@ -9,9 +9,19 @@
 //! against the rule itself, whichever came first.
 //!
 //! **Its control** is the same two writes with the shared record left out: written by hand, as
-//! the store would write them but for that. Both commit their first attempt, in every run, which
-//! [`order`] calls the skew, and the database breaks the rule. So each race can see what it is
-//! there to exclude, and the shared write is what excludes it.
+//! the store would write them but for that, each a single statement that checks what the store
+//! checks, where a hand-written write can, and then writes ([`guarded`]). Both commit their
+//! first attempt, in every run, which [`order`] calls the skew, and the database breaks the
+//! rule. So each race can see what it is there to exclude.
+//!
+//! **What a control shows** depends on whether it keeps the rule when its two writes run one
+//! after the other, in each order ([`Serial`]); each row says. Where it does, it breaks the
+//! rule only by being raced, so the shared write is what excludes the race. Where it keeps it
+//! in one order or in neither, the hand-written side leaves out a record the rule is about (the
+//! audit a detach closes, the run's authors, the claim), so it shows only that two writes with
+//! nothing in common both commit, and the evidence that the bump excludes the race is the
+//! store itself with the bump taken out. The store's own two writes keep the rule in every
+//! order, one after the other too.
 //!
 //! The reaper's expiry has no `respond` to hold it, so there the other write is held while the
 //! expiry runs to its commit.
@@ -76,7 +86,8 @@ enum Act {
     Answer(TaskId, u32),
     Define(Value),
     Start(TaskId),
-    /// A control's write by hand, as `musterd`'s user.
+    /// A control's write by hand, as `musterd`'s user: one statement that checks, as the store
+    /// does before it writes, and writes only if the check allows (see [`guarded`]).
     Hand(String),
 }
 
@@ -124,7 +135,13 @@ fn holding<T>(attempts: &Arc<Attempts>) -> impl Fn(&T) -> StoredResponse + Send 
 /// Runs a write to its end, held at `gate` after it has written. A gate's `None` is for a write
 /// that runs while the other holds.
 #[expect(clippy::too_many_lines, reason = "one arm for each write a race makes")]
-async fn act(store: SurrealStore, db: Surreal<Any>, what: Act, gate: Arc<Gate>) -> Seen {
+async fn act(
+    store: SurrealStore,
+    db: Surreal<Any>,
+    what: Act,
+    gate: Arc<Gate>,
+    serial: bool,
+) -> Seen {
     let attempts = Attempts::new(Some(&gate));
     let a = &attempts;
     let done: StoreResult<()> = match what {
@@ -224,7 +241,8 @@ async fn act(store: SurrealStore, db: Surreal<Any>, what: Act, gate: Arc<Gate>) 
             gate.arrive();
             return match ended {
                 Ok(ended) => {
-                    assert!(!ended.is_empty(), "the pass ended no claim");
+                    // One after the other, the pass may find its claim ended already.
+                    assert!(serial || !ended.is_empty(), "the pass ended no claim");
                     Seen::Won(1)
                 }
                 Err(e) => Seen::GaveUp(GaveUp::from_error(&e).expect("a give-up"), 1),
@@ -232,7 +250,12 @@ async fn act(store: SurrealStore, db: Surreal<Any>, what: Act, gate: Arc<Gate>) 
         }
         Act::Hand(sql) => {
             let tx = db.begin().await.unwrap();
-            tx.query(sql).await.unwrap().check().unwrap();
+            // The check is in the statement: when it refuses, nothing after it ran.
+            if let Err(why) = tx.query(sql).await.unwrap().check() {
+                tx.cancel().await.unwrap();
+                attempts.finished();
+                return Seen::Refused(1, why.to_string());
+            }
             a.wrote();
             tx.commit().await.expect("nothing shared, so no conflict");
             return Seen::Won(a.calls());
@@ -283,9 +306,29 @@ impl Ring {
         let gate = Gate::new(2);
         let [a, b] = &self.sides;
         // Each is a task of its own, since one holding at the gate blocks its task.
-        let first = tokio::spawn(act(a.0.clone(), a.1.clone(), first, Arc::clone(&gate)));
-        let second = tokio::spawn(act(b.0.clone(), b.1.clone(), second, gate));
+        let first = tokio::spawn(act(
+            a.0.clone(),
+            a.1.clone(),
+            first,
+            Arc::clone(&gate),
+            false,
+        ));
+        let second = tokio::spawn(act(b.0.clone(), b.1.clone(), second, gate, false));
         (first.await.unwrap(), second.await.unwrap())
+    }
+
+    /// The same two writes one after the other, each on its own side and held by nothing: the
+    /// second sees all the first wrote.
+    async fn serially(&self, first: Act, second: Act) -> (Seen, Seen) {
+        let [a, b] = &self.sides;
+        let mut seen = Vec::new();
+        for (what, side) in [(first, a), (second, b)] {
+            let gate = Gate::new(1);
+            gate.arrive();
+            seen.push(act(side.0.clone(), side.1.clone(), what, gate, true).await);
+        }
+        let second = seen.pop().unwrap();
+        (seen.pop().unwrap(), second)
     }
 }
 
@@ -306,16 +349,63 @@ async fn by_hand(server: &ScratchServer) -> Surreal<Any> {
     db
 }
 
+/// What a row's rule is judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judge {
+    /// The store's two writes: the whole rule.
+    Store,
+    /// A control's two writes by hand. A control that leaves out a record its rule is about
+    /// can't be judged on that part, and the row says so.
+    Hand,
+}
+
+/// What a control's two writes do one after the other, in each order: the rule holds or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Serial {
+    /// The first write, then the second.
+    first_then_second: bool,
+    /// The second, then the first; `None` if the row has no such order, as an expiry can't be
+    /// the second of two writes that end the claim it ends.
+    second_then_first: Option<bool>,
+}
+
+impl Serial {
+    /// The control is serializable: it breaks the rule only when its writes overlap.
+    const BOTH: Self = Self {
+        first_then_second: true,
+        second_then_first: Some(true),
+    };
+    /// It breaks the rule even one after the other, and the row says what it does show.
+    const NEITHER: Self = Self {
+        first_then_second: false,
+        second_then_first: Some(false),
+    };
+}
+
+/// A hand-written write that checks and then writes in one statement, as the store reads and
+/// then writes in one transaction: it throws if `refuse` holds, and otherwise does `writes`.
+/// The writes are of records the other write doesn't write, so two of them that read before
+/// either commits both commit; one after the other, the second reads the first's.
+fn guarded(refuse: &str, why: &str, writes: &str) -> Act {
+    Act::Hand(format!(
+        "IF {refuse} {{ THROW '{why}'; }} ELSE {{ {writes} }};"
+    ))
+}
+
 /// Runs a race and its control, [`races`] times each. `scene` sets one run up, `real` gives the
 /// store's two writes and `control` the two without the shared record. `kept` says whether the
 /// database keeps the rule: always after the race, whatever its order, and never after the
-/// control.
+/// control. Then each pair runs one after the other, in both orders: the store's always keeps
+/// the rule, and the control's does as `serial` says, which is what it shows: a control that
+/// keeps the rule one after the other breaks it only by being raced, so the shared write is
+/// what excludes the race.
 async fn race<S>(
     name: &str,
     scene: impl AsyncFn(&SurrealStore, u32) -> S,
     real: impl Fn(&S) -> (Act, Act),
     control: impl Fn(&S) -> (Act, Act),
-    kept: impl AsyncFn(&Ring, &S) -> Result<(), String>,
+    kept: impl AsyncFn(&Ring, &S, Judge) -> Result<(), String>,
+    serial: Serial,
 ) -> BTreeMap<Order, u32> {
     let ring = Ring::new().await;
     let Some(ring) = ring else {
@@ -335,7 +425,7 @@ async fn race<S>(
         gave_ups.count(gave_up).await;
         let order = order(&seen.0, &seen.1);
         assert_ne!(order, Order::Skew, "{name}, run {n}: {seen:?}");
-        if let Err(why) = kept(&ring, &scene).await {
+        if let Err(why) = kept(&ring, &scene, Judge::Store).await {
             panic!("{name}, run {n}, {order:?}, {seen:?}: {why}");
         }
         *orders.entry(order).or_default() += 1;
@@ -347,11 +437,51 @@ async fn race<S>(
         let seen = ring.once(first, second).await;
         let order = order(&seen.0, &seen.1);
         assert_eq!(order, Order::Skew, "{name}'s control, run {n}: {seen:?}");
-        let why = kept(&ring, &scene).await;
+        let why = kept(&ring, &scene, Judge::Hand).await;
         assert!(why.is_err(), "{name}'s control, run {n}, kept the rule");
         broken += 1;
     }
-    eprintln!("{name}: {runs} races {orders:?}; the control broke the rule in {broken} of {runs}");
+    let mut held = Vec::new();
+    let mut at = 2 * runs;
+    for judge in [Judge::Store, Judge::Hand] {
+        for flipped in [false, true] {
+            if flipped && serial.second_then_first.is_none() {
+                continue;
+            }
+            let scene = scene(&ring.store, at).await;
+            at += 1;
+            let (first, second) = if judge == Judge::Store {
+                real(&scene)
+            } else {
+                control(&scene)
+            };
+            let (first, second) = if flipped {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let seen = ring.serially(first, second).await;
+            let why = kept(&ring, &scene, judge).await;
+            if judge == Judge::Store {
+                assert_eq!(
+                    why,
+                    Ok(()),
+                    "{name}, one after the other, {flipped}: {seen:?}"
+                );
+            } else {
+                held.push(why.is_ok());
+            }
+        }
+    }
+    let seen = Serial {
+        first_then_second: held[0],
+        second_then_first: held.get(1).copied(),
+    };
+    assert_eq!(seen, serial, "{name}'s control, one after the other");
+    eprintln!(
+        "{name}: {runs} races {orders:?}; the control broke the rule in {broken} of {runs}, and \
+         one after the other it keeps it: {seen:?}"
+    );
     gave_ups.report(name);
     orders
 }
@@ -459,6 +589,31 @@ fn claim_alone(audit: &TaskId, who: &str) -> Act {
     ))
 }
 
+/// The statement that closes every task spawned for `task` that isn't closed: what the store's
+/// detach and new head write for the audits of the run they void.
+fn close_spawned(task: &TaskId) -> String {
+    format!(
+        "UPDATE task SET status = 'closed', outcome = 'superseded', claim = NONE, \
+         blocked = NONE, rev += 1 WHERE serves.task = {} AND status != 'closed';",
+        record(task)
+    )
+}
+
+/// A hand-written spawn of an audit for round 1: it refuses if `refuse` holds, and if an audit
+/// is there already, as the store refuses a pass of a step that has passed.
+fn spawn_audit(task: &TaskId, id: u32, refuse: &str) -> Act {
+    let served = record(task);
+    let refuse = format!(
+        "{refuse} OR array::len(SELECT VALUE id FROM task WHERE serves.task = {served} \
+         AND serves.step = 'audit' AND serves.round = 1) > 0"
+    );
+    let write = format!(
+        "CREATE task:['uwb', {id}] SET project = project:uwb, title = 'Audit', \
+         serves = {{ task: {served}, step: 'audit', round: 1 }};"
+    );
+    guarded(&refuse, "stale", &write)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The rows
 // ---------------------------------------------------------------------------------------------
@@ -473,24 +628,21 @@ fn two_passes_of_a_step_at_once_pass_it_once_and_spawn_one_task() {
             "two passes of a step",
             at_ci,
             |task| (pass(task, ORCH), pass(task, SECOND)),
-            // The spawned task and the event, without the run they move.
+            // Each side spawns the audit unless it is there: the run they both move is left
+            // out, so a spawn is the only thing the other can see.
             |task| {
-                let spawn = |n: u32| {
-                    let id = task.number.get() * 1000 + n;
-                    Act::Hand(format!(
-                        "SELECT VALUE procedure.step FROM ONLY {served}; \
-                         CREATE task:['uwb', {id}] SET project = project:uwb, title = 'Audit', \
-                         serves = {{ task: {served}, step: 'audit', round: 1 }};",
-                        served = record(task)
-                    ))
-                };
+                let spawn = |n: u32| spawn_audit(task, task.number.get() * 1000 + n, "false");
                 (spawn(1), spawn(2))
             },
-            async |ring, task| {
+            async |ring, task, judge| {
                 let audits = spawned(ring, task).await;
                 rule(audits == [(1, "open".to_owned())], || {
                     format!("the audits: {audits:?}")
                 })?;
+                if judge == Judge::Hand {
+                    // The run and its events are the shared record: the control writes neither.
+                    return Ok(());
+                }
                 let run = stored_run(ring, task).await;
                 rule(run.step == "audit" && run.awaits.is_some(), || {
                     format!("{run:?}")
@@ -499,6 +651,7 @@ fn two_passes_of_a_step_at_once_pass_it_once_and_spawn_one_task() {
                 let passes = count(ring, task, "step_passed").await;
                 rule(passes == 2, || format!("{passes} passes"))
             },
+            Serial::BOTH,
         )
         .await;
     });
@@ -518,18 +671,26 @@ fn a_pass_meeting_a_new_head_never_stands_for_it() {
                     Act::Report(SECOND, t0(), new_head(task, &sha(2))),
                 )
             },
+            // The pass spawns an audit while the head is the one it passes, and writes no run;
+            // the new head writes the run (the head it moves) and closes the audits it voids.
             |task| {
-                let pass = format!(
-                    "UPDATE {} SET procedure.step = 'audit', rev += 1;",
-                    record(task)
+                let served = record(task);
+                let pass = spawn_audit(
+                    task,
+                    task.number.get() * 1000 + 1,
+                    &format!(
+                        "(SELECT VALUE procedure.head FROM ONLY {served}) != '{}'",
+                        sha(1)
+                    ),
                 );
-                let told = format!("{{ step: 'ci', head: '{}' }}", sha(2));
-                (
-                    Act::Hand(pass),
-                    Act::Hand(event(task, "step_reported", &told)),
-                )
+                let head = format!(
+                    "UPDATE {served} SET procedure.head = '{}', rev += 1; {}",
+                    sha(2),
+                    close_spawned(task)
+                );
+                (pass, guarded("false", "", &head))
             },
-            async |ring, task| {
+            async |ring, task, _| {
                 let run = stored_run(ring, task).await;
                 rule(run.step == "ci" && !run.evidence.contains_key("ci"), || {
                     format!("head 2 is known and the run is at {}", run.step)
@@ -539,6 +700,7 @@ fn a_pass_meeting_a_new_head_never_stands_for_it() {
                     format!("an audit of head 1 is left: {open:?}")
                 })
             },
+            Serial::BOTH,
         )
         .await;
     });
@@ -558,18 +720,23 @@ fn a_pass_meeting_a_detach_leaves_nothing_running() {
                     Act::Detach(task.clone()),
                 )
             },
+            // The pass spawns an audit unless the run has ended, and writes no run; the detach
+            // ends the run and closes what it spawned.
             |task| {
-                let pass = format!(
-                    "UPDATE {} SET procedure.step = 'audit', rev += 1;",
-                    record(task)
+                let served = record(task);
+                let pass = spawn_audit(
+                    task,
+                    task.number.get() * 1000 + 1,
+                    &format!("(SELECT VALUE procedure.ended FROM ONLY {served}) IS NOT NONE"),
                 );
-                let told = "{ step: 'ci', ended: 'detached' }";
-                (
-                    Act::Hand(pass),
-                    Act::Hand(event(task, "procedure_detached", told)),
-                )
+                let detach = format!(
+                    "UPDATE {served} SET procedure.ended = 'detached', procedure.awaits = NONE, \
+                     rev += 1; {}",
+                    close_spawned(task)
+                );
+                (pass, guarded("false", "", &detach))
             },
-            async |ring, task| {
+            async |ring, task, _| {
                 let run = stored_run(ring, task).await;
                 rule(run.ended == Some(RunEnd::Detached), || {
                     format!("detached, and the run is live at {}", run.step)
@@ -579,6 +746,7 @@ fn a_pass_meeting_a_detach_leaves_nothing_running() {
                     format!("{open:?}")
                 })
             },
+            Serial::BOTH,
         )
         .await;
     });
@@ -608,7 +776,7 @@ fn a_claim_meeting_a_forced_pass_is_an_authors_or_refused() {
                 let told = format!("{{ status: 'in_progress', claim: {{ agent: '{WORKER}' }} }}");
                 (Act::Hand(event(task, "claimed", &told)), Act::Hand(pass))
             },
-            async |ring, task| {
+            async |ring, task, _| {
                 let run = stored_run(ring, task).await;
                 let claimed = count(ring, task, "claimed").await == 1;
                 let author = run.authors.contains(&agent(WORKER));
@@ -616,6 +784,7 @@ fn a_claim_meeting_a_forced_pass_is_an_authors_or_refused() {
                     format!("claimed: {claimed}, an author: {author}")
                 })
             },
+            Serial::NEITHER,
         )
         .await;
     });
@@ -636,15 +805,25 @@ fn a_verdict_meeting_the_close_of_its_task_needs_its_claim() {
                     Act::Close(close(audit, Outcome::Wontfix, Credential::Force)),
                 )
             },
+            // The verdict moves the run if the audit is still open, and doesn't write the audit;
+            // the close writes the audit, whether or not the run has moved.
             |(task, audit, _)| {
-                let closed = format!(
-                    "UPDATE {} SET status = 'closed', outcome = 'wontfix', claim = NONE, \
-                     blocked = NONE, rev += 1, rev = 1000;",
-                    record(audit)
+                let (served, audit) = (record(task), record(audit));
+                let verdict = guarded(
+                    &format!("(SELECT VALUE status FROM ONLY {audit}) = 'closed'"),
+                    "its claim is lost",
+                    &format!(
+                        "UPDATE {served} SET procedure.step = 'merge', procedure.awaits = NONE, \
+                         rev += 1;"
+                    ),
                 );
-                (verdict_alone(task), Act::Hand(closed))
+                let closed = format!(
+                    "UPDATE {audit} SET status = 'closed', outcome = 'wontfix', claim = NONE, \
+                     blocked = NONE, rev += 1;"
+                );
+                (verdict, Act::Hand(closed))
             },
-            async |ring, (task, audit, _)| {
+            async |ring, (task, audit, _), _| {
                 // Which was first shows in the audit's revision when it closed: a verdict that
                 // counted wrote the audit before its close.
                 let run = stored_run(ring, task).await;
@@ -655,6 +834,13 @@ fn a_verdict_meeting_the_close_of_its_task_needs_its_claim() {
                     audit.status() == Status::Closed && revs == if counted { 4 } else { 3 },
                     || format!("the run is at {}, the audit at rev {revs}", run.step),
                 )
+            },
+            // A verdict by hand, which doesn't write the audit, leaves out the write that
+            // makes a counted verdict show in the audit's revision: so a verdict before the
+            // close breaks the rule here, and a close before it doesn't.
+            Serial {
+                first_then_second: false,
+                second_then_first: Some(true),
             },
         )
         .await;
@@ -701,7 +887,7 @@ fn an_author_naming_itself_never_claims_the_audit_after() {
                     Act::Report(AUDITOR, t0(), named),
                 )
             },
-            async |ring, (task, audit, _)| {
+            async |ring, (task, audit, _), _| {
                 // A claim that was first bumped the task before its author joined.
                 let events = events(&ring.server, task).await;
                 let joined = events.last().unwrap();
@@ -714,6 +900,7 @@ fn an_author_naming_itself_never_claims_the_audit_after() {
                     "an author claimed the audit, and its claim never met the run".to_owned()
                 })
             },
+            Serial::NEITHER,
         )
         .await;
     });
@@ -734,7 +921,7 @@ fn a_claim_meeting_a_void_round_is_refused_or_told() {
                 )
             },
             |(task, audit)| (claim_alone(audit, AUDITOR), detach_alone(task)),
-            async |ring, (_, audit)| {
+            async |ring, (_, audit), _| {
                 // Held only if the claim was first, and then the detach wrote the audit too:
                 // created, claimed, bumped.
                 let audit = ring.store.task(audit).await.unwrap();
@@ -744,6 +931,7 @@ fn a_claim_meeting_a_void_round_is_refused_or_told() {
                     || format!("{status:?} at rev {rev}, and the detach never wrote it"),
                 )
             },
+            Serial::NEITHER,
         )
         .await;
     });
@@ -764,20 +952,30 @@ fn a_reopen_meeting_a_void_round_leaves_no_open_task() {
                 (task, audit)
             },
             |(task, audit)| (Act::Reopen(audit.clone()), Act::Detach(task.clone())),
-            // The store's own detach: without the reopen's bump it commits beside it.
+            // The store's own detach, beside a reopen that refuses a void round but doesn't
+            // bump the served task: the detach, which leaves a closed audit alone, commits
+            // beside it.
             |(task, audit)| {
-                let reopened = format!(
-                    "UPDATE {} SET status = 'open', outcome = NONE, rev += 1;",
-                    record(audit)
+                let reopen = guarded(
+                    &format!(
+                        "(SELECT VALUE procedure.ended FROM ONLY {}) IS NOT NONE",
+                        record(task)
+                    ),
+                    "a void round",
+                    &format!(
+                        "UPDATE {} SET status = 'open', outcome = NONE, rev += 1;",
+                        record(audit)
+                    ),
                 );
-                (Act::Hand(reopened), Act::Detach(task.clone()))
+                (reopen, Act::Detach(task.clone()))
             },
-            async |ring, (_, audit)| {
+            async |ring, (_, audit), _| {
                 let status = ring.store.task(audit).await.unwrap().status();
                 rule(status == Status::Closed, || {
                     format!("a void audit is {status:?}")
                 })
             },
+            Serial::BOTH,
         )
         .await;
     });
@@ -804,11 +1002,17 @@ fn a_release_meeting_a_void_round_leaves_no_open_task() {
                     detach_alone(task),
                 )
             },
-            async |ring, (_, audit, _)| {
+            async |ring, (_, audit, _), _| {
                 let status = ring.store.task(audit).await.unwrap().status();
                 rule(status == Status::Closed, || {
                     format!("a void audit is {status:?}")
                 })
+            },
+            // The control's detach doesn't write the audit, so a release before it leaves the
+            // audit open, which is not a detach the store makes.
+            Serial {
+                first_then_second: false,
+                second_then_first: Some(true),
             },
         )
         .await;
@@ -829,11 +1033,15 @@ fn an_expiry_meeting_a_void_round_leaves_no_open_task() {
                 only_audit_held,
                 |(task, ..)| (expiry.clone(), Act::Detach(task.clone())),
                 |(task, ..)| (expiry.clone(), detach_alone(task)),
-                async |ring, (_, audit, _)| {
+                async |ring, (_, audit, _), _| {
                     let status = ring.store.task(audit).await.unwrap().status();
                     rule(status == Status::Closed, || {
                         format!("a void audit is {status:?}")
                     })
+                },
+                Serial {
+                    first_then_second: false,
+                    second_then_first: Some(true),
                 },
             )
             .await;
@@ -867,14 +1075,27 @@ fn a_question_meeting_the_last_answer_is_waited_for_or_refused() {
                 task
             },
             |task| (Act::Raise(task.clone()), Act::Answer(task.clone(), 1)),
+            // The question refuses if the run has passed its decision step and doesn't write the
+            // run; the answer passes the step only if no other question is open.
             |task| {
+                let served = record(task);
                 let told = "{ decisions: [{ n: 1, answered: false }, { n: 2, answered: false }] }";
-                (
-                    Act::Hand(event(task, "decision_raised", told)),
-                    Act::Answer(task.clone(), 1),
-                )
+                let ask = guarded(
+                    &format!("(SELECT VALUE procedure.step FROM ONLY {served}) != 'decisions'"),
+                    "too late",
+                    &event(task, "decision_raised", told),
+                );
+                let open = format!(
+                    "array::len(SELECT VALUE id FROM event WHERE task = {served} \
+                     AND verb = 'decision_raised' AND after.decisions[1].n = 2) > 0"
+                );
+                let pass = format!(
+                    "IF {open} {{ }} ELSE {{ UPDATE {served} SET procedure.step = 'merge', \
+                     rev += 1; }};"
+                );
+                (ask, Act::Hand(pass))
             },
-            async |ring, task| {
+            async |ring, task, _| {
                 let run = stored_run(ring, task).await;
                 // The scene's question, and the race's if it was taken.
                 let asked = count(ring, task, "decision_raised").await == 2;
@@ -882,6 +1103,7 @@ fn a_question_meeting_the_last_answer_is_waited_for_or_refused() {
                     format!("another question: {asked}, and the run is at {}", run.step)
                 })
             },
+            Serial::BOTH,
         )
         .await;
     });
@@ -904,7 +1126,7 @@ fn a_verdict_meeting_its_claims_expiry_keeps_the_claim() {
                 )
             },
             |(task, ..)| (Act::Expire(later(7200)), verdict_alone(task)),
-            async |ring, (task, audit, held)| {
+            async |ring, (task, audit, held), _| {
                 let run = stored_run(ring, task).await;
                 assert_eq!(run.step, "merge");
                 let audit = ring.store.task(audit).await.unwrap();
@@ -917,6 +1139,11 @@ fn a_verdict_meeting_its_claims_expiry_keeps_the_claim() {
                         )
                     },
                 )
+            },
+            // The control's verdict doesn't look at the claim, which the expiry has ended.
+            Serial {
+                first_then_second: false,
+                second_then_first: None,
             },
         )
         .await;
@@ -938,18 +1165,21 @@ fn two_defines_of_one_name_take_a_version_each() {
             "two defines of a name",
             async |_, n| n,
             |n| (named(n), named(n)),
-            // The same record but for its key, which isn't the project's, name's and version's.
+            // The same record but for its key, which isn't the project's, name's and version's:
+            // each takes the number after the highest it reads.
             |n| {
                 let define = |key: &str| {
                     Act::Hand(format!(
-                        "CREATE procedure:['uwb', 'race-{n}', '{key}'] SET project = project:uwb, \
-                         name = 'race-{n}', version = 1, definition = {{}}, \
+                        "LET $next = (SELECT VALUE version FROM procedure WHERE name = 'race-{n}' \
+                         ORDER BY version DESC LIMIT 1)[0] ?? 0; \
+                         CREATE procedure:['uwb', 'race-{n}', '{key}'] SET project = project:uwb, \
+                         name = 'race-{n}', version = $next + 1, definition = {{}}, \
                          defined_by = 'mac:hand', defined_at = time::now();"
                     ))
                 };
                 (define("a"), define("b"))
             },
-            async |ring, n| {
+            async |ring, n, _| {
                 let query = format!("SELECT VALUE version FROM procedure WHERE name = 'race-{n}';");
                 let mut versions = ring.server.sql(&query).await.unwrap().swap_remove(0);
                 let versions = versions.as_array_mut().unwrap();
@@ -958,6 +1188,7 @@ fn two_defines_of_one_name_take_a_version_each() {
                     format!("{versions:?}")
                 })
             },
+            Serial::BOTH,
         )
         .await;
     });
