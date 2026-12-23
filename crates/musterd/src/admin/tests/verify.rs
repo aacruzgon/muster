@@ -915,7 +915,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 12\n"
+         verify: the database records no schema migration, the manifest 13\n"
     );
     assert!(ran.result.is_err());
 }
@@ -928,7 +928,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 13, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 14, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();

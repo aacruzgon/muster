@@ -47,7 +47,13 @@ async fn app() -> Option<(ScratchServer, Router)> {
         first: Duration::from_millis(50),
         max: Duration::from_millis(200),
     };
-    let options = as_user(&server.address(), server.musterd().unwrap());
+    // Storing and encoding several MiB in a debug build can outlast the store's 2 s deadline on
+    // a loaded machine, whatever is indexed; this test checks that >1 MiB text is written and
+    // found, not the deadline, which `muster-store`'s dense-body test covers.
+    let options = ConnectOptions {
+        transaction_timeout: Duration::from_secs(30),
+        ..as_user(&server.address(), server.musterd().unwrap())
+    };
     let store = start_store(options, backoff).await.unwrap();
     let state = tempfile::tempdir().unwrap();
     let text = format!(
@@ -110,8 +116,8 @@ fn long_text(bytes: usize, word: &str) -> String {
 }
 
 /// Created with a body of 1.5 MiB and of nearly 4 MiB, edited to one of 1.5 MiB, and noted
-/// with 1.5 MiB and nearly 4 MiB: each write is 201 or 200, at the store's default deadline,
-/// and a search finds each text by the words search indexes, not by the word at its end.
+/// with 1.5 MiB and nearly 4 MiB: each write is 201 or 200, and a search finds each text by the
+/// words search indexes, not by the word at its end.
 #[tokio::test(flavor = "multi_thread")]
 async fn bodies_and_notes_over_1_mib_are_written_and_found() {
     let Some((_server, app)) = app().await else {
