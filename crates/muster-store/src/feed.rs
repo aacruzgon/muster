@@ -496,8 +496,12 @@ const GROWTH: u32 = 2;
 ///   commits that failed one at a time, wherever it starts from; the page after them is sized
 ///   at the largest of them. A page that fails meanwhile leaves the span as it was.
 ///
-/// So each read after a failed page makes progress, and a burst of large commits costs a
-/// reader at most one reply past the limit, unless a single change set is past it.
+/// So each read after a failed page makes progress, and in one pass through the feed (one
+/// call, or several that each go on from where the last ended) a burst of large commits costs
+/// a reader at most one reply past the limit, unless a single change set is past it. A reader
+/// that goes back over the burst, as `musterd`'s followers do over the overlap at each poll
+/// (ADR 0004), can pass the limit for it again: once the span is read, its pages grow again
+/// (GitHub #721).
 ///
 /// Each reader keeps its own ([`crate::Store::changes_since_paged`]): the notifier, each
 /// `GET /v1/stream`, the search index's keeper, the clock guard. Shared, a reader of small
