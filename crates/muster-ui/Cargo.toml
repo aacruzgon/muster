@@ -22,13 +22,17 @@ skrifa.workspace = true
 png.workspace = true
 miniz_oxide.workspace = true
 base64.workspace = true
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["event", "termios"] }
 signal-hook.workspace = true
 pulldown-cmark.workspace = true
 unicode-segmentation.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+# The live view's tests run it on a pseudo-terminal of their own.
+rustix = { workspace = true, features = ["event", "process", "pty", "termios"] }
 
 [lints]
 workspace = true
