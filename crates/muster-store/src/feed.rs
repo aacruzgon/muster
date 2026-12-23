@@ -11,7 +11,9 @@
 //! `task`'s the commits that wrote a task and no event, such as a lease extended, which have
 //! none. A table's `define_table` entry is never returned. Because the two pages end at
 //! different stamps, only what lies at or below the end of every full page is complete, so the
-//! read goes on from there until it has the commits asked for or both feeds end.
+//! read goes on from there until it has the commits asked for or both feeds end. Rows past the
+//! complete stamp (and an ended table's empty tail) are kept for the next page of the same read
+//! rather than queried again, since `SHOW CHANGES` scans the call's read-only snapshot.
 //!
 //! **A page's size** ([`FeedPaging`]). `SHOW CHANGES` takes a `LIMIT` of change sets and
 //! nothing else: no projection, and 4.0.1 parses it in no subquery. A change set of `task`'s
@@ -923,6 +925,48 @@ async fn page(
     Ok(res.take(0)?)
 }
 
+/// Unconsumed rows of one table's feed from an earlier page of the same call.
+///
+/// Every row lies at or past the loop's current `from`, in stamp order, with no row of this
+/// table missing between `from` and `rows.last()` (or the feed's end, when `eof` is true).
+/// `SHOW CHANGES` scans the call's `BEGIN READ ONLY` transaction snapshot (`surrealdb-core`
+/// 4.0.1, `cf/reader.rs`), so while `eof` holds or `rows.len() >= full`, the first `full` rows
+/// are the exact page `SHOW CHANGES` would return for `from`, and the table needn't be queried
+/// again (GitHub #720).
+#[derive(Debug, Default)]
+struct TableAhead {
+    rows: Vec<ChangeRow>,
+    eof: bool,
+}
+
+impl TableAhead {
+    /// Whether this buffer already answers a page of `full` change sets without a query.
+    fn has(&self, full: usize) -> bool {
+        self.eof || self.rows.len() >= full
+    }
+
+    /// Stores a freshly queried page asked for with `LIMIT full`.
+    fn replace(&mut self, rows: Vec<ChangeRow>, full: usize) {
+        self.eof = rows.len() < full;
+        self.rows = rows;
+    }
+
+    /// This iteration's page: at most `full` rows, matching `LIMIT full`.
+    fn page(&self, full: usize) -> &[ChangeRow] {
+        &self.rows[..self.rows.len().min(full)]
+    }
+
+    /// Removes and returns every row complete at or before `end` (or all rows when `end` is
+    /// `None`), leaving every later row buffered for the next iteration.
+    fn take_through(&mut self, end: Option<u64>) -> std::vec::Drain<'_, ChangeRow> {
+        let cut = match end {
+            Some(end) => self.rows.partition_point(|row| row.versionstamp <= end),
+            None => self.rows.len(),
+        };
+        self.rows.drain(..cut)
+    }
+}
+
 /// The first `limit` commits at or after `since` in the `task` and `event` feeds together, each
 /// page of both as long as `paging` says for `budget` bytes.
 ///
@@ -939,25 +983,61 @@ async fn change_sets(
     since: Versionstamp,
     limit: NonZeroU32,
 ) -> Result<Vec<ChangeSet>, Fail> {
+    collect_change_sets(
+        paging,
+        budget,
+        || deadline.half_gone(),
+        since,
+        limit,
+        |table, from, size| page(tx, table, from, size),
+    )
+    .await
+}
+
+/// Core paging and merge loop for [`change_sets`], factored over `fetch` so unit tests drive
+/// the production lookahead and span logic directly.
+async fn collect_change_sets<F, Fut>(
+    paging: &FeedPaging,
+    budget: u64,
+    mut should_stop: impl FnMut() -> bool,
+    since: Versionstamp,
+    limit: NonZeroU32,
+    mut fetch: F,
+) -> Result<Vec<ChangeSet>, Fail>
+where
+    F: FnMut(FeedTable, Versionstamp, NonZeroU32) -> Fut,
+    Fut: Future<Output = Result<Vec<ChangeRow>, Fail>>,
+{
     let limit = limit.min(MAX_CHANGE_SETS);
     let cap = limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS);
     let wanted = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     let mut found = Vec::new();
     let mut from = since;
+    let mut ahead = [TableAhead::default(), TableAhead::default()];
     paging.begin();
     loop {
-        if !found.is_empty() && deadline.half_gone() {
+        if !found.is_empty() && should_stop() {
             paging.stopped_short();
             return Ok(found);
         }
         let size = paging.size(budget, cap);
         let full = usize::try_from(size.get()).unwrap_or(usize::MAX);
+        let need_events = !ahead[0].has(full);
+        let need_tasks = !ahead[1].has(full);
         let read = async {
-            let events = page(tx, FeedTable::Event, from, size).await?;
-            let tasks = page(tx, FeedTable::Task, from, size).await?;
+            let events = if need_events {
+                Some(fetch(FeedTable::Event, from, size).await?)
+            } else {
+                None
+            };
+            let tasks = if need_tasks {
+                Some(fetch(FeedTable::Task, from, size).await?)
+            } else {
+                None
+            };
             Ok::<_, Fail>((events, tasks))
         };
-        let (events, tasks) = match paging.page(from, size, read).await {
+        let (new_events, new_tasks) = match paging.page(from, size, read).await {
             Ok(pages) => pages,
             Err(e) => {
                 if found.is_empty() {
@@ -975,26 +1055,33 @@ async fn change_sets(
                 return Ok(found);
             }
         };
-        paging.read_pages(&[&events, &tasks]);
+        if let Some(rows) = new_events {
+            ahead[0].replace(rows, full);
+        }
+        if let Some(rows) = new_tasks {
+            ahead[1].replace(rows, full);
+        }
+        let events = ahead[0].page(full);
+        let tasks = ahead[1].page(full);
+        paging.read_pages(&[events, tasks]);
         // A full page says nothing past its last stamp: a commit above it may be in either
         // table's feed without being in this read. Only what is at or below the end of every
         // full page is complete.
-        let complete_to = [&events, &tasks]
+        let complete_to = [events, tasks]
             .into_iter()
             .filter(|rows| rows.len() >= full)
             .filter_map(|rows| rows.last().map(|row| row.versionstamp))
             .min();
-        let complete = |stamp: u64| complete_to.is_none_or(|end| stamp <= end);
 
         // Each commit once, by its stamp, with its events.
         let mut commits: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
-        for row in tasks {
-            if complete(row.versionstamp) && !row.only_defines() {
+        for row in ahead[1].take_through(complete_to) {
+            if !row.only_defines() {
                 commits.entry(row.versionstamp).or_default();
             }
         }
-        for row in events {
-            if complete(row.versionstamp) && !row.only_defines() {
+        for row in ahead[0].take_through(complete_to) {
+            if !row.only_defines() {
                 commits
                     .entry(row.versionstamp)
                     .or_default()
@@ -1547,6 +1634,435 @@ mod paging_tests {
             let chances = [[0, 0], [3, 0], [20, 0], [3, 5]][run / 2 % 4];
             let (read, again) = read_through(&feed, &mut rolls, run % 2 == 0, chances);
             let all: Vec<u64> = feed.iter().map(|commit| commit.stamp).collect();
+            assert_eq!(read, all, "run {run}: every commit once, in order");
+            if again > 0 {
+                wrong.push((run, again));
+            }
+        }
+        assert!(wrong.is_empty(), "{} runs: {wrong:?}", wrong.len());
+    }
+
+    /// A `ChangeRow` whose change decodes cleanly as one `event` update (`id = "e<stamp>"`) of
+    /// at least `bytes` wire size, for driving [`super::collect_change_sets`] directly.
+    fn event_row(versionstamp: u64, bytes: usize) -> ChangeRow {
+        use surrealdb::types::{Datetime, Object, RecordId};
+
+        let mut record = Object::default();
+        record.insert(
+            "id".to_owned(),
+            Value::RecordId(RecordId::new("event", format!("e{versionstamp}"))),
+        );
+        record.insert("actor".to_owned(), Value::String("admin".to_owned()));
+        record.insert("verb".to_owned(), Value::String("expired".to_owned()));
+        if bytes > 0 {
+            let mut after = Object::default();
+            after.insert("pad".to_owned(), Value::String("m".repeat(bytes)));
+            record.insert("after".to_owned(), Value::Object(after));
+        }
+        record.insert("at".to_owned(), Value::Datetime(Datetime::default()));
+        let mut change = Object::default();
+        change.insert("update".to_owned(), Value::Object(record));
+        ChangeRow {
+            versionstamp,
+            changes: vec![Value::Object(change)],
+        }
+    }
+
+    /// A `ChangeRow` for `task`'s feed of at least `bytes` wire size (never a `define_table`).
+    fn task_row(versionstamp: u64, bytes: usize) -> ChangeRow {
+        use surrealdb::types::Object;
+
+        let mut change = Object::default();
+        change.insert("delete".to_owned(), Value::String("m".repeat(bytes)));
+        ChangeRow {
+            versionstamp,
+            changes: vec![Value::Object(change)],
+        }
+    }
+
+    /// A fake table feed slice (`from..`, at most `size` rows) that records query and row counts.
+    fn slice_feed(
+        feed: &[Commit],
+        table: super::FeedTable,
+        from: Versionstamp,
+        size: NonZeroU32,
+        queries: &mut [usize; 2],
+        rows_read: &mut [usize; 2],
+    ) -> Vec<ChangeRow> {
+        let idx = usize::from(matches!(table, super::FeedTable::Task));
+        queries[idx] += 1;
+        let at = feed.partition_point(|c| c.stamp < from.get());
+        let rows: Vec<ChangeRow> = feed[at..]
+            .iter()
+            .filter_map(|c| {
+                let bytes = c.wrote[idx]?;
+                Some(if idx == 0 {
+                    event_row(c.stamp, bytes)
+                } else {
+                    task_row(c.stamp, bytes)
+                })
+            })
+            .take(usize::try_from(size.get()).unwrap())
+            .collect();
+        rows_read[idx] += rows.len();
+        rows
+    }
+
+    /// During a careful walk (and when a table has ended), `collect_change_sets` skips
+    /// re-reading rows already known to lie ahead, in both table directions. Fails on the old
+    /// walk, which re-read the sparse table on every commit (500+ times instead of 1-3).
+    #[tokio::test]
+    async fn walk_skips_re_reading_rows_known_to_lie_ahead() {
+        for sparse_idx in [0_usize, 1] {
+            // 500 commits of the dense table, 1 of the sparse table, 50 dense, 1 sparse,
+            // then 200 trailing dense commits after the sparse table has reached EOF.
+            let mut feed = Vec::new();
+            let mut stamp = 1_u64;
+            for _ in 0..500 {
+                let mut wrote = [None, None];
+                wrote[1 - sparse_idx] = Some(1);
+                feed.push(Commit { stamp, wrote });
+                stamp += 1;
+            }
+            let mut wrote = [None, None];
+            wrote[sparse_idx] = Some(1);
+            feed.push(Commit { stamp, wrote });
+            stamp += 1;
+            for _ in 0..50 {
+                let mut wrote = [None, None];
+                wrote[1 - sparse_idx] = Some(1);
+                feed.push(Commit { stamp, wrote });
+                stamp += 1;
+            }
+            let mut wrote = [None, None];
+            wrote[sparse_idx] = Some(1);
+            feed.push(Commit { stamp, wrote });
+            stamp += 1;
+            for _ in 0..200 {
+                let mut wrote = [None, None];
+                wrote[1 - sparse_idx] = Some(1);
+                feed.push(Commit { stamp, wrote });
+                stamp += 1;
+            }
+
+            let paging = FeedPaging::new();
+            paging.failed(Versionstamp::from_raw(1), n(102));
+            let mut queries = [0_usize; 2];
+            let mut rows_read = [0_usize; 2];
+            let got = super::collect_change_sets(
+                &paging,
+                100_000,
+                || false,
+                Versionstamp::from_raw(1),
+                n(1000),
+                |table, from, size| {
+                    let rows = slice_feed(&feed, table, from, size, &mut queries, &mut rows_read);
+                    async move { Ok(rows) }
+                },
+            )
+            .await
+            .unwrap();
+
+            let got_stamps: Vec<u64> = got.iter().map(|s| s.versionstamp.get()).collect();
+            let want_stamps: Vec<u64> = feed.iter().map(|c| c.stamp).collect();
+            assert_eq!(got_stamps, want_stamps, "sparse={sparse_idx}");
+            // Every event commit carried its decoded event entry; task-only commits carried none.
+            for (set, commit) in got.iter().zip(&feed) {
+                let want_events = usize::from(commit.wrote[0].is_some());
+                assert_eq!(set.entries.len(), want_events, "stamp {}", commit.stamp);
+                if want_events == 1 {
+                    assert_eq!(set.entries[0].id.as_str(), format!("e{}", commit.stamp));
+                }
+            }
+            // Only 3 queries of the sparse table across all 752 commits: one for stamp 501,
+            // one for stamp 552, and one at 553 to discover EOF (never re-queried across the
+            // 200 trailing dense commits). The old walk issued 752 queries and read 552 rows.
+            assert_eq!(
+                queries[sparse_idx], 3,
+                "sparse={sparse_idx}: queries={queries:?}, rows_read={rows_read:?}"
+            );
+            assert_eq!(
+                rows_read[sparse_idx], 2,
+                "sparse={sparse_idx}: queries={queries:?}, rows_read={rows_read:?}"
+            );
+        }
+    }
+
+    /// When the page size grows (`1 -> 2`) while a non-EOF row is buffered, `TableAhead` must
+    /// re-query so rows after the buffered one are not dropped as EOF.
+    #[tokio::test]
+    async fn lookahead_re_queries_when_page_size_grows() {
+        let feed = vec![
+            Commit {
+                stamp: 1,
+                wrote: [None, Some(1)],
+            },
+            Commit {
+                stamp: 5,
+                wrote: [Some(1), Some(1)],
+            },
+            Commit {
+                stamp: 6,
+                wrote: [Some(1), Some(1)],
+            },
+            Commit {
+                stamp: 7,
+                wrote: [Some(1), Some(1)],
+            },
+        ];
+        let paging = FeedPaging::new(); // FIRST_PAGE = 1 -> grows to 2 on iteration 2.
+        let mut queries = [0_usize; 2];
+        let mut rows_read = [0_usize; 2];
+        let got = super::collect_change_sets(
+            &paging,
+            100_000,
+            || false,
+            Versionstamp::from_raw(1),
+            n(10),
+            |table, from, size| {
+                let rows = slice_feed(&feed, table, from, size, &mut queries, &mut rows_read);
+                async move { Ok(rows) }
+            },
+        )
+        .await
+        .unwrap();
+        let got_events: Vec<(u64, usize)> = got
+            .iter()
+            .map(|s| (s.versionstamp.get(), s.entries.len()))
+            .collect();
+        assert_eq!(got_events, [(1, 0), (5, 1), (6, 1), (7, 1)]);
+    }
+
+    /// When the page size shrinks (`8 -> 1`) while more than `full` rows are buffered ahead,
+    /// `TableAhead::page` must cap its slice to `full` so `FeedPaging::read_pages` does not
+    /// inflate `held`, while still serving every buffered row without re-querying.
+    #[tokio::test]
+    async fn lookahead_caps_buffered_slice_when_page_size_shrinks() {
+        let mut feed = Vec::new();
+        for s in 1..=8_u64 {
+            // Task 8 is huge -> after iteration 1 (`size = 8`, `complete_to = 8`), `size`
+            // shrinks to 1 while `events` still holds 8 buffered rows (`500..=507`).
+            feed.push(Commit {
+                stamp: s,
+                wrote: [None, Some(if s == 8 { 4_000 } else { 1 })],
+            });
+        }
+        for s in 9..=11_u64 {
+            feed.push(Commit {
+                stamp: s,
+                wrote: [None, Some(1)],
+            });
+        }
+        for s in 500..512_u64 {
+            feed.push(Commit {
+                stamp: s,
+                wrote: [Some(1), None],
+            });
+        }
+        let paging = FeedPaging::new();
+        paging.read(Some(1), 4, None);
+        assert_eq!(paging.size(1000, MAX_CHANGE_SETS), n(8));
+        let mut queries = [0_usize; 2];
+        let mut rows_read = [0_usize; 2];
+        let mut task_sizes = Vec::new();
+        let got = super::collect_change_sets(
+            &paging,
+            1000,
+            || false,
+            Versionstamp::from_raw(1),
+            n(100),
+            |table, from, size| {
+                if matches!(table, super::FeedTable::Task) {
+                    task_sizes.push((from.get(), size.get()));
+                }
+                let rows = slice_feed(&feed, table, from, size, &mut queries, &mut rows_read);
+                async move { Ok(rows) }
+            },
+        )
+        .await
+        .unwrap();
+        let got_stamps: Vec<u64> = got.iter().map(|s| s.versionstamp.get()).collect();
+        let want_stamps: Vec<u64> = feed.iter().map(|c| c.stamp).collect();
+        assert_eq!(got_stamps, want_stamps);
+        // Stamp 1 asks for 8; stamp 9 asks for 1 (shrunk by huge task 8); stamp 10 asks for
+        // 2 (`2 * held=1`, proving `events.page(1)` was capped to 1, not 8).
+        assert_eq!(task_sizes[0], (1, 8));
+        assert_eq!(task_sizes[1], (9, 1));
+        assert_eq!(task_sizes[2], (10, 2));
+        // `events` is not re-queried while its 8 buffered rows serve sizes 1, 2 and 4.
+        assert!(
+            queries[0] <= 3,
+            "events re-queried unnecessarily across shrink: queries={queries:?}"
+        );
+    }
+
+    /// Partial consumption of a multi-row page (`complete_to` inside the buffered slice) must
+    /// emit the row at `complete_to`, retain the rows strictly past it, and never treat a full
+    /// page as EOF.
+    #[tokio::test]
+    async fn lookahead_preserves_unconsumed_tail_on_partial_page() {
+        let feed = vec![
+            Commit {
+                stamp: 10,
+                wrote: [Some(1), Some(1)],
+            },
+            Commit {
+                stamp: 11,
+                wrote: [None, Some(1)],
+            },
+            Commit {
+                stamp: 12,
+                wrote: [Some(1), Some(1)],
+            },
+            Commit {
+                stamp: 13,
+                wrote: [None, Some(1)],
+            },
+            Commit {
+                stamp: 15,
+                wrote: [Some(1), None],
+            },
+            Commit {
+                stamp: 20,
+                wrote: [Some(1), None],
+            },
+            Commit {
+                stamp: 25,
+                wrote: [Some(1), None],
+            },
+        ];
+        let paging = FeedPaging::new();
+        paging.read(Some(1), 2, None); // starts at size = 4
+        let mut queries = [0_usize; 2];
+        let mut rows_read = [0_usize; 2];
+        let got = super::collect_change_sets(
+            &paging,
+            100_000,
+            || false,
+            Versionstamp::from_raw(10),
+            n(20),
+            |table, from, size| {
+                let rows = slice_feed(&feed, table, from, size, &mut queries, &mut rows_read);
+                async move { Ok(rows) }
+            },
+        )
+        .await
+        .unwrap();
+        let got_events: Vec<(u64, usize)> = got
+            .iter()
+            .map(|s| (s.versionstamp.get(), s.entries.len()))
+            .collect();
+        assert_eq!(
+            got_events,
+            [
+                (10, 1),
+                (11, 0),
+                (12, 1),
+                (13, 0),
+                (15, 1),
+                (20, 1),
+                (25, 1)
+            ]
+        );
+    }
+
+    /// Drives the production [`super::collect_change_sets`] loop over 1,000 adversarial feeds
+    /// (sparse tables, silent tables, bursts in either or both tables, lost pages and mid-call
+    /// stops) to verify that lookahead skipping keeps every commit once in order, at most one
+    /// reply past the limit per burst in one pass, and skips sparse re-reads.
+    #[tokio::test]
+    async fn collect_change_sets_model_keeps_one_reset_and_skips_sparse_rereads() {
+        // `event_row` carries ~165 bytes of decoded event fields; scale the reply cap and
+        // burst sizes 10x over `REPLY` so 102 small events stay well under the cap while 16-40
+        // burst commits pass it.
+        const SCALE: usize = 10;
+        const MODEL_REPLY: u64 = REPLY * (SCALE as u64);
+
+        let mut rolls = Rolls(0x0720_0705_0693_1234);
+        let mut wrong = Vec::new();
+        for run in 0..1000_usize {
+            let mut feed = feed_with_a_burst(&mut rolls);
+            for c in &mut feed {
+                for b in &mut c.wrote {
+                    if let Some(bytes) = b.as_mut()
+                        && *bytes > SMALL
+                    {
+                        *bytes *= SCALE;
+                    }
+                }
+            }
+            // Adversarial shapes: silent after a point, 1-in-97 sparse, or wholly one-table.
+            let shape = rolls.below(5);
+            let sparse_table = usize::try_from(rolls.below(2)).unwrap();
+            let after = rolls.below(u64::try_from(feed.len()).unwrap());
+            for c in &mut feed {
+                let drop_table = match shape {
+                    0 => c.stamp > after,
+                    1 => c.stamp % 97 != 0,
+                    2 => true,
+                    _ => false,
+                };
+                if drop_table && let Some(b) = c.wrote[sparse_table].take() {
+                    c.wrote[1 - sparse_table] = Some(b.max(c.wrote[1 - sparse_table].unwrap_or(0)));
+                }
+            }
+
+            let paging = FeedPaging::new();
+            paging.read(Some(170), 1000, None);
+            let mut read = Vec::new();
+            let mut first = run.is_multiple_of(2);
+            let [lost, stops] = [[0, 0], [3, 0], [15, 0], [3, 5]][run / 2 % 4];
+            let (mut met, mut again) = (false, 0_u32);
+            let mut queries = [0_usize; 2];
+            let mut rows_read = [0_usize; 2];
+            let mut stop_rolls = Rolls(rolls.0 ^ 0x55aa_55aa_55aa_55aa);
+
+            loop {
+                let from = read.last().map_or(1, |last: &u64| last + 1);
+                let result = super::collect_change_sets(
+                    &paging,
+                    MODEL_REPLY / 8,
+                    || stop_rolls.below(100) < stops,
+                    Versionstamp::from_raw(from),
+                    n(100),
+                    |table, since, size| {
+                        let rows =
+                            slice_feed(&feed, table, since, size, &mut queries, &mut rows_read);
+                        let bytes: u64 = rows.iter().map(ChangeRow::size).sum();
+                        let taken = core::mem::take(&mut first) || rolls.below(100) < lost;
+                        let over = bytes > MODEL_REPLY;
+                        let out = if taken || over {
+                            again += u32::from(!taken && met);
+                            met |= rows.iter().any(|row| row.size() > 1_000);
+                            Err(super::Fail::Store(super::StoreError::Unavailable(
+                                Box::new(super::BadFeed::Change),
+                            )))
+                        } else {
+                            Ok(rows)
+                        };
+                        async move { out }
+                    },
+                )
+                .await;
+                let Ok(sets) = result else {
+                    continue;
+                };
+                let more = paging.cut_short() || sets.len() >= 100;
+                for set in sets {
+                    let commit = &feed[usize::try_from(set.versionstamp.get() - 1).unwrap()];
+                    assert_eq!(
+                        set.entries.len(),
+                        usize::from(commit.wrote[0].is_some()),
+                        "run {run}, stamp {}",
+                        commit.stamp
+                    );
+                    read.push(set.versionstamp.get());
+                }
+                if !more {
+                    break;
+                }
+            }
+            let all: Vec<u64> = feed.iter().map(|c| c.stamp).collect();
             assert_eq!(read, all, "run {run}: every commit once, in order");
             if again > 0 {
                 wrong.push((run, again));

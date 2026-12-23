@@ -1635,3 +1635,122 @@ fn a_task_page_lost_to_anothers_reset_before_an_event_burst() {
         })
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Follow-up to #705 (GitHub #720): skip re-reading rows already known to lie ahead during a
+// careful walk.
+// ---------------------------------------------------------------------------------------------
+
+/// After a lost page, walking 800 commits of one table with 2 commits of the other table (pages
+/// of 100) must not re-query the sparse table on every single commit: each call of 100 queries
+/// the sparse table at most once while its next row lies ahead (plus once after consuming a row
+/// of it), rather than 800+ times. Counts wire queries through [`FaultProxy`], not wall time,
+/// so the test cannot flake under load.
+#[test]
+fn a_careful_walk_over_a_sparse_table_skips_rereading_rows_ahead() {
+    run(|| async {
+        for sparse_event in [true, false] {
+            let Some((server, _)) = env().await else {
+                return;
+            };
+            let patient = store_with_timeout(&server, PATIENT).await;
+            tiny_tasks_in(&patient, "small", 300).await;
+            let limit = NonZeroU32::new(100).unwrap();
+            let paging = FeedPaging::new();
+            let (small, _) = catch_up(&patient, &paging, Versionstamp::ZERO, limit, 100).await;
+            for _ in 0..10 {
+                let _ = patient
+                    .changes_since_paged(small[0].versionstamp, limit, &paging)
+                    .await
+                    .unwrap();
+            }
+            let start = small.last().unwrap().versionstamp.next().unwrap();
+
+            let (dense_sql, sparse_sql, sparse_table) = if sparse_event {
+                (
+                    "UPDATE task:['small', 1] SET rev += 1 RETURN NONE;",
+                    SMALL,
+                    "event",
+                )
+            } else {
+                (
+                    SMALL,
+                    "UPDATE task:['small', 1] SET rev += 1 RETURN NONE;",
+                    "task",
+                )
+            };
+            for _ in 0..2 {
+                for _ in 0..4 {
+                    server.sql(&dense_sql.repeat(100)).await.unwrap();
+                }
+                server.sql(sparse_sql).await.unwrap();
+            }
+
+            // Lose the first page at `start` so `paging` enters the careful walk (size = 1).
+            let lost_needle = format!(
+                "SHOW CHANGES FOR TABLE {sparse_table} SINCE {} LIMIT",
+                start.get()
+            );
+            let (cut_proxy, cut_gate) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(&lost_needle))
+                    .await
+                    .unwrap();
+            let mut cut_options = as_user(&server, server.musterd().unwrap());
+            cut_options.endpoint = format!("ws://{}", cut_proxy.address());
+            cut_options.max_reply = CAP;
+            cut_options.transaction_timeout = PATIENT;
+            let through_cut = SurrealStore::open(cut_options).await.unwrap();
+            let call = through_cut.changes_since_paged(start, limit, &paging);
+            let cut = async {
+                let held = async {
+                    while cut_gate.arrived() == 0 {
+                        tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let _ = tokio::time::timeout(PATIENT / 2, held).await;
+                cut_proxy.cut_all();
+            };
+            let (lost, ()) = tokio::join!(call, cut);
+            assert!(lost.is_err(), "the page must be lost: {lost:?}");
+            assert!(cut_gate.arrived() >= 1);
+
+            // Walk all 802 commits through a counting proxy (every query passes immediately).
+            let count_needle = format!("SHOW CHANGES FOR TABLE {sparse_table} ");
+            let (proxy, gate) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(&count_needle))
+                    .await
+                    .unwrap();
+            gate.release(100_000);
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            options.max_reply = CAP;
+            options.transaction_timeout = PATIENT;
+            let counted = SurrealStore::open(options).await.unwrap();
+            let before_walk = gate.arrived();
+
+            let (read, log) = catch_up(&counted, &paging, start, limit, 50).await;
+            let sparse_queries = gate.arrived() - before_walk;
+            let mut all = whole_feed(&server).await;
+            all.retain(|set| set.versionstamp >= start);
+            assert_eq!(
+                read, all,
+                "sparse={sparse_table}: every commit once, in order"
+            );
+            assert!(
+                !log.contains(&Call::Failed) && cut_short(&log) == 0,
+                "sparse={sparse_table}: unexpected failure/cut: {log:?}"
+            );
+            eprintln!(
+                "sparse={sparse_table}: {} commits in {} calls, {sparse_queries} queries of {sparse_table}",
+                read.len(),
+                log.len(),
+            );
+            // 9 calls of limit 100 over 802 commits: 1 initial query per call + 1 after each of
+            // the 2 sparse commits = ~11 queries. The old walk issued > 800 queries.
+            assert!(
+                sparse_queries <= 20,
+                "sparse={sparse_table} re-queried too often: {sparse_queries} queries (expected <= 20)"
+            );
+        }
+    });
+}
