@@ -33,6 +33,11 @@ tempfile.workspace = true
 [dev-dependencies]
 # The live view's tests run it on a pseudo-terminal of their own.
 rustix = { workspace = true, features = ["event", "process", "pty", "termios"] }
+# tests/musterd.rs: what the UI reads, checked against a real `musterd` and SurrealDB.
+musterd = { path = "../musterd" }
+muster-store.workspace = true
+muster-testkit = { workspace = true, features = ["embedded"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 
 [lints]
 workspace = true
