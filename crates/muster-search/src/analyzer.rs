@@ -1,5 +1,5 @@
 //! The `words` analyzer, as SurrealDB runs it since migrations `0009_stopwords` and
-//! `0013_search_index_cap` (docs/data-model.md, "Stopwords"), so the index holds the terms
+//! `0014_search_index_cap` (docs/data-model.md, "Stopwords"), so the index holds the terms
 //! SurrealDB's full-text indexes hold and a search finds the tasks it found.
 //!
 //! SurrealDB's analyzer is `FUNCTION fn::search_words TOKENIZERS blank, class FILTERS

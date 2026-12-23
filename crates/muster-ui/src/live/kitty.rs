@@ -15,6 +15,7 @@ use std::hash::BuildHasher as _;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -48,6 +49,67 @@ pub(crate) const FIRST_ID: u32 = 0x4d55_0001;
 /// Where a mark sits, in cells: its slot.
 pub(crate) type Slot = (u16, u16, u16, u16);
 
+/// The most temporary files remembered: past it the older half is removed, in case the
+/// terminal didn't take them. More than a pane can hold escapes for unread (some hundred
+/// bytes each, in buffers of some 64 KiB) with a whole frame's images besides, so one
+/// still to be read is kept.
+const MOST_FILES: usize = 1024;
+
+/// The temporary files handed to the terminal and perhaps not yet taken by it. Shared
+/// with the forced exit, which runs no destructor.
+#[derive(Debug, Clone)]
+pub(crate) struct Files(Arc<Mutex<Option<Vec<PathBuf>>>>);
+
+impl Default for Files {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+}
+
+impl Files {
+    fn lock(&self) -> MutexGuard<'_, Option<Vec<PathBuf>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes `bytes` to a new file at `path` and remembers it. The lock is held over
+    /// both, so no file is made that [`Files::remove_all`] can miss.
+    fn create(&self, path: PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+        let mut files = self.lock();
+        let Some(files) = files.as_mut() else {
+            return Err(std::io::Error::other("the view is ending"));
+        };
+        write_new(&path, bytes)?;
+        files.push(path);
+        // The terminal deletes each file once it has read it; one that doesn't must not
+        // pile them up.
+        if files.len() > MOST_FILES {
+            remove(files.drain(..MOST_FILES / 2));
+        }
+        Ok(())
+    }
+
+    /// Removes the files the terminal didn't take.
+    fn tidy(&self) {
+        if let Some(files) = self.lock().as_mut() {
+            remove(files.drain(..));
+        }
+    }
+
+    /// Removes them for the last time: none is made after this.
+    pub(crate) fn remove_all(&self) {
+        if let Some(files) = self.lock().take() {
+            remove(files);
+        }
+    }
+}
+
+fn remove(paths: impl IntoIterator<Item = PathBuf>) {
+    for path in paths {
+        // Most are already gone: the terminal deletes what it reads.
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The images on screen, by slot, and the files handed to the terminal.
 #[derive(Debug)]
 pub(crate) struct Images {
@@ -57,20 +119,20 @@ pub(crate) struct Images {
     since: u32,
     next_id: u32,
     shown: BTreeMap<Slot, (u32, u64)>,
-    files: Vec<PathBuf>,
+    files: Files,
     seq: u64,
     salt: u64,
 }
 
 impl Images {
-    /// No images yet, sent by `medium`.
-    pub(crate) const fn new(medium: Medium) -> Self {
+    /// No images yet, sent by `medium`, their temporary files kept in `files`.
+    pub(crate) const fn new(medium: Medium, files: Files) -> Self {
         Self {
             medium,
             since: FIRST_ID,
             next_id: FIRST_ID,
             shown: BTreeMap::new(),
-            files: Vec::new(),
+            files,
             seq: 0,
             salt: 0,
         }
@@ -136,15 +198,9 @@ impl Images {
                     self.salt,
                     self.seq
                 ));
-                write_new(&path, rgba)?;
                 let name = B64.encode(path.to_string_lossy().as_bytes());
+                self.files.create(path, rgba)?;
                 let _ = write!(out, "\x1b_G{keys},t=t;{name}\x1b\\");
-                self.files.push(path);
-                // The terminal deletes each file once read; the list only keeps what
-                // to tidy at exit if it didn't.
-                if self.files.len() > 256 {
-                    self.files.drain(..128);
-                }
             }
             Medium::Inline => {
                 let packed = miniz_oxide::deflate::compress_to_vec_zlib(rgba, 1);
@@ -188,20 +244,12 @@ impl Images {
     pub(crate) fn clear(&mut self, out: &mut String) {
         self.retain(out, &[]);
     }
-
-    /// Removes the files the terminal didn't take.
-    pub(crate) fn tidy(&mut self) {
-        for path in self.files.drain(..) {
-            // Most are already gone: the terminal deletes what it reads.
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 impl Drop for Images {
     /// The files go on every way out, a panic or an error included, not only a quit.
     fn drop(&mut self) {
-        self.tidy();
+        self.files.tidy();
     }
 }
 
@@ -225,7 +273,7 @@ pub(crate) const PROBE: &str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::{Images, Medium, write_new};
+    use super::{Files, Images, Medium, write_new};
 
     #[test]
     fn a_temporary_image_is_private_and_never_follows_a_link() {
@@ -248,12 +296,12 @@ mod tests {
 
     #[test]
     fn dropping_the_images_removes_the_files_the_terminal_left() {
-        let mut images = Images::new(Medium::TempFile);
+        let mut images = Images::new(Medium::TempFile, Files::default());
         let mut out = String::new();
         images
             .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
             .unwrap();
-        let path = images.files[0].clone();
+        let path = images.files.lock().as_ref().unwrap()[0].clone();
         assert!(path.exists());
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
@@ -265,8 +313,24 @@ mod tests {
     }
 
     #[test]
+    fn files_a_terminal_never_takes_dont_pile_up_and_none_is_made_after_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        let files = Files::default();
+        for n in 0..3000 {
+            files.create(dir.path().join(n.to_string()), b"x").unwrap();
+        }
+        assert!(count() <= super::MOST_FILES, "{}", count());
+        assert!(dir.path().join("2999").exists());
+        files.remove_all();
+        assert_eq!(count(), 0);
+        assert!(files.create(dir.path().join("late"), b"x").is_err());
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
     fn after_a_switch_new_ids_are_told_from_the_old_mediums() {
-        let mut images = Images::new(Medium::TempFile);
+        let mut images = Images::new(Medium::TempFile, Files::default());
         let mut out = String::new();
         images
             .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
@@ -287,7 +351,7 @@ mod tests {
 
     #[test]
     fn an_inline_image_is_chunked_and_the_last_chunk_ends_it() {
-        let mut images = Images::new(Medium::Inline);
+        let mut images = Images::new(Medium::Inline, Files::default());
         let mut out = String::new();
         // Noise compresses badly, so the payload passes one chunk.
         let rgba: Vec<u8> = (0..40_000_u32)

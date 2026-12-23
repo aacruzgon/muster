@@ -6,7 +6,7 @@
 //! a text as the store reads a search's words. If SurrealDB or the migrations change that, these
 //! tests fail, and the rules that `SearchText` and the store apply are to be decided again.
 //!
-//! `0013_search_index_cap` redefines that function so that it reads the first
+//! `0014_search_index_cap` redefines that function so that it reads the first
 //! `muster_core::INDEXED_CHARS` characters of a text, which is all that search indexes
 //! (GitHub #659), and the search index's analyzer (`muster-search`) reads the same.
 
@@ -63,14 +63,14 @@ fn stopword_analyzer() -> String {
 }
 
 /// The `words` analyzer as the migrations leave it: 0009's, with the function
-/// `0013_search_index_cap` redefines.
+/// `0014_search_index_cap` redefines.
 fn current_analyzer() -> String {
     assert_eq!(
         MIGRATIONS.len(),
-        13,
+        14,
         "a later migration may change the analyzer"
     );
-    let new = MIGRATIONS[12].requests()[0];
+    let new = MIGRATIONS[13].requests()[0];
     let start = new.find("DEFINE FUNCTION").unwrap();
     let end = start + new[start..].find("\n};\n").unwrap() + "\n};\n".len();
     stopword_analyzer() + &new[start..end]

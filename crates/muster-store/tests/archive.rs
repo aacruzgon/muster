@@ -14,17 +14,19 @@ use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::slice;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Credential, EventId, EventVerb, ExitCode, HistoryEntry, IdempotencyKey, Outcome, Priority,
-    ProjectKey, ProjectName, TaskId, TaskKind, Title,
+    Credential, EventId, EventVerb, ExitCode, HistoryEntry, IdempotencyKey, Lease, Outcome,
+    Priority, ProjectKey, ProjectName, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    ArchivableEvents, CloseRequest, ConnectOptions, Connection, Credentials, EVENT_RETENTION,
-    NewTask, Password, RequestHash, Store, StoreError, StoredResponse, SurrealStore, TaskPatch,
-    WriteContext, Written, event_archive_cutoff, migrate,
+    ArchivableEvents, CloseRequest, ConnectOptions, Connection, Credentials, DecisionAnswer,
+    DecisionQuestion, EVENT_RETENTION, NewTask, Password, ProcedureStart, RequestHash, StepOutcome,
+    StepRequest, Store, StoreError, StoredResponse, SurrealStore, TaskPatch, WriteContext, Written,
+    event_archive_cutoff, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::proxy::FaultProxy;
@@ -498,6 +500,129 @@ impl<S: Store> Probe for S {
             }
         })
     }
+}
+
+/// Beside a task's newest event and newest record of its status, the archive keeps its newest
+/// record of its run and of its decisions, however old and whatever came after: `verify`
+/// compares the task with them (docs/procedures.md, "Export, import and restore").
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history, from the definition to the archive's delete"
+)]
+fn the_archive_keeps_a_tasks_newest_run_and_decision_events() {
+    run(|| async {
+        let now = Timestamp::now();
+        let ago = |days: i64| now - SignedDuration::from_hours(days * 24);
+        let store = embedded_store().await;
+        let mut w = Writer::new();
+        let p = key("uwb");
+        let name = ProjectName::new("UWB").unwrap();
+        let ctx = w.at("mac:orch", ago(500));
+        fresh(
+            store
+                .create_project(&ctx, p.clone(), name, &rsp)
+                .await
+                .unwrap(),
+        );
+        let definition = serde_json::from_value(json!({
+            "name": "pr", "head": "head", "on_new_head": "ci", "step": [
+                {"name": "build", "kind": "work", "evidence": {"head": "sha"}, "next": "ci"},
+                {"name": "ci", "kind": "check", "by": "anyone"}
+            ]
+        }))
+        .unwrap();
+        let ctx = w.at("mac:orch", ago(500));
+        fresh(
+            store
+                .define_procedure(&ctx, &p, &definition, &rsp)
+                .await
+                .unwrap(),
+        );
+
+        let id = create_at(&store, &mut w, &p, "asked while it ran", ago(400)).await;
+        let start = ProcedureStart {
+            name: "pr".to_owned(),
+            evidence: muster_core::Evidence::new(),
+        };
+        let ctx = w.at("mac:orch", ago(399));
+        fresh(
+            store
+                .start_procedure(&ctx, &id, &start, &rsp)
+                .await
+                .unwrap(),
+        );
+        let question = DecisionQuestion {
+            question: "Which?".to_owned(),
+            options: Vec::new(),
+            to: muster_core::DecisionAddressee::Person,
+        };
+        let ctx = w.at("mac:orch", ago(398));
+        fresh(
+            store
+                .raise_decision(&ctx, &id, &question, &rsp)
+                .await
+                .unwrap(),
+        );
+        let request = StepRequest {
+            task: id.clone(),
+            step: "build".to_owned(),
+            outcome: StepOutcome::Head,
+            evidence: serde_json::from_value(json!({"head": "a".repeat(40)})).unwrap(),
+            report: None,
+            reason: None,
+            credential: Credential::NoToken,
+            launcher: None,
+            lease: Lease::new(Lease::MIN).unwrap(),
+        };
+        let ctx = w.at("mac:orch", ago(397));
+        fresh(store.report_step(&ctx, request, &rsp).await.unwrap());
+        let answer = DecisionAnswer {
+            number: 1,
+            answer: "this".to_owned(),
+            send_back: false,
+            launcher: None,
+        };
+        let ctx = w.at("mac:human", ago(396));
+        fresh(
+            store
+                .answer_decision(&ctx, &id, &answer, &rsp)
+                .await
+                .unwrap(),
+        );
+        for (body, days) in [("edited", 395), ("edited again", 394)] {
+            edit_body_at(&store, &mut w, &id, body, ago(days)).await;
+        }
+
+        let verbs = async || -> Vec<EventVerb> {
+            let events = store.events(&id).await.unwrap();
+            events.into_iter().map(|e| e.verb).collect()
+        };
+        let kept = [
+            EventVerb::Created,
+            EventVerb::StepReported,
+            EventVerb::DecisionAnswered,
+            EventVerb::Edited,
+        ];
+        let events = store.events(&id).await.unwrap();
+        for verb in kept {
+            let newest = events.iter().rfind(|e| e.verb == verb).unwrap();
+            assert_retained(&store, now, slice::from_ref(&newest.id), &newest.id).await;
+        }
+        let old = all_archivable(&store, now).await;
+        let taken: Vec<EventVerb> = old.events.iter().map(|e| e.verb).collect();
+        assert_eq!(
+            taken,
+            [
+                EventVerb::ProcedureStarted,
+                EventVerb::DecisionRaised,
+                EventVerb::Edited
+            ]
+        );
+        let ids = ids(&old.events);
+        assert_eq!(store.delete_archived_events(now, &ids).await.unwrap(), 3);
+        assert_eq!(verbs().await, kept);
+    });
 }
 
 fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {

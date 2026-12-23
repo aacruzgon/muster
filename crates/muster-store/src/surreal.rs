@@ -59,10 +59,11 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::feed::{ChangeRow, FeedPaging};
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
-    ReadyQuery, Renewed, Respond, SearchHit, ShowRequest, Store, StoreError, StoreResult,
-    TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive,
-    claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
+    CloseRequest, DatabaseStatus, DecisionAnswer, DecisionQuestion, EditGuard, ExpiredLease,
+    ExportPages, LiveRun, NewNote, NewTask, ProcedureStart, ProcedureVersion, ReadyQuery, Renewed,
+    Respond, RunFilter, RunStanding, SearchHit, ShowRequest, StepRequest, Store, StoreError,
+    StoreResult, TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written,
+    archive, claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1899,6 +1900,104 @@ impl Store for SurrealStore {
         Self::transaction_timeout(self)
     }
 
+    async fn define_procedure(
+        &self,
+        ctx: &WriteContext,
+        project: &ProjectKey,
+        definition: &muster_core::ProcedureDef,
+        respond: Respond<'_, ProcedureVersion>,
+    ) -> StoreResult<Written<ProcedureVersion>> {
+        crate::procedure::define_procedure(self, ctx, project, definition, respond).await
+    }
+
+    async fn list_procedures(&self, project: &ProjectKey) -> StoreResult<Vec<ProcedureVersion>> {
+        crate::procedure::list_procedures(self, project).await
+    }
+
+    async fn get_procedure(
+        &self,
+        project: &ProjectKey,
+        name: &str,
+        version: Option<NonZeroU32>,
+    ) -> StoreResult<ProcedureVersion> {
+        crate::procedure::get_procedure(self, project, name, version).await
+    }
+
+    async fn create_task_with_run(
+        &self,
+        ctx: &WriteContext,
+        task: NewTask,
+        start: &ProcedureStart,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::create_task_with_run(self, ctx, task, start, respond).await
+    }
+
+    async fn start_procedure(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        start: &ProcedureStart,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::start_procedure(self, ctx, task, start, respond).await
+    }
+
+    async fn detach_procedure(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        reason: &str,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::detach_procedure(self, ctx, task, reason, respond).await
+    }
+
+    async fn report_step(
+        &self,
+        ctx: &WriteContext,
+        request: StepRequest,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::report_step(self, ctx, request, respond).await
+    }
+
+    async fn check_gate(
+        &self,
+        task: &TaskId,
+        step: &str,
+    ) -> StoreResult<Result<(), muster_core::GateError>> {
+        crate::run::check_step_gate(self, task, step).await
+    }
+
+    async fn raise_decision(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        question: &DecisionQuestion,
+        respond: Respond<'_, muster_core::Decision>,
+    ) -> StoreResult<Written<muster_core::Decision>> {
+        crate::run::raise_decision(self, ctx, task, question, respond).await
+    }
+
+    async fn answer_decision(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        answer: &DecisionAnswer,
+        respond: Respond<'_, muster_core::Decision>,
+    ) -> StoreResult<Written<muster_core::Decision>> {
+        crate::run::answer_decision(self, ctx, task, answer, respond).await
+    }
+
+    async fn list_runs(&self, filter: &RunFilter) -> StoreResult<Vec<LiveRun>> {
+        crate::run::list_runs(self, filter).await
+    }
+
+    async fn run_standing(&self, task: &TaskId) -> StoreResult<RunStanding> {
+        crate::run::run_standing(self, task).await
+    }
+
     async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {
         crate::telemetry::observe("live_schema_drift", self.schema_drift())
             .await
@@ -3131,7 +3230,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:14 SET name = '0014_future', applied_at = time::now()",
+                "CREATE schema_migration:15 SET name = '0015_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3142,14 +3241,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(14),
-                        binary: crate::SchemaVersion(13),
+                        database: crate::SchemaVersion(15),
+                        binary: crate::SchemaVersion(14),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:14; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:15; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3680,7 +3779,8 @@ pub(crate) mod tests {
                     "0010_search_long_text",
                     "0011_background_change",
                     "0012_procedures",
-                    "0013_search_index_cap"
+                    "0013_task_serves",
+                    "0014_search_index_cap"
                 ]
             );
             let denied = conn

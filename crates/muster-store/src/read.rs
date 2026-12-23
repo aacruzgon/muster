@@ -398,7 +398,7 @@ pub(crate) fn task_id(key: (String, u32)) -> Result<TaskId, BadRecord> {
 }
 
 /// A project that must exist: [`Missing::Project`] otherwise, never an empty answer.
-async fn known_project(tx: &Tx, key: &ProjectKey) -> Result<(), Fail> {
+pub(crate) async fn known_project(tx: &Tx, key: &ProjectKey) -> Result<(), Fail> {
     let mut res = tx
         .run(Stmt::new(EXISTS).bind(ID, project_record(key)))
         .await?;

@@ -15,17 +15,21 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, ClientError};
-use muster_api::{Graph, LinkView, TaskView};
+use muster_api::{GRAPH_MAX_TASKS, Graph, LinkView, TaskView};
 use muster_core::{LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Display, Model};
 use crate::snapshot::{Answer, Snapshot};
 
-/// How far each task's graph is walked: to its end. The server keeps a graph to 512 tasks
-/// and each hop adds one, so only that limit cuts a chain, and then the answer says it is
-/// `truncated`; a depth that cut one would not be told.
-pub const DEPTH: u32 = 512;
+/// How far each task's graph is walked: to its end. The server keeps a graph to
+/// [`GRAPH_MAX_TASKS`] tasks and each hop adds one, so only that limit cuts a chain, and
+/// then the answer says it is `truncated`; a depth that cut one would not be told.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the server's limit is a few hundred"
+)]
+pub const DEPTH: u32 = GRAPH_MAX_TASKS as u32;
 
 /// How far a closed epic's graph is walked: it is read only for its own tasks, its subtasks
 /// and theirs, and the whole walk would follow `blocks` through every phase before and

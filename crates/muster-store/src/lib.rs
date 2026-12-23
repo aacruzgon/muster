@@ -15,9 +15,13 @@ mod machine;
 mod meta;
 mod notice;
 mod procedure;
-pub use procedure::{DecisionAnswer, DecisionQuestion, ProcedureVersion, RunFilter};
+pub use procedure::{
+    DecisionAnswer, DecisionQuestion, LiveRun, ProcedureStart, ProcedureVersion, RunFilter,
+    RunStanding, StepOutcome, StepRequest,
+};
 mod read;
 mod request;
+mod run;
 pub mod schema;
 mod surreal;
 pub mod telemetry;
@@ -45,11 +49,12 @@ use jiff::{SignedDuration, Timestamp};
 pub use muster_core::EditGuard;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
-    EditRefusal, EventId, ExitCode, HistoryEntry, HistoryPosition, HolderRefusal, IdempotencyKey,
-    InvariantViolation, Lease, LeaseLost, Link, MachineReading, MachineSample, NewNotice, NotReady,
-    Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey,
-    ProjectName, PushTarget, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
-    Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
+    DecisionError, EditRefusal, EventId, ExitCode, GateError, HistoryEntry, HistoryPosition,
+    HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost, Link, MachineReading,
+    MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome,
+    Priority, Project, ProjectKey, ProjectName, PushTarget, RenewMode, Repeat, RepoMatch,
+    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind,
+    TaskNumber, TaskText, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -743,6 +748,24 @@ pub enum Missing {
     /// A project mapped to the repository.
     #[error("a project for this repository")]
     RepoProject,
+    /// A procedure of the project, by name and, if one was asked for, version.
+    #[error("procedure {name}{} in project {project}", .version.map(|v| format!(" version {v}")).unwrap_or_default())]
+    Procedure {
+        /// The project.
+        project: ProjectKey,
+        /// The procedure's name.
+        name: String,
+        /// The version asked for, or the latest.
+        version: Option<NonZeroU32>,
+    },
+    /// A decision of the task, by its number.
+    #[error("decision {n} of task {task}")]
+    Decision {
+        /// The task.
+        task: TaskId,
+        /// The number.
+        n: u32,
+    },
 }
 
 /// Why a store operation failed.
@@ -818,11 +841,12 @@ pub enum StoreError {
     #[error("idempotency key reused with a different request")]
     KeyReused,
     /// The archive's delete named an event the retention keeps: one no older than the
-    /// cut-off, or its task's newest event or newest status-recording event. Nothing was
+    /// cut-off, or its task's newest event, or the newest that records its status, its run or
+    /// its decisions. Nothing was
     /// deleted.
     #[error(
         "event {0} is kept by the 365-day retention, or as its task's newest event or newest \
-         record of its status"
+         record of its status, its procedure run or its decisions"
     )]
     Retained(EventId),
     /// The archive's delete found a marker already committed in the `event_archive` table,
@@ -876,6 +900,19 @@ pub enum StoreError {
         #[source]
         source: Box<Self>,
     },
+    /// A step's gate, or a definition's rules, refused the request. A lost lease is
+    /// [`Self::LeaseLost`], as everywhere.
+    #[error(transparent)]
+    Gate(GateError),
+    /// A decision isn't raised or answered.
+    #[error(transparent)]
+    Decision(DecisionError),
+    /// Closing a task as `done` while its run is live.
+    #[error("the run is at {step}: only its last step closes the task as done")]
+    RunLive {
+        /// The run's current step.
+        step: String,
+    },
     /// The database couldn't be reached or failed.
     #[error("database unavailable")]
     Unavailable(#[source] Box<dyn core::error::Error + Send + Sync>),
@@ -899,7 +936,8 @@ impl StoreError {
             | Self::ArchiveMarkerLeft
             | Self::ArchiveClock
             | Self::EventTooLarge { .. }
-            | Self::Notice(_) => ExitCode::Internal,
+            | Self::Notice(_)
+            | Self::Gate(GateError::DefinitionMismatch) => ExitCode::Internal,
             Self::Rule(_)
             | Self::Import { .. }
             | Self::NotReady(_)
@@ -916,6 +954,9 @@ impl StoreError {
             | Self::SecondParent
             | Self::KeyReused
             | Self::Retained(_)
+            | Self::Gate(_)
+            | Self::Decision(_)
+            | Self::RunLive { .. }
             | Self::NoticeUnwritten(_) => ExitCode::BadInput,
         }
     }
@@ -933,6 +974,15 @@ impl From<EditRefusal> for StoreError {
     }
 }
 
+impl From<GateError> for StoreError {
+    fn from(e: GateError) -> Self {
+        match e {
+            GateError::LeaseLost(why) => Self::LeaseLost(why),
+            e => Self::Gate(e),
+        }
+    }
+}
+
 impl From<HolderRefusal> for StoreError {
     fn from(r: HolderRefusal) -> Self {
         match r {
@@ -940,6 +990,7 @@ impl From<HolderRefusal> for StoreError {
             HolderRefusal::HeldBy { holder } => Self::AlreadyClaimed { holder },
             HolderRefusal::TokenRequired { .. } => Self::TokenRequired,
             HolderRefusal::ForceNotAllowed { .. } => Self::ForceNotAllowed,
+            HolderRefusal::LiveRun { step } => Self::RunLive { step },
             HolderRefusal::Rule(v) => Self::Rule(v),
             // `HolderRefusal` is non_exhaustive; a new refusal is a rule refusal
             // until it gets its own variant.
@@ -1091,7 +1142,10 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
-    /// Append an immutable definition version within a project.
+    /// Defines a procedure: checks it ([`muster_core::ProcedureDef::validate`]) and creates the
+    /// next version of its name in the project, which nothing changes afterwards. Two defines
+    /// of one name at once each create `[project, name, version + 1]`, so one conflicts and its
+    /// retry takes the next number.
     fn define_procedure(
         &self,
         _ctx: &WriteContext,
@@ -1102,7 +1156,7 @@ pub trait Store: Send + Sync {
         procedure::pending("define_procedure")
     }
 
-    /// List the latest definitions for one project.
+    /// The latest version of each of the project's procedures, by name.
     fn list_procedures(
         &self,
         _project: &ProjectKey,
@@ -1110,7 +1164,7 @@ pub trait Store: Send + Sync {
         procedure::pending("list_procedures")
     }
 
-    /// Read a pinned definition or the latest version.
+    /// One version of a procedure, or its latest.
     fn get_procedure(
         &self,
         _project: &ProjectKey,
@@ -1120,20 +1174,33 @@ pub trait Store: Send + Sync {
         procedure::pending("get_procedure")
     }
 
-    /// Start a procedure in the task transaction.
+    /// [`Store::create_task`], with a run of the procedure started in the same transaction: a
+    /// start that is refused creates no task.
+    fn create_task_with_run(
+        &self,
+        _ctx: &WriteContext,
+        _task: NewTask,
+        _start: &ProcedureStart,
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
+        procedure::pending("create_task_with_run")
+    }
+
+    /// Starts a run of the latest version of a procedure ([`muster_core::Run::start`]) on a
+    /// task that has no live one. A run that had ended is replaced; it stays in the task's
+    /// events.
     fn start_procedure(
         &self,
         _ctx: &WriteContext,
         _task: &TaskId,
-        _name: &str,
-        _evidence: &muster_core::Evidence,
+        _start: &ProcedureStart,
         _respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
         procedure::pending("start_procedure")
     }
 
-    /// Detach the run and void its awaited round, writing the task that served it too
-    /// ([`muster_core::StepChange::void`]).
+    /// Ends the task's live run as `detached` and leaves the task as it is, voiding the round
+    /// the run awaits as [`Store::report_step`] does.
     fn detach_procedure(
         &self,
         _ctx: &WriteContext,
@@ -1144,31 +1211,38 @@ pub trait Store: Send + Sync {
         procedure::pending("detach_procedure")
     }
 
-    /// Evaluate a report and commit its events and spawned task together. When the report voids
-    /// a round, the same transaction writes the task it spawned too, closing it or bumping its
-    /// `rev` ([`muster_core::StepChange::void`]).
+    /// A step's pass, failure or retry, or a new head ([`muster_core::decide_step`]), written
+    /// in one transaction with all it does (docs/procedures.md, "Gates"):
+    ///
+    /// - the run, and an event for each change of it;
+    /// - the task a `task` step spawns, which `serves` the run;
+    /// - the task of the round it voids: closed as `superseded` if nobody holds it, and
+    ///   otherwise its `rev` bumped, so a claim, a release or an expiry of it that read the
+    ///   round as live conflicts;
+    /// - the claim it revives, if the token's had expired and nobody claimed the task since;
+    /// - the task's close as `done` with the run's report, once the last step passes.
+    ///
+    /// A report the run already has writes nothing and answers with the task as it is.
     fn report_step(
         &self,
         _ctx: &WriteContext,
-        _task: &TaskId,
-        _action: muster_core::StepAction<'_>,
-        _credential: &Credential,
-        _launcher: Option<&str>,
+        _request: StepRequest,
         _respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
         procedure::pending("report_step")
     }
 
-    /// Check the gate against one consistent snapshot.
+    /// Whether the run is at `step` with every earlier gate passed for its current head
+    /// ([`muster_core::check_gate`]), and why not. It reads one snapshot and writes nothing.
     fn check_gate(
         &self,
         _task: &TaskId,
         _step: &str,
-    ) -> impl Future<Output = StoreResult<Result<(), muster_core::GateError>>> + Send {
+    ) -> impl Future<Output = StoreResult<Result<(), GateError>>> + Send {
         procedure::pending("check_gate")
     }
 
-    /// Add a question to a task.
+    /// Raises a decision on a task ([`muster_core::raise_decision`]), with or without a run.
     fn raise_decision(
         &self,
         _ctx: &WriteContext,
@@ -1179,7 +1253,9 @@ pub trait Store: Send + Sync {
         procedure::pending("raise_decision")
     }
 
-    /// Record an answer and advance or send back a waiting run atomically.
+    /// Answers a decision ([`muster_core::answer_decision`]). In the same transaction, the last
+    /// open one's answer passes the `decision` step the run waits at, and one that sends the
+    /// run back fails that step, which it may do only there.
     fn answer_decision(
         &self,
         _ctx: &WriteContext,
@@ -1190,12 +1266,21 @@ pub trait Store: Send + Sync {
         procedure::pending("answer_decision")
     }
 
-    /// Read the live runs matching the board filters.
+    /// The live runs matching the filter, the longest at its step first.
     fn list_runs(
         &self,
         _filter: &RunFilter,
-    ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send {
+    ) -> impl Future<Output = StoreResult<Vec<LiveRun>>> + Send {
         procedure::pending("list_runs")
+    }
+
+    /// What a task's readiness depends on of runs: its own and the one it serves. [`Store::task`]
+    /// doesn't say, since both need the runs' definitions or another task.
+    fn run_standing(
+        &self,
+        _task: &TaskId,
+    ) -> impl Future<Output = StoreResult<RunStanding>> + Send {
+        procedure::pending("run_standing")
     }
 
     /// How long a call may take, including retries. A search shares this budget
@@ -1498,8 +1583,8 @@ pub trait Store: Send + Sync {
     /// anything is deleted, never the database's clock and never per row.
     ///
     /// Refuses the whole call with [`StoreError::Retained`], deleting nothing, if one of `ids`
-    /// is no older than the cut-off, or is its task's newest event or newest status-recording
-    /// event. An id that is no longer there is skipped, so a delete repeated after a crash
+    /// is no older than the cut-off, or is its task's newest event, or the newest that records
+    /// its status, its procedure run or its decisions. An id that is no longer there is skipped, so a delete repeated after a crash
     /// deletes the rest and no more. Answers how many events it deleted.
     ///
     /// A store with a database of its own also refuses with [`StoreError::ArchiveClock`] when
@@ -1571,10 +1656,12 @@ pub trait Store: Send + Sync {
     ///
     /// **A claim of a task whose live run is at a `work` step records the claimer as an author**
     /// ([`muster_core::Run::add_author`]) and writes the run in the same transaction. Without
-    /// it, a worker that dies and is forced past could audit its own work. Until muster-288
-    /// writes runs, the SurrealDB store refuses such a claim unless its claimer is an author
-    /// already ([`NotImplemented`], [`PendingTask::Procedures`]), and a claim of the next ready
-    /// task passes over it.
+    /// it, a worker that dies and is forced past could audit its own work. A run that already
+    /// has 64 other authors can't record one more, so the claim is refused, and a claim of the
+    /// next ready task passes over it.
+    ///
+    /// **A claim of a task that serves a run bumps the served task's `rev`**, so it conflicts
+    /// with a report that makes its claimer an author, or that voids its round.
     fn claim(
         &self,
         ctx: &WriteContext,
@@ -1627,8 +1714,11 @@ pub trait Store: Send + Sync {
     ///
     /// A revival at a run's `work` step, by a close or a block, records the revived claim's
     /// holder as an author, as [`Store::renew`] does: the run may have started after the claim
-    /// expired, and the holder's work may be in what it goes on to check. Until muster-288
-    /// writes runs it is refused, as a claim there is.
+    /// expired, and the holder's work may be in what it goes on to check.
+    ///
+    /// A live run ends as `abandoned` with its task's close, and the round it awaits is void
+    /// ([`Store::report_step`]); a close as `done` is refused while it is live. The close of a
+    /// task that serves a run bumps the served task's `rev`, as a claim of it does.
     fn close(
         &self,
         ctx: &WriteContext,
@@ -1653,7 +1743,8 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Reopens a closed task; `why` becomes a [`NoteKind::Progress`] note, the
     /// commit's second event about the task. Bumps `rev` on each direct dependant and
-    /// child.
+    /// child, and on the task whose run it serves, if it serves one: a spawned task whose
+    /// round is void isn't reopened.
     fn reopen(
         &self,
         ctx: &WriteContext,

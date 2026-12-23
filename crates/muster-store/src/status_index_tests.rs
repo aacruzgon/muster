@@ -354,7 +354,7 @@ fn project_candidate_pages_match_the_status_in_queries() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(13));
+        assert_eq!(report.after, SchemaVersion(14));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -402,7 +402,7 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(13));
+        assert_eq!(report.after, SchemaVersion(14));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -472,7 +472,7 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(13));
+        assert_eq!(report.after, SchemaVersion(14));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -550,7 +550,7 @@ fn everywhere_status_pages_are_read_in_index_order() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(13));
+        assert_eq!(report.after, SchemaVersion(14));
         server.sql(SEED_CANDIDATES).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -647,7 +647,7 @@ fn everywhere_pages_read_past_the_array_function_cap() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(13));
+        assert_eq!(report.after, SchemaVersion(14));
         server.sql(SEED_DEEP).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -861,6 +861,76 @@ fn the_run_index_seeks_live_runs_on_an_existing_database() {
             RUN_TASKS / 20 - 2
         );
         assert_eq!(select_rows(&conn, by_name).await.len(), RUN_TASKS / 10 - 1);
+    });
+}
+
+/// The board reads the tasks that aren't closed, through the status indexes, in one project and
+/// in every one; and a spawned task is sought by the task it serves, whatever its round
+/// (`task_serves`, 0013). None scans the table.
+#[test]
+fn the_board_and_a_spawned_tasks_token_are_sought() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        // 0013 builds its index over rows written before it.
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..12], MigrateOptions::default())
+            .await
+            .unwrap();
+        server
+            .sql(
+                "CREATE project:first SET name = 'first'; \
+                 FOR $n IN 1..41 { CREATE type::record('task', ['first', $n]) SET \
+                   project = project:first, title = 'test task', \
+                   status = IF $n % 4 = 0 { 'closed' } ELSE { 'open' }, \
+                   outcome = IF $n % 4 = 0 { 'done' } ELSE { NONE }, \
+                   serves = IF $n > 20 { { task: task:['first', 1], step: 'audit', round: $n } } \
+                     ELSE { NONE }, \
+                   last_claim = IF $n = 30 { { agent: 'mac:a', token: string::repeat('a', 64), \
+                     epoch: 1, ended: 'released' } } ELSE { NONE }, \
+                   claim_epoch = IF $n = 30 { 1 } ELSE { 0 }, \
+                   procedure = IF $n % 5 = 0 { { name: 'pr', step: 'ci', round: 1, \
+                     since: '2026-12-12T00:00:00Z', ended: IF $n = 5 { 'detached' } ELSE { NONE } \
+                   } } ELSE { NONE } RETURN NONE; };",
+            )
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let project = RecordId::new("project", "first");
+        let (name, step) = (Param::new("name"), Param::new("step"));
+        let every = |sql| {
+            Stmt::new(sql)
+                .bind(name, Option::<String>::None)
+                .bind(step, Some("ci".to_owned()))
+        };
+        let token = Stmt::new(crate::run::SPAWNED_BY_TOKEN)
+            .bind(Param::new("task"), task_record(&"first-1".parse().unwrap()))
+            .bind(Param::new("claim_token"), "a".repeat(64));
+        for (stmt, access, count) in [
+            (
+                every(crate::run::RUNS_EVERYWHERE),
+                "index: task_status_first, access: ['open']",
+                5,
+            ),
+            (
+                every(crate::run::RUNS_IN_PROJECT).bind(PROJECT, project),
+                "index: task_status, access: [project:first, 'open']",
+                5,
+            ),
+            (token, "index: task_serves", 1),
+        ] {
+            let plan = conn.explain(stmt.clone()).await;
+            assert!(plan.contains(access), "{access}:\n{plan}");
+            assert!(!plan.contains("TableScan"), "{access}:\n{plan}");
+            assert_eq!(select_rows(&conn, stmt).await.len(), count, "{access}");
+        }
     });
 }
 

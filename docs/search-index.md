@@ -42,7 +42,7 @@ Search indexes a task's body and each of its notes **up to its first 65,536 char
 
 Why a cap: SurrealDB's full-text indexes are still kept ([Data model](data-model.md#stopwords)), and indexing is part of the write, inside a store call's 2 seconds ([Concurrency](concurrency.md#retries-and-timeouts)). Replacing a body analyzes both the old and the new. With all of the text indexed, a 3 MiB body of base64 couldn't be replaced even on an idle Mac, and a retry didn't help (the audit of [#645](https://github.com/aacruzgon/muster/pull/645)).
 
-The one rule is applied in two places, which tests hold together: `fn::search_words` (migration `0013_search_index_cap`, so SurrealDB's indexes) and `TaskText`, which the store fills for this index with only the capped text read from the database. Migration 0013 builds `task_body` and `note_text` again, and this index's format changed with it, so text written before is indexed as text written since.
+The one rule is applied in two places, which tests hold together: `fn::search_words` (migration `0014_search_index_cap`, so SurrealDB's indexes) and `TaskText`, which the store fills for this index with only the capped text read from the database. Migration 0014 builds `task_body` and `note_text` again, and this index's format changed with it, so text written before is indexed as text written since.
 
 **Measured** on 2026-12-23 on the PC, SurrealDB 4.0.1 alone in a transient user unit, at load 18 to 31 from CI and another worker's build. Each write is one transaction like the store's: a 4 MiB record with a full-text index, and an event and its mirror that hold the old and new text. Whole text indexed, on `surrealkv:` with `sync=every`, seconds:
 

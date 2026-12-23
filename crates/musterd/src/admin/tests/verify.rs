@@ -10,7 +10,8 @@ use muster_core::{
     TaskId,
 };
 use muster_store::{
-    AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, Store, SurrealStore,
+    AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ProcedureStart,
+    StepOutcome, StepRequest, Store, SurrealStore,
 };
 use muster_testkit::procedure::largest_run;
 use muster_testkit::surreal::ScratchServer;
@@ -750,6 +751,10 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         run(201, "{}"),
         run(202, "{ version: 9, ended: 'detached' }"),
         task_row(203, &[]),
+        // The store reads these as no report and as text.
+        run(204, "{ report: NULL }"),
+        run(205, "{ report: d'2026-11-24T12:00:00Z' }"),
+        run(206, "{ report: NULL, ended: 'done' }"),
     ];
     let bad = [
         "{ version: 9 }",
@@ -761,10 +766,13 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         "{ since: 'today' }",
         "{ name: NONE, version: NONE }",
         "{ name: { a: 1 }, version: [NULL] }",
+        // It decodes as a live run, and the store selects no steps for it.
+        "{ ended: NULL }",
+        "{ report: { a: 1 } }",
     ];
     let mut bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
     // As a damaged import leaves it: the check must go on past a project that is no record.
-    bad.push(run(220, "{}").replace("project: project:uwb", "project: 'uwb'"));
+    bad.push(run(222, "{}").replace("project: project:uwb", "project: 'uwb'"));
     let time = "d'2026-11-25T10:00:00Z'";
     server
         .sql(&format!(
@@ -778,13 +786,84 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         ))
         .await
         .unwrap();
+    // The store agrees on each: it claims the sound ones and none of the others.
+    let store = store(&rig, &server).await;
+    let reads = async |number: u32| {
+        let request = ClaimRequest {
+            target: ClaimTarget::Task(format!("uwb-{number}").parse().unwrap()),
+            lease: Lease::new(Lease::MAX).unwrap(),
+        };
+        let claimed = store.claim(&by("mac:a"), request, &answered).await;
+        claimed.is_ok()
+    };
+    for number in (201..207).chain(211..223) {
+        assert_eq!(reads(number).await, number < 211, "uwb-{number}");
+    }
     let line = run_finding(&rig, &server).await;
     let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
     let ids = ids.collect::<Vec<_>>().join(", ");
     assert!(
-        line.ends_with(&format!(" 10 record(s): {ids}, ...")),
+        line.ends_with(&format!(" 12 record(s): {ids}, ...")),
         "{line}"
     );
+}
+
+/// A claim, a close and a reopen of the task a run's step spawned each bump the run's task and
+/// record nothing about it (docs/concurrency.md, "Write skew"). So that task is ahead of its
+/// events with nothing torn, even if nobody ever claimed it and nothing blocks it: here its
+/// `work` step was passed by force.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_the_store_wrote_passes_though_its_audit_bumped_its_task() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let uwb = project(&store, "uwb").await;
+    let definition = serde_json::from_value(json!({"name": "pr", "step": [
+        {"name": "build", "kind": "work", "next": "audit"},
+        {"name": "audit", "kind": "task", "task": {"title": "Audit {title}", "body": ""}}
+    ]}))
+    .unwrap();
+    fresh(
+        store
+            .define_procedure(&by("mac:orch"), &uwb, &definition, &answered)
+            .await
+            .unwrap(),
+    );
+    let start = ProcedureStart {
+        name: "pr".to_owned(),
+        evidence: muster_core::Evidence::new(),
+    };
+    let run = new_task(&uwb, "never claimed");
+    let run = fresh(
+        store
+            .create_task_with_run(&by("mac:orch"), run, &start, &answered)
+            .await
+            .unwrap(),
+    );
+    let forced = StepRequest {
+        task: run.id.clone(),
+        step: "build".to_owned(),
+        outcome: StepOutcome::Pass,
+        evidence: muster_core::Evidence::new(),
+        report: Some("by hand".to_owned()),
+        reason: None,
+        credential: Credential::Force,
+        launcher: None,
+        lease: Lease::new(Lease::MIN).unwrap(),
+    };
+    let run = fresh(
+        store
+            .report_step(&by("mac:orch"), forced, &answered)
+            .await
+            .unwrap(),
+    );
+    let audit = run.procedure.as_deref().unwrap().awaits.clone().unwrap();
+    claim(&store, "mac:auditor", &audit).await;
+    assert!(store.task(&run.id).await.unwrap().rev > run.rev, "bumped");
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert!(out.starts_with("verify passed: "), "{out}");
 }
 
 /// The one line `verify` prints about runs the store can't read.
@@ -915,7 +994,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 13\n"
+         verify: the database records no schema migration, the manifest 14\n"
     );
     assert!(ran.result.is_err());
 }
@@ -928,7 +1007,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 14, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 15, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -937,7 +1016,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
-    assert!(chain(error).contains("this binary checks schema 13"));
+    assert!(chain(error).contains("this binary checks schema 14"));
 }
 
 #[tokio::test]
@@ -966,7 +1045,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 13"), "{shown}");
+    assert!(shown.contains("this binary checks schema 14"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's
@@ -1071,8 +1150,8 @@ async fn a_task_that_disagrees_with_its_events_is_a_finding() {
         ran.out,
         "verify: task: rev behind the newest event's task_rev, as in a torn export, \
          1 record(s): task:['uwb', 1] (rev 0, newest event 1)\n\
-         verify: task: rev ahead of the newest event's task_rev, though never claimed and \
-         with no blocker or parent, as in a torn export, \
+         verify: task: rev ahead of the newest event's task_rev, though never claimed, \
+         with no blocker or parent and served by no task, as in a torn export, \
          1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n\
          verify: task: no event, though every task keeps at least its newest, \
          1 record(s): task:['uwb', 9]\n"

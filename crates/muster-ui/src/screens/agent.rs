@@ -11,11 +11,11 @@
 )]
 
 use jiff::SignedDuration;
-use muster_core::AgentId;
+use muster_core::{Agent, AgentId};
 use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
-use super::{NARROW_BELOW, Screen, keys_and_address, not_yet, section, tab_row};
+use super::{NARROW_BELOW, Screen, keys_and_address, not_yet, section, tab_row, too_narrow};
 use crate::agent_detail::{AgentDetail, HEARTBEAT, Record, Touch};
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::focus::Role;
@@ -48,6 +48,9 @@ pub fn draw(
     text: bool,
     scroll: u16,
 ) -> u16 {
+    if too_narrow(c) {
+        return 0;
+    }
     let d = AgentDetail::new(m, agent);
     if text || c.width() < NARROW_BELOW {
         return narrow(m, c, &d, scroll);
@@ -576,7 +579,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         c.text_in(x, row, &said, w, Pen::new(Ink::Warn));
         row += 1;
     }
-    for line in markdown::wrap_plain(WHO, w, 2) {
+    for line in markdown::wrap_plain(&who(), w, 2) {
         c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
         row += 1;
     }
@@ -618,7 +621,12 @@ fn no_plan(d: &AgentDetail) -> &'static str {
 }
 
 /// What the two bullets measure.
-const WHO: &str = "you = an agent named human · orchestrator = a non-holder with no launcher";
+fn who() -> String {
+    format!(
+        "you = an agent named {} · orchestrator = a non-holder with no launcher",
+        Agent::HUMAN
+    )
+}
 
 /// Why too few runs for a tolerance may not be too few: tasks of the record not read.
 fn runs_unread(t: &Touch, r: &Record) -> Option<String> {
@@ -939,7 +947,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
             if let Some(said) = runs_unread(t, &d.record) {
                 l.text(said, Pen::new(Ink::Warn));
             }
-            l.text(WHO, Pen::new(Ink::Fg3));
+            l.text(who(), Pen::new(Ink::Fg3));
         }
         None => l.text("it holds no claim", Pen::new(Ink::Fg3)),
     }

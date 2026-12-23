@@ -10,12 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use muster_core::{AgentId, ProjectKey};
+use muster_core::{Agent, AgentId, ProjectKey};
 use ratatui_core::layout::Rect;
 
 use super::{
     NARROW_BELOW, Screen, TOO_OLD, chip, health_spans, health_words, idle_words, keys_and_address,
-    liveness, more_marker, responder_words, tab_row,
+    liveness, more_marker, responder_words, tab_row, too_narrow,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
@@ -241,6 +241,10 @@ impl<'a, 'm> Page<'a, 'm> {
 /// Draws the tab in the form `screen` names, `options` as the keys left them; keeps
 /// `options.from` within the lines there are.
 pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &mut Options) -> Drawn {
+    // The live view comes in here, not through [`super::draw`], which asks the same.
+    if too_narrow(c) {
+        return Drawn::default();
+    }
     let mut rows = Vec::new();
     let (most, left) = if screen == Screen::Agents && c.width() >= NARROW_BELOW {
         let (most, left) = wide(m, c, options, &mut rows);
@@ -1061,7 +1065,7 @@ fn squares(holding: usize, idle: usize, room: u16) -> String {
 }
 
 /// How each fact on the tab is known.
-const RULES: [(&str, &[&str]); 8] = [
+const RULES: [(&str, &[&str]); 7] = [
     (
         "orchestrator",
         &[
@@ -1086,7 +1090,6 @@ const RULES: [(&str, &[&str]); 8] = [
     ),
     ("idle", &["a worker with no claim, seen ≤ 10 m"]),
     ("finished", &["no claim, seen 10 m to 7 d ago, folded"]),
-    ("retired", &["unseen 30 days: not on this tab"]),
     ("paused", &["no worker's claim, its 1st quiet"]),
 ];
 
@@ -1095,7 +1098,13 @@ fn rules(page: &mut Page<'_, '_>) {
     page.section("HOW MUSTER KNOWS", "");
     let w = page.w;
     let room = w.saturating_sub(17);
-    for (term, words) in RULES {
+    let days = Agent::RETIRE_AFTER.as_hours() / 24;
+    let retired = format!("unseen {days} days: not on this tab");
+    let retired: [&str; 1] = [&retired];
+    let mut rules = RULES.to_vec();
+    // Before the last, `paused`.
+    rules.insert(rules.len() - 1, ("retired", &retired));
+    for (term, words) in rules {
         // Its own line breaks where they fit; else the whole rule, wrapped.
         let lines = if words.iter().all(|line| cells(line) <= room) {
             words.iter().map(|line| (*line).to_owned()).collect()

@@ -95,13 +95,18 @@ pub struct SpawnTask {
 pub struct StepEvent {
     /// The event verb.
     pub verb: EventVerb,
-    /// The accepted state after this event. The run is whole here, and one change may have an
-    /// event for each `decision` step it passes: the store must not write the run's `report` in
-    /// each, or a commit with a large one is a change set no reader of the feed can take
-    /// (docs/concurrency.md, "No reply past the SDK's limit").
+    /// The accepted state after this event, without the run's `report`: a change may have an
+    /// event for each `decision` step it passes, and a commit with a large report in each is a
+    /// change set no reader of the feed can take (docs/concurrency.md, "No reply past the
+    /// SDK's limit"). Only a `work` step's pass changes the report, so the store writes it in
+    /// that pass's event, the one with [`gave_report`](Self::gave_report): not always the
+    /// change's first `step_passed`, since a new head may enter a `decision` step that passes on
+    /// its own before the `work` step.
     pub after: Run,
     /// The supplied reason, when there is one.
     pub reason: Option<String>,
+    /// Whether this is the pass of a `work` step, which gave the change's report.
+    pub gave_report: bool,
 }
 
 /// The effects to write atomically. An empty event list means a repeat.
@@ -130,6 +135,9 @@ pub enum GateError {
     /// An invalid definition.
     #[error(transparent)]
     Definition(#[from] ProcedureError),
+    /// The task has never followed a procedure.
+    #[error("the task follows no procedure")]
+    NoRun,
     /// The task has no live run.
     #[error("the run has ended")]
     Ended,
@@ -186,6 +194,12 @@ pub enum GateError {
     /// A work pass requires a report.
     #[error("a work pass needs a report")]
     ReportRequired,
+    /// A report was given with something else, which would drop it.
+    #[error("only a work pass takes a report")]
+    ReportUnused,
+    /// A reason was given with something that isn't a failure, which would drop it.
+    #[error("only a failure takes a reason")]
+    ReasonUnused,
     /// A failure, send-back or detach requires a reason.
     #[error("a reason is required")]
     ReasonRequired,
@@ -215,11 +229,26 @@ impl StepChange {
     }
 
     fn event(&mut self, verb: EventVerb, reason: Option<&str>) {
+        // Taken out for the copy, not copied and dropped: it can be as large as a request.
+        let report = self.run.report.take();
+        let after = self.run.clone();
+        self.run.report = report;
         self.events.push(StepEvent {
             verb,
-            after: self.run.clone(),
+            after,
             reason: reason.map(str::to_owned),
+            gave_report: false,
         });
+    }
+
+    /// Records the id given to the task the change spawns ([`StepChange::spawn`]) as the one
+    /// its run awaits, in the run and in the event that entered the step. Entering a step is
+    /// the last thing a change does, so that is its last event.
+    pub fn spawned(&mut self, id: &TaskId) {
+        self.run.awaits = Some(id.clone());
+        if let Some(entered) = self.events.last_mut() {
+            entered.after.awaits = Some(id.clone());
+        }
     }
 
     fn void_spawn(&mut self) {
@@ -248,14 +277,7 @@ impl StepChange {
             .map(|task| {
                 let field = |name: &str| self.template_value(context.task, name);
                 let title = render(&task.title, field)
-                    .and_then(|title| {
-                        let title = if self.run.round == 1 {
-                            title
-                        } else {
-                            format!("{title} (round {})", self.run.round)
-                        };
-                        Title::new(title).ok()
-                    })
+                    .and_then(|title| spawn_title(title, self.run.round))
                     .ok_or(GateError::SpawnText)?;
                 let body = render(&task.body, field)
                     .filter(|body| body.len() <= 64 * 1024)
@@ -313,6 +335,23 @@ impl StepChange {
     }
 }
 
+/// A spawned task's title: the rendered one with its round, from the second on, cut to what a
+/// title may hold. A run's task may itself have the longest title there is, and a pass must
+/// not fail for it.
+fn spawn_title(mut title: String, round: u32) -> Option<Title> {
+    let round = if round == 1 {
+        String::new()
+    } else {
+        format!(" (round {round})")
+    };
+    let room = Title::MAX_CHARS.checked_sub(round.chars().count())?;
+    if title.chars().count() > room {
+        title = title.chars().take(room.checked_sub(1)?).collect();
+        title.push('…');
+    }
+    Title::new(title + &round).ok()
+}
+
 struct Evaluation<'a> {
     task: &'a Task,
     path: Vec<&'a StepDefinition>,
@@ -323,6 +362,19 @@ struct Evaluation<'a> {
 }
 
 impl Run {
+    /// Ends the run because its task closes as anything but its own `done`: `abandoned`, with
+    /// the round it awaits void. `None` if the run has already ended.
+    pub fn abandon(&self) -> Option<StepChange> {
+        if self.ended.is_some() {
+            return None;
+        }
+        let mut change = StepChange::new(self.clone());
+        change.void_spawn();
+        change.run.ended = Some(RunEnd::Abandoned);
+        change.event(EventVerb::ProcedureEnded, None);
+        Some(change)
+    }
+
     /// Evaluates starting a run, including any initial automatic passes and spawn.
     ///
     /// # Errors
@@ -462,7 +514,8 @@ pub fn decide_step(
     if facts.run.name != facts.definition.name {
         return Err(GateError::DefinitionMismatch);
     }
-    if facts.run.ended.is_some() {
+    // A pass may repeat the run's last one, which writes nothing.
+    if facts.run.ended.is_some() && !matches!(action, StepAction::Pass { .. }) {
         return Err(GateError::Ended);
     }
     let context = Evaluation {
@@ -553,29 +606,90 @@ impl Evaluation<'_> {
             _ => return Err(GateError::Reporter),
         };
         if let Some((task, readiness)) = claimant {
+            // A repeat writes nothing, so the claim that gave the pass may have ended since: a
+            // run's last pass ends it itself.
+            if repeat.is_some() && self.held(task) {
+                return Ok(None);
+            }
             let holding = self.holding(task, readiness)?;
             return Ok((holding == Holding::Revivable).then(|| task.id.clone()));
         }
         Ok(None)
     }
 
+    /// Whether the caller presents the token of a claim it holds on `task`, or held last.
+    fn held(&self, task: &Task) -> bool {
+        let Credential::Token(token) = self.actor.credential else {
+            return false;
+        };
+        let agent = self.actor.agent;
+        task.claim()
+            .is_some_and(|claim| claim.token == *token && claim.agent == *agent)
+            || task
+                .last_claim()
+                .is_some_and(|claim| claim.token == *token && claim.agent == *agent)
+    }
+
+    /// Whether the reporter of a head is its author: it sent the run's claim token, or a
+    /// spawned task's. The claim must stand, as for a pass, but for a spawned task whose round
+    /// is void: Muster ends that claim itself, and its holder may have pushed first, so the
+    /// token of its last claim still says who wrote the head.
     fn head_author(&self, facts: &StepFacts<'_>) -> Result<bool, GateError> {
         let Credential::Token(token) = self.actor.credential else {
             return Ok(false);
         };
-        if let Some((task, serves, readiness)) = facts.spawned
-            && serves.task == facts.task.id
-            && task
-                .claim()
-                .map(|claim| &claim.token)
-                .or_else(|| task.last_claim().map(|claim| &claim.token))
-                == Some(token)
-        {
-            let _ = self.holding(task, readiness)?;
-        } else {
-            let _ = self.holding(facts.task, facts.readiness)?;
+        let (task, readiness) = match facts.spawned {
+            Some((task, serves, _))
+                if serves.task == facts.task.id
+                    && !serves.is_live(&task.id, facts.run)
+                    && self.held(task) =>
+            {
+                return Ok(true);
+            }
+            Some((task, serves, readiness))
+                if serves.task == facts.task.id
+                    && (task.claim().is_some_and(|claim| claim.token == *token)
+                        || task.last_claim().is_some_and(|claim| claim.token == *token)) =>
+            {
+                (task, readiness)
+            }
+            _ => (facts.task, facts.readiness),
+        };
+        self.holding(task, readiness).map(|_| true)
+    }
+
+    /// A report of the head the run already has. It changes nothing, unless it names an author
+    /// of the head nobody had named: a pass that agent gave for the head was an author's, so
+    /// the run goes back as for a new head.
+    fn same_head(
+        &self,
+        change: &mut StepChange,
+        reset: usize,
+        author: bool,
+    ) -> Result<(), GateError> {
+        let agent = self.actor.agent;
+        if !author || change.run.authors.contains(agent) {
+            return Ok(());
         }
-        Ok(true)
+        change.run.add_author(agent)?;
+        let own_pass = self.path[reset..].iter().any(|step| {
+            matches!(
+                step.reporter(),
+                Some(StepBy::NotAuthor | StepBy::TaskHolder)
+            ) && change
+                .run
+                .evidence
+                .get(&step.name)
+                .is_some_and(|given| given.by == *agent)
+        });
+        if own_pass {
+            change.reset(self, reset)?;
+            change.event(EventVerb::StepReset, None);
+            self.auto_pass(change)
+        } else {
+            change.event(EventVerb::StepReported, None);
+            Ok(())
+        }
     }
 
     fn set_head(&self, change: &mut StepChange, head: &str, author: bool) -> Result<(), GateError> {
@@ -587,12 +701,13 @@ impl Evaluation<'_> {
         if !is_head(head) {
             return Err(GateError::InvalidHead);
         }
+        let reset = position(&self.path, reset)?;
+        if change.run.head.as_deref() == Some(head) {
+            return self.same_head(change, reset, author);
+        }
         let seen = change.run.heads.contains(head);
         if seen && !matches!(self.actor.credential, Credential::Force) {
             return Err(GateError::StaleHead);
-        }
-        if change.run.head.as_deref() == Some(head) {
-            return Ok(());
         }
         if !seen && change.run.heads.len() >= 64 {
             return Err(GateError::HeadLimit);
@@ -603,7 +718,6 @@ impl Evaluation<'_> {
         change.run.heads.insert(head.to_owned());
         change.run.head = Some(head.to_owned());
         let current = position(&self.path, &change.run.step)?;
-        let reset = position(&self.path, reset)?;
         if current > reset || (current == reset && self.path[current].kind == StepKind::Task) {
             change.reset(self, reset)?;
             change.event(EventVerb::StepReset, None);
@@ -624,35 +738,43 @@ impl Evaluation<'_> {
     ) -> Result<(), GateError> {
         let index = position(&self.path, name)?;
         let step = self.path[index];
-        for (name, kind) in &step.evidence {
-            if !evidence.get(name).is_some_and(|value| kind.accepts(value)) {
-                return Err(GateError::Evidence(name.clone()));
-            }
-        }
         let head_key = self.definition.head.as_deref();
-        if let Some(extra) = evidence
-            .keys()
-            .find(|name| !step.evidence.contains_key(*name) && Some(name.as_str()) != head_key)
-        {
-            return Err(GateError::Evidence(extra.clone()));
-        }
         let head = match head_key.and_then(|key| evidence.get(key)) {
             Some(EvidenceValue::Text(text)) if is_head(text) => Some(text.as_str()),
             Some(_) => return Err(GateError::InvalidHead),
             None => None,
         };
         let stale = head.is_some() && head != change.run.head.as_deref();
-        let repeat = change.run.evidence.get(name).filter(|previous| {
-            !stale
-                && previous.fields == *evidence
-                && change.run.rounds.get(name) == Some(&previous.round)
+        // The same report again, of the round it was accepted in. A breach's was accepted
+        // whatever its head and wherever the run was.
+        let breached = change.run.ended == Some(RunEnd::Breached);
+        let round = change.run.rounds.get(name).copied().unwrap_or(1);
+        let accepted = change.run.evidence.get(name);
+        let repeat = accepted.filter(|previous| {
+            (!stale || breached) && previous.fields == *evidence && previous.round == round
         });
+        if change.run.ended.is_some() && repeat.is_none() {
+            return Err(GateError::Ended);
+        }
+        for (name, kind) in &step.evidence {
+            if !evidence.get(name).is_some_and(|value| kind.accepts(value)) {
+                return Err(GateError::Evidence(name.clone()));
+            }
+        }
+        if let Some(extra) = evidence
+            .keys()
+            .find(|name| !step.evidence.contains_key(*name) && Some(name.as_str()) != head_key)
+        {
+            return Err(GateError::Evidence(extra.clone()));
+        }
         change.revive = self.authorize(facts, step, true, repeat)?;
         if repeat.is_some() {
             change.revive = None;
             return Ok(());
         }
-        if step.breach && (change.run.step != name || stale) {
+        // A step already passed for this head isn't breached by a second, different report of
+        // it: that is refused below, and the accepted evidence stays.
+        if step.breach && (stale || (change.run.step != name && accepted.is_none())) {
             Self::record(
                 &mut change.run,
                 step,
@@ -721,6 +843,11 @@ impl Evaluation<'_> {
         );
         change.advance(self, index)?;
         change.event(EventVerb::StepPassed, None);
+        if self.path[index].kind == StepKind::Work
+            && let Some(event) = change.events.last_mut()
+        {
+            event.gave_report = true;
+        }
         Ok(())
     }
 
@@ -771,6 +898,10 @@ impl Evaluation<'_> {
                 change.revive = self.authorize(facts, self.path[index], false, None)?;
                 if head.is_some() && head != change.run.head.as_deref() {
                     return Err(GateError::StaleHead);
+                }
+                if self.path[index].kind == StepKind::Work {
+                    // A claim the failure revives may be from before the run started.
+                    change.run.add_author(self.actor.agent)?;
                 }
                 self.fail(change, index, reason)
             }

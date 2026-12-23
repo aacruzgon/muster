@@ -201,7 +201,7 @@ impl fmt::Display for SearchText {
 /// 0.57 s on `surrealkv:` (docs/search-index.md, "The cap on text"). A title is far shorter
 /// and is indexed whole.
 ///
-/// The number is in migration `0013_search_index_cap` too; a test keeps the two equal.
+/// The number is in migration `0014_search_index_cap` too; a test keeps the two equal.
 pub const INDEXED_CHARS: usize = 1 << 16;
 
 /// The part of a body or a note that search indexes: its first [`INDEXED_CHARS`] characters

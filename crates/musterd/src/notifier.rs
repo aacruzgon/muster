@@ -81,8 +81,8 @@ use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, EventFacts, EventVerb, HistoryEntry, LinkKind, NewNotice, Notice, NoticeKind,
-    NoticeNumber, PushBatch, PushTarget, Readiness, ReadinessFacts, Revision, Status, Subscription,
-    Task, TaskId, Versionstamp, assess, deferral_source, event_notices, event_source,
+    NoticeNumber, PushBatch, PushTarget, Readiness, ReadinessFacts, Revision, SpawnRound, Status,
+    Subscription, Task, TaskId, Versionstamp, assess, deferral_source, event_notices, event_source,
     ready_notices, revision_source, snapshot_blocked_on, snapshot_holder,
 };
 use muster_store::{ChangeSet, FeedPaging, Owing, PendingPush, PushSettled, Store, StoreResult};
@@ -1535,7 +1535,7 @@ async fn blocked_on<S: Store>(store: &S, notice: &Notice) -> Option<muster_core:
 // ---- The facts ----------------------------------------------------------------------
 
 /// A task and its parent's deferral, if the task is `open` and ready at `now`
-/// ([`muster_core::assess`] over its blockers' statuses and its parent's deferral).
+/// ([`muster_core::assess`] over its blockers' statuses, its parent's deferral and its runs).
 async fn ready_task<S: Store>(
     store: &S,
     id: &TaskId,
@@ -1559,9 +1559,24 @@ async fn ready_task<S: Store>(
             _ => {}
         }
     }
+    // A task whose run waits, at CI or an audit, isn't anybody's to start, nor is one spawned
+    // for a round that is void.
+    let standing = if task.procedure.is_some() || task.serves.is_some() {
+        Some(store.run_standing(id).await?)
+    } else {
+        None
+    };
+    let spawn_round = match standing {
+        Some(standing) if standing.void => SpawnRound::Void,
+        // Whom the round excludes is the claim's to say: `ready` lists it for everyone.
+        Some(_) if task.serves.is_some() => SpawnRound::Live {
+            excluded_authors: None,
+        },
+        _ => SpawnRound::None,
+    };
     let readiness = assess(&ReadinessFacts {
-        run_step: None,
-        spawn_round: muster_core::SpawnRound::None,
+        run_step: standing.and_then(|standing| standing.step),
+        spawn_round,
         status: task.status(),
         kind: task.kind,
         claim: task.claim(),

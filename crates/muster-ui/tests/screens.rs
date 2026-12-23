@@ -1,6 +1,8 @@
 //! What the screens say, read as text: the model's facts from the fixtures, and the
 //! narrow form, which is the text twin of `@overview`.
 
+use std::fmt::Write as _;
+
 use jiff::tz::TimeZone;
 use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels, Target};
@@ -2194,5 +2196,108 @@ fn the_agents_text_twin_names_each_projects_agents_and_who_answers() {
         "at @agents",
     ] {
         assert!(wide.contains(said), "no {said:?} in\n{wide}");
+    }
+}
+
+/// The server's `agent="other"` series is the inboxes past its cap, not an agent: it is
+/// counted on the line under the named ones, with the unread of the rows cut off too. A
+/// server too old to count them is said to hold at least one.
+#[test]
+fn inboxes_past_the_servers_cap_are_more_inboxes_not_an_agent() {
+    let mut s = fixture("needs-you");
+    let mut named = String::new();
+    for i in 0..50 {
+        writeln!(named, "muster_inbox_unread{{agent=\"mac:w{i:02}\"}} 2").unwrap();
+    }
+    let other = "muster_inbox_unread{agent=\"other\"} 900\n";
+    let counted = "muster_inbox_unread_other_inboxes 7\n";
+    // As many named rows as the pane has room for; the rest are cut.
+    let shown =
+        |page: &str| u32::try_from(page.lines().filter(|l| l.contains("mac:w")).count()).unwrap();
+
+    s.metrics = Some(format!("{named}{other}{counted}"));
+    let page = text(&s, Screen::Inbox, 200, 60);
+    let cut = 50 - shown(&page);
+    assert!(cut > 0, "{page}");
+    let line = format!("+{} more inboxes · {} unread", cut + 7, cut * 2 + 900);
+    assert!(page.contains(&line), "{line} in:\n{page}");
+    assert!(!page.contains("other "), "{page}");
+
+    s.metrics = Some(format!("{named}{other}"));
+    let page = text(&s, Screen::Inbox, 200, 60);
+    let line = format!("+{} or more inboxes · {} unread", cut + 1, cut * 2 + 900);
+    assert!(page.contains(&line), "{line} in:\n{page}");
+
+    // Every inbox named: only the rows cut off are counted.
+    s.metrics = Some(named);
+    let page = text(&s, Screen::Inbox, 200, 60);
+    assert!(page.contains(&format!("+{cut} more")), "{page}");
+    assert!(!page.contains("more inboxes"), "{page}");
+}
+
+/// An inbox is ochre where the doctor's `unread_inboxes` warns: past one page of the
+/// inbox, not at it.
+#[test]
+fn an_inbox_is_ochre_past_a_page_of_unread_not_at_it() {
+    let mut s = fixture("needs-you");
+    let page = muster_core::INBOX_PAGE;
+    s.metrics = Some(format!(
+        "muster_inbox_unread{{agent=\"mac:full\"}} {page}\n\
+         muster_inbox_unread{{agent=\"mac:over\"}} {}\n",
+        page + 1
+    ));
+    let f = frame(&s, Screen::Inbox, 200, 60);
+    let warn = f.theme.cell(Ink::Warn);
+    assert_ne!(cell_of(&f, "mac:full").fg, warn);
+    assert_eq!(cell_of(&f, "mac:over").fg, warn);
+}
+
+/// A lease is ending under the server's default `warn_before`, when its holder is warned:
+/// at 4 minutes, not at 5.
+#[test]
+fn a_lease_is_ending_under_five_minutes() {
+    let attention = |minutes| {
+        let mut s = fixture("needs-you");
+        let until = s.taken_at + jiff::SignedDuration::from_mins(minutes);
+        let claim = s
+            .tasks
+            .iter_mut()
+            .filter(|t| t.id.to_string() == "mus-88")
+            .find_map(|t| t.claim.as_mut())
+            .unwrap();
+        claim.lease_until = until;
+        let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let strip = m.strips.iter().find(|x| x.task.to_string() == "mus-88");
+        strip.unwrap().attention
+    };
+    assert_eq!(attention(4), Attention::LeaseEnding);
+    assert_ne!(attention(5), Attention::LeaseEnding);
+}
+
+/// The last export's bullet runs to the age at which its check fails, with a tick where
+/// it warns.
+#[test]
+fn the_export_bullet_runs_to_the_age_that_fails() {
+    use muster_core::doctor::{BACKUP_FAIL_AGE, BACKUP_WARN_AGE};
+    let hours = |age: jiff::SignedDuration| age.as_secs_f64() / 3600.0;
+    let s = fixture("needs-you");
+    for screen in [Screen::Health, Screen::Overview] {
+        let scales: Vec<f64> = frame(&s, screen, 200, 60)
+            .marks
+            .iter()
+            .filter_map(|m| match m.graphic {
+                Graphic::Bullet {
+                    max,
+                    marker: Some(at),
+                    ..
+                } if (at - hours(BACKUP_WARN_AGE)).abs() < 1e-9 => Some(max),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scales.len(), 1, "{screen:?}");
+        assert!(
+            (scales[0] - hours(BACKUP_FAIL_AGE)).abs() < 1e-9,
+            "{screen:?}"
+        );
     }
 }

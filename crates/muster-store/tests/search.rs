@@ -929,13 +929,13 @@ fn a_large_dense_body_is_replaced_inside_the_default_deadline() {
     });
 }
 
-/// `0013_search_index_cap` builds `task_body` and `note_text` again over the rows written
-/// before it, so a long text written at schema 12, indexed whole, is found afterwards by its
+/// `0014_search_index_cap` builds `task_body` and `note_text` again over the rows written
+/// before it, so a long text written at schema 13, indexed whole, is found afterwards by its
 /// first `INDEXED_CHARS` characters only, as one written since is. The run is a second one,
 /// after a first that stopped once its first request had applied, and the whole file then runs
 /// once more.
 #[test]
-fn migration_0013_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_run() {
+fn migration_0014_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_run() {
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
@@ -943,10 +943,10 @@ fn migration_0013_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_ru
         let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
             .await
             .unwrap();
-        let before = migrate::migrate_with(&admin, &MIGRATIONS[..12], MigrateOptions::default())
+        let before = migrate::migrate_with(&admin, &MIGRATIONS[..13], MigrateOptions::default())
             .await
             .unwrap();
-        assert_eq!(before.after, SchemaVersion(12));
+        assert_eq!(before.after, SchemaVersion(13));
         let body = long_text(100_000, "zebra");
         let note = long_text(100_000, "otter");
         server
@@ -978,7 +978,7 @@ fn migration_0013_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_ru
         };
         assert_eq!(found().await, [1, 1, 1, 1]);
 
-        let file = &MIGRATIONS[12];
+        let file = &MIGRATIONS[13];
         let first = file.requests()[0];
         assert!(
             first.contains("DEFINE INDEX OVERWRITE task_body"),
@@ -986,14 +986,14 @@ fn migration_0013_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_ru
         );
         let _ = server.sql(first).await.unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.before, Some(SchemaVersion(12)));
-        assert_eq!(report.applied, [SchemaVersion(13)]);
+        assert_eq!(report.before, Some(SchemaVersion(13)));
+        assert_eq!(report.applied, [SchemaVersion(14)]);
         assert_eq!(found().await, [1, 1, 0, 0]);
 
         // The whole file once more, through the runner, which waits for the builds.
-        let _ = server.sql("DELETE schema_migration:13;").await.unwrap();
+        let _ = server.sql("DELETE schema_migration:14;").await.unwrap();
         let again = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(again.applied, [SchemaVersion(13)]);
+        assert_eq!(again.applied, [SchemaVersion(14)]);
         assert_eq!(found().await, [1, 1, 0, 0]);
         // And musterd's store, which checks the schema, opens on it and searches it.
         let store = store_on(&server).await;
@@ -1085,10 +1085,10 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
             assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
             assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
         }
-        // Of the migrations after it, only 0013 rebuilds indexes (the body's and the
+        // Of the migrations after it, only 0014 rebuilds indexes (the body's and the
         // notes'), and these rows read as they did.
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.applied, [10, 11, 12, 13].map(SchemaVersion));
+        assert_eq!(report.applied, [10, 11, 12, 13, 14].map(SchemaVersion));
         assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.
         let store = store_on(&server).await;

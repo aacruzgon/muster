@@ -14,8 +14,9 @@ use muster_api::{
 };
 use muster_core::{ExitCode, Task, TaskId};
 use muster_store::{
-    EditGuard, HistoryRequest, Missing, NewTask, ReadyQuery, SearchHit, ShowRequest, Store,
-    StoreError, StoreResult, TaskFilter, TaskPatch, TransactionTimedOut, Written,
+    EditGuard, HistoryRequest, Missing, NewTask, ProcedureStart, ReadyQuery, SearchHit,
+    ShowRequest, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TransactionTimedOut,
+    Written,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
@@ -621,12 +622,14 @@ pub(super) async fn create<S: Store + 'static>(
     _: Seen,
     Write { ctx, body }: Write<CreateTaskBody>,
 ) -> ApiResult<Response> {
-    if body.procedure.is_some() || !body.evidence.is_empty() {
-        return Err(ApiError::new(
-            muster_core::ExitCode::Unreachable,
-            "procedure operations await muster-288",
-        ));
-    }
+    let start = match body.procedure {
+        Some(name) => Some(ProcedureStart {
+            name,
+            evidence: body.evidence,
+        }),
+        None if body.evidence.is_empty() => None,
+        None => return Err(bad_input("evidence is for a procedure, and none is named")),
+    };
     let new = NewTask {
         project: body.project,
         title: body.title,
@@ -640,12 +643,22 @@ pub(super) async fn create<S: Store + 'static>(
         parent: body.parent,
     };
     let respond = stored(StatusCode::CREATED, task_view);
-    let written = state.store().create_task(&ctx, new, &respond).await?;
+    let store = state.store();
+    let written = match &start {
+        Some(start) => store.create_task_with_run(&ctx, new, start, &respond).await,
+        None => store.create_task(&ctx, new, &respond).await,
+    }?;
     // The search index reads the task again once the database has committed it. A replay
     // hands over the first request's task too: answered before that request handed it over,
     // a search right after the replay would otherwise miss it.
     match &written {
-        Written::Fresh(task) => state.search().changed(&task.id),
+        Written::Fresh(task) => {
+            state.search().changed(&task.id);
+            // A procedure that starts at a `task` step has spawned its task too.
+            if let Some(spawned) = task.procedure.as_deref().and_then(|r| r.awaits.as_ref()) {
+                state.search().changed(spawned);
+            }
+        }
         Written::Replayed(first) => {
             if let Some(id) = created_task(first) {
                 state.search().changed(&id);
