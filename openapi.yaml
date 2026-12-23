@@ -2291,6 +2291,7 @@ components:
       - token
       - epoch
       - lease_until
+      - lease
       - mode
       - repeat
       properties:
@@ -2299,6 +2300,9 @@ components:
           format: int32
           description: The claim's epoch.
           minimum: 0
+        lease:
+          type: string
+          description: A lease, humantime text from 1s to 24h, such as 15m
         lease_until:
           type: string
           format: date-time
@@ -2345,6 +2349,9 @@ components:
           format: int32
           description: The claim's epoch.
           minimum: 0
+        lease:
+          type: string
+          description: A lease, humantime text from 1s to 24h, such as 15m
         lease_until:
           type: string
           format: date-time
@@ -3815,8 +3822,12 @@ components:
       description: A renewed lease.
       required:
       - lease_until
+      - lease
       - mode
       properties:
+        lease:
+          type: string
+          description: A lease, humantime text from 1s to 24h, such as 15m
         lease_until:
           type: string
           format: date-time
@@ -4112,6 +4123,9 @@ components:
           format: int32
           description: The API's major version.
           minimum: 0
+        lease_warn_before:
+          type: string
+          description: How much lease is left when the holder is warned, humantime text such as 5m
         min_cli_version:
           type: string
           description: The oldest CLI version this server supports.

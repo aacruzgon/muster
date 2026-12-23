@@ -182,6 +182,7 @@ async fn claim_renew_release_close_and_the_token_in_between() {
         claim["lease_until"],
         (app.clock.now() + jiff::SignedDuration::from_mins(10)).to_string()
     );
+    assert_eq!(claim["lease"], "10m");
 
     // No other answer carries the token.
     let shown = app
@@ -191,6 +192,14 @@ async fn claim_renew_release_close_and_the_token_in_between() {
     let listed = app.get("/tasks").await;
     assert!(!listed.text().contains(&token));
     assert_eq!(shown.json()["task"]["claim"]["agent"], "mac:w1");
+    // Every view of the claim says how long its lease is, the list and the ready list too.
+    assert_eq!(shown.json()["task"]["claim"]["lease"], "10m");
+    let listed = listed.json();
+    let held = listed["tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|t| t["id"] == task.to_string()))
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(held["claim"]["lease"], "10m");
 
     let renewed = app
         .post(
@@ -204,6 +213,19 @@ async fn claim_renew_release_close_and_the_token_in_between() {
         renewed.json()["lease_until"],
         (app.clock.now() + jiff::SignedDuration::from_mins(20)).to_string()
     );
+    assert_eq!(renewed.json()["lease"], "20m");
+    let shown = app.get(&format!("/tasks/{task}")).await.json();
+    assert_eq!(
+        shown["task"]["claim"]["lease"], "20m",
+        "the renewal's length"
+    );
+    // A renewal that asks for no length gets the server's default, 15 minutes, which doesn't
+    // shorten the 20 minutes that run, so the 20 stand.
+    let renewed = app
+        .post(&format!("/tasks/{task}/renew"), &json!({"token": token}))
+        .await;
+    renewed.expect(StatusCode::OK);
+    assert_eq!(renewed.json()["lease"], "20m");
 
     let released = app
         .post(

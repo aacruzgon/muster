@@ -59,6 +59,7 @@ fn held(id: &str, holder: &str, token: ClaimToken) -> Task {
         epoch: ClaimEpoch::NEVER.next().unwrap(),
         claimed_at: now,
         lease_until: "2026-12-13T00:00:00Z".parse().unwrap(),
+        lease: None,
     };
     Task::new(TaskParts {
         procedure: None,

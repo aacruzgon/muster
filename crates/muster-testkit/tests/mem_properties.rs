@@ -214,7 +214,7 @@ async fn snap(store: &MemStore) -> Snap {
 }
 
 /// A task without what changes without a change: its revision, its time, and a lease's
-/// end (a renewal extends it and writes no event).
+/// end and length (a renewal extends it and writes no event).
 fn content(t: &Task) -> serde_json::Value {
     let mut v = serde_json::to_value(t).unwrap();
     let m = v.as_object_mut().unwrap();
@@ -222,6 +222,7 @@ fn content(t: &Task) -> serde_json::Value {
     m.remove("updated_at");
     if let Some(c) = m.get_mut("claim").and_then(|c| c.as_object_mut()) {
         c.remove("lease_until");
+        c.remove("lease");
     }
     v
 }

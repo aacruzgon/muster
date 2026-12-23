@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, ClaimEpoch, ClaimToken, TaskId};
+use crate::lease::Lease;
 
 /// What sort of work a task is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -178,6 +179,11 @@ pub struct Claim {
     pub claimed_at: Timestamp,
     /// When the lease runs out unless renewed.
     pub lease_until: Timestamp,
+    /// How long the lease the claim last got is: the length asked for, or the server's
+    /// default, by the claim, or by the renewal or revival that last extended it. A claim
+    /// written before the length was recorded has none until it is next renewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<Lease>,
 }
 
 impl Claim {
@@ -860,6 +866,7 @@ mod tests {
             epoch: ClaimEpoch::NEVER.next().unwrap(),
             claimed_at: t0,
             lease_until: t0 + jiff::SignedDuration::from_mins(15),
+            lease: None,
         };
         assert!(!claim.is_expired(t0 + jiff::SignedDuration::from_secs(899)));
         assert!(claim.is_expired(claim.lease_until));
@@ -887,6 +894,7 @@ mod tests {
             epoch: epoch(e),
             claimed_at: t0(),
             lease_until: t0() + jiff::SignedDuration::from_mins(15),
+            lease: None,
         }
     }
 

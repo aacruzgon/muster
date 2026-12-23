@@ -108,6 +108,7 @@ fn claim(agent: &str, epoch: u32, until: Timestamp) -> Claim {
         epoch: e,
         claimed_at: until - SignedDuration::from_mins(15),
         lease_until: until,
+        lease: None,
     }
 }
 

@@ -577,6 +577,7 @@ fn claim_answer() -> String {
         "token": TOKEN,
         "epoch": 1,
         "lease_until": "2026-11-24T00:15:00Z",
+        "lease": "15m",
         "mode": "fresh",
         "repeat": "new",
     })

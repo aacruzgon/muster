@@ -349,7 +349,7 @@ fn serve() -> String {
 fn answer(mut out: std::net::TcpStream, claim: bool) -> std::io::Result<()> {
     let (status, kind, min, body) = if claim {
         let body = format!(
-            r#"{{"task":"uwb-1","token":"{TOKEN}","epoch":1,"lease_until":"2099-01-01T00:00:00Z","mode":"fresh","repeat":"new"}}"#
+            r#"{{"task":"uwb-1","token":"{TOKEN}","epoch":1,"lease_until":"2099-01-01T00:00:00Z","lease":"15m","mode":"fresh","repeat":"new"}}"#
         );
         ("200 OK", "application/json", "0.1.0", body)
     } else {

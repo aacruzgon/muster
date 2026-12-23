@@ -39,5 +39,6 @@ pub(super) async fn status<S: Store + 'static>(
         surrealdb_version: db.surrealdb_version,
         min_cli_version: MIN_CLI_VERSION.to_owned(),
         now: state.now(),
+        lease_warn_before: Some(format!("{:#}", state.config().leases.warn_before())),
     })
 }

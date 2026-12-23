@@ -38,7 +38,7 @@ pub use lease::{
     ClaimDecision, Credential, EditGuard, EditRefusal, ExpiryDecision, HolderAction,
     HolderDecision, HolderRefusal, Holding, Lease, LeaseError, LeaseLost, LeasePolicy,
     RenewDecision, RenewMode, Repeat, check_holder, decide_claim, decide_edit, decide_expire_all,
-    decide_expiry, decide_holder_action, decide_renewal, expiry_for_round,
+    decide_expiry, decide_holder_action, decide_renewal, expiry_for_round, granted_lease,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, Link, LinkError, LinkKind};

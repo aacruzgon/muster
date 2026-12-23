@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use muster_core::{
     Actor, Agent, AgentId, AgentKind, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb,
-    HealthChange, HealthLevel, HistoryEntry, Link, LinkKind, Machine, Note, NoteKind, Notice,
-    NoticeKind, NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, RepoMatch,
-    RepoRemote, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskNumber,
-    Title,
+    HealthChange, HealthLevel, HistoryEntry, Lease, Link, LinkKind, Machine, Note, NoteKind,
+    Notice, NoticeKind, NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName,
+    RepoMatch, RepoRemote, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind,
+    TaskNumber, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::RefOr;
@@ -47,6 +47,12 @@ pub struct ClaimView {
     /// When the lease runs out unless renewed.
     #[schema(schema_with = schema::timestamp)]
     pub lease_until: Timestamp,
+    /// How long the lease the claim last got is: what the claim, or the renewal that last
+    /// extended it, asked for, or the server's default. Absent for a claim made before the
+    /// server recorded it, until the holder next renews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::lease, required = false)]
+    pub lease: Option<Lease>,
 }
 
 /// The last claim that ended, without its token.
@@ -169,6 +175,7 @@ impl From<&Task> for TaskView {
                 epoch: c.epoch,
                 claimed_at: c.claimed_at,
                 lease_until: c.lease_until,
+                lease: c.lease,
             }),
             last_claim: t.last_claim().map(|l| LastClaimView {
                 agent: l.agent.clone(),
