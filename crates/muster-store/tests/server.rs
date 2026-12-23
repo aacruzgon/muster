@@ -102,12 +102,13 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 SchemaVersion(11),
                 SchemaVersion(12),
                 SchemaVersion(13),
-                SchemaVersion(14)
+                SchemaVersion(14),
+                SchemaVersion(15)
             ]
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(14)));
+        assert_eq!(report.before, Some(SchemaVersion(15)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -154,7 +155,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0011_background_change",
                 "0012_procedures",
                 "0013_task_serves",
-                "0014_claim_lease"
+                "0014_search_index_cap",
+                "0015_claim_lease"
             ])
         );
 
@@ -198,7 +200,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:15 SET name = '0015_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:16 SET name = '0016_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -206,8 +208,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(15),
-                    binary: SchemaVersion(14),
+                    database: SchemaVersion(16),
+                    binary: SchemaVersion(15),
                 }
             ),
             "{e:?}"
@@ -224,8 +226,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(15),
-                    binary: SchemaVersion(14)
+                    database: SchemaVersion(16),
+                    binary: SchemaVersion(15)
                 })
             ),
             "{source:?}"
@@ -250,7 +252,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(14)
+                    binary: SchemaVersion(15)
                 })
             ),
             "{source:?}"
@@ -308,7 +310,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:15 SET name = '0015_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:16 SET name = '0016_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -1271,7 +1273,7 @@ fn procedures_migrate_existing_rows_and_protect_the_latest_run_and_decision() {
         let Some((server, admin)) = server().await else {
             return;
         };
-        let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
+        let previous = &MIGRATIONS[..12];
         let _ = migrate::migrate_with(&admin, previous, migrate::MigrateOptions::default())
             .await
             .unwrap();
