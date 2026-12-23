@@ -28,7 +28,7 @@
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ActorView, AgentView, Growing, HistoryView, NoteView, TaskView};
-use muster_core::{AgentId, AgentKind, EventVerb, Outcome, TaskKind};
+use muster_core::{Agent, AgentId, AgentKind, EventVerb, Outcome, TaskKind};
 
 use crate::focus::{self, Make, Role};
 use crate::markdown;
@@ -249,7 +249,7 @@ impl AgentDetail {
 /// Whether `agent` is a person: it is named `human` (and, when listed, of kind `human`).
 /// Workers that report the kind `human` aren't people.
 pub fn is_person(s: &Snapshot, agent: &AgentId) -> bool {
-    agent.name() == "human"
+    agent.name() == Agent::HUMAN
         && focus::agent_view(s, agent).is_none_or(|v| v.kind == Growing::Known(AgentKind::Human))
 }
 
