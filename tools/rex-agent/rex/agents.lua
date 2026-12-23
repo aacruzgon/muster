@@ -55,6 +55,11 @@ local MARK = { blocked = "⚠︎ needs you", error = "✕ error", done = "✓ do
                working = "… working", idle = "· idle" }
 local ENDED_STATUS = { closed = "closed", blocked = "blocked", released = "open" }
 
+-- How rows and notes name the other machine: "Debian", or else what `agents.debian` says.
+local function host_name(server)
+  return server == "debian" and "Debian" or server
+end
+
 local function trim(s)
   if type(s) ~= "string" then return "" end
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -354,8 +359,13 @@ local function remote_panes(server, timeout)
   local code = string.format("return loadfile(%q)('agents').agent_panes()", SOURCE)
   local out, why = rex_cli(server, { "do", "-e", code, "--json" }, timeout)
   if not out then return nil, why end
-  local list = decode_json(out)
-  if not list then return nil, "rex gave no list of panes" end
+  -- Rex prints an empty Lua table as {}; any other object isn't a list of panes.
+  local list = (out:match("^%s*%[") or out:match("^%s*{%s*}%s*$")) and decode_json(out)
+  if not list then
+    rex.log("agents: `rex do` on " .. (server or "the Mac") .. " answered with no list of panes: "
+            .. cap_utf8(one_line(out), MAX_TITLE_CHARS))
+    return nil, "rex gave no list of panes"
+  end
   local panes = {}
   for _, p in ipairs(list) do
     if type(p) == "table" and type(p.session_id) == "string" and type(p.window_id) == "string"
@@ -372,10 +382,17 @@ end
 
 -- The Muster task of each worker on `host`, by its block id, from one `rex-agent --host` call:
 -- Debian's run folders are on Debian. Its `task` column is "<id> <status>", with no title.
+-- `--no-check` only reads them: checking panes waits 2 s for each worker whose pane is gone,
+-- so two of those would outlast the call's limit.
 local function remote_claims(host)
-  local r = rex.exec({ M.rex_agent, "--host", host, "status", "--json" },
-                     { cwd = "/", env = CLEAN_ENV, timeout = DEBIAN_CLAIMS_TIMEOUT })
-  if not r or not r.ok or r.timed_out then return {} end
+  local r, err = rex.exec({ M.rex_agent, "--host", host, "status", "--json", "--no-check" },
+                          { cwd = "/", env = CLEAN_ENV, timeout = DEBIAN_CLAIMS_TIMEOUT })
+  if not r or not r.ok or r.timed_out then
+    local why = tostring(err)
+    if r then why = r.timed_out and "no answer in time" or (r.stderr or ""):match("([^\r\n]+)%s*$") end
+    rex.log("agents: no task ids from " .. host .. ": " .. cap_utf8(one_line(why), MAX_TITLE_CHARS))
+    return {}
+  end
   local claims, live = {}, {}
   for _, w in ipairs(decode_json(r.stdout) or {}) do
     if type(w) == "table" and type(w.block) == "string" and type(w.task) == "string" then
@@ -421,7 +438,9 @@ function M.all_panes(ctx)
   if M.debian then
     local theirs, why = debian_panes()
     for _, p in ipairs(theirs) do panes[#panes + 1] = p end
-    if why then notes[#notes + 1] = { title = "Debian wasn't reached", subtitle = why } end
+    if why then
+      notes[#notes + 1] = { title = host_name(M.debian) .. " wasn't reached", subtitle = why }
+    end
   end
   return panes, notes
 end
@@ -439,7 +458,7 @@ local function go_to(p, away)
 end
 
 local function line(p)
-  local session = p.server and ("Debian › " .. p.session) or p.session
+  local session = p.server and (host_name(p.server) .. " › " .. p.session) or p.session
   return string.format("%s · %s · %s › %s", MARK[p.state] or p.state, p.app, session, p.window)
 end
 

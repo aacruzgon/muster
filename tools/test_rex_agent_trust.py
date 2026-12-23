@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -867,6 +868,95 @@ class PaneGraceTest(DeliverBase):
         with self.patches(), mock.patch.object(self.ra, "PANE_GRACE", 0.1):
             gone, got = self.ra.pane_gone(d, meta)
         self.assertTrue(gone)
+
+
+class UnansweredPaneCheckTest(DeliverBase):
+    """A pane check Rex couldn't answer (no server, a timeout) is not a death: only Rex saying
+    the pane or its program is gone counts."""
+
+    def rex_exits(self, code, stdout=""):
+        return mock.patch.object(self.ra, "rex", lambda *a, check=True, timeout=None:
+                                 argparse.Namespace(returncode=code, stdout=stdout, stderr=""))
+
+    def test_pane_alive_tells_a_gone_pane_from_an_unanswered_check(self):
+        meta = {"session": "session:s", "block": "block:b"}
+        for code, stdout, want in ((0, '{"child": {"pid": 1}}', True), (0, '{"last_exit": 0}', False),
+                                   (3, "", False), (4, "", None), (1, "", None), (124, "", None)):
+            with self.subTest(code=code, stdout=stdout), self.rex_exits(code, stdout):
+                self.assertIs(self.ra.pane_alive(meta), want)
+
+    def test_a_status_keeps_an_active_worker_that_rex_cannot_be_asked_about(self):
+        d, _ = self.make_run("u1")
+        self.ra.set_status(d, "working")
+        with self.rex_exits(4), mock.patch.object(self.ra, "PANE_GRACE", 0.3), \
+                mock.patch.object(self.ra, "live_claim", lambda dd: None):
+            st = self.ra.snapshot("u1")
+        self.assertEqual(st["state"], "working")
+        self.assertEqual(self.ra.load_status(d)["state"], "working")
+
+    def test_an_unanswered_check_is_made_again_within_the_grace_period(self):
+        d, meta = self.make_run("u2")
+        for answers, gone in (([None, True], False), ([None, False], True),
+                              ([None, None, None], False)):
+            left = list(answers)
+            with self.subTest(answers=answers), \
+                    mock.patch.object(self.ra, "PANE_GRACE", 0.5), \
+                    mock.patch.object(self.ra, "pane_alive",
+                                      lambda m: left.pop(0) if left else answers[-1]):
+                self.assertEqual(self.ra.pane_gone(d, meta), (gone, meta))
+
+    def test_the_trust_watcher_keeps_a_worker_whose_pane_rex_cannot_be_asked_about(self):
+        d, _ = self.make_run("u3")
+        self.ra.set_status(d, "working")
+        with self.rex_exits(4), mock.patch.object(self.ra, "EventFeed", NoFeed), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_trust_watch(argparse.Namespace(name="u3"))
+        self.assertEqual(self.ra.load_status(d)["state"], "working")
+
+    def test_the_codex_watcher_stops_only_when_rex_says_the_pane_is_gone(self):
+        d, _ = self.make_run("u4", agent="codex")
+        self.ra.set_status(d, "working")
+        answers, seen, clock = [None, False], [], [0]
+
+        def alive(meta):
+            seen.append(self.ra.load_status(d)["state"])
+            return answers.pop(0)
+
+        def now():
+            clock[0] += 20  # past the watcher's 15 s between pane checks
+            return clock[0]
+
+        def no_daemon(**kw):
+            raise OSError("no daemon")
+
+        with mock.patch.object(self.ra, "pane_alive", alive), \
+                mock.patch.object(self.ra, "Codex", no_daemon), \
+                mock.patch.object(self.ra.time, "time", now), \
+                mock.patch.object(self.ra.time, "sleep", lambda s: None):
+            self.ra.cmd_codex_watch(argparse.Namespace(name="u4"))
+        self.assertEqual(seen, ["working", "working"])
+        self.assertEqual(self.ra.load_status(d)["state"], "exited")
+
+class StatusNoCheckTest(DeliverBase):
+    """`status --no-check`, which the Rex picker asks another host's task ids with."""
+
+    def test_status_no_check_reads_the_runs_without_waiting_on_any_pane(self):
+        # Two gone workers cost a checking `status` 2 s each, past the Rex picker's 4 s limit.
+        for name in ("n1", "n2"):
+            d, _ = self.make_run(name)
+            self.ra.set_status(d, "working")
+            self.ra.write_json(os.path.join(d, "muster.json"), {"task": "t-" + name})
+        out = io.StringIO()
+        fail = lambda *a, **kw: self.fail("asked about a pane")
+        with mock.patch.object(self.ra, "rex", fail), \
+                mock.patch.object(self.ra, "muster", fail), \
+                mock.patch.object(self.ra.time, "sleep", fail), \
+                mock.patch.object(sys, "argv", ["rex-agent", "status", "--json", "--no-check"]), \
+                contextlib.redirect_stdout(out):
+            self.ra.main()
+        got = [(w["name"], w["state"], w["block"], w["task"]) for w in json.loads(out.getvalue())]
+        self.assertEqual(got, [("n1", "working", "block:b", "t-n1 in_progress"),
+                               ("n2", "working", "block:b", "t-n2 in_progress")])
 
 
 class AgyGitTest(Base):
