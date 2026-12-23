@@ -51,3 +51,13 @@ pub const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 
 /// Clock skew between a client host and `musterd` above which `clock_skew` warns (2 s).
 pub const CLOCK_SKEW_TOLERANCE: SignedDuration = SignedDuration::from_secs(2);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machines_heard_within_is_one_hour() {
+        assert_eq!(MACHINES_HEARD_WITHIN, SignedDuration::from_hours(1));
+    }
+}
