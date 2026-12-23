@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    AgentList, DoctorReport, HistoryView, InboxPage, MachineList, NoticeView, ProjectList,
-    ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
+    AgentList, DoctorReport, HistoryView, InboxPage, MAX_TASKS, MachineList, NoticeView,
+    ProjectList, ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
 };
+use muster_core::doctor::MACHINES_HEARD_WITHIN;
 use muster_core::{AgentId, ExitCode, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
@@ -164,7 +165,7 @@ pub const HISTORY_DEFAULT: jiff::SignedDuration = jiff::SignedDuration::from_hou
 pub const HISTORY_MOST: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 30);
 
 /// How far back the machines row reads: an hour of samples, one a minute.
-pub const MACHINES_SINCE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
+pub const MACHINES_SINCE: jiff::SignedDuration = MACHINES_HEARD_WITHIN;
 
 /// What the server holds for you, read as you (`<machine>:human`): `GET /v1/push` and
 /// `GET /v1/inbox`. The client that reads them is passive, so the server doesn't record
@@ -361,14 +362,6 @@ pub struct VitalSample {
     pub memory: Option<f64>,
 }
 
-/// How many answers of a list the UI reads at most: past this the board is cut, and
-/// the screens say so.
-const READY_LIMIT: &str = "500";
-
-/// How many tasks the UI asks `list` for at a time: the most a page holds, so the whole list
-/// takes the fewest requests.
-const LIST_PAGE: &str = "500";
-
 impl Snapshot {
     /// A snapshot that has no answer yet, as of `now`.
     pub fn empty(now: Timestamp) -> Self {
@@ -409,15 +402,19 @@ impl Snapshot {
     pub fn fetch(client: &Client, now: Timestamp, previous: &Self) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
-        let mut tasks: TaskList = client.read("/tasks", &[("limit", LIST_PAGE)])?;
+        // The most a page holds, so the whole list takes the fewest requests. `ready` is
+        // read as one page: past it the board is cut, and the screens say so.
+        let limit = MAX_TASKS.to_string();
+        let limit = limit.as_str();
+        let mut tasks: TaskList = client.read("/tasks", &[("limit", limit)])?;
         while let Some(after) = tasks.next.take() {
             let after = after.to_string();
             let page: TaskList =
-                client.read("/tasks", &[("limit", LIST_PAGE), ("after", after.as_str())])?;
+                client.read("/tasks", &[("limit", limit), ("after", after.as_str())])?;
             tasks.tasks.extend(page.tasks);
             tasks.next = page.next;
         }
-        let ready: TaskList = client.read("/ready", &[("limit", READY_LIMIT)])?;
+        let ready: TaskList = client.read("/ready", &[("limit", limit)])?;
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();
         let mut busy_notes = BTreeMap::new();
