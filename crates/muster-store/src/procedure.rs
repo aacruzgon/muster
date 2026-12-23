@@ -1,9 +1,24 @@
-//! Records and requests for the procedure transactions.
-use jiff::Timestamp;
-use muster_core::{AgentId, DecisionAddressee, ProcedureDef, ProjectKey};
-use serde_json::{Value as Json, json};
+//! Procedures as the store keeps them: the requests and records of their operations, their
+//! definitions, and what the reads of a task select of its run. The transactions that move a
+//! run are in `run.rs`.
 
-use crate::{NotImplemented, PendingTask, StoreError, StoreResult};
+use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+
+use jiff::Timestamp;
+use muster_core::{
+    AgentId, Credential, DecisionAddressee, Evidence, EvidenceValue, GateError, Lease,
+    ProcedureDef, ProjectKey, StepAction, StepKind, TaskId,
+};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use surrealdb::types::{Array, RecordId, SurrealValue, Value};
+
+use crate::read::{BadRecord, known_project};
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
+use crate::{
+    Missing, NotImplemented, PendingTask, Respond, StoreError, StoreResult, WriteContext, Written,
+};
 
 /// A definition as stored, including its allocated version and provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +44,123 @@ pub struct RunFilter {
     pub procedure: Option<String>,
     /// Step name.
     pub step: Option<String>,
+}
+
+/// A live run, as the board lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRun {
+    /// The task following the procedure.
+    pub task: TaskId,
+    /// Procedure name.
+    pub name: String,
+    /// Current step.
+    pub step: String,
+    /// The step's round.
+    pub round: u32,
+    /// When the round began.
+    pub since: Timestamp,
+}
+
+/// A run to start: of the latest version of a procedure of the task's project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcedureStart {
+    /// Procedure name.
+    pub name: String,
+    /// The evidence its definition's `start` asks for.
+    pub evidence: Evidence,
+}
+
+/// What a report of a step says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// The step passed.
+    Pass,
+    /// The step failed.
+    Fail,
+    /// The run has a new head.
+    Head,
+    /// The step starts again, in a new round.
+    Retry,
+}
+
+/// A report on a task's run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRequest {
+    /// The task following the run.
+    pub task: TaskId,
+    /// The step the caller names. A new head isn't about a step, so there it isn't read.
+    pub step: String,
+    /// What the report says.
+    pub outcome: StepOutcome,
+    /// The fields reported. A new head is the definition's `head` field, and nothing else.
+    pub evidence: Evidence,
+    /// A `work` step's report, with its pass.
+    pub report: Option<String>,
+    /// Why the step failed.
+    pub reason: Option<String>,
+    /// The claim token of the run's task or of a spawned one, `--force`, or nothing.
+    pub credential: Credential,
+    /// The caller's launcher, if it named one.
+    pub launcher: Option<String>,
+    /// The lease of a claim the report revives.
+    pub lease: Lease,
+}
+
+impl StepRequest {
+    /// The request as an action on a run of `definition`. A field the action has no use for is
+    /// refused rather than dropped, so nobody takes it for recorded.
+    pub(crate) fn action(&self, definition: &ProcedureDef) -> Result<StepAction<'_>, GateError> {
+        let step = definition.step.iter().find(|step| step.name == self.step);
+        let head_key = definition.head.as_deref();
+        if self.report.is_some()
+            && !(self.outcome == StepOutcome::Pass
+                && step.is_none_or(|step| step.kind == StepKind::Work))
+        {
+            return Err(GateError::ReportUnused);
+        }
+        if self.reason.is_some() && self.outcome != StepOutcome::Fail {
+            return Err(GateError::ReasonUnused);
+        }
+        let head = || match head_key.and_then(|key| self.evidence.get(key)) {
+            Some(EvidenceValue::Text(head)) => Ok(Some(head.as_str())),
+            Some(EvidenceValue::Int(_)) => Err(GateError::InvalidHead),
+            None => Ok(None),
+        };
+        let only =
+            |allowed: &dyn Fn(&str) -> bool| match self.evidence.keys().find(|name| !allowed(name))
+            {
+                Some(extra) => Err(GateError::Evidence(extra.clone())),
+                None => Ok(()),
+            };
+        Ok(match self.outcome {
+            // `decide_step` checks a pass's fields against its step.
+            StepOutcome::Pass => StepAction::Pass {
+                step: &self.step,
+                evidence: &self.evidence,
+                report: self.report.as_deref(),
+            },
+            StepOutcome::Fail => {
+                only(&|name| {
+                    Some(name) == head_key
+                        || step.is_some_and(|step| step.evidence.contains_key(name))
+                })?;
+                StepAction::Fail {
+                    step: &self.step,
+                    head: head()?,
+                    reason: self.reason.as_deref().unwrap_or_default(),
+                }
+            }
+            StepOutcome::Head => {
+                let key = head_key.ok_or(GateError::NoHead)?;
+                only(&|name| name == key)?;
+                StepAction::Head(head()?.ok_or_else(|| GateError::Evidence(key.to_owned()))?)
+            }
+            StepOutcome::Retry => {
+                only(&|_| false)?;
+                StepAction::Retry(&self.step)
+            }
+        })
+    }
 }
 
 /// An agent's question and its intended addressee.
@@ -61,6 +193,207 @@ pub(super) fn pending<T>(operation: &'static str) -> std::future::Ready<StoreRes
         operation,
     }))))
 }
+
+// ---------------------------------------------------------------------------------------------
+// Definitions
+// ---------------------------------------------------------------------------------------------
+
+const PROCEDURE: Param = Param::new("procedure_id");
+const PROJECT: Param = Param::new("project");
+const PROJECT_KEY: Param = Param::new("project_key");
+const NAME: Param = Param::new("name");
+const VERSION: Param = Param::new("version");
+const DEFINITION: Param = Param::new("definition");
+const DEFINED_BY: Param = Param::new("defined_by");
+const DEFINED_AT: Param = Param::new("defined_at");
+
+/// The keys of a project's definitions, and of one name's: a range of the record ids, so no
+/// definition is read for them. The order isn't relied on.
+const KEYS: &str = "SELECT VALUE record::id(id) FROM procedure:[$project_key]..[$project_key, ..]";
+const KEYS_OF_NAME: &str = "SELECT VALUE record::id(id) \
+    FROM procedure:[$project_key, $name]..[$project_key, $name, ..]";
+const ONE: &str = "SELECT version, definition, defined_by, defined_at FROM ONLY $procedure_id";
+const CREATE: &str = "CREATE $procedure_id SET project = $project, name = $name, \
+    version = $version, definition = $definition, defined_by = $defined_by, \
+    defined_at = $defined_at RETURN NONE";
+
+/// `procedure:[project, name, version]`.
+fn procedure_record(project: &ProjectKey, name: &str, version: u32) -> RecordId {
+    let key: Array = vec![
+        Value::String(project.as_str().to_owned()),
+        Value::String(name.to_owned()),
+        i64::from(version).into_value(),
+    ]
+    .into();
+    RecordId::new("procedure", key)
+}
+
+/// The latest version of each name among the definitions `stmt` lists.
+async fn latest(tx: &Tx, stmt: Stmt) -> Result<BTreeMap<String, u32>, Fail> {
+    let mut res = tx.run(stmt).await?;
+    let keys: Vec<Json> = res.take(0)?;
+    let mut latest = BTreeMap::new();
+    for key in keys {
+        let (_, name, version): (String, String, u32) =
+            serde_json::from_value(key).map_err(BadRecord::Fields)?;
+        let newest = latest.entry(name).or_insert(version);
+        *newest = version.max(*newest);
+    }
+    Ok(latest)
+}
+
+async fn latest_of(tx: &Tx, project: &ProjectKey, name: &str) -> Result<Option<u32>, Fail> {
+    let keys = Stmt::new(KEYS_OF_NAME)
+        .bind(PROJECT_KEY, project.as_str().to_owned())
+        .bind(NAME, name.to_owned());
+    Ok(latest(tx, keys).await?.remove(name))
+}
+
+/// One version of a definition; [`Missing::Procedure`] if it doesn't exist.
+async fn version(
+    tx: &Tx,
+    project: &ProjectKey,
+    name: &str,
+    version: u32,
+) -> Result<ProcedureVersion, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        version: u32,
+        definition: ProcedureDef,
+        defined_by: AgentId,
+        defined_at: Timestamp,
+    }
+    let record = procedure_record(project, name, version);
+    let mut res = tx.run(Stmt::new(ONE).bind(PROCEDURE, record)).await?;
+    let row: Option<Json> = res.take(0)?;
+    let row = row.ok_or_else(|| missing(project, name, NonZeroU32::new(version)))?;
+    let row: Row = serde_json::from_value(row).map_err(BadRecord::Fields)?;
+    Ok(ProcedureVersion {
+        project: project.clone(),
+        version: row.version,
+        definition: row.definition,
+        defined_by: row.defined_by,
+        defined_at: row.defined_at,
+    })
+}
+
+/// The version of `name` asked for, or its latest.
+pub(crate) async fn definition(
+    tx: &Tx,
+    project: &ProjectKey,
+    name: &str,
+    asked: Option<NonZeroU32>,
+) -> Result<ProcedureVersion, Fail> {
+    let number = match asked {
+        Some(asked) => asked.get(),
+        None => latest_of(tx, project, name)
+            .await?
+            .ok_or_else(|| missing(project, name, None))?,
+    };
+    version(tx, project, name, number).await
+}
+
+fn missing(project: &ProjectKey, name: &str, version: Option<NonZeroU32>) -> Fail {
+    Fail::Store(StoreError::NotFound(Missing::Procedure {
+        project: project.clone(),
+        name: name.to_owned(),
+        version,
+    }))
+}
+
+/// [`crate::Store::define_procedure`].
+pub(crate) async fn define_procedure(
+    store: &SurrealStore,
+    ctx: &WriteContext,
+    project: &ProjectKey,
+    definition: &ProcedureDef,
+    respond: Respond<'_, ProcedureVersion>,
+) -> StoreResult<Written<ProcedureVersion>> {
+    definition.validate().map_err(GateError::from)?;
+    let contents = &serde_json::to_value(definition)
+        .map_err(|e| StoreError::Unavailable(Box::new(BadRecord::Fields(e))))?;
+    store
+        .write_once(ctx, respond, |tx| async move {
+            let result = async {
+                known_project(&tx, project).await?;
+                let version = latest_of(&tx, project, &definition.name)
+                    .await?
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or(BadRecord::Key("procedure"))?;
+                tx.run(
+                    Stmt::new(CREATE)
+                        .bind(
+                            PROCEDURE,
+                            procedure_record(project, &definition.name, version),
+                        )
+                        .bind(PROJECT, RecordId::new("project", project.as_str()))
+                        .bind(NAME, definition.name.clone())
+                        .bind(VERSION, i64::from(version))
+                        .bind(DEFINITION, contents.clone())
+                        .bind(DEFINED_BY, ctx.agent.to_string())
+                        .bind(DEFINED_AT, to_datetime(ctx.now)?),
+                )
+                .await?;
+                Ok(ProcedureVersion {
+                    project: project.clone(),
+                    version,
+                    definition: definition.clone(),
+                    defined_by: ctx.agent.clone(),
+                    defined_at: ctx.now,
+                })
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::list_procedures`]. Each definition is a reply of its own: one can be as large
+/// as a request, and a project may have many.
+pub(crate) async fn list_procedures(
+    store: &SurrealStore,
+    project: &ProjectKey,
+) -> StoreResult<Vec<ProcedureVersion>> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                known_project(&tx, project).await?;
+                let keys = Stmt::new(KEYS).bind(PROJECT_KEY, project.as_str().to_owned());
+                let mut procedures = Vec::new();
+                for (name, number) in latest(&tx, keys).await? {
+                    procedures.push(version(&tx, project, &name, number).await?);
+                }
+                Ok(procedures)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::get_procedure`].
+pub(crate) async fn get_procedure(
+    store: &SurrealStore,
+    project: &ProjectKey,
+    name: &str,
+    asked: Option<NonZeroU32>,
+) -> StoreResult<ProcedureVersion> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                known_project(&tx, project).await?;
+                definition(&tx, project, name, asked).await
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the reads of a task select of its run
+// ---------------------------------------------------------------------------------------------
 
 /// The facts about a task's run and the round it serves, beside the task's row and in the same
 /// statement's snapshot: the pinned steps of its own live run (`run_steps`), and the run it

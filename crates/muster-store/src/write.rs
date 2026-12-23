@@ -26,11 +26,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use muster_core::{
-    EventVerb, Link, LinkKind, Outcome, Revision, Status, Task, TaskId, TaskNumber, decide_edit,
+    EventVerb, Link, LinkKind, Outcome, Revision, Serves, Status, Task, TaskId, TaskNumber,
+    decide_edit,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
 
+use crate::commit::Place;
 use crate::read::stored_task;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -59,6 +61,7 @@ const VERB: Param = Param::new("verb");
 const BEFORE_FIELDS: Param = Param::new("before_fields");
 const AFTER_FIELDS: Param = Param::new("after_fields");
 const AT: Param = Param::new("at");
+const SERVES: Param = Param::new("serves");
 
 /// The create's one query: the project's counter is read, issued and incremented, and the task
 /// created under the number issued, the value **before** the increment. Sent as one request,
@@ -70,7 +73,7 @@ const NUMBER_AND_CREATE: &str = "\
     LET $n = (UPDATE ONLY $project SET next_number += 1 RETURN BEFORE).next_number; \
     CREATE ONLY type::record('task', [$key, <int> $n]) SET project = $project, \
         title = $title, body = $body, kind = $kind, priority = $priority, labels = $labels, \
-        acceptance = $acceptance, files = $files RETURN NONE; \
+        acceptance = $acceptance, files = $files, serves = $serves RETURN NONE; \
     RETURN $n;";
 
 /// [`crate::Store::create_task`]: numbers the task from its project, creates it, records a
@@ -156,6 +159,17 @@ pub(crate) async fn unlink(
 // ---------------------------------------------------------------------------------------------
 
 async fn create(tx: &Tx, ctx: &WriteContext, new: &NewTask) -> Result<Task, Fail> {
+    let (id, _) = create_with_links(tx, ctx, new).await?;
+    load(tx, &id).await?.ok_or_else(|| not_found(&id))
+}
+
+/// Creates the task, its `created` event and its links, and returns its id with the commit so
+/// far, for what else the same commit writes about it.
+pub(crate) async fn create_with_links<'c>(
+    tx: &Tx,
+    ctx: &'c WriteContext,
+    new: &NewTask,
+) -> Result<(TaskId, Commit<'c>), Fail> {
     let project = project_record(&new.project);
     let mut res = tx
         .run(Stmt::new("SELECT VALUE id FROM ONLY $project").bind(PROJECT, project.clone()))
@@ -164,45 +178,12 @@ async fn create(tx: &Tx, ctx: &WriteContext, new: &NewTask) -> Result<Task, Fail
     if found.is_none() {
         return Err(StoreError::NotFound(Missing::Project(new.project.clone())).into());
     }
-
-    let mut res = tx
-        .run(
-            Stmt::new(NUMBER_AND_CREATE)
-                .bind(PROJECT, project)
-                .bind(KEY, new.project.as_str().to_owned())
-                .bind(TITLE, new.title.as_str().to_owned())
-                .bind(BODY, new.body.clone())
-                .bind(KIND, wire(&new.kind)?)
-                .bind(PRIORITY, new.priority.get())
-                .bind(LABELS, new.labels.iter().cloned().collect::<Vec<_>>())
-                .bind(ACCEPTANCE, new.acceptance.clone())
-                .bind(FILES, new.files.clone()),
-        )
-        .await?;
-    let issued: Option<i64> = res.take(2)?;
-    let number = issued
-        .and_then(|n| u32::try_from(n).ok())
-        .and_then(core::num::NonZeroU32::new)
-        .map(TaskNumber::new)
-        .ok_or(Fail::Store(StoreError::Unavailable(Box::new(
-            WriteFailure::BadNumber(issued),
-        ))))?;
-    let id = TaskId {
-        project: new.project.clone(),
-        number,
-    };
+    let id = insert(tx, new, None).await?;
 
     let mut commit = Commit::new(ctx)?;
     commit.created(&id);
-    let snapshot = json!({
-        "status": Status::Open,
-        "title": new.title,
-        "kind": new.kind,
-        "priority": new.priority,
-        "labels": new.labels,
-    });
     commit
-        .event(tx, &id, EventVerb::Created, None, Some(snapshot))
+        .event(tx, &id, EventVerb::Created, None, Some(created_json(new)))
         .await?;
     for to in &new.blocks {
         let link = Link::new(LinkKind::Blocks, id.clone(), to.clone()).map_err(StoreError::from)?;
@@ -213,7 +194,60 @@ async fn create(tx: &Tx, ctx: &WriteContext, new: &NewTask) -> Result<Task, Fail
             Link::new(LinkKind::ParentOf, parent.clone(), id.clone()).map_err(StoreError::from)?;
         add_link(tx, &mut commit, &link).await?;
     }
-    load(tx, &id).await?.ok_or_else(|| not_found(&id))
+    Ok((id, commit))
+}
+
+/// Numbers the task from its project and creates it, serving `serves` if a run spawned it.
+pub(crate) async fn insert(
+    tx: &Tx,
+    new: &NewTask,
+    serves: Option<&Serves>,
+) -> Result<TaskId, Fail> {
+    let serves = serves.map_or(Value::None, |serves| {
+        let mut o = Object::new();
+        o.insert("task", task_record(&serves.task));
+        o.insert("step", serves.step.clone());
+        o.insert("round", i64::from(serves.round));
+        Value::Object(o)
+    });
+    let mut res = tx
+        .run(
+            Stmt::new(NUMBER_AND_CREATE)
+                .bind(PROJECT, project_record(&new.project))
+                .bind(KEY, new.project.as_str().to_owned())
+                .bind(TITLE, new.title.as_str().to_owned())
+                .bind(BODY, new.body.clone())
+                .bind(KIND, wire(&new.kind)?)
+                .bind(PRIORITY, new.priority.get())
+                .bind(LABELS, new.labels.iter().cloned().collect::<Vec<_>>())
+                .bind(ACCEPTANCE, new.acceptance.clone())
+                .bind(FILES, new.files.clone())
+                .bind(SERVES, serves),
+        )
+        .await?;
+    let issued: Option<i64> = res.take(2)?;
+    let number = issued
+        .and_then(|n| u32::try_from(n).ok())
+        .and_then(core::num::NonZeroU32::new)
+        .map(TaskNumber::new)
+        .ok_or(Fail::Store(StoreError::Unavailable(Box::new(
+            WriteFailure::BadNumber(issued),
+        ))))?;
+    Ok(TaskId {
+        project: new.project.clone(),
+        number,
+    })
+}
+
+/// A created task as its `created` event records it.
+pub(crate) fn created_json(new: &NewTask) -> Json {
+    json!({
+        "status": Status::Open,
+        "title": new.title,
+        "kind": new.kind,
+        "priority": new.priority,
+        "labels": new.labels,
+    })
 }
 
 async fn edit(
@@ -562,6 +596,15 @@ impl<'c> Commit<'c> {
     /// Records that this commit created `id`, at its first revision.
     fn created(&mut self, id: &TaskId) {
         self.revs.insert(id.clone(), Revision::FIRST.get());
+    }
+
+    /// Where the commit's next event about `id`, a task it has written, goes.
+    pub(crate) fn place(&self, id: &TaskId) -> Option<Place> {
+        Some(Place {
+            task: id.clone(),
+            rev: *self.revs.get(id)?,
+            seq: self.seqs.get(id).copied().unwrap_or(0),
+        })
     }
 
     /// Bumps `id`'s `rev`, once per commit, and returns it.

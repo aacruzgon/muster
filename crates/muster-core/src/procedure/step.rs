@@ -190,6 +190,12 @@ pub enum GateError {
     /// A work pass requires a report.
     #[error("a work pass needs a report")]
     ReportRequired,
+    /// A report was given with something else, which would drop it.
+    #[error("only a work pass takes a report")]
+    ReportUnused,
+    /// A reason was given with something that isn't a failure, which would drop it.
+    #[error("only a failure takes a reason")]
+    ReasonUnused,
     /// A failure, send-back or detach requires a reason.
     #[error("a reason is required")]
     ReasonRequired,
@@ -882,6 +888,10 @@ impl Evaluation<'_> {
                 change.revive = self.authorize(facts, self.path[index], false, None)?;
                 if head.is_some() && head != change.run.head.as_deref() {
                     return Err(GateError::StaleHead);
+                }
+                if self.path[index].kind == StepKind::Work {
+                    // A claim the failure revives may be from before the run started.
+                    change.run.add_author(self.actor.agent)?;
                 }
                 self.fail(change, index, reason)
             }

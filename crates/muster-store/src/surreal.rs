@@ -59,8 +59,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::feed::{ChangeRow, FeedPaging};
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
-    ReadyQuery, Renewed, Respond, SearchHit, ShowRequest, Store, StoreError, StoreResult,
+    CloseRequest, DatabaseStatus, DecisionAnswer, DecisionQuestion, EditGuard, ExpiredLease,
+    ExportPages, LiveRun, NewNote, NewTask, ProcedureStart, ProcedureVersion, ReadyQuery, Renewed,
+    Respond, RunFilter, SearchHit, ShowRequest, StepRequest, Store, StoreError, StoreResult,
     TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive,
     claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
 };
@@ -1897,6 +1898,100 @@ fn observe_write_attempt<T>(result: &Result<T, Fail>, retries: &Retries) {
 impl Store for SurrealStore {
     fn transaction_timeout(&self) -> Duration {
         Self::transaction_timeout(self)
+    }
+
+    async fn define_procedure(
+        &self,
+        ctx: &WriteContext,
+        project: &ProjectKey,
+        definition: &muster_core::ProcedureDef,
+        respond: Respond<'_, ProcedureVersion>,
+    ) -> StoreResult<Written<ProcedureVersion>> {
+        crate::procedure::define_procedure(self, ctx, project, definition, respond).await
+    }
+
+    async fn list_procedures(&self, project: &ProjectKey) -> StoreResult<Vec<ProcedureVersion>> {
+        crate::procedure::list_procedures(self, project).await
+    }
+
+    async fn get_procedure(
+        &self,
+        project: &ProjectKey,
+        name: &str,
+        version: Option<NonZeroU32>,
+    ) -> StoreResult<ProcedureVersion> {
+        crate::procedure::get_procedure(self, project, name, version).await
+    }
+
+    async fn create_task_with_run(
+        &self,
+        ctx: &WriteContext,
+        task: NewTask,
+        start: &ProcedureStart,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::create_task_with_run(self, ctx, task, start, respond).await
+    }
+
+    async fn start_procedure(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        start: &ProcedureStart,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::start_procedure(self, ctx, task, start, respond).await
+    }
+
+    async fn detach_procedure(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        reason: &str,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::detach_procedure(self, ctx, task, reason, respond).await
+    }
+
+    async fn report_step(
+        &self,
+        ctx: &WriteContext,
+        request: StepRequest,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        crate::run::report_step(self, ctx, request, respond).await
+    }
+
+    async fn check_gate(
+        &self,
+        task: &TaskId,
+        step: &str,
+    ) -> StoreResult<Result<(), muster_core::GateError>> {
+        crate::run::check_step_gate(self, task, step).await
+    }
+
+    async fn raise_decision(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        question: &DecisionQuestion,
+        respond: Respond<'_, muster_core::Decision>,
+    ) -> StoreResult<Written<muster_core::Decision>> {
+        crate::run::raise_decision(self, ctx, task, question, respond).await
+    }
+
+    async fn answer_decision(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        answer: &DecisionAnswer,
+        respond: Respond<'_, muster_core::Decision>,
+    ) -> StoreResult<Written<muster_core::Decision>> {
+        crate::run::answer_decision(self, ctx, task, answer, respond).await
+    }
+
+    async fn list_runs(&self, filter: &RunFilter) -> StoreResult<Vec<LiveRun>> {
+        crate::run::list_runs(self, filter).await
     }
 
     async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {
