@@ -61,7 +61,16 @@ A replace of the same 4 MiB on the memory engine, the caps taken in turn so that
 | **65,536** | 0.35 / 0.44 | 0.46 / 0.53 | 0.49 / 0.57 | 0.36 / 0.53 |
 | 131,072 | 0.51 / 0.55 | 0.68 / 1.30 | 0.69 / 0.79 | 0.40 / 2.42 |
 
-So the cap adds about 0.2 s at most to storing the text. At twice it, on `surrealkv:` at the same load, a replace of 4-byte letters took 1.7 s at the median and 3.0 s at most, past the deadline, and at four times 2.4 and 3.0 s. The `surrealkv:` runs had stalls of up to 7.5 s at every cap from 32,768, which the back-to-back 4 MiB writes themselves caused: they are the disk's, not the analyzer's, and the runs in memory had none.
+So the cap adds about 0.2 s at most to storing the text. The same runs on `surrealkv:` had stalls of up to 7.5 s at every cap from 32,768, the chosen one included, which the back-to-back 4 MiB writes themselves caused: they are the disk's, not the analyzer's, and say nothing about which cap is safe.
+
+The [audit of #764](https://github.com/aacruzgon/muster/pull/764#issuecomment-7997323417) measured the same replace again on the PC, at load 15 to 27, median and max, seconds:
+
+| Characters indexed | Memory: words all different | Memory: base64 | Memory: 4-byte letters | `surrealkv:` words all different | `surrealkv:` 4-byte letters |
+| --- | --- | --- | --- | --- | --- |
+| **65,536** | 0.22 / 0.33 | 0.19 / 0.22 | 0.24 / 0.29 | 0.14 / 0.16 | 0.18 / 0.22 |
+| 131,072 | 0.29 / 0.40 | 0.26 / 0.64 | 0.34 / 0.53 | 0.20 / 0.22 | 0.28 / 0.38 |
+
+At 131,072 no run of the audit's on `surrealkv:` passed 0.57 s, the highest in a run not in the table. So **65,536 is a round number with a wide margin under the 2 s, not the most that fits**: the user chose it over a larger one (2026-12-23).
 
 ### A search
 

@@ -196,8 +196,10 @@ impl fmt::Display for SearchText {
 /// Every write indexes its text inside the store's 2 s deadline, and a replaced body is read
 /// twice, to take the old terms out and put the new ones in: a 4 MiB body of base64 or of
 /// words all different took 10 to 24 s on the loaded PC. At this cap it adds about 0.2 s to
-/// the write, and at twice this the worst text passed the deadline (docs/search-index.md,
-/// "The cap on text"). A title is far shorter and is indexed whole.
+/// the write. It is a round number with a wide margin under the deadline, chosen by the user,
+/// not the most that fits: the audit of #764 replaced bodies indexed to twice this in at most
+/// 0.57 s on `surrealkv:` (docs/search-index.md, "The cap on text"). A title is far shorter
+/// and is indexed whole.
 ///
 /// The number is in migration `0013_search_index_cap` too; a test keeps the two equal.
 pub const INDEXED_CHARS: usize = 1 << 16;
