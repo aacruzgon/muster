@@ -50,8 +50,10 @@ pub(crate) const FIRST_ID: u32 = 0x4d55_0001;
 pub(crate) type Slot = (u16, u16, u16, u16);
 
 /// The most temporary files remembered: past it the older half is removed, in case the
-/// terminal didn't take them.
-const MOST_FILES: usize = 256;
+/// terminal didn't take them. More than a pane can hold escapes for unread (some hundred
+/// bytes each, in buffers of some 64 KiB) with a whole frame's images besides, so one
+/// still to be read is kept.
+const MOST_FILES: usize = 1024;
 
 /// The temporary files handed to the terminal and perhaps not yet taken by it. Shared
 /// with the forced exit, which runs no destructor.
@@ -315,11 +317,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let count = || std::fs::read_dir(dir.path()).unwrap().count();
         let files = Files::default();
-        for n in 0..1000 {
+        for n in 0..3000 {
             files.create(dir.path().join(n.to_string()), b"x").unwrap();
         }
         assert!(count() <= super::MOST_FILES, "{}", count());
-        assert!(dir.path().join("999").exists());
+        assert!(dir.path().join("2999").exists());
         files.remove_all();
         assert_eq!(count(), 0);
         assert!(files.create(dir.path().join("late"), b"x").is_err());
