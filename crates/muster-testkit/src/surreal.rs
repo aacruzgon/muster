@@ -359,7 +359,7 @@ impl ScratchServer {
             .tempdir()?;
         let root = Login {
             username: "root".to_owned(),
-            password: random_password(),
+            password: random_password()?,
         };
         let mut server = Self {
             child: None,
@@ -641,15 +641,15 @@ impl ScratchServer {
         let users = MusterUsers {
             musterd: Login {
                 username: "musterd".to_owned(),
-                password: random_password(),
+                password: random_password()?,
             },
             muster_admin: Login {
                 username: "muster_admin".to_owned(),
-                password: random_password(),
+                password: random_password()?,
             },
             muster_backup: Login {
                 username: "muster_backup".to_owned(),
-                password: random_password(),
+                password: random_password()?,
             },
         };
         let query = format!(
@@ -706,8 +706,9 @@ fn server_port() -> Result<u16, io::Error> {
         let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         return Ok(listener.local_addr()?.port());
     }
+    let mut random = os_seeded()?;
     for _ in 0..64 {
-        let port = fastrand::u16(ports.clone());
+        let port = random.u16(ports.clone());
         if StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
             return Ok(port);
         }
@@ -727,8 +728,17 @@ fn first_ephemeral_port() -> u16 {
         .unwrap_or(u16::MAX)
 }
 
-fn random_password() -> String {
-    (0..32).map(|_| fastrand::alphanumeric()).collect()
+/// A generator seeded by the operating system, for what must differ between two servers
+/// started at once. `fastrand`'s own seed is a hash of the clock and the thread's number, so
+/// tests in two processes can share it, and with it a port and a root password: then
+/// [`ScratchServer::wait_ready`] takes the other test's server for its own (GitHub #749).
+fn os_seeded() -> Result<fastrand::Rng, io::Error> {
+    Ok(fastrand::Rng::with_seed(getrandom::u64()?))
+}
+
+fn random_password() -> Result<String, io::Error> {
+    let mut random = os_seeded()?;
+    Ok((0..32).map(|_| random.alphanumeric()).collect())
 }
 
 fn log_tail(log: &Path) -> String {
