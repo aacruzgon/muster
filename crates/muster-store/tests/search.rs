@@ -1085,7 +1085,8 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
             assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
             assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
         }
-        // 0010 redefines the function only, and the indexes read as they did.
+        // Of the migrations after it, only 0013 rebuilds indexes (the body's and the
+        // notes'), and these rows read as they did.
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, [10, 11, 12, 13].map(SchemaVersion));
         assert_eq!(scores_by_task(&server).await, after_0009);

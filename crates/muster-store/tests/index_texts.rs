@@ -296,3 +296,19 @@ fn a_project_s_pages_hold_each_task_once_in_order_within_their_budget() {
         assert_eq!(past, []);
     });
 }
+
+#[test]
+fn a_page_counts_a_long_body_as_its_indexed_characters() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let p = project(&store, "a").await;
+        let _ = task(&store, &p, "long", &"word ".repeat(2 * INDEXED_CHARS / 5)).await;
+        let _ = task(&store, &p, "short", "radio").await;
+        // Room for the long task as it is indexed, not as it is stored: the next one fits.
+        let bytes = NonZeroU64::new(u64::try_from(INDEXED_CHARS).unwrap() + 1_000).unwrap();
+        let page = store.index_texts(&p, None, bytes).await.unwrap();
+        assert_eq!(page.len(), 2);
+    });
+}
