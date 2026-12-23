@@ -21,10 +21,14 @@ enum ImportFailure {
     Read(PathBuf, #[source] std::io::Error),
     #[error("the file is over {MAX_IMPORT_BYTES} bytes")]
     TooLarge,
-    #[error("the import may have committed. {0}")]
-    Uncertain(String, #[source] ClientError),
-    #[error("{0}. Nothing was imported, so sending the file again after a second is safe")]
-    BusyNothingApplied(String, #[source] ClientError),
+    #[error("the import may have committed ({why}). {check}")]
+    Uncertain { why: String, check: String },
+    // Speaks for this command alone: an earlier one may have imported the file.
+    #[error(
+        "{why}. This command imported nothing, so sending the file again after a second is \
+         safe. If an earlier import of this file may have committed, check first. {check}"
+    )]
+    Busy { why: String, check: String },
 }
 
 /// Imports a JSONL file and reports the counts and every omitted link.
@@ -70,29 +74,7 @@ pub(super) fn execute(
     let result = ctx.client.import(bytes);
     // A lost response may also have changed repository mappings.
     repo::forget(ctx, host);
-    let report = result.map_err(|failed| {
-        let ImportFailed { error, cut_off } = failed;
-        match error.exit_code() {
-            ExitCode::Unreachable => CliError::command(
-                ExitCode::Unreachable,
-                ImportFailure::Uncertain(check, error),
-            ),
-            // Busy applies nothing, but an earlier attempt of this call that was cut off
-            // may have committed before it, so the busy answer doesn't say it didn't.
-            ExitCode::Busy if cut_off => {
-                let text = format!("The server was busy: {}. {check}", said(&error));
-                CliError::command(ExitCode::Busy, ImportFailure::Uncertain(text, error))
-            }
-            ExitCode::Busy => {
-                let text = said(&error);
-                CliError::command(
-                    ExitCode::Busy,
-                    ImportFailure::BusyNothingApplied(text, error),
-                )
-            }
-            _ => error.into(),
-        }
-    })?;
+    let report = result.map_err(|failed| failure(failed, check))?;
     host.emit(ctx.output, &report, |out| {
         writeln!(
             out,
@@ -110,12 +92,49 @@ pub(super) fn execute(
     })
 }
 
-/// What the server said, as the problem's `detail`.
-fn said(error: &ClientError) -> String {
-    match error {
-        ClientError::Server(problem) => problem.detail().to_owned(),
-        other => other.to_string(),
+/// What to say of an import that failed, with `check`, how to tell whether it committed.
+fn failure(failed: ImportFailed, check: String) -> CliError {
+    let ImportFailed { error, cut_off } = failed;
+    let code = error.exit_code();
+    let ours = match code {
+        ExitCode::Unreachable => ImportFailure::Uncertain {
+            why: why(&error),
+            check,
+        },
+        // Each of these refuses one attempt and applies nothing, which says nothing of an
+        // earlier attempt of this call that was cut off.
+        ExitCode::Busy
+        | ExitCode::VersionMismatch
+        | ExitCode::Unauthorized
+        | ExitCode::Internal
+            if cut_off =>
+        {
+            ImportFailure::Uncertain {
+                why: why(&error),
+                check,
+            }
+        }
+        ExitCode::Busy => ImportFailure::Busy {
+            why: why(&error),
+            check,
+        },
+        _ => return error.into(),
+    };
+    CliError::command(code, ours)
+}
+
+/// The error in words: the server's `detail`, or the error and its causes.
+fn why(error: &ClientError) -> String {
+    if let ClientError::Server(problem) = error {
+        return problem.detail().trim_end_matches('.').to_owned();
     }
+    let mut why = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(e) = cause {
+        why = format!("{why}: {e}");
+        cause = e.source();
+    }
+    why
 }
 
 fn recovery(bytes: &[u8]) -> String {
@@ -253,11 +272,58 @@ mod tests {
         let run = rig.run(&["import", "tasks.jsonl"]);
         assert_eq!(run.code(), ExitCode::Busy);
         let detail = run.problem().detail().to_owned();
-        assert!(detail.contains("Nothing was imported"), "{detail}");
+        assert!(detail.contains("This command imported nothing"), "{detail}");
         assert!(detail.contains("safe"), "{detail}");
-        assert!(!detail.contains("may have committed"), "{detail}");
+        assert!(
+            !detail.contains("the import may have committed"),
+            "{detail}"
+        );
+        assert!(!detail.contains("the server refused"), "{detail}");
         // The clock guard's own words are still there.
         assert!(detail.contains("clock is behind"), "{detail}");
+    }
+
+    #[test]
+    fn a_busy_import_after_one_that_committed_speaks_only_for_itself() {
+        // An earlier command imported the file, then `musterd` restarted.
+        let rig = busy_rig(false);
+        rig.clock_behind_feed(false);
+        rig.run(&["import", "tasks.jsonl"]).out();
+        rig.clock_behind_feed(true);
+        let run = rig.run(&["import", "tasks.jsonl"]);
+        assert_eq!(run.code(), ExitCode::Busy);
+        let detail = run.problem().detail().to_owned();
+        assert!(!detail.contains("Nothing was imported"), "{detail}");
+        assert!(detail.contains("This command imported nothing"), "{detail}");
+        assert!(
+            detail.contains("If an earlier import of this file may have committed, check first"),
+            "{detail}"
+        );
+        assert!(detail.contains("muster show uwb-"), "{detail}");
+    }
+
+    #[test]
+    fn a_refusal_after_a_cut_off_attempt_says_it_may_have_committed() {
+        for (status, code) in [
+            (426, ExitCode::VersionMismatch),
+            (401, ExitCode::Unauthorized),
+            (500, ExitCode::Internal),
+        ] {
+            for cut_off in [false, true] {
+                let failed = ImportFailed {
+                    error: ClientError::Status(status),
+                    cut_off,
+                };
+                let problem = failure(failed, "Check.".to_owned()).problem();
+                assert_eq!(problem.code(), code);
+                assert_eq!(
+                    problem.detail().contains("the import may have committed"),
+                    cut_off,
+                    "{}",
+                    problem.detail()
+                );
+            }
+        }
     }
 
     #[test]
@@ -275,5 +341,6 @@ mod tests {
         assert!(detail.contains("the import may have committed"), "{detail}");
         assert!(detail.contains("muster show uwb-"), "{detail}");
         assert!(detail.contains("clock is behind"), "{detail}");
+        assert!(!detail.contains("the server refused"), "{detail}");
     }
 }
