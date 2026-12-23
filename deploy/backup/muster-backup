@@ -45,6 +45,8 @@ Exit status: 0 done, 5 database busy, 1 any other failure.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+import contextlib
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import gzip
@@ -60,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 import urllib.error
 import urllib.request
 
@@ -103,10 +106,105 @@ class Terminated(BaseException):
     """SIGTERM. A `BaseException`, so no handler of a failed step swallows it."""
 
 
+_sigterm_deferred = 0
+_sigterm_pending = False
+
+
+def _install_sigterm_handler() -> Any:
+    """Installs the SIGTERM handler and resets any deferred-signal state."""
+    global _sigterm_deferred, _sigterm_pending
+    _sigterm_deferred = 0
+    _sigterm_pending = False
+    return signal.signal(signal.SIGTERM, _raise_terminated)
+
+
 def _raise_terminated(_signum: int, _frame: object) -> None:
+    global _sigterm_pending
+    if _sigterm_deferred > 0:
+        _sigterm_pending = True
+        return
+    _sigterm_pending = False
     # A second SIGTERM mustn't interrupt writing the manifest; SIGKILL still ends the run.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise Terminated
+
+
+@contextlib.contextmanager
+def _defer_sigterm() -> Iterator[None]:
+    """Delays raising `Terminated` while starting or reaping a child process.
+
+    `subprocess.Popen` is not async-exception-safe: if a signal handler raises after
+    `posix_spawn`/`_fork_exec` creates the child and before `Popen.__init__` returns
+    (or before `subprocess.run` enters its `try:` block), `Popen.__init__`'s cleanup
+    closes the pipes without killing or waiting on the child, leaving it running.
+    Deferring the raise until `Popen` returns lets the caller kill and reap it before
+    `Terminated` unwinds.
+    """
+    global _sigterm_deferred, _sigterm_pending
+    _sigterm_deferred += 1
+    try:
+        yield
+    finally:
+        _sigterm_deferred -= 1
+        if _sigterm_deferred == 0 and _sigterm_pending:
+            _sigterm_pending = False
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise Terminated
+
+
+def _stop_procs(*procs: subprocess.Popen[Any] | None) -> None:
+    """Kills and reaps any running child processes and closes their pipe handles."""
+    with _defer_sigterm():
+        live = [proc for proc in procs if proc is not None]
+        for proc in live:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        for proc in live:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        for proc in live:
+            try:
+                proc.wait()
+            except OSError:
+                pass
+
+
+def _run_subprocess(
+    cmd: list[str],
+    *,
+    input: bytes | str | None = None,
+    capture_output: bool = False,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess[Any]:
+    """Runs `cmd` like `subprocess.run(..., check=False)`, without its SIGTERM startup race."""
+    if input is not None:
+        if kwargs.get("stdin") is not None:
+            raise ValueError("stdin and input arguments may not both be used.")
+        kwargs["stdin"] = subprocess.PIPE
+    if capture_output:
+        if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+
+    proc: subprocess.Popen[Any] | None = None
+    try:
+        with _defer_sigterm():
+            if _sigterm_pending:
+                raise Terminated
+            proc = subprocess.Popen(cmd, **kwargs)
+        stdout, stderr = proc.communicate(input)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+    except BaseException:
+        _stop_procs(proc)
+        raise
 
 
 @dataclass(frozen=True)
@@ -555,13 +653,12 @@ def run_surreal_export(cfg: Config, password: str, dest: Path) -> None:
         str(dest),
     ]
     try:
-        proc = subprocess.run(
+        proc = _run_subprocess(
             cmd,
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            check=False,
         )
     except OSError as err:
         raise BackupError(f"cannot run {cfg.surreal_bin}: {err}") from err
@@ -586,13 +683,12 @@ def run_restore_test(cfg: Config, export_path: Path, manifest_path: Path) -> tup
         str(manifest_path),
     ]
     try:
-        proc = subprocess.run(
+        proc = _run_subprocess(
             cmd,
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            check=False,
         )
     except OSError as err:
         raise BackupError(f"cannot run {cfg.musterd_bin}: {err}") from err
@@ -621,38 +717,48 @@ def compress_and_encrypt(
     zstd_cmd = [zstd_bin, "-q", "-c", str(src)]
     age_cmd = [age_bin, "-r", recipient, "-o", str(dest)]
 
+    zstd_proc: subprocess.Popen[bytes] | None = None
+    age_proc: subprocess.Popen[bytes] | None = None
     try:
-        zstd_proc = subprocess.Popen(
-            zstd_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as err:
-        raise BackupError(f"cannot run {zstd_bin}: {err}") from err
+        try:
+            with _defer_sigterm():
+                if _sigterm_pending:
+                    raise Terminated
+                zstd_proc = subprocess.Popen(
+                    zstd_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+        except OSError as err:
+            raise BackupError(f"cannot run {zstd_bin}: {err}") from err
 
-    try:
-        age_proc = subprocess.Popen(
-            age_cmd,
-            stdin=zstd_proc.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as err:
-        zstd_proc.kill()
-        zstd_proc.wait()
-        raise BackupError(f"cannot run {age_bin}: {err}") from err
+        try:
+            with _defer_sigterm():
+                if _sigterm_pending:
+                    raise Terminated
+                age_proc = subprocess.Popen(
+                    age_cmd,
+                    stdin=zstd_proc.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+        except OSError as err:
+            raise BackupError(f"cannot run {age_bin}: {err}") from err
 
-    assert zstd_proc.stdout is not None
-    zstd_proc.stdout.close()
+        assert zstd_proc.stdout is not None
+        zstd_proc.stdout.close()
 
-    age_out, age_err = age_proc.communicate()
-    if zstd_proc.stderr is not None:
-        zstd_err = zstd_proc.stderr.read()
-        zstd_proc.stderr.close()
-    else:
-        zstd_err = b""
-    zstd_rc = zstd_proc.wait()
+        age_out, age_err = age_proc.communicate()
+        if zstd_proc.stderr is not None:
+            zstd_err = zstd_proc.stderr.read()
+            zstd_proc.stderr.close()
+        else:
+            zstd_err = b""
+        zstd_rc = zstd_proc.wait()
+    except BaseException:
+        _stop_procs(zstd_proc, age_proc)
+        raise
 
     if zstd_rc != 0:
         msg = redact_tokens(zstd_err.decode("utf-8", errors="replace").strip())
@@ -706,17 +812,16 @@ def check_age_can_encrypt(age_bin: str, recipient: str) -> None:
     plugin's, and only says that it can't start `age-plugin-pq`.
     """
     try:
-        proc = subprocess.run(
+        proc = _run_subprocess(
             [age_bin, "-r", recipient, "-o", os.devnull],
             # A pipe: age refuses to write to the file it reads from.
             input=b"",
             capture_output=True,
-            check=False,
         )
         if proc.returncode == 0:
             return
-        version = subprocess.run(
-            [age_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, check=False
+        version = _run_subprocess(
+            [age_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True
         )
     except OSError as err:
         raise BackupError(f"cannot run {age_bin}: {err}") from err
@@ -803,12 +908,11 @@ def run_daily_jsonl_copy(cfg: Config, now: datetime, work_dir: Path) -> bool:
     fd = os.open(raw_jsonl, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess(
                 [cfg.muster_bin, "export"],
                 stdin=subprocess.DEVNULL,
                 stdout=fd,
                 stderr=subprocess.PIPE,
-                check=False,
             )
         except OSError as err:
             raise BackupError(f"cannot run {cfg.muster_bin}: {err}") from err
@@ -1121,7 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MUSTER_BACKUP_NOW") or None,
     )
     args = parser.parse_args(argv)
-    signal.signal(signal.SIGTERM, _raise_terminated)
+    _install_sigterm_handler()
     try:
         cfg = load_config()
         now = parse_utc_timestamp(args.now) if args.now else None

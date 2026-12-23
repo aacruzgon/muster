@@ -7,7 +7,11 @@
     reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
 )]
 
-use muster_api::CheckLevel;
+use muster_api::{CheckLevel, DoctorCheck};
+use muster_core::doctor::{
+    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL,
+    NOTIFIER_LAG_P95_WARN, READ_LATENCY_P95, WRITE_LATENCY_P95,
+};
 use ratatui_core::layout::Rect;
 
 use super::machines;
@@ -308,7 +312,7 @@ struct Latency {
     title: &'static str,
     value: Option<f64>,
     target: f64,
-    sub: &'static str,
+    sub: String,
     pick: fn(&VitalSample) -> Option<f64>,
 }
 
@@ -319,7 +323,7 @@ fn latency(m: &Model<'_>, c: &mut Canvas, a: Rect, l: &Latency) -> u16 {
         title,
         value,
         target,
-        sub,
+        ref sub,
         pick,
     } = *l;
     let (figure, ink) = value.map_or_else(
@@ -401,8 +405,11 @@ fn read_latency(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let l = Latency {
         title: "READ LATENCY P95",
         value: m.vitals.read_p95_ms,
-        target: 50.0,
-        sub: "ready and show · target N2 ≤ 50 ms · since start",
+        target: READ_LATENCY_P95.as_millis_f64(),
+        sub: format!(
+            "ready and show · target N2 ≤ {} ms · since start",
+            READ_LATENCY_P95.as_millis()
+        ),
         pick: |s| s.read_p95_ms,
     };
     latency(m, c, a, &l)
@@ -412,8 +419,11 @@ fn write_latency(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let l = Latency {
         title: "WRITE LATENCY P95",
         value: m.vitals.write_p95_ms,
-        target: 100.0,
-        sub: "claim and close · target N3 ≤ 100 ms · since start",
+        target: WRITE_LATENCY_P95.as_millis_f64(),
+        sub: format!(
+            "claim and close · target N3 ≤ {} ms · since start",
+            WRITE_LATENCY_P95.as_millis()
+        ),
         pick: |s| s.write_p95_ms,
     };
     latency(m, c, a, &l)
@@ -422,8 +432,9 @@ fn write_latency(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
 fn notifier_lag(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let v = m.vitals.notifier_lag_p95_s;
     let figure = v.map_or_else(|| "–".to_owned(), |s| format!("{s:.1} s"));
+    let warn = NOTIFIER_LAG_P95_WARN.as_secs_f64();
     let ink = match v {
-        Some(s) if s > 15.0 => Ink::Warn,
+        Some(s) if s > warn => Ink::Warn,
         Some(_) => Ink::Fg,
         None => Ink::Fg3,
     };
@@ -433,7 +444,11 @@ fn notifier_lag(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
         "NOTIFIER LAG P95",
         &figure,
         ink,
-        "commit → inbox · warn 15 s, fail 60 s",
+        &format!(
+            "commit → inbox · warn {} s, fail {} s",
+            NOTIFIER_LAG_P95_WARN.as_secs(),
+            NOTIFIER_LAG_P95_FAIL.as_secs()
+        ),
     );
     let b = body(a);
     let used = if let Some(s) = v {
@@ -441,9 +456,9 @@ fn notifier_lag(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
             Rect::new(b.x, b.y, b.width, 1),
             Graphic::Bullet {
                 value: s,
-                max: 60.0,
-                marker: Some(15.0),
-                tone: if s > 15.0 { Tone::Warn } else { Tone::Calm },
+                max: NOTIFIER_LAG_P95_FAIL.as_secs_f64(),
+                marker: Some(warn),
+                tone: if s > warn { Tone::Warn } else { Tone::Calm },
             },
         );
         1
@@ -467,7 +482,7 @@ fn notifier_lag(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     };
     // The doctor's `notifier_lag` judges the last hour, which `/metrics` can't say.
     let y = b.y + used;
-    if let Some(check) = m.checks.iter().find(|ch| ch.name == "notifier lag")
+    if let Some(check) = m.check(DoctorCheck::NotifierLag)
         && y < b.bottom()
     {
         let (mark, ink) = check_mark(check.level);
@@ -568,12 +583,13 @@ fn memory(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
         "MEMORY AGAINST N9",
         &figure,
         Ink::Fg,
-        "working set against each process's share · warn 80%",
+        &format!("working set against each process's share · warn {MEMORY_WARN_PERCENT}%"),
     );
     let b = body(a);
     if m.vitals.memory.is_empty() {
         return HEAD + not_yet_para(c, b.x, b.y, b.width, b.bottom(), "no memory in /metrics");
     }
+    let warn = f64::from(MEMORY_WARN_PERCENT) / 100.0;
     let mut y = b.y;
     for (process, used, limit) in &m.vitals.memory {
         if y + 1 >= b.bottom() {
@@ -581,13 +597,13 @@ fn memory(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
         }
         c.text_in(b.x, y, process, 10, Pen::new(Ink::Fg2));
         if let Some(l) = limit {
-            let over = used / l > 0.8;
+            let over = used / l > warn;
             c.mark(
                 Rect::new(b.x + 11, y, b.width.saturating_sub(11), 1),
                 Graphic::Bullet {
                     value: *used,
                     max: *l,
-                    marker: Some(l * 0.8),
+                    marker: Some(l * warn),
                     tone: if over { Tone::Warn } else { Tone::Calm },
                 },
             );
@@ -683,16 +699,20 @@ fn check_line(c: &mut Canvas, x: u16, y: u16, b: Rect, check: Option<&Check>) ->
 }
 
 fn backups(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
-    let named = |name: &str| m.checks.iter().find(|ch| ch.name == name);
-    let worst = ["hourly export", "restore test", "P7 copy", "drill"]
-        .iter()
-        .filter_map(|n| named(n))
-        .map(|ch| ch.level)
-        .max_by_key(|l| match l {
-            CheckLevel::Ok => 0,
-            CheckLevel::Warn => 1,
-            CheckLevel::Fail => 2,
-        });
+    let worst = [
+        DoctorCheck::HourlyExport,
+        DoctorCheck::RestoreTest,
+        DoctorCheck::P7Copy,
+        DoctorCheck::Drill,
+    ]
+    .into_iter()
+    .filter_map(|n| m.check(n))
+    .map(|ch| ch.level)
+    .max_by_key(|l| match l {
+        CheckLevel::Ok => 0,
+        CheckLevel::Warn => 1,
+        CheckLevel::Fail => 2,
+    });
     let (figure, ink) = match worst {
         Some(CheckLevel::Ok) => ("ok", Ink::Fg),
         Some(CheckLevel::Warn) => ("warn", Ink::Warn),
@@ -716,34 +736,43 @@ fn backups(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
             Rect::new(b.x + 14, y, b.width.saturating_sub(14), 1),
             Graphic::Bullet {
                 value: hours,
-                max: 6.0,
-                marker: Some(2.0),
-                tone: if hours > 2.0 { Tone::Warn } else { Tone::Calm },
+                max: BACKUP_FAIL_AGE.as_secs_f64() / 3600.0,
+                marker: Some(BACKUP_WARN_AGE.as_secs_f64() / 3600.0),
+                tone: if hours > BACKUP_WARN_AGE.as_secs_f64() / 3600.0 {
+                    Tone::Warn
+                } else {
+                    Tone::Calm
+                },
             },
         );
         c.text_in(
             b.x + 14,
             y + 1,
-            &format!("{} · warn 2 h, fail 6 h", short(m.now.duration_since(at))),
+            &format!(
+                "{} · warn {} h, fail {} h",
+                short(m.now.duration_since(at)),
+                BACKUP_WARN_AGE.as_hours(),
+                BACKUP_FAIL_AGE.as_hours()
+            ),
             b.width.saturating_sub(14),
             Pen::new(Ink::Fg3),
         );
         y += 2;
     }
-    for (name, label) in [
-        ("hourly export", "export"),
-        ("restore test", "restore test"),
-        ("P7 copy", "P7 copy"),
-        ("drill", "decrypt drill"),
+    for (check, label) in [
+        (DoctorCheck::HourlyExport, "export"),
+        (DoctorCheck::RestoreTest, "restore test"),
+        (DoctorCheck::P7Copy, "P7 copy"),
+        (DoctorCheck::Drill, "decrypt drill"),
     ] {
         if y >= b.bottom() {
             break;
         }
-        if name == "hourly export" && m.vitals.export_at.is_some() {
+        if check == DoctorCheck::HourlyExport && m.vitals.export_at.is_some() {
             continue;
         }
         let at = c.text(b.x, y, &format!("{label:<14}"), Pen::new(Ink::Fg2));
-        y += check_line(c, at, y, b, named(name));
+        y += check_line(c, at, y, b, m.check(check));
     }
     HEAD + (y - b.y)
 }
@@ -788,10 +817,9 @@ fn flow(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
 
 fn pushes_and_store(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let v = &m.vitals;
-    let named = |name: &str| m.checks.iter().find(|ch| ch.name == name);
-    let worst_store = ["conflict rate", "store deadline"]
-        .iter()
-        .filter_map(|n| named(n))
+    let worst_store = [DoctorCheck::ConflictRate, DoctorCheck::StoreDeadline]
+        .into_iter()
+        .filter_map(|n| m.check(n))
         .any(|ch| ch.level != CheckLevel::Ok);
     let (figure, ink) = if worst_store {
         ("look", Ink::Warn)
@@ -834,9 +862,9 @@ fn pushes_and_store(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
         );
     }
     y += 1;
-    for (label, name, count) in [
-        ("conflicts", "conflict rate", v.conflicts),
-        ("deadline", "store deadline", v.deadline),
+    for (label, check, count) in [
+        ("conflicts", DoctorCheck::ConflictRate, v.conflicts),
+        ("deadline", DoctorCheck::StoreDeadline, v.deadline),
     ] {
         if y >= b.bottom() {
             break;
@@ -848,7 +876,7 @@ fn pushes_and_store(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
             &count.map_or_else(|| "–".to_owned(), |n| format!("{n:.0} since start")),
             Pen::new(Ink::Fg),
         );
-        y += match named(name) {
+        y += match m.check(check) {
             Some(ch) => check_line(c, at + 2, y, b, Some(ch)),
             None => 1,
         };

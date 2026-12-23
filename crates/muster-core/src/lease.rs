@@ -430,6 +430,13 @@ pub enum HolderRefusal {
         /// The action.
         action: Action,
     },
+    /// The task's run is live, and only its last step closes the task as `done`, `--force`
+    /// or not (docs/procedures.md, "Ending, closing and detaching").
+    #[error("the run is at {step}: only its last step closes the task as done")]
+    LiveRun {
+        /// The run's current step.
+        step: String,
+    },
     /// The lifecycle doesn't allow the action.
     #[error(transparent)]
     Rule(#[from] RuleViolation),
@@ -442,6 +449,9 @@ pub enum HolderRefusal {
 /// task. A release of it marks it released instead, whether or not the task could be
 /// claimed now. Any other stale token is "lease lost" (exit 4), never a rule error.
 ///
+/// A task whose run is live isn't closed as `done`, with `--force` either: the run closes it
+/// when it passes its last step.
+///
 /// # Errors
 /// Why the action is refused.
 pub fn decide_holder_action(
@@ -452,6 +462,13 @@ pub fn decide_holder_action(
     now: Timestamp,
 ) -> Result<HolderDecision, HolderRefusal> {
     let decision = ordinary_holder_action(action, credential, task, readiness, now)?;
+    if action == HolderAction::Close(Outcome::Done)
+        && let Some(run) = task.procedure.as_deref().filter(|run| run.ended.is_none())
+    {
+        return Err(HolderRefusal::LiveRun {
+            step: run.step.clone(),
+        });
+    }
     if readiness == Readiness::NotReady(NotReady::VoidRound)
         && task.status() != Status::Closed
         && matches!(action, HolderAction::Release | HolderAction::Block)

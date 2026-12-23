@@ -95,7 +95,7 @@ async fn a_faithful_export_passes_without_a_configuration() {
 /// The `procedure` table's guard and the task table's round event let an import create their
 /// records: a database with a definition, a live run, the task it spawned and decisions is
 /// restored (docs/procedures.md, "Export, import and restore"). Written as the schema takes
-/// them, since the store's procedure transactions are muster-288's.
+/// them, for a run with no event of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_export_with_definitions_runs_and_decisions_passes() {
     let Some((server, rig)) = migrated().await else {

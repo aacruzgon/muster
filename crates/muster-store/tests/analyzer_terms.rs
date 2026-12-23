@@ -6,10 +6,9 @@
 //! a text as the store reads a search's words. If SurrealDB or the migrations change that, these
 //! tests fail, and the rules that `SearchText` and the store apply are to be decided again.
 //!
-//! `0010_search_long_text` redefines that function so that it reads text over 1 MiB, which
-//! 0009's refused (GitHub #429): the last tests check that it reads every text 0009's read as
-//! 0009's did, byte for byte, so the indexes 0009 built need no rebuild, and a longer text as
-//! 0009's would have read it without SurrealDB's 1 MiB limit on `string::replace`.
+//! `0014_search_index_cap` redefines that function so that it reads the first
+//! `muster_core::INDEXED_CHARS` characters of a text, which is all that search indexes
+//! (GitHub #659), and the search index's analyzer (`muster-search`) reads the same.
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -64,14 +63,17 @@ fn stopword_analyzer() -> String {
 }
 
 /// The `words` analyzer as the migrations leave it: 0009's, with the function
-/// `0010_search_long_text` redefines. `0011_background_change` and `0012_procedures` leave both alone.
+/// `0014_search_index_cap` redefines.
 fn current_analyzer() -> String {
     assert_eq!(
         MIGRATIONS.len(),
-        12,
+        14,
         "a later migration may change the analyzer"
     );
-    stopword_analyzer() + MIGRATIONS[9].text()
+    let new = MIGRATIONS[13].requests()[0];
+    let start = new.find("DEFINE FUNCTION").unwrap();
+    let end = start + new[start..].find("\n};\n").unwrap() + "\n};\n".len();
+    stopword_analyzer() + &new[start..end]
 }
 
 #[test]
@@ -121,14 +123,11 @@ fn the_words_analyzer_drops_punctuation_and_stopwords_as_the_store_does() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Text over 1 MiB (`0010_search_long_text`)
+// Texts
 // ---------------------------------------------------------------------------------------------
 
-/// SurrealDB 4.0.1's limit on what `string::replace` may make, which 0009's function hit.
+/// Where the test's long texts are cut from: 1 MiB, past the cap many times over.
 const LIMIT: usize = 1 << 20;
-
-/// The characters 0010's function cleans at a time.
-const PIECE: usize = 131_072;
 
 /// The audit's inputs for 0009 (PR #420), and a few more: punctuation, case, other scripts,
 /// stopwords alone and inside other words, and the characters that are numbers but no word
@@ -225,415 +224,27 @@ const TOKENS: [&str; 40] = [
     "#",
 ];
 
-/// What sits on the cuts between the pieces 0010's function cleans, and how many of its
-/// characters fall before the cut: a run of punctuation, a stopword and a longer word split by
-/// the cut, a stopword that ends or starts at it, characters of several bytes, a space.
-const ON_CUTS: [(&str, usize); 11] = [
-    ("!!!???", 3),
-    (" the ", 2),
-    (" theme ", 4),
-    (" a", 2),
-    ("in ", 0),
-    ("\u{4e2d}\u{6587}\u{4e2d}\u{6587}", 2),
-    (" ", 1),
-    ("\u{b2}the", 3),
-    ("...", 0),
-    ("x, ", 1),
-    (" relay__the", 9),
-];
-
-/// A text of about `bytes` bytes, at random from `seed`, with [`ON_CUTS`] on its cuts.
+/// A text of about `bytes` bytes, at random from `seed`.
 fn text(seed: u64, bytes: usize) -> String {
     let mut random = fastrand::Rng::with_seed(seed);
     let mut out = String::new();
-    let mut chars = 0;
-    let mut cut = PIECE;
-    let mut on_cut = 0;
     while out.len() < bytes {
-        if chars + 40 >= cut {
-            let (pattern, before) = ON_CUTS[on_cut % ON_CUTS.len()];
-            on_cut += 1;
-            while chars < cut - before {
-                out.push(' ');
-                chars += 1;
-            }
-            out.push_str(pattern);
-            chars += pattern.chars().count();
-            cut += PIECE;
-            continue;
-        }
-        let token = TOKENS[random.usize(..TOKENS.len())];
-        out.push_str(token);
-        chars += token.chars().count();
-        let sep = match random.u8(..10) {
+        out.push_str(TOKENS[random.usize(..TOKENS.len())]);
+        out.push_str(match random.u8(..10) {
             0 => "",
             1 => ", ",
             _ => " ",
-        };
-        out.push_str(sep);
-        chars += sep.chars().count();
+        });
     }
     out
 }
 
-/// A database with 0009's function as `fn::words_0009`, and the current analyzer.
+/// A database with the current analyzer.
 async fn functions() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
     let db = connect("mem://").await.unwrap();
     db.use_ns("muster").use_db("main").await.unwrap();
-    let analyzer = stopword_analyzer();
-    let start = analyzer.find("DEFINE FUNCTION").unwrap();
-    let end = start + analyzer[start..].find("\n};\n").unwrap() + "\n};\n".len();
-    let old = &analyzer[start..end];
-    assert!(old.contains("fn::search_words("), "{old}");
-    db.query(old.replace("fn::search_words(", "fn::words_0009("))
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
     db.query(current_analyzer()).await.unwrap().check().unwrap();
     db
-}
-
-/// `fn::<name>` of `text`, or SurrealDB's error.
-async fn call(
-    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    name: &str,
-    text: &str,
-) -> Result<String, String> {
-    let mut reply = db
-        .query(format!("RETURN fn::{name}($text)"))
-        .bind(("text", text.to_owned()))
-        .await
-        .map_err(|e| e.to_string())?;
-    reply
-        .take::<Option<String>>(0)
-        .map(Option::unwrap_or_default)
-        .map_err(|e| e.to_string())
-}
-
-/// Every text 0009's function read, 0010's reads the same, byte for byte: the inputs, random
-/// texts of every size up to 1 MiB, and texts over 1 MiB whose punctuation, made spaces, leaves
-/// at most 1 MiB, which 0009's read too. So the terms the indexes hold from 0009 are the ones
-/// 0010 would give them, and they need no rebuild.
-#[test]
-fn the_function_reads_every_text_0009s_read_as_it_did() {
-    run(|| async {
-        let db = functions().await;
-        let mut texts: Vec<String> = INPUTS.iter().map(|&t| t.to_owned()).collect();
-        for (seed, bytes) in (0..).zip([10, 100, 1_000, 10_000, 200_000, 600_000, 1_040_000]) {
-            texts.push(text(seed, bytes));
-        }
-        // Exactly 1 MiB, and over it with a run of punctuation across every cut.
-        let mut exact = text(7, LIMIT - 64);
-        while exact.len() < LIMIT {
-            exact.push('z');
-        }
-        texts.push(exact);
-        let mut dotted = String::new();
-        while dotted.len() < LIMIT + LIMIT / 2 {
-            dotted.push_str("relay the..........., in ");
-        }
-        texts.push(dotted);
-        for text in &texts {
-            let old = call(&db, "words_0009", text).await;
-            assert!(old.is_ok(), "{} bytes: {old:?}", text.len());
-            assert!(
-                call(&db, "search_words", text).await == old,
-                "{} bytes: {:?}",
-                text.len(),
-                text.get(..80)
-            );
-        }
-    });
-}
-
-/// Text that is only spaces and what [`fn::search_words`] leaves of words, its spaces
-/// made one: the analyzer's tokenizers read the same tokens from it either way.
-fn tokens_of(spaced: &str) -> String {
-    spaced
-        .split(' ')
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// What 0009's function would make of `text` without the 1 MiB limit: it reads the text in
-/// stretches of under 1 MiB cut at spaces, which it reads as it reads the whole but for where
-/// its spaces fall, since a stopword it drops is a whole word.
-async fn unlimited(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, text: &str) -> String {
-    let mut out = Vec::new();
-    let mut stretch = String::new();
-    for word in text.split(' ') {
-        if stretch.len() + word.len() + 1 > LIMIT / 2 {
-            out.push(call(db, "words_0009", &stretch).await.unwrap());
-            stretch.clear();
-        }
-        stretch.push(' ');
-        stretch.push_str(word);
-    }
-    out.push(call(db, "words_0009", &stretch).await.unwrap());
-    tokens_of(&out.join(" "))
-}
-
-/// A text over 1 MiB, which 0009's function refused, 0010's reads as 0009's would have without
-/// the limit, up to the request limit of 4 MiB: with runs of punctuation, stopwords, words and
-/// characters of several bytes across the cuts between its pieces, and one of 1.2 MiB whose
-/// punctuation leaves at most 1 MiB. And the analyzer gives such a text its terms, where 0009's
-/// failed.
-#[test]
-fn text_over_1_mib_reads_as_0009s_function_would_have_without_the_limit() {
-    run(|| async {
-        let db = functions().await;
-        let mut texts = vec![
-            text(11, LIMIT + LIMIT / 2),
-            text(12, 4 * LIMIT - 1024),
-            // A run of letters and digits longer than a piece, with no space in it.
-            format!(
-                "{} {} relay the end",
-                text(13, LIMIT),
-                "relay42".repeat(50_000)
-            ),
-        ];
-        let mut punctuated = String::new();
-        while punctuated.len() < LIMIT + LIMIT / 5 {
-            punctuated.push_str("in the relay?!?!?!?!?!?!?!?!, ");
-        }
-        texts.push(punctuated);
-        for text in &texts {
-            assert!(text.len() > LIMIT, "{}", text.len());
-            let new = call(&db, "search_words", text).await.unwrap();
-            if !text.starts_with("in the relay") {
-                let refused = call(&db, "words_0009", text).await.unwrap_err();
-                assert!(
-                    refused.contains("Output must not exceed 1048576 bytes"),
-                    "{refused}"
-                );
-            }
-            assert!(
-                tokens_of(&new) == unlimited(&db, text).await,
-                "{} bytes: {:?}",
-                text.len(),
-                text.get(..80)
-            );
-        }
-        // One over 1 MiB, which no stretch cut at spaces can hold.
-        let long = "relay42".repeat(160_000);
-        assert_eq!(
-            tokens_of(
-                &call(&db, "search_words", &format!("{long} the end"))
-                    .await
-                    .unwrap()
-            ),
-            format!("{long} end")
-        );
-
-        let mut reply = db
-            .query("RETURN search::analyze('words', $text)")
-            .bind(("text", texts[1].clone()))
-            .await
-            .unwrap();
-        let terms: Vec<String> = reply.take(0).unwrap();
-        assert!(terms.len() > 400_000, "{}", terms.len());
-        for term in [
-            "relay",
-            "outag",
-            "th\u{e9}me",
-            "caf\u{e9}",
-            "\u{4e2d}\u{6587}",
-        ] {
-            assert!(terms.iter().any(|t| t == term), "{term}");
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------------------------
-// The audit of PR #431: what lies across every cut, against 0009's regexes over the whole text
-// ---------------------------------------------------------------------------------------------
-
-/// 0009's function without the limit: its two regexes, read from the migration, run over the
-/// whole text by the `regex` crate, the engine SurrealDB 4.0.1 runs them with.
-fn unlimited_regexes(text: &str) -> String {
-    static REGEXES: std::sync::LazyLock<[regex::Regex; 2]> = std::sync::LazyLock::new(|| {
-        let old = MIGRATIONS[8].text();
-        let pattern = |from: &str| {
-            let at = old.find(from).unwrap() + 1;
-            let len = old[at..].find("/,").unwrap();
-            regex::Regex::new(&old[at..at + len]).unwrap()
-        };
-        [pattern("/[^"), pattern("/(?i)")]
-    });
-    let [punctuation, stopwords] = &*REGEXES;
-    let spaced = punctuation.replace_all(text, regex::NoExpand(" "));
-    stopwords
-        .replace_all(&spaced, regex::NoExpand(" "))
-        .into_owned()
-}
-
-/// What the audit lays across the cuts between pieces, a cut at one of its characters: punctuation of one, three and four bytes, graphemes of several characters (a ZWJ
-/// sequence, a flag, a letter and its combining mark, Hangul jamo), letters and digits of three
-/// and four bytes, and stopwords beside `²`, `½`, `ſ` and combining marks.
-const ACROSS: [&str; 24] = [
-    "!!!???",
-    "\u{2014}\u{2014}\u{2014}",
-    "\u{1f600}\u{1f600}",
-    "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
-    "\u{1f1fa}\u{1f1f8}",
-    "e\u{301}e\u{301}",
-    "\u{1100}\u{1161}\u{11a8}",
-    "\u{4e2d}\u{6587}\u{4e2d}",
-    "\u{1d400}\u{1d401}\u{1d402}",
-    "\u{1d7ce}\u{1d7cf}",
-    " the ",
-    " The\u{b2} ",
-    "\u{b2}the\u{b2}",
-    " \u{bd}a ",
-    " \u{17f}uch ",
-    " theme ",
-    " x_the_y ",
-    "isn't",
-    " AND, ",
-    "relay",
-    " ",
-    "  ",
-    " a\u{301} ",
-    "\u{a0}in\u{2028}",
-];
-
-/// A text of `bytes` bytes or a few more, at random from `seed`, with [`ACROSS`] on each cut
-/// between 0010's pieces, at one of its characters at random (`at` counts the cuts over every
-/// call).
-/// `sparse` texts are mostly runs of punctuation, with some longer than a piece, so that 0009's
-/// function reads them although they are over 1 MiB; the others are words with spaces.
-fn across_cuts(seed: u64, bytes: usize, sparse: bool, at: &mut usize) -> String {
-    const PUNCTUATION: [char; 6] = ['!', '.', '\u{2014}', '\u{1f600}', ' ', '\u{301}'];
-    const PAD: [char; 5] = [' ', 'x', '!', '\u{2014}', '\u{b2}'];
-    let mut random = fastrand::Rng::with_seed(seed);
-    let mut out = String::new();
-    let mut chars = 0;
-    let mut cut = PIECE;
-    while out.len() < bytes {
-        while cut <= chars {
-            cut += PIECE;
-        }
-        if chars + 64 >= cut {
-            let pattern = ACROSS[*at % ACROSS.len()];
-            let before = random.usize(..=pattern.chars().count());
-            *at += 1;
-            let pad = PAD[random.usize(..PAD.len())];
-            while chars < cut - before {
-                out.push(pad);
-                chars += 1;
-            }
-            out.push_str(pattern);
-            chars += pattern.chars().count();
-            continue;
-        }
-        let token = TOKENS[random.usize(..TOKENS.len())];
-        out.push_str(token);
-        chars += token.chars().count();
-        if sparse {
-            let (run, ch) = if random.u16(..400) == 0 {
-                (random.usize(PIECE..3 * PIECE), '.')
-            } else {
-                (
-                    random.usize(20..80),
-                    PUNCTUATION[random.usize(..PUNCTUATION.len())],
-                )
-            };
-            for _ in 0..run {
-                out.push(ch);
-            }
-            chars += run;
-        } else {
-            let sep = match random.u8(..10) {
-                0 => "",
-                1 => ", ",
-                _ => " ",
-            };
-            out.push_str(sep);
-            chars += sep.chars().count();
-        }
-    }
-    out
-}
-
-/// The audit's check of 0010's claim, byte for byte: a text 0009's function read, over 1 MiB or
-/// not, 0010's reads as 0009's did; a longer one as 0009's regexes read it over the whole text,
-/// with a stopword, a run of punctuation, a grapheme or a character of up to four bytes across
-/// every cut; up to 4 MiB, of characters of four bytes too; and at the edge of 1 MiB, where
-/// 0009's limit falls.
-#[test]
-fn every_cut_reads_as_0009s_regexes_read_the_whole_text() {
-    run(|| async {
-        let db = functions().await;
-        let at = &mut 0;
-        // Over 1 MiB, mostly punctuation: 0009's function read them.
-        for (seed, bytes) in [(21, LIMIT + 1), (22, 2 * LIMIT), (23, 4 * LIMIT - 1)] {
-            let text = across_cuts(seed, bytes, true, at);
-            assert!(text.len() > LIMIT);
-            let old = call(&db, "words_0009", &text).await.unwrap();
-            assert!(old == unlimited_regexes(&text), "seed {seed}");
-            assert!(
-                call(&db, "search_words", &text).await.unwrap() == old,
-                "seed {seed}"
-            );
-        }
-        // Words and spaces, which 0009's function refused over 1 MiB.
-        for (seed, bytes) in [
-            (31, 600_000),
-            (32, LIMIT + 1),
-            (33, 2 * LIMIT + 7),
-            (34, 3 * LIMIT),
-            (35, 4 * LIMIT - 1),
-            (36, 4 * LIMIT - 1),
-        ] {
-            let text = across_cuts(seed, bytes, false, at);
-            assert!(
-                call(&db, "search_words", &text).await.unwrap() == unlimited_regexes(&text),
-                "seed {seed}, {} bytes",
-                text.len()
-            );
-        }
-        assert!(*at > 3 * ACROSS.len(), "{at} cuts");
-        // 4 MiB of characters of four bytes: letters and spaces, letters alone (the stretches
-        // two pieces of 512 KiB, which is the limit itself), and symbols alone.
-        let mut letters = "\u{1d400}\u{1d401}\u{1d402} ".repeat(4 * LIMIT / 13);
-        letters.push_str("\u{1d400}\u{1d401}");
-        let solid = "\u{1d400}".repeat(LIMIT);
-        let emoji = "\u{1f600}".repeat(LIMIT);
-        for text in [&letters, &solid, &emoji] {
-            assert!(text.len() > 4 * LIMIT - 13, "{}", text.len());
-            assert!(
-                call(&db, "search_words", text).await.unwrap() == unlimited_regexes(text),
-                "{:?}",
-                text.get(..8)
-            );
-        }
-        // 4 MiB less a byte of one letter: thirty-two pieces with no space.
-        let a = "a".repeat(4 * LIMIT - 1);
-        assert!(
-            call(&db, "search_words", &a).await.unwrap() == a,
-            "no space"
-        );
-        // At the limit: punctuation leaving exactly 1 MiB, which 0009's read, and a byte more,
-        // which it refused.
-        let words = "relay the in a outage ".repeat(LIMIT / 22 + 1);
-        for spaced in [LIMIT, LIMIT + 1] {
-            let text = format!("{}{}", &words[..spaced - 1], "\u{2014}".repeat(100_000));
-            assert!(text.len() > LIMIT && !text[..spaced - 1].ends_with(' '));
-            let new = call(&db, "search_words", &text).await.unwrap();
-            assert!(new == unlimited_regexes(&text), "{spaced}");
-            let old = call(&db, "words_0009", &text).await;
-            if spaced == LIMIT {
-                assert!(old.unwrap() == new, "0009 at {spaced}");
-            } else {
-                assert!(
-                    old.unwrap_err()
-                        .contains("Output must not exceed 1048576 bytes")
-                );
-            }
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -661,7 +272,7 @@ const LETTERS_AND_DIGITS: [&str; 14] = [
 ];
 
 /// The index's analyzer makes the terms SurrealDB's `words` analyzer makes, in the same order,
-/// of the audit's inputs, of letters next to digits, and of random text up to 4 MiB: so the
+/// of the audit's inputs, of letters next to digits, and of random text up to 4 MiB, past the cap: so the
 /// index holds what SurrealDB's full-text indexes hold, and a search asks it for the same terms.
 #[test]
 fn the_index_s_analyzer_makes_surrealdb_s_terms() {
@@ -736,7 +347,8 @@ fn a_term_over_tantivy_s_limit_is_cut() {
                 .all(|t| t.len() <= muster_search::MAX_TERM_BYTES)
         );
         assert_eq!(muster_search::terms(&text), want);
-        let word = "z".repeat(muster_search::MAX_TERM_BYTES + 10);
+        // Over the term limit, under the cap on the text indexed.
+        let word = "z".repeat(muster_search::MAX_TERM_BYTES + 4);
         let mut reply = db
             .query("RETURN search::analyze('words', $text)")
             .bind(("text", word.clone()))
@@ -917,5 +529,37 @@ fn the_index_s_analyzer_makes_surrealdb_s_terms_of_adversarial_text() {
                 );
             }
         }
+    });
+}
+
+/// The cap counts characters, in SurrealDB and in the index alike: a word that ends at it is
+/// read, one that starts past it isn't, and one the cut splits is read as far as the cut, with
+/// characters of one, two, three and four bytes before the cut.
+#[test]
+fn text_past_the_cap_has_no_terms() {
+    run(|| async {
+        let db = functions().await;
+        for pad in [".", "\u{2014}", "\u{1f600}"] {
+            let filler = pad.repeat(muster_core::INDEXED_CHARS - 10);
+            let text = format!("{filler} zebra outage relay");
+            let mut reply = db
+                .query("RETURN search::analyze('words', $text)")
+                .bind(("text", text.clone()))
+                .await
+                .unwrap();
+            let want: Vec<String> = reply.take(0).unwrap();
+            // " zebra" takes six of the ten characters left, " out" the other four.
+            assert_eq!(want, ["zebra", "out"], "{pad:?}");
+            assert_eq!(muster_search::terms(&text), want, "{pad:?}");
+        }
+        let wide = "\u{e9}".repeat(muster_core::INDEXED_CHARS + 1);
+        let mut reply = db
+            .query("RETURN fn::search_words($text)")
+            .bind(("text", wide.clone()))
+            .await
+            .unwrap();
+        let read: Option<String> = reply.take(0).unwrap();
+        assert_eq!(read.as_deref(), Some(muster_core::indexed_part(&wide)));
+        assert_eq!(muster_search::search_words(&wide), read.unwrap());
     });
 }

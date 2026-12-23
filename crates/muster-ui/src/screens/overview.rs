@@ -18,7 +18,10 @@
     reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
 )]
 
-use muster_api::CheckLevel;
+use muster_api::{CheckLevel, DoctorCheck};
+use muster_core::doctor::{
+    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, MEMORY_WARN_PERCENT, READ_LATENCY_P95, WRITE_LATENCY_P95,
+};
 use ratatui_core::layout::Rect;
 
 use super::machines::{self, Form as MachineForm};
@@ -477,16 +480,15 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
         ),
     });
     out.push(push_check(m));
-    let watch = m.checks.iter().find(|ch| ch.name == "health watch");
+    let watch = m.check(DoctorCheck::HealthWatch);
     out.push((
         watch.map(|w| w.level),
         "health watch subscribed".to_owned(),
         if watch.is_some() {
-            "health_watch"
+            DoctorCheck::HealthWatch.to_string()
         } else {
-            "not available yet · health_watch"
-        }
-        .to_owned(),
+            format!("not available yet · {}", DoctorCheck::HealthWatch)
+        },
     ));
     out.push(responder_check(m));
     out
@@ -1493,7 +1495,7 @@ struct Vital {
     label: &'static str,
     value: Option<f64>,
     limit: f64,
-    limit_text: &'static str,
+    limit_text: String,
     values: Vec<f64>,
     unit: Unit,
 }
@@ -1539,28 +1541,30 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16, acro
     let series = |f: fn(&crate::snapshot::VitalSample) -> Option<f64>| -> Vec<f64> {
         m.samples.iter().filter_map(f).collect()
     };
+    let read = format!("≤ {}", READ_LATENCY_P95.as_millis());
+    let write = format!("≤ {}", WRITE_LATENCY_P95.as_millis());
     let rows = [
         Vital {
             label: "read p95",
             value: m.vitals.read_p95_ms,
-            limit: 50.0,
-            limit_text: "≤ 50",
+            limit: READ_LATENCY_P95.as_millis_f64(),
+            limit_text: read,
             values: series(|s| s.read_p95_ms),
             unit: Unit::Ms,
         },
         Vital {
             label: "write p95",
             value: m.vitals.write_p95_ms,
-            limit: 100.0,
-            limit_text: "≤ 100",
+            limit: WRITE_LATENCY_P95.as_millis_f64(),
+            limit_text: write,
             values: series(|s| s.write_p95_ms),
             unit: Unit::Ms,
         },
         Vital {
             label: "memory",
             value: m.samples.last().and_then(|s| s.memory),
-            limit: 0.8,
-            limit_text: "of N9",
+            limit: f64::from(MEMORY_WARN_PERCENT) / 100.0,
+            limit_text: "of N9".to_owned(),
             values: series(|s| s.memory),
             unit: Unit::Share,
         },
@@ -1613,7 +1617,7 @@ fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital, chart: u16) {
     let over = val > v.limit;
     let ink = if over { Ink::Warn } else { Ink::Fg };
     let at = c.text(x, y + 1, &v.unit.format(val), Pen::bold(ink));
-    c.text(at + 1, y + 1, v.limit_text, Pen::new(Ink::Fg3));
+    c.text(at + 1, y + 1, &v.limit_text, Pen::new(Ink::Fg3));
     let top = v.values.iter().copied().fold(v.limit * 1.25, f64::max);
     c.mark(
         Rect::new(x + VITAL_LABEL, y, w.saturating_sub(VITAL_LABEL), chart),
@@ -1629,7 +1633,7 @@ fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital, chart: u16) {
     );
 }
 
-/// The last export's age against its 2-hour warning, as a bullet graph.
+/// The last export's age against its warning age, as a bullet graph.
 fn export(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
     c.text(x, y, "last export", Pen::new(Ink::Fg2));
     let Some(at) = m.vitals.export_at else {
@@ -1638,16 +1642,18 @@ fn export(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
     };
     let age = m.now.duration_since(at);
     let hours = age.as_secs_f64() / 3600.0;
-    let over = hours > 2.0;
+    let warn = BACKUP_WARN_AGE.as_secs_f64() / 3600.0;
+    let over = hours > warn;
     let ink = if over { Ink::Warn } else { Ink::Fg };
     let at_x = c.text(x, y + 1, &short(age), Pen::bold(ink));
-    c.text(at_x + 1, y + 1, "≤ 2 h", Pen::new(Ink::Fg3));
+    let limit = format!("≤ {} h", BACKUP_WARN_AGE.as_hours());
+    c.text(at_x + 1, y + 1, &limit, Pen::new(Ink::Fg3));
     c.mark(
         Rect::new(x + VITAL_LABEL, y, w.saturating_sub(VITAL_LABEL), 2),
         Graphic::Bullet {
             value: hours,
-            max: 6.0,
-            marker: Some(2.0),
+            max: BACKUP_FAIL_AGE.as_secs_f64() / 3600.0,
+            marker: Some(warn),
             tone: if over { Tone::Warn } else { Tone::Calm },
         },
     );
@@ -1700,7 +1706,7 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(ink));
     y += 1;
     let at = key(c, y, "health");
-    match m.checks.iter().find(|ch| ch.name == "health watch") {
+    match m.check(DoctorCheck::HealthWatch) {
         Some(ch) => {
             let (mark, ink) = check_mark(ch.level);
             let ink = if ch.level == CheckLevel::Ok {

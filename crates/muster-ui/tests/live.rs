@@ -37,31 +37,45 @@ struct Server {
     url: String,
     down: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
+    /// The `GET /v1/status` answered: one a poll.
+    #[cfg(target_os = "linux")]
+    polls: Arc<AtomicUsize>,
 }
 
 impl Server {
     fn start() -> Self {
-        Self::with(false)
+        Self::with(false, 0)
+    }
+
+    /// The server with `metrics` bytes of metrics, which every snapshot holds: a poll
+    /// that is kept shows in the view's memory.
+    #[cfg(target_os = "linux")]
+    fn heavy(metrics: usize) -> Self {
+        Self::with(false, metrics)
     }
 
     /// The server with the fixture's tasks on its board, which the view draws marks for,
     /// sent as images where the pane takes them.
     fn busy() -> Self {
-        Self::with(true)
+        Self::with(true, 0)
     }
 
-    fn with(tasks: bool) -> Self {
+    fn with(tasks: bool, metrics: usize) -> Self {
         let fixture: Value = serde_json::from_str(include_str!("fixtures/needs-you.json")).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let down = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
         let (gone, seen) = (Arc::clone(&down), Arc::clone(&connections));
+        let asked = Arc::clone(&polls);
+        // Comment lines, which the view reads past: as heavy as they are, they say nothing.
+        let metrics = "# nothing to see\n".repeat(metrics / 17);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 seen.fetch_add(1, Ordering::SeqCst);
                 if !gone.load(Ordering::SeqCst) {
-                    let _ = answer(stream, &fixture, tasks);
+                    let _ = answer(stream, &fixture, tasks, &metrics, &asked);
                 }
             }
         });
@@ -69,13 +83,22 @@ impl Server {
             url,
             down,
             connections,
+            #[cfg(target_os = "linux")]
+            polls,
         }
     }
 }
 
 /// Answers one `GET`: an empty board (the fixture's, with `tasks`), the fixture's status
-/// and doctor, and "not found" for what the view can do without.
-fn answer(mut stream: TcpStream, fixture: &Value, tasks: bool) -> std::io::Result<()> {
+/// and doctor, `metrics` when there are any, and "not found" for what the view can do
+/// without.
+fn answer(
+    stream: TcpStream,
+    fixture: &Value,
+    tasks: bool,
+    metrics: &str,
+    polls: &AtomicUsize,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
     reader.read_line(&mut request)?;
@@ -85,6 +108,12 @@ fn answer(mut stream: TcpStream, fixture: &Value, tasks: bool) -> std::io::Resul
     }
     let target = request.split_whitespace().nth(1).unwrap_or_default();
     let path = target.split_once('?').map_or(target, |(path, _)| path);
+    if path == "/v1/status" {
+        polls.fetch_add(1, Ordering::SeqCst);
+    }
+    if path == "/metrics" && !metrics.is_empty() {
+        return reply(stream, "200 OK", "text/plain", metrics);
+    }
     let body = match path {
         "/v1/status" => Some(fixture["status"].clone()),
         "/v1/projects" => Some(json!({ "projects": [] })),
@@ -105,6 +134,11 @@ fn answer(mut stream: TcpStream, fixture: &Value, tasks: bool) -> std::io::Resul
         },
         |body| ("200 OK", "application/json", body.to_string()),
     );
+    reply(stream, status, content, &body)
+}
+
+/// Writes one answer and leaves the connection to close.
+fn reply(mut stream: TcpStream, status: &str, content: &str, body: &str) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {content}\r\n\
@@ -299,6 +333,33 @@ impl View {
         // Most of the frame's images are made: it is on its way to the pane.
         until("no whole frame was started", || self.images_left() >= 20);
         thread::sleep(Duration::from_millis(500));
+    }
+
+    /// The view's resident memory, in bytes.
+    #[cfg(target_os = "linux")]
+    fn resident(&self) -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
+            .expect("the view runs");
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+        let kib = line.and_then(|l| l.split_whitespace().next()?.parse::<usize>().ok());
+        kib.expect("its resident size") * 1024
+    }
+
+    /// The processor time the view has had, all its threads together.
+    #[cfg(target_os = "linux")]
+    fn processor_time(&self) -> Duration {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id()))
+            .expect("the view runs");
+        // After the name, which may hold spaces: user and system time are the 12th and
+        // 13th fields, in the kernel's hundredths of a second.
+        let (_, fields) = stat.rsplit_once(')').expect("a name");
+        let ticks: u64 = fields
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .map(|t| t.parse::<u64>().expect("a count"))
+            .sum();
+        Duration::from_millis(ticks * 10)
     }
 
     fn signal(&self, signal: Signal) {
@@ -627,4 +688,49 @@ fn a_view_held_in_a_write_is_ended_without_it() {
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
     assert!(view.line_discipline_restored(), "the pane is still raw");
     assert_eq!(view.images_left(), 0);
+}
+
+/// A pane that has stopped reading holds the view's loop in a write for as long as it
+/// does, while the polls go on. What they read must not pile up for the loop, and nothing
+/// may spin. When the pane reads again, what the server says by then is drawn.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_pane_keeps_neither_the_polls_it_missed_nor_a_processor_busy() {
+    const MIB: usize = 1024 * 1024;
+    let server = Server::heavy(2 * MIB);
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", Duration::from_secs(30));
+
+    view.taking.stalled.store(true, Ordering::SeqCst);
+    // A whole frame, far more than a pseudo-terminal holds unread.
+    view.resize((600, 300));
+    let polled = |more: usize| {
+        let at = server.polls.load(Ordering::SeqCst) + more;
+        until("the polls stopped", || {
+            server.polls.load(Ordering::SeqCst) >= at
+        });
+    };
+    // The loop is in its write by then, and the memory of a poll or two has settled.
+    polled(6);
+    let (memory, time, began) = (view.resident(), view.processor_time(), Instant::now());
+    polled(20);
+    let grown = view.resident().saturating_sub(memory);
+    let (busy, window) = (view.processor_time().saturating_sub(time), began.elapsed());
+    // Kept, those 20 polls would be 40 MiB of metrics alone.
+    assert!(grown < 16 * MIB, "{} MiB more over 20 polls", grown / MIB);
+    // A loop that spins takes a whole processor.
+    assert!(
+        busy < window / 3,
+        "{busy:?} of processor time in {window:?}"
+    );
+
+    server.down.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_secs(3));
+    view.resize(PANE);
+    view.taking.stalled.store(false, Ordering::SeqCst);
+    view.shows("can't vouch", Duration::from_secs(30));
+    view.key(b'q');
+    let status = view.ended(Duration::from_secs(10), "q after a stall");
+    assert!(status.success(), "{status:?}");
+    view.gave_the_pane_back();
 }

@@ -10,7 +10,8 @@
 //! over. SIGTERM, SIGHUP and SIGINT leave as a quit does.
 //!
 //! The server is read on threads of its own, so no key waits on it; while it doesn't
-//! answer, it is asked less often.
+//! answer, it is asked less often. However long the loop is held, in a write the pane
+//! doesn't take say, one polled snapshot waits for it, the newest (`Waiting`).
 
 mod cells;
 mod kitty;
@@ -24,6 +25,7 @@ use std::io::Write as _;
 use std::iter;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -246,7 +248,8 @@ struct View {
     follow: Follow,
     tz: TimeZone,
     snapshot: Snapshot,
-    fresh: Option<Receiver<Snapshot>>,
+    /// What the poll has read since the loop last took it; none for a snapshot file.
+    fresh: Option<Waiting>,
     read_now: Option<mpsc::Sender<()>>,
     size: PaneSize,
     /// When the first and the last undrawn resize came.
@@ -624,12 +627,10 @@ impl View {
 
     /// Takes what the poll has read since the last turn; true when it had read anything.
     fn take_polls(&mut self) -> bool {
-        let mut polled = false;
-        if let Some(rx) = &self.fresh {
-            while let Ok(next) = rx.try_recv() {
-                self.snapshot = self.snapshot.followed_by(next);
-                polled = true;
-            }
+        let next = self.fresh.as_ref().and_then(|waiting| take(waiting));
+        let polled = next.is_some();
+        if let Some(next) = next {
+            self.snapshot = self.snapshot.followed_by(next);
         }
         // Not of a server that just didn't answer: each read would be tried in vain.
         if polled && self.snapshot.failure.is_none() {
@@ -1528,14 +1529,38 @@ fn trace_file() -> Option<std::fs::File> {
         .ok()
 }
 
-/// Starts [`reads`] over `client` and `you` on its own thread: the snapshots it sends,
+/// What the polls have read that the loop hasn't taken: one snapshot, however many polls
+/// went by. A pane that takes no output holds the loop for as long as it does, so the
+/// polls must not queue for it.
+type Waiting = Arc<Mutex<Option<Snapshot>>>;
+
+/// Adds `next` to what waits. It follows what waited as it would have on screen
+/// ([`Snapshot::followed_by`]), so taking the one is as taking each in turn: what was
+/// read as you and the vitals sampled are kept. The rest of a poll is the server's state,
+/// what happened meanwhile included (the inbox after your read position, the events since
+/// your last look), so the newest says it all.
+fn leave(waiting: &Mutex<Option<Snapshot>>, next: Snapshot) {
+    let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    *waiting = Some(match waiting.take() {
+        Some(older) => older.followed_by(next),
+        None => next,
+    });
+}
+
+/// Takes what waits, if any poll has come since the last take.
+fn take(waiting: &Mutex<Option<Snapshot>>) -> Option<Snapshot> {
+    waiting
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+/// Starts [`reads`] over `client` and `you` on its own thread: where its snapshots wait,
 /// and the sender that asks it to read now.
-fn spawn_reads(
-    client: Client,
-    you: Client,
-    every: Duration,
-) -> (Receiver<Snapshot>, mpsc::Sender<()>) {
-    let (tx, rx) = mpsc::channel();
+fn spawn_reads(client: Client, you: Client, every: Duration) -> (Waiting, mpsc::Sender<()>) {
+    let waiting = Waiting::default();
+    // The view's alone to keep: once it is gone, the reader stops.
+    let theirs = Arc::downgrade(&waiting);
     let (ask_tx, ask_rx) = mpsc::channel();
     thread::spawn(move || {
         reads(
@@ -1543,11 +1568,11 @@ fn spawn_reads(
             |now| ForYou::fetch(&you, now),
             |snapshot, previous| History::answer(&client, snapshot, previous),
             every,
-            &tx,
+            |next| theirs.upgrade().map(|w| leave(&w, next)).is_some(),
             &ask_rx,
         );
     });
-    (rx, ask_tx)
+    (waiting, ask_tx)
 }
 
 /// What the focus reader is asked: a detail screen, and its tasks at their revisions.
@@ -1556,7 +1581,7 @@ type FocusAsk = (Focus, Vec<(TaskId, muster_core::Revision)>);
 /// Where the view's answers come from, once started.
 struct Readers {
     snapshot: Snapshot,
-    fresh: Option<Receiver<Snapshot>>,
+    fresh: Option<Waiting>,
     read_now: Option<mpsc::Sender<()>>,
     focus_ask: Option<mpsc::Sender<FocusAsk>>,
     focus_read: Option<Receiver<Dossiers>>,
@@ -1584,12 +1609,12 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             focus,
             graph,
         } => {
-            let (rx, ask_tx) = spawn_reads(*client, *you, every);
+            let (waiting, ask_tx) = spawn_reads(*client, *you, every);
             let (focus_tx, focus_rx) = spawn_focus(*focus);
             let (graph_tx, graph_rx) = spawn_graph(*graph);
             Readers {
                 snapshot: Snapshot::empty(now),
-                fresh: Some(rx),
+                fresh: Some(waiting),
                 read_now: Some(ask_tx),
                 focus_ask: Some(focus_tx),
                 focus_read: Some(focus_rx),
@@ -1664,22 +1689,23 @@ fn pause(every: Duration, failures: u32) -> Duration {
     every.saturating_mul(times).min(MOST_PAUSE.max(every))
 }
 
-/// The reader thread: a snapshot every `every`, or at once when asked (`r`), sent to the
-/// loop. GET requests only. A failed read sends the last answers marked stale, and the
-/// next waits longer while they go on failing ([`pause`]). Your push
-/// target and inbox are read as you (`you`) with every good read: `you` reads passively
-/// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
-/// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
-/// [`ForYou::fetch`]); `fetch` is given the last good snapshot, whose notes and links it
-/// keeps for a task that stays busy. Then `history` reads, as the viewer, the events of the tasks changed
-/// since your last look, keeping those of the last read answered whose revision hasn't
-/// moved ([`History::answer`]); a failed history read leaves that one as the cache.
+/// The reader thread: a snapshot every `every`, or at once when asked (`r`), given to
+/// `send` for the loop until that says no one takes them. GET requests only. A failed
+/// read sends the last answers marked stale, and the next waits longer while they go on
+/// failing ([`pause`]). Your push target and inbox are read as you (`you`) with every
+/// good read: `you` reads passively (`Muster-Agent-Passive`), so the server doesn't
+/// record you and your presence moves only when you act. `fetch` reads as the viewer and
+/// `fetch_you` as you ([`Snapshot::fetch`], [`ForYou::fetch`]); `fetch` is given the last
+/// good snapshot, whose notes and links it keeps for a task that stays busy. Then
+/// `history` reads, as the viewer, the events of the tasks changed since your last look,
+/// keeping those of the last read answered whose revision hasn't moved
+/// ([`History::answer`]); a failed history read leaves that one as the cache.
 fn reads(
     mut fetch: impl FnMut(Timestamp, &Snapshot) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
     mut history: impl FnMut(&Snapshot, Option<&History>) -> Answer<History>,
     every: Duration,
-    tx: &mpsc::Sender<Snapshot>,
+    mut send: impl FnMut(Snapshot) -> bool,
     ask: &Receiver<()>,
 ) {
     let mut last = Snapshot::empty(Timestamp::now());
@@ -1712,7 +1738,7 @@ fn reads(
         } else {
             0
         };
-        if tx.send(next).is_err() {
+        if !send(next) {
             return;
         }
         match ask.recv_timeout(pause(every, failures)) {
@@ -2703,7 +2729,7 @@ mod tests {
                     },
                     // Long enough that only an ask reads again within the test.
                     Duration::from_secs(600),
-                    &tx,
+                    |next| tx.send(next).is_ok(),
                     &ask_rx,
                 );
             })
@@ -2776,7 +2802,7 @@ mod tests {
                 },
                 |_, _| crate::snapshot::Answer::TooOld,
                 every,
-                &tx,
+                |next| tx.send(next).is_ok(),
                 &ask_rx,
             );
         });
@@ -2813,9 +2839,9 @@ mod tests {
     #[test]
     fn details_are_read_again_only_after_a_good_poll() {
         let mut view = still(None, None);
-        let (poll_tx, poll_rx) = std::sync::mpsc::channel();
+        let polls = super::Waiting::default();
         let (ask_tx, ask_rx) = std::sync::mpsc::channel();
-        view.fresh = Some(poll_rx);
+        view.fresh = Some(std::sync::Arc::clone(&polls));
         view.focus_ask = Some(ask_tx);
         view.details.push((
             crate::focus::Focus::Task("mus-88".parse().expect("an id")),
@@ -2826,14 +2852,57 @@ mod tests {
             .clone()
             .failed(view.snapshot.taken_at, "gone".to_owned());
         assert!(!view.take_polls(), "nothing was read");
-        poll_tx.send(failed).expect("sent");
+        super::leave(&polls, failed);
         assert!(view.take_polls());
         assert!(ask_rx.try_recv().is_err(), "read after a failed poll");
-        poll_tx
-            .send(Snapshot::empty(view.snapshot.taken_at))
-            .expect("sent");
+        super::leave(&polls, Snapshot::empty(view.snapshot.taken_at));
         assert!(view.take_polls());
         assert!(ask_rx.try_recv().is_ok(), "not read after a good poll");
+    }
+
+    /// While the loop is held, in a write to a stalled pane say, one snapshot waits for
+    /// it however many polls go by, and taking it is as taking each in turn.
+    #[test]
+    fn polls_the_loop_hasnt_taken_wait_as_one_that_loses_nothing() {
+        use crate::snapshot::{Answer, ForYou, VitalSample};
+
+        let at = |s| jiff::Timestamp::from_second(s).expect("a time");
+        let polls: Vec<Snapshot> = (1..=2000)
+            .map(|n| {
+                let mut poll = Snapshot::empty(at(n));
+                poll.samples.push(VitalSample {
+                    at: at(n),
+                    read_p95_ms: None,
+                    write_p95_ms: None,
+                    memory: None,
+                });
+                // The last polls fail: they read nothing as you.
+                if n <= 1998 {
+                    poll.you = Some(ForYou {
+                        agent: "mac:human".parse().expect("an agent"),
+                        at: at(n),
+                        push: Answer::TooOld,
+                        inbox: Answer::TooOld,
+                        last_read: None,
+                    });
+                }
+                poll
+            })
+            .collect();
+        let in_turn = polls.iter().fold(Snapshot::empty(at(0)), |held, next| {
+            held.followed_by(next.clone())
+        });
+
+        let waiting = super::Waiting::default();
+        for poll in polls {
+            super::leave(&waiting, poll);
+        }
+        let one = super::take(&waiting).expect("what waits");
+        assert!(super::take(&waiting).is_none(), "taken once");
+        assert_eq!(Snapshot::empty(at(0)).followed_by(one), in_turn);
+        assert_eq!(in_turn.taken_at, at(2000));
+        assert_eq!(in_turn.samples.len(), 1440, "a day of samples at most");
+        assert_eq!(in_turn.you.map(|you| you.at), Some(at(1998)));
     }
 
     /// A history read that fails (one busy task read, under the server's read gate, #472)
@@ -2880,7 +2949,7 @@ mod tests {
                         }
                     },
                     Duration::from_secs(600),
-                    &tx,
+                    |next| tx.send(next).is_ok(),
                     &ask_rx,
                 );
             })

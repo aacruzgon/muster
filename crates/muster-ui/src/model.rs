@@ -9,11 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{
-    AgentView, CheckLevel, Growing, LinkView, MachineSampleView, NoteView, TaskDetail, TaskView,
+    AgentView, CheckLevel, DoctorCheck, Growing, LinkView, MachineSampleView, NoteView, TaskDetail,
+    TaskView,
 };
+use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, LinkKind, Machine, MachineState, NoteKind, Outcome, ProjectKey,
-    Status, Strain, TaskId, assess_machine,
+    Agent, AgentId, AgentKind, BlockedOn, LeasePolicy, LinkKind, Machine, MachineSample,
+    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, assess_machine,
 };
 
 use crate::graphic::Axis;
@@ -23,8 +25,8 @@ use crate::snapshot::{Answer, MACHINES_SINCE, Snapshot, VitalSample};
 /// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2).
 pub const STALE_AFTER: SignedDuration = SignedDuration::from_secs(30);
 
-/// The default lease (docs/cli-and-api.md, `--lease 15m`): a full lease ring.
-pub const LEASE: SignedDuration = SignedDuration::from_mins(15);
+/// The server's default lease (`--lease 15m`): a full lease ring.
+pub const LEASE: SignedDuration = LeasePolicy::DEFAULT_LEASE;
 
 /// How long a claim may go without a note before its strip is tinted as quiet.
 pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
@@ -33,8 +35,9 @@ pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
 /// no new note, its strip is quiet again (`waiting 4h+`), the ochre edge and all.
 pub const WAITING_AT_MOST: SignedDuration = SignedDuration::from_hours(4);
 
-/// A lease closer than this to its end is news: on the horizon, and a warn ring.
-pub const LEASE_WARN: SignedDuration = SignedDuration::from_mins(3);
+/// A lease closer than this to its end is news: on the horizon, and a warn ring. The
+/// server's default `warn_before`, when the holder gets `lease_expiring`.
+pub const LEASE_WARN: SignedDuration = LeasePolicy::DEFAULT_WARN_BEFORE;
 
 /// How far ahead the horizon looks.
 pub const HORIZON: SignedDuration = SignedDuration::from_hours(3);
@@ -304,6 +307,9 @@ pub struct Recorded {
 pub struct Check {
     /// Its name in words.
     pub name: String,
+    /// Which of the server's checks it is, to look it up by; none for the UI's own, and
+    /// for one this build doesn't know.
+    pub check: Option<DoctorCheck>,
     /// How it came out.
     pub level: CheckLevel,
     /// What it found.
@@ -563,6 +569,11 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// The server's check `check`, when the doctor's report lists it.
+    pub fn check(&self, check: DoctorCheck) -> Option<&Check> {
+        self.checks.iter().find(|c| c.check == Some(check))
+    }
+
     /// The count of checks at each level.
     pub fn check_levels(&self) -> (usize, usize, usize) {
         let n = |l: CheckLevel| self.checks.iter().filter(|c| c.level == l).count();
@@ -694,8 +705,8 @@ impl MachineRow {
     pub fn axis(&self) -> Axis {
         Axis::Time {
             at: self.at.clone(),
-            gap: share_of_window(SignedDuration::from_secs(150)),
-            hold: share_of_window(SignedDuration::from_secs(90)),
+            gap: share_of_window(MachineSample::EVERY * 5 / 2),
+            hold: share_of_window(MachineSample::EVERY * 3 / 2),
         }
     }
 
@@ -785,7 +796,7 @@ fn crew(snapshot: &Snapshot, now: Timestamp) -> Yours<Crew> {
     let team = |a: &&AgentView| {
         a.retired_at.is_none()
             && a.kind != AgentKind::Human
-            && a.name != "human"
+            && a.name != Agent::HUMAN
             && a.name != crate::VIEWER
             && a.name != muster::commands::host::REPORTER
     };
@@ -991,7 +1002,7 @@ impl Team {
 /// Whether an agent is a person, a view or a reporter: listed, never a responder.
 fn person_or_view(kind: &str, name: &str) -> bool {
     kind == "human"
-        || name == "human"
+        || name == Agent::HUMAN
         || name == crate::VIEWER
         || name == muster::commands::host::REPORTER
 }
@@ -1610,6 +1621,7 @@ fn blocked_on(on: &muster_api::Growing<BlockedOn>) -> &str {
 fn checks(snapshot: &Snapshot) -> Vec<Check> {
     let mut out = vec![Check {
         name: "reachable".to_owned(),
+        check: None,
         level: if snapshot.failure.is_none() && snapshot.answered_at.is_some() {
             CheckLevel::Ok
         } else {
@@ -1624,7 +1636,8 @@ fn checks(snapshot: &Snapshot) -> Vec<Check> {
         let skew = status.now.duration_since(at).abs();
         out.push(Check {
             name: "clock skew".to_owned(),
-            level: if skew > SignedDuration::from_secs(2) {
+            check: None,
+            level: if skew > CLOCK_SKEW_TOLERANCE {
                 CheckLevel::Warn
             } else {
                 CheckLevel::Ok
@@ -1635,6 +1648,7 @@ fn checks(snapshot: &Snapshot) -> Vec<Check> {
     if let Some(doctor) = &snapshot.doctor {
         out.extend(doctor.checks.iter().map(|c| Check {
             name: check_name(&c.check),
+            check: c.check.known().copied(),
             level: c.level,
             detail: c.detail.clone(),
         }));
@@ -1645,11 +1659,8 @@ fn checks(snapshot: &Snapshot) -> Vec<Check> {
 /// A doctor check's name in words: `stale_claims` is "stale claims".
 pub fn check_name(check: &muster_api::Growing<muster_api::DoctorCheck>) -> String {
     let wire = match check {
-        muster_api::Growing::Known(c) => serde_json::to_value(c)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default(),
-        muster_api::Growing::Unknown(s) => s.clone(),
+        muster_api::Growing::Known(c) => c.as_str(),
+        muster_api::Growing::Unknown(s) => s.as_str(),
     };
     wire.replace('_', " ").replace("p7", "P7")
 }

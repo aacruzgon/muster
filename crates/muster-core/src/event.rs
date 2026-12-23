@@ -124,25 +124,64 @@ impl EventVerb {
         }
     }
 
+    /// What the event's `after` records whole, whatever changed. Every verb is in one arm, so a
+    /// new one doesn't compile until it says which.
+    const fn records(self) -> Records {
+        match self {
+            Self::Created
+            | Self::Claimed
+            | Self::Revived
+            | Self::Released
+            | Self::Expired
+            | Self::Closed
+            | Self::Blocked
+            | Self::Unblocked
+            | Self::Reopened => Records::Status,
+            Self::ProcedureStarted
+            | Self::StepReported
+            | Self::StepPassed
+            | Self::StepFailed
+            | Self::StepReset
+            | Self::StepBreached
+            | Self::ProcedureDetached
+            | Self::ProcedureEnded => Records::Run,
+            Self::DecisionRaised | Self::DecisionAnswered => Records::Decisions,
+            Self::Edited | Self::Deferred | Self::Linked | Self::Unlinked | Self::NoteAdded => {
+                Records::Nothing
+            }
+        }
+    }
+
     /// Whether the event records the status its change left the task in, as its
     /// `after.status`. The event archive keeps each task's newest such event, whatever its
     /// age (docs/backup-and-recovery.md, "Event retention"); the schema's `append_only`
     /// guard and `muster-store`'s selection list the same verbs.
     #[must_use]
     pub const fn records_status(self) -> bool {
-        matches!(
-            self,
-            Self::Created
-                | Self::Claimed
-                | Self::Revived
-                | Self::Released
-                | Self::Expired
-                | Self::Closed
-                | Self::Blocked
-                | Self::Unblocked
-                | Self::Reopened
-        )
+        matches!(self.records(), Records::Status)
     }
+
+    /// Whether the event records where the task's procedure run stands, as its `after`'s
+    /// `step`, `round` and `ended`. The archive keeps each task's newest one too.
+    #[must_use]
+    pub const fn records_run(self) -> bool {
+        matches!(self.records(), Records::Run)
+    }
+
+    /// Whether the event records which decisions the task holds, and which are answered, as
+    /// its `after.decisions`. The archive keeps each task's newest one too.
+    #[must_use]
+    pub const fn records_decisions(self) -> bool {
+        matches!(self.records(), Records::Decisions)
+    }
+}
+
+/// What an event's `after` records whole ([`EventVerb::records`]).
+enum Records {
+    Status,
+    Run,
+    Decisions,
+    Nothing,
 }
 
 /// Something `musterd` does on its own.

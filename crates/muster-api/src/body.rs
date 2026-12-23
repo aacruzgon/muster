@@ -168,7 +168,10 @@ impl ReleaseBody {
 #[error("give a claim token or force, not both")]
 pub struct TokenAndForce;
 
-fn credential(token: Option<&ClaimToken>, force: bool) -> Result<Credential, TokenAndForce> {
+pub(crate) fn credential(
+    token: Option<&ClaimToken>,
+    force: bool,
+) -> Result<Credential, TokenAndForce> {
     match (token, force) {
         (Some(_), true) => Err(TokenAndForce),
         (Some(t), false) => Ok(Credential::Token(t.clone())),

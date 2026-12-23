@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, ClaimToken, DecisionAddressee, Evidence, EvidenceKind, ProjectKey, RunEnd,
-    SpawnExclusion, StepBy, StepKind, TaskId,
+    AgentId, ClaimToken, DecisionAddressee, Evidence, EvidenceKind, EvidenceRules, ProcedureDef,
+    ProjectKey, RunEnd, SpawnDefinition, SpawnExclusion, StartDefinition, StepBy, StepDefinition,
+    StepKind, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -101,6 +102,41 @@ pub struct ProcedureBody {
     pub step: Vec<StepBody>,
 }
 
+impl From<ProcedureBody> for ProcedureDef {
+    fn from(body: ProcedureBody) -> Self {
+        Self {
+            name: body.name,
+            description: body.description,
+            head: body.head,
+            on_new_head: body.on_new_head,
+            start: StartDefinition {
+                evidence: body.start.map(|start| start.evidence).unwrap_or_default(),
+            },
+            step: body.step.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<StepBody> for StepDefinition {
+    fn from(step: StepBody) -> Self {
+        Self {
+            name: step.name,
+            kind: step.kind,
+            by: step.by,
+            evidence: step.evidence,
+            next: step.next,
+            on_fail: step.on_fail,
+            task: step.task.map(|task| SpawnDefinition {
+                title: task.title,
+                labels: task.labels,
+                body: task.body,
+                exclude: task.exclude,
+            }),
+            breach: step.breach,
+        }
+    }
+}
+
 /// Evidence required when starting the procedure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct StartView {
@@ -177,6 +213,49 @@ pub struct DefinitionView {
     pub step: Vec<StepView>,
 }
 
+/// Evidence rules as a view has them.
+fn rules(rules: &EvidenceRules) -> BTreeMap<String, Growing<EvidenceKind>> {
+    rules
+        .iter()
+        .map(|(name, kind)| (name.clone(), (*kind).into()))
+        .collect()
+}
+
+impl From<&ProcedureDef> for DefinitionView {
+    fn from(d: &ProcedureDef) -> Self {
+        Self {
+            name: d.name.clone(),
+            description: d.description.clone(),
+            head: d.head.clone(),
+            on_new_head: d.on_new_head.clone(),
+            start: Some(StartView {
+                evidence: rules(&d.start.evidence),
+            }),
+            step: d.step.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&StepDefinition> for StepView {
+    fn from(step: &StepDefinition) -> Self {
+        Self {
+            name: step.name.clone(),
+            kind: step.kind.into(),
+            by: step.by.map(Into::into),
+            evidence: rules(&step.evidence),
+            next: step.next.clone(),
+            on_fail: step.on_fail.clone(),
+            task: step.task.as_ref().map(|task| SpawnView {
+                title: task.title.clone(),
+                labels: task.labels.clone(),
+                body: task.body.clone(),
+                exclude: task.exclude.map(Into::into),
+            }),
+            breach: step.breach,
+        }
+    }
+}
+
 /// One version of a project procedure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ProcedureView {
@@ -232,7 +311,7 @@ pub enum ReportOutcome {
     Pass,
     /// Report a failure.
     Fail,
-    /// Report a new head.
+    /// Report a new head. It isn't about a step, so the path's step isn't read.
     Head,
     /// Re-enter the current step.
     Retry,
@@ -263,6 +342,16 @@ pub struct ReportStepBody {
     pub force: bool,
 }
 
+impl ReportStepBody {
+    /// The credential the body presents.
+    ///
+    /// # Errors
+    /// When the body gives both a token and `force`.
+    pub fn credential(&self) -> Result<muster_core::Credential, crate::TokenAndForce> {
+        crate::body::credential(self.token.as_ref(), self.force)
+    }
+}
+
 /// Raise a question on a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -273,7 +362,7 @@ pub struct RaiseDecisionBody {
     #[serde(default)]
     #[schema(value_type = String)]
     pub to: DecisionAddressee,
-    /// Possible answers.
+    /// Possible answers: at most 10, none empty.
     #[serde(default)]
     pub options: Vec<String>,
 }

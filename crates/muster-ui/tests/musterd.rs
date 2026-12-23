@@ -1,0 +1,516 @@
+//! What the UI reads, checked against a real `musterd` on a real SurrealDB (GitHub #741):
+//! the `/metrics` names and labels, the doctor checks it looks up, the inboxes past the
+//! server's series cap and the list page limits. The other tests read fixtures written by
+//! hand, which can't notice the server changing under them.
+//!
+//! The server is `musterd`'s own router with its notifier, reaper and health timer, over
+//! a throwaway SurrealDB (`muster_testkit`), reached through its fault proxy so that a
+//! store call can be made to miss its deadline.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use muster::client::Client;
+use muster::config::{Environment, Settings};
+use muster_api::{DoctorCheck, MAX_TASKS, Method};
+use muster_core::{AgentId, AgentKind, INBOX_PAGE};
+use muster_store::{ConnectOptions, Connection, Credentials, Password, SurrealStore, migrate};
+use muster_testkit::proxy::FaultProxy;
+use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
+use muster_ui::attention::Attention;
+use muster_ui::canvas::{Canvas, Pixels};
+use muster_ui::metrics::Scrape;
+use muster_ui::model::{Model, Yours};
+use muster_ui::screens::{self, Screen};
+use muster_ui::snapshot::{Answer, Snapshot};
+use muster_ui::theme::{Mode, Theme};
+use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
+use musterd::config::Config;
+use musterd::{AppState, health, notifier, reaper, serve};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
+
+const TOKEN: &str = "ui-test-token";
+/// Agents with unread notices: more than `muster_inbox_unread` names.
+const WATCHERS: usize = muster_api::INBOX_UNREAD_SERIES_LIMIT + 5;
+/// How long anything the server does in the background may take.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A running server, and the directory with its files and the client's configuration.
+struct Server {
+    runtime: Runtime,
+    state: AppState<SurrealStore>,
+    proxy: FaultProxy,
+    dir: tempfile::TempDir,
+    _surreal: ScratchServer,
+}
+
+fn options(address: &str, login: &Login) -> ConnectOptions {
+    ConnectOptions::new(
+        format!("ws://{address}"),
+        NAMESPACE,
+        DATABASE,
+        Credentials::Database {
+            username: login.username.clone(),
+            password: Password::new(login.password.clone()),
+        },
+    )
+}
+
+/// `musterd.toml`, its `backup.env` with one passed export, and a `surrealdb` cgroup with
+/// a memory limit (only Linux reads it).
+fn config(dir: &Path) -> Config {
+    let exports = dir.join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    let now = Timestamp::now();
+    let stamp = now.strftime("%Y%m%dT%H%M%SZ");
+    let manifest = json!({ "kind": "surql", "time": now, "restore_test": "passed" });
+    std::fs::write(
+        exports.join(format!("muster-{stamp}.manifest.json")),
+        manifest.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("backup.env"),
+        format!("MUSTER_EXPORT_DIR={}\n", exports.display()),
+    )
+    .unwrap();
+    let cgroup = dir.join("cgroup");
+    std::fs::create_dir(&cgroup).unwrap();
+    std::fs::write(cgroup.join("memory.current"), "500000000\n").unwrap();
+    std::fs::write(cgroup.join("memory.stat"), "inactive_file 1000000\n").unwrap();
+    std::fs::write(cgroup.join("memory.max"), "1610612736\n").unwrap();
+    let text = format!(
+        r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["ui"]
+machine_tokens = "{dir}/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+notifier_cursor = "{dir}/notifier-cursor"
+search_index = "{dir}/search"
+
+[leases]
+reaper_interval = "PT0.2S"
+warn_before = "PT1S"
+
+[health]
+surreal_cgroup = "{dir}/cgroup"
+backups_expected = true
+p7_expected = true
+
+[push.webhook.dead]
+url = "http://127.0.0.1:1/nobody"
+secret = "a-secret-for-a-webhook-nobody-listens-on"
+"#,
+        dir = dir.display()
+    );
+    Config::parse(&text, &dir.join("musterd.toml"), Some(dir)).unwrap()
+}
+
+/// A migrated server on a loopback port; `None`, to skip, with no SurrealDB to run.
+fn start() -> Option<(Server, String)> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let (surreal, proxy, state, address) = runtime.block_on(async {
+        let surreal = ScratchServer::start_or_skip(Storage::Memory).await?;
+        let admin = Connection::open(&options(
+            &surreal.address(),
+            surreal.muster_admin().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let upstream: SocketAddr = surreal.address().parse().unwrap();
+        let proxy = FaultProxy::start(upstream).await.unwrap();
+        let store = SurrealStore::open(options(&proxy.address(), surreal.musterd().unwrap()))
+            .await
+            .unwrap();
+        let state = AppState::new(Arc::new(store), config);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // The server's own node (`bind`) and the caller's: they must have one owner.
+        let owner = Some(UserId(1001));
+        let peers = FixedPeers::new()
+            .with(IpAddr::V4(Ipv4Addr::new(100, 99, 23, 103)), "pc", owner)
+            .with(IpAddr::V4(Ipv4Addr::LOCALHOST), "ui", owner);
+        let tokens = MachineTokens::new([("mac".parse().unwrap(), TokenHash::of(TOKEN))]);
+        let auth = Arc::new(Auth::for_config(peers, state.config(), Arc::new(tokens)));
+        tokio::spawn(serve(listener, state.clone(), auth, std::future::pending()));
+        tokio::spawn(notifier::run(state.clone()));
+        Some((surreal, proxy, state, address))
+    })?;
+    let url = format!("http://{address}");
+    let conf = dir.path().join("muster");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::write(
+        conf.join("config.toml"),
+        format!("server = \"{url}\"\nmachine = \"mac\"\n"),
+    )
+    .unwrap();
+    let token = conf.join("token");
+    std::fs::write(&token, TOKEN).unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = Server {
+        runtime,
+        state,
+        proxy,
+        dir,
+        _surreal: surreal,
+    };
+    Some((server, url))
+}
+
+impl Server {
+    /// A client that speaks as `mac:<name>`.
+    fn client(&self, name: &str) -> Client {
+        let env = Environment {
+            xdg_config_home: Some(self.dir.path().to_owned()),
+            ..Environment::default()
+        };
+        let settings = Settings::load(&env).unwrap();
+        let agent: AgentId = format!("mac:{name}").parse().unwrap();
+        Client::new(
+            settings.server,
+            settings.token,
+            agent,
+            Some(AgentKind::Other),
+        )
+    }
+
+    /// `/metrics` once `ready` finds in it what it looks for.
+    fn scrape(&self, what: &str, ready: impl Fn(&Scrape) -> bool) -> Scrape {
+        let client = self.client("lead");
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let text = client.read_metrics().unwrap();
+            let scrape = Scrape::parse(&text);
+            if ready(&scrape) {
+                return scrape;
+            }
+            assert!(Instant::now() < until, "no {what} in /metrics:\n{text}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn post(client: &Client, path: &str, body: &Value) -> Value {
+    client
+        .write(Method::Post, path, body)
+        .unwrap_or_else(|e| panic!("POST {path}: {e:?}"))
+}
+
+/// A new task in `project`: its id.
+fn task(client: &Client, project: &str) -> String {
+    let body = json!({ "project": project, "title": "a task" });
+    post(client, "/tasks", &body)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn project(client: &Client, key: &str) {
+    post(client, "/projects", &json!({ "key": key, "name": key }));
+}
+
+/// More tasks than one page holds, all ready: at once, each writer in a project of its own,
+/// so that they don't race for one project's numbers.
+fn more_than_a_page(server: &Server) -> usize {
+    const WRITERS: usize = 8;
+    let count = usize::try_from(MAX_TASKS.get()).unwrap() + 1;
+    thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            scope.spawn(move || {
+                let client = server.client("lead");
+                let key = format!("big{writer}");
+                project(&client, &key);
+                for _ in (writer..count).step_by(WRITERS) {
+                    task(&client, &key);
+                }
+            });
+        }
+    });
+    count
+}
+
+/// Subscribes [`WATCHERS`] agents to a project and gives it work, so that each has an
+/// unread notice; one of them asks for pushes to a webhook nobody listens on.
+fn unread_inboxes(server: &Server) -> usize {
+    let lead = server.client("lead");
+    project(&lead, "seen");
+    for i in 0..WATCHERS {
+        let watcher = server.client(&format!("watcher-{i:02}"));
+        post(&watcher, "/subscriptions", &json!({ "project": "seen" }));
+    }
+    let pushed = server.client("watcher-00");
+    post(&pushed, "/push", &json!({ "target": "webhook:dead" }));
+    task(&lead, "seen");
+    1
+}
+
+/// A claim renewed, read and closed, and one left to lapse and taken over: every request
+/// the latency figures time, and the lease counters. Returns the tasks it made.
+fn work(server: &Server) -> usize {
+    let lead = server.client("lead");
+    let worker = server.client("worker");
+    let done = task(&lead, "seen");
+    let _: Value = lead.read("/ready", &[]).unwrap();
+    let _: Value = lead.read(&format!("/tasks/{done}"), &[]).unwrap();
+    let claim = post(&worker, &format!("/tasks/{done}/claim"), &json!({}));
+    let token = claim["token"].as_str().unwrap().to_owned();
+    post(
+        &worker,
+        &format!("/tasks/{done}/renew"),
+        &json!({ "token": token }),
+    );
+    post(
+        &worker,
+        &format!("/tasks/{done}/close"),
+        &json!({ "token": token, "outcome": "done", "report": "done" }),
+    );
+    let lapsed = task(&lead, "seen");
+    let claim = format!("/tasks/{lapsed}/claim");
+    post(&worker, &claim, &json!({ "lease": "1s" }));
+    thread::sleep(Duration::from_millis(1500));
+    post(&lead, &claim, &json!({}));
+    2
+}
+
+/// Tasks created at once in one project, until two writes conflict at commit. Returns
+/// how many were created.
+fn conflict(server: &Server) -> usize {
+    const RACERS: usize = 8;
+    let lead = server.client("lead");
+    project(&lead, "raced");
+    let mut made = 0;
+    for _ in 0..50 {
+        made += thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|racer| {
+                    scope.spawn(move || {
+                        let client = server.client(&format!("racer-{racer}"));
+                        let body = json!({ "project": "raced", "title": "a task" });
+                        // One that loses every retry is answered busy, and made nothing.
+                        client
+                            .write::<_, Value>(Method::Post, "/tasks", &body)
+                            .is_ok()
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| usize::from(racer.join().unwrap()))
+                .sum::<usize>()
+        });
+        let text = lead.read_metrics().unwrap();
+        if Scrape::parse(&text).has("muster_store_conflicts_total") {
+            return made;
+        }
+    }
+    panic!("50 rounds of writes at once made no commit conflict");
+}
+
+/// A read whose store call misses its 2-second deadline.
+fn miss_a_deadline(server: &Server) {
+    let client = server.client("lead").with_busy_retries(0);
+    server.proxy.delay(Duration::from_secs(3));
+    let read = client.read::<Value>("/ready", &[]);
+    server.proxy.forward();
+    assert!(read.is_err(), "the stalled read was answered: {read:?}");
+    // What the stall held is still on its way: wait until a read is answered in time again.
+    let client = server.client("lead");
+    let until = Instant::now() + PATIENCE;
+    while let Err(e) = client.read::<Value>("/ready", &[]) {
+        assert!(Instant::now() < until, "still stalled: {e:?}");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The binary's own snapshot of the server, as the user's view reads it.
+fn snapshot(server: &Server) -> Snapshot {
+    let run = Command::new(env!("CARGO_BIN_EXE_muster-ui"))
+        .env_clear()
+        .env("XDG_CONFIG_HOME", server.dir.path())
+        .args(["snapshot", "--out", "-"])
+        .output()
+        .expect("muster-ui runs");
+    assert!(run.status.success(), "{run:?}");
+    serde_json::from_slice(&run.stdout).expect("a snapshot")
+}
+
+/// Every figure the screens take from `/metrics` is there, by the names and labels the UI
+/// reads.
+fn the_uis_figures_are_all_there(snapshot: &Snapshot) {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    let v = &model.vitals;
+    let figures = [
+        ("read p95", v.read_p95_ms),
+        ("write p95", v.write_p95_ms),
+        ("lease renewals", v.renewals),
+        ("lease expiries", v.expiries),
+        ("store conflicts", v.conflicts),
+        ("store deadlines", v.deadline),
+        ("requests", v.requests),
+        ("notifier lag p95", v.notifier_lag_p95_s),
+        ("notifier lag count", v.notifier_lag_count),
+    ];
+    let text = snapshot.metrics.as_deref().expect("/metrics was read");
+    for (name, figure) in figures {
+        assert!(figure.is_some(), "no {name} in:\n{text}");
+    }
+    for (name, at) in [
+        ("reaper pass", v.reaper_at),
+        ("export", v.export_at),
+        ("restore test", v.restore_at),
+    ] {
+        assert!(at.is_some(), "no {name} in:\n{text}");
+    }
+    // Each command of the two latency figures, not only one of each pair.
+    let scrape = Scrape::parse(text);
+    for command in ["ready", "show", "claim", "close"] {
+        let timed = scrape.quantile(
+            "muster_request_duration_seconds",
+            "command",
+            &[command],
+            0.95,
+        );
+        assert!(timed.is_some(), "nothing timed for {command} in:\n{text}");
+    }
+    assert!(!v.notices.is_empty(), "no notices by kind in:\n{text}");
+    assert!(!v.pushes.is_empty(), "no pushes by target in:\n{text}");
+    let memory: BTreeMap<&str, Option<f64>> = v
+        .memory
+        .iter()
+        .map(|(process, _, limit)| (process.as_str(), *limit))
+        .collect();
+    assert!(memory.contains_key("musterd"), "{memory:?} in:\n{text}");
+    // Only Linux reads cgroups, and so only there is there a limit.
+    if cfg!(target_os = "linux") {
+        assert!(
+            memory.get("surrealdb").is_some_and(Option::is_some),
+            "no surrealdb memory and limit: {memory:?} in:\n{text}"
+        );
+        assert!(snapshot.sample().memory.is_some(), "{text}");
+    }
+}
+
+/// The checks the screens look up are in the doctor's report.
+fn the_uis_checks_are_all_there(snapshot: &Snapshot) {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    for check in [
+        DoctorCheck::NotifierLag,
+        DoctorCheck::HealthWatch,
+        DoctorCheck::HourlyExport,
+        DoctorCheck::RestoreTest,
+        DoctorCheck::P7Copy,
+        DoctorCheck::Drill,
+        DoctorCheck::ConflictRate,
+        DoctorCheck::StoreDeadline,
+    ] {
+        assert!(model.check(check).is_some(), "no {check}");
+    }
+}
+
+/// The inboxes past the series cap are counted, and none of them is shown as an agent.
+fn the_unnamed_inboxes_are_counted(snapshot: &Snapshot) {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    let Yours::Known(attention) = Attention::new(&model) else {
+        panic!("your inbox wasn't read: {:?}", snapshot.you);
+    };
+    assert_eq!(
+        attention.inboxes.len(),
+        muster_api::INBOX_UNREAD_SERIES_LIMIT
+    );
+    assert!(
+        attention.inboxes.iter().all(|(a, _)| a.contains(':')),
+        "{:?}",
+        attention.inboxes
+    );
+    let unnamed = attention.unnamed.expect("inboxes past the cap");
+    // Past the cap: the watchers' inboxes, and the worker's, told of the lease it lost.
+    assert_eq!(
+        unnamed.inboxes,
+        Some(WATCHERS + 1 - muster_api::INBOX_UNREAD_SERIES_LIMIT)
+    );
+    assert!(unnamed.unread > 0.0 && unnamed.unread < f64::from(INBOX_PAGE) * 5.0);
+    let mut canvas = Canvas::new(200, 60, Theme::new(Mode::Light), Pixels::TextOnly);
+    screens::draw(Screen::Inbox, &model, &mut canvas);
+    let frame = canvas.finish();
+    let page: String = frame
+        .cells
+        .content()
+        .iter()
+        .map(ratatui_core::buffer::Cell::symbol)
+        .collect();
+    assert!(page.contains("more inboxes · "), "{page}");
+    assert!(!page.contains("or more inboxes"), "{page}");
+}
+
+#[test]
+fn a_snapshot_of_a_real_musterd_has_what_the_screens_read() {
+    let Some((server, _)) = start() else {
+        return;
+    };
+    let mut tasks = more_than_a_page(&server);
+    tasks += unread_inboxes(&server);
+    // Before the reaper runs: it takes a lapsed lease back itself, and counts it only
+    // under `musterd`'s own store observer, which a request has too.
+    tasks += work(&server);
+    tasks += conflict(&server);
+    // Every notice of the lapsed lease, the last written: the watchers' and the worker's,
+    // whose inbox the health timer's one pass below has to count.
+    let told = f64::from(u32::try_from(WATCHERS + 1).unwrap());
+    server.scrape("pushes and the lapsed lease's notices", |s| {
+        let expired = s.sum_by("muster_notices_total", "kind", "expired");
+        s.has("muster_pushes_total") && expired.is_some_and(|n| n >= told)
+    });
+    server.runtime.spawn(reaper::run(server.state.clone()));
+    // The health timer's first pass is at once, and sets the gauges that need a read. It
+    // runs before the stall below, which would cut its reads short too.
+    server.runtime.spawn(health::run(server.state.clone()));
+    server.scrape("the health timer's gauges and the reaper", |s| {
+        s.has("muster_inbox_unread")
+            && s.has("muster_backup_last_export_timestamp_seconds")
+            && s.has("muster_reaper_last_success_timestamp_seconds")
+    });
+    miss_a_deadline(&server);
+
+    let snapshot = snapshot(&server);
+    // The list is read to its end, a page at a time, and `ready` as one page of the most
+    // the server gives.
+    let page = usize::try_from(MAX_TASKS.get()).unwrap();
+    assert_eq!(snapshot.tasks.len(), tasks);
+    assert_eq!(snapshot.ready.len(), page);
+    let over = (page + 1).to_string();
+    let refused = server
+        .client("lead")
+        .read::<Value>("/tasks", &[("limit", over.as_str())]);
+    assert!(refused.is_err(), "a page past MAX_TASKS was served");
+    assert!(
+        matches!(snapshot.agents, Some(Answer::Answered(_))),
+        "{:?}",
+        snapshot.agents
+    );
+    assert!(
+        matches!(snapshot.machines, Some(Answer::Answered(_))),
+        "{:?}",
+        snapshot.machines
+    );
+    the_uis_figures_are_all_there(&snapshot);
+    the_uis_checks_are_all_there(&snapshot);
+    the_unnamed_inboxes_are_counted(&snapshot);
+}

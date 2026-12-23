@@ -805,13 +805,193 @@ class UnfinishedRunTests(unittest.TestCase):
             "muster", f'echo $$ >> "{started}"; exec sleep 300'
         )
         proc = self._start()
-        self._pid_once_written(started)
+        child = self._pid_once_written(started)
         proc.send_signal(signal.SIGTERM)
         _, stderr = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 1, stderr)
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(manifest["restore_test"], "passed")
         self.assertTrue((self.export_dir / manifest["file"]).is_file())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def _reap_if_alive(self, pids: list[int]) -> None:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+    def test_sigterm_during_export_start_stops_the_child_and_records_the_missed_hour(self) -> None:
+        """Hits the SIGTERM window between child creation and communicate() deterministically.
+
+        Covers both `posix_spawn` (absolute binary path) and `_fork_exec` (PATH lookup),
+        sending SIGTERM inside `Popen._close_pipe_fds` (before `Popen.__init__` returns)
+        and right after `Popen.__init__` returns (before `communicate()` starts).
+        """
+        surreal_abs = self._tool("surreal", "exec sleep 300")
+        server = StubSurreal(busy=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        now = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+
+        cases = [
+            ("posix_spawn_close_pipe_fds", surreal_abs, "close_pipe_fds"),
+            ("posix_spawn_after_init", surreal_abs, "after_init"),
+            ("fork_exec_close_pipe_fds", "surreal", "close_pipe_fds"),
+            ("fork_exec_after_init", "surreal", "after_init"),
+        ]
+        for label, surreal_bin, hook_point in cases:
+            with self.subTest(case=label):
+                export_dir = self.tmp / f"exports-{label}"
+                work_dir = self.tmp / f"work-{label}"
+                work_dir.mkdir()
+                cfg = mb.Config(
+                    export_dir=export_dir,
+                    age_recipient=FAKE_RECIPIENT,
+                    retention_hourly=48,
+                    retention_daily=30,
+                    surreal_endpoint=f"http://127.0.0.1:{server.server_port}",
+                    surreal_bin=surreal_bin,
+                    musterd_bin=self.env["MUSTER_MUSTERD_BIN"],
+                    muster_bin="muster",
+                    age_bin=self.env["MUSTER_AGE_BIN"],
+                    zstd_bin=self.env["MUSTER_ZSTD_BIN"],
+                    pass_file=Path(self.env["MUSTER_BACKUP_PASS_FILE"]),
+                    daily_jsonl=False,
+                )
+                spawned: list[int] = []
+                self.addCleanup(self._reap_if_alive, spawned)
+
+                def is_surreal(popen: subprocess.Popen[object]) -> bool:
+                    args = popen.args
+                    first = args[0] if isinstance(args, (list, tuple)) and args else str(args)
+                    return os.path.basename(str(first)) == "surreal"
+
+                if hook_point == "close_pipe_fds":
+                    orig = subprocess.Popen._close_pipe_fds
+
+                    def hooked(popen: subprocess.Popen[object], *a: object, **kw: object) -> object:
+                        if is_surreal(popen) and popen.pid is not None:
+                            spawned.append(popen.pid)
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        return orig(popen, *a, **kw)
+
+                    patch_target = mock.patch.object(subprocess.Popen, "_close_pipe_fds", hooked)
+                else:
+                    orig_init = subprocess.Popen.__init__
+
+                    def hooked_init(
+                        popen: subprocess.Popen[object], *a: object, **kw: object
+                    ) -> None:
+                        orig_init(popen, *a, **kw)
+                        if is_surreal(popen) and popen.pid is not None:
+                            spawned.append(popen.pid)
+                            os.kill(os.getpid(), signal.SIGTERM)
+
+                    patch_target = mock.patch.object(subprocess.Popen, "__init__", hooked_init)
+
+                prev_handler = (
+                    mb._install_sigterm_handler()
+                    if hasattr(mb, "_install_sigterm_handler")
+                    else signal.signal(signal.SIGTERM, mb._raise_terminated)
+                )
+                try:
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(
+                            mock.patch.dict(os.environ, {"PATH": f"{self.tmp}:{self.env['PATH']}"})
+                        )
+                        stack.enter_context(mock.patch.object(tempfile, "tempdir", str(work_dir)))
+                        stack.enter_context(patch_target)
+                        with self.assertRaises(mb.Terminated):
+                            mb.run_backup(cfg, now=now)
+                finally:
+                    signal.signal(signal.SIGTERM, prev_handler)
+
+                self.assertEqual(len(spawned), 1, f"expected one surreal spawn in {label}")
+                child = spawned[0]
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
+                manifest_path = export_dir / "muster-20261209T180000Z.manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest["restore_test"], "not_run")
+                self.assertIsNone(manifest["file"])
+                self.assertIsNone(manifest["sha256"])
+                self.assertTrue(manifest["error"].startswith("stopped by SIGTERM"))
+                self.assertEqual([p.name for p in export_dir.iterdir()], [manifest_path.name])
+                self.assertEqual(list(work_dir.iterdir()), [])
+                if hasattr(mb, "_sigterm_deferred"):
+                    self.assertEqual(mb._sigterm_deferred, 0)
+                    self.assertFalse(mb._sigterm_pending)
+
+    def test_sigterm_during_compress_and_encrypt_stops_both_children(self) -> None:
+        """SIGTERM during startup or execution of `zstd | age` stops and reaps both children."""
+        src = self.tmp / "plain.surql"
+        src.write_text("OPTION IMPORT;\n", encoding="utf-8")
+        zstd_bin = self._tool("slow-zstd", "exec sleep 300")
+        age_bin = self._tool("slow-age", "exec sleep 300")
+
+        for hook_point in ("zstd_start", "age_start", "communicate"):
+            with self.subTest(hook=hook_point):
+                dest = self.tmp / f"out-{hook_point}.surql.zst.age"
+                spawned: list[int] = []
+                self.addCleanup(self._reap_if_alive, spawned)
+                orig_close = subprocess.Popen._close_pipe_fds
+                orig_comm = subprocess.Popen.communicate
+
+                def hooked_close(popen: subprocess.Popen[object], *a: object, **kw: object) -> object:
+                    if popen.pid is not None:
+                        spawned.append(popen.pid)
+                        args = popen.args
+                        first = os.path.basename(str(args[0] if isinstance(args, (list, tuple)) else args))
+                        if (hook_point == "zstd_start" and first == "slow-zstd") or (
+                            hook_point == "age_start" and first == "slow-age"
+                        ):
+                            os.kill(os.getpid(), signal.SIGTERM)
+                    return orig_close(popen, *a, **kw)
+
+                def hooked_comm(popen: subprocess.Popen[object], *a: object, **kw: object) -> object:
+                    if hook_point == "communicate":
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return orig_comm(popen, *a, **kw)
+
+                prev_handler = (
+                    mb._install_sigterm_handler()
+                    if hasattr(mb, "_install_sigterm_handler")
+                    else signal.signal(signal.SIGTERM, mb._raise_terminated)
+                )
+                try:
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(
+                            mock.patch.object(subprocess.Popen, "_close_pipe_fds", hooked_close)
+                        )
+                        stack.enter_context(
+                            mock.patch.object(subprocess.Popen, "communicate", hooked_comm)
+                        )
+                        with self.assertRaises(mb.Terminated):
+                            mb.compress_and_encrypt(
+                                src,
+                                dest,
+                                recipient=FAKE_RECIPIENT,
+                                zstd_bin=zstd_bin,
+                                age_bin=age_bin,
+                            )
+                finally:
+                    signal.signal(signal.SIGTERM, prev_handler)
+
+                expected_spawns = 1 if hook_point == "zstd_start" else 2
+                self.assertEqual(len(spawned), expected_spawns)
+                for pid in spawned:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                if hasattr(mb, "_sigterm_deferred"):
+                    self.assertEqual(mb._sigterm_deferred, 0)
+                    self.assertFalse(mb._sigterm_pending)
 
 
 class SystemdUnitTests(unittest.TestCase):

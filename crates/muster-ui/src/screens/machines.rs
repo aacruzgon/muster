@@ -12,7 +12,7 @@
     reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
 )]
 
-use muster_core::{MachineState, Strain};
+use muster_core::{MachineSample, MachineState, Strain};
 use ratatui_core::layout::Rect;
 
 use super::{not_yet, section};
@@ -135,7 +135,10 @@ fn draw(m: &Model<'_>, c: &mut Canvas, at: Rect, side_by_side: usize, form: Form
         c.text_in(
             x,
             y + 1,
-            "no machine reports its load · muster host report --every 1m",
+            &format!(
+                "no machine reports its load · muster host report --every {}m",
+                MachineSample::EVERY.as_mins()
+            ),
             w,
             Pen::new(Ink::Fg3),
         );
@@ -222,7 +225,8 @@ fn one(m: &Model<'_>, c: &mut Canvas, area: Rect, row: &MachineRow) {
     let (note, ink) = match &row.state {
         MachineState::Pressed(strains) => {
             let named: Vec<&str> = strains.iter().map(|s| s.as_str()).collect();
-            (format!("▲ {} 10m", named.join(", ")), Ink::Warn)
+            let held = MachineState::SUSTAINED.as_mins();
+            (format!("▲ {} {held}m", named.join(", ")), Ink::Warn)
         }
         MachineState::Silent { last: Some(at) } => (format!("silent {}", m.ago(*at)), Ink::Fg3),
         _ => (String::new(), Ink::Fg3),

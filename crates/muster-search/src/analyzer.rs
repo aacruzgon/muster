@@ -1,20 +1,18 @@
 //! The `words` analyzer, as SurrealDB runs it since migrations `0009_stopwords` and
-//! `0010_search_long_text` (docs/data-model.md, "Stopwords"), so the index holds the terms
+//! `0014_search_index_cap` (docs/data-model.md, "Stopwords"), so the index holds the terms
 //! SurrealDB's full-text indexes hold and a search finds the tasks it found.
 //!
 //! SurrealDB's analyzer is `FUNCTION fn::search_words TOKENIZERS blank, class FILTERS
 //! lowercase, snowball(english)`. Here, in the same order:
 //!
-//! 1. **`fn::search_words`:** each run of characters that are neither letters nor digits
-//!    (`[^\p{Alphabetic}\p{N}]+`) becomes one space, then each stopword that stands as a whole
-//!    word (`(?i)\b(?:a|an|...)\b`) becomes a space. These are the migration's two regexes, run
-//!    by the `regex` crate, the engine SurrealDB 4.0.1 runs them with, so `ſuch` (a long s,
-//!    which `(?i)` folds to `s`) is a stopword here as there, and `the1` keeps `the`, since the
-//!    stopwords go before the tokenizers split letters from digits. Over 1 MiB, 0010's
-//!    function reads the text in pieces, which reads as these regexes over the whole text but
-//!    in one case: a run of 131,072 letters and digits with no space or punctuation, where a
-//!    cut could make a stopword of its first or last few characters. That case is read here as
-//!    the whole text reads, which is what 0010 meant.
+//! 1. **`fn::search_words`:** of the text's [`indexed_part`], its first
+//!    [`INDEXED_CHARS`](muster_core::INDEXED_CHARS) characters, each run of characters that are
+//!    neither letters nor digits (`[^\p{Alphabetic}\p{N}]+`) becomes one space, then each
+//!    stopword that stands as a whole word (`(?i)\b(?:a|an|...)\b`) becomes a space. These are
+//!    the migration's two regexes, run by the `regex` crate, the engine SurrealDB 4.0.1 runs
+//!    them with, so `ſuch` (a long s, which `(?i)` folds to `s`) is a stopword here as there,
+//!    and `the1` keeps `the`, since the stopwords go before the tokenizers split letters from
+//!    digits.
 //! 2. **`blank, class`:** the text is split at whitespace, and each piece where the class of
 //!    its characters changes between letters and digits (`p0` is `p` and `0`, `IPv6` is `IPv`
 //!    and `6`). After step 1 every character is a letter, a digit or a space, so these are the
@@ -31,7 +29,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use muster_core::SearchText;
+use muster_core::{SearchText, indexed_part};
 use regex::{NoExpand, Regex};
 use rust_stemmers::{Algorithm, Stemmer};
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
@@ -55,8 +53,15 @@ static REGEXES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
 /// The English stemmer, which holds no state between words.
 static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
 
-/// What `fn::search_words` makes of `text`: letters, digits and spaces, with no stopword.
+/// What `fn::search_words` makes of `text`: the letters, digits and spaces of its
+/// [`indexed_part`], with no stopword.
 pub fn search_words(text: &str) -> String {
+    cleaned(indexed_part(text))
+}
+
+/// [`search_words`] of all of `text`: for a field of the index, whose text `TaskText` has cut
+/// already, note by note.
+fn cleaned(text: &str) -> String {
     let [punctuation, stopwords] = &*REGEXES;
     let spaced = punctuation.replace_all(text, NoExpand(" "));
     stopwords.replace_all(&spaced, NoExpand(" ")).into_owned()
@@ -65,7 +70,7 @@ pub fn search_words(text: &str) -> String {
 /// The terms the `words` analyzer makes of `text`, in order, a repeated term each time: what
 /// `search::analyze('words', text)` returns, but for terms over [`MAX_TERM_BYTES`].
 pub fn terms(text: &str) -> Vec<String> {
-    let mut tokens = Tokens::new(text);
+    let mut tokens = Tokens::new(search_words(text));
     let mut out = Vec::new();
     while let Some(token) = tokens.next_token() {
         out.push(term(token));
@@ -85,11 +90,8 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn new(text: &str) -> Self {
-        Self {
-            words: search_words(text),
-            at: 0,
-        }
+    fn new(words: String) -> Self {
+        Self { words, at: 0 }
     }
 
     /// The next token, if any.
@@ -152,7 +154,7 @@ impl Tokenizer for Words {
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Terms {
         Terms {
-            tokens: Tokens::new(text),
+            tokens: Tokens::new(cleaned(text)),
             current: Token::default(),
         }
     }

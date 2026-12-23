@@ -34,6 +34,8 @@
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/gave_up.rs"]
 mod gave_up;
 #[path = "support/runtime.rs"]
@@ -43,9 +45,10 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use gate::{Attempts, Gate};
 use gave_up::{GaveUp, GaveUps};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -332,93 +335,6 @@ fn release_answer(result: &StoreResult<Written<Task>>) -> Option<TaskAnswer> {
         Err(StoreError::Unavailable(_)) => return None,
         other => panic!("a release answered {other:?}"),
     })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Holding racing writes inside their transactions
-// ---------------------------------------------------------------------------------------------
-
-/// Holds `n` racing writes inside their transactions, each after it has read, decided and
-/// written and before it commits, until all `n` have: every snapshot is taken before anyone
-/// commits (P0.5's barrier after every racer's read).
-struct Gate {
-    n: usize,
-    arrived: Mutex<usize>,
-    all_here: Condvar,
-}
-
-impl Gate {
-    fn new(n: usize) -> Arc<Self> {
-        Arc::new(Self {
-            n,
-            arrived: Mutex::new(0),
-            all_here: Condvar::new(),
-        })
-    }
-
-    /// Counts a racer as arrived without holding it: one that gave up before it wrote, which
-    /// the others needn't wait for.
-    fn arrive(&self) {
-        *self.arrived.lock().unwrap() += 1;
-        self.all_here.notify_all();
-    }
-
-    /// Waits, on a blocking thread, until all `n` racers have arrived.
-    fn wait(&self) {
-        tokio::task::block_in_place(|| {
-            let mut here = self.arrived.lock().unwrap();
-            *here += 1;
-            self.all_here.notify_all();
-            let (here, waited) = self
-                .all_here
-                .wait_timeout_while(here, Duration::from_secs(10), |h| *h < self.n)
-                .unwrap();
-            assert!(
-                !waited.timed_out(),
-                "only {} of {} racers decided and wrote",
-                *here,
-                self.n
-            );
-        });
-    }
-}
-
-/// One racing write's attempts: how many times it decided and wrote (its `respond` calls),
-/// holding at its gate, if it has one, on the first.
-struct Attempts {
-    gate: Option<Arc<Gate>>,
-    calls: AtomicU32,
-}
-
-impl Attempts {
-    fn new(gate: Option<&Arc<Gate>>) -> Arc<Self> {
-        Arc::new(Self {
-            gate: gate.cloned(),
-            calls: AtomicU32::new(0),
-        })
-    }
-
-    /// Called from `respond`, inside the write's transaction.
-    fn wrote(&self) {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0
-            && let Some(gate) = &self.gate
-        {
-            gate.wait();
-        }
-    }
-
-    /// Called once the write has returned: if it never wrote, its gate stops waiting for it.
-    fn finished(&self) {
-        if self.calls() == 0
-            && let Some(gate) = &self.gate
-        {
-            gate.arrive();
-        }
-    }
-
-    fn calls(&self) -> u32 {
-        self.calls.load(Ordering::SeqCst)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
