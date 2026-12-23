@@ -167,6 +167,8 @@ struct View {
 struct Taking {
     /// Nothing is read.
     stalled: AtomicBool,
+    /// What is read isn't answered: the frames' cursor reports are lost.
+    mute: AtomicBool,
     /// Bytes read a second, or 0 for as fast as they come.
     rate: AtomicUsize,
     /// The view is done with, and so is its reader.
@@ -270,7 +272,7 @@ impl View {
                 };
                 let chunk = &buf[..n];
                 out.lock().expect("not poisoned").extend_from_slice(chunk);
-                if contains(chunk, b"\x1b[6n") {
+                if contains(chunk, b"\x1b[6n") && !taking.mute.load(Ordering::SeqCst) {
                     let _ = answer.send(());
                 }
                 if rate > 0 {
@@ -323,16 +325,29 @@ impl View {
     /// answers, it has no image and is small.)
     fn stall_in_a_whole_frame(&self) {
         until("no image was drawn", || self.written(FILE_IMAGE));
-        self.taking.stalled.store(true, Ordering::SeqCst);
-        // As a terminal that had taken every file would leave them.
         let tmp = self.dir.path().join("tmp");
-        for file in std::fs::read_dir(tmp).expect("the directory").flatten() {
-            let _ = std::fs::remove_file(file.path());
+        // The view may be held up in less than a whole frame, the images made too late for
+        // the last one say, and then sees no resize: it goes on, and is stalled again.
+        for shorter in 0..10 {
+            self.taking.stalled.store(true, Ordering::SeqCst);
+            // As a terminal that had taken every file would leave them.
+            for file in std::fs::read_dir(&tmp).expect("the directory").flatten() {
+                let _ = std::fs::remove_file(file.path());
+            }
+            self.resize((590, 290 - shorter));
+            // Most of the frame's images made: it is on its way to the pane.
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if self.images_left() >= 20 {
+                    thread::sleep(Duration::from_millis(500));
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.taking.stalled.store(false, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(500));
         }
-        self.resize((590, 290));
-        // Most of the frame's images are made: it is on its way to the pane.
-        until("no whole frame was started", || self.images_left() >= 20);
-        thread::sleep(Duration::from_millis(500));
+        panic!("no whole frame was started");
     }
 
     /// The view's resident memory, in bytes.
@@ -536,6 +551,36 @@ fn each_signal_ends_it_and_gives_the_pane_back() {
         assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
         view.gave_the_pane_back();
     }
+}
+
+/// A pane whose reply to a frame is late or lost doesn't hold up the keys: each used to
+/// wait two seconds for it (GitHub #824).
+#[test]
+fn a_lost_reply_doesnt_hold_up_a_switch_of_screens() {
+    let server = Server::busy();
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", Duration::from_secs(30));
+    view.taking.mute.store(true, Ordering::SeqCst);
+    // A frame whose reply is lost: the clock's, within a second or so.
+    let before = view.out().len();
+    until("no frame was drawn", || {
+        contains(&view.out()[before..], b"\x1b[6n")
+    });
+    let pressed = Instant::now();
+    for (key, address) in [(b'5', "@health"), (b'4', "@inbox")] {
+        view.key(key);
+        until("the screen didn't change", || {
+            screen(&view.out(), PANE).contains(address)
+        });
+    }
+    let took = pressed.elapsed();
+    assert!(
+        took < Duration::from_millis(1500),
+        "two switches took {took:?}"
+    );
+    view.key(b'q');
+    let status = view.ended(Duration::from_secs(5), "q");
+    assert!(status.success(), "{status:?}");
 }
 
 /// A signal that arrives while the view still asks the pane what it can do is not lost.

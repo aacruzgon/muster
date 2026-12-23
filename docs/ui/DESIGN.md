@@ -309,7 +309,7 @@ The UI can be built on today's `/v1` for a small board, but several views need a
 
 **What changes, and what it costs.** Nearly nothing moves. A new note changes one strip's tile or two; a lease ring steps at most once a minute (one tile); a chart gains a column through the ring-image technique; a stream event that changes a count changes text cells only. A view switch is a full redraw, streamed in budget-sized chunks under the previous frame. The idle state draws zero frames, which also avoids the Rex server's slow-after-idle path except on real changes. Animations are limited to a 150 ms fade of the pointing outline and of a hover card, both on their own layers.
 
-**Pacing.** At most one frame in flight and one per refresh, drawn only on change, with the budget from the display's refresh rate (60 Hz by default and over SSH). Nothing in the design depends on 120 Hz.
+**Pacing.** At most one frame in flight and one per refresh (one that answers an input doesn't wait long for a late reply), drawn only on change, with the budget from the display's refresh rate (60 Hz by default and over SSH). Nothing in the design depends on 120 Hz.
 
 ## 10. How it degrades
 
