@@ -16,9 +16,9 @@
  RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built ─────────────────  │ EVERY INBOX muster_inbox_unread ─────────
  kind              first to*  reaches you when      you respond   shelve* tier        │ agent                              unread
  ◆ blocked on per… orchestra… it can't decide it (… answer, unbl… no      QUEUE       │ mac:human                              21
- ● health fail     both       at once, also in qui… muster doctor 1 h     INTERRUPT   │ mac:uwb-fw-ota                          2
+ ● health fail     both       at once, unless quiet muster doctor 1 h     INTERRUPT   │ mac:uwb-fw-ota                          2
  ▲ health warn     orchestra… still warn at your n… schedule      yes     QUEUE       │ debian:codex-c4-run                     1
- ✕ expired         orchestra… same task twice in 6… look at the … yes     QUEUE       │ mac:alancruz-ad                         0
+ ✕ expired         orchestra… twice in 6 h, same t… look at the … yes     QUEUE       │ mac:alancruz-ad                         0
  ● orchestrator s… UI rule    10 m silent with wor… open its pane no      INTERRUPT   │ mac:r4-notifier                         0
  ● can't vouch     UI rule    30 s without an answ… muster doctor no      SCREEN      │ push target and last push per agent: not
  · health ok · bl… orchestra… never: a recovery, a… —             —       RECORD      │ available yet · the API keeps them the
@@ -28,11 +28,12 @@
  ◆ close gate · l… orchestra… evidence short after… approve, reo… no      QUEUE       │ ◷ mus-132 deferred… Dec 08 18:00 deferral
  ▲ no_progress · … orchestra… second time for a cl… look          yes     AMBIENT     │ ◷ mus-133 deferred… Jan 07 17:42 deferral
  tiers, not applied: INTERRUPT would push now · QUEUE would wait for your next look   │ not available yet · shelving, which expi…
- Every item needs a response, or it is not sent: the design's rule. AMBIENT strips    │
- and vitals · RECORD debrief only. * Design, not built: first-to routing and          │
- shelving; musterd pushes each notice by your push target's own settings, whatever    │
- its tier. Gray rows are kinds /v1 doesn't write yet. Orchestrator silent is drawn    │
- on this tab's status line only, not on the overview.                                 │
+ * Design, not built: shelving, and the routing in gray under first to (a holder's    │
+ own notices do go to it alone). musterd pushes each notice by your push target's     │
+ own settings, whatever its tier; a webhook's quiet hours hold a health fail unless   │
+ it sets quiet_allow_health_fail. Gray rows are kinds /v1 doesn't write yet. Every    │
+ item needs a response, or it is not sent: the design's rule. AMBIENT strips and      │
+ vitals · RECORD debrief only.                                                        │
                                                                                       │
  YOUR INBOX 21 unread as 8 items · read to #1870 ───────────────────────────────────  │
  ● #2011 17:31 health    push failures fail: webhook:pho…  interrupt · a health fail  │
@@ -43,7 +44,6 @@
  · #1885 15:24 health    notifier lag ok: p95 9 s (131 …  record · paired with #1878  │
  · #1878 15:10 health    notifier lag warn: p95 22 s (…  record · cleared itself at…  │
  ✕ #1871 14:20 expired   gfs-208: the lease expired      ambient · the orchestrator…  │
-                                                                                      │
                                                                                       │
                                                                                       │
                                                                                       │

@@ -69,6 +69,15 @@ pub struct Rule {
     pub later: bool,
 }
 
+impl Rule {
+    /// Whether its `first_to` is built: a holder's own notices do go to it alone, and the
+    /// UI's own rules are the UI's. Routing to an orchestrator or to both is design.
+    #[must_use]
+    pub fn routed(&self) -> bool {
+        matches!(self.first_to, "the holder" | "UI rule")
+    }
+}
+
 fn rule(
     kind: &'static str,
     glyph: char,
@@ -96,8 +105,8 @@ fn rule(
 ///
 /// What the live tiering measures is built from the constants it uses, [`EXPIRED_AGAIN`],
 /// [`SEEN_WITHIN`] and [`STALE_AFTER`], never typed again as text, and a test holds each
-/// cell to its constant. What is design, not built, is the `first_to` routing, the
-/// `shelve` column and the delivery by tier: the tiers are computed here and applied
+/// cell to its constant. What is design, not built, is the `first_to` routing where
+/// [`Rule::routed`] is false, the `shelve` column and the delivery by tier: the tiers are computed here and applied
 /// nowhere, and the kinds marked `later` are ones `/v1` doesn't write yet. The inbox says
 /// so beside the table.
 pub fn rules() -> Vec<Rule> {
@@ -115,7 +124,8 @@ pub fn rules() -> Vec<Rule> {
             "health fail",
             '●',
             "both",
-            "at once, also in quiet hours",
+            // By default a webhook's quiet hours hold it (`quiet_allow_health_fail`).
+            "at once, unless quiet",
             "muster doctor",
             "1 h",
             Tier::Interrupt,
@@ -133,7 +143,8 @@ pub fn rules() -> Vec<Rule> {
             "expired",
             '✕',
             "orchestrator",
-            format!("same task twice in {}", words(EXPIRED_AGAIN)),
+            // The figure first, so a narrow column cuts the words and not the window.
+            format!("twice in {}, same task", words(EXPIRED_AGAIN)),
             "look at the worker",
             "yes",
             Tier::Queue,
@@ -804,7 +815,7 @@ mod tests {
     fn the_table_says_the_figures_the_live_rules_use() {
         assert_eq!(
             when("expired"),
-            format!("same task twice in {}", words(EXPIRED_AGAIN))
+            format!("twice in {}, same task", words(EXPIRED_AGAIN))
         );
         assert_eq!(
             when("orchestrator silent"),
@@ -815,31 +826,37 @@ mod tests {
             format!("{} without an answer", words(STALE_AFTER))
         );
         // And today's values, so a change is a deliberate one.
-        assert_eq!(when("expired"), "same task twice in 6 h");
+        assert_eq!(when("expired"), "twice in 6 h, same task");
         assert_eq!(when("orchestrator silent"), "10 m silent with work waiting");
         assert_eq!(when("can't vouch"), "30 s without an answer");
+    }
+
+    /// The figures of `cell` that aren't, unit and all, one of those constants' words.
+    fn strays(cell: &str) -> Vec<&str> {
+        let allowed = [EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER].map(words);
+        cell.char_indices()
+            .filter(|&(i, c)| {
+                c.is_ascii_digit() && !cell[..i].ends_with(|p: char| p.is_ascii_digit())
+            })
+            .map(|(i, _)| &cell[i..])
+            .filter(|tail| {
+                !allowed.iter().any(|a| {
+                    tail.strip_prefix(a.as_str())
+                        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+                })
+            })
+            .collect()
     }
 
     /// Every figure in a row of a kind `/v1` writes is one of those constants': a number
     /// typed into a cell again fails here.
     #[test]
     fn no_built_row_carries_a_figure_the_code_doesnt_use() {
-        let allowed: Vec<String> = [EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER]
-            .iter()
-            .map(|d| words(*d).split(' ').next().unwrap_or_default().to_owned())
-            .collect();
+        assert_eq!(strays("still warn after 10 h"), ["10 h"]);
+        assert_eq!(strays("10 m, then 6 hours"), ["6 hours"]);
         for r in rules().iter().filter(|r| !r.later) {
             for cell in [r.when.as_str(), r.respond] {
-                for figure in cell
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|f| !f.is_empty())
-                {
-                    assert!(
-                        allowed.iter().any(|a| a == figure),
-                        "{figure} in {cell:?} of {} is no constant's",
-                        r.kind
-                    );
-                }
+                assert_eq!(strays(cell), Vec::<&str>::new(), "{}: {cell:?}", r.kind);
             }
         }
     }
