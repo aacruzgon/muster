@@ -9,6 +9,7 @@
     reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
 )]
 
+use muster_core::INBOX_PAGE;
 use ratatui_core::layout::Rect;
 
 use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, wrap};
@@ -611,7 +612,7 @@ fn every_inbox(
         for (agent, n) in a.inboxes.iter().take(most) {
             let ink = if Some(agent) == you.as_ref() {
                 Ink::You
-            } else if *n >= 100.0 {
+            } else if *n > f64::from(INBOX_PAGE) {
                 Ink::Warn
             } else {
                 Ink::Fg
