@@ -246,12 +246,15 @@ pub(super) async fn answer<S: Store + 'static>(
         .store()
         .answer_decision(&ctx, &id, &answer, &respond)
         .await?;
-    // The last answer may enter a `task` step, whose task is new text to search.
-    if let Written::Fresh(_) = &written
-        && let Ok(task) = state.store().task(&id).await
-        && let Some(spawned) = task.procedure.as_deref().and_then(|r| r.awaits.as_ref())
-    {
-        state.search().changed(spawned);
+    // The last answer may end the run, which closes the task with the run's report, and may
+    // enter a `task` step, whose task is new text to search.
+    if let Written::Fresh(_) = &written {
+        state.search().changed(&id);
+        if let Ok(task) = state.store().task(&id).await
+            && let Some(spawned) = task.procedure.as_deref().and_then(|r| r.awaits.as_ref())
+        {
+            state.search().changed(spawned);
+        }
     }
     Ok(reply(written, &respond))
 }
