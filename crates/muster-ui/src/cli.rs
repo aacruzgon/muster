@@ -93,6 +93,9 @@ pub enum ScreenArg {
     Overview,
     /// The dependency graph's frontier (04); its text form below 100 columns.
     Graph,
+    /// Each project's agents and who answers for it (12); its text form below 100
+    /// columns.
+    Agents,
     /// Checks and vitals (08).
     Health,
     /// The overview's narrow text form (11).

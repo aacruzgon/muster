@@ -549,3 +549,47 @@ fn graph_draws_at_any_size() {
         }
     }
 }
+
+#[test]
+fn agents_wide_light() {
+    check(
+        "agents-2400x1600-light",
+        "agents",
+        Screen::Agents,
+        (2400, 1600),
+        Mode::Light,
+    );
+}
+
+#[test]
+fn agents_wide_dark() {
+    check(
+        "agents-2400x1600-dark",
+        "agents",
+        Screen::Agents,
+        (2400, 1600),
+        Mode::Dark,
+    );
+}
+
+#[test]
+fn agents_narrow_light() {
+    check(
+        "agents-narrow-760x1600-light",
+        "agents",
+        Screen::Agents,
+        (760, 1600),
+        Mode::Light,
+    );
+}
+
+#[test]
+fn agents_narrow_dark() {
+    check(
+        "agents-narrow-760x1600-dark",
+        "agents",
+        Screen::Agents,
+        (760, 1600),
+        Mode::Dark,
+    );
+}

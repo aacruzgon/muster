@@ -945,7 +945,7 @@ fn agents(
             (" · idle workers ", Pen::new(Ink::Fg3)),
         ],
     );
-    let (idle, ink) = idle_words(m);
+    let (idle, ink) = idle_words(m, false);
     c.text_in(at, y, &idle, (x + w).saturating_sub(at), Pen::new(ink));
     let y = y + 1;
     let y = match stretch {

@@ -229,6 +229,8 @@ struct View {
     focus_read: Option<Receiver<Dossiers>>,
     /// The dependency graph: what is asked of it and its reader.
     graph: GraphPane,
+    /// The Agents tab: its grouping, folds, scroll and selection.
+    team: TeamPane,
     /// The first strip the agents' list shows, kept while the screen is elsewhere.
     agents_from: u16,
     /// The agents' list in the frame on screen, for the keys and the wheel.
@@ -254,6 +256,68 @@ struct View {
     redraw: Option<&'static str>,
     /// The last background the pane answered, so the trace notes a change once.
     background: Option<f64>,
+}
+
+/// The Agents tab as the view keeps it.
+#[derive(Debug, Default)]
+struct TeamPane {
+    /// Its grouping, folds, scroll and selection.
+    options: screens::agents::Options,
+    /// What the frame on screen holds: how far it scrolls and its rows.
+    drawn: screens::agents::Drawn,
+}
+
+impl TeamPane {
+    /// Moves the selection `way` rows; past either end, the lines scroll by one.
+    fn select(&mut self, way: i32) -> bool {
+        let rows = self.drawn.rows.len();
+        let next = match self.options.selected {
+            _ if rows == 0 => None,
+            None if way > 0 => Some(0),
+            None => None,
+            Some(at) if way > 0 => (at + 1 < rows).then_some(at + 1),
+            Some(at) => at.checked_sub(1),
+        };
+        match next {
+            Some(next) => {
+                self.options.selected = Some(next);
+                self.options.follow = true;
+                true
+            }
+            // The columns have lines with no row to select: past the last row the
+            // right one goes on, then the left one; before the first, the reverse.
+            None if way > 0 => self.scroll(way) || self.scroll_left(way),
+            None => self.scroll_left(way) || self.scroll(way),
+        }
+    }
+
+    /// Scrolls the lines by `lines`; whether they moved.
+    fn scroll(&mut self, lines: i32) -> bool {
+        let next = i32::from(self.options.from)
+            .saturating_add(lines)
+            .clamp(0, i32::from(self.drawn.most));
+        let next = u16::try_from(next).unwrap_or(0);
+        let moved = next != self.options.from;
+        self.options.from = next;
+        moved
+    }
+
+    /// Scrolls the wide form's left column by `lines`; whether it moved.
+    fn scroll_left(&mut self, lines: i32) -> bool {
+        let most = self.drawn.left.map_or(0, |left| left.most);
+        let next = i32::from(self.options.left_from)
+            .saturating_add(lines)
+            .clamp(0, i32::from(most));
+        let next = u16::try_from(next).unwrap_or(0);
+        let moved = next != self.options.left_from;
+        self.options.left_from = next;
+        moved
+    }
+
+    /// The selected row's agent.
+    fn selected(&self) -> Option<&AgentId> {
+        self.drawn.rows.get(self.options.selected?)
+    }
 }
 
 /// The graph as the view keeps it.
@@ -392,6 +456,7 @@ impl View {
             focus_ask: r.focus_ask,
             focus_read: r.focus_read,
             graph: GraphPane::new(r.graph_ask, r.graph_read),
+            team: TeamPane::default(),
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -791,8 +856,22 @@ impl View {
     }
 
     /// A turn of the wheel over `(col, row)`, `way` -1 up and 1 down: an opened task
-    /// scrolls wherever the pointer is, the agents' list only under it.
+    /// scrolls wherever the pointer is, the agents' list only under it; on the Agents
+    /// tab, the column under it that has more.
     fn wheel(&mut self, way: i32, col: u16, row: u16) -> Step {
+        if self.on_team() {
+            let over_left = self
+                .team
+                .drawn
+                .left
+                .is_some_and(|left| left.most > 0 && left.area.contains((col, row).into()));
+            let moved = if over_left {
+                self.team.scroll_left(way * WHEEL_LINES)
+            } else {
+                self.team.scroll(way * WHEEL_LINES)
+            };
+            return if moved { Step::Redraw } else { Step::Stay };
+        }
         if self.opened.is_some() || !self.details.is_empty() || self.screen.view() == Screen::Graph
         {
             self.scroll(way * WHEEL_LINES)
@@ -814,6 +893,13 @@ impl View {
             None => self.details.last_mut().map(|(_, scroll)| scroll),
         };
         let Some(scroll) = top else {
+            if self.screen.view() == Screen::Agents {
+                return if self.team.select(lines) {
+                    Step::Redraw
+                } else {
+                    Step::Stay
+                };
+            }
             if self.screen.view() == Screen::Graph {
                 let next = i32::from(self.graph.options.from)
                     .saturating_add(lines)
@@ -887,11 +973,13 @@ impl View {
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
             '+' | '=' | '-' | 'c' | 'e' | 'p' if self.on_graph() => return self.graph_key(k),
+            'g' | 'e' | '\r' | '↵' if self.on_team() => return self.team_key(k),
             '1' => self.screen = Screen::Overview,
             '2' => {
                 self.screen = Screen::Graph;
                 self.ask_graph();
             }
+            '3' => self.screen = Screen::Agents,
             '4' => self.screen = Screen::Inbox,
             '5' => self.screen = Screen::Health,
             '6' => self.screen = Screen::Debrief,
@@ -910,17 +998,36 @@ impl View {
                 self.text_form = !self.text_form;
                 return Step::Redraw;
             }
-            '3' => {
-                self.note = Some((
-                    "that view comes later (Phase 4); 1, 2, 4, 5 and 6 are built".to_owned(),
-                    Instant::now() + NOTE_FOR,
-                ));
-            }
             _ => return Step::Stay,
         }
         // A view's key leaves the task and the details a click opened.
         self.opened = None;
         self.details.clear();
+        Step::Redraw
+    }
+
+    /// Whether the Agents tab is what the keys act on: nothing is opened over it.
+    fn on_team(&self) -> bool {
+        self.screen.view() == Screen::Agents && self.opened.is_none() && self.details.is_empty()
+    }
+
+    /// The Agents tab's own keys: the grouping, the folds, and the selected row's agent.
+    fn team_key(&mut self, k: char) -> Step {
+        let options = &mut self.team.options;
+        match k {
+            'g' => options.group = options.group.next(),
+            'e' => options.expand = !options.expand,
+            _ => {
+                return match self.team.selected().cloned() {
+                    Some(agent) => self.open(Focus::Agent(agent)),
+                    None => Step::Stay,
+                };
+            }
+        }
+        // The rows are others now: none stays selected, from the top.
+        options.selected = None;
+        options.from = 0;
+        options.left_from = 0;
         Step::Redraw
     }
 
@@ -1112,6 +1219,9 @@ impl View {
             let options = &mut self.graph.options;
             self.graph.most = screens::graph::draw_with(&model, &mut canvas, screen, options);
             options.from = options.from.min(self.graph.most);
+        } else if screen.view() == Screen::Agents {
+            let options = &mut self.team.options;
+            self.team.drawn = screens::agents::draw_with(&model, &mut canvas, screen, options);
         } else {
             screens::draw(screen, &model, &mut canvas);
         }
@@ -1119,6 +1229,9 @@ impl View {
             let address = match (&self.opened, self.details.last()) {
                 (Some((id, _)), _) => format!("@task/{id}"),
                 (None, Some((focus, _))) => focus.address(),
+                (None, None) if screen.view() == Screen::Agents => {
+                    self.team.options.group.address().to_owned()
+                }
                 (None, None) => screen.address().to_owned(),
             };
             draw_note(&mut canvas, note, &address);
@@ -1794,6 +1907,7 @@ mod tests {
             focus_ask: None,
             focus_read: None,
             graph: super::GraphPane::default(),
+            team: super::TeamPane::default(),
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
@@ -2038,14 +2152,168 @@ mod tests {
             );
             assert_eq!(view.screen, Screen::Overview);
         }
-        // The views still to come say so, and change nothing.
+    }
+
+    #[test]
+    fn three_shows_the_agents_whose_keys_group_fold_select_and_open() {
+        use screens::agents::Group;
+
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/agents.json"))
+            .expect("the fixture");
         assert_eq!(view.key('3'), Step::Redraw);
-        assert_eq!(view.screen, Screen::Overview);
-        assert!(
-            view.note
-                .as_ref()
-                .is_some_and(|(n, _)| n.contains("1, 2, 4, 5 and 6"))
+        assert_eq!(view.screen, Screen::Agents);
+        assert_eq!(view.screen.text_form(), Screen::AgentsText);
+        assert_eq!(Screen::AgentsText.view(), Screen::Agents);
+        // Before a frame there is no row to select or to open.
+        assert_eq!(view.key('j'), Step::Stay);
+        assert_eq!(view.key('\r'), Step::Stay);
+        view.compose().expect("a frame");
+        assert_eq!(view.key('k'), Step::Stay, "none selected: nothing above");
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(view.team.options.selected, Some(1));
+        view.compose().expect("a frame");
+        assert_eq!(view.key('k'), Step::Redraw);
+        assert_eq!(view.team.options.selected, Some(0));
+        view.compose().expect("a frame");
+        // Enter opens the selected agent; Escape comes back to the tab.
+        assert_eq!(view.key('\r'), Step::Redraw);
+        let agent = "mac:orchestrator".parse().expect("an id");
+        assert_eq!(
+            view.details.last(),
+            Some(&(crate::focus::Focus::Agent(agent), 0))
         );
+        assert_eq!(view.back(), Step::Redraw);
+        assert_eq!(view.screen, Screen::Agents);
+        // `g` goes round the groupings and `e` opens the folds, each from the top.
+        for group in [Group::Machine, Group::Orchestrator, Group::Project] {
+            assert_eq!(view.key('g'), Step::Redraw);
+            assert_eq!(view.team.options.group, group);
+            assert_eq!(view.team.options.selected, None);
+        }
+        assert_eq!(view.key('e'), Step::Redraw);
+        assert!(view.team.options.expand);
+        // The wheel scrolls the column under it, as far as the frame drawn allows.
+        view.compose().expect("a frame");
+        assert!(view.team.drawn.most > 0);
+        assert_eq!(wheel(&mut view, false, 60, 5), Step::Stay);
+        assert_eq!(wheel(&mut view, true, 60, 5), Step::Redraw);
+        assert!(view.team.options.from > 0);
+        assert_eq!(view.team.options.left_from, 0);
+        // Elsewhere the tab's keys do nothing.
+        view.key('5');
+        assert_eq!(view.key('g'), Step::Stay);
+        assert_eq!(view.key('\r'), Step::Stay);
+    }
+
+    /// The Agents tab on a pane of `cols` by `rows`, a frame drawn.
+    fn agents_tab(cols: u16, rows: u16) -> View {
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/agents.json"))
+            .expect("the fixture");
+        view.size.cols = cols;
+        view.size.rows = rows;
+        view.key('3');
+        view.compose().expect("a frame");
+        view
+    }
+
+    /// The left column's scroll and the furthest it goes, then the right one's.
+    fn scrolls(view: &View) -> [(u16, u16); 2] {
+        let left = view.team.drawn.left.expect("the wide form");
+        [
+            (view.team.options.left_from, left.most),
+            (view.team.options.from, view.team.drawn.most),
+        ]
+    }
+
+    #[test]
+    fn the_wheel_over_the_agents_left_column_reaches_its_end() {
+        let mut view = agents_tab(100, 35);
+        let [(0, most), _] = scrolls(&view) else {
+            panic!("the column starts at its top");
+        };
+        assert!(most > 0, "the column overflows 35 rows");
+        while wheel(&mut view, true, 1, 10) == Step::Redraw {
+            view.compose().expect("a frame");
+        }
+        assert_eq!(scrolls(&view)[0], (most, most));
+        assert_eq!(scrolls(&view)[1].0, 0, "the other column stays");
+        while wheel(&mut view, false, 1, 10) == Step::Redraw {}
+        assert_eq!(view.team.options.left_from, 0);
+    }
+
+    #[test]
+    fn g_takes_the_agents_left_column_back_to_its_top() {
+        let mut view = agents_tab(100, 35);
+        assert_eq!(wheel(&mut view, true, 1, 10), Step::Redraw);
+        assert!(view.team.options.left_from > 0);
+        assert_eq!(view.key('g'), Step::Redraw);
+        assert_eq!(view.team.options.left_from, 0);
+    }
+
+    #[test]
+    fn k_with_no_row_selected_scrolls_the_left_column_before_the_right_one() {
+        let mut view = agents_tab(100, 35);
+        view.team.options.left_from = 2;
+        view.team.options.from = 2;
+        assert_eq!(view.key('k'), Step::Redraw);
+        let [(left, _), (right, _)] = scrolls(&view);
+        assert_eq!((left, right), (1, 2));
+    }
+
+    #[test]
+    fn j_past_the_last_agent_reaches_the_end_of_both_columns() {
+        for (cols, rows) in [(100, 35), (130, 50), (171, 40)] {
+            let mut view = agents_tab(cols, rows);
+            let mut presses = 0;
+            while view.key('j') == Step::Redraw {
+                view.compose().expect("a frame");
+                presses += 1;
+                assert!(presses < 500, "{cols}x{rows}: it goes on for ever");
+            }
+            for (from, most) in scrolls(&view) {
+                assert_eq!(from, most, "{cols}x{rows}");
+            }
+            while view.key('k') == Step::Redraw {
+                view.compose().expect("a frame");
+                presses += 1;
+                assert!(presses < 1000, "{cols}x{rows}: it goes on for ever");
+            }
+            assert_eq!(view.team.options.selected, Some(0), "{cols}x{rows}");
+            for (from, _) in scrolls(&view) {
+                assert_eq!(from, 0, "{cols}x{rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_that_moves_the_selected_agent_keeps_it_selected() {
+        let mut view = agents_tab(171, 57);
+        // Past the left column's rows, into the projects'.
+        for _ in 0..12 {
+            view.key('j');
+            view.compose().expect("a frame");
+        }
+        let selected = view.team.selected().cloned().expect("a row");
+        // A claim by a person listed above it adds no row; a new untied agent does.
+        let mut list = serde_json::to_value(&view.snapshot).expect("the snapshot");
+        let agents = list["agents"]["answered"]["agents"]
+            .as_array_mut()
+            .expect("the agents");
+        let mut new = agents
+            .iter()
+            .find(|a| a["agent"] == "mac:scratch-1")
+            .expect("an untied agent")
+            .clone();
+        new["agent"] = serde_json::json!("build-box:aaa");
+        agents.push(new);
+        let before = view.team.options.selected;
+        view.snapshot = serde_json::from_value(list).expect("a snapshot");
+        view.compose().expect("a frame");
+        assert_ne!(view.team.options.selected, before, "its row moved");
+        assert_eq!(view.team.selected(), Some(&selected));
     }
 
     /// The wheel over (`col`, `row`), `down` or up, as the pane reports it.
