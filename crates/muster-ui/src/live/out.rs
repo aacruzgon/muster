@@ -186,11 +186,11 @@ impl Out {
     }
 
     /// [`abandon`], on the pane `to`.
-    fn abandon(&'static self, to: &'static File, leave: &'static str) {
+    fn abandon(&'static self, to: &'static File, leave: String) {
         self.abandoned.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            self.reset(to, leave);
+            self.reset(to, &leave);
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(STALL);
@@ -248,7 +248,7 @@ pub(crate) fn restore(leave: &str) {
 
 /// Resets the pane's modes while the view's own thread is held up, which writes nothing
 /// after this. Waited for on another thread, and not for long where the handle blocks.
-pub(crate) fn abandon(leave: &'static str) {
+pub(crate) fn abandon(leave: String) {
     if let Ok(to) = handle() {
         PANE.abandon(to, leave);
     }
@@ -419,7 +419,7 @@ mod tests {
         let (master, slave) = pane();
         let out: &'static Out = Box::leak(Box::new(Out::new()));
         let slave: &'static File = Box::leak(Box::new(slave));
-        out.abandon(slave, "LEAVE");
+        out.abandon(slave, "LEAVE".to_owned());
         // The view's thread, should it come to write: it waits for the process to end.
         let view = thread::spawn(move || out.write(slave, "a frame"));
         assert_eq!(taken(&master, None), b"\x1b\\\x1b[?2026lLEAVE");

@@ -7,7 +7,8 @@
 //! terminal's colour scheme (mode 2031), or its background asked again on focus and
 //! every few seconds where the terminal doesn't report its scheme; the mouse (SGR in
 //! pixels, mode 1016) clicks tabs, keys, cards and strips and highlights what it is
-//! over. SIGTERM, SIGHUP and SIGINT leave as a quit does.
+//! over. SIGTERM, SIGHUP and SIGINT leave as a quit does, and so does a panic on any
+//! thread of its readers, which then ends the process as a failure.
 //!
 //! The server is read on threads of its own, so no key waits on it; while it doesn't
 //! answer, it is asked less often. However long the loop is held, in a write the pane
@@ -180,6 +181,9 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
             _ if out::stuck() => {
                 view.trace(format_args!("end: asked, but the pane takes nothing"));
             }
+            _ if quit.asked() == Some(Asked::Panic) => {
+                view.trace(format_args!("end: a thread panicked"));
+            }
             (Err(e), _) => view.trace(format_args!("end: {e:#}")),
             (Ok(()), Some(signal)) => view.trace(format_args!("end: signal {signal}")),
             (Ok(()), None) => view.trace(format_args!("end: quit")),
@@ -195,6 +199,11 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     if out::stuck() {
         result = Ok(());
     }
+    // What a thread's panic said, after the pane's last reset, where it stays.
+    let panicked = quit.said();
+    if let Some(said) = &panicked {
+        let _ = out::write(said);
+    }
     if let Some(Asked::Signal(asked)) = quit.asked() {
         signal = Some(asked);
     }
@@ -202,6 +211,11 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
         // Ends the process as the signal would have, now the pane is back: whoever
         // sent it sees the status it expects. It returns only if that fails.
         let _ = signal_hook::low_level::emulate_default_handler(signal);
+    }
+    if panicked.is_some() && result.is_ok() {
+        // A failure, ended here: `main`'s words for one would wait on a pane that reads
+        // nothing.
+        signal_hook::low_level::exit(1);
     }
     result
 }
