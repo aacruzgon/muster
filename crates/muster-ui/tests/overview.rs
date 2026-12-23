@@ -513,7 +513,7 @@ fn a_paused_project_fires_nothing() {
 fn the_tab_and_the_overview_name_the_same() {
     let named = |line: String| {
         let at = line.find("1st ").unwrap_or_else(|| panic!("{line}"));
-        line[at..].replace("1st responder ", "1st ")
+        words_of_column(&line[at..].replace("1st responder ", "1st "))
     };
     let quiet = two(|v| agent(v, "build-box:orchestrator")["last_seen"] = ago(12));
     for s in [none(|_| {}), one(|_| {}), two(|_| {}), four(|_| {}), quiet] {
@@ -567,4 +567,103 @@ fn every_pane_size_draws_the_orchestrators_lines() {
             }
         }
     }
+}
+
+/// Asserts the calm is broken on every form of the overview: no size says nothing needs
+/// you, and each says `words` on its chip and head and `line` under them.
+fn breaks_the_calm(s: &Snapshot, words: &str, line: &str) {
+    for size in SIZES {
+        let p = page(s, size);
+        // A long line wraps: its words are read with the runs of spaces closed.
+        let p = words_of_column(&p);
+        says(
+            &p,
+            &[&format!("● {words}"), &format!("Not calm: {words}."), line],
+            &["Nothing needs you", "nothing needs you"],
+        );
+    }
+}
+
+#[test]
+fn a_silent_orchestrator_breaks_the_calm() {
+    // Nobody unlaunched is live, with work ready: today's rule.
+    let quiet = |v: &mut Value| {
+        agent(v, "mac:orchestrator")["last_seen"] = ago(13);
+        agent(v, "build-box:orchestrator")["last_seen"] = ago(12);
+    };
+    let s = one(|v| {
+        not_blocked(v);
+        quiet(v);
+    });
+    breaks_the_calm(&s, "orchestrator silent", "● build-box:orchestrator silent");
+    says(
+        &page(&s, (171, 57)),
+        &["· 1st responder silent 10m, work waiting"],
+        &["another live"],
+    );
+    // Every screen's chip says so, not "nothing needs you".
+    for screen in [Screen::Agents, Screen::Health, Screen::Graph, Screen::Inbox] {
+        // The graph's chip is on its first row, the others' on the second.
+        let head = lines(&frame(&s, screen, (171, 57), Mode::Light))[..2].join("\n");
+        says(&head, &["● orchestrator silent"], &["nothing needs you"]);
+    }
+    // With something that needs you, it follows the chip.
+    let line = attention(&one(quiet), Screen::Overview, 171);
+    says(&line, &["◆ 1 need you   ● silent"], &[]);
+    // An old answer says nothing of who is silent.
+    let stale = one(|v| {
+        not_blocked(v);
+        quiet(v);
+        v["answered_at"] = ago(5);
+    });
+    says(
+        &page(&stale, (171, 57)),
+        &["can't vouch"],
+        &["● orchestrator silent"],
+    );
+}
+
+#[test]
+fn a_projects_silent_orchestrator_breaks_the_calm() {
+    let s = two(|v| {
+        not_blocked(v);
+        agent(v, "build-box:orchestrator")["last_seen"] = ago(12);
+    });
+    breaks_the_calm(&s, "ops silent", "● ops: build-box:orchestrator silent");
+    says(
+        &page(&s, (171, 57)),
+        &["· a busy project's 1st quiet, another live"],
+        &[],
+    );
+    let both = two(|v| {
+        not_blocked(v);
+        watch(v, "mac:orchestrator", &["app"]);
+        agent(v, "build-box:orchestrator")["last_seen"] = ago(12);
+    });
+    says(
+        &page(&both, (171, 57)),
+        &[
+            "● 2 projects silent",
+            "Not calm: 2 projects silent.",
+            "● ops: build-box:orchestrator",
+            "● web: build-box:orchestrator",
+        ],
+        &[],
+    );
+    // Calm again with both live.
+    says(
+        &page(&two(not_blocked), (171, 57)),
+        &["✓ nothing needs you", "Nothing needs you."],
+        &["● ops silent", "● orchestrator silent"],
+    );
+}
+
+/// The left column's words (the whole of a narrow page), its wrapped lines joined.
+fn words_of_column(page: &str) -> String {
+    let column: Vec<&str> = page
+        .lines()
+        .map(|l| l.split('│').next().unwrap_or(l))
+        .collect();
+    let words = column.join(" ");
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }

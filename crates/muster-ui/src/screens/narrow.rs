@@ -9,7 +9,8 @@ use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
-    more_marker, not_yet, push_words, responder_words, section, team, unread_words, window,
+    more_marker, not_yet, push_words, responder_words, section, silent_lines, team, unread_words,
+    window,
 };
 use crate::canvas::{Canvas, List, Pen, Pixels, Target};
 use crate::graphic::{Axis, Graphic, Tone};
@@ -149,6 +150,7 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         } else {
             y + 1
         };
+        let y = silent_lines(m, c, x, y, room);
         let receipt = "0 blocked on a person · asks: not available yet";
         c.text_in(x, y, receipt, room, Pen::new(Ink::Fg3));
         return y + 2;

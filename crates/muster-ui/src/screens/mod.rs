@@ -21,6 +21,7 @@ use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
 
+use crate::attention;
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::model::{Freshness, Model, SEEN_WITHIN, Yours};
 use crate::theme::Ink;
@@ -240,9 +241,70 @@ fn liveness(model: &Model<'_>) -> (&'static str, String, Ink) {
     }
 }
 
-/// The attention chip: how many things need the human, or that nothing does.
+/// A silent orchestrator, when one of the UI's own interrupt rules holds (07;
+/// docs/ui/DESIGN.md, section 12): what the chip and the head call it, and a line each.
+struct Silent {
+    words: String,
+    lines: Vec<String>,
+}
+
+impl Silent {
+    const GLOBAL: &str = "orchestrator silent";
+
+    /// The rules that hold on a fresh answer: an old one says nothing of who is silent.
+    fn now(model: &Model<'_>) -> Option<Self> {
+        if !matches!(model.freshness, Freshness::Live { .. }) {
+            return None;
+        }
+        if let Some(line) = attention::silent(model) {
+            return Some(Self {
+                words: Self::GLOBAL.to_owned(),
+                lines: vec![line],
+            });
+        }
+        let quiet = attention::quiet_projects(model);
+        let words = match quiet.as_slice() {
+            [] => return None,
+            [(project, _)] => format!("{project} silent"),
+            many => format!("{} projects silent", many.len()),
+        };
+        Some(Self {
+            words,
+            lines: quiet.into_iter().map(|(_, line)| line).collect(),
+        })
+    }
+
+    /// What it adds to a chip that already says something.
+    fn short(&self) -> &str {
+        if self.words == Self::GLOBAL {
+            "silent"
+        } else {
+            &self.words
+        }
+    }
+}
+
+/// The attention chip: how many things need the human, or that nothing does. A silent
+/// orchestrator takes the place of "nothing needs you", and else follows the chip.
 fn chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
     let n = model.needs_you.len();
+    let silent = Silent::now(model);
+    let alarm = Pen::bold(Ink::Pane).on(Ink::Alarm);
+    if let Some(silent) = &silent
+        && n == 0
+        && failing_words(model).is_none()
+    {
+        return c.text(x, y, &format!(" ● {} ", silent.words), alarm);
+    }
+    let end = state_chip(model, c, x, y, n);
+    match silent {
+        Some(silent) => c.text(end + 1, y, &format!(" ● {} ", silent.short()), alarm),
+        None => end,
+    }
+}
+
+/// The chip without the silent orchestrator.
+fn state_chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, n: usize) -> u16 {
     if matches!(model.freshness, Freshness::CannotVouch { .. }) {
         let text = if n == 0 {
             " ● can't vouch ".to_owned()
@@ -286,16 +348,35 @@ fn failing_words(model: &Model<'_>) -> Option<String> {
 }
 
 /// The calm's headline when nothing is blocked on the human, and its ink: the calm
-/// itself, the calm of the last good answer when it can't vouch, or a failing check,
-/// which breaks it (the receipt lists "a health check reaches fail" among what would).
+/// itself, the calm of the last good answer when it can't vouch, or a failing check or
+/// a silent orchestrator, which break it (the receipt lists both among what would).
 fn calm_head(model: &Model<'_>) -> (String, Ink) {
     if !matches!(model.freshness, Freshness::Live { .. }) {
         return ("Nothing needed you then.".to_owned(), Ink::Fg3);
     }
-    match failing_words(model) {
-        Some(words) => (format!("Not calm: {words}."), Ink::Alarm),
-        None => ("Nothing needs you.".to_owned(), Ink::Fg),
+    let silent = Silent::now(model).map(|s| s.words);
+    let broken: Vec<String> = failing_words(model).into_iter().chain(silent).collect();
+    if broken.is_empty() {
+        ("Nothing needs you.".to_owned(), Ink::Fg)
+    } else {
+        (format!("Not calm: {}.", broken.join(", ")), Ink::Alarm)
     }
+}
+
+/// The silent orchestrator under the calm's headline, from row `y`; returns the row
+/// after it, `y` when none is.
+fn silent_lines(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, room: u16) -> u16 {
+    let mut y = y;
+    for line in Silent::now(model).map(|s| s.lines).unwrap_or_default() {
+        for (i, part) in wrap(&line, room.saturating_sub(2)).iter().enumerate() {
+            if i == 0 {
+                c.text(x, y, "●", Pen::bold(Ink::Alarm));
+            }
+            c.text(x + 2, y, part, Pen::bold(Ink::Alarm));
+            y += 1;
+        }
+    }
+    y
 }
 
 /// The failing checks, one line each, `✕ name  detail`, from row `y`, at most `most`;

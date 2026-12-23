@@ -24,7 +24,8 @@ use ratatui_core::layout::Rect;
 use super::machines::{self, Form as MachineForm};
 use super::{
     Screen, TOO_OLD, calm_head, check_mark, failing_lines, idle_words, key_row, more_marker,
-    not_yet, push_words, responder_words, section, tab_row, team, unread_words, window, wrap,
+    not_yet, push_words, responder_words, section, silent_lines, tab_row, team, unread_words,
+    window, wrap,
 };
 use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
@@ -350,6 +351,7 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     } else {
         y
     };
+    let y = silent_lines(m, c, x, y + 1, w) - 1;
     let checked = m.snapshot.answered_at.map_or_else(
         || "never answered".to_owned(),
         |at| {
@@ -372,11 +374,19 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     y += 1;
     section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
     y += 1;
-    for rule in [
+    let silent = format!("1st responder silent {}, work waiting", short(SEEN_WITHIN));
+    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
+    let project = m
+        .team
+        .several()
+        .map(|_| "a busy project's 1st quiet, another live");
+    let rules = [
         "a worker blocks on a person",
         "a health check reaches fail",
         "an answer over 30 s old: it can't vouch",
-    ] {
+        &silent,
+    ];
+    for rule in rules.into_iter().chain(project) {
         c.text(x, y, "·", Pen::new(Ink::Fg3));
         c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
         y += 1;

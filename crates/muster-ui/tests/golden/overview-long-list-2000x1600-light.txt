@@ -19,28 +19,28 @@
  · a worker blocks on a person              │ ▌ ◑ debian:extra-04                                                                      14m
  · a health check reaches fail              │ ▌   mus-904  D6: peer-check modes (tailscale, local, token)
  · an answer over 30 s old: it can't vouch  │ ▌   34m progress local mode's socket dir: mode 700 check written
- → pushed while closed  to rex              │ ───────────────────────────────────────────────────────────────────────────────────────────────
-                                            │  ↓ +12 more · j
- YOU CAN LEAVE FOR ──────────────────────── │  ready queue 5 · idle workers 0
- next known  17:44 uwb-151 lease ends       │
- estimate    not available yet              │ MACHINES load per CPU · last hour ─────────────────────────────────────────────────────────────
-                                            │ busy  ▲ cpu 10m  mem 50% · swap 70% · disk 50%
- RECORDED · LAST 2 H 22 ─────────────────── │ 1.90 / CPU
- 17:22  closed   mus-2                      │
- 17:22  closed   uwb-2                      │ full  ▲ memory, disk 10m  mem 93% · disk 94% · swap 70%
- 17:22  closed   gfs-301                    │ 0.25 / CPU
- 17:20  claimed  mus-96 by mac:pr71-audit   │
- 17:20  claimed  mus-902 by debian:extra-02 │ quiet  silent 24m  mem 50% · swap 70% · disk 50%
- 17:03  claimed  mus-95 by debian:codex-c4… │ 0.50 / CPU
+ · 1st responder silent 10m, work waiting   │ ───────────────────────────────────────────────────────────────────────────────────────────────
+ → pushed while closed  to rex              │  ↓ +12 more · j
+                                            │  ready queue 5 · idle workers 0
+ YOU CAN LEAVE FOR ──────────────────────── │
+ next known  17:44 uwb-151 lease ends       │ MACHINES load per CPU · last hour ─────────────────────────────────────────────────────────────
+ estimate    not available yet              │ busy  ▲ cpu 10m  mem 50% · swap 70% · disk 50%
+                                            │ 1.90 / CPU
+ RECORDED · LAST 2 H 22 ─────────────────── │
+ 17:22  closed   mus-2                      │ full  ▲ memory, disk 10m  mem 93% · disk 94% · swap 70%
+ 17:22  closed   uwb-2                      │ 0.25 / CPU
+ 17:22  closed   gfs-301                    │
+ 17:20  claimed  mus-96 by mac:pr71-audit   │ quiet  silent 24m  mem 50% · swap 70% · disk 50%
+ 17:20  claimed  mus-902 by debian:extra-02 │ 0.50 / CPU
+ 17:03  claimed  mus-95 by debian:codex-c4… │
  handled for you  not available yet         │
-                                            │
- BOARD ──────────────────────────────────── │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────────────────
- gfs  141/161 closed                        │ 17:44  ○ uwb-151 lease ends
- mus  74/144 closed                         │          mac:uwb-fw-ota · unless renewed
- uwb  168/208 closed                        │ 17:44  ○ uwb-903 lease ends
- ■ closed  ■ claimed  ■ ready  ■ waiting    │          debian:extra-03 · unless renewed
- ■ on you                                   │ 18:00  ○ mus-132 deferral ends
-                                            │          deferred work 0
+                                            │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────────────────
+ BOARD ──────────────────────────────────── │ 17:44  ○ uwb-151 lease ends
+ gfs  141/161 closed                        │          mac:uwb-fw-ota · unless renewed
+ mus  74/144 closed                         │ 17:44  ○ uwb-903 lease ends
+ uwb  168/208 closed                        │          debian:extra-03 · unless renewed
+ ■ closed  ■ claimed  ■ ready  ■ waiting    │ 18:00  ○ mus-132 deferral ends
+ ■ on you                                   │          deferred work 0
                                             │ projections not available yet · ready queue run-out
                                             │
                                             │ VITALS gray = within normal · dashed = limit ──────────────────────────────────────────────────
