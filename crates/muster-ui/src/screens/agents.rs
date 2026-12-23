@@ -1253,18 +1253,35 @@ fn past_row(page: &mut Page<'_, '_>, past: &Past) {
         seen,
         Pen::new(Ink::Fg3),
     );
-    let note = Line::default().put(
-        cols.agent + 1,
-        w.saturating_sub(cols.agent + 1),
-        format!(
-            "no claim · last held {}, {} {}",
-            past.task,
-            past.how,
-            when(m, past.at)
-        ),
-        Pen::new(Ink::Fg3),
+    let mut note = format!(
+        "no claim · last held {}, {} {}",
+        past.task,
+        past.how,
+        when(m, past.at)
     );
-    page.row(&past.member.agent, [head, note]);
+    let at = cols.agent + 1;
+    let room = w.saturating_sub(at);
+    // Cut to one line as ever, but what the count leaves out is said in full.
+    let text = if uncounted(m, past) {
+        note = format!("{note} · {UNCOUNTED}");
+        folded(&note, room)
+    } else {
+        vec![note]
+    };
+    let mut lines = vec![head];
+    for text in text {
+        lines.push(Line::default().put(at, room, text, Pen::new(Ink::Fg3)));
+    }
+    page.row(&past.member.agent, lines);
+}
+
+/// What the row of an idle worker that `idle` leaves out says of it.
+const UNCOUNTED: &str = "no launcher, not in the idle count";
+
+/// Whether `past` reads as idle while the overview's count of idle workers, which this
+/// tab shows, leaves it out: no launcher started it.
+fn uncounted(m: &Model<'_>, past: &Past) -> bool {
+    past.member.launcher.is_none() && past.member.live(m.now)
 }
 
 /// The finished workers: one line, or each on its own when open.
@@ -2157,7 +2174,14 @@ fn narrow_past(page: &mut Page<'_, '_>, past: &Past) {
         format!("{state} {ago} · {}", past.task),
         Pen::new(Ink::Fg3),
     );
-    page.row(&past.member.agent, [line]);
+    let mut lines = vec![line];
+    if uncounted(m, past) {
+        let room = w.saturating_sub(slim.name);
+        for text in folded(UNCOUNTED, room) {
+            lines.push(Line::default().put(slim.name, room, text, Pen::new(Ink::Fg3)));
+        }
+    }
+    page.row(&past.member.agent, lines);
 }
 
 fn narrow_finished(page: &mut Page<'_, '_>, all: &[&Past], expand: bool) {

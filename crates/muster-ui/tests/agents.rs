@@ -654,6 +654,31 @@ fn with_several_the_attention_line_names_who_answers_for_what_needs_you() {
 }
 
 #[test]
+fn an_idle_worker_run_by_hand_says_the_idle_count_leaves_it_out() {
+    const SAID: &str = "no launcher, not in the idle count";
+    let (launched, _) = page(&fixture("agents"), 171, 70, &mut Options::default());
+    assert!(!launched.contains(SAID), "{launched}");
+    let s = world(|v| agent(v, "mac:app-onboard")["launcher"] = Value::Null);
+    assert_eq!(places(&team(&s), "mac:app-onboard"), ["app idle"]);
+    assert_eq!(overview_idle(&s), "1");
+    for cols in [171, 54] {
+        let (text, _) = page(&s, cols, 90, &mut Options::default());
+        assert!(text.contains("idle 1 "), "{cols}\n{text}");
+        assert!(text.contains(SAID), "{cols}\n{text}");
+    }
+    // Finished, it isn't read as idle: nothing to explain.
+    let s = world(|v| agent(v, "mac:app-search")["launcher"] = Value::Null);
+    let mut open = Options {
+        expand: true,
+        ..Options::default()
+    };
+    for cols in [171, 54] {
+        let (text, _) = page(&s, cols, 90, &mut open);
+        assert!(!text.contains(SAID), "{cols}\n{text}");
+    }
+}
+
+#[test]
 fn a_retired_agent_is_not_on_the_tab() {
     for id in ["mac:app-login", "mac:scratch-1", "mac:orchestrator"] {
         // Its claim would still place its holder, so none is left to it.
