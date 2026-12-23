@@ -223,17 +223,18 @@ Four notice kinds join the set ([Notices](notices.md#notice-kinds)), each sent f
 | `answered` | the asker | Its decision was answered, with the answer: the notice [Notices](notices.md#notice-kinds) reserved for `muster ask` |
 | `sent_back` | the holder | The run went back to the holder's `work` step, or voided the spawned task it holds, with the reason |
 
-`step`, and `decision` for `person`, are opt-in, as `claimed` and `health` are, because a busy project makes many. The orchestrator subscribes to `step`, and the person to `decision`, usually as `mac:human` with a webhook to a phone. `answered`, `sent_back` and a `decision` to a named agent follow their recipient, as the holder-only kinds do, and can't be subscribed to. For [webhook urgency](notices.md#webhook-filters-and-quiet-hours), `decision` and a breach's `step` are `urgent`, and the rest are `normal`. A spawned audit task is created ready, so the existing `ready` notice already tells the orchestrator to start an auditor. `ready` has one more trigger for this: a run sent back to a `work` step that nobody holds makes its task ready ([Readiness](#readiness)).
+`step`, and `decision` for `person`, are opt-in, as `claimed` and `health` are, because a busy project makes many. The orchestrator subscribes to `step`, and the person to `decision`, usually as `mac:human` with a webhook to a phone. `answered`, `sent_back` and a `decision` to a named agent follow their recipient, as the holder-only kinds do, and can't be subscribed to. For [webhook urgency](notices.md#webhook-filters-and-quiet-hours), `decision` and a breach's `step` are `urgent`, and the rest are `normal`. A spawned audit task is created ready, so the existing `ready` notice already tells the orchestrator to start an auditor. `ready` has one more trigger for this: a run that comes to a `work` step, sent back or on its way, makes its task ready if nobody holds it ([Readiness](#readiness)).
 
 ### What step 3 settled
 
-The design left these open. Each is the reading closest to its text:
+The design left these open. The user decided on `ready` and on quiet hours on 2026-12-23, after the audit of PR #798, and kept the rest as built:
 
 - **What the lines say is stored with the notice,** in a `detail` field of at most 200 characters (migration `0014`): the event itself holds only what changed, so an inbox that read it back would have to read the task's history for each line.
 - **An auditor whose own verdict ends its audit's round isn't sent `sent_back`,** whether it passed or failed the step, though it still holds the audit. Only what somebody else did to the round is: a new head, a retry, a breach, a detach, an abandoning close. A new head the auditor reported itself counts among them, since the round it opens needs a fresh auditor.
-- **`ready` has the one trigger above.** A pass that enters a later `work` step, and a detach while the run waits, can leave a task ready too. Those are a `step` notice, and no `ready`.
+- **`ready` is sent whenever a run comes to a `work` step from a step of another kind,** and nobody holds the task: sent back, or passed on to a later `work` step. A detach and a breach can leave a task ready too, and send only their `step`: a person should look first. Its holder isn't told of a later `work` step.
+- **A `decision` obeys quiet hours,** though it is urgent: one raised in them is never pushed, and waits in the inbox. A webhook setting that lets decisions through is a task of its own.
 - **A retry of a `work` step** sends its holder `sent_back`, since its round starts again. With no holder the task was ready already, so nothing says `ready` again.
-- **A failure that leads through a `decision` step** which passes on its own is judged by where its commit leaves the run.
+- **A run sent back through a `decision` step** sends `sent_back` or `ready` when it is at a `work` step again: in the same commit if the `decision` step passes on its own, and otherwise with the answer that lets it on. The reason is the one it was sent back for.
 - **For `person`, a run that reaches its `decision` step** makes one notice, which names every open decision by its number.
 - **Nobody is left out for its own act:** an agent that answers its own question is sent `answered`.
 
