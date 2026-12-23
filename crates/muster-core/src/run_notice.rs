@@ -1,8 +1,8 @@
 //! The notices of a task's procedure run and of its decisions (docs/procedures.md, "Events and
 //! notices"), sans I/O: `step`, `decision`, `answered`, `sent_back`, and the `ready` of a run
-//! sent back to a `work` step nobody holds.
+//! that comes to a `work` step nobody holds.
 //!
-//! `musterd` gives [`run_notices`] what one run event says ([`RunMove`]), where its commit left
+//! `musterd` gives [`run_notices`] what one run event says ([`RunMove`]), where its commit found
 //! the run, and what the task's history says up to then ([`Past`]). Nothing here is about the
 //! moment the notifier reads the event, but [`RunFacts::ready`] and who holds a voided task:
 //! a notifier that catches up says what happened, not what holds since.
@@ -63,6 +63,17 @@ pub struct Past {
     pub run: Option<RunLabel>,
     /// The numbers of the task's open decisions.
     pub open: BTreeSet<u32>,
+    /// The last time the run was sent back.
+    pub back: Option<Back>,
+}
+
+/// A run sent back, and how far it has come since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Back {
+    /// Why, as [`RunMove`] says it.
+    pub why: NoticeDetail,
+    /// The steps the run has left since.
+    pub left: BTreeSet<String>,
 }
 
 impl Past {
@@ -85,6 +96,9 @@ impl Past {
             }
             _ => {}
         }
+        if let Some(change) = RunMove::of(entry) {
+            self.moved(&change);
+        }
         let Some(after) = after else { return };
         if entry.verb.records_run()
             && let (Some(run), Some(head)) = (&mut self.run, after.get("head"))
@@ -99,6 +113,23 @@ impl Past {
                 .filter(|d| d.get("answered").and_then(Json::as_bool) == Some(false))
                 .filter_map(|d| u32::try_from(d.get("n")?.as_u64()?).ok())
                 .collect();
+        }
+    }
+}
+
+impl Past {
+    fn moved(&mut self, change: &RunMove) {
+        if change.ended.is_some() || change.verb == EventVerb::ProcedureStarted {
+            self.back = None;
+        } else if change.sends_back() && (change.from != change.step || self.back.is_none()) {
+            self.back = Some(Back {
+                why: NoticeDetail::new(&change.why()),
+                left: BTreeSet::new(),
+            });
+        } else if let Some(back) = &mut self.back
+            && change.from != change.step
+        {
+            back.left.insert(change.from.clone());
         }
     }
 }
@@ -169,8 +200,13 @@ impl RunMove {
         }
     }
 
+    /// The step the run was at before the event, and none for the event that starts it.
+    pub fn origin(&self) -> Option<&str> {
+        (self.verb != EventVerb::ProcedureStarted).then_some(self.from.as_str())
+    }
+
     /// Whether the event sent the run back: a failure, a new head or a retry.
-    pub const fn sends_back(&self) -> bool {
+    const fn sends_back(&self) -> bool {
         matches!(self.verb, EventVerb::StepFailed | EventVerb::StepReset)
     }
 
@@ -234,29 +270,35 @@ pub struct RunFacts<'a> {
     pub entry: &'a HistoryEntry,
     /// What it says.
     pub change: &'a RunMove,
-    /// What the last run event of the same commit about the task says: this one, unless a
-    /// `decision` step passed on its own after it.
-    pub landing: &'a RunMove,
+    /// Whether it is the last run event of its commit about the task, so the run stays where
+    /// it says: a `decision` step can pass on its own after it.
+    pub last: bool,
+    /// The step the run was at when the commit began, and none if the commit started the run.
+    pub origin: Option<&'a str>,
     /// The run, as of the event.
     pub run: Option<&'a RunLabel>,
     /// The definition it follows.
     pub definition: Option<&'a ProcedureDef>,
+    /// The last time the run was sent back, this event included.
+    pub back: Option<&'a Back>,
     /// Who held the task when the event's commit moved the run.
     pub holder: Option<&'a AgentId>,
     /// Who holds [`RunMove::voided`].
     pub voided_holder: Option<&'a AgentId>,
     /// The numbers of the decisions that were open then and wait on a person.
     pub asks_person: &'a BTreeSet<u32>,
-    /// Whether the task is ready now. Read for an event that sent the run back.
+    /// Whether the task is ready now. Read for a commit's last event, when nobody held it.
     pub ready: bool,
 }
 
 /// The notices one run event makes, created at `now`:
 ///
 /// - `step` to its subscribers, for each move and each end of the run;
-/// - `sent_back` to the task's holder, if the commit sent the run back to a `work` step, and to
-///   the holder of the spawned task whose round it made void, naming that task;
-/// - `ready` to its subscribers, if nobody held the task and it wasn't at a `work` step already;
+/// - `sent_back` to the task's holder, once the run it was sent back in is at a `work` step
+///   again, in the commit that sent it back or in a later one, and to the holder of the spawned
+///   task whose round the event made void, naming that task;
+/// - `ready` to its subscribers, if the commit brought the run to a `work` step from a step of
+///   another kind and nobody held the task;
 /// - `decision` to its subscribers, if the run entered a `decision` step with a question open to
 ///   a person.
 pub fn run_notices(
@@ -264,7 +306,7 @@ pub fn run_notices(
     subscriptions: &[Subscription],
     now: Timestamp,
 ) -> Vec<NewNotice> {
-    let (entry, change, landing) = (facts.entry, facts.change, facts.landing);
+    let (entry, change) = (facts.entry, facts.change);
     let Some(task) = entry.task.as_ref().map(|t| &t.id) else {
         return Vec::new();
     };
@@ -292,16 +334,25 @@ pub fn run_notices(
     if change.is_a_step() {
         told.extend(to_subscribers(NoticeKind::Step, &change.line(facts.run)));
     }
-    if change.sends_back() && kind_of(&landing.step) == Some(StepKind::Work) {
+    let is_work = |name: &str| kind_of(name) == Some(StepKind::Work);
+    if facts.last && change.entered && is_work(&change.step) {
         if let Some(holder) = facts.holder {
-            let detail = format!(
-                "sent back to {} (round {}): {}",
-                landing.step,
-                landing.rounds.1,
-                change.why()
-            );
-            told.push(to(holder.clone(), NoticeKind::SentBack, task, &detail));
-        } else if facts.ready && kind_of(&change.from) != Some(StepKind::Work) {
+            // Sent back, it may have waited at a `decision` step on the way. A `work` step it
+            // left since is where it came back to, and from there it goes on.
+            let waited = facts
+                .back
+                .filter(|back| change.rounds.1 > 1 && !back.left.iter().any(|name| is_work(name)));
+            let why = if change.sends_back() {
+                Some(change.why())
+            } else {
+                waited.map(|back| back.why.as_str().to_owned())
+            };
+            if let Some(why) = why {
+                let (step, round) = (&change.step, change.rounds.1);
+                let detail = format!("sent back to {step} (round {round}): {why}");
+                told.push(to(holder.clone(), NoticeKind::SentBack, task, &detail));
+            }
+        } else if facts.ready && facts.origin.is_some_and(|origin| !is_work(origin)) {
             let source = event_source(&entry.id);
             told.extend(ready_notices(
                 task,

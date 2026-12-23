@@ -72,7 +72,10 @@ fn moved(verb: EventVerb, from: &str, to: &str, more: (Json, Json)) -> HistoryEn
 
 struct Case {
     entry: HistoryEntry,
-    landing: Option<HistoryEntry>,
+    last: bool,
+    /// Where the commit found the run, if not where the event did.
+    origin: Option<Option<&'static str>>,
+    back: Option<Back>,
     holder: Option<&'static str>,
     voided_holder: Option<&'static str>,
     asks: BTreeSet<u32>,
@@ -83,7 +86,9 @@ impl Case {
     fn of(entry: HistoryEntry) -> Self {
         Self {
             entry,
-            landing: None,
+            last: true,
+            origin: None,
+            back: None,
             holder: None,
             voided_holder: None,
             asks: BTreeSet::new(),
@@ -94,10 +99,6 @@ impl Case {
     /// Who is told what: the recipient, the kind and the notice's line.
     fn told(&self) -> Vec<(String, NoticeKind, String)> {
         let change = RunMove::of(&self.entry).unwrap();
-        let landing = self
-            .landing
-            .as_ref()
-            .map_or_else(|| change.clone(), |entry| RunMove::of(entry).unwrap());
         let (holder, voided_holder) = (self.holder.map(agent), self.voided_holder.map(agent));
         let run = RunLabel {
             name: "pr".into(),
@@ -107,9 +108,11 @@ impl Case {
         let facts = RunFacts {
             entry: &self.entry,
             change: &change,
-            landing: &landing,
+            last: self.last,
+            origin: self.origin.unwrap_or(change.origin()),
             run: Some(&run),
             definition: Some(&definition()),
+            back: self.back.as_ref(),
             holder: holder.as_ref(),
             voided_holder: voided_holder.as_ref(),
             asks_person: &self.asks,
@@ -252,52 +255,118 @@ fn a_run_sent_back_to_work_tells_its_holder_or_says_the_task_is_ready() {
     );
     assert_eq!(case.lines(NoticeKind::Ready), [""; 0]);
 
-    // Back to a check, or forward to work: neither is a run sent back to work.
+    // Back to a check isn't back to work, and forward to work isn't back.
     for (verb, from, to) in [
         (EventVerb::StepReset, "audit", "ci"),
         (EventVerb::StepPassed, "decisions", "polish"),
     ] {
         case.entry = moved(verb, from, to, none());
         assert_eq!(case.lines(NoticeKind::SentBack), [""; 0], "{to}");
-        case.holder = None;
-        assert_eq!(case.lines(NoticeKind::Ready), [""; 0], "{to}");
-        case.holder = Some("mac:worker");
     }
-    // From one work step to another the task was ready already.
-    case.entry = moved(EventVerb::StepReset, "polish", "build", none());
-    assert_eq!(
-        case.lines(NoticeKind::SentBack),
-        ["uwb-1: sent back to build (round 1): the run was reset"]
-    );
-    case.holder = None;
-    assert_eq!(case.lines(NoticeKind::Ready), [""; 0]);
 }
 
-/// A failure can lead to a `decision` step that passes on its own: where the commit leaves the
-/// run is what counts, and the reason is the failure's.
+/// Whatever brings a run to a `work` step from a step of another kind makes its task ready, if
+/// nobody holds it. A run that ends is for a person to look at first.
 #[test]
-fn a_run_sent_back_through_a_decision_step_lands_where_its_commit_ends() {
-    let mut case = Case::of(moved(
-        EventVerb::StepFailed,
-        "polish",
-        "decisions",
-        because("no"),
-    ));
-    case.holder = Some("mac:worker");
-    case.asks = BTreeSet::from([1]);
-    assert_eq!(case.lines(NoticeKind::SentBack), [""; 0]);
-    assert_eq!(case.lines(NoticeKind::Decision).len(), 1);
-    case.asks.clear();
-    case.landing = Some(moved(EventVerb::StepPassed, "decisions", "polish", none()));
+fn a_run_that_comes_to_work_makes_its_task_ready() {
+    let ready = |verb, from: &str, to: &str, more: (Json, Json)| {
+        let mut case = Case::of(moved(verb, from, to, more));
+        case.ready = true;
+        case
+    };
+    let said = ["uwb-1: ready"];
+    let mut arrives = ready(EventVerb::StepPassed, "decisions", "polish", none());
+    assert_eq!(arrives.lines(NoticeKind::Ready), said);
+    let back = ready(EventVerb::StepReset, "ci", "build", none());
+    assert_eq!(back.lines(NoticeKind::Ready), said);
+    // It was ready before the commit too, or the commit started the run.
+    for origin in [Some("build"), None] {
+        arrives.origin = Some(origin);
+        assert_eq!(arrives.lines(NoticeKind::Ready), [""; 0], "{origin:?}");
+    }
+    arrives.origin = None;
+    arrives.last = false;
+    assert_eq!(arrives.lines(NoticeKind::Ready), [""; 0], "it went on");
+    for (verb, from, to, more) in [
+        (EventVerb::StepReset, "polish", "build", none()),
+        (
+            EventVerb::StepReset,
+            "build",
+            "build",
+            (json!({"round": 1}), json!({"round": 2})),
+        ),
+        (EventVerb::StepPassed, "build", "ci", none()),
+        (EventVerb::StepReported, "build", "build", none()),
+        (
+            EventVerb::ProcedureDetached,
+            "ci",
+            "ci",
+            (Json::Null, json!({"ended": "detached"})),
+        ),
+        (
+            EventVerb::StepBreached,
+            "ci",
+            "ci",
+            (Json::Null, json!({"ended": "breached"})),
+        ),
+    ] {
+        let case = ready(verb, from, to, more);
+        assert_eq!(
+            case.lines(NoticeKind::Ready),
+            [""; 0],
+            "{verb:?} {from} {to}"
+        );
+    }
+}
+
+/// A run sent back may wait at a `decision` step before it is at a `work` step again: its
+/// holder is told then, and why it was sent back. The next `work` step is just its way on.
+#[test]
+fn a_run_sent_back_tells_its_holder_when_it_is_at_work_again() {
+    let mut past = Past::default();
+    let round = |n: u32| (Json::Null, json!({ "round": n }));
+    let mut sent_back = |entry: HistoryEntry| {
+        past.then(&entry);
+        let mut case = Case::of(entry);
+        case.holder = Some("mac:worker");
+        case.back.clone_from(&past.back);
+        case.lines(NoticeKind::SentBack)
+    };
+    let silent = [""; 0];
+    let red = moved(EventVerb::StepFailed, "polish", "decisions", because("red"));
+    assert_eq!(sent_back(red.clone()), silent, "it waits");
+    // Asked again there, it is still back for the same reason.
+    let retried = (json!({"round": 1}), json!({"round": 2}));
+    let retry = moved(EventVerb::StepReset, "decisions", "decisions", retried);
+    assert_eq!(sent_back(retry), silent);
+    let on = |n| moved(EventVerb::StepPassed, "decisions", "polish", round(n));
+    let line = "uwb-1: sent back to polish (round 2): red";
+    assert_eq!(sent_back(on(2)), [line]);
+    // Back to `build`, told at once, and from there on to `polish` again.
+    let build = moved(EventVerb::StepFailed, "polish", "build", because("again"));
     assert_eq!(
-        case.lines(NoticeKind::SentBack),
-        ["uwb-1: sent back to polish (round 1): no"]
+        sent_back(build),
+        ["uwb-1: sent back to build (round 1): again"]
     );
     assert_eq!(
-        case.lines(NoticeKind::Decision),
-        [""; 0],
-        "it went straight on"
+        sent_back(moved(EventVerb::StepPassed, "build", "ci", none())),
+        silent
     );
+    assert_eq!(
+        sent_back(moved(EventVerb::StepPassed, "ci", "polish", round(3))),
+        silent
+    );
+    // A step it hasn't been at isn't one it comes back to.
+    assert_eq!(
+        sent_back(moved(EventVerb::StepReset, "ci", "decisions", none())),
+        silent
+    );
+    assert_eq!(sent_back(on(1)), silent);
+    // Another run knows nothing of it.
+    sent_back(red);
+    let start = json!({"name": "pr", "version": 1, "step": "decisions", "round": 1, "ended": null});
+    sent_back(entry(EventVerb::ProcedureStarted, Json::Null, start));
+    assert_eq!(sent_back(on(2)), silent);
 }
 
 #[test]

@@ -969,6 +969,61 @@ async fn a_failure_through_a_decision_step_sends_the_holder_back_to_work() {
     assert_eq!(rig.inbox(WORKER).await, [back]);
 }
 
+/// A run sent back that waits at a `decision` step: the answer that lets it on to its `work`
+/// step tells the holder why it is back there, or says the task is ready if nobody holds it. A
+/// later `work` step the run comes to is ready too, and isn't news to who holds the task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_waited_on_an_answer_tells_who_is_to_work_again() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    rig.announcing(&[(ORCH, &["ready"])]).await;
+    let asks = json!({"name": "asks", "step": [
+        {"name": "ask", "kind": "decision", "next": "build"},
+        {"name": "build", "kind": "work", "next": "ci"},
+        {"name": "ci", "kind": "check", "by": "anyone", "next": "polish", "on_fail": "ask"},
+        {"name": "polish", "kind": "work", "next": "final"},
+        {"name": "final", "kind": "decision"}]});
+    let path = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", path, Some(asks), 200)
+        .await;
+    for title in ["held", "free"] {
+        let task = json!({"project": "uwb", "title": title, "procedure": "asks"});
+        rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+            .await;
+    }
+    let working = rig.take(WORKER, "uwb-1").await;
+    rig.ready("uwb-2", 1).await;
+    let mut held = json!({"outcome": "pass", "report": "built"});
+    let mut free = held.clone();
+    held["token"] = working;
+    free["force"] = json!(true);
+    let green = json!({"outcome": "pass"});
+    for (task, built) in [("uwb-1", held), ("uwb-2", free)] {
+        rig.report(WORKER, task, "build", built.clone(), 200).await;
+        rig.raise(task, "How?", "person").await;
+        let red = json!({"outcome": "fail", "reason": "red"});
+        rig.report(ORCH, task, "ci", red, 200).await;
+        let answer = format!("{task}/decisions/1");
+        rig.answer(PERSON, &answer, json!({"answer": "so"})).await;
+        if task == "uwb-2" {
+            rig.ready(task, 2).await;
+        }
+        rig.report(WORKER, task, "build", built, 200).await;
+        rig.report(ORCH, task, "ci", green.clone(), 200).await;
+    }
+    rig.ready("uwb-2", 3).await;
+    rig.ready("uwb-1", 1).await;
+    assert_eq!(
+        rig.inbox(WORKER).await,
+        [
+            "answered: uwb-1: decision 1 answered: so",
+            "sent_back: uwb-1: sent back to build (round 2): red",
+            "answered: uwb-2: decision 1 answered: so",
+        ]
+    );
+}
+
 /// A notifier that comes to a run whose history is more than one reply may hold still says all
 /// of it, and to whom it concerned then: the worker that was sent back, not the one that holds
 /// the task by now. Each pass's event holds two reports of 1 MiB, and a reply 8 MiB.

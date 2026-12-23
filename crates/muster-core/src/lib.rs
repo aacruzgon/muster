@@ -63,7 +63,7 @@ pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
 pub use remote::{RemoteError, RepoRemote};
 pub use run_notice::{
-    Past, RunFacts, RunLabel, RunMove, decision_notices, is_imported, run_notices,
+    Back, Past, RunFacts, RunLabel, RunMove, decision_notices, is_imported, run_notices,
 };
 pub use search::{
     MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText, SearchTextError,

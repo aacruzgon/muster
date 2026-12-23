@@ -1870,15 +1870,19 @@ async fn run_event_notices<S: Store>(
         }
         None => None,
     };
-    let landing = set
+    // The commit's run events about the task, in order.
+    let mut moves: Vec<_> = set
         .entries
         .iter()
         .filter_map(|e| {
             let of = e.task.as_ref().filter(|t| &t.id == task)?;
             Some((of.position, RunMove::of(e)?))
         })
-        .max_by_key(|(position, _)| *position)
-        .map_or_else(|| change.clone(), |(_, last)| last);
+        .collect();
+    moves.sort_by_key(|(position, _)| *position);
+    let last = moves
+        .last()
+        .is_none_or(|(position, _)| *position == about.position);
     // A round that is void stays so and its task can't be claimed again, so whoever holds it
     // now held it then.
     let voided_holder = match change.voided() {
@@ -1897,13 +1901,15 @@ async fn run_event_notices<S: Store>(
         .filter(|d| past.open.contains(&d.n) && d.to == DecisionAddressee::Person)
         .map(|d| d.n)
         .collect();
-    let ready = change.sends_back() && ready_task(store, task, now).await?.is_some();
+    let ready = last && past.holder.is_none() && ready_task(store, task, now).await?.is_some();
     let facts = RunFacts {
         entry,
         change: &change,
-        landing: &landing,
+        last,
+        origin: moves.first().and_then(|(_, first)| first.origin()),
         run: run.as_ref(),
         definition: definition.as_ref(),
+        back: past.back.as_ref(),
         holder: past.holder.as_ref(),
         voided_holder: voided_holder.as_ref(),
         asks_person: &asks_person,
