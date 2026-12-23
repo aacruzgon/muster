@@ -162,6 +162,7 @@ fn notice(n: u64, kind: NoticeKind, task: &str, source: &str, at: Timestamp) -> 
         event: None,
         source: source.into(),
         created_at: at,
+        detail: None,
         health: None,
     }
     .numbered(NoticeNumber::new(n))
@@ -175,6 +176,7 @@ fn health(n: u64, level: HealthLevel, detail: &str, at: Timestamp) -> Notice {
         event: None,
         source: "notifier_lag@t".into(),
         created_at: at,
+        detail: None,
         health: Some(HealthChange {
             check: "notifier_lag".into(),
             level,

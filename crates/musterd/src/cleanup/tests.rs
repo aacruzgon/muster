@@ -150,6 +150,7 @@ async fn a_notice_is_kept_30_days_by_musterds_clock() {
         event: None,
         source: source.into(),
         created_at: at,
+        detail: None,
         health: None,
     };
     let young = t0() + SignedDuration::from_hours(1);

@@ -56,6 +56,7 @@ async fn notices(store: &SurrealStore, task: &TaskId) {
                 event: None,
                 source: "rev:1".into(),
                 created_at: at,
+                detail: None,
                 health: None,
             },
             NewNotice {
@@ -65,6 +66,7 @@ async fn notices(store: &SurrealStore, task: &TaskId) {
                 event: None,
                 source: "notifier_lag@t".into(),
                 created_at: at,
+                detail: None,
                 health: Some(HealthChange {
                     check: "notifier_lag".into(),
                     level: HealthLevel::Warn,

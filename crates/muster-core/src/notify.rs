@@ -92,7 +92,8 @@ pub fn revision_source(rev: Revision) -> String {
 ///   unblocked or reopened that is ready now ([`EventFacts::ready`]).
 ///
 /// A `ready` for the tasks a close leaves ready is [`ready_notices`]'s, since those are other
-/// tasks. An event that concerns no task makes none.
+/// tasks. A run's and a decision's events have their own rules, [`crate::run_notices`] and
+/// [`crate::decision_notices`]. An event that concerns no task makes none.
 pub fn event_notices(
     facts: &EventFacts<'_>,
     subscriptions: &[Subscription],
@@ -147,6 +148,7 @@ pub fn event_notices(
             source: event_source(&entry.id),
             created_at: now,
             health: None,
+            detail: None,
         })
         .collect()
 }
@@ -171,6 +173,7 @@ pub fn ready_notices(
             source: source.to_owned(),
             created_at: now,
             health: None,
+            detail: None,
         })
         .collect()
 }
@@ -192,6 +195,7 @@ pub fn lease_expiring(task: &TaskId, claim: &Claim, now: Timestamp) -> NewNotice
         source: lease_source(claim.lease_until),
         created_at: now,
         health: None,
+        detail: None,
     }
 }
 
@@ -215,7 +219,8 @@ const fn level(l: HealthLevel) -> &'static str {
 
 /// The one line that says what a notice tells, as the inbox shows it after its number and
 /// kind (docs/notices.md): `uwb-17: the lease ends in 4m`, and for `health`
-/// `health notifier_lag: warn (was ok): p95 22 s (120 notices)`.
+/// `health notifier_lag: warn (was ok): p95 22 s (120 notices)`. A run's or a decision's kind
+/// says its [`detail`](Notice::detail).
 pub fn summary(notice: &Notice) -> String {
     if let Some(h) = &notice.health {
         return format!(
@@ -225,6 +230,15 @@ pub fn summary(notice: &Notice) -> String {
             level(h.was),
             h.detail
         );
+    }
+    if let (Some(task), Some(detail)) = (&notice.task, &notice.detail) {
+        // A run's line starts with its procedure: `uwb-17 pr: ci → audit (head 3f2a1c9)`.
+        let colon = if notice.kind == NoticeKind::Step {
+            ""
+        } else {
+            ":"
+        };
+        return format!("{task}{colon} {}", detail.as_str());
     }
     let what = match notice.kind {
         NoticeKind::LeaseExpiring => match notice.source.parse::<Timestamp>() {
@@ -538,6 +552,7 @@ mod tests {
                 was: HealthLevel::Ok,
                 detail: "p95 22 s (120 notices)".into(),
             }),
+            detail: None,
         };
         assert_eq!(
             summary(&n.numbered(NoticeNumber::new(1902))),

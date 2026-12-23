@@ -51,6 +51,7 @@ fn notice(source: &str, created_at: Timestamp) -> NewNotice {
         event: None,
         source: source.into(),
         created_at,
+        detail: None,
         health: None,
     }
 }

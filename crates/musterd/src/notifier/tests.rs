@@ -2233,6 +2233,7 @@ fn queued(number: u64) -> crate::push::Outgoing {
             event: None,
             source: format!("s{number}"),
             created_at: t0(),
+            detail: None,
             health: None,
         },
         urgent: false,
@@ -2697,6 +2698,7 @@ impl Fx {
                 event: None,
                 source: source.into(),
                 created_at: at,
+                detail: None,
                 health: None,
             }])
             .await
@@ -3593,6 +3595,7 @@ async fn a_retry_leaves_the_notices_waiting_in_the_batch_to_their_push() {
         event: None,
         source: "ev-1".into(),
         created_at: fx.clock.now(),
+        detail: None,
         health: None,
     };
     notifier.deliver(vec![(new, None)], None).await.unwrap();

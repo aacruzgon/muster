@@ -113,6 +113,7 @@ impl Rig {
             source,
             created_at: now,
             health,
+            detail: None,
         };
         let until = now + jiff::SignedDuration::from_mins(4);
         let _ = self.store.deliver(vec![

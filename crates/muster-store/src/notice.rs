@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, EventId, HealthChange, HealthLevel, NewNotice, Notice, NoticeKind, NoticeNumber,
-    PushTarget, TaskId, TaskNumber,
+    AgentId, EventId, HealthChange, HealthLevel, NewNotice, Notice, NoticeDetail, NoticeKind,
+    NoticeNumber, PushTarget, TaskId, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
@@ -36,6 +36,7 @@ const TASK: Param = Param::new("task");
 const EVENT: Param = Param::new("event_id");
 const SOURCE: Param = Param::new("source");
 const HEALTH: Param = Param::new("health");
+const DETAIL: Param = Param::new("detail");
 const CREATED_AT: Param = Param::new("created_at");
 const NEXT: Param = Param::new("next");
 const THROUGH: Param = Param::new("through");
@@ -52,13 +53,13 @@ const RAISE_NEXT: &str = "UPSERT counter:notices SET n = math::max([n ?? 0, $nex
 const REPEAT: &str = "SELECT VALUE id FROM notice \
     WHERE agent = $agent AND kind = $kind AND task = $task AND source = $source LIMIT 1";
 const CREATE_NOTICE: &str = "CREATE $id SET agent = $agent, kind = $kind, task = $task, \
-    event = $event_id, source = $source, health = $health, created_at = $created_at, \
+    event = $event_id, source = $source, health = $health, detail = $detail, created_at = $created_at, \
     push_pending = $pending RETURN NONE";
 const READ_POSITION: &str = "SELECT VALUE inbox_read FROM ONLY $id";
 const PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
     (IF task != NONE THEN record::id(task) END) AS task, \
     (IF event != NONE THEN record::id(event) END) AS event, \
-    source, health, created_at \
+    source, health, detail, created_at \
     FROM notice:[$agent, $after_number]>..[$agent, ..] ORDER BY id LIMIT $limit";
 const ADVANCE: &str = "UPDATE $id SET inbox_read = math::max([inbox_read ?? 0, $through]) \
     RETURN VALUE inbox_read";
@@ -80,7 +81,7 @@ const OWING: &str = "SELECT agent, math::min(record::id(id)[1]) AS first, \
 const PENDING_PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
     (IF task != NONE THEN record::id(task) END) AS task, \
     (IF event != NONE THEN record::id(event) END) AS event, \
-    source, health, created_at, push_tries AS tries \
+    source, health, detail, created_at, push_tries AS tries \
     FROM notice:[$agent, $after_number]>..[$agent, ..] WHERE push_pending = true \
     ORDER BY id LIMIT $limit";
 const SETTLE_DONE: &str =
@@ -150,6 +151,7 @@ struct NoticeRow {
     event: Option<String>,
     source: String,
     health: Option<HealthRow>,
+    detail: Option<NoticeDetail>,
     created_at: Timestamp,
 }
 
@@ -216,6 +218,7 @@ impl NoticeRow {
                 was: h.was,
                 detail: h.detail,
             }),
+            detail: self.detail,
             created_at: self.created_at,
         })
     }
@@ -337,6 +340,10 @@ pub(crate) async fn write_notices(
                             .bind(EVENT, event)
                             .bind(SOURCE, notice.source.clone())
                             .bind(HEALTH, health_json(notice.health.as_ref())?)
+                            .bind(
+                                DETAIL,
+                                notice.detail.as_ref().map(|d| d.as_str().to_owned()),
+                            )
                             .bind(CREATED_AT, to_datetime(notice.created_at)?)
                             .bind(PENDING, pending),
                     )
