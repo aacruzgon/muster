@@ -2,6 +2,8 @@
 //! who answers for a project, what is paused, and what the tab's folds and groupings
 //! show.
 
+use std::collections::BTreeSet;
+
 use jiff::tz::TimeZone;
 use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
 use muster_ui::model::{Model, ProjectTeam, Team};
@@ -735,6 +737,35 @@ fn a_narrow_pane_keeps_none_current_whole_before_its_age() {
 }
 
 #[test]
+fn the_project_the_named_one_answers_for_is_said_only_where_it_all_fits() {
+    let s = fixture("agents");
+    let mut said = BTreeSet::new();
+    for cols in 100..=171 {
+        let (line, _) = attention(&s, cols, "+1");
+        // The count of the others stays, however narrow.
+        assert!(line.ends_with("+1"), "{cols}: {line}");
+        let project = line.contains(" for ");
+        if project {
+            assert!(
+                line.contains("build-box:orchestrator for ops "),
+                "{cols}: {line}"
+            );
+        }
+        said.insert(project);
+    }
+    assert_eq!(said.len(), 2, "both with the project and without it");
+    let (_, ink) = attention(&s, 171, " for ops");
+    assert_eq!(ink, Some(Theme::new(Mode::Light).cell(Ink::Fg2)));
+}
+
+#[test]
+fn a_live_orchestrator_with_no_active_work_is_current() {
+    // It watches the paused project alone.
+    let s = world(|v| agent(v, "mac:alancruz-ad")["last_seen"] = ago(1));
+    assert!(places(&team(&s), "mac:alancruz-ad").contains(&"current".to_owned()));
+}
+
+#[test]
 fn an_idle_worker_run_by_hand_says_the_idle_count_leaves_it_out() {
     const SAID: &str = "no launcher, not in the idle count";
     let (launched, _) = page(&fixture("agents"), 171, 70, &mut Options::default());
@@ -747,6 +778,19 @@ fn an_idle_worker_run_by_hand_says_the_idle_count_leaves_it_out() {
         assert!(text.contains("idle 1 "), "{cols}\n{text}");
         assert!(text.contains(SAID), "{cols}\n{text}");
     }
+    // Where the note doesn't fit one line it wraps, so what it says is all there.
+    let (text, _) = page(&s, 100, 90, &mut Options::default());
+    let right: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_once('│'))
+        .map(|(_, r)| r.trim())
+        .collect();
+    let at = right
+        .windows(2)
+        .find(|w| w[0].contains("no claim") && w.concat().contains("launcher"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(!at[0].contains(SAID), "one line: {text}");
+    assert!(at.join(" ").contains(SAID), "{text}");
     // Finished, it isn't read as idle: nothing to explain.
     let s = world(|v| agent(v, "mac:app-search")["launcher"] = Value::Null);
     let mut open = Options {
