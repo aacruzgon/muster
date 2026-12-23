@@ -3929,9 +3929,10 @@ AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 # or `deny` rule is what the worker's settings can add to stop that read. agy's changelog lists
 # other protections that still apply, such as protected configuration files; the terminal sandbox
 # also blocks reads of some folders. A dropped `read_file` rule can still block a sandboxed
-# command's read in auto mode (agy's changelog, 1.5.22, has `read_file` and `write_file` rules
-# feeding the terminal sandbox; not measured here). `accept-edits` refused a headless worker such
-# a read (SKILL.md).
+# command's read in auto mode: by agy's sandbox page (https://antigravity.google/docs/sandbox.md,
+# "CLI permissions integration"), the sandbox takes its boundaries from the permission rules,
+# mounting `read_file` paths read-only and `write_file` paths read-write (not measured here).
+# `accept-edits` refused a headless worker such a read (SKILL.md).
 _AGY_RULE = re.compile(r"([a-z_]+)\(([^()\n]*)\)\Z")
 AGY_INHERITED_KINDS = ("read_file",)
 
