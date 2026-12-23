@@ -209,6 +209,7 @@ const fn screen(arg: ScreenArg) -> Screen {
         // A detail screen is drawn over the overview's tab row.
         ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent => Screen::Overview,
         ScreenArg::Graph => Screen::Graph,
+        ScreenArg::Agents => Screen::Agents,
         ScreenArg::Health => Screen::Health,
         ScreenArg::Narrow => Screen::Narrow,
         ScreenArg::Inbox => Screen::Inbox,

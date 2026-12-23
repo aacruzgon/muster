@@ -4,6 +4,7 @@
 //! tab row, the attention line and the key row) is shared.
 
 pub mod agent;
+pub mod agents;
 mod debrief;
 pub mod detail;
 pub mod graph;
@@ -33,6 +34,10 @@ pub enum Screen {
     Graph,
     /// The graph's text form at any width: the text twin of `@graph`.
     GraphText,
+    /// 3, the agents: each project's, and who answers for it (12).
+    Agents,
+    /// The agents' narrow text form at any width: the text twin of `@agents`.
+    AgentsText,
     /// 5, health: checks and vitals (08).
     Health,
     /// The overview's narrow text form at any width (11): also the text twin of
@@ -54,6 +59,7 @@ impl Screen {
         match self {
             Self::Overview | Self::Narrow => "@overview",
             Self::Graph | Self::GraphText => "@graph",
+            Self::Agents | Self::AgentsText => "@agents",
             Self::Health => "@health",
             Self::Inbox | Self::InboxText => "@inbox",
             Self::Debrief | Self::DebriefText => "@debrief",
@@ -66,6 +72,7 @@ impl Screen {
         match self {
             Self::Narrow => Self::Overview,
             Self::GraphText => Self::Graph,
+            Self::AgentsText => Self::Agents,
             Self::InboxText => Self::Inbox,
             Self::DebriefText => Self::Debrief,
             other => other,
@@ -78,6 +85,7 @@ impl Screen {
         match self {
             Self::Overview => Self::Narrow,
             Self::Graph => Self::GraphText,
+            Self::Agents => Self::AgentsText,
             Self::Inbox => Self::InboxText,
             Self::Debrief => Self::DebriefText,
             other => other,
@@ -88,7 +96,7 @@ impl Screen {
     pub const fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Narrow | Self::GraphText | Self::InboxText | Self::DebriefText
+            Self::Narrow | Self::GraphText | Self::AgentsText | Self::InboxText | Self::DebriefText
         )
     }
 }
@@ -124,6 +132,9 @@ pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
         Screen::Narrow => narrow::draw(model, canvas),
         Screen::Graph | Screen::GraphText => {
             graph::draw_with(model, canvas, screen, &graph::Options::default());
+        }
+        Screen::Agents | Screen::AgentsText => {
+            agents::draw_with(model, canvas, screen, &mut agents::Options::default());
         }
         Screen::Health => health::draw(model, canvas),
         Screen::Inbox if canvas.width() < NARROW_BELOW => inbox::draw_narrow(model, canvas),
@@ -177,14 +188,14 @@ fn more_marker(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize, up: bool) 
     c.hot(Rect::new(x, y, end.saturating_sub(x), 1), Target::Key(key));
 }
 
-/// The six views of the design, by key; all but 3 are built.
-const TABS: [(&str, Option<Screen>); 6] = [
-    ("1 Overview", Some(Screen::Overview)),
-    ("2 Graph", Some(Screen::Graph)),
-    ("3 Agents", None),
-    ("4 Inbox", Some(Screen::Inbox)),
-    ("5 Health", Some(Screen::Health)),
-    ("6 Debrief", Some(Screen::Debrief)),
+/// The six views of the design, by key.
+const TABS: [(&str, Screen); 6] = [
+    ("1 Overview", Screen::Overview),
+    ("2 Graph", Screen::Graph),
+    ("3 Agents", Screen::Agents),
+    ("4 Inbox", Screen::Inbox),
+    ("5 Health", Screen::Health),
+    ("6 Debrief", Screen::Debrief),
 ];
 
 /// The tab row: the views, the answers' liveness and the clock.
@@ -207,10 +218,10 @@ fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
         Pen::new(Ink::Fg2),
     );
     for (label, screen) in TABS {
-        let pen = match screen {
-            Some(s) if s == current.view() => Pen::bold(Ink::Fg),
-            Some(_) => Pen::new(Ink::Fg2),
-            None => Pen::new(Ink::Fg3),
+        let pen = if screen == current.view() {
+            Pen::bold(Ink::Fg)
+        } else {
+            Pen::new(Ink::Fg2)
         };
         let start = x + 1;
         let label_w = u16::try_from(width(label)).unwrap_or(u16::MAX);
@@ -375,19 +386,26 @@ fn attention_line(model: &Model<'_>, c: &mut Canvas) {
 
 /// `ok`, `ok · 1 warn`, `2 fail`: the checks in words, coloured only when not ok.
 fn health_words(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
+    health_spans(model)
+        .iter()
+        .fold(x, |at, (text, pen)| c.text(at, y, text, *pen))
+}
+
+/// [`health_words`] before it is written, for a line that measures itself first.
+fn health_spans(model: &Model<'_>) -> Vec<(String, Pen)> {
     let (_, warn, fail) = model.check_levels();
     if model.checks.is_empty() {
-        return c.text(x, y, "unknown", Pen::new(Ink::Fg3));
+        return vec![("unknown".to_owned(), Pen::new(Ink::Fg3))];
     }
-    let mut x = if fail > 0 {
-        c.text(x, y, &format!("{fail} fail"), Pen::bold(Ink::Alarm))
+    let mut spans = vec![if fail > 0 {
+        (format!("{fail} fail"), Pen::bold(Ink::Alarm))
     } else {
-        c.text(x, y, "ok", Pen::new(Ink::Fg))
-    };
+        ("ok".to_owned(), Pen::new(Ink::Fg))
+    }];
     if warn > 0 {
-        x = c.text(x, y, &format!(" · {warn} warn"), Pen::new(Ink::Warn));
+        spans.push((format!(" · {warn} warn"), Pen::new(Ink::Warn)));
     }
-    x
+    spans
 }
 
 /// The key row, the last row of every screen, with the view's address.
@@ -398,6 +416,7 @@ fn key_row(c: &mut Canvas, screen: Screen) {
         &[
             ("1", "overview"),
             ("2", "graph"),
+            ("3", "agents"),
             ("4", "inbox"),
             ("5", "health"),
             ("6", "debrief"),
@@ -406,12 +425,18 @@ fn key_row(c: &mut Canvas, screen: Screen) {
             ("q", "quit"),
         ]
     };
-    keys_and_address(c, keys, screen.address());
+    let gap = key_gap(keys, screen.address(), c.width());
+    keys_spaced(c, keys, screen.address(), gap);
 }
 
 /// A key row of `keys`, each a key and what it does, and a click on one acts as the
 /// key does; the address on the right.
 fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
+    keys_spaced(c, keys, address, 3);
+}
+
+/// [`keys_and_address`] with `gap` cells between two keys.
+fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
     let row = c.height().saturating_sub(1);
     let width = c.width();
     // Drawn last, over anything that ran into the last row.
@@ -442,11 +467,11 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
         if let Some(target) = target {
             c.hot(Rect::new(start, row, at - start, 1), target);
         }
-        at += 3;
+        at += gap;
     }
     // The address never writes over a key: "at" goes first when there is no room, then
     // the keys' last cells.
-    let keys_end = at.saturating_sub(2);
+    let keys_end = at.saturating_sub(gap - 1);
     let room = width.saturating_sub(1);
     let address_w = u16::try_from(crate::canvas::width(address)).unwrap_or(u16::MAX);
     let start = room.saturating_sub(address_w);
@@ -461,6 +486,27 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
         room.saturating_sub(from),
         Pen::new(Ink::Agent),
     );
+}
+
+/// The cells between two keys of a key row: three, fewer where the address wouldn't fit
+/// after them.
+fn key_gap(keys: &[(&str, &str)], address: &str, room: u16) -> u16 {
+    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
+    // Each key is its own cells and a space around, a space, and what it does.
+    let taken: u16 = keys
+        .iter()
+        .map(|(key, what)| cells(key) + cells(what) + 3)
+        .sum();
+    let count = u16::try_from(keys.len()).unwrap_or(u16::MAX);
+    // With the "at" before the address first, then the address alone.
+    let fits = |gap: u16, before: u16| {
+        let end = 1 + taken + gap * count.saturating_sub(1);
+        end + before + cells(address) < room
+    };
+    [4, 1]
+        .into_iter()
+        .find_map(|before| [3, 2].into_iter().find(|gap| fits(*gap, before)))
+        .unwrap_or(1)
 }
 
 /// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.
@@ -584,10 +630,11 @@ fn responder_words(m: &Model<'_>, short: bool) -> (String, Ink) {
     }
 }
 
-/// The idle workers in words, and their ink.
-fn idle_words(m: &Model<'_>) -> (String, Ink) {
+/// The idle workers in words, and their ink: `short` for a line with little room.
+fn idle_words(m: &Model<'_>, short: bool) -> (String, Ink) {
     match &m.crew {
         Yours::Known(crew) => (crew.idle_workers.to_string(), Ink::Fg2),
+        Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),
         Yours::TooOld => ("n/a · server too old".to_owned(), Ink::Fg3),
         Yours::Failed(_) => ("not read".to_owned(), Ink::Warn),
         Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),

@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 1 need you    8 working   idle 2   ready 9   blocked 1 (1 on you)   health ok    1st responder build-box:orchestrator for ops   +1
+
+ ORCHESTRATORS 2 · first responder per project ────────── │ PROJECTS 3 · grouped by project (g: by machine, by orchestrator) ─────────────────────────────────────────────
+ ◑ mac:orchestrator                         active 1m ago │   agent                    kind · model         launcher    claim                                     lease
+   claude · opus 5.5 · machine mac · no launcher          │
+   first responder   app   web 2nd                        │ APP  1st mac:orchestrator  active 1m                                 3 holding · 1 idle · 2 finished · ready 4
+   workers          3 holding · 1 idle · 2 finished       │ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   because          subscribed to app and web             │ ◑ mac:app-login            claude · sonnet 5.5  rex-agent   app-41  Login rate limits                   11m
+                                                          │   4m progress limiter wired per account; 12/12 tests pass
+ ◑ build-box:orchestrator                   active 3m ago │ ◑ mac:app-csv              codex · gpt-5.6      rex-agent   app-44  CSV export of invoices               9m
+   claude · opus 5.5 · machine build-box · no launcher    │   7m progress streaming writer; 3 of 5 steps
+   first responder   ops   web                            │ ◑ mac:pr212-audit          claude · opus 5.5    rex-agent   app-47  Audit PR #212: login limits         13m
+   workers          5 holding · 1 idle · 1 finished       │   2m finding limiter keyed by IP only; must-fix
+   because          subscribed to ops and web             │ ○ mac:app-onboard          agy · gemini 3 pro   rex-agent                                              idle 4m
+                                                          │    no claim · last held app-38, closed done 17:31
+ ✓ every project with active work has a live one          │   + 2 finished · mac:app-search, mac:app-i18n · last seen Dec 12    e
+   + 3 other sessions: quiet, 1st only of paused  e       │
+                                                          │ OPS  1st build-box:orchestrator  active 3m  ◆ 1 on you: ops-15                             3 holding · ready 2
+ PEOPLE AND VIEWS 4 · never a responder ───────────────── │ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ mac:human              person              acted 38m ago │ ◑ build-box:ops-backup     claude · sonnet 5.5  rex-agent   ops-17  Rotate nightly backups              12m
+ mac:muster-ui          view                 read 0 s ago │   6m progress keep 14 dailies and 8 weeklies; dry run ok
+ build-box:muster-host  reporter           sampled 1m ago │▏◑ build-box:ops-tls        codex · gpt-5.6      muster-run  ops-19  Renew TLS certificates waiting · PR #88
+ mac:muster-host        reporter           sampled 1m ago │▏  21m report PR #88 opened; CI green; awaiting a reply
+                                                          │▌◑ build-box:ops-alerts     agy · gemini 3 pro   rex-agent   ops-21  Disk alerts to the pager      quiet 34m
+ NOT TIED TO A PROJECT 1 ──────────────────────────────── │▌  34m progress thresholds drafted; asked which rota (ops-15)
+ ○ mac:scratch-1   other · no launcher · seen 22m         │
+   no subscription, no claim yet: listed, never 1st       │ WEB  1st build-box:orchestrator  active 3m  +1 watching              2 holding · 1 idle · 1 finished · ready 1
+                                                          │ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ MACHINES × PROJECTS agents ───────────────────────────── │ ◑ build-box:web-theme      claude · sonnet 5.5  rex-agent   web-9   Dark mode toggle                    14m
+            app       ops       web                       │   3m progress colours moved to CSS variables; both themes pass
+ build-box  ·         ■■■       ■□                        │ ◑ mac:web-forms            claude · sonnet 5.5  rex-agent   web-12  Form validation messages             6m
+ mac        ■■■□      ·         ■                         │   1m progress 9 of 14 fields; aria-live next
+ ■ holding  □ idle  · none                                │ ○ build-box:web-perf       codex · gpt-5.6      rex-agent                                              idle 7m
+                                                          │    no claim · last held web-7, released 17:35
+ HOW MUSTER KNOWS ─────────────────────────────────────── │   + 1 finished · build-box:web-seo · last seen Dec 13    e
+ orchestrator     no launcher, not a person, a view or a  │
+                  reporter; subscribed to a task notice   │ paused  uwb · 2 ready · no worker's claim · its 1st mac:alancruz-ad quiet since Dec 9    e
+ current          seen ≤ 10 m, or 1st of active work      │
+ its projects     subscriptions; a worker's: its claim    │ idle workers 2 · ready queue 9 · workers on build-box 5, on mac 5 · an orchestrator may answer for several
+                  or its newest task by updated_at        │
+ 1st              live first, then by name, then the      │
+                  longest running (first seen), then id   │
+ idle             a worker with no claim, seen ≤ 10 m     │
+ finished         no claim, seen 10 m to 7 d ago, folded  │
+ retired          unseen 30 days: not on this tab         │
+ paused           no worker's claim, its 1st quiet        │
+                                                          │
+                                                          │
+                                                          │
+                                                          │
+                                                          │
+                                                          │
+                                                          │
+                                                          │
+                                                          │
+  j k  move    ↵  open    g  group    e  expand folds    t  text form    r  read now    q  quit                                                                 at @agents

@@ -615,10 +615,10 @@
 <circle cx="898.0" cy="3624.0" r="17" fill="var(--ann)"/>
 <text x="898.0" y="3631.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>
 <text x="931.0" y="3633.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">The attention line names who answers for what needs you</text>
-<text x="931.0" y="3666.0" class="s fg2" text-anchor="start" style="font-size:25px">With one orchestrator it reads as today. With more, it</text>
-<text x="931.0" y="3699.0" class="s fg2" text-anchor="start" style="font-size:25px">names the first responder of the top needs-you item's</text>
-<text x="931.0" y="3732.0" class="s fg2" text-anchor="start" style="font-size:25px">project, when it is current, else the current one seen</text>
-<text x="931.0" y="3765.0" class="s fg2" text-anchor="start" style="font-size:25px">last, and +N for the other current ones.</text>
+<text x="931.0" y="3666.0" class="s fg2" text-anchor="start" style="font-size:25px">With one, it names that one and its age; with none,</text>
+<text x="931.0" y="3699.0" class="s fg2" text-anchor="start" style="font-size:25px">none current. With more, the first responder of the top</text>
+<text x="931.0" y="3732.0" class="s fg2" text-anchor="start" style="font-size:25px">needs-you item's project, when it is current, else the</text>
+<text x="931.0" y="3765.0" class="s fg2" text-anchor="start" style="font-size:25px">current one seen last, and +N for the other ones.</text>
 <circle cx="1714.0" cy="3021.0" r="17" fill="var(--ann)"/>
 <text x="1714.0" y="3028.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">9</text>
 <text x="1747.0" y="3030.0" class="s fg" text-anchor="start" style="font-size:26px;font-weight:700">Idle and finished workers, by project</text>

@@ -10,7 +10,10 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes the snapshots
   (02's inset);
 - since-you-left.json: needs-you after 4 h 37 m away, with the notices you haven't read
   and the events of each task changed since your last look (03 and 07);
-- graph.json: needs-you with epics, `blocks` edges and the graphs read for them (04).
+- graph.json: needs-you with epics, `blocks` edges and the graphs read for them (04);
+- agents.json: wireframe 12's world, at 2026-12-14T17:42:08Z: two orchestrators on two
+  machines, three projects with workers holding, idle and finished, a paused one, other
+  sessions, people, views and an agent tied to no project (the Agents tab).
 
 Each also holds the agents list (`GET /v1/agents`): the orchestrator, seen a minute ago,
 and the workers, each holding its claim, so no worker is idle.
@@ -752,6 +755,103 @@ def detail_world(base, focus):
     return snap
 
 
+# Wireframe 12's claims: (task, title, agent, kind, model, launcher, claimed min ago,
+# lease left min, notes as (min ago, kind, body)).
+TEAM_CLAIMS = [
+    ("app-41", "Login rate limits", "mac:app-login", "claude", "sonnet 5.5", "rex-agent", 62, 11,
+     [(4, "progress", "limiter wired per account; 12/12 tests pass")]),
+    ("app-44", "CSV export of invoices", "mac:app-csv", "codex", "gpt-5.6", "rex-agent", 48, 9,
+     [(7, "progress", "streaming writer; 3 of 5 steps")]),
+    ("app-47", "Audit PR #212: login limits", "mac:pr212-audit", "claude", "opus 5.5", "rex-agent", 25, 13,
+     [(2, "finding", "limiter keyed by IP only; must-fix")]),
+    ("ops-17", "Rotate nightly backups", "build-box:ops-backup", "claude", "sonnet 5.5", "rex-agent", 57, 12,
+     [(6, "progress", "keep 14 dailies and 8 weeklies; dry run ok")]),
+    ("ops-19", "Renew TLS certificates", "build-box:ops-tls", "codex", "gpt-5.6", "muster-run", 71, 10,
+     [(21, "report", "PR #88 opened; CI green; awaiting a reply")]),
+    ("ops-21", "Disk alerts to the pager", "build-box:ops-alerts", "agy", "gemini 3 pro", "rex-agent", 66, 8,
+     [(34, "progress", "thresholds drafted; asked which rota (ops-15)")]),
+    ("web-9", "Dark mode toggle", "build-box:web-theme", "claude", "sonnet 5.5", "rex-agent", 40, 14,
+     [(3, "progress", "colours moved to CSS variables; both themes pass")]),
+    ("web-12", "Form validation messages", "mac:web-forms", "claude", "sonnet 5.5", "rex-agent", 33, 6,
+     [(1, "progress", "9 of 14 fields; aria-live next")]),
+]
+
+# Its workers with no claim: (task, agent, kind, model, seen min ago, how the task stands,
+# the task's last change in min ago).
+TEAM_PAST = [
+    ("app-38", "mac:app-onboard", "agy", "gemini 3 pro", 4, "closed", 11),
+    ("app-33", "mac:app-search", "claude", "sonnet 5.5", 2 * 24 * 60, "closed", 2 * 24 * 60),
+    ("app-35", "mac:app-i18n", "codex", "gpt-5.6", 2 * 24 * 60 + 90, "closed", 2 * 24 * 60 + 90),
+    ("web-7", "build-box:web-perf", "codex", "gpt-5.6", 7, "open", 7),
+    ("web-4", "build-box:web-seo", "claude", "sonnet 5.5", 24 * 60 + 30, "closed", 24 * 60 + 30),
+]
+
+
+def watching(view, *projects, every=False):
+    view["watching"] = sorted(projects)
+    view["watching_every_project"] = every
+    return view
+
+
+def agents_world():
+    global NOW
+    was, NOW = NOW, datetime(2026, 12, 14, 17, 42, 8, tzinfo=timezone.utc)
+    snap = world(on_you=False)
+    tasks, details, ready = [], [], []
+    keys = [("app", "Shop app"), ("ops", "Operations"), ("uwb", "UWB positioning"), ("web", "Website")]
+    for tid, title, aid, _kind, _model, _launcher, claimed, left, notes in TEAM_CLAIMS:
+        tasks.append(task(tid, title, "in_progress", claim=claim(aid, claimed, left), updated=ago(minutes=1)))
+        details.append({"task": tasks[-1], "links": [],
+                        "notes": [note(tid, aid, k, b, m) for m, k, b in notes]})
+    for tid, aid, _kind, _model, _seen, status, changed in TEAM_PAST:
+        extra = {"outcome": "done"} if status == "closed" else {}
+        tasks.append(task(tid, f"work of {aid}", status, updated=ago(minutes=changed),
+                          last_claim={"agent": aid, "epoch": 1, "ended": "released"}, **extra))
+    blocked = task("ops-15", "Which on-call rota do disk alerts page?", "blocked",
+                   blocked={"reason": "Which rota should the disk alerts page: the platform's or the app's?",
+                            "on": "person", "since": ts(ago(minutes=30))},
+                   updated=ago(minutes=30))
+    tasks.append(blocked)
+    details.append({"task": blocked, "links": [], "notes": []})
+    for key, n in [("app", 4), ("ops", 2), ("web", 1), ("uwb", 2)]:
+        for i in range(n):
+            tid = f"{key}-{60 + i}"
+            tasks.append(task(tid, f"ready work {i}", "open"))
+            ready.append(tid)
+
+    views = [
+        watching(agent("mac:orchestrator", "claude", 1, model="opus 5.5", first_days=1), "app", "web"),
+        watching(agent("build-box:orchestrator", "claude", 3, model="opus 5.5", first_days=3), "ops", "web"),
+        # Other sessions: quiet, their subscriptions outliving them; the first is `uwb`'s.
+        watching(agent("mac:alancruz-ad", "claude", 5 * 24 * 60, model="opus 5.5", first_days=20), "uwb"),
+        watching(agent("mac:alancruz-7f", "claude", 3 * 24 * 60, model="opus 5.5", first_days=4), "app"),
+        watching(agent("build-box:night-run", "codex", 4 * 24 * 60, model="gpt-5.6", first_days=5), "ops"),
+        watching(agent("mac:human", "human", 38, first_days=40)),
+        watching(agent("mac:muster-ui", "other", 0, first_days=30)),
+        watching(agent("mac:muster-host", "other", 1, first_days=30)),
+        watching(agent("build-box:muster-host", "other", 1, first_days=30)),
+        watching(agent("mac:scratch-1", "other", 22)),
+    ]
+    for tid, _title, aid, kind, model, launcher, _claimed, _left, notes in TEAM_CLAIMS:
+        views.append(watching(agent(aid, kind, min(m for m, _k, _b in notes), claims=[tid],
+                                    launcher=launcher, model=model)))
+    for _tid, aid, kind, model, seen, _status, _changed in TEAM_PAST:
+        views.append(watching(agent(aid, kind, seen, launcher="rex-agent", model=model, first_days=6)))
+    views.sort(key=lambda a: (a["machine"], a["name"]))
+
+    snap.update(
+        projects=[{"key": k, "name": n, "repos": [], "next_number": 400, "created_at": ts(ago(days=40))}
+                  for k, n in keys],
+        tasks=tasks,
+        ready=ready,
+        details=details,
+        you=you(False),
+        agents={"answered": {"agents": views}},
+    )
+    NOW = was
+    return snap
+
+
 def main():
     needs = world(on_you=True)
     clear = world(on_you=False)
@@ -762,7 +862,8 @@ def main():
     for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale),
                        ("task-view", task_view(needs)), ("since-you-left", syl), ("graph", graph_world(needs)),
                        ("task-detail", detail_world(syl, ("task", "mus-74"))),
-                       ("agent-detail", detail_world(syl, ("agent", "mac:r4-notifier")))]:
+                       ("agent-detail", detail_world(syl, ("agent", "mac:r4-notifier"))),
+                       ("agents", agents_world())]:
         with open(f"{name}.json", "w") as f:
             json.dump(snap, f, separators=(",", ":"))
             f.write("\n")
