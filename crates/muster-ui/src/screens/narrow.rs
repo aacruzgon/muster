@@ -8,7 +8,7 @@ use ratatui_core::layout::Rect;
 use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
-    Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
+    Screen, Silent, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
     more_marker, not_yet, push_words, responder_words, section, silent_lines, team, unread_words,
     window,
 };
@@ -77,13 +77,8 @@ fn machine_rows(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
     let Column { x, .. } = col;
     c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
-    let at = c.text(x, 0, "muster", Pen::bold(Ink::Fg));
-    let taken = chip(m, c, at + 2, 0) + 1;
-    // The right end gives way to the chip: the words first, then the clock; the dot,
-    // which says live or not, goes last.
     let (dot, state, ink) = liveness(m);
     let clock = m.clock(m.now);
-    let room = col.end().saturating_sub(taken);
     let need = |parts: &[&str]| {
         parts
             .iter()
@@ -91,11 +86,28 @@ fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
             .sum::<u16>()
             + u16::try_from(parts.len()).unwrap_or(0)
     };
+    // A silent orchestrator's chip is long. Where it would take from the liveness,
+    // the name gives way, and then the clock before the words.
+    let silent = Silent::now(m).is_some();
+    let named = x + 8;
+    let keep_name = !silent || {
+        let chip_width = chip(m, &mut c.scratch(), 0, 0);
+        named + chip_width + 1 + need(&[dot, &state, &clock]) <= col.end()
+    };
+    if keep_name {
+        c.text(x, 0, "muster", Pen::bold(Ink::Fg));
+    }
+    let taken = chip(m, c, if keep_name { named } else { x }, 0) + 1;
+    // The right end gives way to the chip: the words first, then the clock; the dot,
+    // which says live or not, goes last.
+    let room = col.end().saturating_sub(taken);
     let mut right = col.end();
     if need(&[dot, &state, &clock]) <= room {
         right = c
             .text_right(right, 0, &clock, Pen::new(Ink::Fg))
             .saturating_sub(1);
+        right = c.text_right(right, 0, &state, Pen::new(ink));
+    } else if silent && need(&[dot, &state]) <= room {
         right = c.text_right(right, 0, &state, Pen::new(ink));
     } else if need(&[dot, &clock]) <= room {
         right = c
@@ -188,7 +200,8 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 }
 
 /// The agents, in at most `rows` rows: their head, a strip each and the first
-/// responder, or with several current orchestrators a line for each. When the strips don't fit, the list scrolls, as in the wide form.
+/// responder, or with several current orchestrators a line for each. When the strips
+/// don't fit, the list scrolls, as in the wide form.
 fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 {
     let top = y;
     let total = m.strips.len();

@@ -376,11 +376,17 @@ fn the_receipt_checks_each_project_with_active_work() {
         &p,
         &[
             "✓ first responders active · app, ops, web",
-            "paused: uwb · 2 ready",
-            "1st quiet since Dec 9",
+            "paused: uwb · 2 ready · 1st quiet since Dec 9",
         ],
         &["first responder active ·", "▲ ops", "▲ app", "▲ web"],
     );
+    for cols in [130, 100] {
+        says(
+            &page(&s, (cols, 57)),
+            &["paused: uwb · 2 ready · quiet since Dec 9"],
+            &[],
+        );
+    }
     // Web goes to the other orchestrator that watches it, which is live; ops has none.
     let quiet = two(|v| {
         not_blocked(v);
@@ -715,6 +721,77 @@ fn words_of_column(page: &str) -> String {
     words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Both quiet with work waiting: today's interrupt.
+fn all_quiet(v: &mut Value) {
+    agent(v, "mac:orchestrator")["last_seen"] = ago(13);
+    agent(v, "build-box:orchestrator")["last_seen"] = ago(12);
+}
+
+fn ops_quiet(v: &mut Value) {
+    not_blocked(v);
+    agent(v, "build-box:orchestrator")["last_seen"] = ago(12);
+}
+
+#[test]
+fn a_24_row_pane_keeps_the_escalation_line() {
+    let global = |v: &mut Value| {
+        not_blocked(v);
+        all_quiet(v);
+    };
+    let unwatched = |v: &mut Value| {
+        not_blocked(v);
+        only_app(v);
+    };
+    let worlds = [
+        two(not_blocked),
+        two(ops_quiet),
+        two(global),
+        four(not_blocked),
+        four(ops_quiet),
+        one(not_blocked),
+        one(unwatched),
+        none(not_blocked),
+    ];
+    for (i, s) in worlds.iter().enumerate() {
+        for cols in [240, 171, 130, 100] {
+            let p = page(s, (cols, 24));
+            let column = words_of_column(&p);
+            for said in [
+                "WHAT WOULD BREAK THE CALM",
+                "a health check reaches fail",
+                "1st responder silent 10m",
+                "→ pushed while closed",
+            ] {
+                assert!(column.contains(said), "{i}: no {said:?} in\n{p}");
+            }
+        }
+    }
+    // The alarm and the warning stay, and the lines left out are counted.
+    for cols in [171, 130, 100] {
+        let p = words_of_column(&page(&two(ops_quiet), (cols, 24)));
+        says(
+            &p,
+            &[
+                "● ops: build-box:orchestrator silent",
+                "▲ ops: first responder quiet 12m, 3 claims",
+                "more, no warning",
+                "paused: uwb",
+                "1st responder silent 10m, or a project's",
+            ],
+            &[],
+        );
+    }
+    // With rows to spare, nothing is cut.
+    says(
+        &page(&two(ops_quiet), (171, 57)),
+        &[
+            "· 1st responder silent 10m, work waiting",
+            "· a busy project's 1st quiet, another live",
+        ],
+        &["no warning", "or a project's"],
+    );
+}
+
 #[test]
 fn the_named_orchestrator_always_has_a_band() {
     // Fourth of the four (the newest of those first nowhere), and seen last, so the
@@ -738,4 +815,85 @@ fn the_named_orchestrator_always_has_a_band() {
             &["◑ mac:orch-3"],
         );
     }
+}
+
+#[test]
+fn a_narrow_head_keeps_its_liveness_beside_the_silent_chip() {
+    let global = one(all_quiet);
+    let projects = two(|v| {
+        watch(v, "mac:orchestrator", &["app"]);
+        agent(v, "build-box:orchestrator")["last_seen"] = ago(12);
+    });
+    for (s, chip) in [(&global, "● silent"), (&projects, "● 2 projects silent")] {
+        for screen in [Screen::Overview, Screen::Narrow] {
+            let head = lines(&frame(s, screen, (54, 90), Mode::Light))[0].clone();
+            says(&head, &["◆ 1 need you", chip, "● live · "], &[]);
+        }
+    }
+    // With room, or with no silence, the name stays.
+    let head = lines(&frame(&global, Screen::Narrow, (80, 90), Mode::Light))[0].clone();
+    says(&head, &["muster", "● silent", "● live · "], &[]);
+    let head = lines(&frame(&two(|_| {}), Screen::Narrow, (54, 90), Mode::Light))[0].clone();
+    says(&head, &["muster", "● live · "], &[]);
+}
+
+#[test]
+fn a_persons_claim_is_not_counted_among_a_projects() {
+    let s = two(|v| {
+        ops_quiet(v);
+        claim(v, "ops-60", "mac:human");
+    });
+    let ops = "ops: build-box:orchestrator silent 12m, 3 claims held";
+    assert_eq!(interrupts(&s), (None, vec![ops.to_owned()]));
+    says(
+        &page(&s, (171, 57)),
+        &["▲ ops: first responder quiet 12m, 3 claims"],
+        &["4 claims"],
+    );
+}
+
+#[test]
+fn with_no_active_work_no_project_is_said_to_have_a_first_responder() {
+    let s = two(|v| {
+        not_blocked(v);
+        for t in v["tasks"].as_array_mut().unwrap() {
+            if t["status"] == "in_progress" {
+                t["status"] = json!("open");
+                t["claim"] = Value::Null;
+            }
+        }
+    });
+    says(
+        &page(&s, (171, 57)),
+        &["✓ no project has active work", "1st · "],
+        &["each active project has one"],
+    );
+}
+
+/// Where the agents' list scrolls, the lines for the orchestrators take their rows
+/// from it, not from what is under it.
+#[test]
+fn more_orchestrators_take_their_rows_from_the_agents_list() {
+    let s = four(not_blocked);
+    // The narrow form: the agents' list ends early enough for the vitals under it.
+    let p = page(&s, (54, 33));
+    says(
+        &p,
+        &["+3 more", "orchestrator orch-4 build-box ops", "write p95"],
+        &[],
+    );
+    // Two columns: the folded column keeps its checks' line.
+    for cols in [130, 100] {
+        says(
+            &page(&s, (cols, 34)),
+            &["+1 more → 3 Agents", "checks: "],
+            &[],
+        );
+    }
+    // Three columns: the machines and the horizon leave WATCHING FOR YOU its rows.
+    says(
+        &words(&page(&s, (171, 33))),
+        &["ops 2nd build-box:orch-4", "each active project has one"],
+        &[],
+    );
 }

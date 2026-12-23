@@ -329,8 +329,71 @@ fn frame(c: &mut Canvas, x: u16, y: u16, w: u16, h: u16, ink: Ink) {
     }
 }
 
-/// The all-clear (02): the calm stated in words, and the receipt that backs it.
+/// What the all-clear gives up on a short pane, so that what would break the calm,
+/// and where that is pushed, stay on the screen.
+#[derive(Debug, Clone, Copy)]
+struct Squeeze {
+    /// The two silence rules of several orchestrators, in one line.
+    fold: bool,
+    /// The blank rows dropped: the one over what would break the calm, then the one
+    /// over the receipt.
+    gaps: u8,
+    /// The receipt's lines kept beside its warnings and failures; the rest are counted.
+    calm: usize,
+}
+
+/// One line of the receipt: how it went, what was checked, and its source.
+type Check = (Option<CheckLevel>, String, String);
+
+/// The all-clear (02), cut no more than it takes to hold its escalation line: the
+/// silence rules fold first, then the blank rows go, then receipt lines that warn of
+/// nothing.
 fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+    let receipt = receipt(m);
+    let calm = receipt.iter().filter(|line| !warns(line)).count();
+    let whole = Squeeze {
+        fold: false,
+        gaps: 0,
+        calm,
+    };
+    let tight = Squeeze {
+        fold: true,
+        gaps: 2,
+        calm: 0,
+    };
+    let squeeze = [(false, 0), (true, 0), (true, 1), (true, 2)]
+        .map(|(fold, gaps)| Squeeze {
+            fold,
+            gaps,
+            ..whole
+        })
+        .into_iter()
+        // Leaving out one line alone saves no row: the count takes its place.
+        .chain(
+            (0..calm.saturating_sub(1))
+                .rev()
+                .map(|calm| Squeeze { calm, ..tight }),
+        )
+        .find(|s| {
+            let pushed = calm_column(m, &mut c.scratch(), x, y, w, &receipt, *s).0;
+            // The key row is the pane's last.
+            pushed + 1 < c.height()
+        })
+        .unwrap_or(tight);
+    calm_column(m, c, x, y, w, &receipt, squeeze).1
+}
+
+/// The calm stated in words, and the receipt that backs it. Returns the row of the
+/// escalation line, and the row after the column.
+fn calm_column(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    x: u16,
+    y: u16,
+    w: u16,
+    receipt: &[Check],
+    squeeze: Squeeze,
+) -> (u16, u16) {
     let vouch = matches!(m.freshness, Freshness::Live { .. });
     let (head, ink) = calm_head(m);
     c.text_in(x, y, &head, w, Pen::bold(ink));
@@ -363,35 +426,45 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         },
     );
     c.text_in(x, y + 1, &checked, w, Pen::new(Ink::Fg3));
-    let mut y = y + 3;
+    let mut y = y + if squeeze.gaps < 2 { 3 } else { 2 };
     section(c, x, y, w, "RECEIPT: WHAT WAS CHECKED", &[]);
     y += 1;
-    for (level, text, source) in receipt(m) {
-        receipt_line(c, x, y, w, level, &text, &source, vouch);
+    let shown = kept(receipt, squeeze.calm);
+    for (level, text, source) in &shown {
+        receipt_line(c, x, y, w, *level, text, source, vouch);
+        y += 1;
+    }
+    let left_out = receipt.len() - shown.len();
+    if left_out > 0 {
+        let more = format!("+{left_out} more, no warning");
+        c.text_in(x + 2, y, &more, w.saturating_sub(2), Pen::new(Ink::Fg3));
         y += 1;
     }
     y = paused(m, c, x, y, w);
-    y += 1;
+    y += u16::from(squeeze.gaps < 1);
     section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
     y += 1;
-    let silent = format!("1st responder silent {}, work waiting", short(SEEN_WITHIN));
-    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
-    let project = m
-        .team
-        .several()
-        .map(|_| "a busy project's 1st quiet, another live");
-    let rules = [
+    let silence = short(SEEN_WITHIN);
+    let silent = format!("1st responder silent {silence}, work waiting");
+    let either = format!("1st responder silent {silence}, or a project's");
+    let mut rules = vec![
         "a worker blocks on a person",
         "a health check reaches fail",
         "an answer over 30 s old: it can't vouch",
-        &silent,
     ];
-    for rule in rules.into_iter().chain(project) {
+    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
+    match (m.team.several().is_some(), squeeze.fold) {
+        (false, _) => rules.push(&silent),
+        (true, false) => rules.extend([&silent, "a busy project's 1st quiet, another live"]),
+        (true, true) => rules.push(&either),
+    }
+    for rule in rules {
         c.text(x, y, "·", Pen::new(Ink::Fg3));
         c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
         y += 1;
     }
     // The escalation path that works while the UI is closed: your push target.
+    let pushed = y;
     let at = c.text(x, y, "→ pushed while closed  ", Pen::new(Ink::Fg2));
     let (text, ink) = match m.push() {
         Yours::Known(Some(target)) => (format!("to {target}"), Ink::Fg),
@@ -422,12 +495,33 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     y += 1;
     let at = c.text(x, y, "estimate    ", Pen::new(Ink::Fg3));
     not_yet(c, at, y, (x + w).saturating_sub(at), "");
-    y + 1
+    (pushed, y + 1)
+}
+
+/// Whether a receipt line is a warning or a failure, which is never left out.
+const fn warns(line: &Check) -> bool {
+    matches!(line.0, Some(CheckLevel::Warn | CheckLevel::Fail))
+}
+
+/// The receipt's warnings and failures and `calm` of its other lines, in its order;
+/// the checks not made are the first left out.
+fn kept(receipt: &[Check], calm: usize) -> Vec<&Check> {
+    let mut others: Vec<usize> = (0..receipt.len())
+        .filter(|i| !warns(&receipt[*i]))
+        .collect();
+    others.sort_by_key(|i| receipt[*i].0.is_none());
+    others.truncate(calm);
+    receipt
+        .iter()
+        .enumerate()
+        .filter(|(i, line)| warns(line) || others.contains(i))
+        .map(|(_, line)| line)
+        .collect()
 }
 
 /// The receipt's lines: each a check that would have put something in front of the
 /// human, with its source. `None` is a check not made, and its source says why.
-fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
+fn receipt(m: &Model<'_>) -> Vec<Check> {
     let ok_if = |good: bool| {
         Some(if good {
             CheckLevel::Ok
@@ -508,7 +602,7 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
 /// The receipt's lines on who answers. With several current orchestrators, a check of
 /// each project with active work; else the one first responder's, and a warning for
 /// each project with active work that nobody watches.
-fn responder_checks(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
+fn responder_checks(m: &Model<'_>) -> Vec<Check> {
     let source = || "GET /v1/agents".to_owned();
     let several = m.team.several().is_some();
     let warnings = m
@@ -551,37 +645,20 @@ fn responder_checks(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> 
         .collect()
 }
 
-/// With several current orchestrators, the paused projects in gray under the receipt:
-/// they are checked by nothing above. Returns the row after them.
+/// With several current orchestrators, the paused projects on one gray line under the
+/// receipt, cut where they don't fit: they are checked by nothing above. Returns the
+/// row after it.
 fn paused(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let paused = team::paused(m);
     if m.team.several().is_none() || paused.is_empty() {
         return y;
     }
-    let words = format!("paused: {}", team::paused_words(m, &paused));
-    let mut y = y;
-    for line in between_parts(&words, w.saturating_sub(2)) {
-        c.text_in(x + 2, y, &line, w.saturating_sub(2), Pen::new(Ink::Fg3));
-        y += 1;
-    }
-    y
-}
-
-/// `text` in lines of at most `room` cells, broken between its ` · ` parts, so that a
-/// date stays whole.
-fn between_parts(text: &str, room: u16) -> Vec<String> {
-    let fits = |s: &str| crate::canvas::width(s) <= usize::from(room);
-    let mut lines: Vec<String> = Vec::new();
-    for part in text.split(" · ") {
-        match lines.last_mut() {
-            Some(line) if fits(&format!("{line} · {part}")) => {
-                line.push_str(" · ");
-                line.push_str(part);
-            }
-            _ => lines.push(part.to_owned()),
-        }
-    }
-    lines
+    let [long, short] = ["1st quiet", "quiet"]
+        .map(|quiet| format!("paused: {}", team::paused_words(m, &paused, quiet)));
+    let fits = crate::canvas::width(&long) <= usize::from(w);
+    let words = if fits { long } else { short };
+    c.text_in(x, y, &words, w, Pen::new(Ink::Fg3));
+    y + 1
 }
 
 /// The receipt's line on the first responder: active when it was seen within
@@ -945,10 +1022,10 @@ const fn strip_rows(form: Form) -> u16 {
 }
 
 /// The agents' column, in at most `rows` rows: the first responder's band, or a band
-/// per current orchestrator when there are several, then one strip per claim. When the strips don't fit, the list shows those that do, from
-/// where it is scrolled to, and counts the rest over and under them. When they all
-/// fit on a tall pane, each shares the rows to spare for more of its note and older
-/// ones.
+/// per current orchestrator when there are several, then one strip per claim. When the
+/// strips don't fit, the list shows those that do, from where it is scrolled to, and
+/// counts the rest over and under them. When they all fit on a tall pane, each shares
+/// the rows to spare for more of its note and older ones.
 fn agents(
     m: &Model<'_>,
     c: &mut Canvas,

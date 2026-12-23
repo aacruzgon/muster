@@ -92,14 +92,15 @@ pub(super) fn first_seen_last(m: &Model<'_>, p: &ProjectTeam) -> Option<(AgentId
         .and_then(|o| Some((o.member.agent.clone(), o.member.last_seen?)))
 }
 
-/// `uwb · 2 ready · 1st quiet since Dec 9`, one such run per paused project.
-pub(super) fn paused_words(m: &Model<'_>, paused: &[&ProjectTeam]) -> String {
+/// `uwb · 2 ready · 1st quiet since Dec 9`, one such run per paused project, with
+/// `quiet` for "1st quiet".
+pub(super) fn paused_words(m: &Model<'_>, paused: &[&ProjectTeam], quiet: &str) -> String {
     paused
         .iter()
         .map(|p| {
             let first = first_seen_last(m, p).map_or_else(
                 || "1st none".to_owned(),
-                |(_, at)| format!("1st quiet since {}", when(m, at)),
+                |(_, at)| format!("{quiet} since {}", when(m, at)),
             );
             format!("{} · {} ready · {first}", p.key, p.ready)
         })

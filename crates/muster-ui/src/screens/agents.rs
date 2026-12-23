@@ -1427,7 +1427,7 @@ fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
             p.key, p.ready
         )
     } else {
-        team::paused_words(m, &paused)
+        team::paused_words(m, &paused, "1st quiet")
     };
     let fold = if expand { "" } else { "    e" };
     let w = page.w;
