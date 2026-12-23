@@ -36,6 +36,16 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
+        Self::with(false)
+    }
+
+    /// The server with the fixture's tasks on its board, which the view draws marks for,
+    /// sent as images where the pane takes them.
+    fn busy() -> Self {
+        Self::with(true)
+    }
+
+    fn with(tasks: bool) -> Self {
         let fixture: Value = serde_json::from_str(include_str!("fixtures/needs-you.json")).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -46,7 +56,7 @@ impl Server {
             for stream in listener.incoming().flatten() {
                 seen.fetch_add(1, Ordering::SeqCst);
                 if !gone.load(Ordering::SeqCst) {
-                    let _ = answer(stream, &fixture);
+                    let _ = answer(stream, &fixture, tasks);
                 }
             }
         });
@@ -58,9 +68,9 @@ impl Server {
     }
 }
 
-/// Answers one `GET`: an empty board, the fixture's status and doctor, and "not found" for
-/// what the view can do without.
-fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
+/// Answers one `GET`: an empty board (the fixture's, with `tasks`), the fixture's status
+/// and doctor, and "not found" for what the view can do without.
+fn answer(mut stream: TcpStream, fixture: &Value, tasks: bool) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
     reader.read_line(&mut request)?;
@@ -73,9 +83,13 @@ fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
     let body = match path {
         "/v1/status" => Some(fixture["status"].clone()),
         "/v1/projects" => Some(json!({ "projects": [] })),
+        "/v1/tasks" if tasks => Some(json!({ "tasks": fixture["tasks"] })),
         "/v1/tasks" | "/v1/ready" => Some(json!({ "tasks": [] })),
         "/v1/doctor" => Some(fixture["doctor"].clone()),
-        _ => None,
+        _ => path.strip_prefix("/v1/tasks/").and_then(|id| {
+            let details = fixture["details"].as_array()?;
+            details.iter().find(|d| d["task"]["id"] == id).cloned()
+        }),
     };
     let (status, content, body) = body.map_or_else(
         || {
@@ -103,13 +117,19 @@ struct View {
     slave: File,
     /// Everything the view has written, while [`View::read`] runs.
     out: Arc<Mutex<Vec<u8>>>,
-    _config: tempfile::TempDir,
+    /// The view's configuration, and its temporary directory, `tmp` in it.
+    dir: tempfile::TempDir,
 }
 
 impl View {
     /// Starts the view on a pane of `size` cells against `server`, polling every second.
     /// Nothing reads what it writes until [`View::read`].
     fn start(server: &Server, size: (u16, u16)) -> Self {
+        Self::start_with(server, pty(size), &["--images", "off"])
+    }
+
+    /// Starts the view on `pane` with `args`.
+    fn start_with(server: &Server, (master, slave): (File, File), args: &[&str]) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let conf = dir.path().join("muster");
         std::fs::create_dir(&conf).expect("made");
@@ -118,14 +138,17 @@ impl View {
         let token = conf.join("token");
         std::fs::write(&token, "stub-token\n").expect("written");
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir(&tmp).expect("made");
 
-        let (master, slave) = pty(size);
         let stdio = || Stdio::from(slave.try_clone().expect("cloned"));
         let child = Command::new(env!("CARGO_BIN_EXE_muster-ui"))
             .env_clear()
             .env("XDG_CONFIG_HOME", dir.path())
             .env("HOME", dir.path())
-            .args(["--every", "1s", "--images", "off", "--theme", "dark"])
+            .env("TMPDIR", tmp)
+            .args(["--every", "1s", "--theme", "dark"])
+            .args(args)
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio())
@@ -136,8 +159,49 @@ impl View {
             master,
             slave,
             out: Arc::default(),
-            _config: dir,
+            dir,
         }
+    }
+
+    /// Answers the view's graphics query ahead of time, as a pane that draws images does.
+    fn offers_images(mut self) -> Self {
+        self.master
+            .write_all(b"\x1b_Gi=31;OK\x1b\\\x1b[?62c")
+            .expect("written");
+        self
+    }
+
+    /// Reads what the view writes from now on at `rate` bytes a second, until `fast` is
+    /// set, as a thin link does.
+    fn read_slowly(self, rate: usize, fast: &Arc<AtomicBool>) -> Self {
+        let mut from = self.master.try_clone().expect("cloned");
+        let out = Arc::clone(&self.out);
+        let fast = Arc::clone(fast);
+        thread::spawn(move || {
+            let mut buf = vec![0_u8; 65536];
+            loop {
+                let slow = !fast.load(Ordering::SeqCst);
+                let most = if slow { rate / 20 } else { buf.len() };
+                match from.read(&mut buf[..most]) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => out
+                        .lock()
+                        .expect("not poisoned")
+                        .extend_from_slice(&buf[..n]),
+                }
+                if slow {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        self
+    }
+
+    /// The temporary image files left in the view's temporary directory.
+    fn images_left(&self) -> usize {
+        std::fs::read_dir(self.dir.path().join("tmp"))
+            .expect("the directory")
+            .count()
     }
 
     /// Reads what the view writes from now on, answering each frame's cursor report.
@@ -400,27 +464,93 @@ fn a_flood_of_reports_holds_up_neither_sigterm_nor_q() {
     }
 }
 
-/// A pane that has stopped reading holds the view up in the middle of a frame. SIGTERM and
-/// `q` still end it, with the line discipline given back.
+/// A pane that has stopped reading holds the view up in the middle of a frame. SIGTERM
+/// and `q` still end it, `q` even behind more reports than the view's queue holds. The
+/// temporary images are removed, and the pane, once it reads again, is reset.
 #[test]
 fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
-    let server = Server::start();
-    for by_key in [false, true] {
+    let server = Server::busy();
+    for case in ["SIGTERM", "q", "q behind a full queue"] {
         // Its first frame is far more than a pseudo-terminal holds unread.
-        let mut view = View::start(&server, (600, 300));
+        let mut view =
+            View::start_with(&server, pty((600, 300)), &["--medium", "file"]).offers_images();
         thread::sleep(Duration::from_secs(3));
         assert!(!view.line_discipline_restored(), "it has the pane");
+        assert!(view.images_left() > 0, "no image was on its way");
+        match case {
+            "SIGTERM" => view.signal(Signal::TERM),
+            "q" => view.key(b'q'),
+            _ => {
+                let mut to = view.master.try_clone().expect("cloned");
+                thread::spawn(move || {
+                    let _ = to.write_all(&b"\x1b[<35;120;48M".repeat(1500));
+                    let _ = to.write_all(b"q");
+                });
+            }
+        }
+        let status = view.ended(Duration::from_secs(5), case);
+        if case == "SIGTERM" {
+            assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+        } else {
+            assert!(status.success(), "{case}: {status:?}");
+        }
+        assert_eq!(view.images_left(), 0, "{case}");
+        view.read().gave_the_pane_back();
+    }
+}
+
+/// A slow pane, a thin link say, is still taking a large frame when `q` or SIGTERM comes.
+/// The view waits for it and gives the pane back, rather than leaving it half written.
+#[test]
+fn a_slow_pane_is_waited_for_and_given_back() {
+    let server = Server::busy();
+    for by_key in [false, true] {
+        let fast = Arc::new(AtomicBool::new(false));
+        let mut view = View::start_with(&server, pty((200, 60)), &["--medium", "inline"])
+            .offers_images()
+            .read_slowly(10_000, &fast);
+        let end = Instant::now() + Duration::from_secs(30);
+        while !view.written(b"\x1b[?2026h") {
+            assert!(Instant::now() < end, "no frame was started");
+            thread::sleep(Duration::from_millis(20));
+        }
         if by_key {
             view.key(b'q');
         } else {
             view.signal(Signal::TERM);
         }
-        let status = view.ended(Duration::from_secs(5), "a stalled pane");
+        let status = view.ended(Duration::from_secs(60), "a slow pane");
         if by_key {
             assert!(status.success(), "{status:?}");
         } else {
             assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
         }
-        assert!(view.line_discipline_restored(), "the pane is still raw");
+        fast.store(true, Ordering::SeqCst);
+        view.gave_the_pane_back();
+        assert!(view.written(b"t=d,o=z"), "no image was in the frame");
     }
+}
+
+/// Where the view can't open its terminal again (another user's, say), a stalled pane
+/// holds its writes where it can't see them: the process then ends without it, with the
+/// line discipline given back and the temporary images removed.
+#[test]
+fn a_view_held_in_a_write_is_ended_without_it() {
+    let server = Server::busy();
+    let (master, slave) = pty((600, 300));
+    let name = rustix::termios::ttyname(&slave, Vec::new()).expect("a name");
+    std::fs::set_permissions(
+        name.to_str().expect("UTF-8"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .expect("set");
+    let mut view =
+        View::start_with(&server, (master, slave), &["--medium", "file"]).offers_images();
+    thread::sleep(Duration::from_secs(3));
+    assert!(view.images_left() > 0, "no image was on its way");
+    view.signal(Signal::TERM);
+    let status = view.ended(Duration::from_secs(10), "held in a write");
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+    assert!(view.line_discipline_restored(), "the pane is still raw");
+    assert_eq!(view.images_left(), 0);
 }

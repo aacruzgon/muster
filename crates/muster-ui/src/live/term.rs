@@ -4,19 +4,23 @@
 //!
 //! Ending never waits its turn. A request to end (`q`, Ctrl-C or a signal) is noted in
 //! [`Quit`] as it arrives, ahead of whatever input is queued, and the queues are bounded,
-//! so a pane that floods the view can't grow them without end (GitHub #707). If the view
-//! still hasn't left [`LEAVE_WAIT`] later, [`Quit`] ends the process itself.
+//! so a pane that floods the view can't grow them without end (GitHub #707). A view that
+//! has taken nothing for [`HELD_WAIT`] loses the input it has no room for, so a quit
+//! behind it is still read. A pane that stops reading is given up on by the view's writes
+//! ([`super::out`]); if the view is held up elsewhere, [`Quit`] ends the process itself.
 
 use std::io::{self, Read as _, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::termios::{self, OptionalActions, Termios};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
+
+use super::out;
 
 /// The pane's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +62,9 @@ pub(crate) struct Pane {
 }
 
 impl Pane {
-    /// Where a request to end this pane's view is noted. A view that hasn't left
-    /// [`LEAVE_WAIT`] after one is held up, by a pane that no longer reads what it draws,
-    /// say: then `held_up` is told, the pane is given back and the process ends, without
-    /// the view.
+    /// Where a request to end this pane's view is noted. A view that hasn't left when
+    /// the pane has taken nothing for [`LEAVE_WAIT`] since one is held up: then `held_up`
+    /// is told, the pane is given back and the process ends, without the view.
     pub(crate) fn quit(&self, held_up: impl Fn() + Send + Sync + 'static) -> Quit {
         let saved = self.saved.clone();
         Quit::new(move |asked| {
@@ -115,9 +118,7 @@ pub(crate) const LEAVE: &str = "\x1b[?2048l\x1b[?2031l\x1b[?1004l\
 /// Resets the pane's modes and its line discipline. Nothing more can be done if the
 /// pane is already gone, so failures are ignored; running it twice is harmless.
 fn give_back(saved: &Termios) {
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(LEAVE.as_bytes());
-    let _ = out.flush();
+    out::restore(LEAVE);
     let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
 }
 
@@ -128,17 +129,10 @@ impl Drop for Pane {
 }
 
 /// Gives the pane back and ends the process, with the view held up. The line discipline
-/// first, which never blocks; then the modes, written on another thread and waited for
-/// only briefly, since a pane that has stopped reading would hold that write too. Not
-/// through `io::stdout()`: the held-up thread may have its lock.
+/// first, which never blocks; then the modes.
 fn leave_anyway(saved: &Termios, asked: Asked) {
     let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = rustix::io::write(io::stdout(), LEAVE.as_bytes());
-        let _ = tx.send(());
-    });
-    let _ = rx.recv_timeout(Duration::from_millis(200));
+    out::abandon(LEAVE);
     if let Asked::Signal(signal) = asked {
         let _ = signal_hook::low_level::emulate_default_handler(signal);
     }
@@ -152,8 +146,13 @@ const QUEUE: usize = 1024;
 /// How many reads of the pane, each at most 4 KiB, may wait to be parsed.
 const READS: usize = 16;
 
-/// How long the view has to leave once asked to, before the process ends without it.
-const LEAVE_WAIT: Duration = Duration::from_secs(1);
+/// How long the pane takes nothing, once the view is asked to end, before the process
+/// ends without the view: longer than the view's own writes wait ([`out::STALL`]), so a
+/// view held up by its pane leaves by itself.
+const LEAVE_WAIT: Duration = out::STALL.saturating_mul(3);
+
+/// How long a full queue may give the parser no room before the view counts as held up.
+const HELD_WAIT: Duration = Duration::from_secs(1);
 
 /// What asked the view to end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +164,8 @@ pub(crate) enum Asked {
 }
 
 /// Whether the view was asked to end, shared by the threads that hear it and the loop,
-/// which reads it each turn. Asking starts [`LEAVE_WAIT`], after which `or_else` runs.
+/// which reads it each turn. Asking starts [`LEAVE_WAIT`], counted again each time the
+/// pane takes bytes, after which `or_else` runs.
 #[derive(Clone)]
 pub(crate) struct Quit {
     /// 0 until asked, [`Quit::KEY`] for a key, else the signal.
@@ -200,9 +200,16 @@ impl Quit {
                 .is_ok(),
         };
         if first {
+            out::ask();
             let quit = self.clone();
             thread::spawn(move || {
-                thread::sleep(LEAVE_WAIT);
+                loop {
+                    let still = out::still();
+                    if still >= LEAVE_WAIT {
+                        break;
+                    }
+                    thread::sleep(LEAVE_WAIT.saturating_sub(still));
+                }
                 if let Some(asked) = quit.asked() {
                     (quit.or_else)(asked);
                 }
@@ -318,6 +325,8 @@ pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
         let mut pending: Vec<u8> = Vec::new();
         // When the unfinished sequence at the head of `pending` began to arrive.
         let mut since = Instant::now();
+        // The view is held up: what it has no room for is dropped.
+        let mut held = false;
         loop {
             let next = if pending.is_empty() {
                 bytes_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -348,13 +357,32 @@ pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
                 quit.ask(Asked::Key);
             }
             for input in inputs {
-                if tx.send((at, input)).is_err() {
+                let Some(now_held) = pass(&tx, (at, input), held) else {
                     return;
-                }
+                };
+                held = now_held;
             }
         }
     });
     rx
+}
+
+/// Queues `input` for the view, waiting for room. After [`HELD_WAIT`] without any, or at
+/// once while already `held`, it is dropped instead, so what follows it (a `q`) is still
+/// read. Returns whether the view is held up, or none when it is gone.
+fn pass<T>(tx: &SyncSender<T>, mut input: T, held: bool) -> Option<bool> {
+    let since = Instant::now();
+    loop {
+        match tx.try_send(input) {
+            Ok(()) => return Some(false),
+            Err(TrySendError::Disconnected(_)) => return None,
+            Err(TrySendError::Full(back)) => input = back,
+        }
+        if held || since.elapsed() >= HELD_WAIT {
+            return Some(true);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Parses `pending` into inputs, and returns them with how many bytes they used. An
@@ -712,6 +740,28 @@ mod tests {
             take(b"\x1b]5\x1b[<0;3", true),
             (vec![Input::Key(']'), Input::Key('5')], 3)
         );
+    }
+
+    #[test]
+    fn a_view_held_up_loses_input_rather_than_the_q_behind_it() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use super::{HELD_WAIT, pass};
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(pass(&tx, 1, false), Some(false));
+        // No room: waited for, then given up, and at once from then on.
+        let began = Instant::now();
+        assert_eq!(pass(&tx, 2, false), Some(true));
+        assert!(began.elapsed() >= HELD_WAIT);
+        let began = Instant::now();
+        assert_eq!(pass(&tx, 3, true), Some(true));
+        assert!(began.elapsed() < Duration::from_millis(500));
+        // Room again: queued, and the next one is waited for again.
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(pass(&tx, 4, true), Some(false));
+        drop(rx);
+        assert_eq!(pass(&tx, 5, false), None);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 mod cells;
 mod kitty;
+mod out;
 mod term;
 
 use std::collections::hash_map::DefaultHasher;
@@ -34,8 +35,8 @@ use muster_core::{AgentId, TaskId};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 
-use self::kitty::Images;
 pub use self::kitty::Medium;
+use self::kitty::{Files, Images};
 use self::term::{Asked, Input, Pane, PaneSize, Quit};
 use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::focus::Focus;
@@ -158,26 +159,43 @@ const ASK_PIXEL_MOUSE: &str = "\x1b[?1016$p";
 /// When the pane can't be taken or written.
 pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     let pane = Pane::enter()?;
-    let quit = pane.quit(|| {
+    // The temporary image files, which a forced exit must remove: it drops nothing.
+    let files = Files::default();
+    let kept = files.clone();
+    let quit = pane.quit(move || {
+        kept.remove_all();
         // The next such report says why: the view's own trace is its main thread's.
         if let Some(mut trace) = trace_file() {
             let _ = writeln!(trace, "end: asked, but held up: left without the view");
         }
     });
     let inputs = term::reader(quit.clone());
-    let mut view = View::start(source, options, &inputs)?;
-    let result = view.run(&inputs, &quit);
-    let signal = view.signal;
-    match (&result, signal) {
-        (Err(e), _) => view.trace(format_args!("end: {e:#}")),
-        (Ok(()), Some(signal)) => view.trace(format_args!("end: signal {signal}")),
-        (Ok(()), None) => view.trace(format_args!("end: quit")),
-    }
-    // An error or a signal leaves the same way a quit does: our images deleted, then
-    // the pane given back. The temporary files go when `view` drops, on a panic too.
-    view.close();
-    drop(view);
+    let mut signal = None;
+    let mut result = View::start(source, options, &inputs, files).and_then(|mut view| {
+        let result = view.run(&inputs, &quit);
+        signal = view.signal;
+        match (&result, signal) {
+            _ if out::stuck() => {
+                view.trace(format_args!("end: asked, but the pane takes nothing"));
+            }
+            (Err(e), _) => view.trace(format_args!("end: {e:#}")),
+            (Ok(()), Some(signal)) => view.trace(format_args!("end: signal {signal}")),
+            (Ok(()), None) => view.trace(format_args!("end: quit")),
+        }
+        // An error or a signal leaves the same way a quit does: our images deleted, then
+        // the pane given back. The temporary files go when `view` drops, on a panic too.
+        view.close();
+        result
+    });
     drop(pane);
+    // A pane given up on is the end that was asked for, not a failure; the signal that
+    // asked may have come while the view was still writing.
+    if out::stuck() {
+        result = Ok(());
+    }
+    if let Some(Asked::Signal(asked)) = quit.asked() {
+        signal = Some(asked);
+    }
     if let Some(signal) = signal {
         // Ends the process as the signal would have, now the pane is back: whoever
         // sent it sees the status it expects. It returns only if that fails.
@@ -342,6 +360,7 @@ impl View {
         source: Source,
         options: Options,
         inputs: &Receiver<(Instant, Input)>,
+        files: Files,
     ) -> anyhow::Result<Self> {
         let pinned = options.mode.is_some();
         let mut probe = String::new();
@@ -352,7 +371,7 @@ impl View {
         probe.push_str(ASK_PIXEL_MOUSE);
         // The graphics query ends with DA1, which every terminal answers last.
         probe.push_str(kitty::PROBE);
-        write_now(&probe)?;
+        out::write(&probe)?;
         let mut graphics = false;
         let mut background = None;
         let mut scheme = None;
@@ -420,7 +439,7 @@ impl View {
             layout: screens::detail::Layout::default(),
             config: options.config,
             reads: Kept::open(options.reads),
-            images: Images::new(medium),
+            images: Images::new(medium, files),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
             in_flight: None,
@@ -732,7 +751,7 @@ impl View {
     /// Asks the pane for its background; the answer comes as an input.
     fn ask_background(&mut self) -> anyhow::Result<()> {
         self.follow.asked = Instant::now();
-        write_now(ASK_BACKGROUND)?;
+        out::write(ASK_BACKGROUND)?;
         Ok(())
     }
 
@@ -888,7 +907,7 @@ impl View {
     fn close(&mut self) {
         let mut out = String::new();
         self.images.clear(&mut out);
-        let _ = write_now(&out);
+        let _ = out::write(&out);
     }
 
     /// Acts on a key.
@@ -1037,7 +1056,7 @@ impl View {
     fn frame(&mut self) -> anyhow::Result<()> {
         let started = Instant::now();
         let composed = self.compose()?;
-        write_now(&composed.out)?;
+        out::write(&composed.out)?;
         self.in_flight = Some(Instant::now());
         self.trace_frame(started, &composed);
         Ok(())
@@ -1377,13 +1396,6 @@ fn trace_file() -> Option<std::fs::File> {
         .append(true)
         .open(path)
         .ok()
-}
-
-/// Writes `text` to the pane at once.
-fn write_now(text: &str) -> std::io::Result<()> {
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(text.as_bytes())?;
-    stdout.flush()
 }
 
 /// Starts [`reads`] over `client` and `you` on its own thread: the snapshots it sends,
@@ -1851,7 +1863,7 @@ mod tests {
             layout: screens::detail::Layout::default(),
             config,
             reads: super::Kept::default(),
-            images: Images::new(Medium::Inline),
+            images: Images::new(Medium::Inline, super::Files::default()),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
             in_flight: None,
@@ -2193,7 +2205,7 @@ mod tests {
     fn a_refused_temporary_file_is_sent_inline_then_text_forms_and_never_loops() {
         let mut view = still(None, None);
         view.graphics = true;
-        view.images = Images::new(Medium::TempFile);
+        view.images = Images::new(Medium::TempFile, super::Files::default());
         view.shown = Some(ratatui_core::buffer::Buffer::empty(
             ratatui_core::layout::Rect::new(0, 0, 1, 1),
         ));
@@ -2244,7 +2256,7 @@ mod tests {
         view.trace = Some(std::fs::File::create(&path).expect("created"));
         view.follow.pinned = false;
         view.graphics = true;
-        view.images = Images::new(Medium::TempFile);
+        view.images = Images::new(Medium::TempFile, super::Files::default());
         view.size = PaneSize {
             cols: 1,
             rows: 1,
@@ -2337,7 +2349,7 @@ mod tests {
         assert_eq!(view.theme.mode(), Mode::Dark);
         // Two files refused from one frame: the second was sent before the switch.
         view.graphics = true;
-        view.images = Images::new(Medium::TempFile);
+        view.images = Images::new(Medium::TempFile, super::Files::default());
         let first = send_one(&mut view);
         let second = send_one(&mut view);
         assert_eq!(view.input(refusal(first)).expect("handled"), Step::Redraw);
