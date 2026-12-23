@@ -66,8 +66,8 @@ pub use run_notice::{
     Back, Past, RunFacts, RunLabel, RunMove, decision_notices, is_imported, run_notices,
 };
 pub use search::{
-    MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText, SearchTextError,
-    is_stopword,
+    INDEXED_CHARS, MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText,
+    SearchTextError, indexed_part, is_stopword,
 };
 pub use subscription::Subscription;
 pub use task::{

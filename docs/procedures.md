@@ -229,7 +229,7 @@ Four notice kinds join the set ([Notices](notices.md#notice-kinds)), each sent f
 
 The design left these open. The user decided on `ready` and on quiet hours on 2026-12-23, after the audit of PR #798, and kept the rest as built:
 
-- **What the lines say is stored with the notice,** in a `detail` field of at most 200 characters (migration `0014`): the event itself holds only what changed, so an inbox that read it back would have to read the task's history for each line.
+- **What the lines say is stored with the notice,** in a `detail` field of at most 200 characters (migration `0015`): the event itself holds only what changed, so an inbox that read it back would have to read the task's history for each line.
 - **An auditor whose own verdict ends its audit's round isn't sent `sent_back`,** whether it passed or failed the step, though it still holds the audit. Only what somebody else did to the round is: a new head, a retry, a breach, a detach, an abandoning close. A new head the auditor reported itself counts among them, since the round it opens needs a fresh auditor.
 - **`ready` is sent whenever a run comes to a `work` step from a step of another kind,** and nobody holds the task: sent back, or passed on to a later `work` step. A detach and a breach can leave a task ready too, and send only their `step`: a person should look first. Its holder isn't told of a later `work` step.
 - **A `decision` obeys quiet hours,** though it is urgent: one raised in them is never pushed, and waits in the inbox. A webhook setting that lets decisions through is a task of its own.

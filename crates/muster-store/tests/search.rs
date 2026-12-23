@@ -38,7 +38,7 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use runtime::run;
-use s6::{as_user, ctx, fresh, response, setup, store_on};
+use s6::{as_user, ctx, fresh, response, setup, setup_on, store_on};
 use serde_json::Value;
 
 async fn project<S: Store>(store: &S, key: &str) -> ProjectKey {
@@ -757,12 +757,12 @@ fn plain_words_find_what_the_in_memory_store_finds() {
     });
 }
 
-/// About `bytes` bytes of plain text with stopwords and punctuation, `word` in its middle and at
-/// its end.
+/// About `bytes` bytes of plain text with stopwords and punctuation, `word` at its start, and
+/// `quokka` at its end, far past what search indexes.
 fn long_text(bytes: usize, word: &str) -> String {
     const LINE: &str = "The relay fails in the reaper, and the outage is over. ";
-    let half = LINE.repeat(bytes / 2 / LINE.len());
-    format!("{half}{word} {half}{word}.")
+    let rest = LINE.repeat(bytes / LINE.len());
+    format!("{word} {rest}quokka.")
 }
 
 /// Bodies and notes over 1 MiB, up to the request limit of 4 MiB: two tasks created with them,
@@ -796,9 +796,9 @@ async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
     [one, two, three]
 }
 
-/// A body or a note over 1 MiB is stored and found, on SurrealDB 4.0.1 as in `MemStore`, up to
-/// the request limit of 4 MiB (GitHub #429): 0009's analyzer function refused text over 1 MiB,
-/// so the write failed as unavailable (exit 6) until 0010.
+/// A body or a note over 1 MiB is stored, on SurrealDB 4.0.1 as in `MemStore`, up to the
+/// request limit of 4 MiB (GitHub #429), and found by the words in its first
+/// `INDEXED_CHARS` characters only (GitHub #659), at the store's default deadline.
 #[test]
 fn bodies_and_notes_over_1_mib_are_stored_and_found() {
     run(|| async {
@@ -809,13 +809,7 @@ fn bodies_and_notes_over_1_mib_are_stored_and_found() {
             .await
             .unwrap();
         let _ = migrate::migrate(&admin).await.unwrap();
-        // Indexing up to 4 MiB on SurrealKV outlasts the store's 2 s deadline on a loaded CI
-        // runner; this test checks that >1 MiB text is stored and found, not the deadline.
-        let options = ConnectOptions {
-            transaction_timeout: Duration::from_secs(30),
-            ..as_user(&server, server.musterd().unwrap())
-        };
-        let store = SurrealStore::open(options).await.unwrap();
+        let store = store_on(&server).await;
         let mem = MemStore::new(MemClock::new(Timestamp::now()));
         let key = project(&store, "uwb").await;
         project(&mem, "uwb").await;
@@ -834,6 +828,7 @@ fn bodies_and_notes_over_1_mib_are_stored_and_found() {
                 "relay outage",
                 vec![both(&one), hit(&two, &[Body]), both(&three)],
             ),
+            ("quokka", vec![]),
         ] {
             let want = by_task(&want);
             assert_eq!(
@@ -847,6 +842,171 @@ fn bodies_and_notes_over_1_mib_are_stored_and_found() {
                 "{text}"
             );
         }
+    });
+}
+
+/// `head`, about `bytes` bytes of base64-like text at random from `seed`, and `tail`: the dense
+/// text whose indexing took longest (GitHub #659).
+fn dense(seed: u64, bytes: usize, head: &str, tail: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut random = fastrand::Rng::with_seed(seed);
+    let body: String = (0..bytes)
+        .map(|_| char::from(ALPHABET[random.usize(..ALPHABET.len())]))
+        .collect();
+    format!("{head} {body} {tail}")
+}
+
+/// A dense body of 3 MiB replaced by a similar one, and a note as long, finish inside the
+/// store's default deadline of 2 s, which the replace passed 4 times of 4 on an idle machine
+/// while all of the text was indexed (GitHub #659). The words at their starts are found, by the
+/// store's search and by the index built from the store's text; the words at their ends and the
+/// replaced body's words aren't; the text is stored whole. On the memory engine: the time under
+/// test is the indexing's, and a loaded disk can hold a write of this size by itself.
+#[test]
+fn a_large_dense_body_is_replaced_inside_the_default_deadline() {
+    run(|| async {
+        const BYTES: usize = 3 << 20;
+        let Some((_server, store)) = setup_on(Storage::Memory).await else {
+            return;
+        };
+        let key = project(&store, "uwb").await;
+        let first = dense(1, BYTES, "zebra", "quokka");
+        let id = task(&store, &key, "dense", &first).await;
+        let second = dense(2, BYTES, "walrus", "numbat");
+        let patch = TaskPatch {
+            body: Some(second.clone()),
+            ..TaskPatch::default()
+        };
+        let _ = fresh(
+            store
+                .edit_task(&ctx(), &id, patch, EditGuard::RespectClaim, &response)
+                .await
+                .unwrap(),
+        );
+        let _ = fresh(
+            store
+                .add_note(
+                    &ctx(),
+                    &id,
+                    NoteKind::Progress,
+                    dense(3, BYTES, "otter", "tapir"),
+                    &response,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(store.task(&id).await.unwrap().body, second);
+        let dir = tempfile::tempdir().unwrap();
+        let index = index_of(&store, dir.path()).await;
+        for (word, matched) in [
+            ("walrus", Some(Body)),
+            ("otter", Some(Notes)),
+            ("zebra", None),
+            ("quokka", None),
+            ("numbat", None),
+            ("tapir", None),
+        ] {
+            let want = by_task(
+                &matched
+                    .map(|field| hit(&id, &[field]))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                by_task(&search(&store, Some(&key), word).await),
+                want,
+                "{word}"
+            );
+            let text = SearchText::new(word).unwrap();
+            let found = index
+                .search(None, &text, NonZeroU32::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.task, h.matched))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(found, want, "{word}, the index");
+        }
+    });
+}
+
+/// `0014_search_index_cap` builds `task_body` and `note_text` again over the rows written
+/// before it, so a long text written at schema 13, indexed whole, is found afterwards by its
+/// first `INDEXED_CHARS` characters only, as one written since is. The run is a second one,
+/// after a first that stopped once its first request had applied, and the whole file then runs
+/// once more.
+#[test]
+fn migration_0014_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_run() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let before = migrate::migrate_with(&admin, &MIGRATIONS[..13], MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(before.after, SchemaVersion(13));
+        let body = long_text(100_000, "zebra");
+        let note = long_text(100_000, "otter");
+        server
+            .sql(&format!(
+                "CREATE project:`p` SET name = 'p';
+                 CREATE task CONTENT {{ id: ['p', 1], project: project:`p`, title: 'long',
+                     body: '{body}' }};
+                 CREATE note CONTENT {{ task: task:['p', 1], author: 'mac:w-build-3',
+                     kind: 'progress', body: '{note}', created_at: time::now(), task_rev: 2,
+                     task_seq: 0 }};"
+            ))
+            .await
+            .unwrap();
+        // The counts of the rows each index finds: the body's and the note's words at their
+        // starts, and the word at both their ends.
+        let found = async || -> Vec<usize> {
+            server
+                .sql(
+                    "SELECT VALUE search::score(1) FROM task WHERE body @1@ 'zebra';
+                     SELECT VALUE search::score(1) FROM note WHERE body @1@ 'otter';
+                     SELECT VALUE search::score(1) FROM task WHERE body @1@ 'quokka';
+                     SELECT VALUE search::score(1) FROM note WHERE body @1@ 'quokka';",
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|rows| rows.as_array().unwrap().len())
+                .collect()
+        };
+        assert_eq!(found().await, [1, 1, 1, 1]);
+
+        let file = &MIGRATIONS[13];
+        let first = file.requests()[0];
+        assert!(
+            first.contains("DEFINE INDEX OVERWRITE task_body"),
+            "{first}"
+        );
+        let _ = server.sql(first).await.unwrap();
+        let to_0014 = &MIGRATIONS[..14];
+        let report = migrate::migrate_with(&admin, to_0014, MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.before, Some(SchemaVersion(13)));
+        assert_eq!(report.applied, [SchemaVersion(14)]);
+        assert_eq!(found().await, [1, 1, 0, 0]);
+
+        // The whole file once more, through the runner, which waits for the builds.
+        let _ = server.sql("DELETE schema_migration:14;").await.unwrap();
+        let again = migrate::migrate_with(&admin, to_0014, MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(again.applied, [SchemaVersion(14)]);
+        assert_eq!(found().await, [1, 1, 0, 0]);
+        // And musterd's store, which checks the schema, opens on it and searches it, with the
+        // migrations since.
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = store_on(&server).await;
+        let key: ProjectKey = "p".parse().unwrap();
+        assert_eq!(search(&store, Some(&key), "zebra otter").await.len(), 1);
+        assert_eq!(search(&store, Some(&key), "quokka").await, []);
     });
 }
 
@@ -932,18 +1092,10 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
             assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
             assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
         }
-        // 0010 redefines the function only, and the indexes read as they did.
+        // Of the migrations after it, only 0014 rebuilds indexes (the body's and the
+        // notes'), and these rows read as they did.
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(
-            report.applied,
-            [
-                SchemaVersion(10),
-                SchemaVersion(11),
-                SchemaVersion(12),
-                SchemaVersion(13),
-                SchemaVersion(14)
-            ]
-        );
+        assert_eq!(report.applied, [10, 11, 12, 13, 14, 15].map(SchemaVersion));
         assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.
         let store = store_on(&server).await;

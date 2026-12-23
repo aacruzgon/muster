@@ -242,6 +242,14 @@ fn no_index_an_unreadable_one_or_another_format_needs_a_build() {
         SearchIndex::open(&root).unwrap(),
         Opened::Build(BuildReason::Missing)
     ));
+    // Format 1, from before the cap on text, holds terms of the whole of each text.
+    let index = build(&root, &fixture());
+    index.commit_payload("{\"format\":1,\"position\":null}");
+    drop(index);
+    assert!(matches!(
+        SearchIndex::open(&root).unwrap(),
+        Opened::Build(BuildReason::Format { found: Some(1) })
+    ));
     let index = build(&root, &fixture());
     // Another format: a commit whose payload says so.
     index.commit_payload(&format!("{{\"format\":{},\"position\":null}}", FORMAT + 1));
@@ -323,7 +331,8 @@ fn notes_are_one_field_and_the_cap_bounds_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut long = TaskText::new(id("lt01-9"), "t", "b");
     let filler = "filler ".repeat(crate::NOTES_BYTES / 7);
-    assert!(long.add_older_note(&filler) || long.notes_cut());
+    while long.add_older_note(&filler) {}
+    assert!(long.notes_cut());
     assert!(!long.add_older_note("zebra"));
     let index = build(
         dir.path(),
@@ -336,6 +345,19 @@ fn notes_are_one_field_and_the_cap_bounds_them() {
         found(&search(&index, None, "relay outage")),
         BTreeSet::from([("lt01-8".into(), vec![Notes])])
     );
+}
+
+/// The cap on text is each note's, not the notes field's: a word in an older note, far past
+/// `INDEXED_CHARS` characters of newer ones, is found.
+#[test]
+fn an_older_note_past_the_indexed_characters_of_newer_ones_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut long = TaskText::new(id("lt01-9"), "t", "b");
+    let filler = "filler ".repeat(muster_core::INDEXED_CHARS / 7);
+    assert!(long.add_older_note(&filler) && long.add_older_note(&filler));
+    assert!(long.add_older_note("zebra"));
+    let index = build(dir.path(), &[long]);
+    assert_eq!(tasks(&search(&index, None, "zebra")), ["lt01-9"]);
 }
 
 // ---------------------------------------------------------------------------------------------

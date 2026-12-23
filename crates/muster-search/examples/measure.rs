@@ -268,7 +268,8 @@ fn sample(kind: &str, mib: usize) -> String {
 /// Indexes one task with `mib` MiB of text of a `kind` ([`sample`]), as a task whose notes
 /// reach a cap of that size would be, and says what that took: the time and the process's
 /// memory before and after. The text is the body, which costs what notes do, so that sizes past
-/// [`muster_search::NOTES_BYTES`] can be measured too.
+/// [`muster_search::NOTES_BYTES`] can be measured too. The field is set directly, since
+/// `TaskText::new` cuts a body at the characters search indexes.
 fn notes(root: &Path, args: &[String]) {
     let arg = |name: &str| {
         args.iter()
@@ -280,14 +281,17 @@ fn notes(root: &Path, args: &[String]) {
     let index = open(root);
     let body = sample(&kind, mib);
     let before = memory();
-    let text = TaskText::new(task_id("lt01", 3), "a task with a lot of notes", body);
+    let mut text = TaskText::new(task_id("lt01", 3), "a task with a lot of notes", "");
+    text.body = body;
     let t = Instant::now();
     index.replace([&text]).expect("replace");
     index.commit(Some("measure")).expect("commit");
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let after = memory();
     // Counted after, so that the count's own memory isn't measured.
-    let terms = muster_search::terms(&text.body).len();
+    // Word by word: `terms` reads as far as search indexes only.
+    let words = text.body.split_inclusive(' ');
+    let terms: usize = words.map(|word| muster_search::terms(word).len()).sum();
     println!(
         "{}",
         json!({

@@ -150,8 +150,13 @@ pub const MIGRATIONS: &[Migration] = &[
     ),
     Migration::new(
         SchemaVersion(14),
-        "0014_notice_detail",
-        include_str!("../../../schema/migrations/0014_notice_detail.surql"),
+        "0014_search_index_cap",
+        include_str!("../../../schema/migrations/0014_search_index_cap.surql"),
+    ),
+    Migration::new(
+        SchemaVersion(15),
+        "0015_notice_detail",
+        include_str!("../../../schema/migrations/0015_notice_detail.surql"),
     ),
 ];
 
@@ -468,7 +473,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(14));
+        assert_eq!(latest(), SchemaVersion(15));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the
@@ -570,6 +575,37 @@ mod tests {
             statements,
             ["DEFINE FUNCTION OVERWRITE fn::search_words($text: string) -> string {"]
         );
+    }
+
+    /// `0014_search_index_cap` redefines `fn::search_words` with 0009's two replaces over the
+    /// first `muster_core::INDEXED_CHARS` characters, and builds the body and note indexes
+    /// again over the rows written before it, one request each.
+    #[test]
+    fn the_capped_function_keeps_0009s_replaces_and_muster_cores_cap() {
+        let old = MIGRATIONS[8].text();
+        let new = MIGRATIONS[13].text();
+        assert_eq!(MIGRATIONS[13].name(), "0014_search_index_cap");
+        let function = |file: &str| {
+            let start = file.find("DEFINE FUNCTION").unwrap();
+            let end = start + file[start..].find("\n};\n").unwrap();
+            file[start..end].to_owned()
+        };
+        let cap = format!("string::slice($text, 0, {})", muster_core::INDEXED_CHARS);
+        assert_eq!(
+            function(new),
+            function(old).replace("replace($text, ", &format!("replace({cap}, "))
+        );
+        let requests = MIGRATIONS[13].requests();
+        assert_eq!(requests.len(), 2);
+        for (request, index) in requests.iter().zip(["task_body", "note_text"]) {
+            assert_eq!(request.matches("DEFINE INDEX").count(), 1, "{request}");
+            assert!(
+                request.contains(&format!("REMOVE INDEX IF EXISTS {index} ON "))
+                    && request.contains(&format!("DEFINE INDEX OVERWRITE {index} ON "))
+                    && request.contains("FULLTEXT ANALYZER words BM25 CONCURRENTLY;"),
+                "{request}"
+            );
+        }
     }
 
     #[test]
