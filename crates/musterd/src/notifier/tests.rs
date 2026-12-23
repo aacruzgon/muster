@@ -47,6 +47,10 @@ pub(crate) struct Hooked {
     owed_reads: Mutex<Vec<(AgentId, NoticeNumber)>>,
     /// What the coming writes of notices do, the first first; they succeed once it is empty.
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
+    /// How many pages of a task's history were read.
+    shows: std::sync::atomic::AtomicUsize,
+    /// While set, every read of a task's history fails.
+    failing_shows: std::sync::atomic::AtomicBool,
     /// How many times the unread inboxes were read.
     pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
     /// The reads of the feed and the writes of notices, in order.
@@ -138,6 +142,8 @@ impl Hooked {
             counter_unreadable: std::sync::atomic::AtomicBool::new(false),
             owed_reads: Mutex::new(Vec::new()),
             notice_faults: Mutex::new(VecDeque::new()),
+            shows: std::sync::atomic::AtomicUsize::new(0),
+            failing_shows: std::sync::atomic::AtomicBool::new(false),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
             feed_calls: Mutex::new(Vec::new()),
             read_delay: Mutex::new(Duration::ZERO),
@@ -286,6 +292,11 @@ impl Store for Hooked {
         self.inner.events(id).await
     }
     async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.shows.fetch_add(1, SeqCst);
+        if self.failing_shows.load(SeqCst) {
+            return Err(muster_store::StoreError::Unavailable("no history".into()));
+        }
         self.inner.show(id, request).await
     }
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
@@ -1794,7 +1805,10 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
     for _ in 0..notes {
         fx.note("mac:orch", &task).await;
     }
-    let started = std::time::Instant::now();
+    // The paused clock moves only when the notifier has nothing to do but wait, so what passes
+    // on it is the notifier's waiting, however slowly the machine runs.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     fx.start();
     let mut told = Vec::new();
     for _ in 0..200 {
@@ -1806,11 +1820,15 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
     }
     assert_eq!(told.len(), notes, "every note told once");
     // Six pages: a poll each would take five seconds.
+    let waited = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the pages followed one another: {:?}",
-        started.elapsed()
+        waited < Duration::from_secs(1),
+        "the pages followed one another: {waited:?}"
     );
+    tokio::time::resume();
+    // The task's history was read once for each page of its notes, not for each note.
+    let shows = fx.store.shows.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((1..=8).contains(&shows), "{shows}");
     let calls = fx
         .store
         .feed_calls
@@ -3466,10 +3484,10 @@ kinds = ["health"]
         fx.state.clone(),
         Arc::clone(&pusher),
         agent("mac:w1"),
-        vec![crate::push::Outgoing {
+        super::Load::New(vec![crate::push::Outgoing {
             notice,
             urgent: false,
-        }],
+        }]),
         0,
         fx.clock.now(),
         &schedule(1_000, &[1_000]),
@@ -3897,12 +3915,13 @@ async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
         .unwrap();
     let set = sets.first_mut().unwrap();
     assert_eq!(set.entries[0].task.as_ref().unwrap().id, task);
-    let normal = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
+    let mut read = super::Histories::default();
+    let normal = super::changeset_notices(&*fx.mem, &mut read, set, &subscriptions, now)
         .await
         .unwrap();
     assert_eq!(normal.len(), 1);
     set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
-    let quiet = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
+    let quiet = super::changeset_notices(&*fx.mem, &mut read, set, &subscriptions, now)
         .await
         .unwrap();
     assert_eq!(quiet.len(), 0);
@@ -3937,6 +3956,7 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
     };
     let (of_task, of_ready) = (at(&task), at(&ready));
     let mut kinds = BTreeSet::new();
+    let mut read = super::Histories::default();
     for verb in EventVerb::ALL {
         let after = match verb {
             _ if verb.records_run() => &run,
@@ -3952,7 +3972,7 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
             EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened
         );
         entry.task = Some(if becomes_ready { &of_ready } else { &of_task }.clone());
-        let normal = super::changeset_notices(&*fx.mem, &set, &subscriptions, now)
+        let normal = super::changeset_notices(&*fx.mem, &mut read, &set, &subscriptions, now)
             .await
             .unwrap();
         kinds.extend(normal.iter().map(|(n, _)| n.kind));
@@ -3968,7 +3988,7 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
         );
         assert_eq!(normal.is_empty(), silent, "{verb:?}");
         set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
-        let quiet = super::changeset_notices(&*fx.mem, &set, &subscriptions, now)
+        let quiet = super::changeset_notices(&*fx.mem, &mut read, &set, &subscriptions, now)
             .await
             .unwrap();
         assert!(quiet.is_empty(), "{verb:?}: {quiet:?}");
@@ -3978,33 +3998,145 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
     }
 }
 
-/// A task's history is read a page at a time, to its end or to the event asked about: a run's
-/// reports can make the whole of it more than one reply may hold.
+/// What a task's history says at an event is the same whether the notifier reads on from the
+/// event before, starts there, or handles it again, and it never reads a history twice.
 #[tokio::test]
-async fn a_history_of_several_pages_is_read_up_to_its_event() {
+async fn a_history_is_read_on_from_the_event_before() {
+    use std::sync::atomic::Ordering::SeqCst;
     let mut fx = Fx::new().await;
     let task = fx.task().await;
-    let _ = fx.claim("mac:holder", &task).await;
-    let pages = super::PAGE.get() * 2;
-    for _ in 0..pages {
+    for who in ["mac:w1", "mac:w2"] {
+        let granted = fx.claim(who, &task).await;
+        fx.note("mac:orch", &task).await;
+        let ctx = fx.ctx(who);
+        let _ = fx
+            .mem
+            .release(&ctx, &task, &granted.token, None, &rsp)
+            .await
+            .unwrap();
+    }
+    // Longer than a page.
+    for _ in 0..super::HISTORY_ENTRIES.get() {
         fx.note("mac:orch", &task).await;
     }
     let events = fx.mem.events(&task).await.unwrap();
-    assert!(events.len() > pages as usize);
-    let holder = async |event: &EventId| {
-        let past = super::past(&*fx.mem, &task, event).await.unwrap();
-        past.holder.map(|holder| holder.to_string())
+    let positions: Vec<_> = events
+        .iter()
+        .map(|e| e.task.as_ref().unwrap().position)
+        .collect();
+    let mut expected = muster_core::Past::default();
+    let mut read = super::Histories::default();
+    let mut holders = BTreeSet::new();
+    for (event, position) in events.iter().zip(&positions) {
+        expected.then(event);
+        let past = read.past(&*fx.store, &task, *position).await.unwrap();
+        assert_eq!(past, expected, "{position}");
+        holders.extend(past.holder.map(|holder| holder.to_string()));
+    }
+    assert_eq!(holders.len(), 2);
+    assert_eq!(fx.store.shows.load(SeqCst), 2, "two pages");
+    // Handled again from an earlier one, and with no page kept.
+    let first = &events[1];
+    let again = read.past(&*fx.store, &task, positions[1]).await.unwrap();
+    assert_eq!(first.verb, EventVerb::Claimed);
+    assert_eq!(again.holder, Some(agent("mac:w1")));
+    read.drop_pages();
+    let last = positions.last().unwrap();
+    assert_eq!(read.past(&*fx.store, &task, *last).await.unwrap(), expected);
+    fx.store.failing_shows.store(true, SeqCst);
+    let mut unread = super::Histories::default();
+    assert!(unread.past(&*fx.store, &task, *last).await.is_err());
+}
+
+/// How urgent an owed notice is comes from its source event. While that can't be read the push
+/// waits, with no try counted: taken for normal, it would be filtered out and never go. `rex`
+/// has no use for it, so nothing is read for one.
+#[tokio::test]
+async fn an_owed_push_waits_while_its_urgency_cant_be_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.seen("mac:w1").await;
+    let hook: muster_core::WebhookName = "team".parse().unwrap();
+    let hook = PushTarget::Webhook(hook);
+    let ctx = fx.ctx("mac:w1");
+    let _ = fx
+        .mem
+        .set_push(&ctx, Some(hook.clone()), &rsp)
+        .await
+        .unwrap();
+    let ctx = fx.ctx("mac:orch");
+    let request = BlockRequest {
+        task: task.clone(),
+        credential: Credential::NoToken,
+        reason: "which?".into(),
+        on: BlockedOn::Person,
     };
-    let last = &events.last().unwrap().id;
-    assert_eq!(holder(last).await.as_deref(), Some("mac:holder"));
-    assert_eq!(holder(&events[0].id).await, None, "it stops at the event");
-    let mut read = 0;
-    let count = super::each_event(&*fx.mem, &task, |_| {
-        read += 1;
-        true
-    });
-    count.await.unwrap();
-    assert_eq!(read, events.len());
+    let _ = fx.mem.block(&ctx, request, &rsp).await.unwrap();
+    let blocked = fx.mem.events(&task).await.unwrap().pop().unwrap();
+    assert_eq!(blocked.verb, EventVerb::Blocked);
+    let notice = NewNotice {
+        agent: agent("mac:w1"),
+        kind: NoticeKind::Blocked,
+        task: Some(task.clone()),
+        event: Some(blocked.id.clone()),
+        source: "ev-1".into(),
+        created_at: fx.clock.now(),
+        detail: None,
+        health: None,
+    };
+    let notice = fx.mem.write_notices(vec![notice]).await.unwrap().remove(0);
+    let number = notice.number.get();
+    let mut config = config();
+    // Nothing listens there: a push that isn't filtered out fails.
+    let text = "bind = \"100.99.23.103:7070\"\nallowed_peers = [\"alans-macbook-pro\"]\n\
+        machine_tokens = \"/tmp/m.toml\"\ndatabase_url = \"ws://127.0.0.1:8000\"\n\
+        database_user = \"musterd\"\n[push.webhook.team]\nformat = \"ntfy\"\n\
+        url = \"http://127.0.0.1:1/t\"\nmin_urgency = \"urgent\"\n";
+    config.push = Config::parse(text, std::path::Path::new("musterd.toml"), None)
+        .unwrap()
+        .push;
+    let pusher = crate::push::Pusher::new(
+        config.push.webhook,
+        "rex-agent".into(),
+        crate::push::PUSH_TIMEOUT,
+    );
+    let pusher = Arc::new(pusher.unwrap());
+    let push = async || {
+        let batch = super::Load::Owed(vec![notice.clone()]);
+        let (pusher, who, now) = (Arc::clone(&pusher), agent("mac:w1"), fx.clock.now());
+        super::push_one(
+            fx.state.clone(),
+            pusher,
+            who,
+            batch,
+            0,
+            now,
+            &schedule(1_000, &[1_000]),
+        )
+        .await
+    };
+    fx.store.failing_shows.store(true, SeqCst);
+    assert!(!push().await);
+    assert_eq!(fx.owed().await, [("mac:w1".to_owned(), number, 0)]);
+    fx.store.failing_shows.store(false, SeqCst);
+    assert!(!push().await);
+    assert_eq!(
+        fx.owed().await,
+        [("mac:w1".to_owned(), number, 1)],
+        "sent, as urgent"
+    );
+
+    let shows = fx.store.shows.load(SeqCst);
+    let of = async |target: &PushTarget| {
+        let twice = vec![notice.clone(), notice.clone()];
+        let judged = super::judged(&*fx.store, target, twice).await.unwrap();
+        judged.iter().map(|item| item.urgent).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&PushTarget::Rex).await, [false, false]);
+    assert_eq!(fx.store.shows.load(SeqCst), shows);
+    assert_eq!(of(&hook).await, [true, true]);
+    assert_eq!(fx.store.shows.load(SeqCst), shows + 1, "one read for both");
 }
 
 /// A read cut short isn't the feed's end: the notifier's next goes on past its last change

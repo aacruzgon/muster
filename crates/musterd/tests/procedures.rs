@@ -60,6 +60,11 @@ async fn rig() -> Option<Rig> {
 /// The same, with `extra` lines at the top of `musterd`'s config; `{dir}` in them is the
 /// rig's temporary directory.
 async fn rig_with(extra: &str) -> Option<Rig> {
+    rig_on(extra, None).await
+}
+
+/// The same, over a store that takes replies of at most `max_reply` bytes, if it says so.
+async fn rig_on(extra: &str, max_reply: Option<usize>) -> Option<Rig> {
     let server = ScratchServer::start_or_skip(Storage::Memory).await?;
     let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
         .await
@@ -69,9 +74,9 @@ async fn rig_with(extra: &str) -> Option<Rig> {
         first: Duration::from_millis(50),
         max: Duration::from_millis(200),
     };
-    let store = start_store(as_user(&server, server.musterd().unwrap()), backoff)
-        .await
-        .unwrap();
+    let mut options = as_user(&server, server.musterd().unwrap());
+    options.max_reply = max_reply.unwrap_or(options.max_reply);
+    let store = start_store(options, backoff).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let extra = extra.replace("{dir}", &dir.path().display().to_string());
     let text = format!(
@@ -677,6 +682,17 @@ async fn until(what: &str, read: impl AsyncFn() -> bool) {
 impl Rig {
     /// The procedure `pr`, `who` subscribed to `kinds`, and the notifier running from now on.
     async fn announcing(&self, subscribers: &[(&str, &[&str])]) {
+        self.quiet(subscribers).await;
+        self.announce();
+    }
+
+    /// Runs the notifier from where [`Self::quiet`] put its cursor.
+    fn announce(&self) {
+        tokio::spawn(notifier::run(self.state.clone()));
+    }
+
+    /// The same, with the notifier still to be started: it will find a backlog.
+    async fn quiet(&self, subscribers: &[(&str, &[&str])]) {
         let path = "/projects/uwb/procedures";
         self.call(ORCH, "defineProcedure", path, Some(pr()), 200)
             .await;
@@ -687,7 +703,6 @@ impl Rig {
         }
         let cursor = self.dir.path().join("cursor");
         notifier::write_cursor(&cursor, Versionstamp::at(Timestamp::now()).unwrap()).unwrap();
-        tokio::spawn(notifier::run(self.state.clone()));
     }
 
     async fn follow(&self, title: &str) {
@@ -952,6 +967,47 @@ async fn a_failure_through_a_decision_step_sends_the_holder_back_to_work() {
     let back = "sent_back: uwb-1: sent back to build (round 2): red";
     rig.told(WORKER, back).await;
     assert_eq!(rig.inbox(WORKER).await, [back]);
+}
+
+/// A notifier that comes to a run whose history is more than one reply may hold still says all
+/// of it, and to whom it concerned then: the worker that was sent back, not the one that holds
+/// the task by now. Each pass's event holds two reports of 1 MiB, and a reply 8 MiB.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_past_the_reply_limit_is_told_to_who_held_the_task_then() {
+    let Some(rig) = rig_on("", Some(8 << 20)).await else {
+        return;
+    };
+    rig.quiet(&[]).await;
+    rig.follow("Fix it").await;
+    let working = rig.claim(WORKER, "uwb-1").await;
+    let mut told = Vec::new();
+    for round in 1..=6 {
+        let report = format!("{round}").repeat(1 << 20);
+        let built = json!({"outcome": "pass", "evidence": {"head": HEAD}, "report": report,
+            "token": working});
+        rig.report(WORKER, "uwb-1", "build", built, 200).await;
+        let red = json!({"outcome": "fail", "reason": format!("red {round}")});
+        rig.report(ORCH, "uwb-1", "ci", red, 200).await;
+        let round = round + 1;
+        let line = format!("sent back to build (round {round}): red {}", round - 1);
+        told.push(format!("sent_back: uwb-1: {line}"));
+    }
+    let release = json!({"token": working});
+    rig.call(
+        WORKER,
+        "releaseTask",
+        "/tasks/uwb-1/release",
+        Some(release),
+        200,
+    )
+    .await;
+    rig.claim("mac:late", "uwb-1").await;
+    rig.raise("uwb-1", "Is this all?", "mac:late").await;
+    rig.announce();
+    let last = "decision: uwb-1: decision 1: Is this all?";
+    rig.told("mac:late", last).await;
+    assert_eq!(rig.inbox("mac:late").await, [last]);
+    assert_eq!(rig.inbox(WORKER).await, told);
 }
 
 /// A webhook that takes only urgent notices gets a decision and a breach, and no other step.
