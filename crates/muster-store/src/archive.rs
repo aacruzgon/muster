@@ -430,6 +430,9 @@ mod tests {
         assert!(flat(GUARD).contains(&flat(&checked)), "{checked}");
     }
 
+    /// Whether a verb's event records what a list is about.
+    type Records = fn(EventVerb) -> bool;
+
     /// Each list in the SQL is exactly the verbs that record what it is about, and the schema's
     /// verbs are [`EventVerb::ALL`], so what is built from `ALL` misses none.
     #[test]
@@ -442,7 +445,6 @@ mod tests {
         let schema: BTreeSet<&str> = field.split('\'').skip(1).step_by(2).collect();
         let core: BTreeSet<&str> = EventVerb::ALL.iter().map(|v| v.as_str()).collect();
         assert_eq!(schema, core);
-        type Records = fn(EventVerb) -> bool;
         let lists: [(&str, Records); 3] = [
             (status_verbs!(), EventVerb::records_status),
             (run_verbs!(), EventVerb::records_run),

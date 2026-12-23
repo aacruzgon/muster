@@ -46,18 +46,26 @@ async fn rev(store: &SurrealStore, id: &TaskId) -> u32 {
 /// The whole PR procedure, from the task's creation to its close: each step's effect, the audit
 /// it spawns, and the events, which say where the run stands each time.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one run, from its task's creation to its close"
+)]
 fn a_run_goes_from_its_tasks_creation_to_its_close() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
         };
         let task = following(&store, "Fix it").await;
-        let held = claim(&store, WORKER, &task).await;
+        let working = claim(&store, WORKER, &task).await;
         let head = sha(1);
-        let build = with(passing(&task, "build", &head), token(&held));
-        let built = send(&store, &at(WORKER), build).await.unwrap();
-        assert_eq!(run_of(&built).step, "ci");
-        assert_eq!(built.status(), Status::InProgress, "the worker may stay");
+        let build = with(passing(&task, "build", &head), token(&working));
+        let after_build = send(&store, &at(WORKER), build).await.unwrap();
+        assert_eq!(run_of(&after_build).step, "ci");
+        assert_eq!(
+            after_build.status(),
+            Status::InProgress,
+            "the worker may stay"
+        );
         assert_eq!(
             gate(
                 send(&store, &at(WORKER), passing(&task, "ci", &head))
@@ -72,9 +80,9 @@ fn a_run_goes_from_its_tasks_creation_to_its_close() {
         assert_eq!(spawned.title.as_str(), "Audit PR #7: Fix it");
         assert_eq!(spawned.body, format!("Audit {head} for {task}."));
         assert_eq!(spawned.labels.iter().collect::<Vec<_>>(), ["audit"]);
-        let serves = spawned.serves.clone().unwrap();
+        let round = spawned.serves.clone().unwrap();
         assert_eq!(
-            (&serves.task, serves.step.as_str(), serves.round),
+            (&round.task, round.step.as_str(), round.round),
             (&task, "audit", 1)
         );
         let created = events(&server, &audit).await;

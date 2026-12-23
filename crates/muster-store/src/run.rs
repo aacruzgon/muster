@@ -24,8 +24,8 @@ use jiff::Timestamp;
 use muster_core::{
     AgentId, Claim, Closure, Credential, Decision, DecisionError, EventVerb, GateActor, GateError,
     HolderAction, HolderDecision, LastClaim, Lease, LeaseLost, NotReady, NoteKind, Outcome,
-    ProcedureDef, ProjectKey, Readiness, Run, RunEnd, SpawnTask, Status, StepAction, StepChange,
-    StepFacts, StepKind, Task, TaskId, TaskKind, TaskState, assess, check_gate,
+    ProcedureDef, ProjectKey, Readiness, Run, RunEnd, SpawnRound, SpawnTask, Status, StepAction,
+    StepChange, StepFacts, StepKind, Task, TaskId, TaskKind, TaskState, assess, check_gate,
     decide_holder_action, decide_step,
 };
 use serde::Deserialize;
@@ -40,7 +40,7 @@ use crate::read::{BadRecord, known_project, task_id};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx};
 use crate::{
     DecisionAnswer, DecisionQuestion, LiveRun, Missing, NewTask, ProcedureStart, Respond,
-    RunFilter, StepRequest, StoreError, StoreResult, WriteContext, Written,
+    RunFilter, RunStanding, StepRequest, StoreError, StoreResult, WriteContext, Written,
 };
 
 const TASK: Param = Param::new("task");
@@ -247,6 +247,24 @@ pub(crate) async fn check_step_gate(
                 let now = loaded.task.updated_at;
                 let facts = facts(&loaded, &pinned, &loaded.task.decisions, None, now)?;
                 Ok(check_gate(&facts, step))
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::run_standing`].
+pub(crate) async fn run_standing(store: &SurrealStore, task: &TaskId) -> StoreResult<RunStanding> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let loaded = load(&tx, task).await?;
+                let facts = loaded.facts(loaded.task.updated_at);
+                Ok(RunStanding {
+                    step: facts.run_step,
+                    void: matches!(facts.spawn_round, SpawnRound::Void),
+                })
             }
             .await;
             (tx, result)
@@ -704,23 +722,22 @@ fn revived_claim(task: &Task, now: Timestamp, lease: Lease) -> Result<Claim, Fai
 
 /// Creates the task a `task` step spawns, in the run's project and with the priority of the
 /// task it serves, which waits for it.
-async fn spawn_task(tx: &Tx, by: &Commit, served: &Task, spawn: SpawnTask) -> Result<TaskId, Fail> {
-    let serves = spawn.serves;
+async fn spawn_task(tx: &Tx, by: &Commit, of: &Task, spawn: SpawnTask) -> Result<TaskId, Fail> {
     let new = NewTask {
-        project: served.id.project.clone(),
+        project: of.id.project.clone(),
         title: spawn.title,
         body: spawn.body,
         kind: TaskKind::Task,
-        priority: served.priority,
+        priority: of.priority,
         labels: spawn.labels,
         acceptance: Vec::new(),
         files: Vec::new(),
         blocks: Vec::new(),
         parent: None,
     };
-    let id = crate::write::insert(tx, &new, Some(&serves)).await?;
+    let id = crate::write::insert(tx, &new, Some(&spawn.serves)).await?;
     let mut created = crate::write::created_json(&new);
-    created["serves"] = json!(serves);
+    created["serves"] = json!(spawn.serves);
     let mut place = Place::created(&id);
     by.event(tx, &mut place, EventVerb::Created, None, Some(created))
         .await?;

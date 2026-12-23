@@ -2785,6 +2785,10 @@ fn a_lease_ending_that_meets_a_voided_round_closes_the_spawned_task() {
 /// commit. A release revives nothing, so it records nobody. A run that already has 64 other
 /// authors refuses each, and a claim of the next ready task passes over it.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of the ways to come to hold a task, each with a full run and one with room"
+)]
 fn the_holder_of_a_work_step_is_an_author_of_the_run() {
     run(|| async {
         let Some((server, store)) = setup().await else {

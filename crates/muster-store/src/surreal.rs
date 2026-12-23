@@ -61,9 +61,9 @@ use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     CloseRequest, DatabaseStatus, DecisionAnswer, DecisionQuestion, EditGuard, ExpiredLease,
     ExportPages, LiveRun, NewNote, NewTask, ProcedureStart, ProcedureVersion, ReadyQuery, Renewed,
-    Respond, RunFilter, SearchHit, ShowRequest, StepRequest, Store, StoreError, StoreResult,
-    TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, archive,
-    claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
+    Respond, RunFilter, RunStanding, SearchHit, ShowRequest, StepRequest, Store, StoreError,
+    StoreResult, TaskFilter, TaskPage, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written,
+    archive, claim, export, feed, lifecycle, machine, meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1992,6 +1992,10 @@ impl Store for SurrealStore {
 
     async fn list_runs(&self, filter: &RunFilter) -> StoreResult<Vec<LiveRun>> {
         crate::run::list_runs(self, filter).await
+    }
+
+    async fn run_standing(&self, task: &TaskId) -> StoreResult<RunStanding> {
+        crate::run::run_standing(self, task).await
     }
 
     async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {

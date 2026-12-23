@@ -61,6 +61,15 @@ pub struct LiveRun {
     pub since: Timestamp,
 }
 
+/// What readiness reads of the run a task follows, and of the one it serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunStanding {
+    /// The kind of the step the task's live run is at, if it has one.
+    pub step: Option<StepKind>,
+    /// Whether the task was spawned for a round that is void.
+    pub void: bool,
+}
+
 /// A run to start: of the latest version of a procedure of the task's project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcedureStart {

@@ -506,6 +506,10 @@ impl<S: Store> Probe for S {
 /// record of its run and of its decisions, however old and whatever came after: `verify`
 /// compares the task with them (docs/procedures.md, "Export, import and restore").
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history, from the definition to the archive's delete"
+)]
 fn the_archive_keeps_a_tasks_newest_run_and_decision_events() {
     run(|| async {
         let now = Timestamp::now();

@@ -123,6 +123,7 @@ fn holding<T>(attempts: &Arc<Attempts>) -> impl Fn(&T) -> StoredResponse + Send 
 
 /// Runs a write to its end, held at `gate` after it has written. A gate's `None` is for a write
 /// that runs while the other holds.
+#[expect(clippy::too_many_lines, reason = "one arm for each write a race makes")]
 async fn act(store: SurrealStore, db: Surreal<Any>, what: Act, gate: Arc<Gate>) -> Seen {
     let attempts = Attempts::new(Some(&gate));
     let a = &attempts;

@@ -1271,7 +1271,7 @@ fn a_repeat_of_a_runs_last_report_is_no_error() {
     let report = |world: &World, step: &str, fields: &Evidence| {
         world.decide(REPORTER, &Credential::NoToken, None, passing(step, fields))
     };
-    assert!(report(&world, "issue", &issue).unwrap().events.is_empty());
+    assert_eq!(report(&world, "issue", &issue).unwrap().events, []);
     let other: Evidence = serde_json::from_value(json!({"closed": 542})).unwrap();
     assert_eq!(report(&world, "issue", &other), Err(GateError::Ended));
 
@@ -1280,7 +1280,7 @@ fn a_repeat_of_a_runs_last_report_is_no_error() {
         let fields = evidence("merge", &merged);
         world.run = report(&world, "merge", &fields).unwrap().run;
         assert_eq!(world.run.ended, Some(RunEnd::Breached));
-        assert!(report(&world, "merge", &fields).unwrap().events.is_empty());
+        assert_eq!(report(&world, "merge", &fields).unwrap().events, []);
         let another = evidence("merge", &sha(3));
         assert_eq!(report(&world, "merge", &another), Err(GateError::Ended));
     }
@@ -1296,7 +1296,7 @@ fn a_repeat_of_a_runs_last_report_is_no_error() {
     assert_eq!(world.run.ended, Some(RunEnd::Done));
     world.parent = ended(&world.parent, ClaimEnd::Released);
     let again = world.decide(WORKER, &holding(0), None, last).unwrap();
-    assert!(again.events.is_empty());
+    assert_eq!(again.events, []);
     let stranger = world.decide(WORKER, &holding(5), None, last);
     assert!(
         matches!(stranger, Err(GateError::LeaseLost(_))),
@@ -1493,10 +1493,10 @@ fn a_tasks_decisions_are_limited() {
 fn a_run_past_its_decision_step_takes_no_question() {
     for step in PATH {
         let mut world = World::new();
-        if step != "decisions" {
-            world = World::at(step, &sha(1));
-        } else {
+        if step == "decisions" {
             world.run.step = step.into();
+        } else {
+            world = World::at(step, &sha(1));
         }
         let live = Some((&world.run, &world.definition));
         let taken = raised(&[], live, "Which?", &[]);

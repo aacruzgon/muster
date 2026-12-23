@@ -17,7 +17,7 @@ mod notice;
 mod procedure;
 pub use procedure::{
     DecisionAnswer, DecisionQuestion, LiveRun, ProcedureStart, ProcedureVersion, RunFilter,
-    StepOutcome, StepRequest,
+    RunStanding, StepOutcome, StepRequest,
 };
 mod read;
 mod request;
@@ -1271,6 +1271,15 @@ pub trait Store: Send + Sync {
         _filter: &RunFilter,
     ) -> impl Future<Output = StoreResult<Vec<LiveRun>>> + Send {
         procedure::pending("list_runs")
+    }
+
+    /// What a task's readiness depends on of runs: its own and the one it serves. [`Store::task`]
+    /// doesn't say, since both need the runs' definitions or another task.
+    fn run_standing(
+        &self,
+        _task: &TaskId,
+    ) -> impl Future<Output = StoreResult<RunStanding>> + Send {
+        procedure::pending("run_standing")
     }
 
     /// How long a call may take, including retries. A search shares this budget
