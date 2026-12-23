@@ -1567,7 +1567,8 @@ fn rex_logging_pushes(fx: &Fx, hangs: &str) -> PathBuf {
 async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    let hang = Duration::from_secs(5);
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
     fx.state.notices().set_push_timeout(hang);
     let log = rex_logging_pushes(&fx, "mac:slow");
     let slow = fx.task().await;
@@ -1576,37 +1577,40 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     let fast = fx.task().await;
     let _ = fx.claim("mac:fast", &fast).await;
     fx.push_to_rex("mac:fast").await;
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    clock.start(&mut fx).await;
+    fx.all_passed().await;
     let before = read_cursor(&fx.cursor_path()).unwrap();
-    let started = std::time::Instant::now();
-    let notes = 8;
-    for _ in 0..notes {
-        fx.note("mac:orch", &slow).await;
-        fx.note("mac:orch", &fast).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    // The batch goes out at the loop's first wake past its window: the poll, a second.
-    tokio::time::sleep(Duration::from_millis(2_000)).await;
-    assert!(
-        started.elapsed() < hang,
-        "the check ran before the hang ended"
-    );
-
-    let pushes = pushes_in(&log);
     let to = |who: &str| -> Vec<Vec<String>> {
-        pushes
-            .iter()
+        pushes_in(&log)
+            .into_iter()
             .filter(|(w, _)| w == who)
-            .map(|(_, n)| n.clone())
+            .map(|(_, n)| n)
             .collect()
     };
-    let told: usize = to("mac:fast").iter().map(Vec::len).sum();
-    assert_eq!(
-        told, notes,
-        "every note to mac:fast pushed while mac:slow's push hung: {pushes:?}"
-    );
-    assert!(to("mac:fast").len() >= 2, "{pushes:?}");
+    // A batch a round: mac:slow's first push hangs, and mac:fast's go on behind it. The clock
+    // never reaches the hang's timeout here.
+    let notes = 4;
+    for round in 1..=notes {
+        fx.note("mac:orch", &slow).await;
+        fx.note("mac:orch", &fast).await;
+        clock.poll(&fx).await;
+        fx.told("mac:slow", round).await;
+        fx.told("mac:fast", round).await;
+        clock.window_over(&fx).await;
+        until("mac:fast's push while mac:slow's hangs", async || {
+            to("mac:fast").concat().len() == round && !to("mac:slow").is_empty()
+        })
+        .await;
+        // Logged, a push still has to end before the recipient's next batch can go.
+        until("mac:fast's push to end", async || {
+            fx.all_owed()
+                .await
+                .iter()
+                .all(|(who, ..)| who == "mac:slow")
+        })
+        .await;
+    }
+    assert_eq!(to("mac:fast").len(), notes, "a push a batch");
     assert_eq!(to("mac:slow").len(), 1, "one push to mac:slow at a time");
     assert_eq!(
         read_cursor(&fx.cursor_path()).unwrap(),
@@ -1615,8 +1619,8 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     );
 
     // The hang ends at its timeout; mac:slow's next batch follows, and the cursor passes all.
-    tokio::time::sleep((hang + Duration::from_millis(3_000)).saturating_sub(started.elapsed()))
-        .await;
+    clock.advance(hang).await;
+    fx.all_passed().await;
     let pushes = pushes_in(&log);
     let slow_pushes: Vec<Vec<String>> = pushes
         .iter()
@@ -1636,16 +1640,6 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
         in_order,
         "mac:slow's notices in order"
     );
-    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
-    let newest = fx
-        .mem
-        .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
-        .await
-        .unwrap()
-        .last()
-        .unwrap()
-        .versionstamp;
-    assert_eq!(Some(cursor), newest.next());
 }
 
 /// A stop while one recipient's push hangs, with its next notices held behind it, leaves
@@ -1986,6 +1980,34 @@ async fn a_hanging_push_never_slows_the_catch_up_and_no_push_passes_the_cap() {
         let tried = once.contains(&format!("[muster #{number}]"));
         assert_eq!(tries, u32::from(tried), "#{number}");
     }
+}
+
+/// One window's batch of more than the cap, to a recipient with no push running, goes out as
+/// pushes of at most [`super::HOLD`]: the rest is left owed and read back. The first poll
+/// catches up on every note, a change set each, and the window can't end before the next poll,
+/// which comes only when the clock moves.
+#[tokio::test]
+async fn a_windows_batch_past_the_cap_is_pushed_a_page_at_a_time() {
+    let hold = super::HOLD;
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let clock = StoppedClock::new();
+    // No push here hangs: none has the number 0.
+    let log = rex_hanging_on(&fx, "mac:w1", &[0]);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.push_to_rex("mac:w1").await;
+    let notes = hold * 2 + 50;
+    for _ in 0..notes {
+        fx.note("mac:orch", &task).await;
+    }
+    clock.start(&mut fx).await;
+    fx.told("mac:w1", notes).await;
+    clock.window_over(&fx).await;
+    fx.all_passed().await;
+    let sizes: Vec<usize> = pushes_in(&log).iter().map(|(_, n)| n.len()).collect();
+    assert!(sizes.iter().all(|n| *n <= hold), "{sizes:?}");
+    assert_eq!(sizes.iter().sum::<usize>(), notes, "each once: {sizes:?}");
 }
 
 /// A recipient's notices that come while its push hangs: the first [`super::HOLD`] wait in
