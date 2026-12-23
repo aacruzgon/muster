@@ -2,7 +2,9 @@
 //! what reached you. The funnel, your attention budget, the rule for each kind of notice,
 //! your inbox with each notice's tier and why, every inbox's unread count, and what is
 //! scheduled to come back. Read-only: nothing here marks a notice read (DESIGN.md,
-//! section 7), and shelving is not built yet.
+//! section 7). What is design and not built is said where it is drawn: shelving, the
+//! rules' first-to routing, and delivery by tier (the tiers are computed here, and
+//! nothing is pushed, held or shelved by them).
 
 #![expect(
     clippy::many_single_char_names,
@@ -13,7 +15,7 @@ use ratatui_core::layout::Rect;
 
 use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, wrap};
 use crate::attention::{
-    Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, RULES, Rule, Tier,
+    Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, Rule, Tier, rules,
 };
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::graphic::{Graphic, Tone};
@@ -51,7 +53,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     y = top.max(budget_end) + 1;
     let inbox_least = 8;
     let rules_room = bottom.saturating_sub(y + inbox_least);
-    let rules_end = rules(c, 1, y, left.saturating_sub(2), rules_room);
+    let rules_end = rules_table(c, 1, y, left.saturating_sub(2), rules_room);
     let every_end = every_inbox(m, c, &a, right_x, y, right_w, bottom);
     c.vrule(1 + left, y, bottom.saturating_sub(y) + 1, Ink::Line);
     let y2 = rules_end + 1;
@@ -86,7 +88,16 @@ pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
         }
     };
     let bottom = c.height().saturating_sub(2);
-    c.text_in(1, 1, &budget_words(&a), room, Pen::new(Ink::Fg2));
+    let budget = format!(
+        "interrupts this hour {} of {INTERRUPT_BUDGET} · queued {}",
+        a.interrupts_hour, a.queued
+    );
+    c.text_in(1, 1, &budget, room, Pen::new(Ink::Fg2));
+    // The silent orchestrator is drawn here and on the wide form's status line only.
+    match &a.silent {
+        Some(silent) => c.text_in(1, 2, &format!("● {silent}"), room, Pen::bold(Ink::Alarm)),
+        None => c.text_in(1, 2, SHELVING, room, Pen::new(Ink::Fg3)),
+    };
     let mut y = inbox(m, c, &a, 1, 3, room, bottom.saturating_sub(3) / 2) + 1;
     if y + 2 < bottom {
         section(
@@ -107,10 +118,10 @@ pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
             y,
             room,
             "RULES",
-            &[("kind → tier", Pen::new(Ink::Fg3))],
+            &[("kind → tier (computed, not applied)", Pen::new(Ink::Fg3))],
         );
         y += 1;
-        for r in RULES.iter().filter(|r| !r.later) {
+        for r in rules().iter().filter(|r| !r.later) {
             if y >= bottom {
                 break;
             }
@@ -157,13 +168,17 @@ fn unavailable(m: &Model<'_>, c: &mut Canvas, why: &Yours<Attention>, x: u16, ro
     }
 }
 
-/// `interrupts this hour 1 of 4 · queued 2 · shelved 0`.
+/// `interrupts this hour 1 of 4 · queued 2 · shelving: not built`: the counts are of the
+/// tiers, computed, and shelving isn't built, so no count of it is shown.
 fn budget_words(a: &Attention) -> String {
     format!(
-        "interrupts this hour {} of {INTERRUPT_BUDGET} · queued {} · shelved 0",
+        "interrupts this hour {} of {INTERRUPT_BUDGET} · queued {} · {SHELVING}",
         a.interrupts_hour, a.queued
     )
 }
+
+/// What the status line says of shelving, which isn't built: no count of it is drawn.
+const SHELVING: &str = "shelving: not built";
 
 fn status_line(m: &Model<'_>, c: &mut Canvas, a: &Attention) {
     let x = chip(m, c, 1, 1) + 3;
@@ -186,13 +201,13 @@ fn stages(a: &Attention) -> [(Option<usize>, &'static str, &'static str, Ink); 4
         (
             Some(a.funnel.queued),
             "queued",
-            "for your next look",
+            "tier · not applied",
             Ink::You,
         ),
         (
             Some(a.funnel.interrupts),
             "interrupts",
-            "pushed at once",
+            "tier · not applied",
             Ink::You,
         ),
     ]
@@ -222,7 +237,7 @@ fn funnel(_m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16)
         y,
         w,
         "SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION",
-        &[],
+        &[("tiers not applied", Pen::new(Ink::Fg3))],
     );
     let stages = stages(a);
     let marks: Vec<(f64, Ink)> = stages
@@ -379,43 +394,42 @@ const fn glyph_ink(r: &Rule) -> Ink {
 }
 
 /// The rules table, in at most `room` rows from `y`; returns the row after it.
-fn rules(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
+fn rules_table(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
     section(
         c,
         x,
         y,
         w,
         "RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO",
-        &[(
-            "every item needs a response, or it is not sent",
-            Pen::new(Ink::Fg3),
-        )],
+        &[("* design, not built", Pen::new(Ink::Fg3))],
     );
     // Columns, as shares of the width: kind, first to, when, respond, shelve, tier.
     let cols = [
         0,
         w * 22 / 100,
         w * 36 / 100,
-        w * 63 / 100,
-        w * 81 / 100,
+        w * 62 / 100,
+        w * 79 / 100,
         w * 89 / 100,
     ];
     let heads = [
         "kind",
-        "first to",
+        "first to*",
         "reaches you when",
         "you respond",
-        "shelve",
+        "shelve*",
         "tier",
     ];
     for (cx, head) in cols.iter().zip(heads) {
         c.text(x + cx, y + 1, head, Pen::new(Ink::Fg3));
     }
-    let rows = usize::from(room.saturating_sub(4));
+    let notes = wrap(RULES_NOTE, w);
+    let rows = usize::from(room.saturating_sub(4)).saturating_sub(notes.len());
     // Where rows must go, the later kinds go first.
-    let shown: Vec<&Rule> = RULES
+    let all = rules();
+    let shown: Vec<&Rule> = all
         .iter()
-        .filter(|r| !r.later || RULES.len() <= rows)
+        .filter(|r| !r.later || all.len() <= rows)
         .take(rows)
         .collect();
     let mut row = y + 2;
@@ -431,21 +445,15 @@ fn rules(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
         };
         let at = c.text(x, row, &format!("{} ", r.glyph), Pen::new(glyph_ink(r)));
         c.text_in(at, row, r.kind, width_of(0).saturating_sub(2), Pen::new(fg));
-        let first_ink = if r.later {
-            Ink::Fg3
-        } else if r.first_to == "orchestrator" {
-            Ink::Agent
-        } else {
-            Ink::Fg2
-        };
+        // Design, not built: no routing and no shelving exist, so both are dimmed.
         c.text_in(
             x + cols[1],
             row,
             r.first_to,
             width_of(1),
-            Pen::new(first_ink),
+            Pen::new(Ink::Fg3),
         );
-        c.text_in(x + cols[2], row, r.when, width_of(2), Pen::new(fg));
+        c.text_in(x + cols[2], row, &r.when, width_of(2), Pen::new(fg));
         c.text_in(x + cols[3], row, r.respond, width_of(3), Pen::new(fg));
         c.text_in(x + cols[4], row, r.shelve, width_of(4), Pen::new(Ink::Fg3));
         let pen = if r.later {
@@ -460,19 +468,25 @@ fn rules(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
         x,
         row,
         &[
-            ("tiers: ", Pen::new(Ink::Fg3)),
+            ("tiers, not applied: ", Pen::new(Ink::Fg3)),
             ("INTERRUPT", Pen::bold(Ink::You)),
-            (" pushed now · ", Pen::new(Ink::Fg3)),
+            (" would push now · ", Pen::new(Ink::Fg3)),
             ("QUEUE", Pen::new(Ink::You)),
-            (" waits for your next look · ", Pen::new(Ink::Fg3)),
-            ("AMBIENT", Pen::new(Ink::Fg)),
-            (" strips and vitals · ", Pen::new(Ink::Fg3)),
-            ("RECORD", Pen::new(Ink::Fg3)),
-            (" debrief only", Pen::new(Ink::Fg3)),
+            (" would wait for your next look", Pen::new(Ink::Fg3)),
         ],
     );
-    row + 1
+    row += 1;
+    for line in &notes {
+        c.text_in(x, row, line, w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    row
 }
+
+/// What the rules table is and isn't, under it. The tiers are computed here and applied
+/// nowhere; `*` marks the columns that are the design's alone; the silent orchestrator is
+/// drawn on this tab only, until the overview shows it too.
+const RULES_NOTE: &str = "Every item needs a response, or it is not sent: the design's rule. AMBIENT strips and vitals · RECORD debrief only. * Design, not built: first-to routing and shelving; musterd pushes each notice by your push target's own settings, whatever its tier. Gray rows are kinds /v1 doesn't write yet. Orchestrator silent is drawn on this tab's status line only, not on the overview.";
 
 /// Your inbox: each unread notice with its tier and why, newest first, in at most
 /// `rows` rows; returns the row after.

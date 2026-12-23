@@ -15,7 +15,7 @@ use muster_core::{BlockedOn, NoticeKind, Status, TaskId};
 
 use crate::debrief::Debrief;
 use crate::metrics::Scrape;
-use crate::model::{Model, SEEN_WITHIN, Yours, check_name};
+use crate::model::{Model, SEEN_WITHIN, STALE_AFTER, Yours, check_name};
 use crate::snapshot::Answer;
 
 /// The four tiers (DESIGN.md, section 2), and the UI's own screen state.
@@ -48,19 +48,20 @@ impl Tier {
 
 /// A rule: for one kind of notice, who hears it first, when it reaches the human, what
 /// they are expected to do, whether it can be shelved, and its tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     /// The kind, in words.
     pub kind: &'static str,
     /// Its mark.
     pub glyph: char,
-    /// Who hears it first.
+    /// Who hears it first: design, no routing is built yet.
     pub first_to: &'static str,
-    /// When it reaches the human.
-    pub when: &'static str,
+    /// When it reaches the human. Each figure in it is built from the constant the live
+    /// code uses ([`rules`]).
+    pub when: String,
     /// What the human is expected to do.
     pub respond: &'static str,
-    /// Whether it can be shelved, and for how long.
+    /// Whether it can be shelved, and for how long: design, shelving isn't built yet.
     pub shelve: &'static str,
     /// Its tier.
     pub tier: Tier,
@@ -68,11 +69,11 @@ pub struct Rule {
     pub later: bool,
 }
 
-const fn rule(
+fn rule(
     kind: &'static str,
     glyph: char,
     first_to: &'static str,
-    when: &'static str,
+    when: impl Into<String>,
     respond: &'static str,
     shelve: &'static str,
     tier: Tier,
@@ -81,7 +82,7 @@ const fn rule(
         kind,
         glyph,
         first_to,
-        when,
+        when: when.into(),
         respond,
         shelve,
         tier,
@@ -92,125 +93,155 @@ const fn rule(
 /// The rules, one per kind of notice `/v1` writes, the UI's own two, and the kinds that
 /// come later. Every rule that reaches the human names a response; a kind with none
 /// never reaches them (ISA-18.2).
-pub const RULES: [Rule; 12] = [
-    rule(
-        "blocked on person",
-        '◆',
-        "orchestrator",
-        "it can't decide it (names you)",
-        "answer, unblock",
-        "no",
-        Tier::Queue,
-    ),
-    rule(
-        "health fail",
-        '●',
-        "both",
-        "at once, also in quiet hours",
-        "muster doctor",
-        "1 h",
-        Tier::Interrupt,
-    ),
-    rule(
-        "health warn",
-        '▲',
-        "orchestrator",
-        "still warn at your next look",
-        "schedule",
-        "yes",
-        Tier::Queue,
-    ),
-    rule(
-        "expired",
-        '✕',
-        "orchestrator",
-        "same task twice in 6 h",
-        "look at the worker",
-        "yes",
-        Tier::Queue,
-    ),
-    rule(
-        "orchestrator silent",
-        '●',
-        "UI rule",
-        "10 m silent with work waiting",
-        "open its pane",
-        "no",
-        Tier::Interrupt,
-    ),
-    rule(
-        "can't vouch",
-        '●',
-        "UI rule",
-        "30 s without an answer",
-        "muster doctor",
-        "no",
-        Tier::Screen,
-    ),
-    rule(
-        "health ok · blocked",
-        '·',
-        "orchestrator",
-        "never: a recovery, a task's own",
-        "—",
-        "—",
-        Tier::Record,
-    ),
-    rule(
-        "lease_expiring etc.",
-        '·',
-        "the holder",
-        "never: the holder's own",
-        "—",
-        "—",
-        Tier::Record,
-    ),
-    rule(
-        "ready/claimed/closed",
-        '·',
-        "orchestrator",
-        "never: debrief only",
-        "—",
-        "—",
-        Tier::Record,
-    ),
-    Rule {
-        later: true,
-        ..rule(
-            "ask · later",
+///
+/// What the live tiering measures is built from the constants it uses, [`EXPIRED_AGAIN`],
+/// [`SEEN_WITHIN`] and [`STALE_AFTER`], never typed again as text, and a test holds each
+/// cell to its constant. What is design, not built, is the `first_to` routing, the
+/// `shelve` column and the delivery by tier: the tiers are computed here and applied
+/// nowhere, and the kinds marked `later` are ones `/v1` doesn't write yet. The inbox says
+/// so beside the table.
+pub fn rules() -> Vec<Rule> {
+    vec![
+        rule(
+            "blocked on person",
             '◆',
             "orchestrator",
-            "escalated, or due in < 30 m",
-            "answer",
+            "it can't decide it (names you)",
+            "answer, unblock",
             "no",
             Tier::Queue,
-        )
-    },
-    Rule {
-        later: true,
-        ..rule(
-            "close gate · later",
-            '◆',
-            "orchestrator",
-            "evidence short after 2 tries",
-            "approve, reopen",
-            "no",
-            Tier::Queue,
-        )
-    },
-    Rule {
-        later: true,
-        ..rule(
-            "no_progress · later",
+        ),
+        rule(
+            "health fail",
+            '●',
+            "both",
+            "at once, also in quiet hours",
+            "muster doctor",
+            "1 h",
+            Tier::Interrupt,
+        ),
+        rule(
+            "health warn",
             '▲',
             "orchestrator",
-            "second time for a claim",
-            "look",
+            "still warn at your next look",
+            "schedule",
             "yes",
-            Tier::Ambient,
-        )
-    },
-];
+            Tier::Queue,
+        ),
+        rule(
+            "expired",
+            '✕',
+            "orchestrator",
+            format!("same task twice in {}", words(EXPIRED_AGAIN)),
+            "look at the worker",
+            "yes",
+            Tier::Queue,
+        ),
+        rule(
+            "orchestrator silent",
+            '●',
+            "UI rule",
+            format!("{} silent with work waiting", words(SEEN_WITHIN)),
+            "open its pane",
+            "no",
+            Tier::Interrupt,
+        ),
+        rule(
+            "can't vouch",
+            '●',
+            "UI rule",
+            format!("{} without an answer", words(STALE_AFTER)),
+            "muster doctor",
+            "no",
+            Tier::Screen,
+        ),
+        rule(
+            "health ok · blocked",
+            '·',
+            "orchestrator",
+            "never: a recovery, a task's own",
+            "—",
+            "—",
+            Tier::Record,
+        ),
+        rule(
+            "lease_expiring etc.",
+            '·',
+            "the holder",
+            "never: the holder's own",
+            "—",
+            "—",
+            Tier::Record,
+        ),
+        rule(
+            "ready/claimed/closed",
+            '·',
+            "orchestrator",
+            "never: debrief only",
+            "—",
+            "—",
+            Tier::Record,
+        ),
+    ]
+    .into_iter()
+    .chain(later())
+    .collect()
+}
+
+/// The kinds `/v1` doesn't write yet, drawn in gray: design, not built.
+fn later() -> [Rule; 3] {
+    [
+        Rule {
+            later: true,
+            ..rule(
+                "ask · later",
+                '◆',
+                "orchestrator",
+                "escalated, or due in < 30 m",
+                "answer",
+                "no",
+                Tier::Queue,
+            )
+        },
+        Rule {
+            later: true,
+            ..rule(
+                "close gate · later",
+                '◆',
+                "orchestrator",
+                "evidence short after 2 tries",
+                "approve, reopen",
+                "no",
+                Tier::Queue,
+            )
+        },
+        Rule {
+            later: true,
+            ..rule(
+                "no_progress · later",
+                '▲',
+                "orchestrator",
+                "second time for a claim",
+                "look",
+                "yes",
+                Tier::Ambient,
+            )
+        },
+    ]
+}
+
+/// A duration in the table's words, in its largest whole unit: `6 h`, `10 m`, `30 s`.
+pub fn words(d: SignedDuration) -> String {
+    let secs = d.as_secs();
+    if secs != 0 && secs % 3600 == 0 {
+        format!("{} h", secs / 3600)
+    } else if secs != 0 && secs % 60 == 0 {
+        format!("{} m", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
 
 /// How many interrupts an hour the human is willing to take: one per 15 minutes,
 /// ISA-18.2's manageable rate for an operator being about 6 an hour.
@@ -425,11 +456,11 @@ fn tier_of(
     let task = n.task.as_ref().and_then(|t| tasks.get(t));
     match n.kind.known() {
         Some(NoticeKind::Blocked) if task.is_some_and(|t| on_you(t)) => {
-            (Tier::Queue, "waits for your next look".to_owned())
+            (Tier::Queue, "still blocked on you".to_owned())
         }
         Some(NoticeKind::Blocked) => (Tier::Record, "no longer on you".to_owned()),
         Some(NoticeKind::Health) => match n.health.as_ref().map(|h| h.level) {
-            Some(CheckLevel::Fail) => (Tier::Interrupt, "health fail: at once".to_owned()),
+            Some(CheckLevel::Fail) => (Tier::Interrupt, "a health fail".to_owned()),
             Some(CheckLevel::Warn) => {
                 // A warn the check has left since is a record: it cleared itself.
                 let name = n.health.as_ref().map(|h| check_name(&h.check));
@@ -439,7 +470,7 @@ fn tier_of(
                 });
                 match cleared {
                     Some(a) => (Tier::Record, format!("cleared itself at #{}", a.number)),
-                    None => (Tier::Queue, "still warn: for your next look".to_owned()),
+                    None => (Tier::Queue, "still warn".to_owned()),
                 }
             }
             _ => {
@@ -460,7 +491,10 @@ fn tier_of(
                     && n.created_at.duration_since(b.created_at) <= EXPIRED_AGAIN
             });
             if again {
-                (Tier::Queue, "expired twice in 6 h".to_owned())
+                (
+                    Tier::Queue,
+                    format!("expired twice in {}", words(EXPIRED_AGAIN)),
+                )
             } else {
                 (Tier::Ambient, "the orchestrator re-runs it".to_owned())
             }
@@ -710,5 +744,74 @@ fn glyph(n: &NoticeView, tier: Tier) -> char {
         (Some(NoticeKind::Health), Tier::Queue) => '▲',
         (Some(NoticeKind::Expired), _) => '✕',
         _ => '·',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER, rules, words};
+    use jiff::SignedDuration;
+
+    fn when(kind: &str) -> String {
+        rules()
+            .into_iter()
+            .find(|r| r.kind == kind)
+            .unwrap_or_else(|| panic!("a rule for {kind}"))
+            .when
+    }
+
+    #[test]
+    fn a_duration_is_in_its_largest_whole_unit() {
+        assert_eq!(words(SignedDuration::from_hours(6)), "6 h");
+        assert_eq!(words(SignedDuration::from_mins(10)), "10 m");
+        assert_eq!(words(SignedDuration::from_secs(30)), "30 s");
+        assert_eq!(words(SignedDuration::from_secs(90)), "90 s");
+        assert_eq!(words(SignedDuration::ZERO), "0 s");
+    }
+
+    /// The table is built from the constants the live tiering uses, so a changed constant
+    /// can't leave its row telling the old figure.
+    #[test]
+    fn the_table_says_the_figures_the_live_rules_use() {
+        assert_eq!(
+            when("expired"),
+            format!("same task twice in {}", words(EXPIRED_AGAIN))
+        );
+        assert_eq!(
+            when("orchestrator silent"),
+            format!("{} silent with work waiting", words(SEEN_WITHIN))
+        );
+        assert_eq!(
+            when("can't vouch"),
+            format!("{} without an answer", words(STALE_AFTER))
+        );
+        // And today's values, so a change is a deliberate one.
+        assert_eq!(when("expired"), "same task twice in 6 h");
+        assert_eq!(when("orchestrator silent"), "10 m silent with work waiting");
+        assert_eq!(when("can't vouch"), "30 s without an answer");
+    }
+
+    /// Every figure in a row of a kind `/v1` writes is one of those constants': a number
+    /// typed into a cell again fails here.
+    #[test]
+    fn no_built_row_carries_a_figure_the_code_doesnt_use() {
+        let allowed: Vec<String> = [EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER]
+            .iter()
+            .map(|d| words(*d).split(' ').next().unwrap_or_default().to_owned())
+            .collect();
+        for r in rules().iter().filter(|r| !r.later) {
+            for cell in [r.when.as_str(), r.respond] {
+                for figure in cell
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|f| !f.is_empty())
+                {
+                    assert!(
+                        allowed.iter().any(|a| a == figure),
+                        "{figure} in {cell:?} of {} is no constant's",
+                        r.kind
+                    );
+                }
+            }
+        }
     }
 }
