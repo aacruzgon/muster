@@ -1246,11 +1246,15 @@ def git(*args, cwd=None):
     return p.stdout.strip()
 
 
+REX_NOT_FOUND = 3  # rex's exit status for a pane or session that doesn't exist
+
+
 def pane_alive(meta):
-    """True while the worker's pane exists and its program is running."""
+    """True while the worker's pane exists and its program is running, False when Rex says it
+    doesn't, and None when Rex couldn't say (no server, a timeout): not alive, but no death."""
     p = rex("block", "call", "-s", meta["session"], "-b", meta["block"], "process", check=False)
     if p.returncode != 0:
-        return False
+        return False if p.returncode == REX_NOT_FOUND else None
     try:
         info = json.loads(p.stdout)
     except ValueError:
@@ -1268,20 +1272,25 @@ def pane_gone(d, meta, grace=None):
     (or a Rex restart) meta.json still names the old, dead pane until the new tab's `rex-agent
     resume` records its own (0.1-0.3 s), and a tell or status then mustn't end the worker and
     report its held messages as undelivered (#242). A new pane is checked until the period
-    ends, not once: its first check may fail while Rex is slow to answer. No pane recorded: not
-    gone."""
-    if not meta.get("block") or pane_alive(meta):
+    ends, not once: its first check may fail while Rex is slow to answer. A check Rex couldn't
+    answer doesn't count: it is made again, and a pane Rex never answered for isn't gone. No
+    pane recorded: not gone."""
+    if not meta.get("block"):
         return False, meta
-    first = meta.get("block")
+    first, alive = meta.get("block"), pane_alive(meta)
+    if alive:
+        return False, meta
     deadline = time.time() + (PANE_GRACE if grace is None else grace)
     while time.time() < deadline:
         time.sleep(0.2)
         fresh = read_json(os.path.join(d, "meta.json"), {}) or {}
         if fresh.get("block") and fresh.get("block") != meta.get("block"):
             meta = fresh
-        if meta.get("block") != first and pane_alive(meta):
-            return False, meta
-    return True, meta
+        if meta.get("block") != first or alive is None:
+            alive = pane_alive(meta)
+            if alive:
+                return False, meta
+    return alive is False, meta
 
 
 def rex_program_status(meta):
@@ -1477,7 +1486,7 @@ def cmd_trust_watch(a):
         if p.returncode != 0:
             log("the pane is gone; stopping")
             feed.close()
-            if not started() and not pane_alive(meta) and \
+            if not started() and pane_alive(meta) is False and \
                     load_status(d).get("state") not in ("exited", "closed"):
                 # It quit at the start (a trust prompt answered "No, exit"): its held
                 # messages are reported to their senders (set_status).
@@ -3909,7 +3918,10 @@ AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 # reads a path outside the workspace without asking since 1.5.14 (not measured here), so an `ask`
 # or `deny` rule is what the worker's settings can add to stop that read. agy's changelog lists
 # other protections that still apply, such as protected configuration files; the terminal sandbox
-# also blocks reads of some folders. `accept-edits` refused a headless worker one (SKILL.md).
+# also blocks reads of some folders. A dropped `read_file` rule can still block a sandboxed
+# command's read in auto mode (agy's changelog, 1.5.22, has `read_file` and `write_file` rules
+# feeding the terminal sandbox; not measured here). `accept-edits` refused a headless worker such
+# a read (SKILL.md).
 _AGY_RULE = re.compile(r"([a-z_]+)\(([^()\n]*)\)\Z")
 AGY_INHERITED_KINDS = ("read_file",)
 
@@ -6365,7 +6377,7 @@ def cmd_codex_watch(a):
     while True:
         if time.time() - last_pane_check > 15:
             last_pane_check = time.time()
-            if not pane_alive(meta):
+            if pane_alive(meta) is False:
                 if load_status(d).get("state") != "closed":
                     set_status(d, "exited", message="the worker's pane or program is gone")
                 log("pane gone; stopping")
@@ -6390,7 +6402,7 @@ def cmd_codex_watch(a):
                     set_status(d, "blocked", message="the watcher found no Codex thread for this "
                                "worker; check its pane (a trust or login prompt?)")
                     deadline = time.time() + 180
-                if not pane_alive(meta):
+                if pane_alive(meta) is False:
                     raise EOFError("pane gone")
                 time.sleep(2)
             c.result("thread/resume", {"threadId": thread, "excludeTurns": True})
@@ -6403,7 +6415,7 @@ def cmd_codex_watch(a):
             while True:
                 m = c.backlog.pop(0) if c.backlog else c.recv(15)
                 if m is None:
-                    if not pane_alive(meta):
+                    if pane_alive(meta) is False:
                         raise EOFError("pane gone")
                     continue
                 method = m.get("method") or ""
@@ -6646,7 +6658,7 @@ def cmd_status(a):
     names = a.names or all_runs()
     if not a.all and not a.names:
         names = [n for n in names if load_status(run_dir(n)).get("state") not in ("closed",)]
-    snaps = [snapshot(n) for n in names]
+    snaps = [snapshot(n, check_pane=not a.no_check) for n in names]
     if a.json:
         print(json.dumps(snaps, indent=2))
         return
@@ -8220,6 +8232,8 @@ def main():
     st.add_argument("names", nargs="*")
     st.add_argument("--all", action="store_true", help="include closed workers")
     st.add_argument("--json", action="store_true")
+    st.add_argument("--no-check", action="store_true",
+                    help="list what is recorded: check no worker's pane and give back no claim")
     st.set_defaults(fn=cmd_status)
 
     r = sub.add_parser("result", help="print a worker's latest report")
