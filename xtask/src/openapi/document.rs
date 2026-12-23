@@ -224,6 +224,9 @@ fn path_parameter(components: &Components, name: &str) -> anyhow::Result<Paramet
         "id" => ("ClaimResponse", "task", "The task."),
         "to" => ("ClaimResponse", "task", "The task the edge goes to."),
         "kind" => ("LinkView", "kind", "The edge's kind."),
+        "name" => ("ProcedureView", "name", "Procedure name."),
+        "step" => ("RunView", "step", "Step name."),
+        "n" => ("DecisionView", "n", "Decision number."),
         "key" => ("ProjectView", "key", "The project."),
         _ => bail!("no schema is known for the path parameter {{{name}}}"),
     };

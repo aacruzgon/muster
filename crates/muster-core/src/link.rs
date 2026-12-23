@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::TaskId;
 
+/// The most tasks (root included) one dependency graph walk keeps before truncating.
+pub const GRAPH_MAX_TASKS: usize = 512;
+
+/// The most links one dependency graph walk keeps before truncating.
+pub const GRAPH_MAX_LINKS: usize = 2048;
+
 /// The kinds of edge between two tasks. The wire spelling is the edge table's name
 /// (`parent_of`), one spelling everywhere (rule 16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

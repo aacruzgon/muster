@@ -30,7 +30,7 @@ use crate::error::CliError;
 
 /// The agent name when neither `--agent` nor `MUSTER_AGENT` gives one: the human at
 /// the terminal.
-const HUMAN: &str = "human";
+pub const HUMAN: &str = muster_core::Agent::HUMAN;
 
 /// The environment variables the CLI reads, as they were at start-up.
 #[derive(Debug, Default, Clone)]

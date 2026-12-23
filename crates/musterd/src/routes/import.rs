@@ -68,7 +68,7 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
         );
         hash.update(b"\n");
         events += match record {
-            ExportLine::Project(_) => 0,
+            ExportLine::Project(_) | ExportLine::Procedure(_) | ExportLine::Unknown(_) => 0,
             ExportLine::Task(_) | ExportLine::Note(_) => 1,
             ExportLine::Link(_) => 2,
         };
@@ -85,6 +85,10 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
 
 fn push(file: &mut ImportFile, line: usize, record: ExportLine) -> Result<(), String> {
     match record {
+        ExportLine::Unknown(fields) => return Err(format!("unknown record {}", fields["record"])),
+        ExportLine::Procedure(_) => {
+            return Err("procedure import awaits the procedures backup implementation".into());
+        }
         ExportLine::Project(p) => file.projects.push((
             line,
             Project {
@@ -96,6 +100,12 @@ fn push(file: &mut ImportFile, line: usize, record: ExportLine) -> Result<(), St
             },
         )),
         ExportLine::Task(t) => {
+            if t.procedure.is_some() || t.serves.is_some() || !t.decisions.is_empty() {
+                return Err(
+                    "procedure and decision import awaits the procedures backup implementation"
+                        .into(),
+                );
+            }
             if file.tasks.len() >= MAX_TASKS {
                 return Err(format!("an import takes at most {MAX_TASKS} tasks"));
             }
@@ -152,6 +162,9 @@ fn task(t: TaskView) -> Result<Task, String> {
         None => None,
     };
     Task::try_from(TaskRecord {
+        procedure: None,
+        serves: None,
+        decisions: Vec::new(),
         id: t.id,
         title: t.title,
         body: t.body,

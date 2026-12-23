@@ -2,6 +2,7 @@
 
 mod agent;
 mod brief;
+pub mod doctor;
 mod error;
 mod event;
 mod feed;
@@ -13,6 +14,7 @@ mod machine;
 mod note;
 mod notice;
 mod notify;
+mod procedure;
 mod project;
 mod readiness;
 mod remote;
@@ -36,10 +38,10 @@ pub use lease::{
     ClaimDecision, Credential, EditGuard, EditRefusal, ExpiryDecision, HolderAction,
     HolderDecision, HolderRefusal, Holding, Lease, LeaseError, LeaseLost, LeasePolicy,
     RenewDecision, RenewMode, Repeat, check_holder, decide_claim, decide_edit, decide_expire_all,
-    decide_expiry, decide_holder_action, decide_renewal,
+    decide_expiry, decide_holder_action, decide_renewal, expiry_for_round,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
-pub use link::{Link, LinkError, LinkKind};
+pub use link::{GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, Link, LinkError, LinkKind};
 pub use machine::{
     GpuReading, MachineReading, MachineReadingError, MachineSample, MachineState, MemoryLevel,
     Strain, assess_machine,
@@ -54,8 +56,9 @@ pub use notify::{
     lease_source, lease_warning_due, ready_notices, revision_source, snapshot_blocked_on,
     snapshot_holder, subscribers, summary,
 };
+pub use procedure::*;
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
-pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
+pub use readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
 pub use remote::{RemoteError, RepoRemote};
 pub use search::{
     MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText, SearchTextError,

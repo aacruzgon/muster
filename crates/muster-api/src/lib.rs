@@ -5,6 +5,8 @@ mod growing;
 mod machine;
 mod operation;
 mod problem;
+mod procedure;
+pub use procedure::*;
 mod response;
 mod schema;
 mod version;
@@ -22,6 +24,7 @@ pub use growing::Growing;
 pub use machine::{
     GpuBody, GpuView, MachineList, MachineReport, MachineSampleView, MachineView, MachinesParams,
 };
+pub use muster_core::{GRAPH_MAX_LINKS, GRAPH_MAX_TASKS};
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
@@ -89,11 +92,40 @@ pub const MAX_AGENT_RUN_LEN: usize = 256;
 pub const PROBLEM_JSON: &str = "application/problem+json";
 /// The OpenAPI version the contract is written in (decision 12 of Gate A).
 pub const OPENAPI_VERSION: &str = "3.2.0";
+/// The most agents `muster_inbox_unread` in `/metrics` names individually; the rest are
+/// summed under [`INBOX_UNREAD_OTHER_LABEL`].
+pub const INBOX_UNREAD_SERIES_LIMIT: usize = 50;
+/// The `agent` label value in `muster_inbox_unread` holding the sum of every inbox beyond
+/// [`INBOX_UNREAD_SERIES_LIMIT`]. No real agent id can equal it, since every id contains `:`.
+pub const INBOX_UNREAD_OTHER_LABEL: &str = "other";
 
 /// The schemas of every `/v1` type. Paths are added by `musterd`'s routes (D2) and
 /// written out by `cargo xtask openapi` (D4).
 #[derive(OpenApi)]
 #[openapi(components(schemas(
+    FieldValue,
+    StartBody,
+    SpawnBody,
+    StepBody,
+    ProcedureBody,
+    StartView,
+    SpawnView,
+    StepView,
+    DefinitionView,
+    ProcedureView,
+    ProcedureList,
+    StartProcedureBody,
+    DetachProcedureBody,
+    ReportStepBody,
+    RaiseDecisionBody,
+    AnswerDecisionBody,
+    DecisionView,
+    EvidenceView,
+    RunView,
+    ServesView,
+    GateView,
+    RunSummary,
+    RunList,
     TaskShape,
     TaskView,
     ClaimView,

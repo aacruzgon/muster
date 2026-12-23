@@ -2,16 +2,37 @@
 //! step 1). `ready` lists exactly the tasks [`assess`] calls ready.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::lifecycle::ClaimMode;
 use crate::task::{Claim, Status, TaskKind};
+use crate::{AgentId, StepKind};
+
+/// The status of the round a spawned task serves, read alongside the task.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SpawnRound<'a> {
+    /// An ordinary task.
+    #[default]
+    None,
+    /// The run still awaits this round.
+    Live {
+        /// The authors excluded from claiming it, if the definition excludes authors.
+        excluded_authors: Option<&'a BTreeSet<AgentId>>,
+    },
+    /// The run no longer awaits this task.
+    Void,
+}
 
 /// The facts readiness depends on, gathered by the store in one snapshot.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadinessFacts<'a> {
+    /// The current step kind of a live run, if any.
+    pub run_step: Option<StepKind>,
+    /// The state of the round this task serves.
+    pub spawn_round: SpawnRound<'a>,
     /// The task's status.
     pub status: Status,
     /// The task's kind: an epic is never ready.
@@ -61,6 +82,12 @@ pub enum NotReady {
     /// An epic: epics are never ready, never handed out by a claim with no id, and
     /// are closed by hand.
     Epic,
+    /// A live run is waiting at a non-work step.
+    ProcedureWaiting,
+    /// The round a spawned task serves is void.
+    VoidRound,
+    /// The definition excludes the claimant as an author.
+    ProcedureAuthor,
     /// The record breaks an invariant (`in_progress` without a claim), so it is
     /// never handed out; `musterd` reports it.
     Inconsistent,
@@ -76,6 +103,9 @@ impl fmt::Display for NotReady {
             Self::Deferred { until } => write!(f, "deferred until {until}"),
             Self::ParentDeferred { until } => write!(f, "its parent is deferred until {until}"),
             Self::Epic => f.write_str("an epic"),
+            Self::ProcedureWaiting => f.write_str("its procedure is waiting at a non-work step"),
+            Self::VoidRound => f.write_str("its round is void"),
+            Self::ProcedureAuthor => f.write_str("an author can't audit its own work"),
             Self::Inconsistent => f.write_str("in_progress without a claim"),
         }
     }
@@ -94,6 +124,9 @@ pub enum Readiness {
 
 /// Decides whether a task can be claimed now.
 pub fn assess(f: &ReadinessFacts<'_>) -> Readiness {
+    if matches!(f.spawn_round, SpawnRound::Void) {
+        return Readiness::NotReady(NotReady::VoidRound);
+    }
     let mode = match (f.status, f.claim) {
         (Status::Open, _) => ClaimMode::Fresh,
         (Status::InProgress, Some(c)) if c.is_expired(f.now) => ClaimMode::TakeOverExpired,
@@ -110,6 +143,9 @@ pub fn assess(f: &ReadinessFacts<'_>) -> Readiness {
     };
     if f.kind == TaskKind::Epic {
         return Readiness::NotReady(NotReady::Epic);
+    }
+    if f.run_step.is_some_and(|kind| kind != StepKind::Work) {
+        return Readiness::NotReady(NotReady::ProcedureWaiting);
     }
     let open = f
         .blocker_statuses
@@ -144,6 +180,8 @@ mod tests {
         blockers: &'a [Status],
     ) -> ReadinessFacts<'a> {
         ReadinessFacts {
+            run_step: None,
+            spawn_round: crate::SpawnRound::None,
             status,
             kind: TaskKind::Task,
             claim,
@@ -162,6 +200,38 @@ mod tests {
             claimed_at: until - SignedDuration::from_mins(15),
             lease_until: until,
         }
+    }
+
+    #[test]
+    fn procedure_readiness_and_author_exclusion_are_distinct() {
+        let mut task = facts(Status::Open, None, &[]);
+        for kind in [
+            StepKind::Check,
+            StepKind::Decision,
+            StepKind::Record,
+            StepKind::Task,
+        ] {
+            task.run_step = Some(kind);
+            assert_eq!(
+                assess(&task),
+                Readiness::NotReady(NotReady::ProcedureWaiting)
+            );
+        }
+        task.run_step = Some(StepKind::Work);
+        assert_eq!(assess(&task), Readiness::Ready(ClaimMode::Fresh));
+        task.run_step = None;
+        let author = "mac:author".parse().unwrap();
+        let authors = BTreeSet::from([author]);
+        task.spawn_round = SpawnRound::Live {
+            excluded_authors: Some(&authors),
+        };
+        assert_eq!(assess(&task), Readiness::Ready(ClaimMode::Fresh));
+        assert_eq!(
+            crate::decide_claim(authors.first().unwrap(), &task, None),
+            crate::ClaimDecision::Refuse(NotReady::ProcedureAuthor)
+        );
+        task.spawn_round = SpawnRound::Void;
+        assert_eq!(assess(&task), Readiness::NotReady(NotReady::VoidRound));
     }
 
     #[test]

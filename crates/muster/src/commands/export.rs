@@ -170,8 +170,11 @@ mod tests {
             url
         }
 
-        let extra_line =
-            r#"{"record":"link","kind":"blocks","from":"uwb-1","to":"uwb-2","future_field":42}"#;
+        let extra_line = concat!(
+            r#"{"record":"link","kind":"blocks","from":"uwb-1","to":"uwb-2","future_field":42}"#,
+            "\n",
+            r#"{"record":"future","payload":42}"#
+        );
         let ok_url = stub_server(extra_line);
         let client = Client::new(
             ok_url.parse().unwrap(),
@@ -186,9 +189,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(lines, [extra_line]);
+        assert_eq!(lines, extra_line.lines().collect::<Vec<_>>());
 
-        let bad_url = stub_server("{\"record\":\"bogus\"}\n");
+        let bad_url = stub_server("{\"record\":\"link\"}\n");
         let client = Client::new(
             bad_url.parse().unwrap(),
             MachineToken::from_text_for_test("tok"),

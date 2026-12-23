@@ -12,7 +12,9 @@ use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage
 use serde_json::Value;
 
 /// The keys of a task's JSON whose strings are datetimes.
-const TIMES: [&str; 6] = [
+const TIMES: [&str; 8] = [
+    "at",
+    "answered_at",
     "claimed_at",
     "lease_until",
     "since",

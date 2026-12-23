@@ -86,36 +86,56 @@ const CLOSE_OLD_TASKS: &str = "
 ";
 
 const READY_WITH_IN: &str = concat!(
-    "SELECT *, record::id(id) AS key, ",
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, ",
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-const CANDIDATES_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const CANDIDATES_WITH_IN: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 // The everywhere queries before GitHub #102: every live task of every project, sorted.
 const READY_EVERYWHERE_WITH_IN: &str = concat!(
-    "SELECT *, record::id(id) AS key, ",
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, ",
     text_len!(),
     " AS size, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-const CANDIDATES_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+const CANDIDATES_EVERYWHERE_WITH_IN: &str = concat!(
+    "SELECT *, ",
+    crate::procedure::procedure_fields!(),
+    "record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    OMIT body, report, acceptance, files FROM task WHERE status IN ['open', 'in_progress'] \
+    OMIT ",
+    crate::procedure::large_fields!(),
+    " FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $page START $start";
+    ORDER BY priority, created_at, id LIMIT $page START $start"
+);
 // What each status page of the everywhere queries seeks.
 const OPEN_PREFIX: &[&str] = &["index: task_status_first, access: ['open']"];
 const HELD_PREFIX: &[&str] = &["index: task_status_first, access: ['in_progress']"];
@@ -334,7 +354,7 @@ fn project_candidate_pages_match_the_status_in_queries() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(11));
+        assert_eq!(report.after, SchemaVersion(12));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -382,7 +402,7 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(11));
+        assert_eq!(report.after, SchemaVersion(12));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -452,7 +472,7 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(11));
+        assert_eq!(report.after, SchemaVersion(12));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -530,7 +550,7 @@ fn everywhere_status_pages_are_read_in_index_order() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(11));
+        assert_eq!(report.after, SchemaVersion(12));
         server.sql(SEED_CANDIDATES).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -627,7 +647,7 @@ fn everywhere_pages_read_past_the_array_function_cap() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(11));
+        assert_eq!(report.after, SchemaVersion(12));
         server.sql(SEED_DEEP).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -749,6 +769,98 @@ fn a_status_index_limits_scans_and_preserves_results_on_an_existing_database() {
                 );
             }
         }
+    });
+}
+
+/// Tasks in each project of [`the_run_index_seeks_live_runs_on_an_existing_database`].
+const RUN_TASKS: usize = 40;
+
+/// `task_run` is built over rows written before it, and the board's reads seek it, by project,
+/// procedure and step or without the step. A run that moves takes its entry with it, and a
+/// task with no run matches nothing (docs/procedures.md, "Contract and schema").
+#[test]
+fn the_run_index_seeks_live_runs_on_an_existing_database() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..11], MigrateOptions::default())
+            .await
+            .unwrap();
+        for name in ["first", "second"] {
+            server
+                .sql(&format!(
+                    "CREATE project:{name} SET name = '{name}'; \
+                     FOR $n IN 1..{} {{ CREATE type::record('task', ['{name}', $n]) \
+                       SET project = project:{name}, title = 'test task' RETURN NONE; }};",
+                    RUN_TASKS + 1
+                ))
+                .await
+                .unwrap();
+        }
+        let _ = migrate::migrate(&admin).await.unwrap();
+        // One task in ten follows a run, at `ci` or `audit` by turns.
+        server
+            .sql(
+                "FOR $id IN (SELECT VALUE id FROM task WHERE record::id(id)[1] % 10 = 0) { \
+                   LET $step = IF record::id($id)[1] % 20 = 0 { 'ci' } ELSE { 'audit' }; \
+                   UPDATE $id SET procedure = { name: 'pr', version: 1, step: $step } RETURN NONE; };",
+            )
+            .await
+            .unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let project = RecordId::new("project", "first");
+        let by_step = |step: &str| {
+            Stmt::new(
+                "SELECT VALUE record::id(id)[1] FROM task WHERE project = $project \
+                 AND procedure.name = 'pr' AND procedure.step = $statuses",
+            )
+            .bind(PROJECT, project.clone())
+            .bind(STATUSES, step.to_owned())
+        };
+        let by_name = Stmt::new(
+            "SELECT VALUE record::id(id)[1] FROM task WHERE project = $project \
+             AND procedure.name = 'pr'",
+        )
+        .bind(PROJECT, project.clone());
+        for (stmt, access, count) in [
+            (
+                by_step("ci"),
+                "access: [project:first, 'pr', 'ci']",
+                RUN_TASKS / 20,
+            ),
+            (
+                by_name.clone(),
+                "access: [project:first, 'pr']",
+                RUN_TASKS / 10,
+            ),
+        ] {
+            let plan = conn.explain(stmt.clone()).await;
+            assert!(plan.contains("index: task_run"), "{access}:\n{plan}");
+            assert!(plan.contains(access), "{access}:\n{plan}");
+            assert!(!plan.contains("TableScan"), "{access}:\n{plan}");
+            assert_eq!(select_rows(&conn, stmt).await.len(), count, "{access}");
+        }
+
+        server
+            .sql(
+                "UPDATE task:['first', 20] SET procedure.step = 'merge'; \
+                 UPDATE task:['first', 40] SET procedure = NONE;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(select_rows(&conn, by_step("merge")).await, [Json::from(20)]);
+        assert_eq!(
+            select_rows(&conn, by_step("ci")).await.len(),
+            RUN_TASKS / 20 - 2
+        );
+        assert_eq!(select_rows(&conn, by_name).await.len(), RUN_TASKS / 10 - 1);
     });
 }
 

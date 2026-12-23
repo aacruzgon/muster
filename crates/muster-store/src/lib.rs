@@ -14,6 +14,8 @@ mod lifecycle;
 mod machine;
 mod meta;
 mod notice;
+mod procedure;
+pub use procedure::{DecisionAnswer, DecisionQuestion, ProcedureVersion, RunFilter};
 mod read;
 mod request;
 pub mod schema;
@@ -963,6 +965,8 @@ pub enum PendingTask {
     S6,
     /// The notifier, the inbox and push targets (Phase 3).
     R4,
+    /// Procedure transactions (muster-288).
+    Procedures,
 }
 
 impl core::fmt::Display for PendingTask {
@@ -974,6 +978,7 @@ impl core::fmt::Display for PendingTask {
             Self::S5 => "S5",
             Self::S6 => "S6",
             Self::R4 => "R4",
+            Self::Procedures => "muster-288",
         })
     }
 }
@@ -1086,6 +1091,113 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
+    /// Append an immutable definition version within a project.
+    fn define_procedure(
+        &self,
+        _ctx: &WriteContext,
+        _project: &ProjectKey,
+        _definition: &muster_core::ProcedureDef,
+        _respond: Respond<'_, ProcedureVersion>,
+    ) -> impl Future<Output = StoreResult<Written<ProcedureVersion>>> + Send {
+        procedure::pending("define_procedure")
+    }
+
+    /// List the latest definitions for one project.
+    fn list_procedures(
+        &self,
+        _project: &ProjectKey,
+    ) -> impl Future<Output = StoreResult<Vec<ProcedureVersion>>> + Send {
+        procedure::pending("list_procedures")
+    }
+
+    /// Read a pinned definition or the latest version.
+    fn get_procedure(
+        &self,
+        _project: &ProjectKey,
+        _name: &str,
+        _version: Option<NonZeroU32>,
+    ) -> impl Future<Output = StoreResult<ProcedureVersion>> + Send {
+        procedure::pending("get_procedure")
+    }
+
+    /// Start a procedure in the task transaction.
+    fn start_procedure(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _name: &str,
+        _evidence: &muster_core::Evidence,
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
+        procedure::pending("start_procedure")
+    }
+
+    /// Detach the run and void its awaited round, writing the task that served it too
+    /// ([`muster_core::StepChange::void`]).
+    fn detach_procedure(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _reason: &str,
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
+        procedure::pending("detach_procedure")
+    }
+
+    /// Evaluate a report and commit its events and spawned task together. When the report voids
+    /// a round, the same transaction writes the task it spawned too, closing it or bumping its
+    /// `rev` ([`muster_core::StepChange::void`]).
+    fn report_step(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _action: muster_core::StepAction<'_>,
+        _credential: &Credential,
+        _launcher: Option<&str>,
+        _respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send {
+        procedure::pending("report_step")
+    }
+
+    /// Check the gate against one consistent snapshot.
+    fn check_gate(
+        &self,
+        _task: &TaskId,
+        _step: &str,
+    ) -> impl Future<Output = StoreResult<Result<(), muster_core::GateError>>> + Send {
+        procedure::pending("check_gate")
+    }
+
+    /// Add a question to a task.
+    fn raise_decision(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _question: &DecisionQuestion,
+        _respond: Respond<'_, muster_core::Decision>,
+    ) -> impl Future<Output = StoreResult<Written<muster_core::Decision>>> + Send {
+        procedure::pending("raise_decision")
+    }
+
+    /// Record an answer and advance or send back a waiting run atomically.
+    fn answer_decision(
+        &self,
+        _ctx: &WriteContext,
+        _task: &TaskId,
+        _answer: &DecisionAnswer,
+        _respond: Respond<'_, muster_core::Decision>,
+    ) -> impl Future<Output = StoreResult<Written<muster_core::Decision>>> + Send {
+        procedure::pending("answer_decision")
+    }
+
+    /// Read the live runs matching the board filters.
+    fn list_runs(
+        &self,
+        _filter: &RunFilter,
+    ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send {
+        procedure::pending("list_runs")
+    }
+
     /// How long a call may take, including retries. A search shares this budget
     /// with the reads of the tasks it finds.
     fn transaction_timeout(&self) -> core::time::Duration {
@@ -1455,6 +1567,13 @@ pub trait Store: Send + Sync {
     ///
     /// A claim of the next ready task in a project that doesn't exist is
     /// [`Missing::Project`]; with nothing ready, [`Missing::ReadyTask`].
+    ///
+    /// **A claim of a task whose live run is at a `work` step records the claimer as an author**
+    /// ([`muster_core::Run::add_author`]) and writes the run in the same transaction. Without
+    /// it, a worker that dies and is forced past could audit its own work. Until muster-288
+    /// writes runs, the SurrealDB store refuses such a claim unless its claimer is an author
+    /// already ([`NotImplemented`], [`PendingTask::Procedures`]), and a claim of the next ready
+    /// task passes over it.
     fn claim(
         &self,
         ctx: &WriteContext,
@@ -1465,6 +1584,9 @@ pub trait Store: Send + Sync {
     /// revive writes a `revived` event and the `last_claim` its decision carries
     /// (none, since that record is the live claim again), and sets the claim's
     /// `claimed_at` to its own `now` ([`muster_core::Claim::claimed_at`]).
+    ///
+    /// A revive at a `work` step records the holder as an author, as [`Store::claim`] does its
+    /// claimer: the run may have started after the claim expired.
     fn renew(
         &self,
         ctx: &WriteContext,
@@ -1501,6 +1623,11 @@ pub trait Store: Send + Sync {
     /// known (`last_claim` doesn't keep it), so the `revived` event's `after` names the
     /// claim's agent and epoch and has no `lease_until`; no default lease stands in.
     /// [`Store::block`] does the same.
+    ///
+    /// A revival at a run's `work` step, by a close or a block, records the revived claim's
+    /// holder as an author, as [`Store::renew`] does: the run may have started after the claim
+    /// expired, and the holder's work may be in what it goes on to check. Until muster-288
+    /// writes runs it is refused, as a claim there is.
     fn close(
         &self,
         ctx: &WriteContext,

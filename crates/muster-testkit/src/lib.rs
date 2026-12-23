@@ -5,6 +5,7 @@
 pub mod history;
 pub mod mem;
 pub mod net;
+pub mod procedure;
 pub mod proxy;
 pub mod sandbox;
 pub mod script;

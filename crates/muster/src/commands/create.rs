@@ -4,7 +4,7 @@
 //! mapping or `MUSTER_PROJECT`. A task is never created in a project the CLI guessed.
 
 use muster_api::{CreateTaskBody, TaskView};
-use muster_core::{Priority, TaskKind, Title};
+use muster_core::{Evidence, Priority, TaskKind, Title};
 
 use super::Context;
 use super::shared::{self, CommandError, Host, format};
@@ -28,6 +28,8 @@ pub(super) fn execute(
     let priority = Priority::try_from(args.priority).map_err(CommandError::Priority)?;
     let body = host.text(args.body.as_deref())?.unwrap_or_default();
     let body = CreateTaskBody {
+        procedure: None,
+        evidence: Evidence::new(),
         project: shared::project(ctx, host)?,
         title,
         body,

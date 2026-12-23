@@ -51,8 +51,9 @@ use muster_core::{
 use muster_store::migrate;
 use muster_store::{
     BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions,
-    Connection, Credentials, Missing, NewNote, NewTask, Password, ReadyQuery, RequestHash, Store,
-    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
+    Connection, Credentials, Missing, NewNote, NewTask, NotImplemented, Password, PendingTask,
+    ReadyQuery, RequestHash, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -2672,5 +2673,209 @@ fn a_claim_of_the_next_ready_task_tries_up_to_five() {
                 server_defer(&server, id).await;
             }
         }
+    });
+}
+
+/// The write that voids a round bumps the spawned task's `rev` (`StepChange::void`), so a
+/// release that read the round as live conflicts with it, and its retry closes the task as
+/// superseded, as any lease ending after the round moved does.
+#[test]
+fn a_lease_ending_that_meets_a_voided_round_closes_the_spawned_task() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        server.sql("CREATE procedure:['uwb','pr',1] SET project=project:uwb, name='pr',
+            version=1, defined_by='mac:a', defined_at=time::now(),
+            definition={step:[{name:'audit',kind:'task',task:{title:'Review',body:'',exclude:'authors'}}]};").await.unwrap();
+        for ending in ["release", "expiry", "expire-all"] {
+            let parent = create(&store, "run").await;
+            let child = create(&store, "review").await;
+            server
+                .sql(&format!(
+                    "UPDATE {} SET procedure={{name:'pr', version:1, step:'audit',
+                since:'2026-11-24T12:00:00Z', round:1, rounds:{{audit:1}}, heads:[], start:{{}},
+                evidence:{{}}, authors:['{A}'], awaits:'{child}', breaches:0}};
+                UPDATE {} SET serves={{task:{}, step:'audit', round:1}};",
+                    record(&parent),
+                    record(&child),
+                    record(&parent)
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                claim_err(&store, A, t0(), by_id(&child, 1)).await,
+                StoreError::NotReady(NotReady::ProcedureAuthor)
+            ));
+            if ending == "release" {
+                for project in [None, Some(uwb())] {
+                    let request = next_ready(project, &[]);
+                    let ClaimTarget::NextReady(query) = &request.target else {
+                        unreachable!()
+                    };
+                    assert_eq!(store.ready(query, t0()).await.unwrap()[0].id, child);
+                    assert!(matches!(
+                        claim_err(&store, A, t0(), request).await,
+                        StoreError::NotFound(Missing::ReadyTask)
+                    ));
+                }
+            }
+            let held = claim(&store, B, t0(), &child, 1).await;
+            let before = rev(&server, &child).await;
+            let pause = Pause::new();
+            let pending = if ending == "release" {
+                let (s, id, token, writer) = (
+                    store.clone(),
+                    child.clone(),
+                    held.token.clone(),
+                    pause.writer(),
+                );
+                let release = tokio::spawn(async move {
+                    let respond = move |task: &Task| {
+                        writer.hold();
+                        response(task)
+                    };
+                    s.release(&at(B, t0()), &id, &token, None, &respond).await
+                });
+                pause.reached().await;
+                Some(release)
+            } else {
+                None
+            };
+            server
+                .sql(&format!(
+                    "BEGIN; UPDATE {} SET procedure.ended='detached'; \
+                     UPDATE {} SET rev += 1; COMMIT;",
+                    record(&parent),
+                    record(&child)
+                ))
+                .await
+                .unwrap();
+            assert_eq!(rev(&server, &child).await, before + 1);
+            let now = t0() + secs(2);
+            match ending {
+                "release" => {
+                    pause.release();
+                    let result = fresh(pending.unwrap().await.unwrap().unwrap());
+                    assert_eq!(
+                        result.state().closure().unwrap().outcome,
+                        Outcome::Superseded
+                    );
+                    assert_eq!(pause.calls(), 2);
+                }
+                "expiry" => assert_eq!(store.expire_leases(now).await.unwrap()[0].task, child),
+                _ => assert_eq!(store.expire_all(t0()).await.unwrap()[0].task, child),
+            }
+            let task = store.task(&child).await.unwrap();
+            assert_eq!(task.state().closure().unwrap().outcome, Outcome::Superseded);
+            assert!(renew(&store, B, now, &child, &held.token, 1).await.is_err());
+            assert!(matches!(
+                store
+                    .reopen(&at(A, now), &child, "again".into(), &response)
+                    .await,
+                Err(StoreError::NotReady(NotReady::VoidRound))
+            ));
+        }
+    });
+}
+
+/// No agent holds a task at a run's `work` step unrecorded: it could then die, be forced past
+/// and audit its own work. The store can't write a run yet, so it refuses a claim, and a revival
+/// of a claim that expired before the run started (by a renewal, a close or a block), by an
+/// agent the run doesn't name. A claim of the next ready task passes over such a task.
+///
+/// When muster-288 records the holder (`Run::add_author`), this fails: assert then that each
+/// refused request here succeeds and leaves its agent in `procedure.authors`.
+#[test]
+fn the_holder_of_a_work_step_is_an_author_of_the_run() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        server
+            .sql(
+                "CREATE procedure:['uwb','pr',1] SET project=project:uwb, name='pr', version=1,
+                defined_by='mac:a', defined_at=time::now(),
+                definition={step:[{name:'build',kind:'work'}]};",
+            )
+            .await
+            .unwrap();
+        let start = |id: &TaskId| {
+            format!(
+                "UPDATE {} SET procedure={{name:'pr', version:1, step:'build',
+                since:'2026-11-24T12:00:00Z', round:1, rounds:{{build:1}}, heads:[], start:{{}},
+                evidence:{{}}, authors:['{B}'], breaches:0}};",
+                record(id)
+            )
+        };
+        let unrecorded = |error: StoreError| {
+            let StoreError::Unavailable(cause) = &error else {
+                panic!("{error:?}");
+            };
+            let cause = cause.downcast_ref::<NotImplemented>();
+            assert_eq!(cause.unwrap().task, PendingTask::Procedures, "{error:?}");
+        };
+
+        let revived = create(&store, "claimed before the run started").await;
+        let held = claim(&store, A, t0(), &revived, 1).await;
+        let later = t0() + secs(2);
+        assert_eq!(store.expire_leases(later).await.unwrap().len(), 1);
+        server.sql(&start(&revived)).await.unwrap();
+        let before = stored(&server, &revived).await;
+        let renewal = renew(&store, A, later, &revived, &held.token, 60).await;
+        unrecorded(renewal.unwrap_err());
+        unrecorded(claim_err(&store, A, later, by_id(&revived, 60)).await);
+        let closing = CloseRequest {
+            task: revived.clone(),
+            outcome: Outcome::Wontfix,
+            credential: Credential::Token(held.token.clone()),
+            report: None,
+        };
+        let closed = store.close(&at(A, later), closing, &response).await;
+        unrecorded(closed.unwrap_err());
+        let blocking = BlockRequest {
+            task: revived.clone(),
+            on: BlockedOn::Person,
+            reason: "stuck".to_owned(),
+            credential: Credential::Token(held.token.clone()),
+        };
+        let blocked = store.block(&at(A, later), blocking, &response).await;
+        unrecorded(blocked.unwrap_err());
+        // `ready` still lists it, and a claim of the next ready task goes on to the next one.
+        for project in [None, Some(uwb())] {
+            let next = || next_ready(project.clone(), &[]);
+            let none = claim_err(&store, A, later, next()).await;
+            assert!(
+                matches!(none, StoreError::NotFound(Missing::ReadyTask)),
+                "{none:?}"
+            );
+            let after = create(&store, "after it").await;
+            let ClaimTarget::NextReady(query) = next().target else {
+                unreachable!()
+            };
+            assert_eq!(store.ready(&query, later).await.unwrap()[0].id, revived);
+            let claimed = store.claim(&at(A, later), next(), &granted).await;
+            assert_eq!(fresh(claimed.unwrap()).task, after);
+        }
+        assert_eq!(stored(&server, &revived).await, before, "nothing written");
+        // Its release revives nothing, so nobody is recorded for it.
+        let other = create(&store, "released after the run started").await;
+        let ended = claim(&store, A, t0(), &other, 1).await;
+        assert_eq!(store.expire_leases(later).await.unwrap().len(), 1);
+        server.sql(&start(&other)).await.unwrap();
+        let released = release(&store, A, later, &other, &ended.token).await;
+        assert_eq!(released.unwrap().status(), Status::Open);
+        assert!(
+            !verbs_of(&server, &other)
+                .await
+                .contains(&"revived".to_owned())
+        );
+
+        // An author already recorded claims, renews and, once expired, revives.
+        let held = claim(&store, B, later, &revived, 1).await;
+        let expired = later + secs(2);
+        assert_eq!(store.expire_leases(expired).await.unwrap().len(), 1);
+        let renewed = renew(&store, B, expired, &revived, &held.token, 60).await;
+        assert_eq!(renewed.unwrap().mode, muster_core::RenewMode::Revived);
     });
 }

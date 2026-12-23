@@ -399,6 +399,15 @@ fn each_operation_takes_its_query_parameters() {
                 ("notes_limit", false),
             ],
         ),
+        (
+            "exportTasks",
+            vec![("procedures", false), ("project", false)],
+        ),
+        ("getProcedure", vec![("version", false)]),
+        (
+            "listRuns",
+            vec![("procedure", false), ("project", false), ("step", false)],
+        ),
         ("graphTask", vec![("depth", false)]),
         ("listEvents", vec![("after", false), ("limit", false)]),
         ("importTasks", vec![("from", false)]),
