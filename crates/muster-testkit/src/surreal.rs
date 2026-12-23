@@ -60,6 +60,10 @@ pub const USER_DURATIONS: &str = "DURATION FOR TOKEN 1h, FOR SESSION NONE";
 
 /// How long a started server may take to answer before the start is given up.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request may take before the server is given up. It is no part of what a test
+/// checks, only an end for a server that never answers: a test's largest writes, of tens of
+/// thousands of rows, took over 30 s on a loaded CI runner (GitHub #749).
+const ANSWER_TIMEOUT: Duration = Duration::from_mins(5);
 /// How many times a start is retried when the port it was given was taken meanwhile.
 const START_ATTEMPTS: usize = 5;
 
@@ -796,7 +800,7 @@ async fn http(
         stream.read_to_end(&mut answer).await?;
         Ok::<_, io::Error>(answer)
     };
-    let answer = timeout(Duration::from_secs(30), work)
+    let answer = timeout(ANSWER_TIMEOUT, work)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer"))??;
     let text = String::from_utf8_lossy(&answer);
