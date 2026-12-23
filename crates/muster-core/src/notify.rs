@@ -118,7 +118,10 @@ pub fn event_notices(
             }
         }
         EventVerb::NoteAdded => {
-            if let Some(holder) = facts.holder.filter(|h| !by(h)) {
+            // The report a run's end keeps as a note is its author's, whoever passed the step.
+            let author = entry.after.as_ref().and_then(|after| after.get("author"));
+            let wrote = |h: &AgentId| author.and_then(|a| a.as_str()) == Some(&h.to_string());
+            if let Some(holder) = facts.holder.filter(|h| !by(h) && !wrote(h)) {
                 told.insert((holder.clone(), NoticeKind::NoteAdded));
             }
         }
@@ -466,6 +469,19 @@ mod tests {
             event_notices(&facts, &[], now()).is_empty(),
             "expected nothing"
         );
+        // Its report, which the run's end that another agent made keeps as a note.
+        for (author, notices) in [("mac:w1", 0), ("mac:w2", 1)] {
+            let kept = HistoryEntry {
+                after: Some(json!({"kind": "report", "author": author})),
+                ..e.clone()
+            };
+            let facts = EventFacts {
+                entry: &kept,
+                ..facts
+            };
+            let told = event_notices(&facts, &[], now());
+            assert_eq!(told.len(), notices, "{author}");
+        }
     }
 
     #[test]
