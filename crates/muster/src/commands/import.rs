@@ -10,7 +10,7 @@ use muster_core::ExitCode;
 use super::Context;
 use super::shared::{self, Host, repo};
 use crate::cli::{ImportArgs, ImportFormat};
-use crate::client::ClientError;
+use crate::client::{ClientError, ImportFailed};
 use crate::error::CliError;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +23,8 @@ enum ImportFailure {
     TooLarge,
     #[error("the import may have committed. {0}")]
     Uncertain(String, #[source] ClientError),
+    #[error("{0}. Nothing was imported, so sending the file again after a second is safe")]
+    BusyNothingApplied(String, #[source] ClientError),
 }
 
 /// Imports a JSONL file and reports the counts and every omitted link.
@@ -68,11 +70,27 @@ pub(super) fn execute(
     let result = ctx.client.import(bytes);
     // A lost response may also have changed repository mappings.
     repo::forget(ctx, host);
-    let report = result.map_err(|e| {
-        if e.exit_code() == ExitCode::Unreachable {
-            CliError::command(ExitCode::Unreachable, ImportFailure::Uncertain(check, e))
-        } else {
-            e.into()
+    let report = result.map_err(|failed| {
+        let ImportFailed { error, cut_off } = failed;
+        match error.exit_code() {
+            ExitCode::Unreachable => CliError::command(
+                ExitCode::Unreachable,
+                ImportFailure::Uncertain(check, error),
+            ),
+            // Busy applies nothing, but an earlier attempt of this call that was cut off
+            // may have committed before it, so the busy answer doesn't say it didn't.
+            ExitCode::Busy if cut_off => {
+                let text = format!("The server was busy: {}. {check}", said(&error));
+                CliError::command(ExitCode::Busy, ImportFailure::Uncertain(text, error))
+            }
+            ExitCode::Busy => {
+                let text = said(&error);
+                CliError::command(
+                    ExitCode::Busy,
+                    ImportFailure::BusyNothingApplied(text, error),
+                )
+            }
+            _ => error.into(),
         }
     })?;
     host.emit(ctx.output, &report, |out| {
@@ -90,6 +108,14 @@ pub(super) fn execute(
         }
         Ok(())
     })
+}
+
+/// What the server said, as the problem's `detail`.
+fn said(error: &ClientError) -> String {
+    match error {
+        ClientError::Server(problem) => problem.detail().to_owned(),
+        other => other.to_string(),
+    }
 }
 
 fn recovery(bytes: &[u8]) -> String {
@@ -204,5 +230,50 @@ mod tests {
         let again = dest.run(&args);
         assert_eq!(again.code(), ExitCode::BadInput);
         assert!(again.problem().detail().contains("project uwb"));
+    }
+
+    fn busy_rig(proxy: bool) -> Rig {
+        let rig = if proxy {
+            Rig::behind_proxy()
+        } else {
+            Rig::new()
+        };
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        rig.clock_behind_feed(true);
+        rig
+    }
+
+    #[test]
+    fn a_busy_import_with_nothing_cut_off_says_nothing_was_applied() {
+        let rig = busy_rig(false);
+        let run = rig.run(&["import", "tasks.jsonl"]);
+        assert_eq!(run.code(), ExitCode::Busy);
+        let detail = run.problem().detail().to_owned();
+        assert!(detail.contains("Nothing was imported"), "{detail}");
+        assert!(detail.contains("safe"), "{detail}");
+        assert!(!detail.contains("may have committed"), "{detail}");
+        // The clock guard's own words are still there.
+        assert!(detail.contains("clock is behind"), "{detail}");
+    }
+
+    #[test]
+    fn a_busy_import_after_a_cut_off_attempt_says_it_may_have_committed() {
+        // `musterd` stopped mid-import: the first attempt reached it and got no answer, and
+        // the restarted server refuses the retry as busy until its clock guard has read.
+        let rig = busy_rig(true);
+        rig.proxy()
+            .lose_answer(muster_testkit::proxy::Request::containing(
+                "POST /v1/import?from=muster ",
+            ));
+        let run = rig.run(&["import", "tasks.jsonl"]);
+        assert_eq!(run.code(), ExitCode::Busy);
+        let detail = run.problem().detail().to_owned();
+        assert!(detail.contains("the import may have committed"), "{detail}");
+        assert!(detail.contains("muster show uwb-"), "{detail}");
+        assert!(detail.contains("clock is behind"), "{detail}");
     }
 }

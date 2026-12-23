@@ -176,6 +176,9 @@ pub struct Client {
     policy: Policy,
     /// Set once the server has refused a compressed body.
     send_plain: AtomicBool,
+    /// Set once an attempt has reached the server and failed without an answer, so the
+    /// server may have applied the request ([`Self::retrying_with`]).
+    cut_off: AtomicBool,
 }
 
 impl Client {
@@ -221,6 +224,7 @@ impl Client {
             reads: Reads::Recorded,
             policy,
             send_plain: AtomicBool::new(false),
+            cut_off: AtomicBool::new(false),
         }
     }
 
@@ -273,6 +277,7 @@ impl Client {
                 ..self.policy
             },
             send_plain: AtomicBool::new(self.send_plain.load(Ordering::Relaxed)),
+            cut_off: AtomicBool::new(false),
         }
     }
 
@@ -499,16 +504,32 @@ impl Client {
 
     /// One Muster JSONL file, with one key across retries. The server gets 60 s for
     /// the transaction alone, in addition to receiving and decoding the file.
-    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ClientError> {
+    ///
+    /// # Errors
+    /// Any [`ClientError`], with whether an earlier attempt of this call reached the
+    /// server and went unanswered: the import may have committed then, whatever the
+    /// error says now.
+    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ImportFailed> {
+        let key = new_key().map_err(|e| ImportFailed {
+            error: ClientError::Key(e),
+            cut_off: false,
+        })?;
         let request = Prepared {
             method: Method::Post,
             uri: format!("{}/v1/import?from=muster", self.origin()),
             content_type: "application/x-ndjson",
             accept: "application/json",
             body: Some(body),
-            key: Some(new_key().map_err(ClientError::Key)?),
+            key: Some(key),
         };
-        interpret(&self.waiting(IMPORT_WAIT).exchange(&request)?)
+        let client = self.waiting(IMPORT_WAIT);
+        client
+            .exchange(&request)
+            .and_then(|reply| interpret(&reply))
+            .map_err(|error| ImportFailed {
+                error,
+                cut_off: client.cut_off.load(Ordering::Relaxed),
+            })
     }
 
     fn send<T: DeserializeOwned>(
@@ -616,6 +637,9 @@ impl Client {
             // Resolving and connecting end before the whole attempt does, so a timeout
             // of the whole comes after a connection, however little time it was given.
             reached |= !never_reached(&failure);
+            if reached {
+                self.cut_off.store(true, Ordering::Relaxed);
+            }
             let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= limit {
@@ -1126,6 +1150,15 @@ fn check_versions(v: &Versions) -> Result<(), VersionError> {
         });
     }
     Ok(())
+}
+
+/// Why an import failed, and whether an earlier attempt of the same call may have applied it.
+#[derive(Debug)]
+pub(crate) struct ImportFailed {
+    pub(crate) error: ClientError,
+    /// An attempt reached the server and got no answer (a stop cut it off, or the
+    /// deadline passed), so it may have committed, however this attempt ended.
+    pub(crate) cut_off: bool,
 }
 
 /// Why a request failed.
@@ -1854,6 +1887,21 @@ mod tests {
                 body.as_slice()
             );
         }
+    }
+
+    #[test]
+    fn a_failed_import_says_whether_an_earlier_attempt_was_cut_off() {
+        let body = include_bytes!("../../../tests/golden/export.jsonl");
+        let server = TestServer::start(vec![answered_busy()]);
+        let failed = client(&server).import(body.to_vec()).unwrap_err();
+        assert_eq!(failed.error.exit_code(), ExitCode::Busy);
+        assert!(!failed.cut_off);
+
+        let server = TestServer::start(vec![Act::Hang, answered_busy()]);
+        let failed = client(&server).import(body.to_vec()).unwrap_err();
+        assert_eq!(failed.error.exit_code(), ExitCode::Busy);
+        assert!(failed.cut_off);
+        assert_eq!(server.seen().len(), 2);
     }
 
     #[test]
