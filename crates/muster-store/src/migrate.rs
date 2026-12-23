@@ -2265,6 +2265,52 @@ mod tests {
         });
     }
 
+    /// The same for the rows a named `ALTER FIELD ... MIGRATE` is still rewriting.
+    #[test]
+    fn a_row_rewrite_an_earlier_run_left_running_is_waited_for_before_anything_runs() {
+        const NEXT: Migration = Migration::new(
+            SchemaVersion(3),
+            "0003_next",
+            "DEFINE TABLE IF NOT EXISTS next SCHEMAFULL;\n",
+        );
+        run(|| async {
+            let conn = conn().await;
+            let _ = migrate_with(&conn, &[INIT, EXTRA], quick()).await.unwrap();
+            let _ = conn
+                .run_text(
+                    "INSERT INTO extra array::map(array::range(100, 9100), |$n| { n: $n }) RETURN NONE",
+                )
+                .await
+                .unwrap();
+            // The first run, killed once the request that starts the rewrite had applied.
+            for request in &TO_TEXT.requests()[..2] {
+                let _ = conn.run_text(request).await.unwrap();
+            }
+            let no_wait = MigrateOptions {
+                settle_timeout: Duration::ZERO,
+                ..quick()
+            };
+            let e = migrate_with(&conn, &[INIT, EXTRA, NEXT], no_wait)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &e,
+                    MigrateError::Unfinished { version: SchemaVersion(3), table } if table == "extra"
+                ),
+                "{e:?}"
+            );
+            assert!(
+                !table_definitions(&conn).await.unwrap().contains_key("next"),
+                "nothing of the migration ran"
+            );
+            let report = migrate_with(&conn, &[INIT, EXTRA, NEXT], quick())
+                .await
+                .unwrap();
+            assert_eq!(report.applied, [SchemaVersion(3)]);
+        });
+    }
+
     /// A build an earlier run left failed isn't waited for, and doesn't stop the next run, whose
     /// request may be what builds it again.
     #[test]
