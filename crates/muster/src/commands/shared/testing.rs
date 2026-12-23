@@ -14,6 +14,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ClaimResponse, TaskView};
@@ -38,6 +39,19 @@ use crate::error::CliError;
 /// The machine token this rig's machine, `mac`, presents.
 const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
 const OWNER: UserId = UserId(1001);
+/// The time a rig's requests are given beyond the CLI's own 2.5 s an attempt and 5 s in all.
+/// The server is a debug build beside the test, and on a loaded machine it took longer than
+/// that over a 20 MB answer (GitHub #749). The CLI's own times are `crate::client`'s to test.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// `ctx`, its requests given [`PATIENCE`] more.
+fn patient(ctx: Context) -> Context {
+    Context {
+        client: ctx.client.waiting(PATIENCE),
+        ..ctx
+    }
+}
+
 /// The PC, whose address `musterd` binds: its own node is how the owner is known.
 const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
 
@@ -278,15 +292,17 @@ impl Rig {
         let mut input = stdin.as_bytes();
         let mut output = Vec::new();
         let environment = crate::commands::host::environment(&cli.command, &environment);
-        let result = Context::load(&cli.globals, &environment).and_then(|ctx| {
-            let mut host = Host {
-                stdin: &mut input,
-                stdout: &mut output,
-                dir: &work,
-                cache: Some(&cache),
-            };
-            dispatch(&ctx, &cli.command, &mut host)
-        });
+        let result = Context::load(&cli.globals, &environment)
+            .map(patient)
+            .and_then(|ctx| {
+                let mut host = Host {
+                    stdin: &mut input,
+                    stdout: &mut output,
+                    dir: &work,
+                    cache: Some(&cache),
+                };
+                dispatch(&ctx, &cli.command, &mut host)
+            });
         Outcome {
             result,
             stdout: String::from_utf8(output).unwrap(),
@@ -316,7 +332,7 @@ impl Rig {
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
-        let ctx = Context::load(&cli.globals, &environment).unwrap();
+        let ctx = patient(Context::load(&cli.globals, &environment).unwrap());
         let (work, cache) = (self.work(), self.cache());
         let (mut input, mut output) = (&b""[..], Vec::new());
         command(
@@ -343,7 +359,7 @@ impl Rig {
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
-        Context::load(&cli.globals, &environment).unwrap()
+        patient(Context::load(&cli.globals, &environment).unwrap())
     }
 
     /// Adds project `key` through the CLI.
