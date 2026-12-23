@@ -2,7 +2,8 @@
 //! order, shorter. Below 60 columns or without kitty graphics it is text only, and it
 //! is the text twin of `@overview`: what an agent reads with `rex capture`.
 
-use muster_api::CheckLevel;
+use muster_api::{CheckLevel, DoctorCheck};
+use muster_core::doctor::{READ_LATENCY_P95, WRITE_LATENCY_P95};
 use ratatui_core::layout::Rect;
 
 use super::machines::{self, Form as MachineForm};
@@ -416,19 +417,21 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     section(c, x, y, room, "VITALS", &[(legend, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
     let v = &m.vitals;
+    let read = format!("ms ≤ {}", READ_LATENCY_P95.as_millis());
+    let write = format!("ms ≤ {}", WRITE_LATENCY_P95.as_millis());
     let rows: [VitalRow<'_>; 2] = [
         (
             "read p95",
             v.read_p95_ms,
-            50.0,
-            "ms ≤ 50",
+            READ_LATENCY_P95.as_millis_f64(),
+            &read,
             m.samples.iter().filter_map(|s| s.read_p95_ms).collect(),
         ),
         (
             "write p95",
             v.write_p95_ms,
-            100.0,
-            "ms ≤ 100",
+            WRITE_LATENCY_P95.as_millis_f64(),
+            &write,
             m.samples.iter().filter_map(|s| s.write_p95_ms).collect(),
         ),
     ];
@@ -476,7 +479,7 @@ fn watching(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
             (" · health watch ", Pen::new(Ink::Fg2)),
         ],
     );
-    if let Some(ch) = m.checks.iter().find(|ch| ch.name == "health watch") {
+    if let Some(ch) = m.check(DoctorCheck::HealthWatch) {
         let (mark, ink) = check_mark(ch.level);
         let ink = if ch.level == CheckLevel::Ok {
             Ink::Fg

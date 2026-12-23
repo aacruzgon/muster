@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_api::{CheckLevel, NoticeView, TaskView};
+use muster_api::{CheckLevel, INBOX_UNREAD_OTHER_LABEL, NoticeView, TaskView};
 use muster_core::{BlockedOn, NoticeKind, Status, TaskId};
 
 use crate::debrief::Debrief;
@@ -280,12 +280,23 @@ pub struct Attention {
     pub funnel: Funnel,
     /// Notices written to every inbox since `musterd` started, from `/metrics`.
     pub written: Option<f64>,
-    /// Every inbox's unread notices, from `/metrics`, the deepest first.
+    /// The unread notices of the inboxes `/metrics` names, the deepest first.
     pub inboxes: Vec<(String, f64)>,
+    /// The inboxes it doesn't name, past the server's series cap.
+    pub unnamed: Option<Unnamed>,
     /// The UI's own rules that hold now: the orchestrator silent with work waiting.
     pub silent: Option<String>,
     /// Deferred tasks: scheduled to come back, with when.
     pub scheduled: Vec<(TaskId, Timestamp, String)>,
+}
+
+/// The inboxes `/metrics` sums under `agent="other"`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Unnamed {
+    /// Their unread notices.
+    pub unread: f64,
+    /// How many there are; none from a server too old to say.
+    pub inboxes: Option<usize>,
 }
 
 /// From what Muster recorded to what interrupted the human.
@@ -350,6 +361,18 @@ impl Attention {
             .map(|s| s.by_label("muster_inbox_unread", "agent"))
             .unwrap_or_default();
         inboxes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        // `other` is no agent: it is every inbox past the server's series cap.
+        let unnamed = inboxes
+            .iter()
+            .position(|(agent, _)| agent == INBOX_UNREAD_OTHER_LABEL)
+            .map(|i| Unnamed {
+                unread: inboxes.remove(i).1,
+                inboxes: scrape
+                    .as_ref()
+                    .and_then(|s| s.sum("muster_inbox_unread_other_inboxes"))
+                    // A count, so whole.
+                    .and_then(|n| format!("{n:.0}").parse().ok()),
+            });
         let mut scheduled: Vec<(TaskId, Timestamp, String)> = m
             .snapshot
             .tasks
@@ -384,6 +407,7 @@ impl Attention {
             },
             written: scrape.as_ref().and_then(|s| s.sum("muster_notices_total")),
             inboxes,
+            unnamed,
             silent: silent(m),
             scheduled,
         })

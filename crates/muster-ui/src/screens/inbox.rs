@@ -620,14 +620,8 @@ fn every_inbox(
             c.text_right(x + w, row, &format!("{n:.0}"), Pen::new(Ink::Fg2));
             row += 1;
         }
-        if a.inboxes.len() > most {
-            c.text_in(
-                x,
-                row,
-                &format!("+{} more", a.inboxes.len() - most),
-                w,
-                Pen::new(Ink::Fg3),
-            );
+        if let Some(text) = more_inboxes(a, most) {
+            c.text_in(x, row, &text, w, Pen::new(Ink::Fg3));
             row += 1;
         }
     }
@@ -640,6 +634,23 @@ fn every_inbox(
         row += 1;
     }
     row
+}
+
+/// What stands for the inboxes not listed, past the `most` rows of named ones: the rows
+/// cut off and those the server didn't name. None when every inbox is listed.
+fn more_inboxes(a: &Attention, most: usize) -> Option<String> {
+    let cut = a.inboxes.len().saturating_sub(most);
+    let Some(unnamed) = a.unnamed else {
+        return (cut > 0).then(|| format!("+{cut} more"));
+    };
+    let unread: f64 = a.inboxes.iter().skip(most).map(|(_, n)| n).sum::<f64>() + unnamed.unread;
+    let count = match unnamed.inboxes {
+        Some(n) if cut + n == 1 => "+1 more inbox".to_owned(),
+        Some(n) => format!("+{} more inboxes", cut + n),
+        // An older server sums them without counting: there is at least one.
+        None => format!("+{} or more inboxes", cut + 1),
+    };
+    Some(format!("{count} · {unread:.0} unread"))
 }
 
 /// What is scheduled to come back, and shelving, which isn't built yet.

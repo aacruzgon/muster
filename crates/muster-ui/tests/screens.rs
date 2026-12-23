@@ -1,6 +1,8 @@
 //! What the screens say, read as text: the model's facts from the fixtures, and the
 //! narrow form, which is the text twin of `@overview`.
 
+use std::fmt::Write as _;
+
 use jiff::tz::TimeZone;
 use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels, Target};
@@ -2195,4 +2197,40 @@ fn the_agents_text_twin_names_each_projects_agents_and_who_answers() {
     ] {
         assert!(wide.contains(said), "no {said:?} in\n{wide}");
     }
+}
+
+/// The server's `agent="other"` series is the inboxes past its cap, not an agent: it is
+/// counted on the line under the named ones, with the unread of the rows cut off too. A
+/// server too old to count them is said to hold at least one.
+#[test]
+fn inboxes_past_the_servers_cap_are_more_inboxes_not_an_agent() {
+    let mut s = fixture("needs-you");
+    let mut named = String::new();
+    for i in 0..50 {
+        writeln!(named, "muster_inbox_unread{{agent=\"mac:w{i:02}\"}} 2").unwrap();
+    }
+    let other = "muster_inbox_unread{agent=\"other\"} 900\n";
+    let counted = "muster_inbox_unread_other_inboxes 7\n";
+    // As many named rows as the pane has room for; the rest are cut.
+    let shown =
+        |page: &str| u32::try_from(page.lines().filter(|l| l.contains("mac:w")).count()).unwrap();
+
+    s.metrics = Some(format!("{named}{other}{counted}"));
+    let page = text(&s, Screen::Inbox, 200, 60);
+    let cut = 50 - shown(&page);
+    assert!(cut > 0, "{page}");
+    let line = format!("+{} more inboxes · {} unread", cut + 7, cut * 2 + 900);
+    assert!(page.contains(&line), "{line} in:\n{page}");
+    assert!(!page.contains("other "), "{page}");
+
+    s.metrics = Some(format!("{named}{other}"));
+    let page = text(&s, Screen::Inbox, 200, 60);
+    let line = format!("+{} or more inboxes · {} unread", cut + 1, cut * 2 + 900);
+    assert!(page.contains(&line), "{line} in:\n{page}");
+
+    // Every inbox named: only the rows cut off are counted.
+    s.metrics = Some(named);
+    let page = text(&s, Screen::Inbox, 200, 60);
+    assert!(page.contains(&format!("+{cut} more")), "{page}");
+    assert!(!page.contains("more inboxes"), "{page}");
 }
