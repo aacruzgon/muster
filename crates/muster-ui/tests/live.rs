@@ -704,11 +704,17 @@ fn a_stalled_pane_keeps_neither_the_polls_it_missed_nor_a_processor_busy() {
     view.taking.stalled.store(true, Ordering::SeqCst);
     // A whole frame, far more than a pseudo-terminal holds unread.
     view.resize((600, 300));
+    // Each poll is waited for on its own: at one a second, 20 take over 20 s, and far
+    // longer on a busy machine.
     let polled = |more: usize| {
-        let at = server.polls.load(Ordering::SeqCst) + more;
-        until("the polls stopped", || {
-            server.polls.load(Ordering::SeqCst) >= at
-        });
+        let mut seen = server.polls.load(Ordering::SeqCst);
+        let at = seen + more;
+        while seen < at {
+            until("the polls stopped", || {
+                server.polls.load(Ordering::SeqCst) > seen
+            });
+            seen = server.polls.load(Ordering::SeqCst);
+        }
     };
     // The loop is in its write by then, and the memory of a poll or two has settled.
     polled(6);
