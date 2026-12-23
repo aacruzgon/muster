@@ -496,8 +496,12 @@ fn conflict_check(hour: &Hour) -> CheckResult {
     )
 }
 
-fn duration_ms(d: SignedDuration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+/// Non-negative whole milliseconds of `d`, or `None` when `d` is negative or overflows `u64`.
+fn duration_ms(d: SignedDuration) -> Option<u64> {
+    if d.is_negative() {
+        return None;
+    }
+    u64::try_from(d.as_millis()).ok()
 }
 
 fn latencies(hour: &Hour) -> [CheckResult; 4] {
@@ -540,7 +544,8 @@ fn latency(
     percentile: u8,
     threshold: SignedDuration,
 ) -> CheckResult {
-    let threshold_ms = duration_ms(threshold);
+    let threshold_ms =
+        duration_ms(threshold).expect("doctor threshold is non-negative and fits in u64 ms");
     let mut level = CheckLevel::Ok;
     let details = commands.map(|command| {
         let histogram = hour.counts.timings.get(&Timing::Request(command));
@@ -588,9 +593,12 @@ fn notifier_lag_checks(hour: &Hour) -> [CheckResult; 2] {
         };
         check(name, level, format!("{found} ({})", hour.coverage()))
     };
-    let p95_warn_ms = duration_ms(NOTIFIER_LAG_P95_WARN);
-    let p95_fail_ms = duration_ms(NOTIFIER_LAG_P95_FAIL);
-    let p99_warn_ms = duration_ms(NOTIFIER_LAG_P99_WARN);
+    let p95_warn_ms = duration_ms(NOTIFIER_LAG_P95_WARN)
+        .expect("doctor threshold is non-negative and fits in u64 ms");
+    let p95_fail_ms = duration_ms(NOTIFIER_LAG_P95_FAIL)
+        .expect("doctor threshold is non-negative and fits in u64 ms");
+    let p99_warn_ms = duration_ms(NOTIFIER_LAG_P99_WARN)
+        .expect("doctor threshold is non-negative and fits in u64 ms");
     [
         judge(DoctorCheck::NotifierLag, 95, MIN_NOTICES_P95, &|| {
             if !within(95, p95_fail_ms) {
@@ -820,8 +828,8 @@ pub(crate) fn machine_pressure_check(
             DoctorCheck::MachinePressure,
             CheckLevel::Ok,
             format!(
-                "no machine reported its load in the last hour: muster host report --every {:#} \
-                 runs the reporter",
+                "no machine reported its load in the last {MACHINES_HEARD_WITHIN:#}: muster \
+                 host report --every {:#} runs the reporter",
                 MachineSample::EVERY,
             ),
         );
