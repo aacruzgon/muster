@@ -146,7 +146,7 @@ The decision card for `muster ask` / `answer`: the question, short context, **op
 At 54 columns and with no images, the overview keeps its reading order and gets shorter: two-line strips without machine prefixes, a four-cell lease bar, text horizon, cell sparklines, the monitoring chain, since-you-left and the board. This layout *is* the text twin of `@overview`.
 
 ### 12 Agents: orchestrators and each project's agents
-*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)). The tab is built (roadmap U7, [README](README.md#the-agents)); what changes on the overview, its attention line and silence rule among it, is not (U8). The user's decisions of the same day are at its end.*
+*Design, 2026-12-14 ([GitHub #548](https://github.com/aacruzgon/muster/issues/548)). The tab is built (roadmap U7, [README](README.md#the-agents)), and what changes on the overview, its attention line and silence rule among it (U8, [README](README.md#the-overview-with-several-orchestrators)). The user's decisions of the same day are at its end.*
 
 The Agents tab (`3`, `@agents`) answers "who answers for each project, and who works on it?". Several orchestrators can share one `musterd`: in the wireframe, `mac:orchestrator` runs project `app` from the Mac and `build-box:orchestrator` runs `ops` and `web` from the other machine. Today's UI names one first responder, the unlaunched agent seen last, so the second orchestrator shows nowhere; its agents column lists only claim holders, which an orchestrator never is; and nothing in `/v1` ties an agent to a project ([README](README.md#running-it)).
 
@@ -181,8 +181,8 @@ The `idle` on the attention line and the footer's `idle workers` are the overvie
 
 **The silence rule: today's interrupt, plus one per project.** Today's rule (07, `silent()` in `attention.rs`) is one interrupt when today's first responder, the agent seen last among the unlaunched agents that aren't a person, a view or a reporter and aren't retired, with or without a subscription (`crew()`), hasn't been seen for 10 minutes while anything waits (a task on you, or a ready task). The design keeps exactly that rule, over exactly that set of agents, not over its narrower *orchestrators*, and adds one per project:
 
-- **Today's interrupt, unchanged:** no unlaunched agent that isn't a person, a view or a reporter seen within 10 minutes, while a task is on you or ready anywhere: one interrupt, exactly `silent()`, with its message. So a new orchestrator session that hasn't subscribed yet, live, keeps it quiet, as today.
-- **A project with active work whose first responder is quiet**, while another orchestrator is live: an interrupt naming the project ("ops: build-box:orchestrator silent 12m, 3 claims held"). It holds only while a claim is held there, so it ends when the work does, and it can't stand on a paused project.
+- **Today's interrupt, unchanged:** today's first responder (above) not seen within 10 minutes, so no unlaunched agent that isn't a person, a view or a reporter has been, while a task is on you or ready anywhere: one interrupt, exactly `silent()`, with its message. So a new orchestrator session that hasn't subscribed yet, live, keeps it quiet, as today.
+- **A project with active work whose first responder is quiet**, while another orchestrator is live: an interrupt naming the project ("ops: build-box:orchestrator silent 12m, 3 claims held"). It holds only while a worker holds a claim there, and counts those claims alone, so it ends when the work does, and it can't stand on a paused project.
 - **A project with active work and no first responder at all:** a warning on the receipt, naming the project, since it is the gap below rather than a silence.
 
 The per-project interrupt is the one place the design is louder than today, on purpose: it fires where a worker is running with no live orchestrator watching its project, which today's rule misses whenever any other orchestrator is live. Ready tasks alone never fire it, nor a person's or an orchestrator's own claim, nor a paused project; and with a single orchestrator it can't fire at all, since it needs another one live, so the interrupts are then exactly today's.
@@ -193,7 +193,7 @@ The per-project interrupt is the one place the design is louder than today, on p
 - **With one**, it names that one with how long ago it was seen, as today's line does: `1st responder mac:orchestrator · 23 s`, or `· quiet 12m` in gray.
 - **With none**, it says `none current · quiet 5 d`, how long since any orchestrator was seen, or `none current` alone when there is none at all.
 
-The Agents tab's line does this now; the overview's changes with U8. Where the tab's line doesn't all fit, the name is the last thing cut: `for <project>` goes first, then the gaps close, then `(N on you)`, which the chip at the line's left covers, then the age (`+N` stays). Each is there wherever there is room for it.
+The Agents tab's line and the overview's do this alike. Where the tab's line doesn't all fit, the name is the last thing cut: `for <project>` goes first, then the gaps close, then `(N on you)`, which the chip at the line's left covers, then the age (`+N` stays). Each is there wherever there is room for it.
 
 **The overview, with several orchestrators.** With one current orchestrator nothing changes but whom the attention line names. With more:
 
