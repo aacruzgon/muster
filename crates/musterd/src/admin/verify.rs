@@ -311,7 +311,7 @@ impl fmt::Display for Finding {
             Self::Run { failing } => write!(
                 f,
                 "task: a procedure run that doesn't read as one, or a live one whose \
-                 definition or step is missing, {failing}"
+                 definition is missing, doesn't read or lacks its step, {failing}"
             ),
             Self::History { gap, failing } => write!(f, "task: {}, {failing}", gap.describe()),
         }

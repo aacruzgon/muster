@@ -1,12 +1,14 @@
 //! Each task's procedure run, decoded as the store decodes it.
 //!
 //! `task.procedure` is a `FLEXIBLE` object, so the field checks see only that it is one. The
-//! store reads it as a [`Run`] and, for a live run, looks its step up in the pinned definition.
+//! store reads it as a [`Run`] and, for a live run, decodes the pinned definition's steps and
+//! looks the run's up among them.
 //! `ready` and a claim of the next ready task log a task that fails either and pass over it, so
 //! this is where one is reported. Whether a run agrees with its events is for the step that
 //! writes them (docs/procedures.md, "Building it", step 5).
 
-use muster_core::Run;
+use muster_core::{Run, SpawnExclusion, StepKind};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Failing, Finding, SAMPLE, VerifyError, first};
@@ -43,12 +45,13 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
     for page in ids.chunks(PAGE) {
         // A report can be as large as a request, so only its type is read.
         // `record::id` fails the query on a project that isn't a record, which a damaged import
-        // can leave: that run's definition is missing.
+        // can leave: that run's definition is missing. The steps' fields are the ones the
+        // store decodes (`muster-store`'s `procedure_fields!`).
         let query = format!(
             "SELECT id, procedure, procedure.report = NONE OR type::is_string(procedure.report) \
              AS report_fits, IF type::is_record(project) {{ type::record('procedure', \
-             [record::id(project), procedure.name, procedure.version]).definition.step.name }} \
-             AS steps OMIT procedure.report FROM {};",
+             [record::id(project), procedure.name, procedure.version]).definition.step\
+             .{{ name, kind, exclude: task.exclude }} }} AS steps OMIT procedure.report FROM {};",
             page.join(", ")
         );
         let rows = first(sql, &query).await?;
@@ -67,17 +70,28 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
     Ok((failing.count > 0).then_some(Finding::Run { failing }))
 }
 
-/// Whether the store reads the row's run: it decodes, and a live one's definition has its step.
+/// What the store decodes of each step of a live run's definition (`muster-store`'s
+/// `PinnedStep`): one step that doesn't decode fails the read, whichever step the run is at.
+#[derive(Deserialize)]
+struct Step {
+    name: String,
+    #[serde(rename = "kind")]
+    _kind: StepKind,
+    #[serde(rename = "exclude")]
+    _exclude: Option<SpawnExclusion>,
+}
+
+/// Whether the store reads the row's run: it decodes, and so do the steps of a live one's
+/// definition, its own among them.
 fn reads(row: &Value) -> bool {
     let run = row.get("procedure").cloned().unwrap_or_default();
     let Ok(run) = serde_json::from_value::<Run>(run) else {
         return false;
     };
-    let mut steps = row
-        .get("steps")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    row.get("report_fits") == Some(&Value::Bool(true))
-        && (run.ended.is_some() || steps.any(|step| step.as_str() == Some(&run.step)))
+    let has_step = || {
+        let steps = row.get("steps").cloned().unwrap_or_default();
+        serde_json::from_value::<Vec<Step>>(steps)
+            .is_ok_and(|steps| steps.iter().any(|step| step.name == run.step))
+    };
+    row.get("report_fits") == Some(&Value::Bool(true)) && (run.ended.is_some() || has_step())
 }

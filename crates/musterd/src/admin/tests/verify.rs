@@ -803,6 +803,60 @@ async fn run_finding(rig: &Rig, server: &ScratchServer) -> String {
     (*line).to_owned()
 }
 
+/// The store decodes every step of a live run's definition, its `kind` and its spawned task's
+/// `exclude` with its name, so one it can't read is a finding for each live run of that
+/// definition, whichever step the run is at. An ended run's definition isn't read. (The
+/// re-audit of `4dd7fd1c` in PR #595: only the names were checked.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_whose_steps_the_store_cant_read_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let build = "{ name: 'build', kind: 'work' }";
+    let steps = [
+        // Read.
+        format!("[{build}, {{ name: 'audit', kind: 'task', task: {{ exclude: 'authors' }} }}]"),
+        format!("[{build}, {{ name: 'audit', kind: 'task', task: {{ title: 'A' }} }}]"),
+        // Not read.
+        "[{ name: 'build', kind: 'later' }]".to_owned(),
+        "[{ name: 'build' }]".to_owned(),
+        format!("[{build}, {{ name: 'audit', kind: 'later' }}]"),
+        format!("[{build}, {{ name: 'audit', kind: 'task', task: {{ exclude: 'nobody' }} }}]"),
+        format!("[{build}, {{ kind: 'work' }}]"),
+        format!("[{build}, 5]"),
+        "'build'".to_owned(),
+    ];
+    let time = "d'2026-11-25T10:00:00Z'";
+    let mut rows = format!(
+        "OPTION IMPORT; INSERT INTO project {{ id: 'uwb', name: 'uwb', next_number: 300, \
+         repos: [], created_at: {time} }};"
+    );
+    for (number, steps) in (1..).zip(&steps) {
+        let run = |end: &str| {
+            format!(
+                "{{ name: 'pr', version: {number}, step: 'build', since: '2026-11-24T12:00:00Z', \
+                 round: 1, rounds: {{ build: 1 }}, heads: [], start: {{}}, evidence: {{}}, \
+                 authors: ['mac:a'], breaches: 0{end} }}"
+            )
+        };
+        rows += &format!(
+            "CREATE procedure:['uwb', 'pr', {number}] SET project = project:uwb, name = 'pr', \
+             version = {number}, defined_by = 'mac:a', defined_at = {time}, \
+             definition = {{ step: {steps} }}; {}{}",
+            task_row(number, &[("procedure", &run(""))]),
+            task_row(100 + number, &[("procedure", &run(", ended: 'done'"))]),
+        );
+    }
+    server.sql(&rows).await.unwrap();
+    let line = run_finding(&rig, &server).await;
+    let ids = (3..8).map(|n| format!("task:['uwb', {n}]"));
+    let ids = ids.collect::<Vec<_>>().join(", ");
+    assert!(
+        line.ends_with(&format!(" 7 record(s): {ids}, ...")),
+        "{line}"
+    );
+}
+
 /// `verify` reads runs a page at a time, and a page of the largest a valid definition allows
 /// fits in the longest answer it takes, in four-byte text and in three-byte. One more than a
 /// page is read here, and the finding names the one on the second page. (The re-audit of
