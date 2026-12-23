@@ -439,7 +439,8 @@ const MAX_SEQUENCE: usize = 4096;
 /// Parses `bytes` into inputs, and returns them with how many bytes they used. An
 /// unfinished sequence at the end is left for the next read, except a lone ESC at the
 /// end when `at_end`, which is the Escape key. A sequence that another ESC interrupts, or
-/// longer than [`MAX_SEQUENCE`], never ends: its ESC is dropped and the rest read.
+/// longer than [`MAX_SEQUENCE`], never ends: its ESC is dropped and the rest read, but
+/// for an interrupted CSI's parameters, which are dropped with it.
 pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
     let mut out = Vec::new();
     let mut i = 0;
@@ -468,7 +469,7 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
                 let Some(end) = rest
                     .iter()
                     .take(MAX_SEQUENCE)
-                    .position(|c| (0x40..=0x7e).contains(c))
+                    .position(|c| (0x40..=0x7e).contains(c) || *c == 0x1b)
                 else {
                     if rest.len() < MAX_SEQUENCE {
                         break;
@@ -476,6 +477,15 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
                     i += 1;
                     continue;
                 };
+                if rest[end] == 0x1b {
+                    // Another ESC came first: the parameters that did arrive are no
+                    // keys, and what isn't a parameter (a Ctrl-C) is read.
+                    i += 2 + rest[..end]
+                        .iter()
+                        .take_while(|c| (0x20..=0x3f).contains(*c))
+                        .count();
+                    continue;
+                }
                 let body = &bytes[i + 2..i + 2 + end];
                 if let Some(input) = csi(body, bytes[i + 2 + end]) {
                     out.push(input);
@@ -777,13 +787,35 @@ mod tests {
             assert_eq!(used, head.len() + 1);
         }
         // One that goes on and on is given up once it is too long to be a reply.
+        assert_eq!(MAX_SEQUENCE, 4096);
         for head in [&b"\x1b]"[..], b"\x1b_", b"\x1b["] {
             let mut bytes = head.to_vec();
-            bytes.resize(3 * MAX_SEQUENCE, b'1');
+            bytes.resize(3 * 4096, b'1');
             let (inputs, used) = take(&bytes, false);
             assert_eq!(used, bytes.len(), "{head:?}");
             assert_ne!(inputs, []);
         }
+    }
+
+    #[test]
+    fn an_esc_ends_an_unfinished_csi() {
+        // A report cut short, then a whole one: none of the cut one's bytes are keys.
+        let click = Input::Mouse {
+            code: 0,
+            x: 3,
+            y: 1,
+            down: true,
+        };
+        let bytes = b"\x1b[<35;1\x1b[<0;3;1M";
+        assert_eq!(parse(bytes, false), (vec![click], bytes.len()));
+        // Alt+[, then an arrow.
+        let bytes = b"\x1b[\x1b[A";
+        assert_eq!(parse(bytes, false), (vec![Input::Up], bytes.len()));
+        // What is no part of a CSI is still read, and the last ESC waits for its rest.
+        assert_eq!(
+            parse(b"\x1b[1;\x03\x1b", false),
+            (vec![Input::Interrupt], 5)
+        );
     }
 
     #[test]
