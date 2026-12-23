@@ -556,3 +556,15 @@ fn a_server_that_cannot_say_draws_as_today() {
     says(&p, &["◑ first responder", "1st      "], &["1st · "]);
     assert_eq!(interrupts(&s), (None, Vec::new()));
 }
+
+#[test]
+fn every_pane_size_draws_the_orchestrators_lines() {
+    let s = four(not_blocked);
+    for cols in 24..=180 {
+        for rows in [8, 14, 30, 57] {
+            for screen in [Screen::Overview, Screen::Inbox] {
+                frame(&s, screen, (cols, rows), Mode::Dark);
+            }
+        }
+    }
+}
