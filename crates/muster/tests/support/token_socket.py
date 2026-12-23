@@ -318,7 +318,8 @@ def probe():
     pidfd = copied_sock = copied_pipe = None
     try:
         try:
-            pid = spawn_held("sleep", ["sleep", "30"], [(sock_moved, 3), (pipe_moved, 1)])
+            # Held, it never runs; a `spawn_held` that doesn't hold it fails in a second.
+            pid = spawn_held("sleep", ["sleep", "1"], [(sock_moved, 3), (pipe_moved, 1)])
         except NotHeld as e:
             if e.refused in (errno.EPERM, errno.EACCES, errno.ENOSYS):
                 print(f"ok=0 reason=ptrace:{errno.errorcode[e.refused]}")
