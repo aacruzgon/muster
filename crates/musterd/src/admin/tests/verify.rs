@@ -750,6 +750,10 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         run(201, "{}"),
         run(202, "{ version: 9, ended: 'detached' }"),
         task_row(203, &[]),
+        // The store reads these as no report and as text.
+        run(204, "{ report: NULL }"),
+        run(205, "{ report: d'2026-11-24T12:00:00Z' }"),
+        run(206, "{ report: NULL, ended: 'done' }"),
     ];
     let bad = [
         "{ version: 9 }",
@@ -761,10 +765,13 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         "{ since: 'today' }",
         "{ name: NONE, version: NONE }",
         "{ name: { a: 1 }, version: [NULL] }",
+        // It decodes as a live run, and the store selects no steps for it.
+        "{ ended: NULL }",
+        "{ report: { a: 1 } }",
     ];
     let mut bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
     // As a damaged import leaves it: the check must go on past a project that is no record.
-    bad.push(run(220, "{}").replace("project: project:uwb", "project: 'uwb'"));
+    bad.push(run(222, "{}").replace("project: project:uwb", "project: 'uwb'"));
     let time = "d'2026-11-25T10:00:00Z'";
     server
         .sql(&format!(
@@ -778,11 +785,24 @@ async fn a_run_the_store_cant_read_is_a_finding() {
         ))
         .await
         .unwrap();
+    // The store agrees on each: it claims the sound ones and none of the others.
+    let store = store(&rig, &server).await;
+    let reads = async |number: u32| {
+        let request = ClaimRequest {
+            target: ClaimTarget::Task(format!("uwb-{number}").parse().unwrap()),
+            lease: Lease::new(Lease::MAX).unwrap(),
+        };
+        let claimed = store.claim(&by("mac:a"), request, &answered).await;
+        claimed.is_ok()
+    };
+    for number in (201..207).chain(211..223) {
+        assert_eq!(reads(number).await, number < 211, "uwb-{number}");
+    }
     let line = run_finding(&rig, &server).await;
     let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
     let ids = ids.collect::<Vec<_>>().join(", ");
     assert!(
-        line.ends_with(&format!(" 10 record(s): {ids}, ...")),
+        line.ends_with(&format!(" 12 record(s): {ids}, ...")),
         "{line}"
     );
 }

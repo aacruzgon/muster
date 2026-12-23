@@ -4,8 +4,8 @@
 //! store reads it as a [`Run`] and, for a live run, decodes the pinned definition's steps and
 //! looks the run's up among them.
 //! `ready` and a claim of the next ready task log a task that fails either and pass over it, so
-//! this is where one is reported. Whether a run agrees with its events is for the step that
-//! writes them (docs/procedures.md, "Building it", step 5).
+//! this is where one is reported. Whether a run agrees with its events is for step 5 of
+//! docs/procedures.md, "Building it".
 
 use muster_core::{Run, SpawnExclusion, StepKind};
 use serde::Deserialize;
@@ -43,13 +43,16 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
         sample: Vec::new(),
     };
     for page in ids.chunks(PAGE) {
-        // A report can be as large as a request, so only its type is read.
+        // A report can be as large as a request, so only how it reads as JSON is asked, which is
+        // how the store decodes it: as text or as nothing.
         // `record::id` fails the query on a project that isn't a record, which a damaged import
-        // can leave: that run's definition is missing. The steps' fields are the ones the
-        // store decodes (`muster-store`'s `procedure_fields!`).
+        // can leave: that run's definition is missing. When the steps are read and which of
+        // their fields are the store's (`muster-store`'s `procedure_fields!`): an `ended` that
+        // is `NULL` reads as a live run, and the store selects no steps for it.
         let query = format!(
-            "SELECT id, procedure, procedure.report = NONE OR type::is_string(procedure.report) \
-             AS report_fits, IF type::is_record(project) {{ type::record('procedure', \
+            "SELECT id, procedure, procedure.report = NONE OR \
+             string::slice(encoding::json::encode(procedure.report), 0, 1) IN ['\"', 'n'] \
+             AS report_fits, IF type::is_record(project) AND procedure.ended = NONE {{ type::record('procedure', \
              [record::id(project), procedure.name, procedure.version]).definition.step\
              .{{ name, kind, exclude: task.exclude }} }} AS steps OMIT procedure.report FROM {};",
             page.join(", ")

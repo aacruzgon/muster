@@ -155,7 +155,7 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
 
     let out = rig.run(Admin::Migrate).await.ok();
     assert!(
-        out.contains("the database is up to date at schema 12"),
+        out.contains("the database is up to date at schema 13"),
         "{out}"
     );
     assert_eq!(
