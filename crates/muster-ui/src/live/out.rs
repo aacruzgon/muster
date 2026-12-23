@@ -402,10 +402,14 @@ mod tests {
         Out::new().reset(&slave, "LEAVE");
         let got = taken(&master, None);
         // The end of a string, the end of a synchronized update, then the reset.
+        let kept = got.strip_suffix(b"\x1b\\\x1b[?2026lLEAVE");
+        let tail = String::from_utf8_lossy(&got[got.len().saturating_sub(40)..]);
+        // Before them, only what the flush left of the filling: what the terminal's end
+        // had already taken in. How much that is, is the system's own affair: some on
+        // Linux, and none where the flush empties the whole queue, as macOS does.
         assert!(
-            got.ends_with(b"a\x1b\\\x1b[?2026lLEAVE"),
-            "{:?}",
-            String::from_utf8_lossy(&got[got.len().saturating_sub(40)..])
+            kept.is_some_and(|kept| kept.iter().all(|&b| b == b'a')),
+            "{tail:?}"
         );
         assert!(got.len() < filled, "{} of {filled} kept", got.len());
     }
