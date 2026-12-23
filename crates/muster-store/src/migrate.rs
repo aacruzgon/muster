@@ -113,9 +113,10 @@ pub enum MigrateError {
         #[source]
         source: Box<dyn core::error::Error + Send + Sync>,
     },
-    /// The database was still finishing a migration when the wait ran out; it isn't recorded,
-    /// and running `migrate` again waits again.
-    #[error("migration {version:?} was still running on table {table} after the wait")]
+    /// The database was still rewriting rows or building an index when the wait ran out: for
+    /// a request of this migration, or, before its first, for what an earlier run left
+    /// running. The migration isn't recorded, and running `migrate` again waits again.
+    #[error("migration {version:?}: table {table} was still busy after the wait")]
     Unfinished {
         /// The migration.
         version: SchemaVersion,
@@ -207,7 +208,8 @@ impl Connection {
 /// How long the runner waits for the database to finish a migration in the background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrateOptions {
-    /// The longest wait after one migration.
+    /// The longest each wait for the database may take: after each request of a migration, and
+    /// before the first for what an earlier run left running.
     pub settle_timeout: Duration,
     /// How often it looks.
     pub poll_every: Duration,
@@ -698,11 +700,15 @@ async fn wait_for_earlier_run(
     options: MigrateOptions,
 ) -> Result<(), MigrateError> {
     let deadline = tokio::time::Instant::now() + options.settle_timeout;
+    let mut said = false;
     while let Some(table) = running_table(conn).await? {
         if tokio::time::Instant::now() >= deadline {
             return Err(MigrateError::Unfinished { version, table });
         }
-        tracing::info!(table, "waiting for what an earlier run left running");
+        if !said {
+            tracing::info!(table, "waiting for what an earlier run left running");
+            said = true;
+        }
         tokio::time::sleep(options.poll_every).await;
     }
     Ok(())
