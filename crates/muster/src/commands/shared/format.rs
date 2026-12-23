@@ -297,11 +297,17 @@ fn decision_block(out: &mut dyn Write, d: &DecisionView) -> io::Result<()> {
         d.by,
         d.at
     )?;
+    // Marked, so no line of the question passes for the answer's.
     d.question
         .lines()
-        .try_for_each(|l| writeln!(out, "    {l}"))?;
+        .try_for_each(|l| writeln!(out, "    > {l}"))?;
     if !d.options.is_empty() {
-        writeln!(out, "    options: {}", d.options.join(" | "))?;
+        let options: Vec<String> = d
+            .options
+            .iter()
+            .map(|o| o.escape_debug().to_string())
+            .collect();
+        writeln!(out, "    options: {}", options.join(" | "))?;
     }
     match (&d.answer, &d.answered_by, &d.answered_at) {
         (Some(answer), by, at) => {

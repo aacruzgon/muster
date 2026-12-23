@@ -13,8 +13,8 @@
 //! belongs to. A void round's task still serves it, so an auditor whose round was voided
 //! under it still reports its push as its author. `--force` sends no token.
 
-use muster_api::{ReportOutcome, ReportStepBody, TaskView};
-use muster_core::{ClaimToken, Evidence, EvidenceValue, TaskId};
+use muster_api::{Growing, ReportOutcome, ReportStepBody, TaskView};
+use muster_core::{ClaimToken, Evidence, EvidenceValue, RunEnd, TaskId};
 
 use super::Context;
 use super::shared::evidence::{self, segment};
@@ -41,7 +41,19 @@ pub(super) fn execute(
             let token = token(ctx, &a.id, &a.token, a.force)?;
             let report = host.text(a.report.as_deref())?;
             let task = pass(ctx, &a.id, &a.step, &a.evidence, report, token, a.force)?;
-            ("passed", task)
+            // A pass out of order is accepted and ends the run (docs/procedures.md, "Gates").
+            let breached = task
+                .procedure
+                .as_ref()
+                .is_some_and(|run| matches!(run.ended, Some(Growing::Known(RunEnd::Breached))));
+            (
+                if breached {
+                    "breached the run of"
+                } else {
+                    "passed"
+                },
+                task,
+            )
         }
         StepCommand::Fail(a) => {
             let current = evidence::task(ctx, &a.id)?;
@@ -167,12 +179,12 @@ fn token(
     let Some(own) = env.task().filter(|own| *own != id) else {
         return Ok(None);
     };
+    // Only a token to send is a reason to read the other task.
+    let Some(token) = env.token_for(own).map_err(CommandError::EnvToken)? else {
+        return Ok(None);
+    };
     let serves = evidence::task(ctx, own)?
         .serves
         .is_some_and(|serves| serves.task == *id);
-    if serves {
-        Ok(env.token_for(own).map_err(CommandError::EnvToken)?)
-    } else {
-        Ok(None)
-    }
+    Ok(serves.then_some(token))
 }

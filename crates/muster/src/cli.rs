@@ -416,16 +416,16 @@ pub enum StepCommand {
     Retry(StepRetryArgs),
 }
 
-/// The claim token a step report sends: the task's own claim, or the claim on the task the
-/// run's `task` step created.
+/// The claim token a step report sends: the task's own claim, or the claim on a task that
+/// serves its run, one a `task` step created.
 ///
 /// `MUSTER_TOKEN` isn't read by clap: the command sends it when `MUSTER_TASK` names this
-/// task or the task its run awaits, and never under `--force`. `Cli::parse_with_claim`
+/// task or a task that serves it, void rounds' included, and never under `--force`. `Cli::parse_with_claim`
 /// reads `--token-fd`'s or `--token-socket`'s descriptor into [`StepTokenArgs::token`].
 #[derive(Debug, Args)]
 pub struct StepTokenArgs {
-    /// The claim token; when absent, `MUSTER_TOKEN` if `MUSTER_TASK` names this task or the
-    /// task its run's `task` step created.
+    /// The claim token; when absent, `MUSTER_TOKEN` if `MUSTER_TASK` names this task or a
+    /// task that serves it (one its run's `task` step created).
     #[arg(long, value_parser = ClaimTokenParser)]
     pub token: Option<ClaimToken>,
     /// Read the claim token from inherited file descriptor FD (3 or above), as for `close`.

@@ -48,22 +48,17 @@ pub fn typed(rules: &Rules, given: &[EvidenceArg]) -> Result<Evidence, CliError>
     Ok(evidence)
 }
 
-/// The fields a report of `step` may carry: the step's own, and the definition's head field,
-/// which a step's evidence may hold beside them. None for a step the definition hasn't got.
+/// The fields a report of `step` declares. Only their types matter here, and only `int`
+/// changes how a value is sent, so the definition's head field, always a `sha`, needn't be
+/// added. None for a step the definition hasn't got.
 pub fn step_rules(definition: &ProcedureView, step: &str) -> Rules {
-    let mut rules = definition
+    definition
         .definition
         .step
         .iter()
         .find(|s| s.name == step)
         .map(|s| s.evidence.clone())
-        .unwrap_or_default();
-    if let Some(head) = &definition.definition.head {
-        rules
-            .entry(head.clone())
-            .or_insert(Growing::Known(EvidenceKind::Sha));
-    }
-    rules
+        .unwrap_or_default()
 }
 
 /// The fields a run's start takes.
