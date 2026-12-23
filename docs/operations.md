@@ -226,7 +226,7 @@ SurrealDB 4.0.1 has no query for its active storage sync mode. On systemd hosts,
 | `muster_notifier_lag_seconds` | histogram | — | From a commit's versionstamp to its notice written in the inbox ([below](#quiet-failures)) |
 | `muster_notifier_cursor_behind_seconds` | gauge | — | How long the oldest commit to `task` or `event` that `musterd` made, and the saved cursor hasn't passed, has waited; 0 when there is none ([below](#quiet-failures)) |
 | `muster_inbox_unread` | gauge | `agent` | Unread notices in each inbox, counted up to 1,000 |
-| `muster_inbox_unread_other_inboxes` | gauge | | How many inboxes `muster_inbox_unread{agent="other"}` sums; absent when there is no such series |
+| `muster_inbox_unread_other_inboxes` | gauge | — | How many inboxes `muster_inbox_unread{agent="other"}` sums; absent when there is no such series |
 | `muster_reaper_last_success_timestamp_seconds` | gauge | — | When the reaper last finished a pass without error, in Unix seconds |
 | `muster_memory_working_set_bytes` | gauge | `process` | `musterd`'s and SurrealDB's memory ([below](#memory)) |
 | `muster_memory_limit_bytes` | gauge | `process` | Each process's share of N9, where it has a limit |
