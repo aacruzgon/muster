@@ -7,11 +7,15 @@
 //! window was read again at each poll, with pages sized for the small commits around it, so
 //! once a burst had made a page pass the reply limit, later polls could pass it again.
 //!
-//! The limit here is 1 MiB, as in `muster-store`'s `reply_cap` tests: production's 64 MiB and
-//! its commits scaled down 64 times. The burst is the #705 re-audit's: small renewals, 40
-//! events of 60 KiB, then 150 small renewals, read after they are written, with the burst at
-//! each of the re-audit's seven positions. The tests count what each reader's polls cost
-//! (resets, `SHOW CHANGES` queries, bytes from the server), never wall-clock time.
+//! The first test is the #705 re-audit's: a limit of 1 MiB, as in `muster-store`'s `reply_cap`
+//! tests (production's is 64 MiB), and small renewals, 40 events of 60 KiB, then 150 small
+//! renewals, read after they are written, with the burst at each of the re-audit's seven
+//! positions. Only the limit and the events are scaled down 64 times from production; the
+//! renewals are as large as production's, so there they are large next to the budget. The
+//! second test has a limit of 8 MiB, under which a renewal is as small next to the budget as in
+//! production, and the audit of #814's commits over the budget. The tests count what each
+//! reader's polls cost (resets, `SHOW CHANGES` queries, bytes from the server), never
+//! wall-clock time.
 //!
 //! Each test skips, with a message, when there is no `surreal` binary (`MUSTER_SURREAL_BIN`),
 //! unless `MUSTER_REQUIRE_SURREAL=1`, which CI sets.
@@ -31,8 +35,11 @@ use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage
 use musterd::feed::{Follower, Page};
 use musterd::notifier::PAGE;
 
-/// The tests' limit on one reply.
+/// The first test's limit on one reply: the #705 re-audit's.
 const CAP: usize = 1 << 20;
+
+/// The second test's limit: a budget of 1 MiB, a thousand times a renewal's change set.
+const LARGER_CAP: usize = 8 << 20;
 
 /// The polls each reader makes after the writes: the first reads them, the rest read the
 /// overlap again.
@@ -87,7 +94,7 @@ struct Env {
     reference: SurrealStore,
 }
 
-async fn env() -> Option<Env> {
+async fn env(cap: usize) -> Option<Env> {
     let server = ScratchServer::start_or_skip(Storage::Memory).await?;
     let admin = Connection::open(&options(&server.address(), server.muster_admin().unwrap()))
         .await
@@ -100,7 +107,7 @@ async fn env() -> Option<Env> {
     // Counted, not held.
     queries.release(1 << 30);
     let mut capped = options(&proxy.address(), server.musterd().unwrap());
-    capped.max_reply = CAP;
+    capped.max_reply = cap;
     let store = SurrealStore::open(capped).await.unwrap();
     let reference = SurrealStore::open(options(&server.address(), server.musterd().unwrap()))
         .await
@@ -253,14 +260,74 @@ async fn reference(env: &Env, first: Versionstamp, paging: &FeedPaging) -> Vec<V
     }
 }
 
-/// For each position of the burst, a public reader (a stream's) and a background one (the
-/// notifier's and the search keeper's) each poll [`POLLS`] times after the writes, with one
-/// renewal written before each poll after the first. The first poll may pass the limit once; no
-/// later poll passes it again, so none is a poll that delivers nothing, and each reader
-/// delivers every commit once, in order.
+/// A public reader (a stream's) and a background one (the notifier's and the search keeper's)
+/// from `first`, each polling [`POLLS`] times, with one renewal written before each poll after
+/// the first if `probe`; then each polls until a poll passes no limit, and must have delivered
+/// every commit once, in order. What each poll cost, for each.
+///
+/// Without `probe` no commit comes after the writes, so every reread reads the same window,
+/// 5 s of stamps before the last of them, however long the polls take.
+async fn follow(
+    env: &Env,
+    first: Versionstamp,
+    what: &str,
+    probe: bool,
+) -> Vec<(&'static str, Vec<Cost>)> {
+    let mut each = Vec::new();
+    for (feed, paging) in [
+        ("public", FeedPaging::new as fn() -> FeedPaging),
+        ("background", FeedPaging::background),
+    ] {
+        let mut reader = Reader::new(first, paging());
+        let mut costs = vec![reader.poll(env).await];
+        for _ in 1..POLLS {
+            if probe {
+                times(&env.server, RENEWAL, 1).await;
+            }
+            costs.push(reader.poll(env).await);
+        }
+        // Until a poll with no reset, which reads to the head, so that every commit is
+        // delivered before the reference is compared.
+        for _ in 0..POLLS {
+            if reader.poll(env).await.resets() == 0 {
+                break;
+            }
+        }
+        let want = reference(env, first, &paging()).await;
+        assert_eq!(
+            reader.delivered, want,
+            "{feed}, {what}: every commit once, in order"
+        );
+        eprintln!("{}", line(feed, what, &costs));
+        each.push((feed, costs));
+    }
+    each
+}
+
+fn line(feed: &str, what: &str, costs: &[Cost]) -> String {
+    format!(
+        "{feed:>10}, {what}: resets {:?}, delivered {:?}, queries {:?}, KiB {:?}",
+        costs.iter().map(|c| c.resets()).collect::<Vec<_>>(),
+        costs.iter().map(|c| c.delivered).collect::<Vec<_>>(),
+        costs.iter().map(|c| c.queries).collect::<Vec<_>>(),
+        costs.iter().map(|c| c.bytes / 1024).collect::<Vec<_>>(),
+    )
+}
+
+/// Whether a poll after the first passed the limit, reconnected, or, with a commit written
+/// before it (`probe`), delivered nothing.
+fn repeats(costs: &[Cost], probe: bool) -> bool {
+    costs[1..]
+        .iter()
+        .any(|c| c.resets() > 0 || c.reconnects > 0 || (probe && c.delivered == 0))
+}
+
+/// For each position of the burst, both readers each poll [`POLLS`] times after the writes.
+/// The first poll may pass the limit once; no later poll passes it again, so none is a poll
+/// that delivers nothing, and each reader delivers every commit once, in order.
 #[tokio::test]
 async fn a_burst_in_the_overlap_resets_a_reader_once_not_at_each_poll() {
-    let Some(env) = env().await else {
+    let Some(env) = env(CAP).await else {
         return;
     };
     let mut repeated = Vec::new();
@@ -269,43 +336,11 @@ async fn a_burst_in_the_overlap_resets_a_reader_once_not_at_each_poll() {
         times(&env.server, RENEWAL, small).await;
         times(&env.server, LARGE, BURST).await;
         times(&env.server, RENEWAL, AFTER).await;
-        for (feed, paging) in [
-            ("public", FeedPaging::new as fn() -> FeedPaging),
-            ("background", FeedPaging::background),
-        ] {
-            let mut reader = Reader::new(first, paging());
-            let mut costs = vec![reader.poll(&env).await];
-            for _ in 1..POLLS {
-                times(&env.server, RENEWAL, 1).await;
-                costs.push(reader.poll(&env).await);
-            }
-            // Until a poll with no reset, which reads to the head, so that every commit is
-            // delivered before the reference is compared.
-            for _ in 0..POLLS {
-                if reader.poll(&env).await.resets() == 0 {
-                    break;
-                }
-            }
-            let want = reference(&env, first, &paging()).await;
-            assert_eq!(
-                reader.delivered, want,
-                "{feed}, {small} first: every commit once, in order"
-            );
-            let line = format!(
-                "{feed:>10}, {small} small first: resets {:?}, delivered {:?}, queries {:?}, \
-                 KiB {:?}",
-                costs.iter().map(|c| c.resets()).collect::<Vec<_>>(),
-                costs.iter().map(|c| c.delivered).collect::<Vec<_>>(),
-                costs.iter().map(|c| c.queries).collect::<Vec<_>>(),
-                costs.iter().map(|c| c.bytes / 1024).collect::<Vec<_>>(),
-            );
-            eprintln!("{line}");
-            assert!(costs[0].resets() <= 1, "{line}");
-            if costs[1..]
-                .iter()
-                .any(|c| c.resets() > 0 || c.reconnects > 0 || c.delivered == 0)
-            {
-                repeated.push(format!("{line}; {costs:?}"));
+        let what = format!("{small} small first");
+        for (feed, costs) in follow(&env, first, &what, true).await {
+            assert!(costs[0].resets() <= 1, "{}", line(feed, &what, &costs));
+            if repeats(&costs, true) {
+                repeated.push(format!("{}; {costs:?}", line(feed, &what, &costs)));
             }
         }
     }
@@ -315,3 +350,74 @@ async fn a_burst_in_the_overlap_resets_a_reader_once_not_at_each_poll() {
         repeated.join("\n")
     );
 }
+
+/// A text of `kib` KiB, in halves: `string::repeat` makes at most 1 MiB.
+fn text(kib: usize) -> String {
+    format!(
+        "string::repeat('m', {0}) + string::repeat('m', {0})",
+        kib * 512
+    )
+}
+
+/// An event of `kib` KiB.
+fn event_of(kib: usize) -> String {
+    format!(
+        "CREATE event SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+         at = time::now(), after = {{ text: {} }} RETURN NONE;",
+        text(kib)
+    )
+}
+
+/// A commit of `task`'s alone of `kib` KiB: the renewed task with a body that large, then a
+/// commit that empties it again.
+fn task_of(kib: usize) -> String {
+    format!(
+        "UPDATE task:['small', 1] SET body = {} RETURN NONE; \
+         UPDATE task:['small', 1] SET body = '' RETURN NONE;",
+        text(kib)
+    )
+}
+
+/// Under a limit of 8 MiB, where a renewal's change set is under a thousandth of the budget as
+/// in production: 500 renewals, then commits over the budget or near it (the audit of #814's
+/// cases), then 150 renewals, and no commit after them. No reread passes the limit, and none
+/// costs more than reading the window the first time: the background reader's, whose one table
+/// holds every commit, reads the renewals many to a page, at most [`REREAD_QUERIES`] queries a
+/// poll. (The public reader's pages of `task` are as small as its pages of `event`, which here
+/// keep reaching the event over the budget, so it reads the renewals before it one a page, on
+/// its first pass as on each reread: both tables' pages are one size.) Sizing a reread only by
+/// the commits over a thousandth of the budget cost 509 to 516 queries a reread poll here.
+#[tokio::test]
+async fn at_production_scale_a_reread_reads_small_commits_many_to_a_page() {
+    let Some(env) = env(LARGER_CAP).await else {
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (what, large, n) in [
+        ("one 1.5 MiB event", event_of(1536), 1),
+        ("one 1.5 MiB task", task_of(1536), 1),
+        ("40 events of 480 KiB", event_of(480), 40),
+    ] {
+        let first = Versionstamp::at(Timestamp::now()).unwrap();
+        times(&env.server, RENEWAL, 500).await;
+        times(&env.server, &large, n).await;
+        times(&env.server, RENEWAL, AFTER).await;
+        let what = format!("500 small, {what}");
+        for (feed, costs) in follow(&env, first, &what, false).await {
+            let most = costs[2..].iter().map(|c| c.queries).max().unwrap_or(0);
+            let bound = if feed == "background" {
+                REREAD_QUERIES
+            } else {
+                costs[0].queries + costs[0].queries / 10
+            };
+            if repeats(&costs, false) || most > bound {
+                wrong.push(line(feed, &what, &costs));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The most `SHOW CHANGES` queries a background reader's reread poll of the second test may send:
+/// about 650 commits, most of them read many to a page.
+const REREAD_QUERIES: u64 = 100;
