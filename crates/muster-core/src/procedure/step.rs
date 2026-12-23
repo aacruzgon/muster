@@ -582,7 +582,12 @@ impl Evaluation<'_> {
                 if facts.run.authors.contains(self.actor.agent) {
                     return Err(GateError::Author);
                 }
-                let (task, serves, readiness) = facts.spawned.ok_or(GateError::VoidRound)?;
+                // A step the run isn't at has no round to call void: the wrong step comes first.
+                let void = || match step_position(&self.path, facts.run, &step.name) {
+                    Ok(_) => GateError::VoidRound,
+                    Err(wrong) => wrong,
+                };
+                let (task, serves, readiness) = facts.spawned.ok_or_else(void)?;
                 if serves.task != facts.task.id
                     || serves.step != step.name
                     || !repeat.map_or_else(
@@ -590,7 +595,7 @@ impl Evaluation<'_> {
                         |evidence| serves.round == evidence.round,
                     )
                 {
-                    return Err(GateError::VoidRound);
+                    return Err(void());
                 }
                 Some((task, readiness))
             }
