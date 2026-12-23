@@ -15,13 +15,13 @@
 //! rule. So each race can see what it is there to exclude.
 //!
 //! **What a control shows** depends on whether it keeps the rule when its two writes run one
-//! after the other, in each order ([`Serial`]); each row says. Where it does, it breaks the
-//! rule only by being raced, so the shared write is what excludes the race. Where it keeps it
-//! in one order or in neither, the hand-written side leaves out a record the rule is about (the
-//! audit a detach closes, the run's authors, the claim), so it shows only that two writes with
-//! nothing in common both commit, and the evidence that the bump excludes the race is the
-//! store itself with the bump taken out. The store's own two writes keep the rule in every
-//! order, one after the other too.
+//! after the other, in each order ([`Serial`]); each row says. Where it does in both, it breaks
+//! the rule only by being raced. Where it does in one order or in neither, the hand-written side
+//! leaves out a write the rule needs (the audit a detach closes, the claim's bump of the served
+//! task), so it shows that two writes with nothing in common both commit; the evidence that
+//! the store's own write excludes the race is the store with that write taken out, which
+//! docs/procedures.md, "Concurrency", gives for each row. The store's own two writes keep the
+//! rule in every order, one after the other too.
 //!
 //! The reaper's expiry has no `respond` to hold it, so there the other write is held while the
 //! expiry runs to its commit.
