@@ -4,21 +4,34 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
-    ExportLine, Growing, ImportFormat, ImportReport, LinkView, MAX_IMPORT_BYTES, TaskView,
+    DecisionView, ExportLine, Growing, ImportFormat, ImportReport, LinkView, MAX_IMPORT_BYTES,
+    ProcedureBody, ProcedureView, RunView, ServesView, TaskView,
 };
-use muster_core::{Blocked, ClaimEpoch, Link, Note, Project, Status, Task, TaskRecord};
-use muster_store::{ImportFile, Imported, Store};
+use muster_core::{
+    Blocked, ClaimEpoch, Decision, Link, Note, Project, Run, Serves, Status, StepEvidence, Task,
+    TaskRecord,
+};
+use muster_store::{ImportFile, Imported, ProcedureVersion, Store};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::support::{Query, Seen, Write, bad_input, extract_write, reply, stored};
+use super::support::{MAX_BODY, Query, Seen, Write, bad_input, extract_write, reply, stored};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
 const MAX_TASKS: usize = 10_000;
-/// One task or note writes one history entry, a link two. Background readers use the
+/// One task or note writes one history entry, a link two, and a task's run and its decisions
+/// one each. Background readers use the
 /// compact feed, so a large import's quiet history is read only by an explicit stream.
 const MAX_EVENTS: usize = 60_000;
+/// The most bytes of a `procedure` line: a definition as large as `define` takes ([`MAX_BODY`]),
+/// and room for what its export adds. That is the fields around it (its project, name, version,
+/// author and time, under 400 bytes) and the defaults its author may have left out (under 60 a
+/// step, of at most 16). `verify` and every read of a definition can answer a line of this size
+/// whole.
+pub(super) const MAX_PROCEDURE_LINE: usize = MAX_BODY + (4 << 10);
 
 pub(super) async fn import<S: Store + 'static>(
     State(state): State<AppState<S>>,
@@ -39,6 +52,7 @@ pub(super) async fn import<S: Store + 'static>(
         tasks,
         links: result.links,
         notes,
+        procedures: result.procedures,
         skipped_links: result.skipped_links.iter().map(LinkView::from).collect(),
     });
     let written = state.store().import(&ctx, &file, &respond).await?;
@@ -56,12 +70,8 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
     let mut events = 0;
     for (i, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         let line = i + 1;
-        let record: ExportLine = serde_json::from_slice(raw).map_err(|e| {
-            // Serde counts lines within the one line it was given.
-            let why = e.to_string();
-            let why = why.rsplit_once(" at line ").map_or(&*why, |(why, _)| why);
-            bad_input(format!("line {line}: {why} (column {})", e.column()))
-        })?;
+        let refused = |why| bad_input(format!("line {line}: {why}"));
+        let record: ExportLine = parse(raw).map_err(refused)?;
         hash.update(
             serde_json::to_vec(&record)
                 .map_err(|_| ApiError::internal("couldn't encode import line"))?,
@@ -69,26 +79,42 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
         hash.update(b"\n");
         events += match record {
             ExportLine::Project(_) | ExportLine::Procedure(_) | ExportLine::Unknown(_) => 0,
-            ExportLine::Task(_) | ExportLine::Note(_) => 1,
+            ExportLine::Task(ref task) => {
+                1 + usize::from(task.procedure.is_some()) + usize::from(!task.decisions.is_empty())
+            }
+            ExportLine::Note(_) => 1,
             ExportLine::Link(_) => 2,
         };
         if events > MAX_EVENTS {
             return Err(bad_input(format!(
                 "line {line}: an import writes at most {MAX_EVENTS} history entries, one for \
-                 each task and note and two for each link"
+                 each task and note, one more for a task's run and for its decisions, and two \
+                 for each link"
             )));
         }
-        push(&mut file, line, record).map_err(|why| bad_input(format!("line {line}: {why}")))?;
+        if matches!(record, ExportLine::Procedure(_)) && raw.len() > MAX_PROCEDURE_LINE {
+            return Err(refused(format!(
+                "a procedure takes at most {MAX_PROCEDURE_LINE} bytes"
+            )));
+        }
+        push(&mut file, line, raw, record).map_err(refused)?;
     }
     Ok((file, Value::String(hex::encode(hash.finalize()))))
 }
 
-fn push(file: &mut ImportFile, line: usize, record: ExportLine) -> Result<(), String> {
+fn parse<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(raw).map_err(|e| {
+        // Serde counts lines within the one line it was given.
+        let why = e.to_string();
+        let why = why.rsplit_once(" at line ").map_or(&*why, |(why, _)| why);
+        format!("{why} (column {})", e.column())
+    })
+}
+
+fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> Result<(), String> {
     match record {
         ExportLine::Unknown(fields) => return Err(format!("unknown record {}", fields["record"])),
-        ExportLine::Procedure(_) => {
-            return Err("procedure import awaits the procedures backup implementation".into());
-        }
+        ExportLine::Procedure(p) => file.procedures.push((line, procedure(*p, raw)?)),
         ExportLine::Project(p) => file.projects.push((
             line,
             Project {
@@ -100,12 +126,6 @@ fn push(file: &mut ImportFile, line: usize, record: ExportLine) -> Result<(), St
             },
         )),
         ExportLine::Task(t) => {
-            if t.procedure.is_some() || t.serves.is_some() || !t.decisions.is_empty() {
-                return Err(
-                    "procedure and decision import awaits the procedures backup implementation"
-                        .into(),
-                );
-            }
             if file.tasks.len() >= MAX_TASKS {
                 return Err(format!("an import takes at most {MAX_TASKS} tasks"));
             }
@@ -136,6 +156,89 @@ fn known<T>(value: Growing<T>) -> Result<T, String> {
     }
 }
 
+/// A `procedure` line's definition, read as `define` reads one: a view passes over a field it
+/// doesn't know, and `ProcedureBody` refuses it.
+#[derive(Deserialize)]
+struct Defined {
+    definition: ProcedureBody,
+}
+
+/// A definition, whose record is named as its contents are. A field or a value this build
+/// doesn't know (a step's kind, who may report it) may be a gate it can't enforce, so it is
+/// refused and never dropped.
+fn procedure(p: ProcedureView, raw: &[u8]) -> Result<ProcedureVersion, String> {
+    if p.name != p.definition.name {
+        return Err(format!(
+            "procedure {} holds the definition of {}",
+            p.name, p.definition.name
+        ));
+    }
+    if p.version == 0 {
+        return Err(format!("procedure {}: versions count from 1", p.name));
+    }
+    Ok(ProcedureVersion {
+        project: p.project,
+        version: p.version,
+        definition: parse::<Defined>(raw)?.definition.into(),
+        defined_by: p.defined_by,
+        defined_at: p.defined_at,
+    })
+}
+
+fn run(r: RunView) -> Result<Run, String> {
+    Ok(Run {
+        name: r.name,
+        version: r.version,
+        step: r.step,
+        since: r.since,
+        round: r.round,
+        rounds: r.rounds,
+        head: r.head,
+        heads: r.heads,
+        start: r.start,
+        evidence: r
+            .evidence
+            .into_iter()
+            .map(|(step, e)| {
+                let given = StepEvidence {
+                    fields: e.fields,
+                    by: e.by,
+                    at: e.at,
+                    round: e.round,
+                };
+                (step, given)
+            })
+            .collect(),
+        report: r.report,
+        authors: r.authors,
+        awaits: r.awaits,
+        breaches: r.breaches,
+        ended: r.ended.map(known).transpose()?,
+    })
+}
+
+fn serves(s: ServesView) -> Serves {
+    Serves {
+        task: s.task,
+        step: s.step,
+        round: s.round,
+    }
+}
+
+fn decision(d: DecisionView) -> Decision {
+    Decision {
+        n: d.n,
+        question: d.question,
+        options: d.options,
+        to: d.to,
+        by: d.by,
+        at: d.at,
+        answer: d.answer,
+        answered_by: d.answered_by,
+        answered_at: d.answered_at,
+    }
+}
+
 /// Check the tokenless claim fields before discarding them. `TaskRecord` then checks
 /// the stored status, blocked reason, outcome and report together.
 fn task(t: TaskView) -> Result<Task, String> {
@@ -162,9 +265,9 @@ fn task(t: TaskView) -> Result<Task, String> {
         None => None,
     };
     Task::try_from(TaskRecord {
-        procedure: None,
-        serves: None,
-        decisions: Vec::new(),
+        procedure: t.procedure.map(|r| run(r).map(Box::new)).transpose()?,
+        serves: t.serves.map(serves),
+        decisions: t.decisions.into_iter().map(decision).collect(),
         id: t.id,
         title: t.title,
         body: t.body,

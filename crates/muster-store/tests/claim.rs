@@ -525,6 +525,7 @@ fn a_claim_takes_an_open_task_with_a_new_token_and_the_next_epoch() {
         assert_eq!(g.task, id);
         assert_eq!(g.epoch, epoch(1));
         assert_eq!(g.lease_until, t0() + secs(900));
+        assert_eq!(g.lease, lease(900));
         assert_eq!(g.mode, ClaimMode::Fresh);
         assert_eq!(g.repeat, Repeat::New);
         let hex = g.token.expose();
@@ -543,9 +544,11 @@ fn a_claim_takes_an_open_task_with_a_new_token_and_the_next_epoch() {
         assert_eq!(held.epoch, epoch(1));
         assert_eq!(held.claimed_at, t0());
         assert_eq!(held.lease_until, t0() + secs(900));
+        assert_eq!(held.lease, Some(lease(900)), "the length asked for is kept");
         assert_eq!(task.claim_epoch(), epoch(1));
         assert_eq!(task.last_claim(), None);
         assert_eq!(task.rev.get(), 2);
+        assert_eq!(stored(&server, &id).await["claim"]["lease"], "15m");
 
         // One `claimed` event, after the `created` one, by the claimer, without the token.
         let history = events(&server, &id).await;
@@ -854,11 +857,13 @@ fn a_holders_repeat_claim_renews_its_lease_and_returns_its_token() {
         assert_eq!(again.token, first.token);
         assert_eq!(again.epoch, first.epoch);
         assert_eq!(again.lease_until, now + secs(600));
+        assert_eq!(again.lease, lease(600));
         assert_eq!(again.mode, ClaimMode::Fresh);
         assert_eq!(again.repeat, Repeat::AlreadyYours);
         assert_eq!(event_count(&server).await, n);
         let task = store.task(&id).await.unwrap();
         assert_eq!(task.claim().unwrap().lease_until, now + secs(600));
+        assert_eq!(task.claim().unwrap().lease, Some(lease(600)));
         assert_eq!(task.claim().unwrap().claimed_at, t0());
         assert_eq!(task.claim_epoch(), epoch(1));
         assert_eq!(task.rev.get(), 3, "the lease's write bumps rev");
@@ -869,6 +874,7 @@ fn a_holders_repeat_claim_renews_its_lease_and_returns_its_token() {
         assert_eq!(again.token, first.token);
         assert_eq!(again.repeat, Repeat::AlreadyYours);
         assert_eq!(again.lease_until, late + secs(60));
+        assert_eq!(again.lease, lease(60));
 
         // Run out while the task stopped being claimable: refused, not renewed.
         let blocker = create(&store, "blocker").await;
@@ -1060,9 +1066,15 @@ fn a_renewal_extends_a_live_lease_and_writes_no_event() {
         let r = renew(&store, A, now, &id, &g.token, 300).await.unwrap();
         assert_eq!(r.mode, RenewMode::Extended);
         assert_eq!(r.lease_until, now + secs(300));
+        assert_eq!(r.lease, lease(300));
         let task = store.task(&id).await.unwrap();
         let held = task.claim().unwrap();
         assert_eq!(held.lease_until, now + secs(300));
+        assert_eq!(
+            held.lease,
+            Some(lease(300)),
+            "a renewal records its own length"
+        );
         assert_eq!(held.claimed_at, t0());
         assert_eq!(held.token, g.token);
         assert_eq!(task.claim_epoch(), epoch(1));
@@ -1074,6 +1086,7 @@ fn a_renewal_extends_a_live_lease_and_writes_no_event() {
         let r = renew(&store, A, late, &id, &g.token, 60).await.unwrap();
         assert_eq!(r.mode, RenewMode::Extended);
         assert_eq!(r.lease_until, late + secs(60));
+        assert_eq!(r.lease, lease(60));
     });
 }
 
@@ -1092,11 +1105,63 @@ fn a_shorter_renewal_keeps_a_longer_lease() {
         let r = renew(&store, A, now, &id, &g.token, 900).await.unwrap();
         assert_eq!(r.mode, RenewMode::Extended);
         assert_eq!(r.lease_until, long.lease_until);
+        assert_eq!(long.lease, lease(7_200));
+        assert_eq!(
+            r.lease,
+            lease(7_200),
+            "the end stayed, so the longer length did"
+        );
         let task = store.task(&id).await.unwrap();
         assert_eq!(task.claim().unwrap().lease_until, long.lease_until);
+        assert_eq!(task.claim().unwrap().lease, Some(lease(7_200)));
         // A renewal that reaches further still moves the end.
         let r = renew(&store, A, now, &id, &g.token, 86_400).await.unwrap();
         assert_eq!(r.lease_until, now + secs(86_400));
+        assert_eq!(r.lease, lease(86_400));
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().lease, Some(lease(86_400)));
+    });
+}
+
+#[test]
+fn a_claim_made_before_lengths_were_recorded_has_none_until_it_is_renewed() {
+    // Migration 0016: a claim written before it has no `lease`. It reads as none, never as a
+    // guess; a renewal that moves the end records its own length, and one that doesn't records
+    // the time left, so the length is never shorter than what remains.
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 900).await;
+        let _ = one(
+            &server,
+            &format!("UPDATE ONLY {} SET claim.lease = NONE;", record(&id)),
+        )
+        .await;
+        assert!(stored(&server, &id).await["claim"].get("lease").is_none());
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().lease, None);
+        assert_eq!(task.claim().unwrap().lease_until, g.lease_until);
+
+        // Kept end: the 890 s left, more than the 300 s asked.
+        let now = t0() + secs(10);
+        let r = renew(&store, A, now, &id, &g.token, 300).await.unwrap();
+        assert_eq!(r.lease_until, g.lease_until);
+        assert_eq!(r.lease, lease(890));
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().lease, Some(lease(890)));
+
+        // Moved end: the length asked for.
+        let _ = one(
+            &server,
+            &format!("UPDATE ONLY {} SET claim.lease = NONE;", record(&id)),
+        )
+        .await;
+        let r = renew(&store, A, now, &id, &g.token, 3_600).await.unwrap();
+        assert_eq!(r.lease, lease(3_600));
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().lease, Some(lease(3_600)));
     });
 }
 
@@ -1144,8 +1209,14 @@ fn a_renewal_after_the_reaper_revives_the_claim_with_its_token_and_epoch() {
         let r = renew(&store, A, now, &id, &g.token, 120).await.unwrap();
         assert_eq!(r.mode, RenewMode::Revived);
         assert_eq!(r.lease_until, now + secs(120));
+        assert_eq!(r.lease, lease(120));
         let task = store.task(&id).await.unwrap();
         let held = task.claim().unwrap();
+        assert_eq!(
+            held.lease,
+            Some(lease(120)),
+            "a revival records its own length"
+        );
         assert_eq!(task.status(), Status::InProgress);
         assert_eq!(held.token, g.token);
         assert_eq!(held.epoch, epoch(1));

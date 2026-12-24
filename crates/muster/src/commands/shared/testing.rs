@@ -77,6 +77,8 @@ pub struct Outcome {
     pub result: Result<(), CliError>,
     /// What it printed on stdout.
     pub stdout: String,
+    /// What it warned of on stderr. The problem a command fails with is [`Outcome::problem`].
+    pub stderr: String,
 }
 
 impl Outcome {
@@ -319,7 +321,7 @@ impl Rig {
         let work = self.work();
         let cache = self.cache();
         let mut input = stdin.as_bytes();
-        let mut output = Vec::new();
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
         let environment = crate::commands::host::environment(&cli.command, &environment);
         let result = Context::load(&cli.globals, &environment)
             .map(|ctx| self.with_patience(ctx))
@@ -327,6 +329,7 @@ impl Rig {
                 let mut host = Host {
                     stdin: &mut input,
                     stdout: &mut output,
+                    stderr: &mut errors,
                     dir: &work,
                     cache: Some(&cache),
                 };
@@ -335,6 +338,7 @@ impl Rig {
         Outcome {
             result,
             stdout: String::from_utf8(output).unwrap(),
+            stderr: String::from_utf8(errors).unwrap(),
         }
     }
 
@@ -369,6 +373,7 @@ impl Rig {
             &mut Host {
                 stdin: &mut input,
                 stdout: &mut output,
+                stderr: &mut std::io::sink(),
                 dir: &work,
                 cache: Some(&cache),
             },
@@ -491,7 +496,7 @@ fn dispatch(ctx: &Context, command: &Command, host: &mut Host<'_>) -> Result<(),
         Command::Project(a) => project::execute(ctx, a, host),
         Command::Status => status::execute(ctx, host),
         Command::Import(a) => import::execute(ctx, a, host),
-        Command::Export => export::execute(ctx, host),
+        Command::Export(a) => export::execute(ctx, a, host),
         Command::Watch(a) => watch::execute(ctx, a, host),
         Command::Inbox(a) => inbox::execute(ctx, a, host),
         Command::Push(a) => push::execute(ctx, a, host),

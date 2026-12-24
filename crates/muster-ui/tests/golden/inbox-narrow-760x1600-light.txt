@@ -21,7 +21,7 @@
    gfs-208: the lease expired
 
  FUNNEL since your last look ────────────────────────
- 93 events → 21 notices → 3 queued → 1 interrupts
+ 93 events → 21 notices → 3 queued → 1 interrupt
 
  RULES kind → tier (computed, not applied) ──────────
  ◆ blocked on person                            QUEUE

@@ -3,20 +3,37 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use muster_core::{EventVerb, Link, LinkKind, Note, Outcome, Project, ProjectKey, Task, TaskId};
+use muster_core::{
+    Closure, DecisionError, EventVerb, Link, LinkKind, Note, Outcome, ProcedureDef, ProcedureError,
+    Project, ProjectKey, Run, RunError, Serves, Status, Task, TaskId, TaskState, check_decisions,
+};
 use serde_json::json;
 use surrealdb::types::{Object, SurrealValue, Value};
 
-use crate::commit::{task_record, wire};
+use crate::commit::{decisions_value, task_record, wire};
 use crate::meta::{project_record, projects_in};
 use crate::surreal::{Fail, Param, Stmt, Tx, to_datetime};
-use crate::{StoreError, StoreResult, WriteContext, write};
+use crate::{ProcedureVersion, StoreError, StoreResult, WriteContext, procedure, write};
+
+/// Which version of which procedure: its project, its name and the version.
+pub type ProcedureKey = (ProjectKey, String, u32);
+
+fn key_of(procedure: &ProcedureVersion) -> ProcedureKey {
+    let name = procedure.definition.name.clone();
+    (procedure.project.clone(), name, procedure.version)
+}
+
+fn pin(task: &TaskId, run: &Run) -> ProcedureKey {
+    (task.project.clone(), run.name.clone(), run.version)
+}
 
 /// The decoded lines of one export, each with its one-based file position.
 #[derive(Debug, Default)]
 pub struct ImportFile {
     /// Projects to create.
     pub projects: Vec<(usize, Project)>,
+    /// Definitions, each at the version it had.
+    pub procedures: Vec<(usize, ProcedureVersion)>,
     /// Tasks with live and former claims removed.
     pub tasks: Vec<(usize, Task)>,
     /// Notes in the order exported.
@@ -25,9 +42,22 @@ pub struct ImportFile {
     pub links: Vec<(usize, Link)>,
 }
 
+/// What the database holds of what a file names: all that [`ImportFile::plan`] reads of it.
+#[derive(Debug, Default)]
+pub struct Existing {
+    /// Every project.
+    pub projects: Vec<Project>,
+    /// Those of [`ImportFile::external`] that exist.
+    pub tasks: BTreeSet<TaskId>,
+    /// Those of [`ImportFile::definitions`] that exist.
+    pub procedures: BTreeMap<ProcedureKey, ProcedureDef>,
+}
+
 /// The part of the import report that depends on the database.
 #[derive(Debug, Default)]
 pub struct Imported {
+    /// Definitions created: those the database held, and repeated lines, aren't counted.
+    pub procedures: u32,
     /// Newly written links.
     pub links: u32,
     /// Links waiting for a task outside the imported projects.
@@ -68,6 +98,58 @@ pub enum ImportError {
     /// A commit cannot represent another event at this revision.
     #[error("too many events or revisions for {0}")]
     Exhausted(TaskId),
+    /// The database, or an earlier line, holds another definition of this version, and a version
+    /// never changes.
+    #[error("procedure {} version {} of project {} already exists with another definition", .0.1, .0.2, .0.0)]
+    ProcedureDiffers(ProcedureKey),
+    /// A definition that `define` would refuse.
+    #[error("procedure {name}: {why}")]
+    Procedure {
+        /// The procedure's name.
+        name: String,
+        /// Which rule it breaks.
+        #[source]
+        why: ProcedureError,
+    },
+    /// A run of a definition in neither the file nor the database.
+    #[error(
+        "{task} follows procedure {} version {}, whose definition is missing. An export by an \
+         older CLI, or of an older server, leaves the definitions out: export again with both up \
+         to date",
+        .pinned.1, .pinned.2
+    )]
+    MissingProcedure {
+        /// The task that follows it.
+        task: TaskId,
+        /// The definition.
+        pinned: ProcedureKey,
+    },
+    /// A run that its definition couldn't have left.
+    #[error("the run of {task}: {why}")]
+    Run {
+        /// The task that follows it.
+        task: TaskId,
+        /// What doesn't add up.
+        #[source]
+        why: RunError,
+    },
+    /// A run that awaits a task which wasn't created for its current round.
+    #[error("the run of {task} awaits {awaited}, which doesn't serve it")]
+    Awaits {
+        /// The task that follows the run.
+        task: TaskId,
+        /// The task it awaits.
+        awaited: TaskId,
+    },
+    /// Decisions no task could hold.
+    #[error("the decisions of {task}: {why}")]
+    Decisions {
+        /// The task that holds them.
+        task: TaskId,
+        /// What is wrong with them.
+        #[source]
+        why: DecisionError,
+    },
     /// The normal graph rules also apply to an import.
     #[error(transparent)]
     Graph(Box<StoreError>),
@@ -83,6 +165,10 @@ impl ImportError {
 /// What to write after resolving references against both the file and the transaction.
 #[derive(Debug, Default)]
 pub struct ImportPlan<'a> {
+    /// The definitions to create, those the database holds already left out.
+    pub procedures: Vec<&'a ProcedureVersion>,
+    /// The spawned tasks whose round is void, closed ([`ImportPlan::task`]).
+    superseded: BTreeMap<TaskId, Task>,
     /// Links between two of the file's tasks, without repeats, their graph rules checked.
     pub links: Vec<(usize, &'a Link)>,
     /// Links to tasks already in the database, each to be added by `link`'s rules.
@@ -93,15 +179,62 @@ pub struct ImportPlan<'a> {
     pub result: Imported,
 }
 
+impl ImportPlan<'_> {
+    /// The task as it is written: `task` itself, or its closed form if the round it serves is
+    /// void, since nobody holds it any more and nobody could claim it.
+    pub fn task<'t>(&'t self, task: &'t Task) -> &'t Task {
+        self.superseded.get(&task.id).unwrap_or(task)
+    }
+}
+
+/// The events an import writes about `task` itself, in order, each with its `after`: where its
+/// status, its run and its decisions stand. An export carries no events, and `verify` compares
+/// a task with its newest event of each of these three sets.
+pub fn standing_events(task: &Task) -> Vec<(EventVerb, serde_json::Value)> {
+    let created = json!({"status": task.status(), "claim_epoch": task.claim_epoch()});
+    let mut events = vec![(EventVerb::Created, created)];
+    if let Some(run) = &task.procedure {
+        let stands = json!({"step": run.step, "round": run.round, "ended": run.ended});
+        events.push((EventVerb::ProcedureStarted, stands));
+    }
+    if !task.decisions.is_empty() {
+        let held = json!({"decisions": crate::run::held(&task.decisions)});
+        events.push((EventVerb::DecisionRaised, held));
+    }
+    events
+}
+
 impl ImportFile {
     /// Tasks to look up outside the file. A missing task *inside* a file project is
     /// always a broken reference.
     pub fn external(&self) -> BTreeSet<&TaskId> {
         let keys: BTreeSet<_> = self.projects.iter().map(|(_, p)| &p.key).collect();
+        let runs = self.tasks.iter().flat_map(|(_, task)| {
+            let serves = task.serves.as_ref().map(|serves| &serves.task);
+            let awaits = task
+                .procedure
+                .as_deref()
+                .and_then(|run| run.awaits.as_ref());
+            serves.into_iter().chain(awaits)
+        });
         self.links
             .iter()
             .flat_map(|(_, l)| [l.from(), l.to()])
+            .chain(runs)
             .filter(|id| !keys.contains(&id.project))
+            .collect()
+    }
+
+    /// The definitions to look up: those the file has, and those its runs follow.
+    pub fn definitions(&self) -> BTreeSet<ProcedureKey> {
+        let runs = self
+            .tasks
+            .iter()
+            .filter_map(|(_, task)| Some(pin(&task.id, task.procedure.as_deref()?)));
+        self.procedures
+            .iter()
+            .map(|(_, p)| key_of(p))
+            .chain(runs)
             .collect()
     }
 
@@ -109,20 +242,17 @@ impl ImportFile {
     ///
     /// # Errors
     /// A project, mapping, number or reference that would make the import inconsistent.
-    pub fn plan<'a>(
-        &'a self,
-        existing: &[Project],
-        outside: &BTreeSet<TaskId>,
-    ) -> StoreResult<ImportPlan<'a>> {
+    pub fn plan<'a>(&'a self, existing: &Existing) -> StoreResult<ImportPlan<'a>> {
+        let outside = &existing.tasks;
         let mut projects = BTreeMap::new();
         let mut mappings = HashMap::new();
-        for p in existing {
+        for p in &existing.projects {
             for repo in &p.repos {
                 mappings.insert(repo, &p.key);
             }
         }
         for (line, p) in &self.projects {
-            if existing.iter().any(|old| old.key == p.key)
+            if existing.projects.iter().any(|old| old.key == p.key)
                 || projects.insert(&p.key, p.next_number).is_some()
             {
                 return Err(ImportError::Project(p.key.clone()).at(*line));
@@ -133,7 +263,7 @@ impl ImportFile {
                 }
             }
         }
-        let mut tasks = BTreeSet::new();
+        let mut tasks = BTreeMap::new();
         let duplicates: BTreeSet<_> = self
             .links
             .iter()
@@ -148,7 +278,7 @@ impl ImportFile {
             if id.number >= *next {
                 return Err(ImportError::Number(id.clone()).at(*line));
             }
-            if !tasks.insert(id) {
+            if tasks.insert(id, task).is_some() {
                 return Err(ImportError::Repeated(id.clone()).at(*line));
             }
             if task.claim().is_some() || task.last_claim().is_some() {
@@ -164,11 +294,20 @@ impl ImportFile {
             }
         }
         for (line, note) in &self.notes {
-            if !tasks.contains(&note.task) {
+            if !tasks.contains_key(&note.task) {
                 return Err(ImportError::Missing(note.task.clone()).at(*line));
             }
         }
-        let mut plan = ImportPlan::default();
+        let procedures = self.check_runs(existing, &projects, &tasks)?;
+        let mut plan = ImportPlan {
+            result: Imported {
+                procedures: u32::try_from(procedures.len()).unwrap_or(u32::MAX),
+                ..Imported::default()
+            },
+            procedures,
+            superseded: superseded(&tasks)?,
+            ..ImportPlan::default()
+        };
         let mut seen = HashSet::new();
         for (line, link) in &self.links {
             if !seen.insert(link) {
@@ -179,20 +318,23 @@ impl ImportFile {
                 return Err(ImportError::Unrelated.at(*line));
             }
             for id in ends {
-                if projects.contains_key(&id.project) && !tasks.contains(id) {
+                if projects.contains_key(&id.project) && !tasks.contains_key(id) {
                     return Err(ImportError::Missing(id.clone()).at(*line));
                 }
             }
             if ends
                 .iter()
-                .any(|id| !tasks.contains(id) && !outside.contains(*id))
+                .any(|id| !tasks.contains_key(id) && !outside.contains(*id))
             {
                 plan.result.skipped_links.push(link.clone());
                 continue;
             }
             if ends.iter().any(|id| outside.contains(*id)) {
-                plan.bump
-                    .extend(ends.into_iter().filter(|id| tasks.contains(id)).cloned());
+                plan.bump.extend(
+                    ends.into_iter()
+                        .filter(|id| tasks.contains_key(id))
+                        .cloned(),
+                );
                 plan.crossing.push((*line, link));
             } else {
                 plan.links.push((*line, link));
@@ -201,6 +343,136 @@ impl ImportFile {
         check_graph(&plan.links)?;
         Ok(plan)
     }
+
+    /// Checks the definitions, and each task's run, the round it serves and its decisions,
+    /// against the file and the database. Returns the definitions to create.
+    fn check_runs<'a>(
+        &'a self,
+        existing: &Existing,
+        projects: &BTreeMap<&ProjectKey, muster_core::TaskNumber>,
+        tasks: &BTreeMap<&TaskId, &Task>,
+    ) -> StoreResult<Vec<&'a ProcedureVersion>> {
+        let mut create = Vec::new();
+        let mut definitions: BTreeMap<ProcedureKey, &ProcedureDef> = existing
+            .procedures
+            .iter()
+            .map(|(key, held)| (key.clone(), held))
+            .collect();
+        for (line, procedure) in &self.procedures {
+            let key = key_of(procedure);
+            if let Some(held) = definitions.get(&key) {
+                if **held != procedure.definition {
+                    return Err(ImportError::ProcedureDiffers(key).at(*line));
+                }
+                continue;
+            }
+            // A definition is its project's, and an import creates projects only.
+            if !projects.contains_key(&procedure.project) {
+                return Err(ImportError::MissingProject(procedure.project.clone()).at(*line));
+            }
+            if let Err(why) = procedure.definition.validate() {
+                let name = procedure.definition.name.clone();
+                return Err(ImportError::Procedure { name, why }.at(*line));
+            }
+            definitions.insert(key, &procedure.definition);
+            create.push(procedure);
+        }
+        for (line, task) in &self.tasks {
+            check_run(task, &definitions, tasks, &existing.tasks).map_err(|e| e.at(*line))?;
+            check_decisions(&task.decisions).map_err(|why| {
+                let task = task.id.clone();
+                ImportError::Decisions { task, why }.at(*line)
+            })?;
+        }
+        Ok(create)
+    }
+}
+
+/// Whether `task`'s run and the round it serves name what exists, and could be as they are.
+fn check_run(
+    task: &Task,
+    definitions: &BTreeMap<ProcedureKey, &ProcedureDef>,
+    tasks: &BTreeMap<&TaskId, &Task>,
+    outside: &BTreeSet<TaskId>,
+) -> Result<(), ImportError> {
+    let exists = |id: &TaskId| tasks.contains_key(id) || outside.contains(id);
+    if let Some(serves) = &task.serves
+        && !exists(&serves.task)
+    {
+        return Err(ImportError::Missing(serves.task.clone()));
+    }
+    let Some(run) = task.procedure.as_deref() else {
+        return Ok(());
+    };
+    let refused = |why| ImportError::Run {
+        task: task.id.clone(),
+        why,
+    };
+    let pinned = pin(&task.id, run);
+    let Some(definition) = definitions.get(&pinned) else {
+        let task = task.id.clone();
+        return Err(ImportError::MissingProcedure { task, pinned });
+    };
+    definition.check_run(run).map_err(refused)?;
+    if run.ended.is_none() && task.status() == Status::Closed {
+        return Err(refused(RunError::Closed));
+    }
+    if let Some(awaited) = &run.awaits {
+        if !exists(awaited) {
+            return Err(ImportError::Missing(awaited.clone()));
+        }
+        // One outside the file was there before this task, so it can't serve its run.
+        let serves = Serves {
+            task: task.id.clone(),
+            step: run.step.clone(),
+            round: run.round,
+        };
+        let held = tasks.get(awaited).and_then(|task| task.serves.as_ref());
+        if held != Some(&serves) {
+            return Err(ImportError::Awaits {
+                task: task.id.clone(),
+                awaited: awaited.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The tasks spawned for a round that is void and not closed, as an import closes them: as a
+/// release of each would, since the file's claims don't come across. One may follow a run of
+/// its own, which that abandons, and the task this run awaited is then void too.
+fn superseded(tasks: &BTreeMap<&TaskId, &Task>) -> StoreResult<BTreeMap<TaskId, Task>> {
+    let live = |task: &Task, serves: &Serves| {
+        tasks
+            .get(&serves.task)
+            .and_then(|parent| parent.procedure.as_deref())
+            .is_some_and(|run| serves.is_live(&task.id, run))
+    };
+    let mut void: Vec<TaskId> = tasks
+        .values()
+        .filter(|task| task.serves.as_ref().is_some_and(|s| !live(task, s)))
+        .map(|task| task.id.clone())
+        .collect();
+    let mut closed = BTreeMap::new();
+    while let Some(id) = void.pop() {
+        let Some(task) = tasks.get(&id) else {
+            continue;
+        };
+        if task.status() == Status::Closed || closed.contains_key(&id) {
+            continue;
+        }
+        let mut parts = Task::clone(task).into_parts();
+        if let Some(abandoned) = task.procedure.as_deref().and_then(Run::abandon) {
+            void.extend(abandoned.void);
+            parts.procedure = Some(Box::new(abandoned.run));
+        }
+        parts.state = TaskState::Closed(Closure {
+            outcome: Outcome::Superseded,
+            report: None,
+        });
+        closed.insert(id, Task::new(parts)?);
+    }
+    Ok(closed)
 }
 
 /// `link`'s rules for edges between tasks that nothing else links to yet: one parent, and
@@ -295,15 +567,21 @@ pub(crate) async fn apply(
             Err(e) => return Err(e),
         }
     }
-    let mut plan = file.plan(&projects_in(tx).await?, &outside)?;
+    let existing = Existing {
+        projects: projects_in(tx).await?,
+        tasks: outside,
+        procedures: procedure::existing(tx, &file.definitions()).await?,
+    };
+    let mut plan = file.plan(&existing)?;
     // Two files with a crossing link can each see the other project missing.
     // Even an omitted edge must contend on the graph, so one retries and adds it.
     if !plan.links.is_empty() || !plan.result.skipped_links.is_empty() {
         write::bump_graph(tx).await?;
     }
     create_projects(tx, file).await?;
+    procedure::create_all(tx, &plan.procedures).await?;
     let mut history = History::default();
-    history.tasks(tx, ctx, file, &plan.bump).await?;
+    history.tasks(tx, ctx, file, &plan).await?;
     history.notes(tx, ctx, file).await?;
     history.links(tx, ctx, &plan.links).await?;
     plan.result.links = u32::try_from(plan.links.len()).unwrap_or(u32::MAX);
@@ -369,13 +647,14 @@ impl History {
         tx: &Tx,
         ctx: &WriteContext,
         file: &ImportFile,
-        bump: &BTreeSet<TaskId>,
+        plan: &ImportPlan<'_>,
     ) -> Result<(), Fail> {
         for batch in file.tasks.chunks(BATCH) {
             let mut rows = Vec::new();
             let mut events = Vec::new();
             for (line, task) in batch {
-                let rev = if bump.contains(&task.id) {
+                let task = plan.task(task);
+                let rev = if plan.bump.contains(&task.id) {
                     task.rev
                         .next()
                         .ok_or_else(|| ImportError::Exhausted(task.id.clone()).at(*line))?
@@ -384,18 +663,11 @@ impl History {
                 }
                 .get();
                 self.revs.insert(task.id.clone(), rev);
-                self.seqs.insert(task.id.clone(), 1_u16);
                 rows.push(task_row(task, rev)?);
-                events.push(event(
-                    ctx,
-                    &task.id,
-                    rev,
-                    0,
-                    EventVerb::Created,
-                    json!({
-                        "status":task.status(), "claim_epoch":task.claim_epoch()
-                    }),
-                )?);
+                for (verb, after) in standing_events(task) {
+                    let seq = self.place(&task.id, *line)?;
+                    events.push(event(ctx, &task.id, rev, seq, verb, after)?);
+                }
             }
             tx.wrote_feed();
             tx.run(Stmt::new("INSERT INTO task $rows RETURN NONE").bind(ROWS, rows))
@@ -515,6 +787,11 @@ fn task_row(task: &Task, rev: u32) -> Result<Object, Fail> {
     row.insert("id", task_record(&task.id));
     row.insert("project", project_record(&task.id.project));
     row.insert("rev", rev);
+    // The run holds no record and no datetime, as the store itself writes it.
+    if let Some(serves) = &task.serves {
+        row.insert("serves", write::serves_value(serves));
+    }
+    row.insert("decisions", decisions_value(&task.decisions)?);
     if let Some(at) = task.defer_until {
         row.insert("defer_until", to_datetime(at)?);
     }

@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, ClaimToken, Credential, Evidence, IdempotencyKey, Lease, Outcome, Priority,
-    ProcedureDef, ProjectName, Run, Task, TaskId, TaskKind, Title,
+    AgentId, ClaimToken, Credential, DecisionAddressee, Evidence, IdempotencyKey, Lease, Outcome,
+    Priority, ProcedureDef, ProjectName, Run, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
     ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection, Credentials,
-    NewTask, Password, ProcedureStart, RequestHash, StepOutcome, StepRequest, Store, StoreError,
-    StoredResponse, SurrealStore, WriteContext, Written, migrate,
+    DecisionAnswer, DecisionQuestion, NewTask, Password, ProcedureStart, RequestHash, StepOutcome,
+    StepRequest, Store, StoreError, StoredResponse, SurrealStore, WriteContext, Written, migrate,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use serde_json::{Value, json};
@@ -305,4 +305,150 @@ pub async fn events(server: &ScratchServer, id: &TaskId) -> Vec<Value> {
 
 pub fn verbs(events: &[Value]) -> Vec<&str> {
     events.iter().map(|e| e["verb"].as_str().unwrap()).collect()
+}
+
+/// The tasks [`every_kind_of_run`] leaves, by what became of each.
+pub struct Runs {
+    /// Live at `build`, its task held.
+    pub working: TaskId,
+    /// Live at `audit`, and the audit, which nobody holds.
+    pub audited: (TaskId, TaskId),
+    /// Live at `audit`, and the audit, which its auditor holds.
+    pub auditing: (TaskId, TaskId),
+    /// Back at `ci` for a new head, and the audit of the old one, still held.
+    pub reset: (TaskId, TaskId),
+    /// The same, whose held audit follows a run of its own, which awaits the third.
+    pub nested: (TaskId, TaskId, TaskId),
+    /// Ended by its last step, and its audit, still held.
+    pub done: (TaskId, TaskId),
+    pub detached: TaskId,
+    pub breached: TaskId,
+    pub abandoned: TaskId,
+    /// Detached, then started again on version 2.
+    pub restarted: TaskId,
+    /// Live at `decisions`, with one decision answered and one open.
+    pub waiting: TaskId,
+    /// No run, and two decisions, the first of them answered.
+    pub asked: TaskId,
+}
+
+/// Runs of `pr` in every state one can be in, all written by the store. Version 3 of `pr` and a
+/// procedure of another name are defined and followed by none.
+pub async fn every_kind_of_run(store: &SurrealStore) -> Runs {
+    let detach = async |task: &TaskId| {
+        let _ = store
+            .detach_procedure(&at(ORCH), task, "by hand from here", &response)
+            .await
+            .unwrap();
+    };
+    let start = ProcedureStart {
+        name: "pr".to_owned(),
+        evidence: evidence(json!({"issue": 542})),
+    };
+    let working = following(store, "working").await;
+    let _ = claim(store, WORKER, &working).await;
+    let (audited, _, open) = at_audit(store, "audited").await;
+    let (auditing, _, live) = at_audit(store, "auditing").await;
+    let _ = claim(store, AUDITOR, &live).await;
+
+    let (reset, _, void) = at_audit(store, "reset").await;
+    let _ = claim(store, AUDITOR, &void).await;
+    let head = new_head(&reset, &sha(2));
+    let _ = send(store, &at(ORCH), head).await.unwrap();
+
+    let (outer, _, middle) = at_audit(store, "nested").await;
+    let _ = store
+        .start_procedure(&at(ORCH), &middle, &start, &response)
+        .await
+        .unwrap();
+    let working_on = claim(store, AUDITOR, &middle).await;
+    let build = with(passing(&middle, "build", &sha(1)), token(&working_on));
+    let _ = send(store, &at(AUDITOR), build).await.unwrap();
+    let inner = passed_ci(store, &middle, &sha(1)).await;
+    let head = new_head(&outer, &sha(2));
+    let _ = send(store, &at(ORCH), head).await.unwrap();
+
+    let (done, _, passed) = at_audit(store, "done").await;
+    verdict(store, &done, &passed).await;
+    for step in ["merge", "issue"] {
+        let _ = send(store, &at(ORCH), passing(&done, step, &sha(1)))
+            .await
+            .unwrap();
+    }
+
+    let detached = following(store, "detached").await;
+    detach(&detached).await;
+    let (breached, _, _) = at_audit(store, "breached").await;
+    let _ = send(store, &at(ORCH), passing(&breached, "merge", &sha(9)))
+        .await
+        .unwrap();
+    let (abandoned, _, _) = at_audit(store, "abandoned").await;
+    let wontfix = close(&abandoned, Outcome::Wontfix, Credential::Force);
+    let _ = store.close(&at(ORCH), wontfix, &response).await.unwrap();
+
+    let (waiting, _, audit) = at_audit(store, "waiting").await;
+    let asked = create(store, "asked").await;
+    for task in [&waiting, &asked] {
+        raise(store, task, "Which name?").await;
+        raise(store, task, "Is it worth it?").await;
+        let answer = DecisionAnswer {
+            number: 1,
+            answer: "the short one".to_owned(),
+            send_back: false,
+            launcher: None,
+        };
+        let _ = store
+            .answer_decision(&at(PERSON), task, &answer, &response)
+            .await
+            .unwrap();
+    }
+    verdict(store, &waiting, &audit).await;
+
+    let restarted = following(store, "restarted").await;
+    detach(&restarted).await;
+    let mut second = pr();
+    second["description"] = json!("the second");
+    define(store, &second).await;
+    let _ = store
+        .start_procedure(&at(ORCH), &restarted, &start, &response)
+        .await
+        .unwrap();
+    second["description"] = json!("the third");
+    define(store, &second).await;
+    let chore = json!({"name": "chore", "step": [{"name": "do", "kind": "work"}]});
+    define(store, &chore).await;
+    Runs {
+        working,
+        audited: (audited, open),
+        auditing: (auditing, live),
+        reset: (reset, void),
+        nested: (outer, middle, inner),
+        done: (done, passed),
+        detached,
+        breached,
+        abandoned,
+        restarted,
+        waiting,
+        asked,
+    }
+}
+
+/// [`AUDITOR`] takes `audit` and passes its step for head 1. It still holds the audit.
+async fn verdict(store: &SurrealStore, task: &TaskId, audit: &TaskId) {
+    let held = claim(store, AUDITOR, audit).await;
+    let pass = with(passing(task, "audit", &sha(1)), token(&held));
+    let _ = send(store, &at(AUDITOR), pass).await.unwrap();
+}
+
+/// A question for a person, with two options.
+pub async fn raise(store: &SurrealStore, task: &TaskId, question: &str) {
+    let question = DecisionQuestion {
+        question: question.to_owned(),
+        options: vec!["this".to_owned(), "that".to_owned()],
+        to: DecisionAddressee::Person,
+    };
+    let _ = store
+        .raise_decision(&at(WORKER), task, &question, &response)
+        .await
+        .unwrap();
 }

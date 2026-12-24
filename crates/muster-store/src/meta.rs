@@ -265,7 +265,7 @@ async fn project_rows(tx: &Tx, stmt: Stmt) -> Result<Vec<ProjectRow>, Fail> {
 }
 
 /// Project `key`, which must exist.
-async fn load_project(tx: &Tx, key: &ProjectKey) -> Result<Project, Fail> {
+pub(crate) async fn load_project(tx: &Tx, key: &ProjectKey) -> Result<Project, Fail> {
     let row = project_rows(tx, Stmt::new(ONE_PROJECT).bind(ID, project_record(key)))
         .await?
         .into_iter()

@@ -1,5 +1,6 @@
 {
   "epoch": 1,
+  "lease": "15m",
   "lease_until": "2026-11-24T00:15:00.04Z",
   "mode": "fresh",
   "repeat": "new",

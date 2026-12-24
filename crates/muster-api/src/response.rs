@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, NoticeNumber, PushTarget,
-    RenewMode, Repeat, SearchField, SearchText, Status, TaskId, TaskKind, Title,
+    AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, Lease, NoticeNumber,
+    PushTarget, RenewMode, Repeat, SearchField, SearchText, Status, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -366,6 +366,9 @@ pub struct ClaimResponse {
     /// The end of the lease.
     #[schema(schema_with = schema::timestamp)]
     pub lease_until: Timestamp,
+    /// How long the lease is: the length asked for, or the server's default.
+    #[schema(schema_with = schema::lease)]
+    pub lease: Lease,
     /// Whether it took an open task or an expired lease.
     #[schema(schema_with = schema::claim_mode)]
     pub mode: ClaimMode,
@@ -380,6 +383,9 @@ pub struct RenewResponse {
     /// The new end of the lease.
     #[schema(schema_with = schema::timestamp)]
     pub lease_until: Timestamp,
+    /// How long the lease is: the length asked for, or the server's default.
+    #[schema(schema_with = schema::lease)]
+    pub lease: Lease,
     /// Whether the lease was extended or an expired claim revived.
     #[schema(schema_with = schema::renew_mode)]
     pub mode: RenewMode,
@@ -433,6 +439,11 @@ pub struct ImportReport {
     /// Notes created.
     #[schema(schema_with = schema::count)]
     pub notes: u32,
+    /// Procedure definitions created: one the database already held, or an earlier line of the
+    /// file gave, isn't counted. Absent from a server that doesn't count them.
+    #[serde(default)]
+    #[schema(schema_with = schema::count, required = false)]
+    pub procedures: u32,
     /// Links left out because a task in another project hasn't been imported yet.
     #[serde(default)]
     pub skipped_links: Vec<LinkView>,
@@ -497,6 +508,11 @@ pub struct ServerStatus {
     /// `musterd`'s clock, for the skew check.
     #[schema(schema_with = schema::timestamp)]
     pub now: Timestamp,
+    /// How much lease is left when a holder gets a `lease_expiring` notice (`[leases]
+    /// warn_before`), humantime text such as `5m`. Absent from a server older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::lease_warn_before, required = false)]
+    pub lease_warn_before: Option<String>,
 }
 
 /// How a doctor check came out.

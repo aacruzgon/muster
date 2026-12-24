@@ -350,7 +350,7 @@ fn serve(task: String) -> String {
                 reader.read_exact(&mut vec![0; length])?;
                 let answered = if first.starts_with("POST /v1/tasks/uwb-1/claim ") {
                     Some(format!(
-                        r#"{{"task":"uwb-1","token":"{TOKEN}","epoch":1,"lease_until":"2099-01-01T00:00:00Z","mode":"fresh","repeat":"new"}}"#
+                        r#"{{"task":"uwb-1","token":"{TOKEN}","epoch":1,"lease_until":"2099-01-01T00:00:00Z","lease":"15m","mode":"fresh","repeat":"new"}}"#
                     ))
                 } else if first.starts_with("GET /v1/tasks/uwb-1 ") {
                     Some(task.to_string())

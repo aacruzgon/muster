@@ -374,6 +374,11 @@ fn a_late_verdict_revives_its_claim_unless_the_audit_was_taken() {
             late + jiff::SignedDuration::from_hours(1)
         );
         assert_eq!(
+            kept.claim().unwrap().lease,
+            Some("1h".parse().unwrap()),
+            "the revival records the length it set"
+        );
+        assert_eq!(
             verbs(&events(&server, &audit).await),
             ["created", "claimed", "expired", "revived"]
         );

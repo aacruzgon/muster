@@ -178,11 +178,12 @@ impl<S: Store> Side<S> {
         self.held
             .insert((who, g.task.number.get()), g.token.clone());
         format!(
-            "{} {} epoch {} until {} {:?} {:?}",
+            "{} {} epoch {} until {} for {} {:?} {:?}",
             g.task,
             self.name(&g.token),
             g.epoch.get(),
             g.lease_until,
+            g.lease,
             g.mode,
             g.repeat
         )
@@ -192,12 +193,13 @@ impl<S: Store> Side<S> {
     fn task(&self, t: &Task) -> String {
         let claim = t.claim().map(|c| {
             format!(
-                "{} {} epoch {} at {} until {}",
+                "{} {} epoch {} at {} until {} for {:?}",
                 c.agent,
                 self.name(&c.token),
                 c.epoch.get(),
                 c.claimed_at,
-                c.lease_until
+                c.lease_until,
+                c.lease
             )
         });
         let last = t.last_claim().map(|l| {

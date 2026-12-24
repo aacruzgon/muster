@@ -38,6 +38,7 @@ use crate::model::{
     ProjectTeam, QUIET_AFTER, SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
+use crate::words::counted;
 
 /// The left column's width: the wireframe's 42 cells, more on a wide pane.
 const fn left_width(cols: u16) -> u16 {
@@ -294,7 +295,7 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
     row += 1;
     let mut holding = m.holding_words(item, "no open task waits on it");
     if let Some(ids) = item.holding.as_ref().filter(|ids| !ids.is_empty()) {
-        holding = format!("{holding} · {} tasks", ids.len());
+        holding = format!("{holding} · {}", counted(ids.len(), "task"));
     }
     let at = c.text(inner, row, "holding   ", Pen::new(Ink::Fg3));
     c.text_in(
@@ -554,7 +555,10 @@ fn receipt(m: &Model<'_>) -> Vec<Check> {
         });
     out.push((
         ok_if(live == m.strips.len()),
-        format!("{live} of {} leases live{soonest}", m.strips.len()),
+        format!(
+            "{live} of {} live{soonest}",
+            counted(m.strips.len(), "lease")
+        ),
         "claims".to_owned(),
     ));
     out.push(quiet_check(m, ok_if));
@@ -568,9 +572,9 @@ fn receipt(m: &Model<'_>) -> Vec<Check> {
             CheckLevel::Ok
         }),
         if warn + fail > 0 {
-            format!("{ok} checks ok · {} not", warn + fail)
+            format!("{} ok · {} not", counted(ok, "check"), warn + fail)
         } else {
-            format!("{ok} checks ok")
+            format!("{} ok", counted(ok, "check"))
         },
         "GET /v1/doctor".to_owned(),
     ));
@@ -1839,7 +1843,10 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16, acro
         x,
         y,
         &[
-            (&format!("{} checks: ", m.checks.len()), Pen::new(Ink::Fg2)),
+            (
+                &format!("{}: ", counted(m.checks.len(), "check")),
+                Pen::new(Ink::Fg2),
+            ),
             (&format!("{ok} ok"), Pen::new(Ink::Fg)),
         ],
     );

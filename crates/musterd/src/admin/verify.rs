@@ -12,7 +12,9 @@
 //! - no task is `in_progress` without a claim;
 //! - every task's `rev`, `status` and `claim_epoch` agree with its events', which a torn
 //!   export's may not ([`history`]);
-//! - every task's run is one the store can read ([`runs`]).
+//! - every task's run is one the store can read, of a definition that exists ([`runs`]);
+//! - every definition reads as one, every task a run spawned or awaits is there, and every run
+//!   and every decision stands where its task's events say ([`standing`]).
 //!
 //! The field checks are written from the definitions this binary's schema version expects
 //! ([`muster_store::schema::EXPECTED`]), not from the database's own, which a damaged export
@@ -24,6 +26,7 @@
 mod checks;
 mod history;
 mod runs;
+mod standing;
 
 use std::fmt;
 use std::io::{self, Write};
@@ -45,6 +48,7 @@ pub(crate) use history::HistoryGap;
 pub(crate) use history::status_verbs;
 #[cfg(test)]
 pub(crate) use runs::{LARGEST_RUN, PAGE as RUN_PAGE};
+pub(crate) use standing::ProcedureGap;
 
 /// How many records that fail a check are named.
 const SAMPLE: usize = 5;
@@ -184,6 +188,23 @@ pub(crate) struct Failing {
     pub(crate) sample: Vec<String>,
 }
 
+impl Failing {
+    const fn none() -> Self {
+        Self {
+            count: 0,
+            sample: Vec::new(),
+        }
+    }
+
+    /// Counts one more, named by `sample` while there is room for it.
+    fn add(&mut self, sample: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.sample.len() < SAMPLE {
+            self.sample.push(sample());
+        }
+    }
+}
+
 impl fmt::Display for Failing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} record(s): {}", self.count, self.sample.join(", "))?;
@@ -253,6 +274,13 @@ pub(crate) enum Finding {
         /// The tasks.
         failing: Failing,
     },
+    /// A definition, a run or a task's decisions that disagree with the rest.
+    Procedure {
+        /// How they disagree.
+        gap: ProcedureGap,
+        /// The definitions, or the tasks.
+        failing: Failing,
+    },
     /// Tasks whose `rev`, `status` or `claim_epoch` doesn't agree with their events'.
     History {
         /// How they disagree.
@@ -310,9 +338,10 @@ impl fmt::Display for Finding {
             }
             Self::Run { failing } => write!(
                 f,
-                "task: a procedure run that doesn't read as one, or a live one whose \
-                 definition is missing, doesn't read or lacks its step, {failing}"
+                "task: a procedure run that doesn't read as one or whose definition is \
+                 missing, or a live one whose definition doesn't read or lacks its step, {failing}"
             ),
+            Self::Procedure { gap, failing } => write!(f, "{}, {failing}", gap.describe()),
             Self::History { gap, failing } => write!(f, "task: {}, {failing}", gap.describe()),
         }
     }
@@ -465,6 +494,10 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
 
     if history::TABLES.into_iter().all(has) {
         findings.extend(history::check(sql).await?);
+    }
+
+    if standing::TABLES.into_iter().all(has) {
+        findings.extend(standing::check(sql).await?);
     }
 
     let [tasks, events] = counts;

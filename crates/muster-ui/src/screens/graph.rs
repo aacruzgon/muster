@@ -21,6 +21,7 @@ use crate::graphic::{Dot, Edge, Graphic, Tone};
 use crate::model::{Attention, Display, LEASE, Model, Strip};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
+use crate::words::counted;
 
 /// What the reader has asked of the graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,8 +139,7 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
     };
     let mut said = Vec::new();
     if f.unread > 0 {
-        let s = if f.unread == 1 { "" } else { "s" };
-        said.push(format!("links of {} task{s} not read", f.unread));
+        said.push(format!("links of {} not read", counted(f.unread, "task")));
     }
     if f.truncated {
         said.push("a large graph was cut short: counts may be low".to_owned());
@@ -153,7 +153,10 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
 /// What the frontier is, and how far from it tasks are drawn when that is known.
 fn definition(f: &Frontier<'_>, options: &Options) -> String {
     if f.known {
-        format!("claimed, ready, on you, ±{} hops", options.hops)
+        format!(
+            "claimed, ready, on you, ±{}",
+            counted(usize::from(options.hops), "hop")
+        )
     } else {
         "claimed, ready, on you".to_owned()
     }
@@ -164,7 +167,10 @@ fn summary(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> Vec<(String, P
     let mut out = vec![
         ("showing ".to_owned(), Pen::new(Ink::Fg2)),
         (f.nodes.len().to_string(), Pen::bold(Ink::Fg)),
-        (format!(" of {} tasks   ", f.total), Pen::new(Ink::Fg2)),
+        (
+            format!(" of {}   ", counted(f.total, "task")),
+            Pen::new(Ink::Fg2),
+        ),
     ];
     if let Some((words, ink)) = links_words(m, f) {
         out.push((format!("{words}   "), Pen::new(ink)));
@@ -1154,7 +1160,7 @@ fn text_node(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>, room: u16, out: &
 /// The text form's lines, everything the graph says, top to bottom.
 fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> Vec<Line> {
     let mut out = vec![Line::of(
-        format!("showing {} of {} tasks", f.nodes.len(), f.total),
+        format!("showing {} of {}", f.nodes.len(), counted(f.total, "task")),
         Pen::new(Ink::Fg),
     )];
     out.push(Line::of(definition(f, options), Pen::new(Ink::Fg3)));

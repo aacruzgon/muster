@@ -26,6 +26,7 @@ use crate::graphic::{Graphic, Tone};
 use crate::markdown;
 use crate::model::{LEASE, LEASE_WARN, Model, short};
 use crate::theme::Ink;
+use crate::words::{counted, noun};
 
 /// The keys of the wide form's key row.
 const KEYS: [(&str, &str); 5] = [
@@ -370,9 +371,9 @@ fn plan(
         x,
         row,
         &format!(
-            "{} of {} steps by its own notes · ",
+            "{} of {} by its own notes · ",
             p.done(),
-            p.steps.len()
+            counted(p.steps.len(), "step")
         ),
         w,
         Pen::new(Ink::Fg3),
@@ -642,8 +643,10 @@ fn who() -> String {
 fn runs_unread(t: &Touch, r: &Record) -> Option<String> {
     let unread = r.tasks.saturating_sub(r.read);
     (t.tolerance.is_none() && unread > 0).then(|| {
-        let tasks = if unread == 1 { "task" } else { "tasks" };
-        format!("tolerance: {unread} {tasks} not read, their runs not counted")
+        format!(
+            "tolerance: {} not read, their runs not counted",
+            counted(unread, "task")
+        )
     })
 }
 
@@ -654,13 +657,14 @@ fn tolerance_words(t: &Touch) -> String {
         .map_or_else(|| " · none since the claim".to_owned(), |_| String::new());
     match t.tolerance {
         Some((d, n)) => format!(
-            "{since} · tolerance ~{} (median run without a person, {n} runs)",
-            short(d)
+            "{since} · tolerance ~{} (median run without a person, {})",
+            short(d),
+            counted(n, "run")
         ),
         None => format!(
-            "{since} · tolerance: not enough history ({} of {} runs)",
+            "{since} · tolerance: not enough history ({} of {})",
             t.runs,
-            crate::agent_detail::TOLERANCE_RUNS
+            counted(crate::agent_detail::TOLERANCE_RUNS, "run")
         ),
     }
 }
@@ -719,12 +723,12 @@ fn figures(r: &Record, role: Role) -> [Figure; 8] {
     let median = r.median_claim.map_or_else(|| NO_NUMBER.to_owned(), short);
     match role {
         Role::Worker => [
-            listed(r.tasks, "tasks held"),
+            listed(r.tasks, noun(r.tasks, "task held", "tasks held")),
             listed(r.done, "closed done"),
             events(n(r.released), "released"),
             audits(
                 format!("{}/{}", r.audited, r.due),
-                "closes audited",
+                noun(r.due, "close audited", "closes audited"),
                 Ink::Fg,
             ),
             audits(
@@ -736,17 +740,23 @@ fn figures(r: &Record, role: Role) -> [Figure; 8] {
                 },
                 if r.missed > 0 { Ink::Alarm } else { Ink::Fg },
             ),
-            events(n(r.expired), "lease expiries"),
+            events(
+                n(r.expired),
+                noun(r.expired, "lease expiry", "lease expiries"),
+            ),
             events(median, "median claim"),
             events(n(r.taken_back), "taken back"),
         ],
         Role::Auditor => [
-            listed(r.tasks, "audits held"),
+            listed(r.tasks, noun(r.tasks, "audit held", "audits held")),
             listed(r.done, "closed done"),
             events(n(r.released), "released"),
             listed(r.other, "closed otherwise"),
             listed(r.open, "open"),
-            events(n(r.expired), "lease expiries"),
+            events(
+                n(r.expired),
+                noun(r.expired, "lease expiry", "lease expiries"),
+            ),
             events(median, "median claim"),
             events(n(r.taken_back), "taken back"),
         ],
@@ -919,7 +929,11 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
                 ]);
             }
             l.text(
-                format!("{} of {} steps by its own notes", p.done(), p.steps.len()),
+                format!(
+                    "{} of {} by its own notes",
+                    p.done(),
+                    counted(p.steps.len(), "step")
+                ),
                 Pen::new(Ink::Warn),
             );
         }
@@ -930,6 +944,21 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
     fitted_keys(c, &NARROW_KEYS, &format!("@agent/{}", d.agent));
     most
+}
+
+/// How many notes the detail read, and up to when.
+fn notes_read(m: &Model<'_>, d: &AgentDetail) -> String {
+    match d.seen_until {
+        Some(until) if until < m.now => {
+            format!(
+                "{} up to {}",
+                counted(d.notes.len(), "note"),
+                m.clock(until)
+            )
+        }
+        _ if d.notes_read => counted(d.notes.len(), "note"),
+        _ => "notes not read".to_owned(),
+    }
 }
 
 /// The narrow form after the plan: supervision, the record, notes, heartbeat and inbox.
@@ -995,18 +1024,9 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     }
     l.title("HEARTBEAT", "turns and tokens: not recorded");
     if let Some(t) = d.task.as_ref().and_then(|t| t.claim.as_ref()) {
+        let notes = notes_read(m, d);
         l.text(
-            format!(
-                "claimed {} · {}",
-                m.clock(t.claimed_at),
-                match d.seen_until {
-                    Some(until) if until < m.now => {
-                        format!("{} notes up to {}", d.notes.len(), m.clock(until))
-                    }
-                    _ if d.notes_read => format!("{} notes", d.notes.len()),
-                    _ => "notes not read".to_owned(),
-                }
-            ),
+            format!("claimed {} · {notes}", m.clock(t.claimed_at)),
             Pen::new(Ink::Fg2),
         );
     }

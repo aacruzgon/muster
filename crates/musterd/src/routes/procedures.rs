@@ -29,7 +29,7 @@ use super::support::{
 use crate::AppState;
 use crate::error::ApiResult;
 
-fn view(p: &ProcedureVersion) -> ProcedureView {
+pub(super) fn view(p: &ProcedureVersion) -> ProcedureView {
     ProcedureView {
         project: p.project.clone(),
         name: p.definition.name.clone(),

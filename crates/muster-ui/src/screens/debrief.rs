@@ -22,6 +22,7 @@ use crate::graphic::{Graphic, SpanKind, Tone};
 use crate::model::{Model, Yours, need_you, short};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
+use crate::words::{counted, noun};
 
 /// The keys of the debrief's key row.
 const KEYS: [(&str, &str); 6] = [
@@ -144,16 +145,16 @@ fn head(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, room: u16) {
     let away = short(m.now.duration_since(d.since));
     let notices = d.notices.map_or_else(
         || "notices not read".to_owned(),
-        |n| format!("{n} notices to you"),
+        |n| format!("{} to you", counted(n, "notice")),
     );
     let cut = if d.not_read > 0 {
-        format!(" · {} tasks not read", d.not_read)
+        format!(" · {} not read", counted(d.not_read, "task"))
     } else {
         String::new()
     };
     let text = format!(
-        "since your last look {away} · {} events · {notices}{cut}",
-        d.events()
+        "since your last look {away} · {} · {notices}{cut}",
+        counted(d.events(), "event")
     );
     c.text_in(
         start,
@@ -356,7 +357,7 @@ fn lane_rows(
         c.text_in(
             x,
             row,
-            &format!("+{hidden} more agents"),
+            &format!("+{hidden} more {}", noun(hidden, "agent", "agents")),
             label + lane_w,
             Pen::new(Ink::Fg3),
         );

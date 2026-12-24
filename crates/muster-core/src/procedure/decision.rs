@@ -59,12 +59,38 @@ pub enum DecisionError {
     /// The caller is neither the addressee nor a person.
     #[error("only {} may answer this decision", String::from(.0.clone()))]
     Addressee(DecisionAddressee),
+    /// More than [`DECISIONS`] stored, answered or not.
+    #[error("a task holds at most {DECISIONS} decisions")]
+    Held,
+    /// A stored decision whose number isn't above the one before it.
+    #[error("decision {0} is out of order")]
+    Number(u32),
+    /// A stored answer without who gave it and when, or the other way round.
+    #[error("decision {0} is only part answered")]
+    PartAnswered(u32),
     /// A task's decision numbers ran out.
     #[error("the task has no more decision numbers")]
     Exhausted,
     /// The run's definition doesn't have its step.
     #[error(transparent)]
     Definition(#[from] ProcedureError),
+}
+
+/// Whether a question and its options are within a decision's limits.
+pub(super) fn check_question(question: &str, options: &[String]) -> Result<(), DecisionError> {
+    if question.trim().is_empty() {
+        return Err(DecisionError::NoQuestion);
+    }
+    if options.len() > DECISION_OPTIONS {
+        return Err(DecisionError::TooManyOptions);
+    }
+    if options.iter().any(|option| option.trim().is_empty()) {
+        return Err(DecisionError::NoOption);
+    }
+    if question.len() + options.iter().map(String::len).sum::<usize>() > DECISION_BYTES {
+        return Err(DecisionError::QuestionSize);
+    }
+    Ok(())
 }
 
 /// The task's decisions once `by` has raised `question`, the new one last. `live` is the task's
@@ -84,18 +110,7 @@ pub fn raise_decision(
     by: &AgentId,
     now: Timestamp,
 ) -> Result<Vec<Decision>, DecisionError> {
-    if question.trim().is_empty() {
-        return Err(DecisionError::NoQuestion);
-    }
-    if options.len() > DECISION_OPTIONS {
-        return Err(DecisionError::TooManyOptions);
-    }
-    if options.iter().any(|option| option.trim().is_empty()) {
-        return Err(DecisionError::NoOption);
-    }
-    if question.len() + options.iter().map(String::len).sum::<usize>() > DECISION_BYTES {
-        return Err(DecisionError::QuestionSize);
-    }
+    check_question(question, options)?;
     if let Some((run, definition)) = live {
         let path = definition.path()?;
         let current = position(&path, &run.step)?;

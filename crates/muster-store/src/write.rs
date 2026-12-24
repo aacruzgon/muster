@@ -197,19 +197,22 @@ pub(crate) async fn create_with_links<'c>(
     Ok((id, commit))
 }
 
+/// `serves` as the schema's object, whose task is a record.
+pub(crate) fn serves_value(serves: &Serves) -> Value {
+    let mut o = Object::new();
+    o.insert("task", task_record(&serves.task));
+    o.insert("step", serves.step.clone());
+    o.insert("round", i64::from(serves.round));
+    Value::Object(o)
+}
+
 /// Numbers the task from its project and creates it, serving `serves` if a run spawned it.
 pub(crate) async fn insert(
     tx: &Tx,
     new: &NewTask,
     serves: Option<&Serves>,
 ) -> Result<TaskId, Fail> {
-    let serves = serves.map_or(Value::None, |serves| {
-        let mut o = Object::new();
-        o.insert("task", task_record(&serves.task));
-        o.insert("step", serves.step.clone());
-        o.insert("round", i64::from(serves.round));
-        Value::Object(o)
-    });
+    let serves = serves.map_or(Value::None, serves_value);
     let mut res = tx
         .run(
             Stmt::new(NUMBER_AND_CREATE)

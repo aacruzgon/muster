@@ -26,6 +26,7 @@ use crate::canvas::{Canvas, Pen, Target, fit, width};
 use crate::graphic::{Graphic, Tone};
 use crate::model::{Model, Yours};
 use crate::theme::Ink;
+use crate::words::{counted, counted_rounded, noun};
 
 /// What the inbox shows, as the keys and the wheel set it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -245,7 +246,10 @@ fn silent_rows(c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16) -> u16 {
     if lines.len() > SILENT_ROWS {
         let rest = lines.len() - (SILENT_ROWS - 1);
         lines.truncate(SILENT_ROWS - 1);
-        lines.push(format!("● +{rest} more projects silent"));
+        lines.push(format!(
+            "● +{rest} more {} silent",
+            noun(rest, "project", "projects")
+        ));
     }
     let mut row = y;
     for line in lines {
@@ -345,8 +349,18 @@ fn status_line(m: &Model<'_>, c: &mut Canvas, a: &Attention) {
 /// The funnel's stages: each figure, its name and what it means.
 fn stages(a: &Attention) -> [(Option<usize>, &'static str, &'static str, Ink); 4] {
     [
-        (a.funnel.events, "events", "Muster recorded", Ink::Panel2),
-        (a.funnel.notices, "notices", "written to you", Ink::Line2),
+        (
+            a.funnel.events,
+            noun(a.funnel.events.unwrap_or(0), "event", "events"),
+            "Muster recorded",
+            Ink::Panel2,
+        ),
+        (
+            a.funnel.notices,
+            noun(a.funnel.notices.unwrap_or(0), "notice", "notices"),
+            "written to you",
+            Ink::Line2,
+        ),
         (
             Some(a.funnel.queued),
             "queued",
@@ -355,7 +369,7 @@ fn stages(a: &Attention) -> [(Option<usize>, &'static str, &'static str, Ink); 4
         ),
         (
             Some(a.funnel.interrupts),
-            "interrupts",
+            noun(a.funnel.interrupts, "interrupt", "interrupts"),
             "tier · not applied",
             Ink::You,
         ),
@@ -378,7 +392,12 @@ fn funnel_words(a: &Attention) -> String {
 fn funnel(_m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16) -> u16 {
     let written = a.written.map_or_else(
         || "notices to every inbox: not available yet".to_owned(),
-        |n| format!("{n:.0} notices to every inbox since musterd started"),
+        |n| {
+            format!(
+                "{} to every inbox since musterd started",
+                counted_rounded(n, "notice", "notices")
+            )
+        },
     );
     let tag = "tiers not applied";
     let mut title = "SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION";
@@ -751,10 +770,10 @@ fn inbox_head(c: &mut Canvas, a: &Attention, items: &[Item], x: u16, y: u16, w: 
         .read
         .map_or_else(String::new, |r| format!("· read to #{r}"));
     let unread = format!(
-        "{}{} unread as {} items {read}",
+        "{}{} unread as {} {read}",
         a.unread,
         if a.more { "+" } else { "" },
-        items.len()
+        counted(items.len(), "item")
     );
     let title = "YOUR INBOX";
     let used = width(title) + 1 + width(&unread);

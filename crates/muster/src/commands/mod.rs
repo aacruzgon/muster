@@ -189,7 +189,7 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Decision(a) => decision::run(&ctx()?, a),
         Command::Project(a) => project::run(&ctx()?, a),
         Command::Import(a) => import::run(&ctx()?, a),
-        Command::Export => export::run(&ctx()?),
+        Command::Export(a) => export::run(&ctx()?, a),
         Command::Status => status::run(&ctx()?),
         Command::Doctor => doctor::run(&ctx()?),
         Command::Schema(a) => schema::run(a),

@@ -41,6 +41,7 @@ use muster_core::{
     HolderAction, HolderDecision, Lease, LeaseLost, LeasePolicy, NotReady, ProjectKey, Readiness,
     RenewDecision, RenewMode, Repeat, Status, SystemActor, Task, TaskId, TaskNumber, TaskState,
     assess, decide_claim, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
+    granted_lease,
 };
 use serde_json::{Value as Json, json};
 use surrealdb::types::RecordId;
@@ -69,6 +70,7 @@ const CLAIM_TOKEN: Param = Param::new("claim_token");
 const EPOCH: Param = Param::new("epoch");
 const CLAIMED_AT: Param = Param::new("claimed_at");
 const LEASE_UNTIL: Param = Param::new("lease_until");
+const LEASE: Param = Param::new("lease");
 const LAST_CLAIM: Param = Param::new("last_claim");
 const CLAIM_EPOCH: Param = Param::new("claim_epoch");
 const REV: Param = Param::new("rev");
@@ -134,7 +136,7 @@ const PROJECT_EXISTS: &str = "SELECT VALUE id FROM ONLY $project";
 /// The task holds this claim: `in_progress`, the claim written field by field so its token
 /// binds as `$claim_token`.
 const HOLD: &str = "UPDATE ONLY $task SET status = 'in_progress', claim = { agent: $agent, \
-    token: $claim_token, epoch: $epoch, claimed_at: $claimed_at, lease_until: $lease_until }, \
+    token: $claim_token, epoch: $epoch, claimed_at: $claimed_at, lease_until: $lease_until, lease: $lease }, \
     last_claim = $last_claim, claim_epoch = $claim_epoch, rev = $rev RETURN NONE";
 /// The task's claim ended: `open`, with no claim.
 const FREE: &str = "UPDATE ONLY $task SET status = 'open', claim = NONE, \
@@ -400,8 +402,10 @@ async fn claim_one(
             else {
                 return Err(StoreError::NotReady(NotReady::Inconsistent).into());
             };
+            let granted = granted_lease(Some(claim), by.now, until, lease);
             let extended = Claim {
                 lease_until: until,
+                lease: Some(granted),
                 ..claim.clone()
             };
             let new = changed(old, |p| p.state = TaskState::InProgress(extended.clone()))?;
@@ -411,6 +415,7 @@ async fn claim_one(
                 token: extended.token,
                 epoch: extended.epoch,
                 lease_until: until,
+                lease: granted,
                 mode: ClaimMode::Fresh,
                 repeat: Repeat::AlreadyYours,
             })
@@ -429,6 +434,7 @@ async fn claim_one(
                 epoch,
                 claimed_at: by.now,
                 lease_until,
+                lease: Some(lease),
             };
             let new = changed(old, |p| {
                 p.state = TaskState::InProgress(claim);
@@ -465,6 +471,7 @@ async fn claim_one(
                 token,
                 epoch,
                 lease_until,
+                lease,
                 mode,
                 repeat: Repeat::New,
             })
@@ -487,8 +494,10 @@ async fn renew_one(
             let Some(claim) = old.claim() else {
                 return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
             };
+            let granted = granted_lease(Some(claim), by.now, until, lease);
             let extended = Claim {
                 lease_until: until,
+                lease: Some(granted),
                 ..claim.clone()
             };
             let new = changed(old, |p| p.state = TaskState::InProgress(extended))?;
@@ -496,6 +505,7 @@ async fn renew_one(
             put(tx, old, &new).await?;
             Ok(Renewed {
                 lease_until: until,
+                lease: granted,
                 mode: RenewMode::Extended,
             })
         }
@@ -510,6 +520,7 @@ async fn renew_one(
                 epoch: last.epoch,
                 claimed_at: by.now,
                 lease_until: until,
+                lease: Some(lease),
             };
             let new = changed(old, |p| {
                 p.state = TaskState::InProgress(claim);
@@ -528,6 +539,7 @@ async fn renew_one(
             .await?;
             Ok(Renewed {
                 lease_until: until,
+                lease,
                 mode: RenewMode::Revived,
             })
         }
@@ -776,7 +788,8 @@ async fn put(tx: &Tx, old: &Task, new: &Task) -> Result<(), Fail> {
             .bind(CLAIM_TOKEN, c.token.expose().to_owned())
             .bind(EPOCH, c.epoch.get())
             .bind(CLAIMED_AT, to_datetime(c.claimed_at)?)
-            .bind(LEASE_UNTIL, to_datetime(c.lease_until)?),
+            .bind(LEASE_UNTIL, to_datetime(c.lease_until)?)
+            .bind(LEASE, c.lease.map(String::from)),
         (None, Some(_), Status::Open) => Stmt::new(FREE),
         (None, None, _) if new.status() == old.status() => Stmt::new(MARK),
         _ => {

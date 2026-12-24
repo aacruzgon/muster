@@ -247,6 +247,9 @@ pub(crate) async fn write_task(tx: &Tx, new: &Task) -> Result<(), Fail> {
             o.insert("epoch", c.epoch.get());
             o.insert("claimed_at", to_datetime(c.claimed_at)?);
             o.insert("lease_until", to_datetime(c.lease_until)?);
+            if let Some(lease) = c.lease {
+                o.insert("lease", String::from(lease));
+            }
             Value::Object(o)
         }
         None => Value::None,
@@ -302,7 +305,7 @@ pub(crate) fn settled(task: &Task) -> Result<(Value, Value, Value), Fail> {
 
 /// `decisions` as the schema's array, whose instants are datetimes, or `NONE` when there are
 /// none.
-fn decisions_value(decisions: &[Decision]) -> Result<Value, Fail> {
+pub(crate) fn decisions_value(decisions: &[Decision]) -> Result<Value, Fail> {
     if decisions.is_empty() {
         return Ok(Value::None);
     }

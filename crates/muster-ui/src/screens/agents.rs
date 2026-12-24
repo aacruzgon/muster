@@ -22,6 +22,7 @@ use crate::model::{
     Attention, LEASE, Member, Model, Orchestrator, Past, ProjectTeam, Strip, Work, Yours, short,
 };
 use crate::theme::Ink;
+use crate::words::{counted, counted_as, noun};
 
 /// How the project sections are grouped (`g`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -597,11 +598,13 @@ fn others(page: &mut Page<'_, '_>, options: &Options) {
     } else {
         ": quiet"
     };
-    let plural = if others.len() == 1 { "" } else { "s" };
     let from = page.lines.len();
     page.wrapped(
         2,
-        &format!("+ {} other session{plural}{what}  e", others.len()),
+        &format!(
+            "+ {}{what}  e",
+            counted_as(others.len(), "other session", "other sessions")
+        ),
         Pen::new(Ink::Fg3),
     );
     page.folds(from);
@@ -852,7 +855,10 @@ fn rules(page: &mut Page<'_, '_>) {
     let w = page.w;
     let room = w.saturating_sub(17);
     let days = Agent::RETIRE_AFTER.as_hours() / 24;
-    let retired = format!("unseen {days} days: not on this tab");
+    let retired = format!(
+        "unseen {}: not on this tab",
+        counted(usize::try_from(days).unwrap_or(0), "day")
+    );
     let retired: [&str; 1] = [&retired];
     let mut rules = RULES.to_vec();
     // Before the last, `paused`.
@@ -1638,7 +1644,7 @@ fn paint_left(
     paint(c, lines, body, from, view, rows);
     let mut count = |y: u16, arrow: char, way: i32, hidden: usize| {
         if hidden > 0 {
-            let text = format!("{arrow} +{hidden} more lines");
+            let text = format!("{arrow} +{hidden} more {}", noun(hidden, "line", "lines"));
             let end = c.text_in(area.x, y, &text, area.width, Pen::new(Ink::Fg3));
             c.hot(Rect::new(area.x, y, end - area.x, 1), Target::Wheel(way));
         }

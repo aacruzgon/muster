@@ -531,6 +531,7 @@ mod tests {
             epoch: ClaimEpoch::NEVER.next().unwrap(),
             claimed_at: now(),
             lease_until,
+            lease: None,
         }
     }
 
