@@ -102,9 +102,10 @@ fn failure(failed: ImportFailed, check: String) -> CliError {
     let ImportFailed {
         error,
         cut_off,
-        succeeded,
+        status,
     } = failed;
     let code = error.exit_code();
+    let succeeded = status.is_some_and(|s| (200..300).contains(&s));
     // `musterd` answers with success only once the import is in, and all its answers carry
     // the version headers: a success without them may be some other server's.
     let committed = succeeded
@@ -112,11 +113,19 @@ fn failure(failed: ImportFailed, check: String) -> CliError {
             error,
             ClientError::Version(VersionError::Missing { .. } | VersionError::Unreadable { .. })
         );
+    // A 5xx that isn't `musterd`'s own problem, or one this CLI can't read, says nothing of
+    // the import: a gateway answers 502 or 504 when `musterd` stops or stalls during one.
+    let unexplained =
+        status.is_some_and(|s| (500..600).contains(&s)) && !matches!(error, ClientError::Server(_));
     // No answer, and no attempt got as far as writing its request.
     let never_sent = !cut_off && matches!(error, ClientError::Unreachable { .. });
     let ours = match code {
         _ if committed => ImportFailure::Committed { why: why(&error) },
         ExitCode::Unreachable if !never_sent => ImportFailure::Uncertain {
+            why: why(&error),
+            check,
+        },
+        _ if unexplained => ImportFailure::Uncertain {
             why: why(&error),
             check,
         },
@@ -337,9 +346,10 @@ mod tests {
         ] {
             for cut_off in [false, true] {
                 let failed = ImportFailed {
-                    error: ClientError::Status(status),
+                    // As `musterd`'s own problem would be: an answer it explains.
+                    error: ClientError::Server(Problem::new(code, "refused").unwrap()),
                     cut_off,
-                    succeeded: false,
+                    status: Some(status),
                 };
                 let problem = failure(failed, "Check.".to_owned()).problem();
                 assert_eq!(problem.code(), code);
@@ -362,7 +372,7 @@ mod tests {
                 source: ureq::Error::ConnectionFailed,
             },
             cut_off: true,
-            succeeded: false,
+            status: None,
         };
         let problem = failure(failed, "Check.".to_owned()).problem();
         assert_eq!(problem.code(), ExitCode::Unreachable);
@@ -398,7 +408,7 @@ mod tests {
             let failed = ImportFailed {
                 error,
                 cut_off: false,
-                succeeded: false,
+                status: Some(503),
             };
             let problem = failure(failed, "Check.".to_owned()).problem();
             assert_eq!(problem.code(), ExitCode::Unreachable);
@@ -497,6 +507,43 @@ mod tests {
             "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
         )
+    }
+
+    #[test]
+    fn a_5xx_that_isnt_musterds_own_says_the_import_may_have_committed() {
+        let cli = env!("CARGO_PKG_VERSION");
+        let ours = format!("Muster-API-Version: 1\r\nMuster-Min-CLI-Version: {cli}\r\n");
+        let newer = format!("Muster-API-Version: 999\r\nMuster-Min-CLI-Version: {cli}\r\n");
+        let zstd = format!("{ours}Content-Encoding: zstd\r\n");
+        // A reverse proxy's own error page has no version headers.
+        let mut cases: Vec<_> = [500, 502, 503, 504]
+            .map(|status| (status, "", ExitCode::VersionMismatch))
+            .into();
+        cases.extend([
+            (503, newer.as_str(), ExitCode::VersionMismatch),
+            (503, zstd.as_str(), ExitCode::Internal),
+            (500, ours.as_str(), ExitCode::Internal),
+            (504, ours.as_str(), ExitCode::Unreachable),
+        ]);
+        for (status, headers, code) in cases {
+            let (got, detail) = answered(answer(status, headers, "oops"));
+            assert_eq!(got, code, "{status} {headers}: {detail}");
+            assert!(
+                detail.contains("the import may have committed"),
+                "{status} {headers}: {detail}"
+            );
+            assert!(detail.contains("muster show uwb-"), "{detail}");
+        }
+        // Not a server's failure: nothing suggests the import ran.
+        let (code, detail) = answered(answer(404, "", "oops"));
+        assert_eq!(code, ExitCode::VersionMismatch);
+        assert!(!detail.contains("may have committed"), "{detail}");
+        // `musterd`'s own problem explains itself.
+        let problem = Problem::new(ExitCode::Internal, "an invariant is broken").unwrap();
+        let body = serde_json::to_string(&problem).unwrap();
+        let (code, detail) = answered(answer(500, &ours, &body));
+        assert_eq!(code, ExitCode::Internal);
+        assert!(!detail.contains("may have committed"), "{detail}");
     }
 
     #[test]

@@ -509,7 +509,7 @@ impl Client {
         let key = new_key().map_err(|e| ImportFailed {
             error: ClientError::Key(e),
             cut_off: false,
-            succeeded: false,
+            status: None,
         })?;
         let request = Prepared {
             method: Method::Post,
@@ -520,17 +520,17 @@ impl Client {
             key: Some(key),
         };
         let mut cut_off = false;
-        let mut succeeded = false;
+        let mut status = None;
         self.waiting(IMPORT_WAIT)
             .exchange(&request, &mut cut_off)
             .and_then(|reply| {
-                succeeded = reply.succeeded();
+                status = Some(reply.status);
                 interpret(&reply.decompressed()?)
             })
             .map_err(|error| ImportFailed {
                 error,
                 cut_off,
-                succeeded,
+                status,
             })
     }
 
@@ -1239,8 +1239,8 @@ pub(crate) struct ImportFailed {
     /// An attempt may have been sent and got no answer (a stop cut it off, or the
     /// deadline passed), so it may have committed, however the call ended.
     pub(crate) cut_off: bool,
-    /// The call ended on a success (2xx) answer that this CLI couldn't use.
-    pub(crate) succeeded: bool,
+    /// The status of the answer this CLI couldn't use, when the call ended on one.
+    pub(crate) status: Option<u16>,
 }
 
 /// Why a request failed.
@@ -2009,7 +2009,7 @@ mod tests {
         assert!(failed.cut_off);
         assert_eq!(server.seen().len(), 2);
 
-        assert!(!failed.succeeded);
+        assert_eq!(failed.status, Some(503));
 
         // A file small enough to be sent uncompressed.
         let server = TestServer::start(vec![Act::Hang, answered_busy()]);
@@ -2024,17 +2024,17 @@ mod tests {
             headers: vec![("Content-Encoding", "zstd".into())],
             body: "not zstd".to_owned(),
         };
-        for (act, code, succeeded) in [
-            (ok("not a report"), ExitCode::Internal, true),
-            (ok(""), ExitCode::Internal, true),
-            (not_zstd, ExitCode::Internal, true),
-            (Act::Unversioned("{}"), ExitCode::VersionMismatch, true),
-            (answered_busy(), ExitCode::Busy, false),
+        for (act, code, status) in [
+            (ok("not a report"), ExitCode::Internal, 200),
+            (ok(""), ExitCode::Internal, 200),
+            (not_zstd, ExitCode::Internal, 200),
+            (Act::Unversioned("{}"), ExitCode::VersionMismatch, 200),
+            (answered_busy(), ExitCode::Busy, 503),
         ] {
             let server = TestServer::start(vec![act.clone()]);
             let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
             assert_eq!(failed.error.exit_code(), code, "{act:?}");
-            assert_eq!(failed.succeeded, succeeded, "{act:?}");
+            assert_eq!(failed.status, Some(status), "{act:?}");
             assert!(!failed.cut_off, "{act:?}");
         }
     }
@@ -2727,7 +2727,7 @@ mod tests {
             let took = start.elapsed();
             let error = failed.error;
             assert!(!failed.cut_off, "{server}: {error:?}");
-            assert!(!failed.succeeded, "{server}");
+            assert!(failed.status.is_none(), "{server}");
             assert_eq!(
                 error.exit_code(),
                 ExitCode::Unreachable,
