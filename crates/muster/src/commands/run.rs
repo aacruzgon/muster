@@ -33,10 +33,25 @@
 //! process refused: it then makes its requests through the newly installed `muster`
 //! (`handover`).
 //!
+//! **A task that follows a procedure** (docs/procedures.md, "Without Rex"): with
+//! `--close-on-success`, exit 0 of a task whose run is live doesn't close it: the server
+//! refuses that close as bad input, and the run is read then. When the run is at a `work`
+//! step, it passes that step instead, with the report file as the step's report and the
+//! evidence the command wrote to `MUSTER_EVIDENCE`, a file of `KEY=VALUE` lines, and releases
+//! the claim the pass left; the run closes the task at its end. A pass the server refuses (missing evidence, a stale head) releases the task
+//! with a note saying why, and `muster run` exits 1; when that release fails too, the report
+//! and the evidence are kept, and the release's failure is the answer. A release that fails
+//! after an accepted pass is only said: the run has the report. When the run is past its
+//! `work` step, or has moved since the command started (sent back to its `work` step, say),
+//! the step isn't the command's to pass: the task is released with the report as a note, and
+//! the run goes on without it. The round the run is in is read before the command starts, for
+//! that comparison.
+//!
 //! Standard output is the command's: everything here goes to stderr.
 
 mod handover;
 
+use core::fmt::Write as _;
 use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io::{self, Read as _, Write as _};
@@ -50,9 +65,11 @@ use std::time::{Duration, Instant};
 
 use muster_api::{
     ActorView, BlockBody, ClaimBody, ClaimResponse, CloseBody, NextClaimBody, NoteBody, NoteView,
-    ReleaseBody, RenewBody, RenewResponse, TaskDetail, TaskView,
+    ProcedureView, ReleaseBody, RenewBody, RenewResponse, TaskDetail, TaskView,
 };
-use muster_core::{BlockedOn, EventVerb, ExitCode, Lease, LeasePolicy, NoteKind, Outcome, TaskId};
+use muster_core::{
+    BlockedOn, EventVerb, ExitCode, Lease, LeasePolicy, NoteKind, Outcome, StepKind, TaskId,
+};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::{Pid, getsid};
 use signal_hook::consts::{
@@ -65,8 +82,8 @@ use signal_hook::low_level::siginfo::Cause;
 
 use self::handover::Handover;
 use super::Context;
-use super::shared;
-use crate::cli::RunArgs;
+use super::shared::{self, evidence};
+use crate::cli::{EvidenceArg, RunArgs};
 use crate::config::Launch;
 use crate::error::CliError;
 
@@ -101,14 +118,18 @@ const MAX_REPORT: usize = 512 * 1024;
 /// Linux caps at 128 KiB; the whole of a longer one is added as the report note.
 const MAX_REASON_ARGUMENT: usize = 64 * 1024;
 
+/// The most of `MUSTER_EVIDENCE` that is read: room for a step's 32 fields of 200 characters.
+const MAX_EVIDENCE: usize = 64 * 1024;
+
 /// How many times the installed `muster` itself asks for a history `musterd` answers busy:
 /// its client sends a busy read twice more. This run's own client doesn't (`muster run` reads
 /// again by itself), so each busy answer from the installed one counts for that many reads,
 /// and a history that stays busy takes about as long either way (GitHub #516).
 const INSTALLED_READS: u32 = 3;
 
-/// How many times the task's history is read while `musterd` answers busy, [`BUSY_PAUSE`]
-/// apart: its pages wait a second for a turn (GitHub #464), so about ten seconds in all.
+/// How many times the task's history, or its run before the command starts, is read while
+/// `musterd` answers busy, [`BUSY_PAUSE`] apart: its pages wait a second for a turn (GitHub
+/// #464), so about ten seconds in all.
 const HISTORY_TRIES: u32 = 5;
 
 /// The pause before a busy history is read again: the busy answer's `Retry-After`.
@@ -146,6 +167,17 @@ enum RunError {
     /// The command can't be waited for.
     #[error("can't wait for the command")]
     Wait(#[source] io::Error),
+    /// `MUSTER_EVIDENCE` has a line that isn't `KEY=VALUE`, or can't be read.
+    #[error("the evidence file {}: {why}", path.display())]
+    Evidence { path: PathBuf, why: String },
+    /// The server refused the pass of the run's step.
+    #[error("`{program}` exited 0, and the pass of `{step}` on {task} was refused: {why}")]
+    PassRefused {
+        task: TaskId,
+        step: String,
+        program: String,
+        why: String,
+    },
     /// The claim is over, and the history that says who ended it stayed busy.
     #[error(
         "the claim on {task} is over, and the server was too busy to read its history and \
@@ -158,7 +190,7 @@ enum RunError {
 impl RunError {
     fn exit_code(&self) -> ExitCode {
         match self {
-            Self::NoAgent => ExitCode::BadInput,
+            Self::NoAgent | Self::Evidence { .. } | Self::PassRefused { .. } => ExitCode::BadInput,
             // A command that isn't there or can't be executed is the caller's to fix.
             Self::Start { source, .. }
                 if matches!(
@@ -277,8 +309,15 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
         .command
         .first()
         .map_or_else(Default::default, |p| p.to_string_lossy().into_owned());
-    // A signal that came while the claim was made: the command isn't there to get it, so it
-    // is for this process, which gives the claim back and goes.
+    // The round the run is in, before the command can move it: a run that moves while the
+    // command runs is not passed on (`run_instead`).
+    let at_start = if args.close_on_success {
+        round_at_start(&ctx, &claimed)
+    } else {
+        Ok(None)
+    };
+    // A signal that came while the claim was made or the run was read: the command isn't there
+    // to get it, so it is for this process, which gives the claim back and goes.
     if let Some(signal) = interrupted(&inbox) {
         let note =
             format!("muster run was interrupted by signal {signal} before `{program}` started");
@@ -288,7 +327,18 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
             signal: Some(signal),
         });
     }
-    let mut child = match start(&ctx, &args.command, &claimed, &run_id, &report.file()) {
+    let at_start = match at_start {
+        Ok(round) => round,
+        Err(e) => {
+            let note = format!(
+                "muster run couldn't read the task's run before starting `{program}`: {}",
+                e.problem().detail()
+            );
+            give_back(&ctx, &handover, &claimed, note);
+            return Err(e);
+        }
+    };
+    let mut child = match start(&ctx, &args.command, &claimed, &run_id, &report) {
         Ok(child) => child,
         Err(e) => {
             give_back(
@@ -313,24 +363,320 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
             return Err(lost);
         }
     }
+    let at = Recording {
+        ctx: &ctx,
+        handover: &handover,
+        claimed: &claimed,
+        ended,
+        program,
+        at_start,
+    };
+    record(&at, &mut report, args)
+}
+
+/// Records how the command ended ([`Record::plan`]), and how to end. A close the server
+/// refuses as bad input may be of a task whose run is live: [`run_instead`] then records what
+/// the run takes.
+fn record(at: &Recording<'_>, report: &mut ReportDir, args: &RunArgs) -> Result<Done, CliError> {
+    let Recording {
+        ctx,
+        handover,
+        claimed,
+        ended,
+        ref program,
+        ..
+    } = *at;
     let record = Record::plan(
-        &program,
+        program,
         ended,
         args.close_on_success,
         args.block_on,
         read_report(&report.file()),
     );
-    match record.write(&ctx, &handover, &claimed) {
-        Ok(did) => {
-            say(format_args!(
-                "{did} {} ({})",
-                claimed.task,
-                ended.describe(&program)
-            ));
-            Ok(Done::of(ended))
-        }
-        Err(e) => unrecorded(&ctx, &handover, &claimed, &mut report, ended, program, e),
+    let closing = match &record {
+        Record::Close { report } => Some(report.clone()),
+        _ => None,
+    };
+    match record.write(ctx, handover, claimed) {
+        Ok(did) => Ok(recorded(did, claimed, ended, program)),
+        Err(e) => match closing {
+            Some(text) if e.exit_code() == ExitCode::BadInput => run_instead(at, report, &text, e),
+            _ => unrecorded(ctx, handover, claimed, report, ended, program.clone(), e),
+        },
     }
+}
+
+/// Says what was recorded, and ends as the command did.
+fn recorded(did: &str, claimed: &ClaimResponse, ended: Ended, program: &str) -> Done {
+    say(format_args!(
+        "{did} {} ({})",
+        claimed.task,
+        ended.describe(program)
+    ));
+    Done::of(ended)
+}
+
+/// What recording a command's end needs.
+struct Recording<'a> {
+    ctx: &'a Context,
+    handover: &'a Handover,
+    claimed: &'a ClaimResponse,
+    ended: Ended,
+    program: String,
+    /// The round the task's run was in when the command started, with `--close-on-success`;
+    /// none without a live run.
+    at_start: Option<Position>,
+}
+
+/// A round of a run: which run, which step, which time the step was entered. A run that has
+/// moved since is in another round, even if back at the same step, and a run detached and
+/// started again is another run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Position {
+    name: String,
+    version: u32,
+    step: String,
+    round: u32,
+    since: jiff::Timestamp,
+}
+
+impl Position {
+    /// The round `task`'s run is in, if the run is live.
+    fn of(task: TaskView) -> Option<Self> {
+        task.procedure
+            .filter(|run| run.ended.is_none())
+            .map(|run| Self {
+                name: run.name,
+                version: run.version,
+                step: run.step,
+                round: run.round,
+                since: run.since,
+            })
+    }
+}
+
+/// The round the claimed task's run is in before the command starts: what [`run_instead`]
+/// holds the run to afterwards. A busy answer is no answer: it is read again [`BUSY_PAUSE`]
+/// later, up to [`HISTORY_TRIES`] times, as the history is.
+fn round_at_start(ctx: &Context, claimed: &ClaimResponse) -> Result<Option<Position>, CliError> {
+    let mut tries = HISTORY_TRIES;
+    loop {
+        match ctx.client.task_detail(&claimed.task, false, false) {
+            Ok(detail) => return Ok(Position::of(detail.task)),
+            Err(e) => {
+                let e = CliError::from(e);
+                tries -= 1;
+                if e.exit_code() != ExitCode::Busy || tries == 0 {
+                    return Err(e);
+                }
+                thread::sleep(BUSY_PAUSE);
+            }
+        }
+    }
+}
+
+/// The close of exit 0 was refused (`refused`): if the task's run is live, the close never
+/// could be, and the run takes the end instead (the module's docs). A run at a `work` step in
+/// the round it was in when the command started is passed, with the report `text` and the
+/// evidence file. A run past its `work` step, or one that moved while the command ran (sent
+/// back to its `work` step, say), is left to itself: the task is released with the report as
+/// a note. A task with no live run ends as the refusal does.
+fn run_instead(
+    at: &Recording<'_>,
+    report: &mut ReportDir,
+    text: &str,
+    refused: CliError,
+) -> Result<Done, CliError> {
+    let Recording {
+        ctx,
+        handover,
+        claimed,
+        ended,
+        ref program,
+        ref at_start,
+    } = *at;
+    let unrecorded = |report: &mut ReportDir, e| {
+        unrecorded(ctx, handover, claimed, report, ended, program.clone(), e)
+    };
+    let leave = |report: &mut ReportDir, why: String| {
+        say(format_args!("{why}"));
+        // The evidence the command wrote, as far as it reads, goes in the note with the report.
+        let given = read_evidence(&report.evidence()).unwrap_or_default();
+        let release = Record::Release {
+            note: Some(format!(
+                "{}; {why}\n\n{}{text}",
+                ended.describe(program),
+                evidence_lines(&given)
+            )),
+            kind: NoteKind::Report,
+        };
+        match release.write(ctx, handover, claimed) {
+            Ok(did) => Ok(recorded(did, claimed, ended, program)),
+            Err(e) => unrecorded(report, e),
+        }
+    };
+    let (now, work) = match live_step(ctx, handover, claimed) {
+        Ok(Some(live)) => live,
+        Ok(None) => return unrecorded(report, refused),
+        Err(e) => return unrecorded(report, e),
+    };
+    if !work {
+        let why = format!(
+            "the run is at `{}`, past its work step, so muster run leaves the task to it",
+            now.step
+        );
+        return leave(report, why);
+    }
+    if at_start.as_ref() != Some(&now) {
+        let why = format!(
+            "the run entered `{}` (round {}) at {}, while `{program}` ran, so muster run doesn't \
+             pass it and leaves the task to the run",
+            now.step, now.round, now.since
+        );
+        return leave(report, why);
+    }
+    // A release that fails as well leaves the task held: the report and the evidence are
+    // kept, and the run ends as a write that fails does.
+    let refuse = |report: &mut ReportDir, e: RunError, given: &[EvidenceArg]| {
+        let release = Record::Release {
+            note: Some(refused_note(&e, given, text)),
+            kind: NoteKind::Progress,
+        };
+        match release.write(ctx, handover, claimed) {
+            Ok(did) => {
+                say(format_args!("{did} {}", claimed.task));
+                Err(e.into())
+            }
+            Err(failed) => {
+                say(format_args!("{e}"));
+                unrecorded(report, failed)
+            }
+        }
+    };
+    let evidence = match read_evidence(&report.evidence()) {
+        Ok(evidence) => evidence,
+        Err(why) => {
+            let path = report.evidence();
+            return refuse(report, RunError::Evidence { path, why }, &[]);
+        }
+    };
+    let pass = Record::Pass {
+        step: now.step.clone(),
+        evidence: evidence.clone(),
+        report: text.to_owned(),
+    };
+    match pass.write(ctx, handover, claimed) {
+        Ok(did) => Ok(recorded(did, claimed, ended, program)),
+        Err(e) if e.exit_code() == ExitCode::BadInput => {
+            let why = RunError::PassRefused {
+                task: claimed.task.clone(),
+                step: now.step,
+                program: program.clone(),
+                why: e.problem().detail().to_owned(),
+            };
+            refuse(report, why, &evidence)
+        }
+        Err(e) => unrecorded(report, e),
+    }
+}
+
+/// The note a release leaves when a pass couldn't be made: why, the evidence it was given,
+/// then the report, which would otherwise be lost.
+fn refused_note(why: &RunError, evidence: &[EvidenceArg], report: &str) -> String {
+    format!(
+        "muster run didn't pass the run's step: {why}\n\n{}{report}",
+        evidence_lines(evidence)
+    )
+}
+
+/// `Evidence:`, a `KEY=VALUE` line for each field, and a blank line; nothing for none.
+fn evidence_lines(evidence: &[EvidenceArg]) -> String {
+    let mut lines = String::new();
+    if !evidence.is_empty() {
+        lines.push_str("Evidence:\n");
+        for given in evidence {
+            let _ = writeln!(lines, "{}={}", given.key, given.value);
+        }
+        lines.push('\n');
+    }
+    lines
+}
+
+/// The round the task's run is in now, if the run is live, and whether its step is a `work`
+/// step: what `--close-on-success` passes instead of closing the task. Read as every request
+/// of the run is, through the installed `muster` once the server refuses this one, and by the
+/// definition version the run pins.
+fn live_step(
+    ctx: &Context,
+    handover: &Handover,
+    claimed: &ClaimResponse,
+) -> Result<Option<(Position, bool)>, CliError> {
+    let id = claimed.task.to_string();
+    let detail = handover.request(
+        || Ok(ctx.client.task_detail(&claimed.task, false, false)?),
+        |installed| {
+            let shown = installed.muster(ctx, claimed, &["show", &id], "")?;
+            serde_json::from_slice::<TaskDetail>(&shown)
+                .map_err(|e| CliError::command(ExitCode::Internal, e))
+        },
+    )?;
+    let Some(now) = Position::of(detail.task) else {
+        return Ok(None);
+    };
+    let project = &claimed.task.project;
+    let definition = handover.request(
+        || evidence::definition(ctx, project, &now.name, Some(now.version)),
+        |installed| {
+            let version = now.version.to_string();
+            let project = project.to_string();
+            let shown = installed.muster(
+                ctx,
+                claimed,
+                &[
+                    "--project",
+                    &project,
+                    "procedure",
+                    "show",
+                    &now.name,
+                    "--version",
+                    &version,
+                ],
+                "",
+            )?;
+            serde_json::from_slice::<ProcedureView>(&shown)
+                .map_err(|e| CliError::command(ExitCode::Internal, e))
+        },
+    )?;
+    let work = definition
+        .definition
+        .step
+        .iter()
+        .find(|s| s.name == now.step)
+        .is_some_and(|s| s.kind.known() == Some(&StepKind::Work));
+    Ok(Some((now, work)))
+}
+
+/// The evidence the command wrote to `MUSTER_EVIDENCE`: one `KEY=VALUE` per line, blank
+/// lines skipped. No file is no evidence, which the server refuses if the step needs some. At
+/// most [`MAX_EVIDENCE`] bytes, read as the report is: never through a link, never waiting.
+fn read_evidence(path: &Path) -> Result<Vec<EvidenceArg>, String> {
+    let bytes = match read_private(path, MAX_EVIDENCE) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if bytes.len() > MAX_EVIDENCE {
+        return Err(format!("it is over {} KiB", MAX_EVIDENCE / 1024));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "it isn't UTF-8 text".to_owned())?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(n, line)| {
+            line.parse::<EvidenceArg>()
+                .map_err(|e| format!("line {}: {e}", n + 1))
+        })
+        .collect()
 }
 
 /// How to end when the write that records the exit failed with `e`. A command that had closed
@@ -507,7 +853,7 @@ fn start(
     command: &[OsString],
     claimed: &ClaimResponse,
     run_id: &str,
-    report: &Path,
+    report: &ReportDir,
 ) -> Result<Child, RunError> {
     let (program, arguments) = command.split_first().map_or_else(
         || (OsString::new(), &[][..]),
@@ -521,7 +867,8 @@ fn start(
         .env("MUSTER_PROJECT", claimed.task.project.to_string())
         .env("MUSTER_LAUNCHER", LAUNCHER)
         .env("MUSTER_RUN", run_id)
-        .env("MUSTER_REPORT", report)
+        .env("MUSTER_REPORT", report.file())
+        .env("MUSTER_EVIDENCE", report.evidence())
         .spawn()
         .map_err(|source| RunError::Start {
             program: program.to_string_lossy().into_owned(),
@@ -823,6 +1170,13 @@ enum Record {
         reason: String,
         report: Option<String>,
     },
+    /// `step pass ID STEP --evidence ... --report -`: a live run's step, where a close would
+    /// be refused.
+    Pass {
+        step: String,
+        evidence: Vec<EvidenceArg>,
+        report: String,
+    },
 }
 
 impl Record {
@@ -900,6 +1254,14 @@ impl Record {
                 )?;
                 Ok("closed")
             }
+            Self::Pass {
+                step,
+                evidence,
+                report,
+            } => {
+                pass(ctx, handover, claimed, &step, &evidence, &report)?;
+                Ok("passed the run's step on")
+            }
             Self::Release { note, kind } => {
                 let body = ReleaseBody {
                     token: claimed.token.clone(),
@@ -955,6 +1317,65 @@ impl Record {
     }
 }
 
+/// [`Record::Pass`]: the run's step passed with the claim's token, as `muster step pass` does,
+/// then the claim released if the pass left it held, as it does unless it ended the run: the
+/// claim doesn't outlive the command, and a run that comes back to its `work` step finds the
+/// task ready for whoever is next.
+fn pass(
+    ctx: &Context,
+    handover: &Handover,
+    claimed: &ClaimResponse,
+    step: &str,
+    evidence: &[EvidenceArg],
+    report: &str,
+) -> Result<(), CliError> {
+    let id = claimed.task.to_string();
+    let task = handover.request(
+        || {
+            super::step::pass(
+                ctx,
+                &claimed.task,
+                step,
+                evidence,
+                Some(report.to_owned()),
+                Some(claimed.token.clone()),
+                false,
+            )
+        },
+        |by| {
+            let given: Vec<String> = evidence
+                .iter()
+                .map(|e| format!("--evidence={}={}", e.key, e.value))
+                .collect();
+            let mut pass = vec!["step", "pass", &id, step];
+            pass.extend(given.iter().map(String::as_str));
+            pass.extend(["--report", "-"]);
+            let shown = by.muster(ctx, claimed, &pass, report)?;
+            serde_json::from_slice::<TaskView>(&shown)
+                .map_err(|e| CliError::command(ExitCode::Internal, e))
+        },
+    )?;
+    let held = task
+        .claim
+        .is_some_and(|c| c.agent == *ctx.agent() && c.epoch == claimed.epoch);
+    if held {
+        let release = Record::Release {
+            note: None,
+            kind: NoteKind::Progress,
+        };
+        // The pass is recorded, report and all: a claim left held only runs out with its
+        // lease, so a failed release is said and the run ends as the command did.
+        if let Err(e) = release.write(ctx, handover, claimed) {
+            crate::print_problem(&e.problem(), ctx.output);
+            say(format_args!(
+                "passed `{step}` on {}, but couldn't release the claim: it ends with its lease",
+                claimed.task
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The `--note-kind` of the two kinds a run's release writes.
 fn kind_argument(kind: NoteKind) -> &'static str {
     if kind == NoteKind::Report {
@@ -991,13 +1412,26 @@ impl ReportDir {
         self.path.join("report.md")
     }
 
-    /// Keeps a report that couldn't be recorded, and says where it is.
+    /// The evidence file's path, `MUSTER_EVIDENCE`. The command makes the file, or doesn't.
+    fn evidence(&self) -> PathBuf {
+        self.path.join("evidence")
+    }
+
+    /// Keeps a report, and an evidence file, that couldn't be recorded, and says where they
+    /// are.
     fn keep_if_written(&mut self) {
         if read_report(&self.file()).is_some() {
             self.keep = true;
             say(format_args!(
                 "the report wasn't recorded; it is in {}",
                 self.file().display()
+            ));
+        }
+        if std::fs::symlink_metadata(self.evidence()).is_ok() {
+            self.keep = true;
+            say(format_args!(
+                "the evidence wasn't recorded; it is in {}",
+                self.evidence().display()
             ));
         }
     }
@@ -1016,22 +1450,7 @@ impl Drop for ReportDir {
 /// [`MAX_REPORT`] bytes of it, and what isn't UTF-8 is replaced. A file that can't be read
 /// is said on stderr and counts as none, so the task is still recorded.
 fn read_report(path: &Path) -> Option<String> {
-    let read = || -> io::Result<Vec<u8>> {
-        // Never through a symbolic link, which would record a file the command only named,
-        // and without waiting: opening a FIFO would wait for a writer that never comes.
-        // What was opened is then checked, so nothing can be swapped in after the check.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("not a regular file"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_REPORT as u64 + 1).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
-    match read() {
+    match read_private(path, MAX_REPORT) {
         Ok(bytes) => report_text(&bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -1039,6 +1458,23 @@ fn read_report(path: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// Up to `max` bytes of the file at `path`, and one more if it is longer, read never through
+/// a symbolic link, which would record a file the command only named, and without waiting:
+/// opening a FIFO would wait for a writer that never comes. What was opened is then checked,
+/// so nothing can be swapped in after the check.
+fn read_private(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn report_text(bytes: &[u8]) -> Option<String> {

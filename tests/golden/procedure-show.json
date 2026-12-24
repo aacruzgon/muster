@@ -1,0 +1,88 @@
+{
+  "defined_at": "2026-11-24T00:00:00.02Z",
+  "defined_by": "mac:human",
+  "definition": {
+    "description": "A code task from claim to merge",
+    "head": "head",
+    "name": "pr",
+    "on_new_head": "ci",
+    "start": {
+      "evidence": {
+        "issue": "int"
+      }
+    },
+    "step": [
+      {
+        "breach": false,
+        "evidence": {
+          "branch": "text",
+          "head": "sha",
+          "pr": "int"
+        },
+        "kind": "work",
+        "name": "build",
+        "next": "ci"
+      },
+      {
+        "breach": false,
+        "by": "not_author",
+        "evidence": {
+          "head": "sha"
+        },
+        "kind": "check",
+        "name": "ci",
+        "next": "audit",
+        "on_fail": "build"
+      },
+      {
+        "breach": false,
+        "evidence": {
+          "head": "sha"
+        },
+        "kind": "task",
+        "name": "audit",
+        "next": "decisions",
+        "on_fail": "build",
+        "task": {
+          "body": "Audit PR #{pr} at {head}.\n",
+          "exclude": "authors",
+          "labels": [
+            "audit"
+          ],
+          "title": "Audit PR #{pr}: {title}"
+        }
+      },
+      {
+        "breach": false,
+        "evidence": {},
+        "kind": "decision",
+        "name": "decisions",
+        "next": "merge",
+        "on_fail": "build"
+      },
+      {
+        "breach": true,
+        "by": "not_author",
+        "evidence": {
+          "head": "sha",
+          "merge": "sha"
+        },
+        "kind": "record",
+        "name": "merge",
+        "next": "issue"
+      },
+      {
+        "breach": false,
+        "by": "not_author",
+        "evidence": {
+          "issue_closed": "int"
+        },
+        "kind": "record",
+        "name": "issue"
+      }
+    ]
+  },
+  "name": "pr",
+  "project": "uwb",
+  "version": 1
+}

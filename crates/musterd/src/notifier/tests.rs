@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, HistoryEntry, Lease,
-    Link, NewNotice, Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, Priority, Project,
-    ProjectKey, ProjectName, PushTarget, RepoMatch, SearchText, Subscription, Task, TaskId,
-    TaskKind, Title, Versionstamp,
+    AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, EventVerb,
+    HistoryEntry, HistoryPosition, Lease, Link, NewNotice, Note, NoteKind, Notice, NoticeKind,
+    NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RepoMatch,
+    SearchText, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -47,6 +47,12 @@ pub(crate) struct Hooked {
     owed_reads: Mutex<Vec<(AgentId, NoticeNumber)>>,
     /// What the coming writes of notices do, the first first; they succeed once it is empty.
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
+    /// How many pages of a task's history were read.
+    shows: std::sync::atomic::AtomicUsize,
+    /// Where each read of a task's history (`show`) read its events on from.
+    shown_after: Mutex<Vec<Option<HistoryPosition>>>,
+    /// While set, every read of a task's history fails.
+    failing_shows: std::sync::atomic::AtomicBool,
     /// How many times the unread inboxes were read.
     pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
     /// The reads of the feed and the writes of notices, in order.
@@ -138,6 +144,9 @@ impl Hooked {
             counter_unreadable: std::sync::atomic::AtomicBool::new(false),
             owed_reads: Mutex::new(Vec::new()),
             notice_faults: Mutex::new(VecDeque::new()),
+            shows: std::sync::atomic::AtomicUsize::new(0),
+            shown_after: Mutex::new(Vec::new()),
+            failing_shows: std::sync::atomic::AtomicBool::new(false),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
             feed_calls: Mutex::new(Vec::new()),
             read_delay: Mutex::new(Duration::ZERO),
@@ -286,6 +295,17 @@ impl Store for Hooked {
         self.inner.events(id).await
     }
     async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.shows.fetch_add(1, SeqCst);
+        if let Some(events) = &request.events {
+            self.shown_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(events.after);
+        }
+        if self.failing_shows.load(SeqCst) {
+            return Err(muster_store::StoreError::Unavailable("no history".into()));
+        }
         self.inner.show(id, request).await
     }
     fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
@@ -1538,7 +1558,7 @@ fn pushes_in(log: &Path) -> Vec<(String, Vec<String>)> {
 }
 
 /// A `rex` stand-in that logs every push to the file it returns, as [`pushes_in`] reads it,
-/// and whose first push to `hangs` then hangs for 30 s. Pushes run at once here, and the
+/// and whose first push to `hangs` then hangs for 10 minutes. Pushes run at once here, and the
 /// Mac's `sh` writes a `printf`'s pieces one by one, so each push's record is put together
 /// first and appended in one write.
 fn rex_logging_pushes(fx: &Fx, hangs: &str) -> PathBuf {
@@ -1550,7 +1570,7 @@ fn rex_logging_pushes(fx: &Fx, hangs: &str) -> PathBuf {
         &format!(
             "#!/bin/sh\nrecord=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
              cat \"$record\" >> '{}'\nrm -f \"$record\"\n\
-             if [ \"$2\" = {hangs} ] && mkdir '{}' 2>/dev/null; then exec sleep 30; fi\n",
+             if [ \"$2\" = {hangs} ] && mkdir '{}' 2>/dev/null; then exec sleep 600; fi\n",
             log.display(),
             marker.display()
         ),
@@ -1567,7 +1587,8 @@ fn rex_logging_pushes(fx: &Fx, hangs: &str) -> PathBuf {
 async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    let hang = Duration::from_secs(5);
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
     fx.state.notices().set_push_timeout(hang);
     let log = rex_logging_pushes(&fx, "mac:slow");
     let slow = fx.task().await;
@@ -1576,37 +1597,40 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     let fast = fx.task().await;
     let _ = fx.claim("mac:fast", &fast).await;
     fx.push_to_rex("mac:fast").await;
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    clock.start(&mut fx).await;
+    fx.all_passed().await;
     let before = read_cursor(&fx.cursor_path()).unwrap();
-    let started = std::time::Instant::now();
-    let notes = 8;
-    for _ in 0..notes {
-        fx.note("mac:orch", &slow).await;
-        fx.note("mac:orch", &fast).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    // The batch goes out at the loop's first wake past its window: the poll, a second.
-    tokio::time::sleep(Duration::from_millis(2_000)).await;
-    assert!(
-        started.elapsed() < hang,
-        "the check ran before the hang ended"
-    );
-
-    let pushes = pushes_in(&log);
     let to = |who: &str| -> Vec<Vec<String>> {
-        pushes
-            .iter()
+        pushes_in(&log)
+            .into_iter()
             .filter(|(w, _)| w == who)
-            .map(|(_, n)| n.clone())
+            .map(|(_, n)| n)
             .collect()
     };
-    let told: usize = to("mac:fast").iter().map(Vec::len).sum();
-    assert_eq!(
-        told, notes,
-        "every note to mac:fast pushed while mac:slow's push hung: {pushes:?}"
-    );
-    assert!(to("mac:fast").len() >= 2, "{pushes:?}");
+    // A batch a round: mac:slow's first push hangs, and mac:fast's go on behind it. The clock
+    // never reaches the hang's timeout here.
+    let notes = 4;
+    for round in 1..=notes {
+        fx.note("mac:orch", &slow).await;
+        fx.note("mac:orch", &fast).await;
+        clock.poll(&fx).await;
+        fx.told("mac:slow", round).await;
+        fx.told("mac:fast", round).await;
+        clock.window_over(&fx).await;
+        until("mac:fast's push while mac:slow's hangs", async || {
+            to("mac:fast").concat().len() == round && !to("mac:slow").is_empty()
+        })
+        .await;
+        // Logged, a push still has to end before the recipient's next batch can go.
+        until("mac:fast's push to end", async || {
+            fx.all_owed()
+                .await
+                .iter()
+                .all(|(who, ..)| who == "mac:slow")
+        })
+        .await;
+    }
+    assert_eq!(to("mac:fast").len(), notes, "a push a batch");
     assert_eq!(to("mac:slow").len(), 1, "one push to mac:slow at a time");
     assert_eq!(
         read_cursor(&fx.cursor_path()).unwrap(),
@@ -1615,8 +1639,8 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     );
 
     // The hang ends at its timeout; mac:slow's next batch follows, and the cursor passes all.
-    tokio::time::sleep((hang + Duration::from_millis(3_000)).saturating_sub(started.elapsed()))
-        .await;
+    clock.advance(hang).await;
+    fx.all_passed().await;
     let pushes = pushes_in(&log);
     let slow_pushes: Vec<Vec<String>> = pushes
         .iter()
@@ -1636,16 +1660,6 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
         in_order,
         "mac:slow's notices in order"
     );
-    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
-    let newest = fx
-        .mem
-        .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
-        .await
-        .unwrap()
-        .last()
-        .unwrap()
-        .versionstamp;
-    assert_eq!(Some(cursor), newest.next());
 }
 
 /// A stop while one recipient's push hangs, with its next notices held behind it, leaves
@@ -1782,7 +1796,8 @@ impl Fx {
 
 /// A backlog of several pages is handled a page at a time (#236): the first page's notices
 /// are written before the second page is read, the next page follows at once rather than at
-/// the next poll, every notice is written once, and the cursor passes the last commit.
+/// the next poll (no poll comes while the clock is stopped), every notice is written once, and
+/// the cursor passes the last commit.
 #[tokio::test]
 async fn a_backlog_is_handled_a_page_at_a_time() {
     let mut fx = Fx::new().await;
@@ -1794,23 +1809,14 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
     for _ in 0..notes {
         fx.note("mac:orch", &task).await;
     }
-    let started = std::time::Instant::now();
-    fx.start();
-    let mut told = Vec::new();
-    for _ in 0..200 {
-        told = fx.whole_inbox("mac:w1").await;
-        if told.len() >= notes {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(told.len(), notes, "every note told once");
-    // Six pages: a poll each would take five seconds.
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the pages followed one another: {:?}",
-        started.elapsed()
-    );
+    let clock = StoppedClock::new();
+    // The first poll reads the first page; the clock never moves, so the rest can't wait for
+    // another.
+    clock.start(&mut fx).await;
+    fx.told("mac:w1", notes).await;
+    // The task's history was read once for each page of its notes, not for each note.
+    let shows = fx.store.shows.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((1..=8).contains(&shows), "{shows}");
     let calls = fx
         .store
         .feed_calls
@@ -1826,22 +1832,103 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
     let full_reads = calls.iter().filter(|c| **c == FeedCall::Read(page)).count();
     assert!(full_reads >= 5, "{calls:?}");
 
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    clock.window_over(&fx).await;
+    fx.all_passed().await;
     assert_eq!(fx.whole_inbox("mac:w1").await.len(), notes, "nothing twice");
-    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
-    let mut newest = None;
-    let mut since = Versionstamp::ZERO;
-    loop {
-        let sets = fx
-            .mem
-            .changes_since(since, NonZeroU32::new(1000).unwrap())
-            .await
-            .unwrap();
-        let Some(last) = sets.last() else { break };
-        newest = Some(last.versionstamp);
-        since = last.versionstamp.next().unwrap();
+}
+
+/// Tokio's clock, stopped until the test moves it: the notifier's polls, a push's timeout and
+/// the retry's sweeps come when the test says, however slow the machine is. Everything else runs
+/// as ever, the `rex` stand-ins and the batch window ([`Timestamp::now`]) included, so a test
+/// waits for those by what they did ([`until`]).
+///
+/// A paused clock moves on by itself whenever the runtime is idle, except while a blocking task
+/// runs ([`tokio::time::pause`], "Preventing auto-advance"): this holds one until it is dropped.
+struct StoppedClock {
+    _held: std::sync::mpsc::Sender<()>,
+}
+
+impl StoppedClock {
+    fn new() -> Self {
+        tokio::time::pause();
+        let (held, dropped) = std::sync::mpsc::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || dropped.recv()));
+        Self { _held: held }
     }
-    assert_eq!(Some(cursor), newest.and_then(Versionstamp::next));
+
+    /// Moves the clock `by`, and by the millisecond more that tokio rounds a timer's end up to.
+    async fn advance(&self, by: Duration) {
+        tokio::time::advance(by + Duration::from_millis(1)).await;
+    }
+
+    /// Starts the notifier, and waits until its first poll has read the feed. The clock moves
+    /// only until then.
+    async fn start(&self, fx: &mut Fx) {
+        let before = fx.store.feed_reads();
+        fx.start();
+        until("the first poll", async || {
+            self.advance(Duration::ZERO).await;
+            fx.store.feed_reads() > before
+        })
+        .await;
+    }
+
+    /// Lets the notifier poll once, and waits until it has read the feed.
+    async fn poll(&self, fx: &Fx) {
+        let before = fx.store.feed_reads();
+        self.advance(super::POLL).await;
+        until("a poll", async || fx.store.feed_reads() > before).await;
+    }
+
+    /// Waits until every notice written before the call has left its batch window, for a push or
+    /// to wait behind one. The window is over once its real time has passed, and the notifier
+    /// looks after each poll: the second poll's read comes after the look that followed the
+    /// first's.
+    async fn window_over(&self, fx: &Fx) {
+        let window = Duration::try_from(fx.state.config().notifier_batch).unwrap();
+        real_time(window + Duration::from_millis(1)).await;
+        self.poll(fx).await;
+        self.poll(fx).await;
+    }
+}
+
+/// Lets `wait` of real time pass, whether or not tokio's clock is stopped.
+async fn real_time(wait: Duration) {
+    tokio::task::spawn_blocking(move || std::thread::sleep(wait))
+        .await
+        .unwrap();
+}
+
+/// Waits in real time until `done`. The minute it gives up after is no part of what a test
+/// checks: it is for a `done` that never comes.
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done().await {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "still waiting for {what}"
+        );
+        real_time(Duration::from_millis(10)).await;
+    }
+}
+
+impl Fx {
+    /// Waits until `who`'s inbox holds `n` notices.
+    async fn told(&self, who: &str, n: usize) {
+        until("the notices", async || {
+            self.whole_inbox(who).await.len() >= n
+        })
+        .await;
+    }
+
+    /// Waits until the cursor has passed every commit made: every push of theirs has ended.
+    async fn all_passed(&self) {
+        let passed = self.newest_stamp().await.and_then(Versionstamp::next);
+        until("the cursor to pass every commit", async || {
+            read_cursor(&self.cursor_path()).unwrap() == passed
+        })
+        .await;
+    }
 }
 
 /// A push that hangs through a backlog of many pages never slows the catch-up (#219, #236):
@@ -1852,26 +1939,12 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
 async fn a_hanging_push_never_slows_the_catch_up_and_no_push_passes_the_cap() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    let hang = Duration::from_secs(2);
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
     fx.state.notices().set_push_timeout(hang);
-    *fx.store
-        .read_delay
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Duration::from_millis(40);
-    // Every push is logged, then hangs until its timeout.
-    let log = fx.dir.path().join("calls");
-    let program = fx.dir.path().join("rex-agent");
-    muster_testkit::script::write_executable(
-        &program,
-        &format!(
-            "#!/bin/sh\nrecord=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
-             cat \"$record\" >> '{}'\nrm -f \"$record\"\nexec sleep 30\n",
-            log.display()
-        ),
-    );
-    fx.state.notices().set_rex_program(program.into_os_string());
+    // The first two pushes hang until their timeout: all there are here.
+    let log = rex_hanging_on(&fx, "mac:w1", &[1, 2]);
     fx.push_to_rex("mac:w1").await;
-    let page = usize::try_from(super::PAGE.get()).unwrap();
     // Notes, spread over tasks so that no task's history grows long.
     let mut tasks = Vec::new();
     for _ in 0..20 {
@@ -1879,47 +1952,42 @@ async fn a_hanging_push_never_slows_the_catch_up_and_no_push_passes_the_cap() {
         let _ = fx.claim("mac:w1", &task).await;
         tasks.push(task);
     }
-    let notes = page * 25;
-    for i in 0..notes {
-        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
-    }
-    fx.start();
-    let mut told = Vec::new();
-    for _ in 0..600 {
-        told = fx.whole_inbox("mac:w1").await;
-        if told.len() >= notes {
-            break;
+    fx.note("mac:orch", &tasks[0]).await;
+    clock.start(&mut fx).await;
+    fx.told("mac:w1", 1).await;
+    clock.window_over(&fx).await;
+    pushes_made(&log, 1).await;
+
+    // Two backlogs while it hangs, each its own batch. One poll finds each; then the clock
+    // stands still, so a page that waited for the next poll, or for the push to end, would
+    // never be read.
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    let mut notes = 1;
+    for _ in 0..2 {
+        for i in 0..page * 12 {
+            fx.note("mac:orch", &tasks[i % tasks.len()]).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        notes += page * 12;
+        clock.poll(&fx).await;
+        fx.told("mac:w1", notes).await;
+        clock.window_over(&fx).await;
     }
+    let told = fx.whole_inbox("mac:w1").await;
     assert_eq!(told.len(), notes, "every note told");
     let numbers: BTreeSet<NoticeNumber> = told.iter().map(|n| n.number).collect();
     assert_eq!(numbers.len(), notes, "each once");
+    assert_eq!(pushes_in(&log).len(), 1, "the first push still hangs");
 
-    // No read of the backlog waited for the poll: the catch-up never paused.
-    let reads = fx
-        .store
-        .reads
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let last_full = reads.iter().rposition(|(_, n)| *n == page).unwrap();
-    let longest = longest_gap(reads[..=last_full].iter().map(|(at, _)| *at));
-    assert!(
-        longest < Duration::from_millis(800),
-        "the catch-up paused while the push hung: longest gap {longest:?}"
-    );
-
-    // The first push and the one after it both hang; once both have timed out, each push
-    // carried at most the cap, none twice, and every notice not delivered is still owed.
-    tokio::time::sleep(hang * 2 + Duration::from_millis(1_500)).await;
+    // It times out, and so does the one after it: each push carried at most the cap, none
+    // twice, and every notice not delivered is still owed.
+    clock.advance(hang).await;
+    pushes_made(&log, 2).await;
+    clock.advance(hang).await;
+    fx.all_passed().await;
     let pushes = pushes_in(&log);
-    assert!(pushes.len() >= 2, "{pushes:?}");
-    assert!(
-        pushes.iter().all(|(_, n)| n.len() <= super::HOLD),
-        "a push took more than {}: {:?}",
-        super::HOLD,
-        pushes.iter().map(|(_, n)| n.len()).collect::<Vec<_>>()
+    assert_eq!(
+        pushes.iter().map(|(_, n)| n.len()).collect::<Vec<_>>(),
+        [1, super::HOLD]
     );
     let lines: Vec<String> = pushes.into_iter().flat_map(|(_, n)| n).collect();
     let once: BTreeSet<&String> = lines.iter().collect();
@@ -1937,14 +2005,32 @@ async fn a_hanging_push_never_slows_the_catch_up_and_no_push_passes_the_cap() {
     }
 }
 
-/// The longest time between one instant and the next.
-fn longest_gap(instants: impl Iterator<Item = std::time::Instant>) -> Duration {
-    let instants: Vec<std::time::Instant> = instants.collect();
-    instants
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .max()
-        .unwrap_or_default()
+/// One window's batch of more than the cap, to a recipient with no push running, goes out as
+/// pushes of at most [`super::HOLD`]: the rest is left owed and read back. The first poll
+/// catches up on every note, a change set each, and the window can't end before the next poll,
+/// which comes only when the clock moves.
+#[tokio::test]
+async fn a_windows_batch_past_the_cap_is_pushed_a_page_at_a_time() {
+    let hold = super::HOLD;
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let clock = StoppedClock::new();
+    // No push here hangs: none has the number 0.
+    let log = rex_hanging_on(&fx, "mac:w1", &[0]);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.push_to_rex("mac:w1").await;
+    let notes = hold * 2 + 50;
+    for _ in 0..notes {
+        fx.note("mac:orch", &task).await;
+    }
+    clock.start(&mut fx).await;
+    fx.told("mac:w1", notes).await;
+    clock.window_over(&fx).await;
+    fx.all_passed().await;
+    let sizes: Vec<usize> = pushes_in(&log).iter().map(|(_, n)| n.len()).collect();
+    assert!(sizes.iter().all(|n| *n <= hold), "{sizes:?}");
+    assert_eq!(sizes.iter().sum::<usize>(), notes, "each once: {sizes:?}");
 }
 
 /// A recipient's notices that come while its push hangs: the first [`super::HOLD`] wait in
@@ -1956,7 +2042,8 @@ async fn notices_past_the_cap_while_a_push_hangs(extra: usize) {
     let hold = super::HOLD;
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    let hang = Duration::from_secs(3);
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
     fx.state.notices().set_push_timeout(hang);
     let log = rex_logging_pushes(&fx, "mac:slow");
     let slow = fx.task().await;
@@ -1965,8 +2052,6 @@ async fn notices_past_the_cap_while_a_push_hangs(extra: usize) {
     let fast = fx.task().await;
     let _ = fx.claim("mac:fast", &fast).await;
     fx.push_to_rex("mac:fast").await;
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let to = |who: &str| -> Vec<Vec<String>> {
         pushes_in(&log)
             .into_iter()
@@ -1976,34 +2061,36 @@ async fn notices_past_the_cap_while_a_push_hangs(extra: usize) {
     };
     // mac:slow's first push, of one notice, hangs.
     fx.note("mac:orch", &slow).await;
-    for _ in 0..60 {
-        if !to("mac:slow").is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let started = std::time::Instant::now();
-    assert_eq!(to("mac:slow").len(), 1);
+    clock.start(&mut fx).await;
+    fx.told("mac:slow", 1).await;
+    clock.window_over(&fx).await;
+    pushes_made(&log, 1).await;
     for _ in 0..hold + extra {
         fx.note("mac:orch", &slow).await;
     }
     fx.note("mac:orch", &fast).await;
-    for _ in 0..60 {
-        if !to("mac:fast").is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(started.elapsed() < hang, "checked before the hang ended");
+    clock.poll(&fx).await;
+    fx.told("mac:slow", 1 + hold + extra).await;
+    fx.told("mac:fast", 1).await;
+    clock.window_over(&fx).await;
+    pushes_made(&log, 2).await;
     assert_eq!(
         to("mac:fast").concat().len(),
         1,
         "mac:fast pushed meanwhile"
     );
     assert_eq!(to("mac:slow").len(), 1, "mac:slow's push still hangs");
+    // Logged, a push still has to end; one that hadn't when the clock moves would time out.
+    until("mac:fast's push to end", async || {
+        fx.all_owed()
+            .await
+            .iter()
+            .all(|(who, ..)| who == "mac:slow")
+    })
+    .await;
 
-    tokio::time::sleep((hang + Duration::from_millis(2_500)).saturating_sub(started.elapsed()))
-        .await;
+    clock.advance(hang).await;
+    fx.all_passed().await;
     let inbox: Vec<Notice> = fx.whole_inbox("mac:slow").await;
     assert_eq!(inbox.len(), 1 + hold + extra);
     let in_order: Vec<String> = inbox
@@ -2028,20 +2115,6 @@ async fn notices_past_the_cap_while_a_push_hangs(extra: usize) {
         [("mac:slow".to_owned(), inbox[0].number.get(), 1)],
         "only the push that timed out is owed"
     );
-    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
-    let mut newest = None;
-    let mut since = Versionstamp::ZERO;
-    loop {
-        let sets = fx
-            .mem
-            .changes_since(since, NonZeroU32::new(1000).unwrap())
-            .await
-            .unwrap();
-        let Some(last) = sets.last() else { break };
-        newest = Some(last.versionstamp);
-        since = last.versionstamp.next().unwrap();
-    }
-    assert_eq!(Some(cursor), newest.and_then(Versionstamp::next));
 }
 
 /// Exactly the cap waits in memory and goes out as one push; nothing is read back.
@@ -2063,7 +2136,7 @@ async fn a_long_hangs_notices_are_read_back_a_page_at_a_time() {
 }
 
 /// A `rex` stand-in that logs every push as [`rex_logging_pushes`] does, and whose pushes to
-/// `who` numbered in `hang` (counted from 1) hang for 30 s. It counts a push before it logs
+/// `who` numbered in `hang` (counted from 1) hang for 10 minutes. It counts a push before it logs
 /// it, so a stop that kills one already logged never leaves the next to take its number.
 fn rex_hanging_on(fx: &Fx, who: &str, hang: &[usize]) -> PathBuf {
     let log = fx.dir.path().join("calls");
@@ -2077,7 +2150,7 @@ fn rex_hanging_on(fx: &Fx, who: &str, hang: &[usize]) -> PathBuf {
              n=$(( $(cat '{count}' 2>/dev/null || echo 0) + 1 ))\necho $n > '{count}'\nfi\n\
              record=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
              cat \"$record\" >> '{log}'\nrm -f \"$record\"\n\
-             case $n in {cases}) exec sleep 30;; esac\n",
+             case $n in {cases}) exec sleep 600;; esac\n",
             log = log.display(),
             count = count.display(),
             cases = hang.join("|"),
@@ -2098,35 +2171,32 @@ async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_retry() {
     let extra = 250;
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    let hang = Duration::from_secs(3);
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
     fx.state.notices().set_push_timeout(hang);
     // The first push hangs, and so does the first page read back.
     let log = rex_hanging_on(&fx, "mac:slow", &[1, 3]);
     let slow = fx.task().await;
     let _ = fx.claim("mac:slow", &slow).await;
     fx.push_to_rex("mac:slow").await;
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let sizes = || -> Vec<usize> { pushes_in(&log).iter().map(|(_, n)| n.len()).collect() };
     fx.note("mac:orch", &slow).await;
+    clock.start(&mut fx).await;
+    fx.told("mac:slow", 1).await;
+    clock.window_over(&fx).await;
     pushes_made(&log, 1).await;
-    let started = std::time::Instant::now();
     for _ in 0..hold + extra {
         fx.note("mac:orch", &slow).await;
     }
-    for _ in 0..60 {
-        if fx.whole_inbox("mac:slow").await.len() == 1 + hold + extra {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        started.elapsed() < hang,
-        "all written while the first push hung"
-    );
+    clock.poll(&fx).await;
+    fx.told("mac:slow", 1 + hold + extra).await;
+    // Every one of them waits behind the first push before it ends. One still in its window
+    // then would be the recipient's next batch, which goes whatever became of the read-back.
+    clock.window_over(&fx).await;
     let all_written = fx.newest_stamp().await.and_then(Versionstamp::next);
 
     // The first page read back hangs: the cursor hasn't passed the batch it belongs to.
+    clock.advance(hang).await;
     pushes_made(&log, 3).await;
     assert_eq!(sizes(), [1, hold, hold], "the first page read back hangs");
     assert_ne!(
@@ -2135,9 +2205,11 @@ async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_retry() {
         "the cursor waits for the read-back"
     );
 
-    // It times out: the rest of the read-back stays owed, untried, and nothing more of it
-    // is pushed before the retry's wait; the cursor passes the batch.
-    tokio::time::sleep(hang + Duration::from_millis(1_500)).await;
+    // It times out: the cursor passes the batch, so the read-back is over, and the rest of it
+    // stays owed, untried, and none of it is pushed before the retry's wait.
+    clock.advance(hang).await;
+    fx.all_passed().await;
+    clock.window_over(&fx).await;
     let inbox: Vec<u64> = fx
         .whole_inbox("mac:slow")
         .await
@@ -2153,11 +2225,13 @@ async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_retry() {
         .map(|(i, n)| ("mac:slow".to_owned(), *n, u32::from(i <= 2 * hold)))
         .collect();
     assert_eq!(fx.all_owed().await, want);
-    assert_eq!(read_cursor(&fx.cursor_path()).unwrap(), all_written);
 
     // The recipient's next batch still goes, and is settled before the stop (or the next
     // start would rightly push it again).
     fx.note("mac:orch", &slow).await;
+    clock.poll(&fx).await;
+    fx.told("mac:slow", inbox.len() + 1).await;
+    clock.window_over(&fx).await;
     pushes_made(&log, 4).await;
     assert_eq!(sizes(), [1, hold, hold, 1]);
     assert_eq!(fx.wait_all_owed(&want).await, want);
@@ -2167,9 +2241,9 @@ async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_retry() {
     // in order, and none that went before.
     fx.stop().await;
     fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
-    fx.start();
+    clock.start(&mut fx).await;
     assert_eq!(fx.wait_all_owed(&[]).await, []);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    clock.window_over(&fx).await;
     let again: Vec<String> = pushes_in(&log)[before..]
         .iter()
         .flat_map(|(_, n)| n.clone())
@@ -2181,14 +2255,9 @@ async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_retry() {
     assert_eq!(again, owed_then, "each owed notice once, in order");
 }
 
-/// Waits until `log` holds `n` pushes, five seconds at most.
+/// Waits until `log` holds `n` pushes.
 async fn pushes_made(log: &Path, n: usize) {
-    for _ in 0..100 {
-        if pushes_in(log).len() >= n {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until("the pushes", async || pushes_in(log).len() >= n).await;
 }
 
 impl Fx {
@@ -2216,7 +2285,7 @@ impl Fx {
             if self.all_owed().await == want {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            real_time(Duration::from_millis(50)).await;
         }
         self.all_owed().await
     }
@@ -2233,6 +2302,7 @@ fn queued(number: u64) -> crate::push::Outgoing {
             event: None,
             source: format!("s{number}"),
             created_at: t0(),
+            detail: None,
             health: None,
         },
         urgent: false,
@@ -2697,6 +2767,7 @@ impl Fx {
                 event: None,
                 source: source.into(),
                 created_at: at,
+                detail: None,
                 health: None,
             }])
             .await
@@ -3464,10 +3535,10 @@ kinds = ["health"]
         fx.state.clone(),
         Arc::clone(&pusher),
         agent("mac:w1"),
-        vec![crate::push::Outgoing {
+        super::Load::New(vec![crate::push::Outgoing {
             notice,
             urgent: false,
-        }],
+        }]),
         0,
         fx.clock.now(),
         &schedule(1_000, &[1_000]),
@@ -3593,6 +3664,7 @@ async fn a_retry_leaves_the_notices_waiting_in_the_batch_to_their_push() {
         event: None,
         source: "ev-1".into(),
         created_at: fx.clock.now(),
+        detail: None,
         health: None,
     };
     notifier.deliver(vec![(new, None)], None).await.unwrap();
@@ -3894,15 +3966,398 @@ async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
         .unwrap();
     let set = sets.first_mut().unwrap();
     assert_eq!(set.entries[0].task.as_ref().unwrap().id, task);
-    let normal = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
+    let mut read = super::Histories::default();
+    let normal = super::changeset_notices(&*fx.mem, &mut read, set, &subscriptions, now)
         .await
         .unwrap();
     assert_eq!(normal.len(), 1);
     set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
-    let quiet = super::changeset_notices(&*fx.mem, set, &subscriptions, now)
+    let quiet = super::changeset_notices(&*fx.mem, &mut read, set, &subscriptions, now)
         .await
         .unwrap();
     assert_eq!(quiet.len(), 0);
+}
+
+/// No notice of any kind comes of an event an import wrote, whatever its verb, though each of
+/// these makes at least one when no import wrote it (docs/procedures.md, "Export, import and
+/// restore").
+#[tokio::test]
+async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:reader", None, &NoticeKind::SUBSCRIBER).await;
+    let task = fx.task().await;
+    let _ = fx.claim("mac:holder", &task).await;
+    let ready = fx.task().await;
+    let now = fx.clock.now();
+    let subscriptions = fx.mem.subscriptions(now).await.unwrap();
+    let mut sets = fx
+        .mem
+        .changes_since(Versionstamp::ZERO, super::PAGE)
+        .await
+        .unwrap();
+    let mut set = sets.pop().unwrap();
+    assert_eq!(set.entries[0].task.as_ref().unwrap().id, ready);
+    let held = serde_json::json!({"claim": {"agent": "mac:holder"}});
+    let run = serde_json::json!({"step": "ci", "round": 1, "ended": null});
+    let decision = serde_json::json!({"decision": {"n": 1, "question": "?", "options": [],
+        "to": "person", "by": "mac:holder", "at": now, "answer": "yes"}, "decisions": []});
+    let at = |id: &TaskId| muster_core::EventTask {
+        id: id.clone(),
+        ..set.entries[0].task.clone().unwrap()
+    };
+    let (of_task, of_ready) = (at(&task), at(&ready));
+    let mut kinds = BTreeSet::new();
+    let mut read = super::Histories::default();
+    for verb in EventVerb::ALL {
+        let after = match verb {
+            _ if verb.records_run() => &run,
+            _ if verb.records_decisions() => &decision,
+            _ => &held,
+        };
+        let entry = &mut set.entries[0];
+        entry.verb = verb;
+        entry.before = Some(held.clone());
+        entry.after = Some(after.clone());
+        let becomes_ready = matches!(
+            verb,
+            EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened
+        );
+        entry.task = Some(if becomes_ready { &of_ready } else { &of_task }.clone());
+        let normal = super::changeset_notices(&*fx.mem, &mut read, &set, &subscriptions, now)
+            .await
+            .unwrap();
+        kinds.extend(normal.iter().map(|(n, _)| n.kind));
+        let silent = matches!(
+            verb,
+            EventVerb::Edited
+                | EventVerb::Revived
+                | EventVerb::Deferred
+                | EventVerb::Linked
+                | EventVerb::Unlinked
+                | EventVerb::ProcedureStarted
+                | EventVerb::StepReported
+        );
+        assert_eq!(normal.is_empty(), silent, "{verb:?}");
+        set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
+        let quiet = super::changeset_notices(&*fx.mem, &mut read, &set, &subscriptions, now)
+            .await
+            .unwrap();
+        assert!(quiet.is_empty(), "{verb:?}: {quiet:?}");
+    }
+    for kind in [NoticeKind::Step, NoticeKind::Decision, NoticeKind::Answered] {
+        assert!(kinds.contains(&kind), "{kinds:?}");
+    }
+}
+
+/// What a task's history says at an event is the same whether the notifier reads on from the
+/// event before, starts there, or handles it again, and it never reads a history twice.
+#[tokio::test]
+async fn a_history_is_read_on_from_the_event_before() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    for who in ["mac:w1", "mac:w2"] {
+        let granted = fx.claim(who, &task).await;
+        fx.note("mac:orch", &task).await;
+        let ctx = fx.ctx(who);
+        let _ = fx
+            .mem
+            .release(&ctx, &task, &granted.token, None, &rsp)
+            .await
+            .unwrap();
+    }
+    // Longer than a page.
+    for _ in 0..super::HISTORY_ENTRIES.get() {
+        fx.note("mac:orch", &task).await;
+    }
+    let events = fx.mem.events(&task).await.unwrap();
+    let positions: Vec<_> = events
+        .iter()
+        .map(|e| e.task.as_ref().unwrap().position)
+        .collect();
+    let mut expected = muster_core::Past::default();
+    let mut read = super::Histories::default();
+    let mut holders = BTreeSet::new();
+    for (event, position) in events.iter().zip(&positions) {
+        expected.then(event);
+        let past = read.past(&*fx.store, &task, *position).await.unwrap();
+        assert_eq!(past, expected, "{position}");
+        holders.extend(past.holder.map(|holder| holder.to_string()));
+    }
+    assert_eq!(holders.len(), 2);
+    assert_eq!(fx.store.shows.load(SeqCst), 2, "two pages");
+    // Handled again from an earlier one, and with no page kept.
+    let first = &events[1];
+    let again = read.past(&*fx.store, &task, positions[1]).await.unwrap();
+    assert_eq!(first.verb, EventVerb::Claimed);
+    assert_eq!(again.holder, Some(agent("mac:w1")));
+    read.drop_pages();
+    let last = positions.last().unwrap();
+    assert_eq!(read.past(&*fx.store, &task, *last).await.unwrap(), expected);
+    fx.store.failing_shows.store(true, SeqCst);
+    let mut unread = super::Histories::default();
+    assert!(unread.past(&*fx.store, &task, *last).await.is_err());
+}
+
+/// Tasks whose events alternate, more of them than would fill the memory given to pages of the
+/// longest histories, keep theirs: each short history is read once.
+#[tokio::test]
+async fn histories_of_tasks_whose_events_alternate_are_read_once_each() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    for _ in 0..3 {
+        for task in &tasks {
+            fx.note("mac:orch", task).await;
+        }
+    }
+    let mut histories = Vec::new();
+    for task in &tasks {
+        histories.push(fx.mem.events(task).await.unwrap());
+    }
+    let mut read = super::Histories::default();
+    for n in 0..histories[0].len() {
+        for (task, history) in tasks.iter().zip(&histories) {
+            let position = history[n].task.as_ref().unwrap().position;
+            let _ = read.past(&*fx.store, task, position).await.unwrap();
+        }
+    }
+    assert_eq!(fx.store.shows.load(SeqCst), tasks.len());
+}
+
+/// The pages read ahead never take more memory than [`super::HISTORY_HELD`]: past it they are
+/// let go, and each history's place is kept.
+#[tokio::test]
+async fn the_pages_of_histories_in_memory_are_bounded() {
+    let mut fx = Fx::new().await;
+    let size = 1 << 20;
+    let count = super::HISTORY_HELD / size + 4;
+    let mut tasks = Vec::new();
+    for _ in 0..count {
+        let task = fx.task().await;
+        let ctx = fx.ctx("mac:orch");
+        let edit = TaskPatch {
+            body: Some("x".repeat(size)),
+            ..TaskPatch::default()
+        };
+        let _ = fx
+            .mem
+            .edit_task(&ctx, &task, edit, EditGuard::RespectClaim, &rsp)
+            .await
+            .unwrap();
+        tasks.push(task);
+    }
+    let mut read = super::Histories::default();
+    for task in &tasks {
+        // Up to its creation: the edit, a megabyte, is read ahead.
+        let created = fx.mem.events(task).await.unwrap().remove(0);
+        let position = created.task.unwrap().position;
+        let _ = read.past(&*fx.store, task, position).await.unwrap();
+        let held: usize = read
+            .0
+            .values()
+            .flat_map(|r| &r.ahead)
+            .map(super::weight)
+            .sum();
+        assert!((size..=super::HISTORY_HELD).contains(&held), "{held}");
+    }
+    assert_eq!(read.0.len(), count);
+    assert!(read.0.values().all(|r| r.at.is_some()));
+}
+
+/// The notifier keeps a task's place in its history from one page of the feed to the next: an
+/// event in a later page reads on from there, not from the history's start.
+#[tokio::test]
+async fn a_history_is_read_on_from_its_place_in_the_next_page_of_the_feed() {
+    let mut fx = Fx::new().await;
+    let cursor = Versionstamp::at(fx.clock.now()).unwrap();
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    let push = fx.state.config().push.webhook.clone();
+    let pusher =
+        crate::push::Pusher::new(push, "rex-agent".into(), crate::push::PUSH_TIMEOUT).unwrap();
+    let mut notifier = super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher),
+        fx.cursor_path(),
+        super::Start::Cursor(cursor),
+        Arc::new(schedule(1_000, &[1_000])),
+    );
+    for _ in 0..2 {
+        fx.note("mac:orch", &task).await;
+        notifier.read_page(fx.state.now()).await.unwrap();
+    }
+    assert_eq!(fx.inbox("mac:w1").await.len(), 2);
+    let events = fx.mem.events(&task).await.unwrap();
+    let first_note = events.iter().find(|e| e.verb == EventVerb::NoteAdded);
+    let place = first_note.and_then(|e| e.task.as_ref()).map(|t| t.position);
+    assert_eq!(
+        *fx.store
+            .shown_after
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        [None, place]
+    );
+}
+
+/// The bound on the pages in memory is only as good as the estimate of what an event takes: it
+/// counts the whole node of a map, a list's room and each short string's own allocation.
+#[tokio::test]
+async fn the_weight_of_an_event_counts_its_maps_lists_and_short_strings() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.note("mac:orch", &task).await;
+    // A note: a map of two short strings.
+    let mut event = fx.mem.events(&task).await.unwrap().pop().unwrap();
+    assert_eq!(event.verb, EventVerb::NoteAdded);
+    let note = super::weight(&event);
+    assert!((950..1_300).contains(&note), "{note}");
+    // A thousand short names: each its place in the list and an allocation of 32 bytes.
+    let names: Vec<String> = (0..1_000).map(|n| format!("{n}.rs")).collect();
+    event.after = Some(serde_json::json!({ "files": names }));
+    let edit = super::weight(&event);
+    assert!((64_000..66_000).contains(&edit), "{edit}");
+}
+
+/// Through a backlog of several pages of the feed, what was read ahead of each history serves
+/// the later pages, so each is read once; caught up, the pages are let go.
+#[tokio::test]
+async fn a_backlog_reads_each_history_once_and_lets_its_pages_go() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let cursor = Versionstamp::at(fx.clock.now()).unwrap();
+    let mut claimed = Vec::new();
+    for _ in 0..2 {
+        let task = fx.task().await;
+        let granted = fx.claim("mac:w1", &task).await;
+        claimed.push((task, granted.token));
+    }
+    for _ in 0..super::PAGE.get() {
+        for (task, _) in &claimed {
+            fx.note("mac:orch", task).await;
+        }
+    }
+    // Read ahead with the notes, and nothing the notifier asks the history about.
+    for (task, token) in &claimed {
+        let ctx = fx.ctx("mac:w1");
+        let _ = fx.mem.release(&ctx, task, token, None, &rsp).await.unwrap();
+    }
+    let push = fx.state.config().push.webhook.clone();
+    let pusher = crate::push::Pusher::new(push, "rex-agent".into(), crate::push::PUSH_TIMEOUT);
+    let mut notifier = super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher.unwrap()),
+        fx.cursor_path(),
+        super::Start::Cursor(cursor),
+        Arc::new(schedule(1_000, &[1_000])),
+    );
+    let mut pages = 0;
+    loop {
+        notifier.read_page(fx.state.now()).await.unwrap();
+        pages += 1;
+        if notifier.feed.catching_up().is_none() {
+            break;
+        }
+    }
+    assert!(pages > 2, "{pages}");
+    assert_eq!(fx.store.shows.load(SeqCst), claimed.len());
+    assert_eq!(notifier.histories.held(), 0);
+}
+
+/// How urgent an owed notice is comes from its source event. While that can't be read the push
+/// waits, with no try counted: taken for normal, it would be filtered out and never go. `rex`
+/// has no use for it, so nothing is read for one.
+#[tokio::test]
+async fn an_owed_push_waits_while_its_urgency_cant_be_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.seen("mac:w1").await;
+    let hook: muster_core::WebhookName = "team".parse().unwrap();
+    let hook = PushTarget::Webhook(hook);
+    let ctx = fx.ctx("mac:w1");
+    let _ = fx
+        .mem
+        .set_push(&ctx, Some(hook.clone()), &rsp)
+        .await
+        .unwrap();
+    let ctx = fx.ctx("mac:orch");
+    let request = BlockRequest {
+        task: task.clone(),
+        credential: Credential::NoToken,
+        reason: "which?".into(),
+        on: BlockedOn::Person,
+    };
+    let _ = fx.mem.block(&ctx, request, &rsp).await.unwrap();
+    let blocked = fx.mem.events(&task).await.unwrap().pop().unwrap();
+    assert_eq!(blocked.verb, EventVerb::Blocked);
+    let notice = NewNotice {
+        agent: agent("mac:w1"),
+        kind: NoticeKind::Blocked,
+        task: Some(task.clone()),
+        event: Some(blocked.id.clone()),
+        source: "ev-1".into(),
+        created_at: fx.clock.now(),
+        detail: None,
+        health: None,
+    };
+    let notice = fx.mem.write_notices(vec![notice]).await.unwrap().remove(0);
+    let number = notice.number.get();
+    let mut config = config();
+    // Nothing listens there: a push that isn't filtered out fails.
+    let text = "bind = \"100.99.23.103:7070\"\nallowed_peers = [\"alans-macbook-pro\"]\n\
+        machine_tokens = \"/tmp/m.toml\"\ndatabase_url = \"ws://127.0.0.1:8000\"\n\
+        database_user = \"musterd\"\n[push.webhook.team]\nformat = \"ntfy\"\n\
+        url = \"http://127.0.0.1:1/t\"\nmin_urgency = \"urgent\"\n";
+    config.push = Config::parse(text, std::path::Path::new("musterd.toml"), None)
+        .unwrap()
+        .push;
+    let pusher = crate::push::Pusher::new(
+        config.push.webhook,
+        "rex-agent".into(),
+        crate::push::PUSH_TIMEOUT,
+    );
+    let pusher = Arc::new(pusher.unwrap());
+    let push = async || {
+        let batch = super::Load::Owed(vec![notice.clone()]);
+        let (pusher, who, now) = (Arc::clone(&pusher), agent("mac:w1"), fx.clock.now());
+        super::push_one(
+            fx.state.clone(),
+            pusher,
+            who,
+            batch,
+            0,
+            now,
+            &schedule(1_000, &[1_000]),
+        )
+        .await
+    };
+    fx.store.failing_shows.store(true, SeqCst);
+    assert!(!push().await);
+    assert_eq!(fx.owed().await, [("mac:w1".to_owned(), number, 0)]);
+    fx.store.failing_shows.store(false, SeqCst);
+    assert!(!push().await);
+    assert_eq!(
+        fx.owed().await,
+        [("mac:w1".to_owned(), number, 1)],
+        "sent, as urgent"
+    );
+
+    let shows = fx.store.shows.load(SeqCst);
+    let of = async |target: &PushTarget| {
+        let twice = vec![notice.clone(), notice.clone()];
+        let judged = super::judged(&*fx.store, target, twice).await.unwrap();
+        judged.iter().map(|item| item.urgent).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&PushTarget::Rex).await, [false, false]);
+    assert_eq!(fx.store.shows.load(SeqCst), shows);
+    assert_eq!(of(&hook).await, [true, true]);
+    assert_eq!(fx.store.shows.load(SeqCst), shows + 1, "one read for both");
 }
 
 /// A read cut short isn't the feed's end: the notifier's next goes on past its last change

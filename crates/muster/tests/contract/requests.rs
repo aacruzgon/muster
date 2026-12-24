@@ -379,8 +379,10 @@ const MORE: &[(&str, Case)] = &[
 /// `push` and the stream, R4's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
-const NOT_SENT_YET: &[&str] = &[
-    // Procedure commands are implemented in step 4 of docs/procedures.md.
+const NOT_SENT_YET: &[&str] = &["listEvents", "streamEvents", "unsubscribe", "clearPush"];
+
+/// The operations only the procedure commands send.
+const PROCEDURE_OPERATIONS: &[&str] = &[
     "defineProcedure",
     "listProcedures",
     "getProcedure",
@@ -391,10 +393,6 @@ const NOT_SENT_YET: &[&str] = &[
     "raiseDecision",
     "answerDecision",
     "listRuns",
-    "listEvents",
-    "streamEvents",
-    "unsubscribe",
-    "clearPush",
 ];
 
 #[test]
@@ -402,26 +400,41 @@ fn every_request_the_cli_sends_is_valid_against_the_document() {
     let doc = document();
     let mut sent = BTreeSet::new();
     let mut requests = 0;
-    for (name, case) in CASES.iter().chain(MORE) {
-        let rig = Rig::new();
+    let mut record = |name: &str, rig: &Rig, case: &dyn Fn(&Rig) -> super::rig::Run| {
         let recorder = Recorder::start(rig.server());
         rig.point_at(&recorder.url, MACHINE_TOKEN);
         // What the run printed is the cases' own tests' concern. A case that points the
         // CLI elsewhere (a stub, a closed port) sends nothing here.
-        case(&rig);
+        case(rig);
         for request in recorder.take() {
             let op = check_request(&doc, &request).unwrap_or_else(|e| panic!("{name}: {e}"));
             sent.insert(op.id);
             requests += 1;
         }
+    };
+    for (name, case) in CASES.iter().chain(MORE) {
+        record(name, &Rig::new(), case);
     }
+    // The procedure commands' cases, over the real store; without SurrealDB, their
+    // operations are left unsent.
+    let procedures = super::procedures::runs_of_every_case(|name, rig, case| {
+        record(name, rig, case);
+    });
     assert!(requests > 100, "only {requests} requests");
     let unsent: Vec<&str> = OPERATIONS
         .iter()
         .map(|op| op.id)
         .filter(|id| !sent.contains(id))
         .collect();
-    assert_eq!(unsent, NOT_SENT_YET);
+    let mut expected: Vec<&str> = NOT_SENT_YET.to_vec();
+    if !procedures {
+        expected = OPERATIONS
+            .iter()
+            .map(|op| op.id)
+            .filter(|id| NOT_SENT_YET.contains(id) || PROCEDURE_OPERATIONS.contains(id))
+            .collect();
+    }
+    assert_eq!(unsent, expected);
 }
 
 /// The request check fails on what the document refuses: a `null` where none is allowed,

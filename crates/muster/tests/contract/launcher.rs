@@ -982,10 +982,20 @@ impl Bench {
 
     /// `shell`, run under a terminal of its own that goes when the returned process is
     /// killed: `script`, whose arguments differ between macOS and Linux.
+    ///
+    /// `SIGHUP` is at its default in there. A test run under `nohup` inherits it ignored,
+    /// which a shell can't undo: the session's leader would outlive the hangup, and the
+    /// kernel would never tell the rest of its group. It is ignored here first, so that
+    /// every run checks that `env` gives the default back.
     #[cfg(target_os = "linux")]
     fn under_a_terminal(&self, shell: &str) -> Command {
-        let mut command = self.command("script");
-        command.args(["-q", "-c", shell, "/dev/null"]);
+        let mut command = self.command("sh");
+        command.args([
+            "-c",
+            r#"trap '' HUP; exec env --default-signal=HUP script -q -c "$1" /dev/null"#,
+            "sh",
+            shell,
+        ]);
         // Held open, so that `script` doesn't take the end of its input for the end of the
         // session.
         command.stdin(Stdio::piped());
@@ -1141,6 +1151,32 @@ fn a_ctrl_c_during_the_claim_gives_the_claim_back_and_starts_nothing() {
         "muster run was interrupted by signal 2 before `sh` started"
     );
     assert_eq!(bench.left_in_tmp(), 0);
+}
+
+#[test]
+fn a_ctrl_c_during_the_read_before_the_command_gives_the_claim_back_and_starts_nothing() {
+    let bench = Bench::with_tasks(1);
+    // The read of the task's run, which `--close-on-success` makes once it has the claim.
+    let busy = Busy::before(bench.rig.server(), "GET /v1/tasks/uwb-1 HTTP", 2);
+    bench.rig.point_at(&busy.url, MACHINE_TOKEN);
+    let running = bench.start(bench.muster_run(
+        &["--task", "uwb-1", "--close-on-success"],
+        r#"touch "$OUT/started""#,
+    ));
+    let ran = bench.ticking(|| {
+        wait_until("the read", || busy.answered() > 0);
+        running.signal(Signal::SIGINT);
+        running.wait()
+    });
+    bench.rig.point_at(bench.rig.server(), MACHINE_TOKEN);
+    assert_eq!((ran.code, ran.signal), (130, Some(2)), "{ran:?}");
+    assert!(!bench.file("started").exists());
+    let (kind, body) = bench.note();
+    assert_eq!(kind, NoteKind::Progress);
+    assert_eq!(
+        body,
+        "muster run was interrupted by signal 2 before `sh` started"
+    );
 }
 
 /// What `muster run` is tested in has none of the caller's `MUSTER_*` or `XDG_*` variables:

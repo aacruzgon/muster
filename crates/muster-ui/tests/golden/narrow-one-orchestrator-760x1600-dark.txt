@@ -1,4 +1,4 @@
- muster   ◆ 1 need you             ● live · 2 s 17:42
+ muster   ◆ 1 needs you            ● live · 2 s 17:42
  8 working · ready 9 · blocked 1 · health ok
 
  NEEDS YOU 1 ────────────────────────────────────────
@@ -26,7 +26,7 @@
  first responder mac:orchestrator · 1m
 
  HORIZON ────────────────────────────────────────────
- now    1 need you
+ now    1 needs you
 
  VITALS gray = normal ───────────────────────────────
  ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50

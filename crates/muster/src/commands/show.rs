@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn show_reads_every_page_of_the_notes_and_events() {
-        let rig = rig_with_task();
+        let rig = rig_with_task().patient();
         let large = "relay ".repeat(1536 * 1024 / 6);
         // Nine notes and five edits of 1.5 MiB: three pages of each, at 4 MiB a page, so a
         // client that follows only the first cursor misses the last.
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn show_of_multibyte_notes_and_events_stays_under_the_cap_on_one_answer() {
-        let rig = rig_with_task();
+        let rig = rig_with_task().patient();
         // Three bytes a character, near the cap on a request's body. A first page of the
         // notes is then 16 MiB and one of the events 20 MiB, past the 32 MiB the CLI reads
         // of one answer if they came together (GitHub #463).

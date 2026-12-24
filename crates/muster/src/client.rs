@@ -10,14 +10,15 @@
 //!   the deadline, and only then is the server unreachable (exit 6). An attempt is
 //!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
-//!   deadline is 5 s, two such attempts. While no attempt has reached the server
-//!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
-//!   (requirement N7). Import adds 70 s to the attempt and overall deadline.
-//!   The 3 s bound only resolving and connecting: an attempt that
-//!   connects within them has until the 5 s deadline for its answer. A write carries
-//!   one idempotency key, made when the write starts and sent again with every retry,
-//!   so a request the server did see is never applied twice. An answer from the server,
-//!   a problem included, ends the loop: `musterd` retries its own conflicts.
+//!   deadline is 5 s, two such attempts. While no attempt has reached the server (no
+//!   connection was made: refused, host not found, no route, a failed TLS handshake, a
+//!   socket the user may not open, connect timeout) the CLI gives up at 3 s (requirement
+//!   N7). Import adds 70 s to the attempt and overall deadline. The 3 s bound only
+//!   resolving and connecting: an attempt that connects within them has until the 5 s
+//!   deadline for its answer. A write carries one idempotency key, made when the write
+//!   starts and sent again with every retry, so a request the server did see is never
+//!   applied twice. An answer from the server, a problem included, ends the loop:
+//!   `musterd` retries its own conflicts.
 //! - **A busy read is sent again.** `musterd` answers busy (exit 5) to a task list or
 //!   history that waited too long for a turn, so a `GET` answered busy is sent again, up to
 //!   twice, a second apart, each time as a request of its own with its own deadline. One
@@ -36,7 +37,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::io::{self, BufRead as _, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead as _, BufReader, Read};
 use std::time::Instant;
 
 use muster_api::{
@@ -49,6 +50,8 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Connector as _, DefaultConnector};
 
 use crate::config::{Launch, MachineToken, ServerUrl};
 
@@ -198,6 +201,20 @@ impl Client {
         kind: Option<AgentKind>,
         policy: Policy,
     ) -> Self {
+        let roots = RootCerts::PlatformVerifier;
+        Self::with_roots(server, token, identity, kind, policy, roots)
+    }
+
+    /// As [`Client::with_policy`], checking an HTTPS server's certificate against `roots`:
+    /// a test's own CA.
+    fn with_roots(
+        server: ServerUrl,
+        token: MachineToken,
+        identity: AgentId,
+        kind: Option<AgentKind>,
+        policy: Policy,
+        roots: RootCerts,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -206,7 +223,7 @@ impl Client {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
-                    .root_certs(RootCerts::PlatformVerifier)
+                    .root_certs(roots)
                     .build(),
             )
             .user_agent(format!("muster/{CLI_VERSION}"))
@@ -448,8 +465,8 @@ impl Client {
             body: None,
             key: None,
         };
-        let reply = self.exchange(&request, &mut false)?;
-        if !(200..300).contains(&reply.status) {
+        let reply = self.exchange(&request, &mut false)?.decompressed()?;
+        if !reply.succeeded() {
             return error_reply(&reply);
         }
         Ok(String::from_utf8_lossy(&reply.body).into_owned())
@@ -501,12 +518,13 @@ impl Client {
     /// the transaction alone, in addition to receiving and decoding the file.
     ///
     /// # Errors
-    /// Any [`ClientError`], with whether an attempt of this call may have been sent and got
-    /// no answer: the import may have committed then, whatever the error says now.
+    /// Any [`ClientError`], with what [`ImportFailed`] says of whether the import may have
+    /// committed, whatever the error says.
     pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ImportFailed> {
         let key = new_key().map_err(|e| ImportFailed {
             error: ClientError::Key(e),
             cut_off: false,
+            status: None,
         })?;
         let request = Prepared {
             method: Method::Post,
@@ -517,10 +535,18 @@ impl Client {
             key: Some(key),
         };
         let mut cut_off = false;
+        let mut status = None;
         self.waiting(IMPORT_WAIT)
             .exchange(&request, &mut cut_off)
-            .and_then(|reply| interpret(&reply))
-            .map_err(|error| ImportFailed { error, cut_off })
+            .and_then(|reply| {
+                status = Some(reply.status);
+                interpret(&reply.decompressed()?)
+            })
+            .map_err(|error| ImportFailed {
+                error,
+                cut_off,
+                status,
+            })
     }
 
     fn send<T: DeserializeOwned>(
@@ -548,7 +574,8 @@ impl Client {
             _ => 0,
         };
         loop {
-            match interpret(&self.exchange(&request, &mut false)?) {
+            let reply = self.exchange(&request, &mut false)?.decompressed()?;
+            match interpret(&reply) {
                 Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
                     retries -= 1;
                     std::thread::sleep(self.policy.busy_pause);
@@ -568,7 +595,8 @@ impl Client {
     }
 
     /// Sends `request`, its body compressed if it is over [`COMPRESS_OVER`] and carries no
-    /// claim token, and returns the answer decompressed. A server that answers 415 gets the
+    /// claim token, and returns the answer as it came, so that the caller sees its status
+    /// even if it doesn't decompress. A server that answers 415 gets the
     /// request once more as it is, under the same key, and this client compresses no later
     /// body. `cut_off` is set as [`Self::retrying_with`] says.
     fn exchange(&self, request: &Prepared, cut_off: &mut bool) -> Result<Reply, ClientError> {
@@ -586,11 +614,11 @@ impl Client {
         {
             let reply = self.retrying(request, Some(&compressed), cut_off)?;
             if reply.status != http::StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16() {
-                return reply.decompressed();
+                return Ok(reply);
             }
             self.send_plain.store(true, Ordering::Relaxed);
         }
-        self.retrying(request, None, cut_off)?.decompressed()
+        self.retrying(request, None, cut_off)
     }
 
     /// Sends `request` until the server answers, or time runs out: the policy's
@@ -611,8 +639,9 @@ impl Client {
     }
 
     /// [`Self::retrying`] with any `attempt`, given the [`Limits`] of each. `cut_off` is set
-    /// once an attempt has failed in a way that doesn't rule out that the request was sent
-    /// ([`never_sent`]), so the server may have applied it; it is never cleared.
+    /// once an attempt has failed after it began to write its request ([`wire`]), so the
+    /// server may have applied it; it is never cleared. Such an attempt has also reached
+    /// the server.
     fn retrying_with<R>(
         &self,
         cut_off: &mut bool,
@@ -623,16 +652,19 @@ impl Client {
         let mut reached = false;
         loop {
             let limits = self.policy.limits(reached, start.elapsed());
+            wire::forget();
             let failure = match attempt(limits) {
                 Ok(reply) => return Ok(reply),
-                Err(e) if is_transport(&e) => e,
-                Err(e) => return Err(ClientError::Request(e)),
+                Err(e) => e,
             };
+            let written = wire::written();
+            // Before any return: an answer ureq refuses to read ends the call at once.
+            *cut_off |= written;
+            if !is_transport(&failure) {
+                return Err(ClientError::Request(failure));
+            }
             let cut = cut_short(&failure, limits, &self.policy);
-            // Resolving and connecting end before the whole attempt does, so a timeout
-            // of the whole comes after a connection, however little time it was given.
-            reached |= !never_reached(&failure);
-            *cut_off |= !never_sent(&failure);
+            reached |= written;
             let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= limit {
@@ -808,6 +840,11 @@ struct Reply {
 }
 
 impl Reply {
+    /// Whether the status says the request succeeded (2xx).
+    fn succeeded(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
     /// The same answer with its body decompressed.
     fn decompressed(mut self) -> Result<Self, ClientError> {
         if self.zstd {
@@ -859,7 +896,90 @@ fn agent_for(server: &ServerUrl, config: ureq::config::Config) -> ureq::Agent {
     }
     #[cfg(not(unix))]
     let _ = server;
-    ureq::Agent::new_with_config(config)
+    ureq::Agent::with_parts(
+        config,
+        DefaultConnector::new().chain(wire::Watch),
+        DefaultResolver::default(),
+    )
+}
+
+/// Records whether an attempt began to write its request, which says whether a failed one
+/// may have been applied. An error's kind can't say it: a name that doesn't resolve, a
+/// refused certificate and a reset after the request all come as I/O errors. The record is
+/// this thread's, since ureq connects and writes on the thread that sends the request.
+mod wire {
+    use std::cell::Cell;
+
+    use ureq::Error;
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, NextTimeout, Transport,
+    };
+
+    thread_local! {
+        static WRITTEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Starts an attempt's record.
+    pub(super) fn forget() {
+        WRITTEN.set(false);
+    }
+
+    /// Whether a write has begun since [`forget`].
+    pub(super) fn written() -> bool {
+        WRITTEN.get()
+    }
+
+    /// Records a write, before it is made: one that fails part-way may have sent enough.
+    pub(super) fn record() {
+        WRITTEN.set(true);
+    }
+
+    /// The last connector of a chain: it watches the finished connection, TLS included,
+    /// so a handshake's writes aren't taken for the request's.
+    #[derive(Debug)]
+    pub(super) struct Watch;
+
+    impl<In: Transport> Connector<In> for Watch {
+        type Out = Watched<In>;
+
+        fn connect(
+            &self,
+            _: &ConnectionDetails<'_>,
+            chained: Option<In>,
+        ) -> Result<Option<Self::Out>, Error> {
+            Ok(chained.map(Watched))
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Watched<T>(T);
+
+    impl<T: Transport> Transport for Watched<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+
+        fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+            record();
+            self.0.transmit_output(amount, timeout)
+        }
+
+        fn maybe_await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            self.0.maybe_await_input(timeout)
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            self.0.await_input(timeout)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+
+        fn is_tls(&self) -> bool {
+            self.0.is_tls()
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -880,7 +1000,11 @@ mod unix_http {
     use ureq::{Agent, Error};
 
     pub(super) fn agent(path: &Path, config: Config) -> Agent {
-        Agent::with_parts(config, UnixConnector(path.to_owned()), UnixResolver)
+        Agent::with_parts(
+            config,
+            UnixConnector(path.to_owned()).chain(super::wire::Watch),
+            UnixResolver,
+        )
     }
 
     #[derive(Debug)]
@@ -951,11 +1075,18 @@ mod unix_http {
 
         fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
             let timeout = timeout.for_read();
-            self.stream.set_read_timeout(remaining(timeout)?)?;
-            let n = self
-                .stream
-                .read(self.buffers.input_append_buf())
-                .map_err(|error| io_error(error, timeout))?;
+            let wait = remaining(timeout)?;
+            let n = match self.stream.set_read_timeout(wait) {
+                Ok(()) => self.stream.read(self.buffers.input_append_buf()),
+                // macOS refuses the timeout of a Unix socket whose peer has closed, with
+                // EINVAL, though what the peer sent is still to be read. That is no
+                // transport failure: a retry would throw the answer away (#881).
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    self.read_closed(error)
+                }
+                Err(error) => return Err(error.into()),
+            }
+            .map_err(|error| io_error(error, timeout))?;
             self.buffers.input_appended(n);
             Ok(n > 0)
         }
@@ -963,6 +1094,22 @@ mod unix_http {
         fn is_open(&mut self) -> bool {
             // Open a fresh Unix connection so each request reaches the current listener.
             false
+        }
+    }
+
+    impl UnixTransport {
+        /// Reads what a closed peer left, or the end, without waiting. `refused` is the
+        /// error of the timeout that couldn't be set: it is the error again if the read
+        /// would wait, since then the peer hasn't closed and the timeout was refused for
+        /// another reason.
+        fn read_closed(&mut self, refused: io::Error) -> io::Result<usize> {
+            self.stream.set_nonblocking(true)?;
+            let read = self.stream.read(self.buffers.input_append_buf());
+            self.stream.set_nonblocking(false)?;
+            match read {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(refused),
+                read => read,
+            }
         }
     }
 
@@ -979,6 +1126,71 @@ mod unix_http {
             _ => Error::Io(error),
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The transport of one end of a socket pair, with an input buffer of `size`.
+        fn transport(stream: UnixStream, size: usize) -> UnixTransport {
+            UnixTransport {
+                stream,
+                buffers: LazyBuffers::new(size, 64),
+            }
+        }
+
+        /// Reads to the end, taking each chunk out of the buffer as ureq does.
+        fn read_all(transport: &mut UnixTransport) -> Result<Vec<u8>, Error> {
+            let mut all = Vec::new();
+            while transport.await_input(NextTimeout::default())? {
+                let input = transport.buffers.input();
+                all.extend_from_slice(input);
+                let taken = input.len();
+                transport.buffers.input_consume(taken);
+            }
+            Ok(all)
+        }
+
+        /// A peer that answered and closed (#881): on macOS setting the read timeout of
+        /// what is left fails with EINVAL, and the answer was lost.
+        #[test]
+        fn an_answer_is_read_though_the_peer_has_closed() {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            (&theirs).write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            drop(theirs);
+            let mut transport = transport(ours, 1024);
+            assert_eq!(
+                read_all(&mut transport).unwrap(),
+                b"HTTP/1.1 200 OK\r\n\r\n"
+            );
+        }
+
+        /// An answer that takes several reads keeps its tail too.
+        #[test]
+        fn an_answer_of_several_reads_is_read_to_its_end_though_the_peer_has_closed() {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let answer: Vec<u8> = (0..=u8::MAX).cycle().take(1000).collect();
+            (&theirs).write_all(&answer).unwrap();
+            drop(theirs);
+            let mut transport = transport(ours, 64);
+            assert_eq!(read_all(&mut transport).unwrap(), answer);
+        }
+
+        /// A peer that is still there and silent is waited for, and times out.
+        #[test]
+        fn a_silent_open_peer_times_out() {
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let mut transport = transport(ours, 64);
+            let timeout = NextTimeout {
+                after: ureq::unversioned::transport::time::Duration::from_millis(50),
+                ..NextTimeout::default()
+            };
+            assert!(matches!(
+                transport.await_input(timeout),
+                Err(Error::Timeout(_))
+            ));
+        }
+    }
 }
 
 /// Whether an attempt failed on the way, so that a retry may succeed. Anything else
@@ -992,37 +1204,6 @@ const fn is_transport(e: &ureq::Error) -> bool {
             | ureq::Error::ConnectionFailed
             | ureq::Error::Protocol(_)
     )
-}
-
-/// Whether `failure` happened before any connection to the server: nothing listens,
-/// the name doesn't resolve, or the connection wasn't made in time. A server that took
-/// the connection and said nothing, or closed it, was reached.
-fn never_reached(failure: &ureq::Error) -> bool {
-    never_sent(failure)
-        || matches!(failure, ureq::Error::Io(io) if matches!(
-            io.kind(),
-            ErrorKind::NotConnected
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NetworkDown
-                | ErrorKind::AddrNotAvailable
-        ))
-}
-
-/// Whether `failure` can only have come before a connection, so that nothing was sent.
-/// Narrower than [`never_reached`]: an operating system can report an unreachable host or
-/// network on a connection that already carried the request.
-fn never_sent(failure: &ureq::Error) -> bool {
-    match failure {
-        ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
-        ureq::Error::Io(io) => matches!(
-            io.kind(),
-            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-        ),
-        _ => false,
-    }
 }
 
 /// Whether `failure` is the deadline's own timeout: that of an attempt, or of its
@@ -1104,7 +1285,7 @@ fn escape(s: &str, out: &mut String) {
 /// Turns an answer into the value the caller wanted, or the error it ends in.
 fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
     check_versions(&reply.versions)?;
-    if (200..300).contains(&reply.status) {
+    if reply.succeeded() {
         // 204, and any success with nothing to say, is `null`: a `()`.
         return if reply.body.is_empty() {
             serde_json::from_value(serde_json::Value::Null)
@@ -1154,13 +1335,15 @@ fn check_versions(v: &Versions) -> Result<(), VersionError> {
     Ok(())
 }
 
-/// Why an import failed, and whether an earlier attempt of the same call may have applied it.
+/// Why an import failed, and what says whether it was applied all the same.
 #[derive(Debug)]
 pub(crate) struct ImportFailed {
     pub(crate) error: ClientError,
     /// An attempt may have been sent and got no answer (a stop cut it off, or the
     /// deadline passed), so it may have committed, however the call ended.
     pub(crate) cut_off: bool,
+    /// The status of the answer this CLI couldn't use, when the call ended on one.
+    pub(crate) status: Option<u16>,
 }
 
 /// Why a request failed.
@@ -1368,8 +1551,38 @@ mod tests {
 
         /// As [`TestServer::start`], on a listener the caller has bound.
         fn on(listener: TcpListener, script: Vec<Act>) -> Self {
+            Self::serving(listener, script, None)
+        }
+
+        /// As [`TestServer::start`], over TLS with a certificate for `127.0.0.1`, and the
+        /// roots that trust the CA which signed it. Both are made here, for this server.
+        fn start_tls(script: Vec<Act>) -> (Self, RootCerts) {
+            let ca = test_ca();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+                .unwrap()
+                .signed_by(&key, &ca)
+                .unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Self::serving(listener, script, Some(Arc::new(config)));
+            (server, trusting(&ca))
+        }
+
+        fn serving(
+            listener: TcpListener,
+            script: Vec<Act>,
+            tls: Option<Arc<rustls::ServerConfig>>,
+        ) -> Self {
             let addr = listener.local_addr().unwrap();
-            let url = format!("http://{addr}").parse().unwrap();
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            let url = format!("{scheme}://{addr}").parse().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let partial = Arc::new(AtomicUsize::new(0));
             let log = Arc::clone(&seen);
@@ -1384,8 +1597,17 @@ mod tests {
                     };
                     let log = Arc::clone(&log);
                     let cut = Arc::clone(&cut);
+                    let tls = tls.clone();
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &act, &log, &cut);
+                        let _ = match tls {
+                            Some(config) => rustls::ServerConnection::new(config)
+                                .map_err(std::io::Error::other)
+                                .and_then(|connection| {
+                                    let stream = rustls::StreamOwned::new(connection, stream);
+                                    serve(stream, &act, &log, &cut)
+                                }),
+                            None => serve(stream, &act, &log, &cut),
+                        };
                     });
                 }
             });
@@ -1406,6 +1628,20 @@ mod tests {
         fn partial(&self) -> usize {
             self.partial.load(Ordering::SeqCst)
         }
+    }
+
+    /// A CA and its key, made here.
+    fn test_ca() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        rcgen::CertifiedIssuer::self_signed(params, key).unwrap()
+    }
+
+    /// Roots that hold `ca` and nothing else.
+    fn trusting(ca: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>) -> RootCerts {
+        let ca = ureq::tls::Certificate::from_der(ca.der()).to_owned();
+        RootCerts::new_with_certs(&[ca])
     }
 
     /// One line of a request into `line`, which must end in `\n`: a line cut off by the
@@ -1454,12 +1690,12 @@ mod tests {
     }
 
     fn serve(
-        stream: TcpStream,
+        mut stream: impl Read + std::io::Write,
         act: &Act,
         log: &Mutex<Vec<Seen>>,
         partial: &AtomicUsize,
     ) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut reader = BufReader::new(&mut stream);
         match read_request(&mut reader) {
             Ok(seen) => log.lock().unwrap().push(seen),
             Err(e) => {
@@ -1467,7 +1703,9 @@ mod tests {
                 return Err(e);
             }
         }
-        respond(stream, act)
+        respond(&mut stream, act)?;
+        // A TLS stream may still hold part of the answer.
+        stream.flush()
     }
 
     fn respond(mut out: impl std::io::Write, act: &Act) -> std::io::Result<()> {
@@ -1628,6 +1866,92 @@ mod tests {
         let seen = server.join().unwrap();
         assert_eq!(seen.target, "/v1/status");
         assert_eq!(seen.headers["authorization"], format!("Bearer {TOKEN}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_written_to_a_unix_socket_and_not_answered_is_cut_off() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("muster.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // It takes the request and closes without an answer, then tells the retry that the
+        // database is unavailable, which ends the import at once: no timer is waited for.
+        let problem = Problem::new(ExitCode::Unreachable, "database unavailable").unwrap();
+        let unavailable = Act::Answer {
+            status: problem.status(),
+            headers: vec![("Content-Type", "application/problem+json".into())],
+            body: serde_json::to_string(&problem).unwrap(),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for act in [Act::Hang, unavailable] {
+                let (stream, _) = listener.accept().unwrap();
+                serve(&stream, &act, &log, &AtomicUsize::new(0)).unwrap();
+            }
+        });
+        let client = Client::with_policy(
+            path.to_str().unwrap().parse().unwrap(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:human".parse().unwrap(),
+            None,
+            patient(),
+        );
+        let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(failed.cut_off, "{:?}", failed.error);
+        assert_eq!(failed.status, Some(503));
+        assert_eq!(failed.error.exit_code(), ExitCode::Unreachable);
+    }
+
+    #[test]
+    fn https_sends_the_token_and_reads_the_response() {
+        let (server, ca) = TestServer::start_tls(vec![ok(r#"{"ok":true}"#)]);
+        let trusting_client = |roots| {
+            Client::with_roots(
+                server.url.clone(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                patient(),
+                roots,
+            )
+        };
+        let reply: serde_json::Value = trusting_client(ca).read("/status", &[]).unwrap();
+        assert_eq!(reply, serde_json::json!({"ok": true}));
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, "/v1/status");
+        assert_eq!(seen[0].headers["authorization"], format!("Bearer {TOKEN}"));
+
+        // A client that trusts another CA refuses the certificate, and sends nothing. Not
+        // one with the system's roots: a system with none fails before it sees one.
+        let other = trusting_client(trusting(&test_ca()));
+        let request = Prepared {
+            content_type: "application/json",
+            method: Method::Get,
+            uri: format!("{}/v1/status", other.origin()),
+            accept: "application/json",
+            body: None,
+            key: None,
+        };
+        let limits = other.policy.limits(false, Duration::ZERO);
+        let error = other.attempt(&request, None, limits).unwrap_err();
+        let cause = match &error {
+            ureq::Error::Io(e) => e.get_ref().and_then(|e| e.downcast_ref()),
+            _ => None,
+        };
+        assert!(
+            matches!(cause, Some(rustls::Error::InvalidCertificate(_))),
+            "{error:?}"
+        );
+        assert_eq!(server.seen().len(), 1);
+
+        // The CLI's own client checks certificates, against the system's roots.
+        let own = client(&server);
+        let tls = own.agent.config().tls_config();
+        assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
+        assert!(!tls.disable_verification());
     }
 
     #[test]
@@ -1904,6 +2228,56 @@ mod tests {
         assert_eq!(failed.error.exit_code(), ExitCode::Busy);
         assert!(failed.cut_off);
         assert_eq!(server.seen().len(), 2);
+
+        assert_eq!(failed.status, Some(503));
+
+        // A file small enough to be sent uncompressed.
+        let server = TestServer::start(vec![Act::Hang, answered_busy()]);
+        let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
+        assert!(failed.cut_off);
+    }
+
+    #[test]
+    fn a_failed_import_says_whether_it_ended_on_a_success_answer() {
+        let not_zstd = Act::Answer {
+            status: 200,
+            headers: vec![("Content-Encoding", "zstd".into())],
+            body: "not zstd".to_owned(),
+        };
+        for (act, code, status) in [
+            (ok("not a report"), ExitCode::Internal, 200),
+            (ok(""), ExitCode::Internal, 200),
+            (not_zstd, ExitCode::Internal, 200),
+            (Act::Unversioned("{}"), ExitCode::VersionMismatch, 200),
+            (answered_busy(), ExitCode::Busy, 503),
+        ] {
+            let server = TestServer::start(vec![act.clone()]);
+            let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
+            assert_eq!(failed.error.exit_code(), code, "{act:?}");
+            assert_eq!(failed.status, Some(status), "{act:?}");
+            assert!(!failed.cut_off, "{act:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_after_a_cut_off_attempt_leaves_it_cut_off() {
+        let server = TestServer::start(vec![]);
+        let mut attempts = 0;
+        let mut cut_off = false;
+        client(&server)
+            .retrying_with(&mut cut_off, |_| {
+                attempts += 1;
+                match attempts {
+                    1 => {
+                        wire::record();
+                        Err(ureq::Error::Io(ErrorKind::ConnectionReset.into()))
+                    }
+                    2 => Err(ureq::Error::Io(ErrorKind::ConnectionRefused.into())),
+                    _ => Ok(()),
+                }
+            })
+            .unwrap();
+        assert!(cut_off);
     }
 
     #[test]
@@ -2492,48 +2866,120 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failure_before_a_connection_means_the_server_was_never_reached() {
-        assert!(never_reached(&ureq::Error::ConnectionFailed));
-        assert!(never_reached(&ureq::Error::HostNotFound));
-        assert!(never_reached(&ureq::Error::Timeout(ureq::Timeout::Connect)));
-        assert!(never_reached(&ureq::Error::Io(
-            ErrorKind::ConnectionRefused.into()
-        )));
-        assert!(!never_reached(&timeout()));
-        assert!(!never_reached(&ureq::Error::Io(
-            ErrorKind::ConnectionReset.into()
-        )));
-        assert!(!never_reached(&ureq::Error::Io(
-            ErrorKind::UnexpectedEof.into()
-        )));
-    }
-
-    #[test]
-    fn only_an_attempt_that_may_have_been_sent_counts_as_cut_off() {
-        for (kind, sent) in [
-            (ErrorKind::ConnectionRefused, false),
-            (ErrorKind::NotFound, false),
-            (ErrorKind::ConnectionReset, true),
-            // Each of these can also come on a connection that is already open.
-            (ErrorKind::NotConnected, true),
-            (ErrorKind::HostUnreachable, true),
-            (ErrorKind::NetworkUnreachable, true),
-            (ErrorKind::NetworkDown, true),
-            (ErrorKind::AddrNotAvailable, true),
-        ] {
+    fn only_an_attempt_that_began_to_write_counts_as_cut_off() {
+        // The one that writes comes first: its record mustn't outlast it on this thread.
+        for written in [true, false] {
+            // Whatever the error says, one a retry may get past...
             let server = TestServer::start(vec![]);
             let mut attempts = 0;
             let mut cut_off = false;
             client(&server)
                 .retrying_with(&mut cut_off, |_| {
                     attempts += 1;
-                    match attempts {
-                        1 => Err(ureq::Error::Io(kind.into())),
-                        _ => Ok(()),
+                    if attempts > 1 {
+                        return Ok(());
                     }
+                    if written {
+                        wire::record();
+                    }
+                    Err(ureq::Error::Io(ErrorKind::Other.into()))
                 })
                 .unwrap();
-            assert_eq!(cut_off, sent, "{kind:?}");
+            assert_eq!(cut_off, written);
+            // ...and one that ends the call, as an answer ureq refuses to read does.
+            let mut cut_off = false;
+            client(&server)
+                .retrying_with(&mut cut_off, |_| {
+                    if written {
+                        wire::record();
+                    }
+                    Err::<(), _>(ureq::Error::BodyExceedsLimit(1))
+                })
+                .unwrap_err();
+            assert_eq!(cut_off, written);
+        }
+    }
+
+    #[test]
+    fn a_refused_retry_after_a_written_attempt_keeps_the_whole_deadline() {
+        let server = TestServer::start(vec![]);
+        let policy = Policy {
+            unreachable: Duration::from_millis(200),
+            ..fast()
+        };
+        let start = Instant::now();
+        let mut attempts = 0;
+        let error = client_with(&server, policy)
+            .retrying_with(&mut false, |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    wire::record();
+                }
+                Err::<(), _>(ureq::Error::Io(ErrorKind::ConnectionRefused.into()))
+            })
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(
+            matches!(error, ClientError::Unreachable { deadline, .. } if deadline == policy.deadline),
+            "{error:?}"
+        );
+        assert!(took > Duration::from_millis(600), "{took:?}");
+    }
+
+    #[test]
+    fn a_server_no_connection_is_made_to_is_sent_nothing_and_given_up_on_soon() {
+        // A listener that speaks plain HTTP, for a TLS handshake to fail on.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let _ = stream.unwrap().write_all(b"HTTP/1.1 400 X\r\n\r\n");
+            }
+        });
+        let port = RefusingPort::hold();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut servers = vec![
+            format!("http://{}", port.addr()),
+            "http://no-such-host.invalid:7070".to_owned(),
+            // A documentation address: no route to it, or nothing that answers.
+            "http://[2001:db8::1]:7070".to_owned(),
+            format!("https://{plain}"),
+        ];
+        // A socket this user may not open (unless the user is root).
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = dir.path().join("muster.sock");
+            let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::os::unix::net::UnixStream::connect(&path).is_err() {
+                servers.push(path.to_str().unwrap().to_owned());
+            }
+            drop(socket);
+        }
+        for server in servers {
+            // An import's deadline is over 70 s: only `unreachable` ends this soon.
+            let client = Client::with_policy(
+                server.parse().unwrap(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                fast(),
+            );
+            let start = Instant::now();
+            let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+            let took = start.elapsed();
+            let error = failed.error;
+            assert!(!failed.cut_off, "{server}: {error:?}");
+            assert!(failed.status.is_none(), "{server}");
+            assert_eq!(
+                error.exit_code(),
+                ExitCode::Unreachable,
+                "{server}: {error:?}"
+            );
+            assert!(took < Duration::from_secs(20), "{server}: {took:?}");
         }
     }
 

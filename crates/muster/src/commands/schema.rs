@@ -30,7 +30,9 @@ const REF_PREFIX: &str = "#/components/schemas/";
 /// is `watch --show`'s, whose output isn't `watch`'s.
 ///
 /// `unlink` is here although the API answers it with 204 (no body): the CLI prints the
-/// link it removed, a [`LinkView`](muster_api::LinkView).
+/// link it removed, a [`LinkView`](muster_api::LinkView). `procedure-list-runs` is
+/// `procedure list --runs`'s, whose output isn't `procedure list`'s; `procedure` and `run`
+/// are a definition and a run, as `task` is a task.
 const NAMES: &[(&str, &str)] = &[
     ("ready", "TaskList"),
     ("list", "TaskList"),
@@ -60,11 +62,26 @@ const NAMES: &[(&str, &str)] = &[
     ("project-add", "ProjectView"),
     ("project-list", "ProjectList"),
     ("project-map", "ProjectView"),
+    ("procedure-define", "ProcedureView"),
+    ("procedure-list", "ProcedureList"),
+    ("procedure-list-runs", "RunList"),
+    ("procedure-show", "ProcedureView"),
+    ("procedure-start", "TaskView"),
+    ("procedure-detach", "TaskView"),
+    ("procedure-gate", "GateView"),
+    ("step-pass", "TaskView"),
+    ("step-fail", "TaskView"),
+    ("step-head", "TaskView"),
+    ("step-retry", "TaskView"),
+    ("decision-raise", "DecisionView"),
+    ("decision-answer", "DecisionView"),
     ("import", "ImportReport"),
     ("export", "ExportLine"),
     ("status", "ServerStatus"),
     ("doctor", "DoctorReport"),
     ("task", "TaskView"),
+    ("procedure", "ProcedureView"),
+    ("run", "RunView"),
     ("problem", "Problem"),
 ];
 
@@ -212,24 +229,8 @@ mod tests {
         }
     }
 
-    /// The operations whose commands aren't built: step 4 of docs/procedures.md ("Building
-    /// it") adds the commands and their names here together.
-    const NOT_BUILT: &[&str] = &[
-        "defineProcedure",
-        "listProcedures",
-        "getProcedure",
-        "startProcedure",
-        "detachProcedure",
-        "reportStep",
-        "checkGate",
-        "raiseDecision",
-        "answerDecision",
-        "listRuns",
-    ];
-
     /// The table can't drift from the API: every operation's response is the schema of
-    /// its command's name, and the one operation with no body (`unlink`) is named. An
-    /// operation whose command isn't built has no name yet.
+    /// its command's name, and the one operation with no body (`unlink`) is named.
     #[test]
     fn every_operation_of_the_api_has_its_commands_name() {
         for op in OPERATIONS {
@@ -241,16 +242,23 @@ mod tests {
                 .collect();
             // `watch --show` prints the caller's subscriptions, not `watch`'s one: its own
             // name, `watch-show`.
-            let name = if op.id == "listSubscriptions" {
-                "watch-show".to_owned()
-            } else {
-                words.join("-")
+            // `procedure list --runs` prints the runs, not the procedures: its own name too.
+            let name = match op.id {
+                "listSubscriptions" => "watch-show".to_owned(),
+                "listRuns" => "procedure-list-runs".to_owned(),
+                _ => words.join("-"),
             };
-            let known = component(&name);
-            if NOT_BUILT.contains(&op.id) {
-                assert_eq!(known, None, "{} is named: drop it from NOT_BUILT", op.id);
+            // `reportStep` is four commands, `step pass|fail|head|retry`, each printing the
+            // task it answers with.
+            if op.id == "reportStep" {
+                for verb in ["pass", "fail", "head", "retry"] {
+                    let name = format!("step-{verb}");
+                    assert_eq!(component(&name), op.response, "{name}");
+                }
+                assert_eq!(component("step"), None, "`step` is no command line");
                 continue;
             }
+            let known = component(&name);
             match op.response {
                 // `show --events` folds the events into the task's `TaskDetail`,
                 // `watch` prints the stream's items, not the subscription it makes, and
@@ -263,5 +271,7 @@ mod tests {
             }
         }
         assert_eq!(component("unlink"), Some("LinkView"));
+        assert_eq!(component("procedure"), Some("ProcedureView"));
+        assert_eq!(component("run"), Some("RunView"));
     }
 }

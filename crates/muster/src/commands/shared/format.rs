@@ -12,8 +12,9 @@ use core::fmt::Write as _;
 use std::io::{self, Write};
 
 use muster_api::{
-    ActorView, ClaimResponse, HistoryView, LinkView, NoteView, ProjectView, RenewResponse,
-    RepoView, SearchHitView, ServerStatus, TaskDetail, TaskView,
+    ActorView, ClaimResponse, DecisionView, HistoryView, LinkView, NoteView, ProcedureView,
+    ProjectView, RenewResponse, RepoView, RunSummary, RunView, SearchHitView, ServerStatus,
+    TaskDetail, TaskView,
 };
 use muster_core::{ClaimEnd, ClaimMode, RenewMode, Repeat, SearchField, Status, TaskId};
 
@@ -153,6 +154,22 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
     if let Some(report) = &t.report {
         section(out, "report", report)?;
     }
+    if let Some(serves) = &t.serves {
+        writeln!(
+            out,
+            "\nserves {}: step {}, round {}",
+            serves.task, serves.step, serves.round
+        )?;
+    }
+    if let Some(run) = &t.procedure {
+        run_block(out, run)?;
+    }
+    if !t.decisions.is_empty() {
+        writeln!(out, "\ndecisions")?;
+        t.decisions
+            .iter()
+            .try_for_each(|d| decision_block(out, d))?;
+    }
     if !d.links.is_empty() {
         writeln!(out, "\nlinks")?;
         for link in &d.links {
@@ -208,6 +225,214 @@ fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
         ActorView::System(system) => system.to_string(),
     };
     writeln!(out, "  {}  {}  {who}", e.at, e.verb)
+}
+
+/// `pr v1 at ci, round 2`, and how the run ended if it did.
+fn run_summary(run: &RunView) -> String {
+    let mut text = format!(
+        "{} v{} at {}, round {}",
+        run.name, run.version, run.step, run.round
+    );
+    if let Some(ended) = &run.ended {
+        let _ = write!(text, ", ended {ended}");
+    }
+    text
+}
+
+/// A task's run: where it is, its head, its authors, what it awaits, and each step's latest
+/// accepted evidence, by whom and when.
+fn run_block(out: &mut dyn Write, run: &RunView) -> io::Result<()> {
+    writeln!(out, "\nrun {} since {}", run_summary(run), run.since)?;
+    if let Some(head) = &run.head {
+        writeln!(out, "  head      {head}")?;
+    }
+    if !run.authors.is_empty() {
+        let authors: Vec<String> = run.authors.iter().map(ToString::to_string).collect();
+        writeln!(out, "  authors   {}", authors.join(", "))?;
+    }
+    if let Some(awaits) = &run.awaits {
+        writeln!(out, "  awaits    {awaits}")?;
+    }
+    if run.breaches > 0 {
+        writeln!(out, "  breaches  {}", run.breaches)?;
+    }
+    if !run.start.is_empty() {
+        writeln!(out, "  start     {}", fields(&run.start))?;
+    }
+    for (step, given) in &run.evidence {
+        writeln!(
+            out,
+            "  {step} (round {}, by {} at {}): {}",
+            given.round,
+            given.by,
+            given.at,
+            fields(&given.fields)
+        )?;
+    }
+    if let Some(report) = &run.report {
+        section(out, "run report", report)?;
+    }
+    Ok(())
+}
+
+/// `head=3f2a pr=17`.
+fn fields(evidence: &muster_core::Evidence) -> String {
+    let pairs: Vec<String> = evidence
+        .iter()
+        .map(|(k, v)| match v {
+            muster_core::EvidenceValue::Int(n) => format!("{k}={n}"),
+            muster_core::EvidenceValue::Text(t) => format!("{k}={t}"),
+        })
+        .collect();
+    pairs.join(" ")
+}
+
+/// One decision: its number, addressee and asker, the question, the options, the answer.
+fn decision_block(out: &mut dyn Write, d: &DecisionView) -> io::Result<()> {
+    writeln!(
+        out,
+        "  #{} to {}, by {} at {}",
+        d.n,
+        String::from(d.to.clone()),
+        d.by,
+        d.at
+    )?;
+    // Marked, so no line of the question passes for the answer's.
+    d.question
+        .lines()
+        .try_for_each(|l| writeln!(out, "    > {l}"))?;
+    if !d.options.is_empty() {
+        let options: Vec<String> = d
+            .options
+            .iter()
+            .map(|o| o.escape_debug().to_string())
+            .collect();
+        writeln!(out, "    options: {}", options.join(" | "))?;
+    }
+    match (&d.answer, &d.answered_by, &d.answered_at) {
+        (Some(answer), by, at) => {
+            let by = by.as_ref().map(ToString::to_string).unwrap_or_default();
+            let at = at.map(|t| t.to_string()).unwrap_or_default();
+            writeln!(out, "    answered by {by} at {at}:")?;
+            answer.lines().try_for_each(|l| writeln!(out, "      {l}"))
+        }
+        _ => writeln!(out, "    open"),
+    }
+}
+
+/// A task after a step report, a start or a detach: its line, then where its run is.
+pub(in crate::commands) fn stepped(
+    out: &mut dyn Write,
+    verb: &str,
+    task: &TaskView,
+) -> io::Result<()> {
+    writeln!(out, "{verb} {}", line(task, 0, 0))?;
+    if let Some(run) = &task.procedure {
+        writeln!(out, "  run  {}", run_summary(run))?;
+        if let Some(awaits) = &run.awaits {
+            writeln!(out, "  awaits  {awaits}")?;
+        }
+    }
+    Ok(())
+}
+
+/// A decision that was raised or answered.
+pub(in crate::commands) fn decision(
+    out: &mut dyn Write,
+    verb: &str,
+    task: &TaskId,
+    d: &DecisionView,
+) -> io::Result<()> {
+    writeln!(out, "{verb} decision {} of {task}", d.n)?;
+    decision_block(out, d)
+}
+
+/// One procedure version per line: name, version, project and description.
+pub(in crate::commands) fn procedure_line(
+    out: &mut dyn Write,
+    p: &ProcedureView,
+) -> io::Result<()> {
+    let mut text = format!("{} v{}  {}", p.name, p.version, p.project);
+    if !p.definition.description.is_empty() {
+        let _ = write!(text, "  {}", p.definition.description);
+    }
+    writeln!(out, "{text}")
+}
+
+/// One procedure version in full: who defined it, its start, and a line per step.
+pub(in crate::commands) fn procedure(
+    out: &mut dyn Write,
+    verb: &str,
+    p: &ProcedureView,
+) -> io::Result<()> {
+    let verb = if verb.is_empty() {
+        String::new()
+    } else {
+        format!("{verb} ")
+    };
+    writeln!(
+        out,
+        "{verb}{} v{} in {}, by {} at {}",
+        p.name, p.version, p.project, p.defined_by, p.defined_at
+    )?;
+    let d = &p.definition;
+    if !d.description.is_empty() {
+        writeln!(out, "  {}", d.description)?;
+    }
+    if let Some(head) = &d.head {
+        let back = d.on_new_head.as_deref().unwrap_or("-");
+        writeln!(out, "  head {head}; a new head goes back to {back}")?;
+    }
+    let rules =
+        |r: &std::collections::BTreeMap<String, muster_api::Growing<muster_core::EvidenceKind>>| {
+            let pairs: Vec<String> = r
+                .iter()
+                .map(|(k, v)| format!("{k}:{}", serde_text(v)))
+                .collect();
+            pairs.join(" ")
+        };
+    if let Some(start) = d.start.as_ref().filter(|s| !s.evidence.is_empty()) {
+        writeln!(out, "  start  {}", rules(&start.evidence))?;
+    }
+    for step in &d.step {
+        let mut text = format!("  {}  {}", step.name, serde_text(&step.kind));
+        if let Some(by) = &step.by {
+            let _ = write!(text, " by {}", serde_text(by));
+        }
+        if !step.evidence.is_empty() {
+            let _ = write!(text, "  {}", rules(&step.evidence));
+        }
+        if step.breach {
+            text.push_str("  breach");
+        }
+        let _ = write!(text, "  next {}", step.next.as_deref().unwrap_or("(end)"));
+        if let Some(on_fail) = &step.on_fail {
+            let _ = write!(text, ", on fail {on_fail}");
+        }
+        writeln!(out, "{text}")?;
+    }
+    Ok(())
+}
+
+/// Live runs, one per line: the task, procedure, step, round and since when.
+pub(in crate::commands) fn runs(out: &mut dyn Write, runs: &[RunSummary]) -> io::Result<()> {
+    let width = runs
+        .iter()
+        .map(|r| r.task.to_string().len())
+        .max()
+        .unwrap_or(0);
+    for r in runs {
+        writeln!(
+            out,
+            "{task:<width$}  {}  {} round {}  since {}",
+            r.name,
+            r.step,
+            r.round,
+            r.since,
+            task = r.task.to_string()
+        )?;
+    }
+    Ok(())
 }
 
 /// `uwb-1 blocks uwb-2`.

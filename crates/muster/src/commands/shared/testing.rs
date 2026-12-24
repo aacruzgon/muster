@@ -14,6 +14,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ClaimResponse, TaskView};
@@ -38,6 +39,12 @@ use crate::error::CliError;
 /// The machine token this rig's machine, `mac`, presents.
 const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
 const OWNER: UserId = UserId(1001);
+/// The time a [`Rig::patient`] rig's requests are given beyond the CLI's own 2.5 s an attempt
+/// and 5 s in all. The server is a debug build beside the test, and on a loaded machine it took
+/// longer than that over a 20 MB answer (GitHub #749). The CLI's own times are
+/// `crate::client`'s to test.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// The PC, whose address `musterd` binds: its own node is how the owner is known.
 const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
 
@@ -126,6 +133,8 @@ pub struct Rig {
     pub store: Arc<MemStore>,
     home: tempfile::TempDir,
     proxy: Option<FaultProxy>,
+    /// What a request is given beyond the CLI's own times.
+    patience: Duration,
     vitals: Arc<Vitals>,
 }
 
@@ -150,6 +159,7 @@ impl Rig {
             store,
             home: tempfile::tempdir().unwrap(),
             proxy: None,
+            patience: Duration::ZERO,
             vitals,
         };
         rig.point_at(addr);
@@ -167,6 +177,22 @@ impl Rig {
         rig.point_at(proxy.addr());
         rig.proxy = Some(proxy);
         rig
+    }
+
+    /// This rig, its requests given [`PATIENCE`] more: for a test whose answers are big. A
+    /// test of what the CLI does with no answer keeps the CLI's own times.
+    #[must_use]
+    pub fn patient(mut self) -> Self {
+        self.patience = PATIENCE;
+        self
+    }
+
+    /// `ctx`, its requests given this rig's patience.
+    fn with_patience(&self, ctx: Context) -> Context {
+        Context {
+            client: ctx.client.waiting(self.patience),
+            ..ctx
+        }
     }
 
     /// Makes the server's clock guard say its clock is behind the change feed, or in step
@@ -197,7 +223,11 @@ impl Rig {
         self.point_at(other.addr);
     }
 
-    fn point_at(&self, addr: SocketAddr) {
+    /// Points the CLI at `addr`: a port that refuses, or a server a test stands in.
+    ///
+    /// # Panics
+    /// When the config can't be written.
+    pub fn point_at(&self, addr: SocketAddr) {
         let dir = self.home.path().join("muster");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -291,15 +321,17 @@ impl Rig {
         let mut input = stdin.as_bytes();
         let mut output = Vec::new();
         let environment = crate::commands::host::environment(&cli.command, &environment);
-        let result = Context::load(&cli.globals, &environment).and_then(|ctx| {
-            let mut host = Host {
-                stdin: &mut input,
-                stdout: &mut output,
-                dir: &work,
-                cache: Some(&cache),
-            };
-            dispatch(&ctx, &cli.command, &mut host)
-        });
+        let result = Context::load(&cli.globals, &environment)
+            .map(|ctx| self.with_patience(ctx))
+            .and_then(|ctx| {
+                let mut host = Host {
+                    stdin: &mut input,
+                    stdout: &mut output,
+                    dir: &work,
+                    cache: Some(&cache),
+                };
+                dispatch(&ctx, &cli.command, &mut host)
+            });
         Outcome {
             result,
             stdout: String::from_utf8(output).unwrap(),
@@ -329,7 +361,7 @@ impl Rig {
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
-        let ctx = Context::load(&cli.globals, &environment).unwrap();
+        let ctx = self.with_patience(Context::load(&cli.globals, &environment).unwrap());
         let (work, cache) = (self.work(), self.cache());
         let (mut input, mut output) = (&b""[..], Vec::new());
         command(
@@ -356,7 +388,7 @@ impl Rig {
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
-        Context::load(&cli.globals, &environment).unwrap()
+        self.with_patience(Context::load(&cli.globals, &environment).unwrap())
     }
 
     /// Adds project `key` through the CLI.

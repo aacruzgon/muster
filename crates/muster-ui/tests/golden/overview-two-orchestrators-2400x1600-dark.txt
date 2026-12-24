@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
-  ◆ 1 need you    8 working   ready 9   claimed 8   blocked 1 (1 on you)   deferred 0   closed today 1   health ok    1st responder build-box:orchestrator for ops   +1
+  ◆ 1 needs you    8 working   ready 9   claimed 8   blocked 1 (1 on you)   deferred 0   closed today 1   health ok    1st responder build-box:orchestrator for ops   +1
 
  NEEDS YOU 1 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
- ┌────────────────────────────────────────────┐ │  ◑ mac:orchestrator  1st · app                 active 1m ago   │ now    ◆ 1 need you
+ ┌────────────────────────────────────────────┐ │  ◑ mac:orchestrator  1st · app                 active 1m ago   │ now    ◆ 1 needs you
  │ ◆ BLOCKED ON YOU  ops-15               30m │ │  ◑ build-box:orchestrator  1st · ops · web     active 3m ago   │          answer, or they wait
  │ Which on-call rota do disk alerts page?    │ │                                                                │ projections not available yet · ready queue run-out
  │                                            │ │ ▌ ◑ build-box:ops-alerts                                8m     │
@@ -51,7 +51,7 @@
                                                 │  ○ app-60  ready work 0                                    p2  │ ✓ stale claims        ok
                                                 │  ○ app-61  ready work 1                                    p2  │ ✓ hourly export       newest export 22 min old
                                                 │  ○ app-62  ready work 2                                    p2  │ ✓ restore test        restore test passed at 17:20
-                                                │  ○ app-63  ready work 3                                    p2  │ ✓ P7 copy             last verified copy 15.6 h old
+                                                │  ○ app-63  ready work 3                                    p2  │ ✓ external copy       last verified copy 15.6 h old
                                                 │  ○ ops-60  ready work 0                                    p2  │ ✓ drill               decrypt drill passed 3 d ago
                                                 │  +4 more · muster ready                                        │ +20 more → 5 Health
   1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview

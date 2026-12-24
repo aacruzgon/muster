@@ -516,16 +516,23 @@ fn rules_table(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
     }
     if !whole {
         let note_cut = kept <= notes.len();
-        let rules = if cut_rules == 1 { "rule" } else { "rules" };
-        let cut = match (cut_rules, note_cut) {
-            (0, _) => "the note is cut: a taller pane shows it".to_owned(),
-            (n, false) => format!("+{n} {rules} cut: a taller pane shows them"),
-            (n, true) => format!("+{n} {rules} and the note cut: a taller pane shows them"),
-        };
+        let cut = cut_words(cut_rules, note_cut);
         c.text_in(x, row, &cut, w, Pen::new(Ink::Fg2));
         row += 1;
     }
     row
+}
+
+/// What a short pane cut of the rules table and its note, in words that agree with how
+/// much it was.
+fn cut_words(rules: usize, note_cut: bool) -> String {
+    match (rules, note_cut) {
+        (0, _) => "the note is cut: a taller pane shows it".to_owned(),
+        (1, false) => "+1 rule cut: a taller pane shows it".to_owned(),
+        (1, true) => "+1 rule and the note cut: a taller pane shows them".to_owned(),
+        (n, false) => format!("+{n} rules cut: a taller pane shows them"),
+        (n, true) => format!("+{n} rules and the note cut: a taller pane shows them"),
+    }
 }
 
 /// What the two tiers that would reach you mean, shorter where the table is narrow.
@@ -768,6 +775,24 @@ fn shelved(m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16,
             row,
             w,
             "shelving, which expires and records who did it",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_words;
+
+    #[test]
+    fn what_was_cut_is_one_thing_or_several() {
+        assert_eq!(cut_words(1, false), "+1 rule cut: a taller pane shows it");
+        assert_eq!(
+            cut_words(2, false),
+            "+2 rules cut: a taller pane shows them"
+        );
+        assert_eq!(
+            cut_words(1, true),
+            "+1 rule and the note cut: a taller pane shows them"
         );
     }
 }

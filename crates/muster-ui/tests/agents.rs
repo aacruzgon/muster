@@ -692,12 +692,12 @@ fn on_a_narrow_pane_the_attention_line_keeps_the_name_over_the_rest() {
     let at_100 = line(100);
     assert!(at_100.ends_with(" 1st mac:orchestrator"), "{at_100}");
     assert!(!at_100.contains("on you)"), "{at_100}");
-    let at_104 = line(104);
-    assert!(at_104.ends_with(" 1st mac:orchestrator"), "{at_104}");
-    assert!(at_104.contains("(1 on you)"), "{at_104}");
-    let at_108 = line(108);
-    assert!(at_108.ends_with("mac:orchestrator · quiet 12m"), "{at_108}");
-    assert!(!at_108.contains("on you)"), "{at_108}");
+    let at_105 = line(105);
+    assert!(at_105.ends_with(" 1st mac:orchestrator"), "{at_105}");
+    assert!(at_105.contains("(1 on you)"), "{at_105}");
+    let at_109 = line(109);
+    assert!(at_109.ends_with("mac:orchestrator · quiet 12m"), "{at_109}");
+    assert!(!at_109.contains("on you)"), "{at_109}");
     let at_130 = line(130);
     assert!(at_130.ends_with("mac:orchestrator · quiet 12m"), "{at_130}");
     assert!(at_130.contains("(1 on you)"), "{at_130}");
@@ -732,7 +732,7 @@ fn a_narrow_pane_keeps_none_current_whole_before_its_age() {
     });
     let (line, _) = attention(&s, 100, "none");
     assert!(line.ends_with("1st none current"), "{line}");
-    let (line, _) = attention(&s, 101, "none");
+    let (line, _) = attention(&s, 102, "none");
     assert!(line.ends_with("1st none current · quiet 5 d"), "{line}");
 }
 

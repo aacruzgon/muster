@@ -25,7 +25,7 @@ use ratatui_core::style::Modifier;
 
 use crate::attention;
 use crate::canvas::{Canvas, Pen, Target, width};
-use crate::model::{Freshness, Model, SEEN_WITHIN, Yours};
+use crate::model::{Freshness, Model, SEEN_WITHIN, Yours, need_you};
 use crate::theme::Ink;
 
 /// A screen.
@@ -329,14 +329,14 @@ fn state_chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, n: usize) -> u1
         let text = if n == 0 {
             " ● can't vouch ".to_owned()
         } else {
-            format!(" ◆ {n} need you · stale ")
+            format!(" ◆ {} · stale ", need_you(n))
         };
         c.text(x, y, &text, Pen::bold(Ink::Pane).on(Ink::Alarm))
     } else if n > 0 {
         c.text(
             x,
             y,
-            &format!(" ◆ {n} need you "),
+            &format!(" ◆ {} ", need_you(n)),
             Pen::bold(Ink::Pane).on(Ink::You),
         )
     } else if let Some(text) = failing_words(model) {
