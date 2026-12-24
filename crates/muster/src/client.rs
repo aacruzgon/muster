@@ -1776,32 +1776,40 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("muster.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        // It takes the request, closes without an answer and is gone.
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            read_request(&mut BufReader::new(&stream)).unwrap();
+        // It takes the request and closes without an answer, then tells the retry that the
+        // database is unavailable, which ends the import at once: no timer is waited for.
+        let problem = Problem::new(ExitCode::Unreachable, "database unavailable").unwrap();
+        let unavailable = Act::Answer {
+            status: problem.status(),
+            headers: vec![("Content-Type", "application/problem+json".into())],
+            body: serde_json::to_string(&problem).unwrap(),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for act in [Act::Hang, unavailable] {
+                let (stream, _) = listener.accept().unwrap();
+                serve(&stream, &act, &log, &AtomicUsize::new(0)).unwrap();
+                if !matches!(act, Act::Hang) {
+                    // The answered connection stays open until the client closes it: on
+                    // macOS the client can't set a read timeout on a Unix socket whose
+                    // peer has closed, and loses the answer (#881).
+                    io::copy(&mut &stream, &mut io::sink()).unwrap();
+                }
+            }
         });
         let client = Client::with_policy(
             path.to_str().unwrap().parse().unwrap(),
             MachineToken::from_text_for_test(TOKEN),
             "mac:human".parse().unwrap(),
             None,
-            fast(),
+            patient(),
         );
-        // An import's request, without the 70 s `Client::import` adds to the deadline.
-        let request = Prepared {
-            content_type: "application/x-ndjson",
-            method: Method::Post,
-            uri: format!("{}/v1/import?from=muster", client.origin()),
-            accept: "application/json",
-            body: Some(b"{}\n".to_vec()),
-            key: Some(new_key().unwrap()),
-        };
-        let mut cut_off = false;
-        let error = client.exchange(&request, &mut cut_off).unwrap_err();
-        server.join().unwrap();
-        assert!(cut_off, "{error:?}");
-        assert_eq!(error.exit_code(), ExitCode::Unreachable);
+        let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(failed.cut_off, "{:?}", failed.error);
+        assert_eq!(failed.status, Some(503));
+        assert_eq!(failed.error.exit_code(), ExitCode::Unreachable);
     }
 
     #[test]
