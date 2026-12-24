@@ -17,7 +17,8 @@
 //! (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
 //! subscribers; [`muster_core::run_notices`] and [`muster_core::decision_notices`] for a
-//! procedure's run and a task's decisions), and which tasks it left ready, and writes the
+//! procedure's run and a task's decisions), and which tasks it left ready (read only when a
+//! subscriber would hear of it, for [`READS`] change sets at once), and writes the
 //! notices into the inboxes ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction,
 //! each written once). The notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
 //! `notifier_batch`, 5 seconds) and are then pushed to each recipient's target at once

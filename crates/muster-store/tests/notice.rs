@@ -235,7 +235,10 @@ fn a_large_write_leaves_out_its_repeats_wherever_they_are() {
         let odd: Vec<String> = (0..50).map(|i| format!("s{}", 2 * i + 1)).collect();
         assert_eq!(sources, odd);
         // Written again whole, nothing is, and no number is taken.
-        assert!(store.write_notices(all).await.unwrap().is_empty());
+        assert_eq!(
+            numbers(&store.write_notices(all).await.unwrap()),
+            [0_u64; 0]
+        );
         assert_eq!(store.notice_counter().await.unwrap().get(), 101);
         assert_eq!(owing_now(&store).await, [("mac:w1".to_owned(), 1)]);
     });

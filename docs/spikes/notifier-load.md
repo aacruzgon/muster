@@ -153,7 +153,30 @@ And the same writes before the notifier starts, a backlog it then drains: 2,200 
 - The large seed stopped at about 88% of its writes, when a 2 s database stall refused one close. N4's million writes were not run.
 - Where to look, from reading and not profiled: the notifier handles change sets one at a time. Each `created` reads the task and its links (`ready_task`) even when nobody subscribes to `ready` (#236 proposed working that out only for a subscription that names it), each `closed` reads the links too, and while catching up it goes back over the 5 s overlap after each 1 s of stamps, so at a steady rate it reads each change set about six times.
 
-So #260 is not fixed by #884: the notifier handled 89 change sets a second in the first minute on the PC, and a seed that writes faster leaves a backlog that takes minutes to drain. It is its own fix.
+So #884 did not fix #260: the notifier handled 89 change sets a second in the first minute on the PC, and a seed that writes faster leaves a backlog, which took 26.5 s to drain after the small seed and 25 minutes after the large one. The next section is the fix. At a paced load on the same code, `notifier.py run` measured the stamp to a push at p99 6.19 s at 5 writes/s and 7.02 s at 20.
+
+### After a burst, with readiness read only for who hears it
+
+Measured on 2026-12-24 on the PC, for [#260](https://github.com/aacruzgon/muster/issues/260), on the audit's setup: `musterd` built `--release`, SurrealDB 4.0.1 on SurrealKV with `sync=every` under the deployment's memory limits, everything at nice 19, `latency.py seed` for the load and the same probe for the lag. Each run had a new database.
+
+**Where the time went.** Timers in the notifier, over a seed of 16 projects of 500 tasks with nobody subscribed, put 96% of it in two kinds of read, one change set at a time: for each `created`, the task and its links, to see whether it was ready (2 to 8 ms); for each `closed`, its links, and the task's history, to see who held it when its report became a note (9 to 25 ms). Nobody was subscribed to `ready`, so the readiness was read for no one. The feed itself, with the overlap read about six times over, took 3%, so the overlap's rule stays as it is.
+
+**What changed.** Whether a task is ready is read only when a live subscription would hear of it, and for 8 change sets at once. A note's holder comes from its own commit's last event that sets or ends the claim, when there is one, not from the history. A change set's notices are written in the same single transaction, but in 3 requests, not up to 3 a notice: told to 8 subscribers, 18 ms at p50 rather than 40 (150 writes of each, in turn on one database). Who is told, once and in what order, is unchanged.
+
+| Seed | Code | Writes/s | Host load, median | Longest lag of a probe's notice | Last notice after the last write |
+| --- | --- | --- | --- | --- | --- |
+| 4 workers, 4 projects of 1,500 tasks | before | 100 | 19 | 68.4 s | 52.7 s |
+| | after | 142 | 13 | 0.98 s | **0.8 s** |
+| 16 workers, 16 projects of 500 tasks | before, with the timers | 296 | 15 | 129 s | 121.6 s |
+| | after (without the change to the write) | 286 | 13 | 0.95 s | **0.2 s** |
+| 16 workers, 50 projects of 2,000 tasks | before ([above](#after-a-burst), cut short at 184,715 writes) | 241 | 21 | not kept (527 s after 11 minutes) | 1,533 s |
+| | after, all 193,521 writes | 291 | 12 | 4.0 s | **0.1 s** |
+| 16 workers, 16 projects of 250 tasks, 8 agents subscribed to all five kinds everywhere | before | 414 | 3 | 69.3 s | 66.9 s |
+| | after | 412 | 3 | 30.6 s | **26.6 s** |
+
+- **With nobody subscribed the notifier keeps pace** with the fastest writes seen, 534 a second over the large seed's first 49 s. The backlog peaked at 1,925 change sets, not 134,000, and `musterd` at 222 MiB.
+- **With 8 agents subscribed to everything, a burst at 80 times N4's peak still outruns it.** Each change set is then up to 8 notices in a transaction of its own, with its own synced commit: the write is most of the time that is left. It handled 127 change sets a second once the writers had stopped, against 53 to 60 before. Writing several change sets' notices in one transaction would halve what each takes (9 ms, 8 at a time), but changes what a failed write leaves behind, so it is left as a choice.
+- **Exactly once holds.** `notifier.py run` with 12 writers and 8 subscribers for 60 s passed its audit at 20 writes/s and at 60: 6,429 and 16,852 notices, none missing, invented or repeated, in their inboxes at p99 0.95 and 0.96 s after the stamp, and pushed at p99 6.0 and 6.1 s.
 
 ### The reaper at N4's scale
 
