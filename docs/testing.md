@@ -196,6 +196,6 @@ A small TCP proxy sits between `musterd` and SurrealDB and can delay, drop or cu
 - the same build runs `doctor`'s host commands without `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS`, so no test asks the real systemd user manager about the live unit;
 - the backup tests that run the real `musterd` (`deploy/backup/test_backup.py`) sandbox it the same way.
 
-After `cargo test`, `target/debug/musterd` is the test build; `cargo build -p musterd` puts the ordinary one back.
+After `cargo test` or `cargo nextest run`, `target/debug/musterd` is the test build; `cargo build -p musterd` puts the ordinary one back.
 
 **Contract snapshots.** Besides the `--json` goldens, `muster-api` checks the `/v1/stream` item's schemas against a committed snapshot, because oasdiff doesn't classify changes inside an `itemSchema` (oasdiff #1167; [ADR 0002](decisions/0002-openapi-3-2-contract.md)).
