@@ -58,7 +58,10 @@ class Scope(unittest.TestCase):
         self.assertEqual(ci_scope.scope([]), FULL)
 
     def test_the_backup_jobs_run_their_tests_without_the_rust_suite(self):
-        for path in ("deploy/backup/muster-backup", "deploy/systemd/muster-backup.timer"):
+        for path in (
+            "deploy/backup/muster-backup", "deploy/systemd/muster-backup.timer",
+            "deploy/macos-launcher/launcher.c",
+        ):
             self.assertEqual(ci_scope.scope([path, "README.md"]), {"rust": False, "backup": True})
 
 
@@ -98,6 +101,20 @@ class NoRustSourceReadsALightFile(unittest.TestCase):
                     ):
                         found.add((source, literal))
         self.assertEqual(found, set(), "a file named here belongs in READ_BY_RUST, or in NOT_READ")
+
+
+class BackupTestsReadOnlyWhatRunsThem(unittest.TestCase):
+    def test_every_path_the_backup_tests_build_is_in_backup(self):
+        """Looks for each `folder / "a" / "b"` in deploy/backup/'s Python tests that ends as a
+        light file's path does: a change to that file must run them."""
+        paths = [p for p in tracked() if ci_scope.is_light(p) and not ci_scope.under(p, ci_scope.BACKUP)]
+        found = set()
+        for test in (ROOT / "deploy" / "backup").glob("*test*.py"):
+            for chain in re.findall(r'((?:\s*/\s*"[^"]+")+)', test.read_text(encoding="utf-8")):
+                end = "/".join(re.findall(r'"([^"]+)"', chain))
+                if "/" in end:
+                    found |= {(test.name, p) for p in paths if p == end or p.endswith("/" + end)}
+        self.assertEqual(found, set(), "a file named here belongs in BACKUP")
 
 
 # Commands whose name is also a light file's.

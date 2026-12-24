@@ -39,8 +39,9 @@ READ_BY_RUST = (
     "docs/versioning.md",  # crates/muster-api/src/tests.rs
 )
 
-# What the tests in deploy/backup/ read: their own folder and the units they check.
-BACKUP = ("deploy/backup/", "deploy/systemd/")
+# What the tests in deploy/backup/ read: their own folder, the units they check and the launcher
+# that p7_test.py compiles.
+BACKUP = ("deploy/backup/", "deploy/macos-launcher/", "deploy/systemd/")
 
 
 def under(path, entries):
