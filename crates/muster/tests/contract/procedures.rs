@@ -1223,7 +1223,6 @@ fn a_run_already_past_its_work_step_is_left_to_the_run() {
 
 // ---- from the audit of PR #813 ---------------------------------------------------------------
 
-/// Where `muster run` says it kept the report, and removes it.
 #[test]
 fn unreadable_evidence_is_kept_and_the_note_says_why() {
     let cases = [
@@ -1250,6 +1249,11 @@ fn unreadable_evidence_is_kept_and_the_note_says_why() {
         let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
         assert_eq!(ran.code, i32::from(!moved), "{moved}: {ran:?}");
         assert!(kept_evidence(&ran).is_some(), "{moved}: {ran:?}");
+        // The report is in the note, so only the evidence is said to be unrecorded.
+        assert!(
+            !ran.stderr.contains("the report wasn't recorded"),
+            "{moved}: {ran:?}"
+        );
         let detail = r.json(&["show", "uwb-1", "--notes"]);
         let note = detail["notes"][0]["body"].as_str().unwrap();
         assert!(note.contains("doesn't read and is kept"), "{moved}: {note}");
@@ -1270,6 +1274,7 @@ fn kept_evidence(ran: &Run) -> Option<String> {
     Some(text)
 }
 
+/// Where `muster run` says it kept the report, and removes it.
 fn kept_report(ran: &Run) -> Option<String> {
     let path = ran
         .stderr
@@ -1525,6 +1530,8 @@ fn a_refused_pass_leaves_its_evidence_in_the_note() {
         r#"printf 'pr=17\nbranch=fix\n' > "$MUSTER_EVIDENCE"; echo 'Built it.' > "$MUSTER_REPORT""#;
     let ran = muster_run(&r, script);
     assert_eq!(ran.code, 1, "{ran:?}");
+    // The evidence is in the note, so no file is left behind.
+    assert_eq!(kept_evidence(&ran), None, "{ran:?}");
     let detail = r.json(&["show", "uwb-1", "--notes"]);
     let note = detail["notes"][0]["body"].as_str().unwrap();
     assert!(note.contains("pr=17\nbranch=fix\n"), "{note}");
