@@ -1904,6 +1904,29 @@ mod tests {
         assert_eq!(failed.error.exit_code(), ExitCode::Busy);
         assert!(failed.cut_off);
         assert_eq!(server.seen().len(), 2);
+
+        // A file small enough to be sent uncompressed.
+        let server = TestServer::start(vec![Act::Hang, answered_busy()]);
+        let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
+        assert!(failed.cut_off);
+    }
+
+    #[test]
+    fn a_refused_connection_after_a_cut_off_attempt_leaves_it_cut_off() {
+        let server = TestServer::start(vec![]);
+        let mut attempts = 0;
+        let mut cut_off = false;
+        client(&server)
+            .retrying_with(&mut cut_off, |_| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(ureq::Error::Io(ErrorKind::ConnectionReset.into())),
+                    2 => Err(ureq::Error::Io(ErrorKind::ConnectionRefused.into())),
+                    _ => Ok(()),
+                }
+            })
+            .unwrap();
+        assert!(cut_off);
     }
 
     #[test]

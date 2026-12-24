@@ -327,6 +327,24 @@ mod tests {
     }
 
     #[test]
+    fn an_import_with_no_answer_says_it_may_have_committed_and_why() {
+        let failed = ImportFailed {
+            error: ClientError::Unreachable {
+                server: "http://127.0.0.1:1".parse().unwrap(),
+                deadline: std::time::Duration::from_secs(3),
+                source: ureq::Error::ConnectionFailed,
+            },
+            cut_off: true,
+        };
+        let problem = failure(failed, "Check.".to_owned()).problem();
+        assert_eq!(problem.code(), ExitCode::Unreachable);
+        let cause = ureq::Error::ConnectionFailed.to_string();
+        let detail = problem.detail();
+        assert!(detail.contains("the import may have committed"), "{detail}");
+        assert!(detail.contains(&cause), "{detail}");
+    }
+
+    #[test]
     fn a_busy_import_after_a_cut_off_attempt_says_it_may_have_committed() {
         // `musterd` stopped mid-import: the first attempt reached it and got no answer, and
         // the restarted server refuses the retry as busy until its clock guard has read.
