@@ -22,7 +22,8 @@ use jiff::Timestamp;
 use jiff::civil::Time;
 use muster_api::NoticeBatch;
 use muster_core::{
-    AgentId, BlockedOn, HealthLevel, Notice, NoticeKind, PushTarget, WebhookName, summary,
+    AgentId, BlockedOn, EventVerb, HealthLevel, HistoryEntry, Notice, NoticeKind, PushTarget,
+    WebhookName, snapshot_blocked_on, summary,
 };
 use sha2::Sha256;
 use tokio::time::Instant;
@@ -54,15 +55,20 @@ pub struct Outgoing {
 
 /// Whether a webhook counts a notice urgent (docs/notices.md, "Webhook filters and quiet
 /// hours"): `health` entering `fail`, `blocked` on a person (from its source event's
-/// `after`), and `lease_expiring`. Everything else, an unknown kind included, is normal.
-pub fn urgent(notice: &Notice, blocked_on: Option<BlockedOn>) -> bool {
+/// `after`), `lease_expiring`, `decision`, and the `step` of a breach. Everything else, an
+/// unknown kind included, is normal. `source` is the event the notice came from.
+pub fn urgent(notice: &Notice, source: Option<&HistoryEntry>) -> bool {
     match notice.kind {
-        NoticeKind::LeaseExpiring => true,
+        NoticeKind::LeaseExpiring | NoticeKind::Decision => true,
+        NoticeKind::Step => source.is_some_and(|event| event.verb == EventVerb::StepBreached),
         NoticeKind::Health => notice
             .health
             .as_ref()
             .is_some_and(|h| h.level == HealthLevel::Fail),
-        NoticeKind::Blocked => blocked_on == Some(BlockedOn::Person),
+        NoticeKind::Blocked => {
+            source.and_then(|event| snapshot_blocked_on(event.after.as_ref()))
+                == Some(BlockedOn::Person)
+        }
         _ => false,
     }
 }

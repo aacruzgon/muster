@@ -49,6 +49,7 @@ fn notice(who: &str, kind: NoticeKind, task: &str, source: &str) -> NewNotice {
         event: None,
         source: source.into(),
         created_at: t0(),
+        detail: None,
         health: None,
     }
 }
@@ -62,6 +63,7 @@ fn health(who: &str, source: &str) -> NewNotice {
         event: None,
         source: source.into(),
         created_at: t0(),
+        detail: None,
         health: Some(HealthChange {
             check: "notifier_lag".into(),
             level: HealthLevel::Warn,

@@ -64,6 +64,8 @@ musterd = { path = ".", features = ["test-env"] }
 muster-testkit = { workspace = true, features = ["embedded"] }
 # `test-util`: a test store can tell a reader its read was cut short.
 muster-store = { workspace = true, features = ["test-util"] }
+# `test-util`: a paused clock tells the notifier's waiting from a slow machine.
+tokio = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 tower = { workspace = true, features = ["util"] }
 proptest.workspace = true

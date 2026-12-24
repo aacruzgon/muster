@@ -1,6 +1,6 @@
 # Procedures
 
-**Status: accepted; the store and `musterd` run procedures, and the CLI has no commands for them yet** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). Steps 1 and 2 of [Building it](#building-it) are built: the types, rules, API and schema, then the store's transactions and the routes. The notices, the commands, the exports, the UI and this deployment's own procedure are steps 3 to 7. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
+**Status: accepted; the store and `musterd` run procedures and send their notices, and the CLI has no commands for them yet** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). Steps 1 to 3 of [Building it](#building-it) are built: the types, rules, API and schema, then the store's transactions and the routes, then the notices. The commands, the exports, the UI and this deployment's own procedure are steps 4 to 7. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
 
 A **procedure** is a small, declared graph of steps that one task follows, such as a code task's life from claim to merge. `musterd` enforces each step's gate in the task's own transaction, and every step lands in the event log. Muster's links already order work *between* tasks; a procedure orders the work *inside* one. The first procedure is the PR lifecycle ([below](#the-pr-lifecycle)): build, CI green, audit task, user decisions, merge, then the task and its issue closed.
 
@@ -223,7 +223,20 @@ Four notice kinds join the set ([Notices](notices.md#notice-kinds)), each sent f
 | `answered` | the asker | Its decision was answered, with the answer: the notice [Notices](notices.md#notice-kinds) reserved for `muster ask` |
 | `sent_back` | the holder | The run went back to the holder's `work` step, or voided the spawned task it holds, with the reason |
 
-`step`, and `decision` for `person`, are opt-in, as `claimed` and `health` are, because a busy project makes many. The orchestrator subscribes to `step`, and the person to `decision`, usually as `mac:human` with a webhook to a phone. `answered`, `sent_back` and a `decision` to a named agent follow their recipient, as the holder-only kinds do, and can't be subscribed to. For [webhook urgency](notices.md#webhook-filters-and-quiet-hours), `decision` and a breach's `step` are `urgent`, and the rest are `normal`. A spawned audit task is created ready, so the existing `ready` notice already tells the orchestrator to start an auditor. `ready` gains one trigger when this is built: a run sent back to a `work` step that nobody holds makes its task ready ([Readiness](#readiness)), and the `ready` row of [Notices](notices.md#notice-kinds) grows to say so.
+`step`, and `decision` for `person`, are opt-in, as `claimed` and `health` are, because a busy project makes many. The orchestrator subscribes to `step`, and the person to `decision`, usually as `mac:human` with a webhook to a phone. `answered`, `sent_back` and a `decision` to a named agent follow their recipient, as the holder-only kinds do, and can't be subscribed to. For [webhook urgency](notices.md#webhook-filters-and-quiet-hours), `decision` and a breach's `step` are `urgent`, and the rest are `normal`. A spawned audit task is created ready, so the existing `ready` notice already tells the orchestrator to start an auditor. `ready` has one more trigger for this: a run that comes to a `work` step, sent back or on its way, makes its task ready if nobody holds it ([Readiness](#readiness)).
+
+### What step 3 settled
+
+The design left these open. The user decided on `ready` and on quiet hours on 2026-12-23, after the audit of PR #798, and kept the rest as built:
+
+- **What the lines say is stored with the notice,** in a `detail` field of at most 200 characters (migration `0015`): the event itself holds only what changed, so an inbox that read it back would have to read the task's history for each line.
+- **An auditor whose own verdict ends its audit's round isn't sent `sent_back`,** whether it passed or failed the step, though it still holds the audit. Only what somebody else did to the round is: a new head, a retry, a breach, a detach, an abandoning close. A new head the auditor reported itself counts among them, since the round it opens needs a fresh auditor.
+- **`ready` is sent whenever a run comes to a `work` step from a step of another kind,** and nobody holds the task: sent back, or passed on to a later `work` step. A detach and a breach can leave a task ready too, and send only their `step`: a person should look first. Its holder isn't told of a later `work` step.
+- **A `decision` obeys quiet hours,** though it is urgent: one raised in them is never pushed, and waits in the inbox. A webhook setting that lets decisions through is a task of its own.
+- **A retry of a `work` step** sends its holder `sent_back`, since its round starts again. With no holder the task was ready already, so nothing says `ready` again.
+- **A run sent back through a `decision` step** sends `sent_back` or `ready` when it is at a `work` step again: in the same commit if the `decision` step passes on its own, and otherwise with the answer that lets it on. The reason is the one it was sent back for.
+- **For `person`, a run that reaches its `decision` step** makes one notice, which names every open decision by its number.
+- **Nobody is left out for its own act:** an agent that answers its own question is sent `answered`.
 
 ## Security
 
