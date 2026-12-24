@@ -2,12 +2,16 @@
 //!
 //! The project is the one command-line source that must be there: `--project`, the repo's
 //! mapping or `MUSTER_PROJECT`. A task is never created in a project the CLI guessed.
+//!
+//! `--procedure NAME` starts a run of the project's procedure in the same write, its
+//! `--evidence` typed by the procedure's latest version ([`evidence`]): a start the server
+//! refuses creates no task.
 
 use muster_api::{CreateTaskBody, TaskView};
 use muster_core::{Evidence, Priority, TaskKind, Title};
 
 use super::Context;
-use super::shared::{self, CommandError, Host, format};
+use super::shared::{self, CommandError, Host, evidence, format};
 use crate::cli::{CreateArgs, KindArg};
 use crate::error::CliError;
 
@@ -27,10 +31,18 @@ pub(super) fn execute(
     let title = Title::new(args.title.as_str()).map_err(CommandError::Title)?;
     let priority = Priority::try_from(args.priority).map_err(CommandError::Priority)?;
     let body = host.text(args.body.as_deref())?.unwrap_or_default();
+    let project = shared::project(ctx, host)?;
+    let evidence = match &args.procedure {
+        Some(name) => {
+            let definition = evidence::definition(ctx, &project, name, None)?;
+            evidence::typed(&evidence::start_rules(&definition), &args.evidence)?
+        }
+        None => Evidence::new(),
+    };
     let body = CreateTaskBody {
-        procedure: None,
-        evidence: Evidence::new(),
-        project: shared::project(ctx, host)?,
+        procedure: args.procedure.clone(),
+        evidence,
+        project,
         title,
         body,
         kind: kind(args.kind),
@@ -140,6 +152,8 @@ mod tests {
             file: Vec::new(),
             blocks: Vec::new(),
             parent: None,
+            procedure: None,
+            evidence: Vec::new(),
         };
         let env = Env {
             project: Some("uwb".to_owned()),

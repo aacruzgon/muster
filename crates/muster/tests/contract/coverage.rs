@@ -6,6 +6,7 @@ use clap::CommandFactory as _;
 
 use super::cases::{EXPORT_GOLDEN, GOLDENS, SCHEMA_GOLDEN};
 use super::golden;
+use super::procedures::PROCEDURE_GOLDENS;
 use super::rig::Rig;
 
 /// The commands whose output is a later task's (docs/roadmap.md): each still says it
@@ -67,6 +68,7 @@ fn a_command_that_isnt_built_says_so() {
 fn every_golden_on_disk_has_a_case() {
     let cases: BTreeSet<String> = GOLDENS
         .iter()
+        .chain(PROCEDURE_GOLDENS)
         .map(|(n, ..)| *n)
         .chain([SCHEMA_GOLDEN, EXPORT_GOLDEN])
         .map(str::to_owned)

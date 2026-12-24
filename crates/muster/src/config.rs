@@ -120,6 +120,8 @@ pub struct EnvClaim {
     task: Option<TaskId>,
     /// `MUSTER_TOKEN`, as given, parsed only when it is going to be sent.
     token: Option<String>,
+    /// Whether either variable is set, whatever its value.
+    set: bool,
 }
 
 impl fmt::Debug for EnvClaim {
@@ -128,6 +130,7 @@ impl fmt::Debug for EnvClaim {
         f.debug_struct("EnvClaim")
             .field("task", &self.task)
             .field("token", &self.token.as_ref().map(|_| ".."))
+            .field("set", &self.set)
             .finish()
     }
 }
@@ -148,9 +151,21 @@ impl EnvClaim {
     /// names no task, so its token is sent for none.
     pub fn new(task: Option<String>, token: Option<String>) -> Self {
         Self {
+            set: task.is_some() || token.is_some(),
             task: task.and_then(|s| s.parse().ok()),
             token,
         }
+    }
+
+    /// The task `MUSTER_TASK` names, if it names one.
+    pub const fn task(&self) -> Option<&TaskId> {
+        self.task.as_ref()
+    }
+
+    /// Whether `MUSTER_TASK` or `MUSTER_TOKEN` is set at all, to anything: what a worker's
+    /// environment has, and a person's shouldn't.
+    pub const fn is_set(&self) -> bool {
+        self.set
     }
 
     /// `MUSTER_TOKEN` if it is the claim on `id`: `None` when `MUSTER_TASK` names

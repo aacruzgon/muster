@@ -1143,6 +1143,32 @@ fn a_ctrl_c_during_the_claim_gives_the_claim_back_and_starts_nothing() {
     assert_eq!(bench.left_in_tmp(), 0);
 }
 
+#[test]
+fn a_ctrl_c_during_the_read_before_the_command_gives_the_claim_back_and_starts_nothing() {
+    let bench = Bench::with_tasks(1);
+    // The read of the task's run, which `--close-on-success` makes once it has the claim.
+    let busy = Busy::before(bench.rig.server(), "GET /v1/tasks/uwb-1 HTTP", 2);
+    bench.rig.point_at(&busy.url, MACHINE_TOKEN);
+    let running = bench.start(bench.muster_run(
+        &["--task", "uwb-1", "--close-on-success"],
+        r#"touch "$OUT/started""#,
+    ));
+    let ran = bench.ticking(|| {
+        wait_until("the read", || busy.answered() > 0);
+        running.signal(Signal::SIGINT);
+        running.wait()
+    });
+    bench.rig.point_at(bench.rig.server(), MACHINE_TOKEN);
+    assert_eq!((ran.code, ran.signal), (130, Some(2)), "{ran:?}");
+    assert!(!bench.file("started").exists());
+    let (kind, body) = bench.note();
+    assert_eq!(kind, NoteKind::Progress);
+    assert_eq!(
+        body,
+        "muster run was interrupted by signal 2 before `sh` started"
+    );
+}
+
 /// What `muster run` is tested in has none of the caller's `MUSTER_*` or `XDG_*` variables:
 /// a `MUSTER_AGENT` of a worker's own would name the agent for the tests that give none
 /// (#207).

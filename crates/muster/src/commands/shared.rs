@@ -30,6 +30,7 @@ use super::{Context, Output};
 use crate::config::ConfigError;
 use crate::error::CliError;
 
+pub mod evidence;
 pub mod format;
 pub mod repo;
 #[cfg(test)]
@@ -84,6 +85,15 @@ pub enum CommandError {
         /// What was given.
         name: String,
     },
+    /// An `--evidence` field given twice.
+    #[error("evidence `{key}` is given twice")]
+    EvidenceTwice {
+        /// The field.
+        key: String,
+    },
+    /// A `MUSTER_TOKEN` for the task being reported on that can't be sent.
+    #[error(transparent)]
+    EnvToken(#[from] crate::config::EnvTokenError),
     /// A command that needs a claim token and has none.
     #[error(
         "`{verb}` needs a claim token: --token, --token-fd or --token-socket, or \
