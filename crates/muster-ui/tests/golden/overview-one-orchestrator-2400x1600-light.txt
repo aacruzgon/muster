@@ -49,7 +49,7 @@
                                                 │  ready queue 9 · idle workers 2                                │ ✓ stale claims        ok
                                                 │  ○ app-60  ready work 0                                    p2  │ ✓ hourly export       newest export 22 min old
                                                 │  ○ app-61  ready work 1                                    p2  │ ✓ restore test        restore test passed at 17:20
-                                                │  ○ app-62  ready work 2                                    p2  │ ✓ P7 copy             last verified copy 15.6 h old
+                                                │  ○ app-62  ready work 2                                    p2  │ ✓ external copy       last verified copy 15.6 h old
                                                 │  ○ app-63  ready work 3                                    p2  │ ✓ drill               decrypt drill passed 3 d ago
                                                 │  ○ ops-60  ready work 0                                    p2  │ ✓ disk free           ok
                                                 │  ○ ops-61  ready work 1                                    p2  │ ✓ lingering           ok

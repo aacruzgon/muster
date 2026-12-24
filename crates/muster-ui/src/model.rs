@@ -1690,13 +1690,17 @@ fn checks(snapshot: &Snapshot) -> Vec<Check> {
     out
 }
 
-/// A doctor check's name in words: `stale_claims` is "stale claims".
+/// A doctor check's name in words: `stale_claims` is "stale claims". `p7_copy`, whose
+/// wire name carries one deployment's drive name, is "external copy".
 pub fn check_name(check: &muster_api::Growing<muster_api::DoctorCheck>) -> String {
     let wire = match check {
+        muster_api::Growing::Known(muster_api::DoctorCheck::P7Copy) => {
+            return "external copy".to_owned();
+        }
         muster_api::Growing::Known(c) => c.as_str(),
         muster_api::Growing::Unknown(s) => s.as_str(),
     };
-    wire.replace('_', " ").replace("p7", "P7")
+    wire.replace('_', " ")
 }
 
 /// How many things need the human, the verb agreeing: `1 needs you`, `2 need you`.
@@ -1767,7 +1771,7 @@ pub fn short(d: SignedDuration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{need_you, pr_named, prs_named, short};
+    use super::{check_name, need_you, pr_named, prs_named, short};
     use jiff::SignedDuration;
 
     #[test]
@@ -1798,6 +1802,14 @@ mod tests {
         assert_eq!(need_you(1), "1 needs you");
         assert_eq!(need_you(2), "2 need you");
         assert_eq!(need_you(15), "15 need you");
+    }
+
+    #[test]
+    fn the_p7_copy_check_is_called_the_external_copy() {
+        let check = muster_api::Growing::Known(muster_api::DoctorCheck::P7Copy);
+        assert_eq!(check_name(&check), "external copy");
+        let check = muster_api::Growing::Known(muster_api::DoctorCheck::RestoreTest);
+        assert_eq!(check_name(&check), "restore test");
     }
 
     #[test]
