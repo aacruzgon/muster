@@ -141,8 +141,11 @@ rex-agent config                                              # the settings in 
   `tell` to the worker is refused (the marker names the closing process, so one left by an
   interrupted or killed close is ignored, by pid and start time: `/proc` ticks on Linux, `ps` in
   the C locale and UTC elsewhere; a live pid whose start time can't be read, as in a macOS
-  sandbox, still holds), so it can't start a turn nobody watches; a second look after the
-  stop catches a turn started in between.
+  sandbox, still holds; a `tell` in another pid namespace, which can't judge the pid, holds off
+  while that namespace has a process, by the namespace the marker records), so it can't start
+  a turn nobody watches. A `tell` checks the marker and sends under the run's `watcher.lock`,
+  which `close` takes after writing it, so a message can't start a turn after `close` looked
+  for one; a second look after the stop catches a turn started in between.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
 Run files live in `~/.claude/rex-agent/runs/<name>/`: `task.md`, `status.json`, `result.md`
@@ -178,7 +181,11 @@ other and the orchestrator.
   `wait` or `tell` that reaches Rex starts another for one that gave up or died. In a sandbox (a
   Codex or Claude Code worker's on Linux has pids of its own, and the run folder may be read-only)
   `status` and `wait` only report, for every worker: they record nothing, give back no claim and
-  start no watcher or lease keeper, and `tell` there starts no watcher. A new watcher
+  start no watcher or lease keeper, and `tell` there starts no watcher. Once the sandbox a
+  run's `pidns` names has no process left, the host looks after the run again (the next
+  `status`, `wait` or `tell` starts a watcher): only the initial pid namespace can tell, and a
+  run of an older rex-agent, with no `pidns`, has none until a watcher starts or `resume`
+  records it. A new watcher
   first reports, oldest first, each turn that ended while none ran (it looks back over the last
   20), so a `DONE` before the turn a `tell` started still reaches you and acts on its task; only
   the latest turn marks the worker `done`. Starting and
@@ -590,7 +597,8 @@ user's choice (`spawn --account`), never an automatic fallback.
 ```sh
 rex-agent quota [--json] [--provider claude|codex|agy] [--account LABEL] [--refresh]
 rex-agent quota --mark codex/default [--until 2h30m|SECONDS|ISO]   # record an exhaustion by hand
-rex-agent quota --clear codex/default
+rex-agent quota --mark agy/default --pool claude+gpt   # one of an agy account's quota groups
+rex-agent quota --clear codex/default                  # the account, and each of its pools
 rex-agent spawn --account work [--require-quota] ...
 ```
 
@@ -621,7 +629,11 @@ rex-agent spawn --account work [--require-quota] ...
   `rate_limit` or its "You've hit your limit · resets 5pm" reply), rex-agent records the account
   in `~/.claude/rex-agent/quota-state.json` as exhausted until the reset the error names, else
   the reset of its full window from `quota`, else an hour (then re-checked). The worker's report
-  ends with a `[rex-agent] marked … exhausted until …` line.
+  ends with a `[rex-agent] marked … exhausted until …` line. An agy account's quota groups
+  (`gemini`, `claude+gpt`) are separate quotas, so an agy error marks only the pool of the
+  worker's model (`agy/default#claude+gpt` in `quota-state.json`; `quota` shows it as `claude+gpt
+  pool exhausted until …`), and the other pool stays open: no warning for a Gemini spawn, and its
+  own "available again" message. A model rex-agent can't place in a group marks the account.
 - **"Available again".** Recording an exhaustion starts `rex-agent quota-watch` (one at a time;
   log in `~/.claude/rex-agent/quota-watch.log`). When the reset passes it reads `quota` again
   and, if the exhausted windows have room, pushes to the orchestrator the way reports are pushed:
@@ -629,7 +641,8 @@ rex-agent spawn --account work [--require-quota] ...
   full it waits for their reset; it exits when nothing is exhausted. `quota-watch --dry-run
   --once` prints instead of pushing.
 - **spawn guard.** `spawn` warns on stderr when the account is marked exhausted or any window
-  (for agy, the model's group) is at 90%+. It refuses only with `--require-quota`.
+  (for agy, the model's group) is at 90%+; for agy, only an exhausted pool the model could be in
+  (its own, or any when its model is unknown). It refuses only with `--require-quota`.
 
 ## The workflow
 
