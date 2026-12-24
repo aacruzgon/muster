@@ -1353,6 +1353,10 @@ fn a_repeat_of_a_runs_last_report_is_no_error() {
     assert_eq!(report(&world, "issue", &issue).unwrap().events, []);
     let other: Evidence = serde_json::from_value(json!({"closed": 542})).unwrap();
     assert_eq!(report(&world, "issue", &other), Err(GateError::Ended));
+    // An earlier audit's verdict repeated without its token leads to no spawned task, and an
+    // ended run has no round to call void.
+    let audit = evidence("audit", &head);
+    assert_eq!(report(&world, "audit", &audit), Err(GateError::Ended));
 
     for merged in [sha(1), sha(2)] {
         let mut world = World::at("audit", &head);
