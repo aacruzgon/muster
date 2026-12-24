@@ -7,6 +7,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -194,7 +195,17 @@ impl View {
     }
 
     /// Starts the view on `pane` with `args`.
-    fn start_with(server: &Server, (master, slave): (File, File), args: &[&str]) -> Self {
+    fn start_with(server: &Server, pane: (File, File), args: &[&str]) -> Self {
+        Self::start_env(server, pane, args, &[])
+    }
+
+    /// Starts the view on `pane` with `args`, and `envs` set in its environment.
+    fn start_env(
+        server: &Server,
+        (master, slave): (File, File),
+        args: &[&str],
+        envs: &[(&str, &Path)],
+    ) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let conf = dir.path().join("muster");
         std::fs::create_dir(&conf).expect("made");
@@ -214,6 +225,7 @@ impl View {
             .env("TMPDIR", tmp)
             .args(["--every", "1s", "--theme", "dark"])
             .args(args)
+            .envs(envs.iter().copied())
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio())
@@ -633,6 +645,44 @@ fn a_pane_slow_to_parse_isnt_sent_ever_more_frames() {
     view.key(b'q');
     let status = view.ended(Duration::from_secs(5), "q");
     assert!(status.success(), "{status:?}");
+}
+
+/// The read positions are on the disk before the process ends, though the disk is slow: a
+/// signal that comes while they are being written lets the pane go back, and then waits.
+#[test]
+fn a_signal_waits_for_the_read_positions_being_written() {
+    let server = Server::busy();
+    let hold = tempfile::tempdir().expect("a temporary directory");
+    let go = hold.path().join("go");
+    let mut view = View::start_env(
+        &server,
+        pty(PANE),
+        &["--images", "off"],
+        &[("MUSTER_UI_HOLD_SAVES_UNTIL", &go)],
+    )
+    .read();
+    view.shows("● live", Duration::from_secs(30));
+    // The Agents tab, the first agent selected and opened: it is read as of now.
+    for key in *b"3j\r" {
+        view.key(key);
+        thread::sleep(Duration::from_millis(300));
+    }
+    let kept = view.dir.path().join(".local/state/muster/ui-read.toml");
+    view.signal(Signal::TERM);
+    until("the pane wasn't given back", || {
+        view.line_discipline_restored() && view.written(LEFT)
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        view.child.try_wait().expect("waited").is_none(),
+        "it didn't wait"
+    );
+    assert!(!kept.exists(), "written while held");
+    std::fs::write(&go, "").expect("released");
+    let status = view.ended(Duration::from_secs(10), "released");
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+    let text = std::fs::read_to_string(&kept).expect("the positions were kept");
+    assert!(text.contains("[read]"), "{text}");
 }
 
 /// A signal that arrives while the view still asks the pane what it can do is not lost.

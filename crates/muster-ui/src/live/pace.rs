@@ -29,8 +29,14 @@ const OVERTAKE: Duration = Duration::from_millis(100);
 /// that takes 300 ms over each is then under a second behind.
 pub(crate) const MOST_UNPARSED: usize = 3;
 
-/// How many cells the frames take turns to leave the cursor at.
+/// How many cells the frames take turns to leave the cursor at, where the pane has them: a
+/// row's worth of columns first, then the rows below.
 const CELLS: u16 = 32;
+
+/// How many replies in a row, naming no cell that was asked about nor one that could have
+/// been, it takes to know the terminal doesn't name them right: it then takes each for the
+/// answer to the oldest question outstanding. Fewer are a modified F3, which reads the same.
+const NOT_NAMED: usize = 4;
 
 /// A cell as the pane names it: its row and column, 1-based.
 pub(crate) type Cell = (u16, u16);
@@ -62,14 +68,32 @@ pub(crate) struct Pace {
     lost: usize,
     /// The cells given out.
     cells: u16,
+    /// The cells that can be given out: the first and last row, the last column.
+    area: Option<(u16, u16, u16)>,
+    /// How many replies in a row named a cell that couldn't have been asked about.
+    unnamed: usize,
 }
 
 impl Pace {
-    /// The cell the next frame leaves the cursor at, on a pane of `cols` by `rows`. Never on
-    /// the first row where there is another: a reply from there reads as F3 with a modifier.
+    /// The cell the next frame leaves the cursor at, on a pane of `cols` by `rows`: across
+    /// the columns, and where they don't make [`CELLS`], down the rows. Never on the first
+    /// row where there is another: a reply from there reads as F3 with a modifier.
     pub(crate) fn cell(&mut self, cols: u16, rows: u16) -> Cell {
-        self.cells = self.cells.wrapping_add(1);
-        (rows.clamp(1, 2), self.cells % cols.clamp(1, CELLS) + 1)
+        let across = cols.clamp(1, CELLS);
+        let (first, down) = if rows < 2 {
+            (1, 1)
+        } else {
+            (2, (rows - 1).min(CELLS.div_ceil(across)))
+        };
+        self.cells = (self.cells + 1) % (across * down);
+        self.area = Some((first, first + down - 1, across));
+        (first + self.cells / across, self.cells % across + 1)
+    }
+
+    /// Whether `cell` is one that no question leaves the cursor at.
+    fn foreign(&self, (row, col): Cell) -> bool {
+        self.area
+            .is_none_or(|(first, last, cols)| !(first..=last).contains(&row) || col > cols)
     }
 
     /// Notes that the frame which leaves the cursor at `cell` was sent.
@@ -96,8 +120,28 @@ impl Pace {
     /// and, as it parses in turn, everything before. A cell nothing unparsed left it at says
     /// nothing.
     pub(crate) fn parsed(&mut self, cell: Cell, now: Instant) {
-        let Some(at) = self.unparsed.iter().position(|sent| sent.cell == cell) else {
-            return;
+        let at = match self.unparsed.iter().position(|sent| sent.cell == cell) {
+            Some(at) => {
+                self.unnamed = 0;
+                at
+            }
+            // A reply to a question long answered, or sent again, names a cell that was
+            // asked about: it says nothing. One that couldn't have been is a terminal's
+            // habit when it does it every time, and then it answers in turn.
+            None if self.foreign(cell) && !self.unparsed.is_empty() => {
+                self.unnamed += 1;
+                if self.unnamed < NOT_NAMED {
+                    return;
+                }
+                // The ones heard so far were answers too, to as many questions.
+                let answered = if self.unnamed == NOT_NAMED {
+                    NOT_NAMED
+                } else {
+                    1
+                };
+                answered.min(self.unparsed.len()) - 1
+            }
+            None => return,
         };
         self.heard = Some(now);
         let answered = self.unparsed[at];
@@ -226,6 +270,17 @@ mod tests {
     /// 0), and has an input always waiting: the frames sent, the most it was behind, and the
     /// longest the view went without sending one.
     fn minute(each: Duration, loses: usize) -> (u128, usize, Duration) {
+        minute_on(each, loses, (200, 50), false)
+    }
+
+    /// [`minute`] on a pane of `size` cells, whose terminal reports the cursor at the wrong
+    /// cell, always the same, when `wrong`.
+    fn minute_on(
+        each: Duration,
+        loses: usize,
+        (cols, rows): (u16, u16),
+        wrong: bool,
+    ) -> (u128, usize, Duration) {
         let mut pace = Pace::default();
         let t = Instant::now();
         // What the pane was sent, and when it is done with the first of it.
@@ -239,17 +294,18 @@ mod tests {
                 replies += 1;
                 // In runs of four, so that every frame unparsed can be one.
                 if loses == 0 || replies / 4 % loses != 0 {
-                    pace.parsed(cell, now);
+                    pace.parsed(if wrong { (1, 1) } else { cell }, now);
                 }
                 done = now + queue.front().map_or(ms(0), |next| next.1);
             }
             let costs = if pace.left(true, now).is_zero() {
-                let cell = send(&mut pace, now);
+                let cell = pace.cell(cols, rows);
+                pace.sent(cell, now);
                 longest = longest.max(now.duration_since(last));
                 (frames, last) = (frames + 1, now);
                 (cell, each)
             } else if pace.ask_again_in(now) == Some(ms(0)) {
-                let cell = pace.cell(200, 50);
+                let cell = pace.cell(cols, rows);
                 pace.sent_again(cell, now);
                 (cell, ms(0))
             } else {
@@ -280,6 +336,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A pane too narrow to take turns across 32 columns takes them over its rows too, so
+    /// that a reply to an old frame is never taken for the newest one: 12 to 14 columns, at
+    /// a frame a second and a half, went over the cap with only the columns.
+    #[test]
+    fn a_narrow_slow_pane_is_held_to_the_cap_too() {
+        for size in [(12, 24), (13, 24), (14, 30), (4, 24), (16, 24)] {
+            for each in [ms(1300), ms(1500), ms(1900)] {
+                let (_, most, _) = minute_on(each, 0, size, false);
+                assert!(most <= MOST_UNPARSED, "{size:?}, {each:?}: {most} behind");
+            }
+        }
+    }
+
+    /// A terminal that always reports another cell than the one it was asked about still
+    /// parses in turn: it is told from one that says nothing by its replies, which come at
+    /// once, and doesn't go at the pace of one that is silent.
+    #[test]
+    fn a_terminal_that_names_the_wrong_cell_is_not_one_that_says_nothing() {
+        for each in [ms(5), ms(150), ms(300)] {
+            let (frames, most, _) = minute_on(each, 0, (200, 50), true);
+            let could = 60_000 / each.as_millis();
+            assert!(most <= MOST_UNPARSED, "{each:?}: {most} behind");
+            assert!(frames * 100 >= could * 60, "{each:?}: {frames} of {could}");
+        }
+        // The strays of a pane that does name its cells go unheeded: three modified F3
+        // keys are not three replies. A fourth in a row is a terminal's habit, and it
+        // answers the four questions asked so far, and the next one, one in turn.
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        for _ in 0..6 {
+            send(&mut pace, t);
+        }
+        for stray in [(1, 2), (1, 3), (1, 4)] {
+            pace.parsed(stray, t);
+        }
+        assert_eq!(pace.behind(), 6);
+        pace.parsed((1, 5), t);
+        assert_eq!(pace.behind(), 2);
+        pace.parsed((1, 6), t);
+        assert_eq!(pace.behind(), 1);
+    }
+
+    /// The wait to ask again is [`ACK_WAIT`] at most, however often it has been asked.
+    #[test]
+    fn asking_again_waits_two_seconds_at_most() {
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        send(&mut pace, t);
+        for _ in 0..12 {
+            let cell = pace.cell(200, 50);
+            pace.sent_again(cell, t);
+        }
+        assert_eq!(pace.ask_again_in(t), Some(ACK_WAIT));
     }
 
     /// A pane that has parsed every frame, though the replies to all of them were lost, is
@@ -314,7 +425,9 @@ mod tests {
                 assert!((1..=rows).contains(&cell.0) && (1..=cols).contains(&cell.1));
                 pace.sent(cell, t);
                 // No two unparsed frames share a cell, and they don't pile up for ever.
-                assert!(pace.behind() <= usize::from(cols.min(CELLS)));
+                assert!(
+                    pace.behind() <= usize::from(CELLS).min(usize::from(cols) * usize::from(rows))
+                );
             }
             let last = pace.unparsed.back().expect("sent").cell;
             pace.parsed(last, t);
