@@ -12,9 +12,10 @@ use muster_core::{
     AgentId, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, DECISION_BYTES,
     DECISION_OPTIONS, DECISIONS, Decision, DecisionAddressee, DecisionError, EventVerb, Evidence,
     GateActor, GateError, HolderAction, HolderRefusal, LastClaim, LeaseLost, NotReady, Outcome,
-    Priority, ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd, Serves, StepAction,
-    StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState, Title, answer_decision,
-    check_gate, decide_holder_action, decide_step, raise_decision,
+    Priority, ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd, RunError, Serves,
+    StepAction, StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState, Title,
+    answer_decision, check_decisions, check_gate, decide_holder_action, decide_step,
+    raise_decision,
 };
 use serde_json::{Value, json};
 
@@ -560,6 +561,8 @@ fn walk(dice: &mut Dice, tally: &mut Tally) {
             .copied()
             .unwrap_or("mac:late");
         world.store(change, auditor);
+        // Whatever `decide_step` writes, an import of it takes.
+        assert_eq!(world.definition.check_run(&world.run), Ok(()));
         match world.run.ended {
             Some(RunEnd::Done) => {
                 assert!(world.open.is_empty(), "ended with an open decision");
@@ -1666,4 +1669,133 @@ fn a_decision_is_answered_once_by_its_addressee() {
     assert_eq!(done[0].answer.as_deref(), Some("that"));
     assert_eq!(done[0].answered_by, Some(agent("mac:human")));
     assert_eq!(answered(&done, 1, "this"), Err(DecisionError::Answered(1)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runs and decisions from a file
+// ---------------------------------------------------------------------------------------------
+
+/// Each way a run can disagree with its definition is refused, and the run it was made from
+/// isn't.
+#[test]
+fn a_run_its_definition_could_not_have_left_is_refused() {
+    let head = sha(1);
+    let mut world = World::at("audit", &head);
+    world.definition.start.evidence = serde_json::from_value(json!({"issue": "int"})).unwrap();
+    world.run.start = serde_json::from_value(json!({"issue": 545})).unwrap();
+    let definition = &world.definition;
+    assert_eq!(definition.check_run(&world.run), Ok(()));
+    let whole = serde_json::to_value(&world.run).unwrap();
+    let step = |name: &str| RunError::Step(name.to_owned());
+    let evidence = |name: &str| RunError::Evidence(name.to_owned());
+    let round = |name: &str| RunError::Round(name.to_owned());
+    let heads: Vec<String> = (1..=65).map(sha).collect();
+    let authors: Vec<String> = (0..65).map(|n| format!("mac:a{n}")).collect();
+    for (pointer, value, refused) in [
+        (
+            "/name",
+            json!("other"),
+            RunError::Definition("other".into()),
+        ),
+        ("/step", json!("gone"), step("gone")),
+        ("/round", json!(2), round("audit")),
+        ("/rounds/audit", json!(2), round("audit")),
+        ("/rounds/ci", json!(0), round("ci")),
+        ("/rounds", json!({"audit": 1, "gone": 1}), step("gone")),
+        ("/rounds", json!({}), round("audit")),
+        ("/start", json!({}), evidence("[start]")),
+        ("/start/issue", json!("545"), evidence("[start]")),
+        (
+            "/start",
+            json!({"issue": 1, "more": 1}),
+            evidence("[start]"),
+        ),
+        ("/evidence/ci/fields", json!({}), evidence("ci")),
+        ("/evidence/ci/fields/head", json!("x"), evidence("ci")),
+        (
+            "/evidence/ci/fields",
+            json!({"head": head, "more": 1}),
+            evidence("ci"),
+        ),
+        ("/head", json!(sha(9)), RunError::Heads),
+        ("/heads", json!([head, "x"]), RunError::Heads),
+        ("/heads", json!(heads), RunError::Heads),
+        ("/authors", json!(authors), RunError::Authors),
+    ] {
+        let mut run = whole.clone();
+        *run.pointer_mut(pointer).unwrap() = value.clone();
+        let run: Run = serde_json::from_value(run).unwrap();
+        assert_eq!(
+            definition.check_run(&run),
+            Err(refused),
+            "{pointer} {value}"
+        );
+    }
+    let mut run = whole.clone();
+    run["evidence"]["gone"] = whole["evidence"]["ci"].clone();
+    let run: Run = serde_json::from_value(run).unwrap();
+    assert_eq!(definition.check_run(&run), Err(step("gone")));
+    // The most a run records is taken, and the head beside a step's own fields.
+    let mut run = world.run.clone();
+    run.heads = (1..=64).map(sha).collect();
+    run.authors = (0..64).map(|n| agent(&format!("mac:a{n}"))).collect();
+    assert_eq!(definition.check_run(&run), Ok(()));
+    // Only a live run at a `task` step awaits a task.
+    let awaits = |step: &str| Err(RunError::Awaits(step.to_owned()));
+    let mut ended = world.run.clone();
+    ended.ended = Some(RunEnd::Detached);
+    assert_eq!(definition.check_run(&ended), awaits("audit"));
+    ended.awaits = None;
+    assert_eq!(definition.check_run(&ended), Ok(()));
+    let mut elsewhere = World::at("ci", &head).run;
+    elsewhere.start = world.run.start.clone();
+    assert_eq!(definition.check_run(&elsewhere), Ok(()));
+    elsewhere.awaits.clone_from(&world.run.awaits);
+    assert_eq!(definition.check_run(&elsewhere), awaits("ci"));
+}
+
+#[test]
+fn decisions_no_task_could_hold_are_refused() {
+    let answered = json!({
+        "n": 1, "question": "Which?", "options": ["a"], "to": "person", "by": REPORTER,
+        "at": "2026-12-12T00:00:00Z", "answer": "a", "answered_by": "mac:human",
+        "answered_at": "2026-12-12T01:00:00Z"
+    });
+    let decisions = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut second = answered.clone();
+        second["n"] = json!(4);
+        let mut held = vec![answered.clone(), second];
+        change(&mut held);
+        let held: Vec<Decision> = serde_json::from_value(json!(held)).unwrap();
+        check_decisions(&held)
+    };
+    assert_eq!(decisions(&|_| ()), Ok(()));
+    assert_eq!(check_decisions(&[question()]), Ok(()));
+    let long = "x".repeat(DECISION_BYTES + 1);
+    for (field, value, refused) in [
+        ("n", json!(1), DecisionError::Number(1)),
+        ("n", json!(0), DecisionError::Number(0)),
+        ("question", json!(" "), DecisionError::NoQuestion),
+        ("question", json!(long), DecisionError::QuestionSize),
+        ("options", json!([""]), DecisionError::NoOption),
+        (
+            "options",
+            json!(vec!["a"; 11]),
+            DecisionError::TooManyOptions,
+        ),
+        ("answer", json!(" "), DecisionError::NoAnswer),
+        ("answer", json!(long), DecisionError::AnswerSize),
+        ("answer", Value::Null, DecisionError::PartAnswered(4)),
+        ("answered_by", Value::Null, DecisionError::PartAnswered(4)),
+        ("answered_at", Value::Null, DecisionError::PartAnswered(4)),
+    ] {
+        let got = decisions(&|held| held[1][field] = value.clone());
+        assert_eq!(got, Err(refused), "{field}");
+    }
+    let many = |count: u32| {
+        let held: Vec<Decision> = (1..=count).map(|n| Decision { n, ..question() }).collect();
+        check_decisions(&held)
+    };
+    assert_eq!(many(20), Ok(()));
+    assert_eq!(many(21), Err(DecisionError::Held));
 }
