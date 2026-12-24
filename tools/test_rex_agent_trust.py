@@ -1545,6 +1545,19 @@ class CodexWatcherRestartTest(DeliverBase):
         self.assertEqual(len(sent), 1)
         self.assertIn("second", sent[0])
 
+    def test_a_missed_turn_does_not_show_the_worker_done_while_a_later_one_runs(self):
+        d = self.running("t8", state="working")
+        states = []
+        real = self.ra.codex_turn_muster
+
+        def muster(*args):  # what a `wait` would see while the old turn is being reported
+            states.append(self.ra.load_status(d)["state"])
+            return real(*args)
+
+        with mock.patch.object(self.ra, "codex_turn_muster", muster):
+            self.watch_codex("t8", turns=[self.turn("u2"), self.turn("u1", "old")])
+        self.assertEqual(states, ["working"])
+
     def test_every_missed_turn_is_reported_once_oldest_first(self):
         d = self.running("t4", state="done")
         cx = os.path.join(d, "codex.json")

@@ -6697,7 +6697,8 @@ def finish_codex_turn(d, meta, state, cx_file, turn, newest=True):
         state["reported"] = ((state.get("reported") or []) + [tid])[-CODEX_REPORTED_KEPT:]
     write_json(cx_file, state)
     write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-    st = set_status(d, "done", bump_turn=True)
+    # A later turn is running or is reported next: a `wait` mustn't take this one for its answer.
+    st = set_status(d, "done" if newest else "working", bump_turn=True)
     name = os.path.basename(d)
     note += codex_turn_muster(d, turn.get("status"), text)
     if read_json(os.path.join(d, "muster.json")):
