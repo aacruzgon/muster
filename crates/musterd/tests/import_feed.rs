@@ -163,11 +163,13 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
             created_at: now,
         },
     ));
+    // Longer than search indexes: the word at its end is in no index.
+    let body = format!("{}pastthecap", "recoveredtext ".repeat(6000));
     for n in 1..=2 {
         file.tasks.push((
             n + 1,
             serde_json::from_value(json!({
-            "id": format!("imported-{n}"), "title":"importword", "body":"recoveredtext ".repeat(2000),
+            "id": format!("imported-{n}"), "title":"importword", "body":&body,
                 "status":"open", "claim_epoch":0, "rev":1, "created_at":now, "updated_at":now
             }))
             .unwrap(),
@@ -201,6 +203,12 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
                     )
                     .unwrap();
                 if hits.len() == 2 && inbox(&store).await.len() == 2 {
+                    // The keeper's build and the store's own indexes read the imported
+                    // bodies as far as search indexes them.
+                    let past = SearchText::new("pastthecap").unwrap();
+                    assert_eq!(index.search(None, &past, NonZeroU32::MAX).unwrap(), []);
+                    let found = store.search(None, &past, NonZeroU32::MAX).await.unwrap();
+                    assert_eq!(found, []);
                     break;
                 }
             }

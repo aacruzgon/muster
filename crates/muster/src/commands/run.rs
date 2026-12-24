@@ -63,12 +63,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jiff::SignedDuration;
 use muster_api::{
     ActorView, BlockBody, ClaimBody, ClaimResponse, CloseBody, NextClaimBody, NoteBody, NoteView,
     ProcedureView, ReleaseBody, RenewBody, RenewResponse, TaskDetail, TaskView,
 };
-use muster_core::{BlockedOn, EventVerb, ExitCode, Lease, NoteKind, Outcome, StepKind, TaskId};
+use muster_core::{
+    BlockedOn, EventVerb, ExitCode, Lease, LeasePolicy, NoteKind, Outcome, StepKind, TaskId,
+};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::{Pid, getsid};
 use signal_hook::consts::{
@@ -90,9 +91,13 @@ use crate::error::CliError;
 /// launcher.
 const LAUNCHER: &str = "muster-run";
 
-/// The lease when `--lease` is absent. It is always sent, so that the renewal's period is a
-/// third of the lease the server gave.
-const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(15);
+/// The lease to request: `--lease` when given, otherwise [`LeasePolicy::DEFAULT_LEASE`]. It
+/// is always sent, so that the renewal's period is a third of the lease the server gave.
+fn resolved_lease(requested: Option<Lease>) -> Lease {
+    requested.unwrap_or_else(|| {
+        Lease::new(LeasePolicy::DEFAULT_LEASE).expect("default lease is within Lease bounds")
+    })
+}
 
 /// How long a command that lost its lease has between `SIGTERM` and `SIGKILL`.
 const KILL_AFTER: Duration = Duration::from_secs(10);
@@ -291,9 +296,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
     let (events, inbox) = mpsc::channel();
     let _catcher = Catcher::start(&events)?;
 
-    let lease = args
-        .lease
-        .unwrap_or_else(|| Lease::new(DEFAULT_LEASE).expect("15 minutes is a lease"));
+    let lease = resolved_lease(args.lease);
     let claimed = claim(&ctx, args.task.as_ref(), lease)?;
     say(format_args!(
         "claimed {} until {} (epoch {}), run {run_id}",
@@ -1750,6 +1753,13 @@ mod tests {
         assert_eq!(a.len(), 16);
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn absent_lease_uses_the_shared_default_lease() {
+        assert_eq!(resolved_lease(None).get(), LeasePolicy::DEFAULT_LEASE);
+        let custom: Lease = "30m".parse().unwrap();
+        assert_eq!(resolved_lease(Some(custom)), custom);
     }
 
     #[test]

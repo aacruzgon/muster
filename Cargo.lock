@@ -3522,7 +3522,6 @@ dependencies = [
  "muster-search",
  "muster-testkit",
  "proptest",
- "regex",
  "serde",
  "serde_json",
  "surrealdb",

@@ -1,15 +1,17 @@
 //! One task's text as the search index holds it (docs/search-index.md): its title, its body,
-//! and its newest notes as one field, up to [`NOTES_BYTES`] of them. The store reads it and the
-//! index (`muster-search`) indexes it, so the rule of which notes are kept is here, once.
+//! and its newest notes as one field, up to [`NOTES_BYTES`] of them; of the body and of each
+//! note, only the [`indexed_part`]. The store reads it and the index (`muster-search`) indexes
+//! it, so the rule of what is kept is here, once.
 
-use crate::TaskId;
+use crate::{TaskId, indexed_part};
 
 /// The most note text the search index holds for one task, in bytes: its newest notes, up to
-/// this much (decided by the user on 2026-12-14). Notes have no bound in number and may each be
-/// 4 MiB, and the index replaces a task's document whole, so every write to a task reads its
-/// notes again. Indexing a document takes about 4 MiB of memory a MiB of prose, and up to
-/// 19 MiB a MiB where every word is new (docs/search-index.md, "Notes"), so with a body of
-/// 4 MiB, the most a task's document takes is about 100 MiB, inside `musterd`'s `368M`.
+/// this much (decided by the user on 2026-12-14). Notes have no bound in number, and the index
+/// replaces a task's document whole, so every write to a task reads its notes again. Indexing a
+/// document takes about 4 MiB of memory a MiB of prose, and up to 19 MiB a MiB where every
+/// word is new (docs/search-index.md, "Notes"). With a body of at most
+/// [`INDEXED_CHARS`](crate::INDEXED_CHARS) characters (256 KiB), the most a task's document
+/// takes is about 25 MiB, well inside `musterd`'s `368M`.
 pub const NOTES_BYTES: usize = 1 << 20;
 
 /// A task's text, for its document in the search index.
@@ -29,7 +31,7 @@ pub struct TaskText {
     pub task: TaskId,
     /// Its title.
     pub title: String,
-    /// Its body.
+    /// Its body, as far as search indexes it ([`indexed_part`]).
     pub body: String,
     /// Its notes, newest first, each on a line of its own, at most [`NOTES_BYTES`].
     notes: String,
@@ -40,16 +42,19 @@ pub struct TaskText {
 impl TaskText {
     /// A task's text with no notes yet.
     pub fn new(task: TaskId, title: impl Into<String>, body: impl Into<String>) -> Self {
+        let mut body = body.into();
+        body.truncate(indexed_part(&body).len());
         Self {
             task,
             title: title.into(),
-            body: body.into(),
+            body,
             notes: String::new(),
             full: false,
         }
     }
 
-    /// Adds a note older than every note added so far: notes go in newest first. Past
+    /// Adds a note older than every note added so far: notes go in newest first. Of each, only
+    /// the [`indexed_part`] counts. Past
     /// [`NOTES_BYTES`] the note that crosses it keeps its end, cut where a word starts so that no
     /// word is held in part, and every older note is left out: false once the notes are full,
     /// when the reader may stop reading them.
@@ -57,6 +62,7 @@ impl TaskText {
         if self.full {
             return false;
         }
+        let note = indexed_part(note);
         let room = self.room();
         // A note takes its length and its line's end.
         if note.len() < room {
@@ -126,6 +132,23 @@ mod tests {
         TaskText::new("lt01-7".parse().unwrap(), "title", "body")
     }
 
+    /// The body and each note are held as far as search indexes them, cut between characters,
+    /// and a note's cut part counts towards no cap.
+    #[test]
+    fn the_body_and_each_note_are_cut_at_the_indexed_characters() {
+        let long = "\u{e9}".repeat(crate::INDEXED_CHARS + 5);
+        let mut t = TaskText::new("lt01-7".parse().unwrap(), "title", long.clone());
+        assert_eq!(t.body, crate::indexed_part(&long));
+        assert_eq!(t.body.chars().count(), crate::INDEXED_CHARS);
+        assert!(t.add_older_note(&long));
+        assert!(t.add_older_note("older"));
+        assert_eq!(
+            t.notes(),
+            format!("{}\nolder\n", crate::indexed_part(&long))
+        );
+        assert!(!t.notes_cut());
+    }
+
     #[test]
     fn notes_are_kept_whole_up_to_the_cap_newest_first() {
         let mut t = text();
@@ -136,11 +159,19 @@ mod tests {
         assert_eq!(t.room(), NOTES_BYTES - 13);
     }
 
+    /// Adds notes, each as long as is indexed or less, until `left` bytes of room remain.
+    fn fill(t: &mut TaskText, left: usize) {
+        while t.room() > left {
+            let len = (t.room() - left - 1).min(crate::INDEXED_CHARS);
+            assert!(t.add_older_note(&"x".repeat(len)));
+        }
+    }
+
     #[test]
     fn the_note_that_crosses_the_cap_keeps_its_end_and_older_notes_are_left_out() {
         let mut t = text();
-        let filler = "x".repeat(NOTES_BYTES - 20);
-        assert!(t.add_older_note(&filler));
+        fill(&mut t, 19);
+        let filled = t.notes().len();
         assert!(!t.add_older_note("radio watchdog relay outage"));
         assert!(t.notes_cut());
         assert_eq!(t.room(), 0);
@@ -148,7 +179,7 @@ mod tests {
         assert!(
             t.notes().ends_with("\n relay outage\n"),
             "{:?}",
-            &t.notes()[filler.len()..]
+            &t.notes()[filled..]
         );
         assert!(!t.add_older_note("oldest"));
         assert!(!t.notes().contains("oldest"));
@@ -159,7 +190,7 @@ mod tests {
     #[test]
     fn notes_that_fill_the_cap_exactly_take_no_more() {
         let mut t = text();
-        assert!(t.add_older_note(&"x".repeat(NOTES_BYTES - 1)));
+        fill(&mut t, 0);
         assert_eq!(t.notes().len(), NOTES_BYTES);
         assert_eq!(t.room(), 0);
         assert!(!t.add_older_note("relay"));
