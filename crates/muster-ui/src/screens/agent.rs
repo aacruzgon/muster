@@ -15,7 +15,10 @@ use muster_core::{Agent, AgentId};
 use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
-use super::{NARROW_BELOW, Screen, keys_and_address, not_yet, section, tab_row, too_narrow};
+use super::{
+    Hint, NARROW_BELOW, Screen, fitted_keys, keys_and_address, may, must, not_yet, section,
+    tab_row, too_narrow,
+};
 use crate::agent_detail::{AgentDetail, HEARTBEAT, Record, Touch};
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::focus::Role;
@@ -33,9 +36,16 @@ const KEYS: [(&str, &str); 5] = [
     ("q", "quit"),
 ];
 
-/// The keys of the narrow form's.
-/// Every key keeps its place; a narrow pane drops the words.
-const NARROW_KEYS: [(&str, &str); 4] = [("esc", ""), ("j k", ""), ("o", ""), ("q", "")];
+/// The keys of the narrow form's. The ones that must be there keep their place whatever
+/// the address takes; a narrow pane drops the words, then the others.
+const NARROW_KEYS: [Hint; 6] = [
+    must("esc", "back"),
+    must("j k", "scroll"),
+    must("o", "its task"),
+    may("t", "text form"),
+    may("r", "read now"),
+    must("q", "quit"),
+];
 
 /// Draws agent `agent` over `from`'s tab row: the wide form, or the narrow form below
 /// [`NARROW_BELOW`] columns or when `text` asks for it, scrolled by `scroll`. Returns the
@@ -918,7 +928,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
     }
     narrow_rest(m, &mut l, d);
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
-    keys_and_address(c, &NARROW_KEYS, &format!("@agent/{}", d.agent));
+    fitted_keys(c, &NARROW_KEYS, &format!("@agent/{}", d.agent));
     most
 }
 

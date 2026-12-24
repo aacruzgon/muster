@@ -75,7 +75,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         left(m, c, 1, top, left_w, Stretch::Fixed);
         folded(m, c, mid_x, top, mid_w);
     }
-    key_row(c, Screen::Overview);
+    key_row(c, Screen::Overview, false);
 }
 
 /// Whether a column takes the rows its pane has to spare.

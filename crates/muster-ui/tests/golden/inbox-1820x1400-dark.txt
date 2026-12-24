@@ -35,16 +35,16 @@
  item needs a response, or it is not sent: the design's rule. AMBIENT strips and      │
  vitals · RECORD debrief only.                                                        │
                                                                                       │
- YOUR INBOX 21 unread as 8 items · read to #1870 ───────────────────────────────────  │
- ● #2011 17:31 health    push failures fail: webhook:pho…  interrupt · a health fail  │
- ◆ #2004 17:16 blocked   mus-61 · read_password: strip…  queue · still blocked on y…  │
- ◆ #1997 16:38 blocked   uwb-142 · Need measured heigh…  queue · still blocked on y…  │
- ▲ #1990 16:23 chatter   notifier cursor warn→ok→warn · 3×       queue · held as one  │
- · #1969 16:00 group     12 notices in 5m · 12 ready     record · shown once for 12…  │
- · #1885 15:24 health    notifier lag ok: p95 9 s (131 …  record · paired with #1878  │
- · #1878 15:10 health    notifier lag warn: p95 22 s (…  record · cleared itself at…  │
- ✕ #1871 14:20 expired   gfs-208: the lease expired      ambient · the orchestrator…  │
+ YOUR INBOX 21 unread as 8 items · read to #1870 · ✓ reads to there ──── ✓ all read   │
+ ● #2011 17:31 health    push failures fail: webhook:p…  interrupt · a health fail ✓  │
+ ◆ #2004 17:16 blocked   mus-61 · read_password: str…  queue · still blocked on y… ✓  │
+ ◆ #1997 16:38 blocked   uwb-142 · Need measured hei…  queue · still blocked on y… ✓  │
+ ▲ #1990 16:23 chatter   notifier cursor warn→ok→warn · 3×     queue · held as one ✓  │
+ · #1969 16:00 group     12 notices in 5m · 12 ready   record · shown once for 12… ✓  │
+ · #1885 15:24 health    notifier lag ok: p95 9 s (13…  record · paired with #1878 ✓  │
+ · #1878 15:10 health    notifier lag warn: p95 22 s…  record · cleared itself at… ✓  │
+ ✕ #1871 14:20 expired   gfs-208: the lease expired    ambient · the orchestrator… ✓  │
                                                                                       │
                                                                                       │
                                                                                       │
-  1  overview    5  health    6  debrief    t  text form    r  read now    q  quit                                      at @inbox
+  j k  move  ↵  open  n  next unread  m  read to here  M  all read  e  expand  t  text form  r  read now  q  quit       at @inbox

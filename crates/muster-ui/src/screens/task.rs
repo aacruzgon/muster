@@ -16,7 +16,8 @@ use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
 use super::{
-    NARROW_BELOW, Screen, keys_and_address, not_yet, section, share_cell, tab_row, too_narrow,
+    Hint, NARROW_BELOW, Screen, fitted_keys, keys_and_address, may, must, not_yet, section,
+    share_cell, tab_row, too_narrow,
 };
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::graphic::Graphic;
@@ -35,9 +36,17 @@ const KEYS: [(&str, &str); 6] = [
     ("q", "quit"),
 ];
 
-/// The keys of the narrow form's.
-/// Every key keeps its place; a narrow pane drops the words.
-const NARROW_KEYS: [(&str, &str); 4] = [("esc", ""), ("j k", ""), ("b", ""), ("q", "")];
+/// The keys of the narrow form's. The ones that must be there keep their place whatever
+/// the address takes; a narrow pane drops the words, then the others.
+const NARROW_KEYS: [Hint; 7] = [
+    must("esc", "back"),
+    must("j k", "scroll"),
+    must("b", "brief"),
+    must("a", "its agent"),
+    may("t", "text form"),
+    may("r", "read now"),
+    must("q", "quit"),
+];
 
 /// Draws task `id` over `from`'s tab row: the wide form, or the narrow form below
 /// [`NARROW_BELOW`] columns or when `text` asks for it, scrolled by `scroll`. Returns the
@@ -72,7 +81,8 @@ pub fn draw(
             room,
             Pen::new(Ink::Fg2),
         );
-        keys_and_address(c, &[("esc", "back"), ("q", "quit")], &address);
+        let keys = [("esc", "back"), ("r", "read now"), ("q", "quit")];
+        keys_and_address(c, &keys, &address);
         return 0;
     };
     if text || c.width() < NARROW_BELOW {
@@ -974,7 +984,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     }
     narrow_rest(m, &mut l, p);
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
-    keys_and_address(c, &NARROW_KEYS, &format!("@{}", t.id));
+    fitted_keys(c, &NARROW_KEYS, &format!("@{}", t.id));
     most
 }
 

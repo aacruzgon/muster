@@ -13,8 +13,8 @@ use muster_core::{Agent, AgentId, ProjectKey};
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, keys_and_address, liveness,
-    more_marker, tab_row, team, too_narrow,
+    NARROW_BELOW, Screen, TOO_OLD, chip, fitted_keys, health_words, idle_words, liveness, may,
+    must, scroll_marker, tab_row, team, too_narrow, view_keys,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
@@ -119,6 +119,8 @@ struct Line {
     band: Option<Ink>,
     /// The selectable row it belongs to.
     row: Option<usize>,
+    /// It names what is folded: a click opens or closes the folds, as `e` does.
+    fold: bool,
 }
 
 impl Line {
@@ -204,6 +206,11 @@ impl<'a, 'm> Page<'a, 'm> {
         self.push(Line::default());
     }
 
+    /// Makes the lines from the `from`th on ones a click opens the folds from.
+    fn folds(&mut self, from: usize) {
+        self.lines[from..].iter_mut().for_each(|l| l.fold = true);
+    }
+
     fn text(&mut self, at: u16, text: impl Into<String>, pen: Pen) {
         let room = self.w.saturating_sub(at);
         self.push(Line::default().put(at, room, text, pen));
@@ -274,27 +281,31 @@ fn settle(options: &mut Options, rows: &[AgentId]) {
     options.agent = options.selected.and_then(|at| rows.get(at).cloned());
 }
 
-fn key_row(c: &mut Canvas, group: Group) {
-    let keys: &[(&str, &str)] = if c.width() < NARROW_BELOW {
-        // The folds name their own key, `e`, and the address needs the room; a
-        // grouping's longer address needs that of `q` too.
-        if matches!(group, Group::Project) {
-            &[("↵", "open"), ("g", "group"), ("q", "quit")]
-        } else {
-            &[("↵", "open"), ("g", "group")]
-        }
-    } else {
-        &[
-            ("j k", "move"),
-            ("↵", "open"),
-            ("g", "group"),
-            ("e", "expand folds"),
-            ("t", "text form"),
-            ("r", "read now"),
-            ("q", "quit"),
-        ]
-    };
-    keys_and_address(c, keys, group.address());
+/// The tab's key row; `text` for the narrow form, which has no tab row over it.
+fn key_row(c: &mut Canvas, group: Group, text: bool) {
+    let own = [
+        may("j k", "move"),
+        must("↵", "open"),
+        must("g", "group"),
+        may("e", "expand folds"),
+    ];
+    if text {
+        // `j` and `k` are for the keyboard: a click goes straight to its row. The folds
+        // answer a click themselves.
+        view_keys(c, Screen::Agents, &own[1..], group.address());
+        return;
+    }
+    let [move_, open, by, expand] = own;
+    let keys = [
+        move_,
+        open,
+        by,
+        expand,
+        may("t", "text form"),
+        may("r", "read now"),
+        must("q", "quit"),
+    ];
+    fitted_keys(c, &keys, group.address());
 }
 
 /// Why the agents list isn't there, when it isn't.
@@ -336,7 +347,7 @@ fn wide(
     c.vrule(left_w + 2, top, room, Ink::Line);
     let area = Rect::new(right_x, top, right_w, room);
     let most = paint_scrolled(c, &right, area, rows, options);
-    key_row(c, options.group);
+    key_row(c, options.group, false);
     (most, column)
 }
 
@@ -587,11 +598,13 @@ fn others(page: &mut Page<'_, '_>, options: &Options) {
         ": quiet"
     };
     let plural = if others.len() == 1 { "" } else { "s" };
+    let from = page.lines.len();
     page.wrapped(
         2,
         &format!("+ {} other session{plural}{what}  e", others.len()),
         Pen::new(Ink::Fg3),
     );
+    page.folds(from);
     if !options.expand {
         return;
     }
@@ -1165,7 +1178,9 @@ fn finished(page: &mut Page<'_, '_>, all: &[&Past], expand: bool) {
         let kept = take_width(&names, usize::from(room.saturating_sub(1)));
         names = format!("{kept}…");
     }
+    let from = page.lines.len();
     page.text(2, format!("{head}{names}{tail}"), Pen::new(Ink::Fg3));
+    page.folds(from);
 }
 
 /// `3 holding · 1 idle · 2 finished · ready 4`.
@@ -1441,6 +1456,7 @@ fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
     let fold = if expand { "" } else { "    e" };
     let w = page.w;
     let lines = folded(&format!("{words}{fold}"), w.saturating_sub(8));
+    let from = page.lines.len();
     for (i, text) in lines.iter().enumerate() {
         let head = if i == 0 { "paused" } else { "" };
         page.push(Line::default().put(0, 6, head, Pen::new(Ink::Fg3)).put(
@@ -1450,6 +1466,7 @@ fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
             Pen::new(Ink::Fg3),
         ));
     }
+    page.folds(from);
 }
 
 /// The team's totals under the sections.
@@ -1550,6 +1567,8 @@ fn paint(c: &mut Canvas, lines: &[Line], area: Rect, from: usize, view: View<'_>
         }
         if let Some(agent) = line.row.and_then(|r| view.agents.get(r)) {
             c.hot(over, Target::Agent(agent.clone()));
+        } else if line.fold {
+            c.hot(over, Target::Key('e'));
         }
     }
 }
@@ -1617,15 +1636,16 @@ fn paint_left(
     };
     let body = Rect::new(area.x, area.y + above, area.width, rows);
     paint(c, lines, body, from, view, rows);
-    let mut count = |y: u16, arrow: char, hidden: usize| {
+    let mut count = |y: u16, arrow: char, way: i32, hidden: usize| {
         if hidden > 0 {
             let text = format!("{arrow} +{hidden} more lines");
-            c.text_in(area.x, y, &text, area.width, Pen::new(Ink::Fg3));
+            let end = c.text_in(area.x, y, &text, area.width, Pen::new(Ink::Fg3));
+            c.hot(Rect::new(area.x, y, end - area.x, 1), Target::Wheel(way));
         }
     };
-    count(area.y, '↑', from);
+    count(area.y, '↑', -1, from);
     let below = lines.len().saturating_sub(from + usize::from(rows));
-    count(body.y + rows, '↓', below);
+    count(body.y + rows, '↓', 1, below);
     Column {
         area,
         most: u16::try_from(most).unwrap_or(u16::MAX),
@@ -1667,8 +1687,8 @@ fn paint_scrolled(
     };
     paint(c, lines, body, from, view, rows);
     if over {
-        more_marker(c, area.x, area.y, area.width, from, true);
-        more_marker(c, area.x, body.y + rows, area.width, most - from, false);
+        scroll_marker(c, area.x, area.y, area.width, from, true);
+        scroll_marker(c, area.x, body.y + rows, area.width, most - from, false);
     }
     u16::try_from(most).unwrap_or(u16::MAX)
 }
@@ -1685,7 +1705,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options, rows: &mut Vec<A
     settle(options, rows);
     let area = Rect::new(1, top, w, room);
     let most = paint_scrolled(c, &lines, area, rows, options);
-    key_row(c, options.group);
+    key_row(c, options.group, true);
     most
 }
 
@@ -2014,11 +2034,13 @@ fn narrow_finished(page: &mut Page<'_, '_>, all: &[&Past], expand: bool) {
             narrow_past(page, past);
         }
     } else if !all.is_empty() {
+        let from = page.lines.len();
         page.text(
             Slim::new(page.w).name,
             format!("+ {} finished", all.len()),
             Pen::new(Ink::Fg3),
         );
+        page.folds(from);
     }
 }
 

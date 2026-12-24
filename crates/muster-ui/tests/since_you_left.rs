@@ -160,7 +160,7 @@ fn each_notice_falls_in_its_rules_tier() {
     let tier_of = |n: u64| {
         a.items
             .iter()
-            .find(|i| i.number == n)
+            .find(|i| i.number.get() == n)
             .map(|i| (i.tier, i.why.clone()))
     };
     // A health fail interrupts, and counts against the hour's budget.
@@ -296,8 +296,8 @@ fn chatter_is_three_changes_within_any_10_minutes() {
     let a = with(&[(2012, "2026-12-08T17:41:08Z", "ok", "warn")]);
     assert_eq!(a.chatter, [("notifier cursor".to_owned(), 3)]);
     let held = a.items.iter().find(|i| i.kind == "chatter").unwrap();
-    assert_eq!(held.number, 1990, "the three that chattered");
-    let later = a.items.iter().find(|i| i.number == 2012).unwrap();
+    assert_eq!(held.number.get(), 1990, "the three that chattered");
+    let later = a.items.iter().find(|i| i.number.get() == 2012).unwrap();
     assert_eq!(later.kind, "health", "the later change is its own item");
     // Spread out, the same check doesn't chatter: no 10 minutes hold three changes.
     let mut s = fixture("since-you-left");
@@ -357,8 +357,18 @@ fn an_expiry_is_queued_only_the_second_time_within_six_hours() {
             .unwrap(),
         );
         let a = attention(&s);
-        let first = a.items.iter().find(|i| i.number == 1871).unwrap().tier;
-        let second = a.items.iter().find(|i| i.number == 2012).unwrap().tier;
+        let first = a
+            .items
+            .iter()
+            .find(|i| i.number.get() == 1871)
+            .unwrap()
+            .tier;
+        let second = a
+            .items
+            .iter()
+            .find(|i| i.number.get() == 2012)
+            .unwrap()
+            .tier;
         (first, second)
     };
     // gfs-208 expired at 14:20.
@@ -385,7 +395,7 @@ fn an_expiry_is_queued_only_the_second_time_within_six_hours() {
         .unwrap(),
     );
     let a = attention(&late);
-    let again = a.items.iter().find(|i| i.number == 2012).unwrap();
+    let again = a.items.iter().find(|i| i.number.get() == 2012).unwrap();
     assert_eq!(again.tier, Tier::Ambient);
 }
 
@@ -416,7 +426,12 @@ fn an_expiry_is_queued_up_to_the_windows_last_second() {
         );
         s.taken_at = at + jiff::SignedDuration::from_secs(60);
         let a = attention(&s);
-        let it = a.items.iter().find(|i| i.number == 2012).unwrap().clone();
+        let it = a
+            .items
+            .iter()
+            .find(|i| i.number.get() == 2012)
+            .unwrap()
+            .clone();
         (it.tier, it.why)
     };
     assert_eq!(

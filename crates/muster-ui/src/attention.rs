@@ -3,15 +3,15 @@
 //! and how the human's attention was spent: the funnel from events to interruptions, the
 //! budget, floods grouped and chattering checks held as one.
 //!
-//! Read-only first: the tiers are the UI's own rules, computed here from what `/v1`
+//! The tiers are the UI's own rules, computed here from what `/v1`
 //! gives (DESIGN.md, section 7); nothing is pushed, held or shelved by them yet. They
 //! show what reached the human and why, and what was kept back.
 
 use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_api::{CheckLevel, INBOX_UNREAD_OTHER_LABEL, NoticeView, TaskView};
-use muster_core::{BlockedOn, NoticeKind, ProjectKey, Status, TaskId};
+use muster_api::{CheckLevel, INBOX_UNREAD_OTHER_LABEL, InboxPage, NoticeView, TaskView};
+use muster_core::{AgentId, BlockedOn, NoticeKind, NoticeNumber, ProjectKey, Status, TaskId};
 
 use crate::debrief::Debrief;
 use crate::metrics::Scrape;
@@ -54,7 +54,7 @@ pub struct Rule {
     pub kind: &'static str,
     /// Its mark.
     pub glyph: char,
-    /// Who hears it first: design, no routing is built yet.
+    /// Who hears it first; design, not built, unless [`Rule::routed`].
     pub first_to: &'static str,
     /// When it reaches the human. Each figure in it is built from the constant the live
     /// code uses ([`rules`]).
@@ -106,9 +106,9 @@ fn rule(
 /// What the live tiering measures is built from the constants it uses, [`EXPIRED_AGAIN`],
 /// [`SEEN_WITHIN`] and [`STALE_AFTER`], never typed again as text, and a test holds each
 /// cell to its constant. What is design, not built, is the `first_to` routing where
-/// [`Rule::routed`] is false, the `shelve` column and the delivery by tier: the tiers are computed here and applied
-/// nowhere, and the kinds marked `later` are ones `/v1` doesn't write yet. The inbox says
-/// so beside the table.
+/// [`Rule::routed`] is false, the `shelve` column and the delivery by tier: the tiers are
+/// computed here and applied nowhere, and the kinds marked `later` are ones `/v1` doesn't
+/// write yet. The inbox says so beside the table.
 pub fn rules() -> Vec<Rule> {
     vec![
         rule(
@@ -274,11 +274,24 @@ pub const CHATTER_AT: usize = 3;
 /// An expiry is queued when the same task expired before within this long.
 pub const EXPIRED_AGAIN: SignedDuration = SignedDuration::from_hours(6);
 
+/// What a notice, or a group of them, concerns: what opening it opens. No kind of notice
+/// names an agent apart from its task, whose detail opens its agent (`a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// A task.
+    Task(TaskId),
+    /// A doctor check, by its name in words ([`check_name`]).
+    Check(String),
+    /// A flood folded into one item: its notices, each on its own.
+    Group,
+}
+
 /// One notice, or a group, as the inbox shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// Its number, the newest of a group.
-    pub number: u64,
+    /// Its number, the newest of a group: reading through it reads the whole group, and
+    /// every item below it.
+    pub number: NoticeNumber,
     /// When, the newest of a group.
     pub at: Timestamp,
     /// The kind in words, or `group`, `chatter`.
@@ -287,8 +300,8 @@ pub struct Item {
     pub glyph: char,
     /// What it says.
     pub summary: String,
-    /// The task it concerns, so a click opens it.
-    pub task: Option<TaskId>,
+    /// What it concerns, so a click opens it; none for a kind that names neither.
+    pub subject: Option<Subject>,
     /// Its tier, by its rule.
     pub tier: Tier,
     /// How it was delivered, or why it was held.
@@ -300,6 +313,8 @@ pub struct Item {
 pub struct Attention {
     /// Your unread notices, as items, newest first: groups and chatter folded.
     pub items: Vec<Item>,
+    /// The same with each flood's notices on their own: what `e` shows.
+    pub unfolded: Vec<Item>,
     /// How many unread notices those items hold.
     pub unread: usize,
     /// Your read position.
@@ -326,6 +341,9 @@ pub struct Attention {
     pub inboxes: Vec<(String, f64)>,
     /// The inboxes it doesn't name, past the server's series cap.
     pub unnamed: Option<Unnamed>,
+    /// Whether `/metrics` says that no inbox holds an unread notice, which is not the same
+    /// as saying nothing of them.
+    pub none_unread: bool,
     /// The UI's own rules that hold now: the orchestrator silent with work waiting.
     pub silent: Option<String>,
     /// The interrupt per project (docs/ui/DESIGN.md, section 12), when it holds: a
@@ -394,7 +412,12 @@ impl Attention {
                 _ => 2,
             }] += 1;
         }
-        let (items, floods, chatter) = items(&notices, &tiers, &tasks);
+        let Items {
+            folded: items,
+            unfolded,
+            floods,
+            chatter,
+        } = items(&notices, &tiers, &tasks);
         let queued = items.iter().filter(|i| i.tier == Tier::Queue).count();
         let interrupts = items.iter().filter(|i| i.tier == Tier::Interrupt).count();
         let events = match Debrief::new(m.snapshot, m.now) {
@@ -402,23 +425,7 @@ impl Attention {
             _ => None,
         };
         let scrape = m.snapshot.metrics.as_deref().map(Scrape::parse);
-        let mut inboxes = scrape
-            .as_ref()
-            .map(|s| s.by_label("muster_inbox_unread", "agent"))
-            .unwrap_or_default();
-        inboxes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        // `other` is no agent: it is every inbox past the server's series cap.
-        let unnamed = inboxes
-            .iter()
-            .position(|(agent, _)| agent == INBOX_UNREAD_OTHER_LABEL)
-            .map(|i| Unnamed {
-                unread: inboxes.remove(i).1,
-                inboxes: scrape
-                    .as_ref()
-                    .and_then(|s| s.sum("muster_inbox_unread_other_inboxes"))
-                    // A count, so whole.
-                    .and_then(|n| format!("{n:.0}").parse().ok()),
-            });
+        let counted = Counted::new(scrape.as_ref(), &you.agent, page);
         let mut scheduled: Vec<(TaskId, Timestamp, String)> = m
             .snapshot
             .tasks
@@ -434,6 +441,7 @@ impl Attention {
         Yours::Known(Self {
             unread: notices.len(),
             items,
+            unfolded,
             read: Some(page.read.get()),
             more: page.more,
             push: match m.push() {
@@ -452,12 +460,60 @@ impl Attention {
                 interrupts,
             },
             written: scrape.as_ref().and_then(|s| s.sum("muster_notices_total")),
-            inboxes,
-            unnamed,
+            inboxes: counted.inboxes,
+            unnamed: counted.unnamed,
+            none_unread: counted.none_unread,
             silent: silent(m),
             quiet_projects: quiet_projects(m).into_iter().map(|(_, w)| w).collect(),
             scheduled,
         })
+    }
+}
+
+/// Every inbox's unread notices, from `/metrics`.
+struct Counted {
+    inboxes: Vec<(String, f64)>,
+    unnamed: Option<Unnamed>,
+    none_unread: bool,
+}
+
+impl Counted {
+    /// What `scrape` counts, but for the inbox of `you`, which is as `page` has it: that was
+    /// just read, or marked read, and the server counts them only once a minute.
+    fn new(scrape: Option<&Scrape>, you: &AgentId, page: &InboxPage) -> Self {
+        let mut inboxes = scrape
+            .map(|s| s.by_label("muster_inbox_unread", "agent"))
+            .unwrap_or_default();
+        // `other` is no agent: it is every inbox past the server's series cap.
+        let other = inboxes
+            .iter()
+            .position(|(agent, _)| agent == INBOX_UNREAD_OTHER_LABEL)
+            .map(|i| Unnamed {
+                unread: inboxes.remove(i).1,
+                inboxes: scrape
+                    .and_then(|s| s.sum("muster_inbox_unread_other_inboxes"))
+                    // A count, so whole.
+                    .and_then(|n| format!("{n:.0}").parse().ok()),
+            });
+        // An `other` of no inbox is how the server says that it counted and found none.
+        let none = |u: &Unnamed| u.inboxes == Some(0);
+        let mut none_unread = inboxes.is_empty() && other.as_ref().is_some_and(none);
+        if !page.more && (none_unread || !inboxes.is_empty()) {
+            let yours = f64::from(u32::try_from(page.notices.len()).unwrap_or(u32::MAX));
+            let name = you.to_string();
+            match inboxes.iter_mut().find(|(agent, _)| *agent == name) {
+                Some((_, n)) => *n = yours,
+                None if !page.notices.is_empty() => inboxes.push((name, yours)),
+                None => {}
+            }
+        }
+        none_unread &= inboxes.is_empty();
+        inboxes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        Self {
+            inboxes,
+            unnamed: other.filter(|u| !none(u)),
+            none_unread,
+        }
     }
 }
 
@@ -568,12 +624,13 @@ fn tier_of(
 }
 
 /// The notices as the inbox shows them, newest first: a flood folded into one group, a
-/// chattering check into one item. Also each flood and each chatter, for the budget.
+/// chattering check into one item; the same with the floods' notices on their own; and
+/// each flood and each chatter, for the budget.
 fn items(
     notices: &[&NoticeView],
     tiers: &[(Tier, String)],
     tasks: &BTreeMap<&TaskId, &TaskView>,
-) -> (Vec<Item>, Vec<Flood>, Vec<(String, usize)>) {
+) -> Items {
     let mut f = Folding {
         taken: vec![false; notices.len()],
         out: Vec::new(),
@@ -581,28 +638,46 @@ fn items(
         chatter: Vec::new(),
     };
     chatter(&mut f, notices);
+    let mut each = f.clone();
     floods(&mut f, notices, tiers);
     singles(&mut f, notices, tiers, tasks);
-    let Folding {
-        mut out,
-        mut floods,
-        chatter,
-        ..
-    } = f;
-    out.sort_by_key(|item| std::cmp::Reverse(item.number));
-    floods.sort_by_key(|f| f.0);
-    (out, floods, chatter)
+    singles(&mut each, notices, tiers, tasks);
+    f.floods.sort_by_key(|f| f.0);
+    Items {
+        folded: f.newest_first(),
+        unfolded: each.newest_first(),
+        floods: f.floods,
+        chatter: f.chatter,
+    }
+}
+
+/// What [`items`] works out.
+struct Items {
+    folded: Vec<Item>,
+    unfolded: Vec<Item>,
+    floods: Vec<Flood>,
+    chatter: Vec<(String, usize)>,
 }
 
 /// A flood: when it began, how many notices, and what they were.
 pub type Flood = (Timestamp, usize, String);
 
 /// The inbox's items as they are folded: which notices are taken, and what came of them.
+#[derive(Clone)]
 struct Folding {
     taken: Vec<bool>,
     out: Vec<Item>,
     floods: Vec<Flood>,
     chatter: Vec<(String, usize)>,
+}
+
+impl Folding {
+    /// Takes its items, the newest first.
+    fn newest_first(&mut self) -> Vec<Item> {
+        let mut out = std::mem::take(&mut self.out);
+        out.sort_by_key(|item| std::cmp::Reverse(item.number));
+        out
+    }
 }
 
 /// Holds each chattering check as one item: each run of its notices in which
@@ -655,7 +730,7 @@ fn held(f: &mut Folding, notices: &[&NoticeView], name: &str, run: &[usize]) {
         f.taken[i] = true;
     }
     f.out.push(Item {
-        number: notices[last].number.get(),
+        number: notices[last].number,
         at: notices[last].created_at,
         kind: "chatter".to_owned(),
         glyph: if worst == CheckLevel::Fail {
@@ -664,7 +739,7 @@ fn held(f: &mut Folding, notices: &[&NoticeView], name: &str, run: &[usize]) {
             '▲'
         },
         summary: format!("{name} {} · {}×", levels.join("→"), run.len()),
-        task: None,
+        subject: Some(Subject::Check(name.to_owned())),
         tier: if worst == CheckLevel::Fail {
             Tier::Interrupt
         } else {
@@ -721,7 +796,7 @@ fn floods(f: &mut Folding, notices: &[&NoticeView], tiers: &[(Tier, String)]) {
             f.floods
                 .push((notices[group[0]].created_at, group.len(), summary.clone()));
             f.out.push(Item {
-                number: notices[last].number.get(),
+                number: notices[last].number,
                 at: notices[last].created_at,
                 kind: "group".to_owned(),
                 glyph: match tier {
@@ -730,7 +805,7 @@ fn floods(f: &mut Folding, notices: &[&NoticeView], tiers: &[(Tier, String)]) {
                     _ => '·',
                 },
                 summary,
-                task: None,
+                subject: Some(Subject::Group),
                 tier,
                 why: format!("shown once for {} notices", group.len()),
             });
@@ -772,16 +847,22 @@ fn singles(
             _ => n.summary.clone(),
         };
         f.out.push(Item {
-            number: n.number.get(),
+            number: n.number,
             at: n.created_at,
             kind,
             glyph: glyph(n, tier),
             summary,
-            task: n.task.clone(),
+            subject: subject(n),
             tier,
             why,
         });
     }
+}
+
+/// What notice `n` concerns: its task, or for `health` the check.
+fn subject(n: &NoticeView) -> Option<Subject> {
+    let check = || Some(Subject::Check(check_name(&n.health.as_ref()?.check)));
+    n.task.clone().map(Subject::Task).or_else(check)
 }
 
 /// A notice's kind in words: `lease expiring`; one this build doesn't know, by its name.

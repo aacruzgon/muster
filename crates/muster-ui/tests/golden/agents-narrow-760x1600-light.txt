@@ -54,4 +54,4 @@
 
 
 
-  ↵  open    g  group    q  quit           at @agents
+  ↵   g   e   1   2   4   5   6   t   r   q   @agents

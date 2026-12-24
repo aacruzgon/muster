@@ -15,7 +15,7 @@ use jiff::{SignedDuration, Timestamp};
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
-use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, wrap};
+use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, view_keys, wrap};
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::debrief::{Anchor, Change, Debrief, Lane, LaneMark, Rank};
 use crate::graphic::{Graphic, SpanKind, Tone};
@@ -74,11 +74,7 @@ pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
         Yours::Known(d) => d,
         other => {
             unavailable(m, c, &other, 1, room);
-            keys_and_address(
-                c,
-                &[("1", "overview"), ("q", "quit")],
-                Screen::Debrief.address(),
-            );
+            view_keys(c, Screen::Debrief, &[], Screen::Debrief.address());
             return;
         }
     };
@@ -107,7 +103,7 @@ pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
     }
     y = ranked(m, c, &d, 1, y, room, bottom.saturating_sub(y) / 2 + 1);
     then_now(m, c, &d, 1, y + 1, room, bottom.saturating_sub(y));
-    keys_and_address(c, &[("1", "overview"), ("q", "quit")], &address(m, &d));
+    view_keys(c, Screen::Debrief, &[], &address(m, &d));
 }
 
 /// The view's address: `@debrief?since=13:05`.

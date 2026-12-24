@@ -1,6 +1,7 @@
 //! Health (wireframe 08): is Muster itself well? Every doctor check as a quiet matrix,
-//! the machines where agents work, then nine panels of vitals from `/metrics`. Counters count from `musterd`'s start;
-//! history is what this view sampled while open, until the API serves a series.
+//! the machines where agents work, then nine panels of vitals from `/metrics`. Counters count
+//! from `musterd`'s start; history is what this view sampled while open, until the API serves
+//! a series.
 
 #![expect(
     clippy::many_single_char_names,
@@ -15,14 +16,21 @@ use muster_core::doctor::{
 use ratatui_core::layout::Rect;
 
 use super::machines;
-use super::{Screen, check_mark, chip, health_words, key_row, not_yet, section, tab_row, wrap};
+use super::{
+    Screen, check_mark, chip, health_words, key_row, not_yet, section, tab_row, too_narrow, wrap,
+};
 use crate::canvas::{Canvas, Pen};
 use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{Check, Model, short};
 use crate::snapshot::VitalSample;
 use crate::theme::Ink;
 
-pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
+/// Draws health, with `pointed` the check a notice of the inbox led here for: it is
+/// marked in the grid, what it found is said under it, and Escape goes back.
+pub fn draw_with(m: &Model<'_>, c: &mut Canvas, pointed: Option<&str>) {
+    if too_narrow(c) {
+        return;
+    }
     tab_row(m, c, Screen::Health);
     status_line(m, c);
     let w = c.width();
@@ -62,37 +70,8 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         .map(|row| row.iter().copied().max().unwrap_or(HEAD) + 1)
         .sum();
 
-    let mut y = 3;
-    let n = m.checks.len().to_string();
-    section(
-        c,
-        1,
-        y,
-        w - 2,
-        "DOCTOR CHECKS",
-        &[
-            (&n, Pen::new(Ink::Fg3)),
-            (" · gray = ok · ▲ warn · ✕ fail", Pen::new(Ink::Fg3)),
-        ],
-    );
-    y += 1;
-    // Where the pane is short, the checks that are ok are counted, not listed: the
-    // panels keep their room, and what isn't ok is still named.
-    let all: Vec<&Check> = m.checks.iter().collect();
-    let full = grid_rows(&all, None, w - 2);
-    let compact = y + full + 1 + machines::grid_rows(m, w - 2) + panels_need > bottom;
-    y = if compact {
-        let (ok, _, _) = m.check_levels();
-        let not_ok: Vec<&Check> = m
-            .checks
-            .iter()
-            .filter(|ch| ch.level != CheckLevel::Ok)
-            .collect();
-        matrix(c, &not_ok, Some(&format!("{ok} ok")), 1, y, w - 2)
-    } else {
-        matrix(c, &all, None, 1, y, w - 2)
-    } + 1;
-    y = machines::grid(m, c, 1, y, w - 2);
+    let y = checks(m, c, pointed, panels_need, bottom) + 1;
+    let y = machines::grid(m, c, 1, y, w - 2);
 
     let mut tall: Vec<u16> = natural
         .chunks(usize::from(cols))
@@ -126,7 +105,74 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         }
         py += h + 1;
     }
-    key_row(c, Screen::Health);
+    key_row(c, Screen::Health, pointed.is_some());
+}
+
+/// The doctor's checks, over panels that need `panels_need` rows above `bottom`; under them
+/// what the `pointed` one found. Returns the row after.
+fn checks(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    pointed: Option<&str>,
+    panels_need: u16,
+    bottom: u16,
+) -> u16 {
+    let w = c.width();
+    let mut y = 3;
+    let n = m.checks.len().to_string();
+    section(
+        c,
+        1,
+        y,
+        w - 2,
+        "DOCTOR CHECKS",
+        &[
+            (&n, Pen::new(Ink::Fg3)),
+            (" · gray = ok · ▲ warn · ✕ fail", Pen::new(Ink::Fg3)),
+        ],
+    );
+    y += 1;
+    // Where the pane is short, the checks that are ok are counted, not listed: the
+    // panels keep their room, and what isn't ok is still named.
+    let all: Vec<&Check> = m.checks.iter().collect();
+    let full = grid_rows(&all, None, w - 2);
+    let found = pointed.map(|name| found_words(m, name));
+    let said = found.as_ref().map_or(0, |(text, _)| {
+        u16::try_from(wrap(text, w - 4).len()).unwrap_or(2).min(2)
+    });
+    let compact = y + full + said + 1 + machines::grid_rows(m, w - 2) + panels_need > bottom;
+    let shown = |ch: &&Check| ch.level != CheckLevel::Ok || pointed == Some(ch.name.as_str());
+    y = if compact {
+        let named: Vec<&Check> = m.checks.iter().filter(shown).collect();
+        let ok = m.checks.len() - named.len();
+        matrix(c, &named, Some(&format!("{ok} ok")), pointed, 1, y, w - 2)
+    } else {
+        matrix(c, &all, None, pointed, 1, y, w - 2)
+    };
+    if let Some((text, ink)) = found {
+        c.text(1, y, "›", Pen::bold(Ink::Fg));
+        y += para(c, 3, y, w - 4, bottom, &text, Pen::new(ink), 2);
+    }
+    y
+}
+
+/// What the check `name` found, as the doctor last said, and its ink.
+fn found_words(m: &Model<'_>, name: &str) -> (String, Ink) {
+    m.checks.iter().find(|ch| ch.name == name).map_or_else(
+        || {
+            let words = format!("{name}: not among the checks the server ran");
+            (words, Ink::Fg3)
+        },
+        |ch| {
+            let (mark, ink) = check_mark(ch.level);
+            let ink = if ch.level == CheckLevel::Ok {
+                Ink::Fg
+            } else {
+                ink
+            };
+            (format!("{mark} {name}: {}", ch.detail), ink)
+        },
+    )
 }
 
 /// The second row: the chip, the checks in words, and what answered.
@@ -238,8 +284,17 @@ fn grid_rows(checks: &[&Check], lead: Option<&str>, w: u16) -> u16 {
 }
 
 /// The checks as a grid of quiet cells: gray when ok, shape and colour when not;
-/// after `lead`, a first cell that counts the ones not listed. Returns the row after.
-fn matrix(c: &mut Canvas, checks: &[&Check], lead: Option<&str>, x: u16, y: u16, w: u16) -> u16 {
+/// after `lead`, a first cell that counts the ones not listed; the one `pointed` names
+/// marked. Returns the row after.
+fn matrix(
+    c: &mut Canvas,
+    checks: &[&Check],
+    lead: Option<&str>,
+    pointed: Option<&str>,
+    x: u16,
+    y: u16,
+    w: u16,
+) -> u16 {
     let (per_row, cw) = grid(checks, lead, w);
     let cells: Vec<Option<&Check>> = lead
         .map(|_| None)
@@ -276,13 +331,13 @@ fn matrix(c: &mut Canvas, checks: &[&Check], lead: Option<&str>, x: u16, y: u16,
             };
             c.panel(Rect::new(cx, row, cw - 1, 1), bg);
             c.text(cx + 1, row, mark, Pen::new(ink));
-            c.text_in(
-                cx + 3,
-                row,
-                &check.name,
-                cw.saturating_sub(4),
-                Pen::new(text_ink),
-            );
+            let here = pointed == Some(check.name.as_str());
+            let pen = Pen::new(text_ink);
+            let pen = if here { pen.strong().underlined() } else { pen };
+            c.text_in(cx + 3, row, &check.name, cw.saturating_sub(4), pen);
+            if here {
+                c.highlight(Rect::new(cx, row, cw - 1, 1));
+            }
         }
     }
     row + 1
