@@ -1694,6 +1694,37 @@ fn weight(entry: &HistoryEntry) -> usize {
             (bytes + 8).next_multiple_of(16).max(32)
         }
     }
+    /// What the B-tree of a map of `len` fields takes, as it is when built by inserting the
+    /// fields in order (as the database's reply is read, and the worst a tree comes out):
+    /// each node has room for 11 fields, taken or not, and splits when full into one of 6 and
+    /// one of 5, so the leaves of a map of more than 11 fields hold 6 each but the last, and
+    /// every 7 further fields (6 and the one that goes up) take a leaf more. The same holds
+    /// for the internal nodes above them, with 12 children. Only a run has maps this large.
+    fn tree(len: usize) -> usize {
+        /// A leaf: its parent, 11 keys and values, and two `u16`; an internal node has the 12
+        /// pointers to its children besides.
+        const LEAF: usize =
+            (8 + 11 * size_of::<String>() + 11 * size_of::<Value>() + 4).next_multiple_of(8);
+        const INTERNAL: usize = LEAF + 12 * size_of::<usize>();
+        if len == 0 {
+            return 0;
+        }
+        let mut nodes = if len <= 11 {
+            1
+        } else {
+            (len - 11).div_ceil(7) + 1
+        };
+        let mut bytes = nodes * block(LEAF);
+        while nodes > 1 {
+            nodes = if nodes <= 12 {
+                1
+            } else {
+                (nodes - 12).div_ceil(7) + 1
+            };
+            bytes += nodes * block(INTERNAL);
+        }
+        bytes
+    }
     fn of(value: &Value) -> usize {
         match value {
             Value::String(text) => block(text.capacity()),
@@ -1701,11 +1732,9 @@ fn weight(entry: &HistoryEntry) -> usize {
                 let list = block(items.capacity() * size_of::<Value>());
                 list + items.iter().map(of).sum::<usize>()
             }
-            // A B-tree node has room for 11 fields, taken or not.
             Value::Object(fields) => {
-                let nodes = fields.len().div_ceil(11) * block(11 * size_of::<(String, Value)>());
                 let held = fields.iter().map(|(k, v)| block(k.capacity()) + of(v));
-                nodes + held.sum::<usize>()
+                tree(fields.len()) + held.sum::<usize>()
             }
             _ => 0,
         }
