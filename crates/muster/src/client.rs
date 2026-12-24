@@ -1728,10 +1728,46 @@ mod tests {
             None,
             fast(),
         );
-        let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+        // An import's request, without the 70 s `Client::import` adds to the deadline.
+        let request = Prepared {
+            content_type: "application/x-ndjson",
+            method: Method::Post,
+            uri: format!("{}/v1/import?from=muster", client.origin()),
+            accept: "application/json",
+            body: Some(b"{}\n".to_vec()),
+            key: Some(new_key().unwrap()),
+        };
+        let mut cut_off = false;
+        let error = client.exchange(&request, &mut cut_off).unwrap_err();
         server.join().unwrap();
-        assert!(failed.cut_off, "{:?}", failed.error);
-        assert_eq!(failed.error.exit_code(), ExitCode::Unreachable);
+        assert!(cut_off, "{error:?}");
+        assert_eq!(error.exit_code(), ExitCode::Unreachable);
+    }
+
+    #[test]
+    fn https_sends_the_token_and_reads_the_response() {
+        let (server, ca) = TestServer::start_tls(vec![ok(r#"{"ok":true}"#)]);
+        let client = Client::with_roots(
+            server.url.clone(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:human".parse().unwrap(),
+            None,
+            patient(),
+            ca,
+        );
+        let reply: serde_json::Value = client.read("/status", &[]).unwrap();
+        assert_eq!(reply, serde_json::json!({"ok": true}));
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, "/v1/status");
+        assert_eq!(seen[0].headers["authorization"], format!("Bearer {TOKEN}"));
+
+        // The CLI's own client, with the system's roots, sends that server nothing.
+        let error = client_with(&server, fast())
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error:?}");
+        assert_eq!(server.seen().len(), 1);
     }
 
     #[test]
