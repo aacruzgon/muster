@@ -2,7 +2,8 @@
 //! (docs/cli-and-api.md, "muster run"): the server refuses every request of the running
 //! process, which then makes them through the `muster` installed where its program was.
 //!
-//! The server here answers the claim and refuses everything after it, as one deployed just
+//! The server here answers the claim, and the read of the task that `--close-on-success`
+//! makes before the command starts, and refuses everything after them, as one deployed just
 //! then would. The command the run starts does the deploy's part: it puts a stand-in where
 //! the running `muster` is, which keeps what it is asked and answers as told.
 
@@ -59,11 +60,17 @@ struct Call {
 }
 
 impl Deploy {
+    /// A deploy whose server shows the task as `muster show` does in its golden.
     fn new() -> Self {
+        Self::showing(include_str!("../../../tests/golden/show.json").to_owned())
+    }
+
+    /// A deploy whose server shows the task, before the deploy, as `task`.
+    fn showing(task: String) -> Self {
         let home = Muster::configured();
         std::fs::write(
             home.config_dir().join("config.toml"),
-            format!("server = \"{}\"\nmachine = \"mac\"\n", serve()),
+            format!("server = \"{}\"\nmachine = \"mac\"\n", serve(task)),
         )
         .unwrap();
         let bin = tempfile::tempdir().unwrap();
@@ -316,13 +323,15 @@ fn a_renewal_goes_through_the_newer_muster() {
     assert_eq!(*commands(&calls).last().unwrap(), "release", "{said}");
 }
 
-/// Starts the server: the claim is answered, and everything after it refused as a server
-/// that needs CLI 9.9.9 refuses it. Its address.
-fn serve() -> String {
+/// Starts the server: the claim and a read of the task, as `task`, are answered, and everything
+/// else refused as a server that needs CLI 9.9.9 refuses it. Its address.
+fn serve(task: String) -> String {
+    let task = std::sync::Arc::new(task);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let task = std::sync::Arc::clone(&task);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone()?);
                 let (mut first, mut length) = (String::new(), 0);
@@ -339,18 +348,24 @@ fn serve() -> String {
                     }
                 }
                 reader.read_exact(&mut vec![0; length])?;
-                answer(stream, first.starts_with("POST /v1/tasks/uwb-1/claim "))
+                let answered = if first.starts_with("POST /v1/tasks/uwb-1/claim ") {
+                    Some(format!(
+                        r#"{{"task":"uwb-1","token":"{TOKEN}","epoch":1,"lease_until":"2099-01-01T00:00:00Z","lease":"15m","mode":"fresh","repeat":"new"}}"#
+                    ))
+                } else if first.starts_with("GET /v1/tasks/uwb-1 ") {
+                    Some(task.to_string())
+                } else {
+                    None
+                };
+                answer(stream, answered)
             });
         }
     });
     address
 }
 
-fn answer(mut out: std::net::TcpStream, claim: bool) -> std::io::Result<()> {
-    let (status, kind, min, body) = if claim {
-        let body = format!(
-            r#"{{"task":"uwb-1","token":"{TOKEN}","epoch":1,"lease_until":"2099-01-01T00:00:00Z","lease":"15m","mode":"fresh","repeat":"new"}}"#
-        );
+fn answer(mut out: std::net::TcpStream, answered: Option<String>) -> std::io::Result<()> {
+    let (status, kind, min, body) = if let Some(body) = answered {
         ("200 OK", "application/json", "0.1.0", body)
     } else {
         let refusal = Problem::new(ExitCode::VersionMismatch, "too old").unwrap();
@@ -368,4 +383,71 @@ fn answer(mut out: std::net::TcpStream, claim: bool) -> std::io::Result<()> {
          {HEADER_MIN_CLI_VERSION}: {min}\r\n\r\n{body}",
         body.len()
     )
+}
+
+#[test]
+fn a_live_runs_work_step_is_passed_through_the_newer_muster() {
+    let mut shown: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/golden/show-procedure.json")).unwrap();
+    shown["task"]["procedure"]["step"] = "build".into();
+    // The run is in the same round when the command starts and when it ends.
+    let deploy = Deploy::showing(shown.to_string());
+    let live = Problem::new(ExitCode::BadInput, "the run is at build").unwrap();
+    std::fs::write(
+        deploy.path("refusals/close"),
+        serde_json::to_string(&live).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(deploy.path("refusals/close.code"), "1").unwrap();
+    let mut passed: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/golden/step-pass.json")).unwrap();
+    passed["claim"]["agent"] = "mac:build-1".into();
+    let definition = include_str!("../../../tests/golden/procedure-show.json");
+    // The stand-in goes by the fourth argument, `--project` for `--project uwb procedure show`.
+    for (command, answer) in [
+        ("show", shown.to_string()),
+        ("--project", definition.to_owned()),
+        ("step", passed.to_string()),
+    ] {
+        std::fs::write(deploy.path(&format!("answers/{command}")), answer).unwrap();
+    }
+
+    let out = deploy.run(
+        &["--close-on-success"],
+        "echo 'all done' > \"$MUSTER_REPORT\"\nprintf 'pr=17\\nbranch=a b\\n' > \"$MUSTER_EVIDENCE\"",
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    let calls = deploy.calls();
+    assert_parses(&calls);
+    assert_eq!(
+        commands(&calls),
+        ["close", "show", "--project", "step", "release"],
+        "{said}"
+    );
+    assert_eq!(
+        calls[2].arguments[3..],
+        [
+            "--project",
+            "uwb",
+            "procedure",
+            "show",
+            "pr",
+            "--version",
+            "1"
+        ]
+    );
+    assert_eq!(
+        calls[3].arguments[4..],
+        [
+            "pass",
+            "uwb-1",
+            "build",
+            "--evidence=pr=17",
+            "--evidence=branch=a b",
+            "--report",
+            "-"
+        ]
+    );
+    assert_eq!(calls[3].input, "all done\n");
 }

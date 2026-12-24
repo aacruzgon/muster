@@ -130,8 +130,8 @@ jobs:
       - name: Test
         env:
           # Make any skip in crates/muster/tests/token_fd.rs (missing python3, or a
-          # sandbox refusing /proc/<pid>/mem, pidfd_getfd or /proc/<pid>/fd/N) fail
-          # instead of passing silently.
+          # sandbox refusing /proc/<pid>/mem, ptrace, pidfd_getfd or /proc/<pid>/fd/N)
+          # fail instead of passing silently.
           MUSTER_REQUIRE_TOKEN_FD: "1"
         run: cargo test --workspace --all-features --locked
       # deploy/backup/test_backup.py, in this job because it runs restore-test with the musterd

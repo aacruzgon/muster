@@ -127,7 +127,7 @@ pub(super) async fn read(
         .await?
         .filter(|start| since.get() < *start)
     {
-        let size = paging.size(budget, limit);
+        let size = paging.size(budget, limit, since);
         found = legacy(tx, paging, since, size).await?;
         if found.len() >= usize::try_from(size.get()).unwrap_or(usize::MAX) {
             paging.stopped_short();
@@ -144,6 +144,7 @@ pub(super) async fn read(
         let size = paging.size(
             budget,
             limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS),
+            from,
         );
         let read = page(tx, FeedTable::Background, from, size);
         let rows = match paging.page(from, size, read).await {

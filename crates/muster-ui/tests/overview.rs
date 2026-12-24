@@ -662,7 +662,7 @@ fn a_silent_orchestrator_breaks_the_calm() {
     }
     // With something that needs you, it follows the chip.
     let line = attention(&one(quiet), Screen::Overview, 171);
-    says(&line, &["◆ 1 need you   ● silent"], &[]);
+    says(&line, &["◆ 1 needs you   ● silent"], &[]);
     // An old answer says nothing of who is silent.
     let stale = one(|v| {
         not_blocked(v);
@@ -827,7 +827,7 @@ fn a_narrow_head_keeps_its_liveness_beside_the_silent_chip() {
     for (s, chip) in [(&global, "● silent"), (&projects, "● 2 projects silent")] {
         for screen in [Screen::Overview, Screen::Narrow] {
             let head = lines(&frame(s, screen, (54, 90), Mode::Light))[0].clone();
-            says(&head, &["◆ 1 need you", chip, "● live · "], &[]);
+            says(&head, &["◆ 1 needs you", chip, "● live · "], &[]);
         }
     }
     // With room, or with no silence, the name stays.

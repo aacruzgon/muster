@@ -405,6 +405,40 @@ async fn every_procedure_operation_answers_as_its_schema_says() {
     assert_eq!(rig.show("uwb-3").await["status"], json!("open"));
 }
 
+/// A pass of a `task` step the run isn't at, without the token of that step's task, is refused
+/// as the wrong step: the run has no round of it to call void.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_of_a_task_step_the_run_is_not_at_says_where_the_run_is() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    let procedures = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", procedures, Some(pr()), 200)
+        .await;
+    let task = json!({"project": "uwb", "title": "x", "procedure": "pr", "evidence": {"issue": 9}});
+    rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+        .await;
+    let working = rig.claim(WORKER, "uwb-1").await;
+    let built = json!({"outcome": "pass", "evidence": {"head": HEAD}, "report": "built",
+        "token": working});
+    rig.report(WORKER, "uwb-1", "build", built, 200).await;
+    let green = json!({"outcome": "pass", "evidence": {"head": HEAD}});
+    let refused = async |step: &str| {
+        let answer = rig.report(AUDITOR, "uwb-1", step, green.clone(), 422).await;
+        (answer["code"].clone(), answer["detail"].clone())
+    };
+    let early = refused("audit").await;
+    assert_eq!(early, (json!(1), json!("the run is at ci, not audit")));
+
+    // And one it has passed, whether the report is the accepted one again or another.
+    rig.report(ORCH, "uwb-1", "ci", green.clone(), 200).await;
+    let auditing = rig.claim(AUDITOR, "uwb-2").await;
+    let verdict = json!({"outcome": "pass", "evidence": {"head": HEAD}, "token": auditing});
+    rig.report(AUDITOR, "uwb-1", "audit", verdict, 200).await;
+    let late = refused("audit").await;
+    assert_eq!(late, (json!(1), json!("the run is at merge, not audit")));
+}
+
 /// The notifier says `ready` for a task somebody can start. One whose run waits at a check isn't,
 /// though its last blocker closes, and an audit is once its step spawns it.
 #[tokio::test(flavor = "multi_thread")]

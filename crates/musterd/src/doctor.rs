@@ -1059,7 +1059,7 @@ async fn p7_section(config: &Config, now: Timestamp) -> Option<[CheckResult; 2]>
         "musterd has no home directory for the receipt".to_owned()
     };
     config.health.p7_expected.then(|| {
-        let detail = format!("a P7 receipt is expected on this host, but {missing}");
+        let detail = format!("an external copy receipt is expected on this host, but {missing}");
         [DoctorCheck::P7Copy, DoctorCheck::Drill]
             .map(|name| check(name, CheckLevel::Fail, detail.as_str()))
     })
@@ -1074,7 +1074,10 @@ fn p7_checks(
     let receipt = match receipt {
         Ok(receipt) => receipt,
         Err(error) => {
-            let detail = format!("can't read the P7 receipt {}: {error}", path.display());
+            let detail = format!(
+                "can't read the external copy receipt {}: {error}",
+                path.display()
+            );
             return [
                 check(DoctorCheck::P7Copy, CheckLevel::Warn, detail.as_str()),
                 check(DoctorCheck::Drill, CheckLevel::Fail, detail),
@@ -1085,7 +1088,7 @@ fn p7_checks(
         None => check(
             DoctorCheck::P7Copy,
             CheckLevel::Warn,
-            "the receipt records no verified P7 copy",
+            "the receipt records no verified external copy",
         ),
         Some(copy) => check(
             DoctorCheck::P7Copy,
@@ -1094,7 +1097,7 @@ fn p7_checks(
             } else {
                 CheckLevel::Ok
             },
-            format!("the last verified P7 copy was at {}", copy.time),
+            format!("the last verified external copy was at {}", copy.time),
         ),
     };
     [copy, drill_check(receipt.drill.as_ref(), now)]

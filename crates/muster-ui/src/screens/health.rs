@@ -762,7 +762,7 @@ fn backups(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     for (check, label) in [
         (DoctorCheck::HourlyExport, "export"),
         (DoctorCheck::RestoreTest, "restore test"),
-        (DoctorCheck::P7Copy, "P7 copy"),
+        (DoctorCheck::P7Copy, "external copy"),
         (DoctorCheck::Drill, "decrypt drill"),
     ] {
         if y >= b.bottom() {

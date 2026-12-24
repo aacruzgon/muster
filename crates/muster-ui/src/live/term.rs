@@ -350,8 +350,14 @@ pub(crate) enum Input {
     Escape,
     /// Ctrl-C.
     Interrupt,
-    /// The reply to `CSI 6n`: the frame before it was parsed.
-    CursorReport,
+    /// The reply to `CSI 6n`: where the cursor is, 1-based, which says which frame was
+    /// parsed.
+    CursorReport {
+        /// Its row.
+        row: u16,
+        /// Its column.
+        col: u16,
+    },
     /// A kitty graphics reply: whether it said `OK`, the image it names, and its
     /// message.
     Graphics {
@@ -722,7 +728,10 @@ fn csi(body: &[u8], last: u8) -> Option<Input> {
             .collect()
     };
     match (last, body.first()) {
-        (b'R', _) => Some(Input::CursorReport),
+        (b'R', _) => match numbers(body)[..] {
+            [row, col] => Some(Input::CursorReport { row, col }),
+            _ => None,
+        },
         (b'c', Some(b'?')) => Some(Input::Attributes),
         (b'A', None) => Some(Input::Up),
         (b'B', None) => Some(Input::Down),
@@ -1290,7 +1299,7 @@ mod tests {
         let (inputs, used) = parse(bytes, true);
         assert_eq!(used, bytes.len());
         assert_eq!(inputs[0], Input::Key('5'));
-        assert_eq!(inputs[1], Input::CursorReport);
+        assert_eq!(inputs[1], Input::CursorReport { row: 12, col: 40 });
         assert_eq!(
             inputs[2],
             Input::Graphics {

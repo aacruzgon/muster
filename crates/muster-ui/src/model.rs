@@ -1546,7 +1546,7 @@ fn horizon(snapshot: &Snapshot, needs_you: &[NeedsYou], now: Timestamp) -> Vec<C
     if !needs_you.is_empty() {
         out.push(Coming {
             at: now,
-            what: format!("{} need you", needs_you.len()),
+            what: need_you(needs_you.len()),
             detail: "answer, or they wait".to_owned(),
             kind: ComingKind::You,
         });
@@ -1690,13 +1690,23 @@ fn checks(snapshot: &Snapshot) -> Vec<Check> {
     out
 }
 
-/// A doctor check's name in words: `stale_claims` is "stale claims".
+/// A doctor check's name in words: `stale_claims` is "stale claims". `p7_copy`, whose
+/// wire name carries one deployment's drive name, is "external copy".
 pub fn check_name(check: &muster_api::Growing<muster_api::DoctorCheck>) -> String {
     let wire = match check {
+        muster_api::Growing::Known(muster_api::DoctorCheck::P7Copy) => {
+            return "external copy".to_owned();
+        }
         muster_api::Growing::Known(c) => c.as_str(),
         muster_api::Growing::Unknown(s) => s.as_str(),
     };
-    wire.replace('_', " ").replace("p7", "P7")
+    wire.replace('_', " ")
+}
+
+/// How many things need the human, the verb agreeing: `1 needs you`, `2 need you`.
+pub fn need_you(n: usize) -> String {
+    let verb = if n == 1 { "needs" } else { "need" };
+    format!("{n} {verb} you")
 }
 
 fn vitals(snapshot: &Snapshot) -> Vitals {
@@ -1761,7 +1771,7 @@ pub fn short(d: SignedDuration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pr_named, prs_named, short};
+    use super::{check_name, need_you, pr_named, prs_named, short};
     use jiff::SignedDuration;
 
     #[test]
@@ -1785,6 +1795,21 @@ mod tests {
             prs_named("PR #462 is ready; it waits on pull/471 and PR #462's CI"),
             [462, 471, 462]
         );
+    }
+
+    #[test]
+    fn the_verb_agrees_with_how_many_need_you() {
+        assert_eq!(need_you(1), "1 needs you");
+        assert_eq!(need_you(2), "2 need you");
+        assert_eq!(need_you(15), "15 need you");
+    }
+
+    #[test]
+    fn the_p7_copy_check_is_called_the_external_copy() {
+        let check = muster_api::Growing::Known(muster_api::DoctorCheck::P7Copy);
+        assert_eq!(check_name(&check), "external copy");
+        let check = muster_api::Growing::Known(muster_api::DoctorCheck::RestoreTest);
+        assert_eq!(check_name(&check), "restore test");
     }
 
     #[test]

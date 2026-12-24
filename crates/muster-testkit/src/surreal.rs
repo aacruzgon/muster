@@ -27,7 +27,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// The SurrealDB version the workspace pins (ADR 0001).
 pub const PINNED_VERSION: &str = "4.0.1";
@@ -60,6 +60,10 @@ pub const USER_DURATIONS: &str = "DURATION FOR TOKEN 1h, FOR SESSION NONE";
 
 /// How long a started server may take to answer before the start is given up.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request may take before the server is given up. It is no part of what a test
+/// checks, only an end for a server that never answers: a test's largest writes, of tens of
+/// thousands of rows, took over 30 s on a loaded CI runner (GitHub #749).
+const ANSWER_TIMEOUT: Duration = Duration::from_mins(5);
 /// How many times a start is retried when the port it was given was taken meanwhile.
 const START_ATTEMPTS: usize = 5;
 
@@ -359,7 +363,7 @@ impl ScratchServer {
             .tempdir()?;
         let root = Login {
             username: "root".to_owned(),
-            password: random_password(),
+            password: random_password()?,
         };
         let mut server = Self {
             child: None,
@@ -626,10 +630,7 @@ impl ScratchServer {
             if exited || Instant::now() >= deadline {
                 return Err(SurrealError::NotReady { log: log_tail(log) });
             }
-            if sql_over_http(self.addr, basic(&self.root), None, "RETURN 1")
-                .await
-                .is_ok()
-            {
+            if answers_by(deadline, self.addr, basic(&self.root)).await {
                 return Ok(());
             }
             sleep(Duration::from_millis(25)).await;
@@ -641,15 +642,15 @@ impl ScratchServer {
         let users = MusterUsers {
             musterd: Login {
                 username: "musterd".to_owned(),
-                password: random_password(),
+                password: random_password()?,
             },
             muster_admin: Login {
                 username: "muster_admin".to_owned(),
-                password: random_password(),
+                password: random_password()?,
             },
             muster_backup: Login {
                 username: "muster_backup".to_owned(),
-                password: random_password(),
+                password: random_password()?,
             },
         };
         let query = format!(
@@ -706,8 +707,9 @@ fn server_port() -> Result<u16, io::Error> {
         let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         return Ok(listener.local_addr()?.port());
     }
+    let mut random = os_seeded()?;
     for _ in 0..64 {
-        let port = fastrand::u16(ports.clone());
+        let port = random.u16(ports.clone());
         if StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
             return Ok(port);
         }
@@ -727,8 +729,17 @@ fn first_ephemeral_port() -> u16 {
         .unwrap_or(u16::MAX)
 }
 
-fn random_password() -> String {
-    (0..32).map(|_| fastrand::alphanumeric()).collect()
+/// A generator seeded by the operating system, for what must differ between two servers
+/// started at once. `fastrand`'s own seed is a hash of the clock and the thread's number, so
+/// tests in two processes can share it, and with it a port and a root password: then
+/// [`ScratchServer::wait_ready`] takes the other test's server for its own (GitHub #749).
+fn os_seeded() -> Result<fastrand::Rng, io::Error> {
+    Ok(fastrand::Rng::with_seed(getrandom::u64()?))
+}
+
+fn random_password() -> Result<String, io::Error> {
+    let mut random = os_seeded()?;
+    Ok((0..32).map(|_| random.alphanumeric()).collect())
 }
 
 fn log_tail(log: &Path) -> String {
@@ -762,6 +773,14 @@ async fn check_version(binary: &Path, expected: &str) -> Result<(), SurrealError
     }
 }
 
+/// Whether the server at `addr` answers a query before `deadline`. The deadline holds the
+/// request too: a listener that accepts and never answers would otherwise hold it for
+/// [`ANSWER_TIMEOUT`].
+async fn answers_by(deadline: Instant, addr: SocketAddr, auth: String) -> bool {
+    let query = sql_over_http(addr, auth, None, "RETURN 1");
+    matches!(timeout_at(deadline, query).await, Ok(Ok(_)))
+}
+
 /// One HTTP/1.0 request, so the answer is neither chunked nor kept alive; returns the status
 /// and the body.
 async fn http(
@@ -786,7 +805,7 @@ async fn http(
         stream.read_to_end(&mut answer).await?;
         Ok::<_, io::Error>(answer)
     };
-    let answer = timeout(Duration::from_secs(30), work)
+    let answer = timeout(ANSWER_TIMEOUT, work)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer"))??;
     let text = String::from_utf8_lossy(&answer);
@@ -888,7 +907,27 @@ fn base64(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use core::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, Instant, timeout};
+
+    use super::{answers_by, base64};
+
+    /// A listener that accepts and never answers holds a readiness poll only until the
+    /// deadline, not for `ANSWER_TIMEOUT`.
+    #[tokio::test]
+    async fn a_poll_of_a_silent_listener_ends_at_the_deadline() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let poll = answers_by(deadline, addr, "Basic eDp5".to_owned());
+        // Far past the deadline and far short of `ANSWER_TIMEOUT`, on any machine.
+        let answered = timeout(Duration::from_secs(60), poll).await;
+        assert_eq!(answered.ok(), Some(false));
+    }
 
     #[test]
     fn base64_matches_the_rfc_4648_vectors() {

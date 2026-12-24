@@ -45,6 +45,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const START_ATTEMPTS: usize = 5;
 /// How many lines of a command's output an error keeps.
 const KEPT_LINES: usize = 20;
+/// util-linux's `setpriv`, which every Debian has.
+const SETPRIV: &str = "/usr/bin/setpriv";
 
 /// The binary to run: `MUSTER_SURREAL_BIN`, else the pinned one in `/opt/muster`, else
 /// `surreal` on `PATH`.
@@ -134,6 +136,31 @@ fn command(binary: &Path) -> Command {
     }
     command.stdin(Stdio::null()).kill_on_drop(true);
     command
+}
+
+/// The command that starts the throwaway server. On Linux it goes through `setpriv
+/// --pdeathsig KILL`, which has the kernel kill the server when this process dies with no
+/// chance to (`SIGKILL`, the OOM killer), then becomes it, keeping its process id. The
+/// parent the kernel watches is the spawning thread: the one `admin::run` blocks on, which
+/// lives as long as the process. macOS has no such signal.
+fn server_command(binary: &Path) -> Command {
+    if cfg!(target_os = "linux") && Path::new(SETPRIV).is_file() && found(binary) {
+        let mut setpriv = command(Path::new(SETPRIV));
+        setpriv.args(["--pdeathsig", "KILL", "--"]).arg(binary);
+        setpriv
+    } else {
+        command(binary)
+    }
+}
+
+/// Whether `binary`, a path or a name on `PATH`, is a file. One that isn't is started
+/// directly, so the error says it can't be run: `setpriv` would only log that.
+fn found(binary: &Path) -> bool {
+    if binary.components().count() > 1 {
+        return binary.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(binary).is_file()))
 }
 
 /// `surreal export --users false` of Muster's database into `file`
@@ -252,7 +279,8 @@ fn keep(stream: impl AsyncRead + Unpin + Send + 'static, log: Log) {
 }
 
 /// A `surreal start memory` on loopback, with a root password only this process knows. It is
-/// killed, by its own process id, when it is stopped or dropped.
+/// killed, by its own process id, when it is stopped or dropped, and on Linux when this
+/// process dies.
 #[derive(Debug)]
 pub(crate) struct ThrowawayServer {
     child: Child,
@@ -278,7 +306,7 @@ impl ThrowawayServer {
             let mut bytes = [0u8; 32];
             getrandom::fill(&mut bytes).map_err(SurrealCliError::Random)?;
             let root = Password(hex::encode(bytes));
-            let mut child = command(binary)
+            let mut child = server_command(binary)
                 .args(["start", "--bind", &format!("127.0.0.1:{port}")])
                 .args(["--log", "warn"])
                 .args(SERVER_FLAGS)
@@ -287,6 +315,9 @@ impl ThrowawayServer {
                 .env("SURREAL_PASS", &root.0)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                // Out of the terminal's process group: SurrealDB stops on SIGHUP and SIGINT
+                // even when it was started ignoring them, as under `nohup`.
+                .process_group(0)
                 .spawn()
                 .map_err(|source| SurrealCliError::Run {
                     binary: binary.to_owned(),

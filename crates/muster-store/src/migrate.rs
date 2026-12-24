@@ -16,6 +16,10 @@
 //!   table lists an unfinished `verification` (a named `ALTER FIELD ... MIGRATE` still
 //!   rewriting rows, which reads can't show) and every index is `ready`. So the next request
 //!   starts on finished rows, and the migration is recorded only once its last one is done.
+//! - Before its first request it waits the same way for what an earlier run, killed part way,
+//!   left running in the server. A build still running commits to the index's table, and on a
+//!   starved machine it can beat a request that removes the index at every one of 4.0.1's ten
+//!   tries, so the request fails with a transaction conflict (GitHub #749).
 //! - What the database finished but couldn't do is a failure, reported at once and never waited
 //!   on: an index build that ended in `error` (a `UNIQUE` index whose rows repeat a value, which
 //!   then refuses writes that add to it: review N13), and a verification or undeclared-key check
@@ -109,9 +113,10 @@ pub enum MigrateError {
         #[source]
         source: Box<dyn core::error::Error + Send + Sync>,
     },
-    /// The database was still finishing a migration when the wait ran out; it isn't recorded,
-    /// and running `migrate` again waits again.
-    #[error("migration {version:?} was still running on table {table} after the wait")]
+    /// The database was still rewriting rows or building an index when the wait ran out: for
+    /// a request of this migration, or, before its first, for what an earlier run left
+    /// running. The migration isn't recorded, and running `migrate` again waits again.
+    #[error("migration {version:?}: table {table} was still busy after the wait")]
     Unfinished {
         /// The migration.
         version: SchemaVersion,
@@ -203,7 +208,8 @@ impl Connection {
 /// How long the runner waits for the database to finish a migration in the background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrateOptions {
-    /// The longest wait after one migration.
+    /// The longest each wait for the database may take: after each request of a migration, and
+    /// before the first for what an earlier run left running.
     pub settle_timeout: Duration,
     /// How often it looks.
     pub poll_every: Duration,
@@ -273,7 +279,11 @@ pub async fn migrate_with(
         applied: Vec::new(),
         after: before.unwrap_or(SchemaVersion(0)),
     };
-    for m in &migrations[recorded.len()..] {
+    let pending = &migrations[recorded.len()..];
+    if let Some(first) = pending.first() {
+        wait_for_earlier_run(conn, first.version(), options).await?;
+    }
+    for m in pending {
         apply(conn, m, options).await?;
         report.applied.push(m.version());
         report.after = m.version();
@@ -573,10 +583,7 @@ fn migration_key(entry: &Value) -> Option<(String, String)> {
 async fn definitions(conn: &Connection) -> Result<Definitions, MigrateError> {
     let mut out = BTreeMap::new();
     for (name, table) in table_definitions(conn).await? {
-        let mut res = conn
-            .run_text(&format!("INFO FOR TABLE {}", ident(&name)?))
-            .await?;
-        let info: Value = res.take(0)?;
+        let info = table_info(conn, &name).await?;
         out.insert(name, TableDefinition::new(table, &info));
     }
     Ok(Definitions(out))
@@ -683,6 +690,67 @@ async fn settle(
     }
 }
 
+/// Waits until nothing an earlier run left in the background is running: no table is rewriting
+/// rows and no index is building. What it left failed is no reason to wait or to stop: the
+/// migration about to run may be what mends it, and each request is judged after it
+/// ([`settle`]).
+async fn wait_for_earlier_run(
+    conn: &Connection,
+    version: SchemaVersion,
+    options: MigrateOptions,
+) -> Result<(), MigrateError> {
+    let deadline = tokio::time::Instant::now() + options.settle_timeout;
+    let mut said = false;
+    while let Some(table) = running_table(conn).await? {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(MigrateError::Unfinished { version, table });
+        }
+        if !said {
+            tracing::info!(table, "waiting for what an earlier run left running");
+            said = true;
+        }
+        tokio::time::sleep(options.poll_every).await;
+    }
+    Ok(())
+}
+
+/// A table with rows being rewritten or an index being built, if any.
+async fn running_table(conn: &Connection) -> Result<Option<String>, MigrateError> {
+    for (table, definition) in table_definitions(conn).await? {
+        let info = table_info(conn, &table).await?;
+        let now = TableDefinition::new(definition, &info);
+        if rewrite_state(&info, &Scope::since(Some(&now), &now)) == Progress::Running {
+            return Ok(Some(table));
+        }
+        for index in object_keys(&info, "indexes") {
+            if index_build(conn, &table, &index).await? == Build::Building {
+                return Ok(Some(table));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// `INFO FOR TABLE table`.
+async fn table_info(conn: &Connection, table: &str) -> Result<Value, MigrateError> {
+    let mut res = conn
+        .run_text(&format!("INFO FOR TABLE {}", ident(table)?))
+        .await?;
+    Ok(res.take(0)?)
+}
+
+/// Where the build of `index` on `table` stands.
+async fn index_build(conn: &Connection, table: &str, index: &str) -> Result<Build, MigrateError> {
+    let mut res = conn
+        .run_text(&format!(
+            "INFO FOR INDEX {} ON {}",
+            ident(index)?,
+            ident(table)?
+        ))
+        .await?;
+    Ok(index_state(&res.take(0)?))
+}
+
 /// `name` as a SurrealQL identifier, if it is a plain one (letters, digits and `_`). `INFO
 /// FOR TABLE` and `INFO FOR INDEX` take no parameter for the name, so the runner writes the
 /// names it read from `INFO FOR DB` into the statement, and only names that need no quoting.
@@ -706,10 +774,7 @@ async fn busy_table(
 ) -> Result<Option<String>, MigrateError> {
     let mut busy = None;
     for (table, table_definition) in table_definitions(conn).await? {
-        let mut res = conn
-            .run_text(&format!("INFO FOR TABLE {}", ident(&table)?))
-            .await?;
-        let info: Value = res.take(0)?;
+        let info = table_info(conn, &table).await?;
         let now = TableDefinition::new(table_definition, &info);
         let scope = Scope::since(before.0.get(&table), &now);
         match rewrite_state(&info, &scope) {
@@ -767,15 +832,7 @@ async fn busy_table(
             }
         }
         for index in object_keys(&info, "indexes") {
-            let mut res = conn
-                .run_text(&format!(
-                    "INFO FOR INDEX {} ON {}",
-                    ident(&index)?,
-                    ident(&table)?
-                ))
-                .await?;
-            let info: Value = res.take(0)?;
-            match index_state(&info) {
+            match index_build(conn, &table, &index).await? {
                 Build::Ready => {}
                 Build::Building => {
                     busy.get_or_insert_with(|| table.clone());
@@ -1183,7 +1240,8 @@ enum Build {
     Ready,
     /// Any other status: still building.
     Building,
-    /// `error`, with the database's message if it gave one.
+    /// `error`, with the database's message if it gave one, or `aborted`: 4.0.1 withdraws that
+    /// generation of the build and nothing resumes it.
     Failed(Option<String>),
 }
 
@@ -1200,6 +1258,9 @@ fn index_state(info: &Value) -> Build {
             Some(Value::String(e)) => Some(e.clone()),
             _ => None,
         }),
+        Some(Value::String(s)) if s == "aborted" => {
+            Build::Failed(Some("the build was aborted".to_owned()))
+        }
         _ => Build::Building,
     }
 }
@@ -2158,6 +2219,146 @@ mod tests {
                 2,
                 "0003 isn't recorded"
             );
+        });
+    }
+
+    /// A run killed part way leaves its index build running in the server. The next run waits
+    /// for it before its first request (GitHub #749): on a starved machine the build's commits
+    /// can beat a `REMOVE INDEX` of the same index at every one of 4.0.1's ten tries. With no
+    /// time to wait, it stops before it changes anything.
+    #[test]
+    fn a_build_an_earlier_run_left_running_is_waited_for_before_anything_runs() {
+        const REBUILD: Migration = Migration::new(
+            SchemaVersion(3),
+            "0003_rebuild",
+            "DEFINE TABLE IF NOT EXISTS rebuilt SCHEMAFULL;\n\
+             REMOVE INDEX IF EXISTS extra_n ON extra;\n\
+             DEFINE INDEX OVERWRITE extra_n ON extra FIELDS n CONCURRENTLY;\n",
+        );
+        run(|| async {
+            let conn = conn().await;
+            let _ = migrate_with(&conn, &[INIT, EXTRA], quick()).await.unwrap();
+            let _ = conn
+                .run_text(
+                    "INSERT INTO extra array::map(array::range(100, 9100), |$n| { n: $n }) RETURN NONE",
+                )
+                .await
+                .unwrap();
+            // The first run, killed once its request had applied.
+            let _ = conn.run_text(REBUILD.requests()[0]).await.unwrap();
+            let _ = conn.run_text("REMOVE TABLE rebuilt").await.unwrap();
+            let no_wait = MigrateOptions {
+                settle_timeout: Duration::ZERO,
+                ..quick()
+            };
+            let e = migrate_with(&conn, &[INIT, EXTRA, REBUILD], no_wait)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &e,
+                    MigrateError::Unfinished { version: SchemaVersion(3), table } if table == "extra"
+                ),
+                "{e:?}"
+            );
+            assert!(
+                !table_definitions(&conn)
+                    .await
+                    .unwrap()
+                    .contains_key("rebuilt"),
+                "nothing of the migration ran"
+            );
+            let report = migrate_with(&conn, &[INIT, EXTRA, REBUILD], quick())
+                .await
+                .unwrap();
+            assert_eq!(report.applied, [SchemaVersion(3)]);
+        });
+    }
+
+    /// The same for the rows a named `ALTER FIELD ... MIGRATE` is still rewriting.
+    #[test]
+    fn a_row_rewrite_an_earlier_run_left_running_is_waited_for_before_anything_runs() {
+        const NEXT: Migration = Migration::new(
+            SchemaVersion(3),
+            "0003_next",
+            "DEFINE TABLE IF NOT EXISTS next SCHEMAFULL;\n",
+        );
+        run(|| async {
+            let conn = conn().await;
+            let _ = migrate_with(&conn, &[INIT, EXTRA], quick()).await.unwrap();
+            let _ = conn
+                .run_text(
+                    "INSERT INTO extra array::map(array::range(100, 9100), |$n| { n: $n }) RETURN NONE",
+                )
+                .await
+                .unwrap();
+            // The first run, killed once the request that starts the rewrite had applied.
+            for request in &TO_TEXT.requests()[..2] {
+                let _ = conn.run_text(request).await.unwrap();
+            }
+            let no_wait = MigrateOptions {
+                settle_timeout: Duration::ZERO,
+                ..quick()
+            };
+            let e = migrate_with(&conn, &[INIT, EXTRA, NEXT], no_wait)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &e,
+                    MigrateError::Unfinished { version: SchemaVersion(3), table } if table == "extra"
+                ),
+                "{e:?}"
+            );
+            assert!(
+                !table_definitions(&conn).await.unwrap().contains_key("next"),
+                "nothing of the migration ran"
+            );
+            let report = migrate_with(&conn, &[INIT, EXTRA, NEXT], quick())
+                .await
+                .unwrap();
+            assert_eq!(report.applied, [SchemaVersion(3)]);
+        });
+    }
+
+    #[test]
+    fn an_index_build_is_waited_for_until_it_is_over() {
+        let state = |status: &str| {
+            index_state(&Value::from_t(
+                serde_json::json!({ "building": { "status": status } }),
+            ))
+        };
+        for status in ["started", "cleaning", "indexing"] {
+            assert_eq!(state(status), Build::Building, "{status}");
+        }
+        assert_eq!(state("ready"), Build::Ready);
+        assert_eq!(state("error"), Build::Failed(None));
+        assert!(matches!(state("aborted"), Build::Failed(Some(_))));
+    }
+
+    /// A build an earlier run left failed isn't waited for, and doesn't stop the next run, whose
+    /// request may be what builds it again.
+    #[test]
+    fn a_build_an_earlier_run_left_failed_does_not_stop_the_next() {
+        const UNIQUE: Migration = Migration::new(
+            SchemaVersion(3),
+            "0003_unique",
+            "REMOVE INDEX IF EXISTS extra_n_unique ON extra;\n\
+             DEFINE INDEX OVERWRITE extra_n_unique ON extra FIELDS n UNIQUE CONCURRENTLY;\n",
+        );
+        run(|| async {
+            let conn = conn().await;
+            let _ = migrate_with(&conn, &[INIT, EXTRA], quick()).await.unwrap();
+            let _ = conn.run_text("UPSERT extra:c SET n = 22").await.unwrap();
+            let e = migrate_with(&conn, &[INIT, EXTRA, UNIQUE], quick())
+                .await
+                .unwrap_err();
+            assert!(matches!(e, MigrateError::IndexBuildFailed { .. }), "{e:?}");
+            let _ = conn.run_text("DELETE extra:c").await.unwrap();
+            let report = migrate_with(&conn, &[INIT, EXTRA, UNIQUE], quick())
+                .await
+                .unwrap();
+            assert_eq!(report.applied, [SchemaVersion(3)]);
         });
     }
 

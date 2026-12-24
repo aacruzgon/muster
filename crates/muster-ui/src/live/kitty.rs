@@ -15,7 +15,8 @@ use std::hash::BuildHasher as _;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -46,6 +47,25 @@ const CHUNK: usize = 4096;
 /// from another program's in the same pane.
 pub(crate) const FIRST_ID: u32 = 0x4d55_0001;
 
+/// An image's bytes as they go to the terminal.
+#[derive(Debug)]
+pub(crate) enum Packed {
+    /// In the temporary file at this path.
+    File(PathBuf),
+    /// Compressed and base64-encoded.
+    Inline(String),
+}
+
+impl Packed {
+    /// The medium it was packed for.
+    pub(crate) const fn medium(&self) -> Medium {
+        match self {
+            Self::File(_) => Medium::TempFile,
+            Self::Inline(_) => Medium::Inline,
+        }
+    }
+}
+
 /// Where a mark sits, in cells: its slot.
 pub(crate) type Slot = (u16, u16, u16, u16);
 
@@ -54,6 +74,13 @@ pub(crate) type Slot = (u16, u16, u16, u16);
 /// bytes each, in buffers of some 64 KiB) with a whole frame's images besides, so one
 /// still to be read is kept.
 const MOST_FILES: usize = 1024;
+
+/// What makes a temporary file's name one no other user can guess, so none can take it
+/// first in a shared /tmp: std's hasher keys are random per process.
+static SALT: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(std::process::id()));
+
+/// The next temporary file's number.
+static SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The temporary files handed to the terminal and perhaps not yet taken by it. Shared
 /// with the forced exit, which runs no destructor.
@@ -88,11 +115,49 @@ impl Files {
         Ok(())
     }
 
-    /// Removes the files the terminal didn't take.
-    fn tidy(&self) {
-        if let Some(files) = self.lock().as_mut() {
-            remove(files.drain(..));
+    /// Packs `rgba` for `medium`: compressed, or written to a new temporary file.
+    ///
+    /// # Errors
+    /// When the file can't be written.
+    pub(crate) fn pack(&self, medium: Medium, rgba: &[u8]) -> std::io::Result<Packed> {
+        match medium {
+            Medium::TempFile => {
+                let path = std::env::temp_dir().join(format!(
+                    "tty-graphics-protocol-muster-ui-{}-{:016x}-{}.rgba",
+                    std::process::id(),
+                    *SALT,
+                    SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                self.create(path.clone(), rgba)?;
+                Ok(Packed::File(path))
+            }
+            Medium::Inline => {
+                let packed = miniz_oxide::deflate::compress_to_vec_zlib(rgba, 1);
+                Ok(Packed::Inline(B64.encode(packed)))
+            }
         }
+    }
+
+    /// Removes the file of an image the terminal was never told of.
+    pub(crate) fn discard(&self, packed: Packed) {
+        if let Packed::File(path) = packed {
+            if let Some(files) = self.lock().as_mut() {
+                files.retain(|kept| *kept != path);
+            }
+            remove([path]);
+        }
+    }
+
+    /// Holds up every file, as a busy disk does, until it is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.lock()
+    }
+
+    /// The files remembered.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Vec<PathBuf> {
+        self.lock().clone().unwrap_or_default()
     }
 
     /// Removes them for the last time: none is made after this.
@@ -120,8 +185,6 @@ pub(crate) struct Images {
     next_id: u32,
     shown: BTreeMap<Slot, (u32, u64)>,
     files: Files,
-    seq: u64,
-    salt: u64,
 }
 
 impl Images {
@@ -133,8 +196,6 @@ impl Images {
             next_id: FIRST_ID,
             shown: BTreeMap::new(),
             files,
-            seq: 0,
-            salt: 0,
         }
     }
 
@@ -160,20 +221,16 @@ impl Images {
         self.shown.get(&slot).is_some_and(|(_, h)| *h == hash)
     }
 
-    /// Writes the escapes that show `rgba` (`w` × `h` px) at `slot`, replacing what was
+    /// Writes the escapes that show `image` (`w` × `h` px) at `slot`, replacing what was
     /// there.
-    ///
-    /// # Errors
-    /// When the temporary file can't be written.
     pub(crate) fn show(
         &mut self,
         out: &mut String,
         slot: Slot,
         hash: u64,
-        rgba: &[u8],
-        w: u16,
-        h: u16,
-    ) -> std::io::Result<()> {
+        image: &Packed,
+        (w, h): (u16, u16),
+    ) {
         let id = if let Some((id, _)) = self.shown.get(&slot) {
             *id
         } else {
@@ -184,27 +241,12 @@ impl Images {
         // The cursor to the slot's cell, 1-based.
         let _ = write!(out, "\x1b[{};{}H", slot.1 + 1, slot.0 + 1);
         let keys = format!("a=T,f=32,s={w},v={h},i={id},p=1,C=1,q=1");
-        match self.medium {
-            Medium::TempFile => {
-                self.seq += 1;
-                if self.salt == 0 {
-                    // std's hasher keys are random per process: a name no other user
-                    // can guess, so none can take it first in a shared /tmp.
-                    self.salt = RandomState::new().hash_one(std::process::id()) | 1;
-                }
-                let path = std::env::temp_dir().join(format!(
-                    "tty-graphics-protocol-muster-ui-{}-{:016x}-{}.rgba",
-                    std::process::id(),
-                    self.salt,
-                    self.seq
-                ));
+        match image {
+            Packed::File(path) => {
                 let name = B64.encode(path.to_string_lossy().as_bytes());
-                self.files.create(path, rgba)?;
                 let _ = write!(out, "\x1b_G{keys},t=t;{name}\x1b\\");
             }
-            Medium::Inline => {
-                let packed = miniz_oxide::deflate::compress_to_vec_zlib(rgba, 1);
-                let text = B64.encode(packed);
+            Packed::Inline(text) => {
                 let chunks: Vec<&str> = text
                     .as_bytes()
                     .chunks(CHUNK)
@@ -222,7 +264,6 @@ impl Images {
             }
         }
         self.shown.insert(slot, (id, hash));
-        Ok(())
     }
 
     /// Writes the escapes that delete every image not in `keep`.
@@ -247,9 +288,10 @@ impl Images {
 }
 
 impl Drop for Images {
-    /// The files go on every way out, a panic or an error included, not only a quit.
+    /// The files go on every way out, a panic or an error included, not only a quit; and
+    /// none is made after, by a painter still at work.
     fn drop(&mut self) {
-        self.files.tidy();
+        self.files.remove_all();
     }
 }
 
@@ -275,6 +317,12 @@ mod tests {
 
     use super::{Files, Images, Medium, write_new};
 
+    /// Shows a small image, by the medium in use.
+    fn show(images: &mut Images, out: &mut String) {
+        let packed = images.files.pack(images.medium, &[0; 16]).unwrap();
+        images.show(out, (0, 0, 1, 1), 1, &packed, (2, 2));
+    }
+
     #[test]
     fn a_temporary_image_is_private_and_never_follows_a_link() {
         let dir = std::env::temp_dir().join(format!("muster-ui-kitty-{}", std::process::id()));
@@ -298,9 +346,7 @@ mod tests {
     fn dropping_the_images_removes_the_files_the_terminal_left() {
         let mut images = Images::new(Medium::TempFile, Files::default());
         let mut out = String::new();
-        images
-            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
-            .unwrap();
+        show(&mut images, &mut out);
         let path = images.files.lock().as_ref().unwrap()[0].clone();
         assert!(path.exists());
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -347,18 +393,14 @@ mod tests {
     fn after_a_switch_new_ids_are_told_from_the_old_mediums() {
         let mut images = Images::new(Medium::TempFile, Files::default());
         let mut out = String::new();
-        images
-            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
-            .unwrap();
+        show(&mut images, &mut out);
         let old = super::FIRST_ID;
         assert!(images.sent_now(old));
         images.switch(Medium::Inline);
         images.clear(&mut out);
         assert!(!images.sent_now(old));
         let mut out = String::new();
-        images
-            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
-            .unwrap();
+        show(&mut images, &mut out);
         assert!(out.contains(&format!("i={}", old + 1)), "{out}");
         assert!(out.contains(",t=d,o=z,"), "{out}");
         assert!(images.sent_now(old + 1));
@@ -372,9 +414,8 @@ mod tests {
         let rgba: Vec<u8> = (0..40_000_u32)
             .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0))
             .collect();
-        images
-            .show(&mut out, (3, 4, 10, 1), 7, &rgba, 100, 100)
-            .unwrap();
+        let packed = images.files.pack(Medium::Inline, &rgba).unwrap();
+        images.show(&mut out, (3, 4, 10, 1), 7, &packed, (100, 100));
         assert!(out.starts_with("\x1b[5;4H\x1b_Ga=T,f=32,s=100,v=100,i="));
         assert!(out.contains(",t=d,o=z,m=1;"));
         assert!(out.ends_with("\x1b_Gm=0;") || out.contains("\x1b_Gm=0;"));

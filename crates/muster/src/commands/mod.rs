@@ -11,7 +11,7 @@ use muster_core::{AgentId, ProjectKey};
 
 use crate::cli::{Cli, Command, Globals};
 use crate::client::Client;
-use crate::config::{Environment, ServerUrl, Settings, agent_id, resolve_project};
+use crate::config::{EnvClaim, Environment, ServerUrl, Settings, agent_id, resolve_project};
 use crate::error::CliError;
 
 pub mod agents;
@@ -19,6 +19,7 @@ pub mod block;
 pub mod claim;
 pub mod close;
 pub mod create;
+pub mod decision;
 pub mod defer;
 pub mod doctor;
 pub mod edit;
@@ -30,6 +31,7 @@ pub mod inbox;
 pub mod link;
 pub mod list;
 pub mod note;
+pub mod procedure;
 pub mod project;
 pub mod push;
 pub mod ready;
@@ -42,6 +44,7 @@ pub mod search;
 pub mod shared;
 pub mod show;
 pub mod status;
+pub mod step;
 pub mod unblock;
 pub mod unlink;
 pub mod watch;
@@ -103,6 +106,11 @@ impl Context {
     /// invocation was given; none, and nothing is cached.
     pub fn cache_dir(&self) -> Option<std::path::PathBuf> {
         self.environment.cache_dir()
+    }
+
+    /// `MUSTER_TASK` and `MUSTER_TOKEN`, as this invocation was given them.
+    pub const fn env_claim(&self) -> &EnvClaim {
+        &self.environment.claim
     }
 
     /// The agent this invocation acts as: `<machine>:<name>`.
@@ -176,6 +184,9 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
             &Context::load(&cli.globals, &host::environment(&cli.command, environment))?,
             a,
         ),
+        Command::Procedure(a) => procedure::run(&ctx()?, a),
+        Command::Step(a) => step::run(&ctx()?, a),
+        Command::Decision(a) => decision::run(&ctx()?, a),
         Command::Project(a) => project::run(&ctx()?, a),
         Command::Import(a) => import::run(&ctx()?, a),
         Command::Export => export::run(&ctx()?),

@@ -1,0 +1,33 @@
+{
+  "acceptance": [],
+  "body": "",
+  "claim_epoch": 0,
+  "created_at": "1970-01-01T00:00:00Z",
+  "files": [],
+  "id": "uwb-1",
+  "kind": "task",
+  "labels": [],
+  "priority": 2,
+  "procedure": {
+    "authors": [],
+    "breaches": 0,
+    "evidence": {},
+    "heads": [],
+    "name": "pr",
+    "round": 1,
+    "rounds": {
+      "build": 1
+    },
+    "since": "2026-11-24T00:00:00.03Z",
+    "start": {
+      "issue": 303
+    },
+    "step": "build",
+    "version": 1
+  },
+  "rev": 1,
+  "schema": "muster.task/1",
+  "status": "open",
+  "title": "Fix the relay",
+  "updated_at": "1970-01-01T00:00:00Z"
+}

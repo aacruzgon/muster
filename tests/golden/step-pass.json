@@ -1,0 +1,57 @@
+{
+  "acceptance": [],
+  "body": "",
+  "claim": {
+    "agent": "mac:w-1",
+    "claimed_at": "2026-11-24T00:00:00.04Z",
+    "epoch": 1,
+    "lease_until": "2026-11-24T00:15:00.04Z"
+  },
+  "claim_epoch": 1,
+  "created_at": "1970-01-01T00:00:00Z",
+  "files": [],
+  "id": "uwb-1",
+  "kind": "task",
+  "labels": [],
+  "priority": 2,
+  "procedure": {
+    "authors": [
+      "mac:w-1"
+    ],
+    "breaches": 0,
+    "evidence": {
+      "build": {
+        "at": "2026-11-24T00:00:00.05Z",
+        "by": "mac:w-1",
+        "fields": {
+          "branch": "fix-relay",
+          "head": "1111111111111111111111111111111111111111",
+          "pr": 17
+        },
+        "round": 1
+      }
+    },
+    "head": "1111111111111111111111111111111111111111",
+    "heads": [
+      "1111111111111111111111111111111111111111"
+    ],
+    "name": "pr",
+    "report": "Fixed, with tests.",
+    "round": 1,
+    "rounds": {
+      "build": 1,
+      "ci": 1
+    },
+    "since": "2026-11-24T00:00:00.05Z",
+    "start": {
+      "issue": 303
+    },
+    "step": "ci",
+    "version": 1
+  },
+  "rev": 3,
+  "schema": "muster.task/1",
+  "status": "in_progress",
+  "title": "Fix the relay",
+  "updated_at": "1970-01-01T00:00:00Z"
+}
