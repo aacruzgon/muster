@@ -520,6 +520,26 @@ mod tests {
         )
     }
 
+    /// A server from before the count of definitions committed the import all the same: its
+    /// report is read and printed, and isn't taken for an answer the CLI can't use.
+    #[test]
+    fn an_older_servers_report_without_the_count_of_definitions_is_read() {
+        let cli = env!("CARGO_PKG_VERSION");
+        let headers = format!("Muster-API-Version: 1\r\nMuster-Min-CLI-Version: {cli}\r\n");
+        let report = r#"{"tasks":2,"links":1,"notes":1,"skipped_links":[]}"#;
+        let rig = Rig::new();
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        rig.point_at(stand_in(answer(200, &headers, report)));
+        assert_eq!(
+            rig.run(&["import", "tasks.jsonl"]).out(),
+            "Imported 2 tasks, 1 links, 1 notes and 0 procedure definitions.\n"
+        );
+    }
+
     #[test]
     fn a_5xx_that_isnt_musterds_own_says_the_import_may_have_committed() {
         let cli = env!("CARGO_PKG_VERSION");
