@@ -287,6 +287,7 @@ async fn a_body_that_is_not_json_and_a_path_that_is_not_an_id_are_bad_input() {
         (app.clock.now() + jiff::SignedDuration::from_mins(15)).to_string(),
         "the configured default"
     );
+    assert_eq!(claim.json()["lease"], "15m", "the configured default, said");
     bad(&app
         .send(Req::new(Method::Post, "/tasks").key(&app.fresh_key()))
         .await);

@@ -717,6 +717,7 @@ fn revived_claim(task: &Task, now: Timestamp, lease: Lease) -> Result<Claim, Fai
         lease_until: now
             .checked_add(lease.get())
             .map_err(|_| StoreError::Unavailable(Box::new(RunFailure::Time)))?,
+        lease: Some(lease),
     })
 }
 

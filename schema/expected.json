@@ -320,6 +320,7 @@
         "claim.agent": "DEFINE FIELD claim.agent ON task TYPE string PERMISSIONS FULL",
         "claim.claimed_at": "DEFINE FIELD claim.claimed_at ON task TYPE datetime PERMISSIONS FULL",
         "claim.epoch": "DEFINE FIELD claim.epoch ON task TYPE u32 PERMISSIONS FULL",
+        "claim.lease": "DEFINE FIELD claim.lease ON task TYPE none | string PERMISSIONS FULL",
         "claim.lease_until": "DEFINE FIELD claim.lease_until ON task TYPE datetime PERMISSIONS FULL",
         "claim.token": "DEFINE FIELD claim.token ON task TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
         "claim_epoch": "DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0 PERMISSIONS FULL",

@@ -218,6 +218,8 @@ pub struct ClaimGranted {
     pub epoch: ClaimEpoch,
     /// When the lease runs out unless renewed.
     pub lease_until: Timestamp,
+    /// How long the lease granted is.
+    pub lease: Lease,
     /// Whether the claim took over an expired lease. A repeat claim by the holder is
     /// [`ClaimMode::Fresh`], since it takes nothing over; [`ClaimGranted::repeat`]
     /// marks it.
@@ -232,6 +234,8 @@ pub struct ClaimGranted {
 pub struct Renewed {
     /// The new end of the lease.
     pub lease_until: Timestamp,
+    /// How long the lease granted is.
+    pub lease: Lease,
     /// Whether the lease was extended or an expired claim revived.
     pub mode: RenewMode,
 }

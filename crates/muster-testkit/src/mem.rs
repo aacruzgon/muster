@@ -65,7 +65,7 @@ use muster_core::{
     Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField,
     SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskRecord, TaskState,
     Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
-    decide_holder_action, decide_renewal, transition,
+    decide_holder_action, decide_renewal, granted_lease, transition,
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -1168,9 +1168,11 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
             else {
                 return Err(StoreError::NotReady(muster_core::NotReady::Inconsistent));
             };
+            let granted = granted_lease(Some(&claim), tx.now, until, lease);
             tx.modify(id, |p| {
                 p.state = TaskState::InProgress(Claim {
                     lease_until: until,
+                    lease: Some(granted),
                     ..claim.clone()
                 });
             })?;
@@ -1179,6 +1181,7 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
                 token: claim.token,
                 epoch: claim.epoch,
                 lease_until: until,
+                lease: granted,
                 mode: ClaimMode::Fresh,
                 repeat: Repeat::AlreadyYours,
             })
@@ -1196,6 +1199,7 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
                 epoch,
                 claimed_at: tx.now,
                 lease_until,
+                lease: Some(lease),
             };
             tx.modify(id, |p| {
                 p.state = TaskState::InProgress(claim);
@@ -1225,6 +1229,7 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
                 token,
                 epoch,
                 lease_until,
+                lease,
                 mode,
                 repeat: Repeat::New,
             })
@@ -1914,14 +1919,17 @@ impl Store for MemStore {
                     let Some(claim) = old.claim().cloned() else {
                         return Err(StoreError::LeaseLost(LeaseLost::UnknownToken));
                     };
+                    let granted = granted_lease(Some(&claim), tx.now, until, lease);
                     tx.modify(task, |p| {
                         p.state = TaskState::InProgress(Claim {
                             lease_until: until,
+                            lease: Some(granted),
                             ..claim
                         });
                     })?;
                     Ok(Renewed {
                         lease_until: until,
+                        lease: granted,
                         mode: RenewMode::Extended,
                     })
                 }
@@ -1935,6 +1943,7 @@ impl Store for MemStore {
                         epoch: last.epoch,
                         claimed_at: tx.now,
                         lease_until: until,
+                        lease: Some(lease),
                     };
                     tx.modify(task, |p| {
                         p.state = TaskState::InProgress(claim);
@@ -1949,6 +1958,7 @@ impl Store for MemStore {
                     )?;
                     Ok(Renewed {
                         lease_until: until,
+                        lease,
                         mode: RenewMode::Revived,
                     })
                 }

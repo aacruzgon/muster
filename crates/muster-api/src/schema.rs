@@ -284,6 +284,22 @@ pub(crate) fn token() -> Object {
 pub(crate) fn event_id() -> Object {
     text("An event's record id", Some("^[a-z0-9]{1,64}$"))
 }
+pub(crate) fn lease_warn_before() -> Object {
+    text(
+        "How much lease is left when the holder is warned, humantime text such as 5m",
+        None,
+    )
+}
+pub(crate) fn claim_lease() -> Object {
+    text(
+        "How long the lease the claim last got is, humantime text such as 15m: what the claim, \
+         or the renewal that last moved its end, asked for, or the server's default. Absent \
+         for a claim made before the server recorded it, until the holder next renews; a \
+         renewal that leaves the end where it was then records the time left, rounded up to \
+         a whole second",
+        None,
+    )
+}
 pub(crate) fn lease() -> Object {
     text("A lease, humantime text from 1s to 24h, such as 15m", None)
 }

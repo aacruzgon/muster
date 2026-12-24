@@ -617,10 +617,12 @@ mod tests {
         let revived = RenewResponse {
             lease_until: until,
             mode: RenewMode::Revived,
+            lease: "15m".parse().unwrap(),
         };
         let extended = RenewResponse {
             lease_until: until,
             mode: RenewMode::Extended,
+            lease: "15m".parse().unwrap(),
         };
         assert_eq!(
             text(|o| renewed(o, &id, &revived)),
@@ -641,6 +643,7 @@ mod tests {
             lease_until: "2026-11-24T01:00:00Z".parse().unwrap(),
             mode,
             repeat,
+            lease: "15m".parse().unwrap(),
         };
         let taken = text(|o| claimed(o, &claim(ClaimMode::TakeOverExpired, Repeat::New)));
         assert!(

@@ -247,6 +247,9 @@ pub(crate) async fn write_task(tx: &Tx, new: &Task) -> Result<(), Fail> {
             o.insert("epoch", c.epoch.get());
             o.insert("claimed_at", to_datetime(c.claimed_at)?);
             o.insert("lease_until", to_datetime(c.lease_until)?);
+            if let Some(lease) = c.lease {
+                o.insert("lease", String::from(lease));
+            }
             Value::Object(o)
         }
         None => Value::None,

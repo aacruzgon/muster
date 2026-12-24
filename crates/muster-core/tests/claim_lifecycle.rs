@@ -375,6 +375,7 @@ impl World {
                     epoch,
                     claimed_at: self.now,
                     lease_until: self.now + policy().lease,
+                    lease: None,
                 };
                 self.write(TaskState::InProgress(claim), last_claim, epoch);
                 self.tokens[slot(w)].push(token);
@@ -490,6 +491,7 @@ impl World {
                     epoch: last.epoch,
                     claimed_at: self.now,
                     lease_until: until,
+                    lease: None,
                 };
                 self.set(&token, Truth::Live);
                 let epoch = self.task.claim_epoch();

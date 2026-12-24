@@ -16,7 +16,7 @@ use std::io;
 
 use jiff::Timestamp;
 use muster_api::{ClaimBody, ClaimResponse, NextClaimBody, ReleaseBody, TaskView};
-use muster_core::{ClaimEpoch, ClaimMode, NoteKind, Repeat, TaskId};
+use muster_core::{ClaimEpoch, ClaimMode, Lease, NoteKind, Repeat, TaskId};
 use serde::Serialize;
 
 use super::Context;
@@ -89,6 +89,7 @@ struct OnSocket<'a> {
     token: &'static str,
     epoch: &'a ClaimEpoch,
     lease_until: &'a Timestamp,
+    lease: &'a Lease,
     mode: &'a ClaimMode,
     repeat: &'a Repeat,
 }
@@ -100,6 +101,7 @@ impl<'a> OnSocket<'a> {
             token: _,
             epoch,
             lease_until,
+            lease,
             mode,
             repeat,
         } = c;
@@ -108,6 +110,7 @@ impl<'a> OnSocket<'a> {
             token: ON_SOCKET,
             epoch,
             lease_until,
+            lease,
             mode,
             repeat,
         }

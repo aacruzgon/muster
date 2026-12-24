@@ -13,6 +13,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "lease": {
+            "description": "A lease, humantime text from 1s to 24h, such as 15m",
+            "type": "string"
+          },
           "lease_until": {
             "description": "An instant, RFC 3339, from musterd's clock",
             "format": "date-time",
@@ -50,6 +54,7 @@
           "token",
           "epoch",
           "lease_until",
+          "lease",
           "mode",
           "repeat"
         ],
