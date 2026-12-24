@@ -49,9 +49,10 @@ pub struct ClaimView {
     pub lease_until: Timestamp,
     /// How long the lease the claim last got is: what the claim, or the renewal that last
     /// extended it, asked for, or the server's default. Absent for a claim made before the
-    /// server recorded it, until the holder next renews.
+    /// server recorded it, until the holder next renews (the field is then left out), and for
+    /// such a claim renewed without moving its end, the time left rounded up to a whole second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = schema::lease, required = false)]
+    #[schema(schema_with = schema::claim_lease, required = false)]
     pub lease: Option<Lease>,
 }
 

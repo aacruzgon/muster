@@ -293,8 +293,10 @@ pub fn decide_renewal(
 ///
 /// A request that moves the end carries `asked`. One that leaves it where it was (a renewal
 /// never shortens a live lease, [`decide_renewal`]) keeps the length that reached that far: the
-/// claim's own, or, for a claim made before lengths were recorded, the time left, if that is
-/// more than `asked`. So the time left never exceeds the length reported.
+/// claim's own, or, for a claim made before lengths were recorded, the time left rounded up to
+/// a whole second, if that is more than `asked`. So the time left never exceeds the length
+/// reported, and the length reads in whole seconds, not as a clock's
+/// microseconds.
 pub fn granted_lease(
     claim: Option<&Claim>,
     now: Timestamp,
@@ -304,10 +306,12 @@ pub fn granted_lease(
     let Some(claim) = claim.filter(|c| c.lease_until == until) else {
         return asked;
     };
-    match claim.lease {
-        Some(kept) => kept.max(asked),
-        None => Lease::new(until.duration_since(now)).map_or(asked, |left| left.max(asked)),
+    if let Some(kept) = claim.lease {
+        return kept.max(asked);
     }
+    let left = until.duration_since(now);
+    let whole = SignedDuration::from_secs(left.as_secs() + i64::from(left.subsec_nanos() > 0));
+    Lease::new(whole).map_or(asked, |left| left.max(asked))
 }
 
 /// What a caller presents to act on a task that may be claimed.
@@ -891,7 +895,12 @@ mod tests {
         held.lease = None;
         assert_eq!(granted_lease(Some(&held), now, end, mins(15)), mins(120));
         assert_eq!(granted_lease(Some(&held), now, end, mins(121)), mins(121));
-        // Under a second left is no lease: what was asked for.
+        // The time left is rounded up to a whole second, so it never exceeds the length.
+        held.lease_until =
+            now + SignedDuration::from_secs(7_199) + SignedDuration::from_millis(652);
+        let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
+        assert_eq!(kept.get(), SignedDuration::from_secs(7_200));
+        // Under a second left is a second at least, which is less than was asked.
         held.lease_until = now + SignedDuration::from_millis(500);
         assert_eq!(
             granted_lease(Some(&held), now, held.lease_until, mins(15)),
