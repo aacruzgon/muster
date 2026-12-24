@@ -647,8 +647,28 @@ fn a_pane_slow_to_parse_isnt_sent_ever_more_frames() {
     assert!(status.success(), "{status:?}");
 }
 
+/// A style that couldn't be kept is said on screen once the save has failed: `c` doesn't wait
+/// for the disk, so the loop says it later.
+#[test]
+fn a_style_that_couldnt_be_kept_is_said_on_the_screen() {
+    let server = Server::busy();
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", Duration::from_secs(30));
+    // Where `ui.toml` goes there is a directory, which can't be read as a file or written over.
+    std::fs::create_dir(view.dir.path().join("muster").join("ui.toml")).expect("made");
+    // The Agents tab, the first agent opened, its task, and the whole of it; then `c`.
+    for key in *b"3j\rob" {
+        view.key(key);
+        thread::sleep(Duration::from_millis(300));
+    }
+    view.key(b'c');
+    view.shows("colour: quiet (not kept: ", Duration::from_secs(20));
+}
+
 /// The read positions are on the disk before the process ends, though the disk is slow: a
-/// signal that comes while they are being written lets the pane go back, and then waits.
+/// signal that comes while they are being written lets the pane go back, and then waits. The
+/// hold that makes the disk slow is in builds with debug assertions only.
+#[cfg(debug_assertions)]
 #[test]
 fn a_signal_waits_for_the_read_positions_being_written() {
     let server = Server::busy();

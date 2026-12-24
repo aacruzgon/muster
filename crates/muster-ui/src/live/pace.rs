@@ -25,6 +25,11 @@ pub(crate) const ACK_WAIT: Duration = Duration::from_secs(2);
 /// parses them.
 const OVERTAKE: Duration = Duration::from_millis(100);
 
+/// The longest the view goes without a frame while an input waits, whatever the pane has
+/// said since: a terminal whose replies keep arriving and keep naming another cell than
+/// the newest question (a row below it, on a narrow pane) holds frames back no longer.
+const MOST_SILENCE: Duration = Duration::from_secs(6);
+
 /// The most frames that wait for the pane to parse them, however many inputs come: a pane
 /// that takes 300 ms over each is then under a second behind.
 pub(crate) const MOST_UNPARSED: usize = 3;
@@ -146,7 +151,13 @@ impl Pace {
                 };
                 answered.min(self.unparsed.len()) - 1
             }
-            None => return,
+            // A cell that was asked about, answered late or twice: the terminal names them.
+            // Held keys that were read as replies may have taken the questions first, so
+            // the real replies come to nothing: they say it all the same.
+            None => {
+                self.names |= !self.foreign(cell);
+                return;
+            }
         };
         self.heard = Some(now);
         let answered = self.unparsed[at];
@@ -173,7 +184,9 @@ impl Pace {
         } else {
             (self.heard.map_or(last.at, |at| at.max(last.at)), ACK_WAIT)
         };
+        let silence = MOST_SILENCE.saturating_sub(now.saturating_duration_since(last.at));
         wait.saturating_sub(now.saturating_duration_since(since))
+            .min(silence)
     }
 
     /// How long until the cursor is to be asked for again, twice as long each time; none
@@ -212,7 +225,7 @@ impl Pace {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ACK_WAIT, CELLS, Cell, MOST_UNPARSED, Pace};
+    use super::{ACK_WAIT, CELLS, Cell, MOST_SILENCE, MOST_UNPARSED, Pace};
 
     const fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
@@ -275,16 +288,16 @@ mod tests {
     /// 0), and has an input always waiting: the frames sent, the most it was behind, and the
     /// longest the view went without sending one.
     fn minute(each: Duration, loses: usize) -> (u128, usize, Duration) {
-        minute_on(each, loses, (200, 50), false)
+        minute_on(each, loses, (200, 50), |cell| cell)
     }
 
-    /// [`minute`] on a pane of `size` cells, whose terminal reports the cursor at the wrong
-    /// cell, always the same, when `wrong`.
+    /// [`minute`] on a pane of `size` cells, whose terminal reports the cursor at the cell
+    /// `report` makes of the one it was sent to.
     fn minute_on(
         each: Duration,
         loses: usize,
         (cols, rows): (u16, u16),
-        wrong: bool,
+        report: fn(Cell) -> Cell,
     ) -> (u128, usize, Duration) {
         let mut pace = Pace::default();
         let t = Instant::now();
@@ -299,7 +312,7 @@ mod tests {
                 replies += 1;
                 // In runs of four, so that every frame unparsed can be one.
                 if loses == 0 || replies / 4 % loses != 0 {
-                    pace.parsed(if wrong { (1, 1) } else { cell }, now);
+                    pace.parsed(report(cell), now);
                 }
                 done = now + queue.front().map_or(ms(0), |next| next.1);
             }
@@ -350,7 +363,7 @@ mod tests {
     fn a_narrow_slow_pane_is_held_to_the_cap_too() {
         for size in [(12, 24), (13, 24), (14, 30), (4, 24), (16, 24)] {
             for each in [ms(1300), ms(1500), ms(1900)] {
-                let (_, most, _) = minute_on(each, 0, size, false);
+                let (_, most, _) = minute_on(each, 0, size, |cell| cell);
                 assert!(most <= MOST_UNPARSED, "{size:?}, {each:?}: {most} behind");
             }
         }
@@ -362,7 +375,7 @@ mod tests {
     #[test]
     fn a_terminal_that_names_the_wrong_cell_is_not_one_that_says_nothing() {
         for each in [ms(5), ms(150), ms(300)] {
-            let (frames, most, _) = minute_on(each, 0, (200, 50), true);
+            let (frames, most, _) = minute_on(each, 0, (200, 50), |_| (1, 1));
             let could = 60_000 / each.as_millis();
             assert!(most <= MOST_UNPARSED, "{each:?}: {most} behind");
             assert!(frames * 100 >= could * 60, "{each:?}: {frames} of {could}");
@@ -447,6 +460,34 @@ mod tests {
             pace.parsed((1, 2), t + ms(30 + n));
         }
         assert_eq!(pace.behind(), 3);
+    }
+
+    /// A terminal that names the cell below the one it was asked about keeps a narrow pane
+    /// from a frame for no more than [`MOST_SILENCE`]: late replies, each naming a cell that a
+    /// later question left the cursor at, kept restarting the wait for the pane's word.
+    #[test]
+    fn a_terminal_naming_the_row_below_doesnt_hold_frames_back_for_long() {
+        for size in [(12, 24), (4, 24), (200, 50)] {
+            for each in [ms(5), ms(300), ms(1000)] {
+                let (_, _, longest) = minute_on(each, 0, size, |(row, col)| (row + 1, col));
+                assert!(longest <= MOST_SILENCE, "{size:?}, {each:?}: {longest:?}");
+            }
+        }
+    }
+
+    /// Shift+F3 held before the pane's first matched reply takes the questions first: the real
+    /// replies then match nothing, and say that the terminal names its cells all the same.
+    #[test]
+    fn a_shift_f3_held_from_the_start_doesnt_let_a_slow_pane_fall_behind() {
+        let t = Instant::now();
+        let mut pace = Pace::default();
+        let cells: Vec<Cell> = (0..6).map(|_| send(&mut pace, t)).collect();
+        reply(&mut pace, &[(1, 2); 4], t);
+        assert_eq!(pace.behind(), 2, "the habit is taken for one's own");
+        // The real replies, to questions that were taken for answered.
+        reply(&mut pace, &cells[..2], t);
+        reply(&mut pace, &[(1, 2); 50], t);
+        assert_eq!(pace.behind(), 2, "and no more is released");
     }
 
     /// The wait to ask again is [`ACK_WAIT`] at most, however often it has been asked.
