@@ -175,7 +175,10 @@ other and the orchestrator.
   (`reply-to.json`). It follows the pane `meta.json` names, so it stays with a worker that
   `resume` or `revive` moved to a new pane. It stops when Rex says that pane is gone, or after an
   hour in which Rex answered none of its pane checks, at least five of them. The next `status`,
-  `wait` or `tell` that reaches Rex starts another for one that gave up or died. A new watcher
+  `wait` or `tell` that reaches Rex starts another for one that gave up or died. In a sandbox (a
+  Codex or Claude Code worker's on Linux has pids of its own, and the run folder may be read-only)
+  `status` and `wait` only report, for every worker: they record nothing, give back no claim and
+  start no watcher or lease keeper, and `tell` there starts no watcher. A new watcher
   first reports, oldest first, each turn that ended while none ran (it looks back over the last
   20), so a `DONE` before the turn a `tell` started still reaches you and acts on its task; only
   the latest turn marks the worker `done`. Starting and

@@ -968,7 +968,9 @@ def load_status(d):
     return read_json(os.path.join(d, "status.json"), {"state": "unknown", "turn": 0})
 
 
-def set_status(d, state, message=None, bump_turn=False):
+def set_status(d, state, message=None, bump_turn=False, record=True):
+    """Record a worker's state and return its status. Not `record`: only return what it would
+    be, for a `status` or `wait` that mustn't write the run dir (can_tend)."""
     st = load_status(d)
     prev = st.get("state")
     if prev == "closed" and state == "exited":
@@ -981,6 +983,8 @@ def set_status(d, state, message=None, bump_turn=False):
         st["message"] = message
     elif state == "working":
         st.pop("message", None)
+    if not record:
+        return st
     write_json(os.path.join(d, "status.json"), st)
     with open(os.path.join(d, "events.log"), "a") as f:
         f.write("%s %s turn=%s %s\n" % (time.strftime("%H:%M:%S"), state,
@@ -3317,6 +3321,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),
             "task": task, "agent": agent, "role": a.role, "model": model, "effort": effort,
+            "pidns": pid_namespace(),
             "muster_kind": (_IDENT.get(name) or {}).get("MUSTER_AGENT_KIND"),
             "account": label}
     if acct_env:
@@ -5224,6 +5229,29 @@ def pid_alive(pid):
     return True
 
 
+def pid_namespace():
+    """The namespace this process's pids belong to ("pid:[4026531836]"), or None where there
+    are none (macOS). A Codex or Claude Code sandbox on Linux has its own."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def can_tend(d, meta):
+    """Whether this process may look after a worker's run: record its state, give back its
+    claim, start its watcher or lease keeper. Not from a sandbox: where `pidns`, the namespace
+    those helpers run in, isn't ours, their pids can't be judged and one started here would die
+    with the sandbox; and the run dir may be read-only."""
+    if meta.get("pidns") not in (None, pid_namespace()):
+        return False
+    try:
+        with open(os.path.join(d, "events.log"), "a"):
+            return True
+    except OSError:
+        return False
+
+
 def claude_sessions():
     """Live Claude Code sessions that have an inbox, newest first."""
     out = []
@@ -6033,12 +6061,15 @@ def snapshot(name, check_pane=True):
     meta = read_json(os.path.join(d, "meta.json"), {})
     st = load_status(d)
     state = st.get("state", "unknown")
+    # A `status` or `wait` in a sandbox reports what it sees and changes nothing.
+    tend = check_pane and can_tend(d, meta)
     if check_pane and state in ACTIVE and meta.get("block"):
         gone, meta = pane_gone(d, meta)
         if gone:
-            st = set_status(d, "exited", message="the worker's pane or program is gone")
+            st = set_status(d, "exited", message="the worker's pane or program is gone",
+                            record=tend)
             state = "exited"
-    if check_pane and state != "closed" and meta.get("block") and live_claim(d):
+    if tend and state != "closed" and meta.get("block") and live_claim(d):
         if state == "exited" or pane_gone(d, meta)[0]:
             # A worker that holds a task and is gone, idle or not, gives it back.
             if muster_release_dead(name, d, "rex-agent %s" % (sys.argv[1] if len(sys.argv) > 1
@@ -6055,13 +6086,13 @@ def snapshot(name, check_pane=True):
         # until Stop; Rex's program status says when the worker is back at work.
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "working":
-            st = set_status(d, "working")
+            st = set_status(d, "working", record=tend)
             state = "working"
     if read_pane and state == "working":
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "blocked":
             why = ps.get("msg") or ps.get("kind") or "waiting on a prompt"
-            st = set_status(d, "blocked", message="%s (answer in the pane)" % why)
+            st = set_status(d, "blocked", message="%s (answer in the pane)" % why, record=tend)
             state = "blocked"
     if read_pane and meta.get("agent") == "codex":
         restart_codex_watcher(d, name, meta)
@@ -7095,9 +7126,12 @@ def watcher_running(wpid, name):
 
 def ensure_codex_watcher(d, name, meta, restart=False):
     """Start the Codex worker's watcher unless its recorded one is still running. `restart`
-    (for a `status` or `tell`) also leaves a worker that is closed or being closed alone. When
-    the lock can't be had, none is started and CODEX_GAVE_UP asks the next `status` or `tell`."""
+    (for a `status` or `tell`) also leaves a worker that is closed or being closed alone, and
+    does nothing where can_tend says no. When the lock can't be had, none is started and
+    CODEX_GAVE_UP asks the next `status` or `tell`."""
     path = os.path.join(d, "meta.json")
+    if restart and not can_tend(d, read_json(path) or meta):
+        return
     try:
         with codex_watcher_lock(d):
             # The closing marker first: `close` records "closed" before it removes the marker,
@@ -7113,6 +7147,7 @@ def ensure_codex_watcher(d, name, meta, restart=False):
                                  start_new_session=True, close_fds=True)
             fresh = read_json(path) or fresh  # `resume` may have written it without the lock
             meta["watcher_pid"] = fresh["watcher_pid"] = w.pid
+            meta["pidns"] = fresh["pidns"] = pid_namespace()
             write_json(path, fresh)
     except WatcherLockBusy as e:
         write_atomic(os.path.join(d, CODEX_GAVE_UP), "")
@@ -7134,6 +7169,7 @@ def register_codex_watcher(d, name):
                     or load_status(d).get("state") == "closed":
                 return False
             meta["watcher_pid"] = os.getpid()
+            meta["pidns"] = pid_namespace()
             write_json(path, meta)
     except WatcherLockBusy as e:  # most likely its starter, suspended: it records it later
         watcher_lock_note(d, "not recorded: %s" % e)
@@ -7229,6 +7265,7 @@ def cmd_resume(a):
     meta.pop("turn_stopped", None)  # it may run turns again
     # Its hooks' files from before don't say it is past its trust prompts this time (#242).
     meta["resumed_at"] = time.time()
+    meta["pidns"] = pid_namespace()  # where its helpers run from now on
     meta.pop("claude_pid", None)
     write_meta_keeping_watcher(d, meta)
     start_trust_watch(d, a.name, meta)

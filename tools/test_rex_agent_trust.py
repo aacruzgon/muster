@@ -1692,6 +1692,73 @@ class CodexWatcherRestartTest(DeliverBase):
         self.ra.snapshot("t12")
         self.assertEqual((self.started, self.recorded(d)), (["t12"], 900000))
 
+    # ---- `status` and `wait` in a sandbox
+
+    def sandboxed(self, name, **meta):
+        """A Codex worker with a claim whose watcher and lease keeper look dead from here, and
+        a pane that reports a prompt: everything `status` would act on."""
+        d = self.codex(name, gave_up=False, watcher_pid=4242, **meta)
+        self.ra.write_json(os.path.join(d, "muster.json"),
+                           {"task": "uwb-1", "token": "t", "agent": "codex:" + name})
+        patch = mock.patch.object(self.ra, "rex_program_status",
+                                  lambda m: {"state": "blocked", "msg": "a prompt"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return d
+
+    def files(self, d):
+        return {n: open(os.path.join(d, n)).read() for n in sorted(os.listdir(d))}
+
+    def assert_only_reports(self, d, name):
+        before = self.files(d)
+        self.assertEqual(self.ra.snapshot(name)["state"], "blocked")
+        self.pane = False  # a gone pane is reported, and left for the host to record
+        self.assertEqual(self.ra.snapshot(name)["state"], "exited")
+        self.assertEqual((self.started, self.files(d)), ([], before))
+
+    def test_a_status_that_cannot_write_the_run_dir_only_reports(self):
+        if os.geteuid() == 0:
+            self.skipTest("root writes a read-only folder")
+        d = self.sandboxed("s1", pidns=self.ra.pid_namespace())
+        paths = [os.path.join(d, n) for n in os.listdir(d)] + [d]
+        modes = [(p, os.stat(p).st_mode) for p in paths]
+        try:
+            for p, mode in modes:
+                os.chmod(p, mode & ~0o222)
+            self.assert_only_reports(d, "s1")
+        finally:  # before tearDown removes the folder
+            for p, mode in modes:
+                os.chmod(p, mode)
+
+    def test_a_status_from_another_pid_namespace_only_reports(self):
+        d = self.sandboxed("s2", pidns="pid:[1]")
+        self.assert_only_reports(d, "s2")
+
+    def test_a_tell_from_another_pid_namespace_starts_no_watcher(self):
+        self.codex("s3", gave_up=False, watcher_pid=4242, state="done", pidns="pid:[1]",
+                   codex_sock=os.path.join(self.tmp.name, "sock"))
+        with mock.patch.object(self.ra, "codex_deliver", lambda *a, **kw: "started a turn"), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None):
+            self.ra.deliver("s3", "go on", sender="orch")
+        self.assertEqual(self.started, [])
+
+    def test_the_pid_namespace_is_recorded_where_the_helpers_start(self):
+        here = self.ra.pid_namespace()
+        recorded = lambda d: self.ra.read_json(os.path.join(d, "meta.json")).get("pidns", "none")
+        # A new pane (`resume`), whose namespace replaces the one before.
+        d = self.codex("s4", pidns="pid:[1]", state="done", watcher_pid=4242)
+        self.live[4242] = "rex-agent codex-watch s4"  # kept: only `resume` itself records it
+        self.resume("s4")
+        self.assertEqual(recorded(d), here)
+        # Any start of a watcher, and a watcher recording itself.
+        d = self.codex("s5")
+        self.ra.ensure_codex_watcher(d, "s5", self.ra.read_json(os.path.join(d, "meta.json")))
+        self.assertEqual(recorded(d), here)
+        d = self.codex("s6", gave_up=False)
+        self.assertTrue(self.ra.register_codex_watcher(d, "s6"))
+        self.assertEqual(recorded(d), here)
+
     def test_a_status_asks_nothing_about_a_closed_workers_stopped_watcher(self):
         d = self.codex("t13", gave_up=False, watcher_pid=4242, state="closed")
         with mock.patch.object(self.ra, "pane_alive", lambda m: self.fail("asked")):
