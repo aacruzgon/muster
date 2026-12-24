@@ -2717,6 +2717,32 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_retry_after_a_written_attempt_keeps_the_whole_deadline() {
+        let server = TestServer::start(vec![]);
+        let policy = Policy {
+            unreachable: Duration::from_millis(200),
+            ..fast()
+        };
+        let start = Instant::now();
+        let mut attempts = 0;
+        let error = client_with(&server, policy)
+            .retrying_with(&mut false, |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    wire::record();
+                }
+                Err::<(), _>(ureq::Error::Io(ErrorKind::ConnectionRefused.into()))
+            })
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(
+            matches!(error, ClientError::Unreachable { deadline, .. } if deadline == policy.deadline),
+            "{error:?}"
+        );
+        assert!(took > Duration::from_millis(600), "{took:?}");
+    }
+
+    #[test]
     fn a_server_no_connection_is_made_to_is_sent_nothing_and_given_up_on_soon() {
         // A listener that speaks plain HTTP, for a TLS handshake to fail on.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
