@@ -12,9 +12,9 @@
 //! the cap reads at least the cap's bytes. Of a body and of each note only the first
 //! [`INDEXED_CHARS`] characters are read, which is all the index holds, and count towards the
 //! cap and a page's budget. The notes' bodies of one read are fetched in parts, each a reply
-//! under half of [`crate::ConnectOptions::max_reply`]: the cap counts characters, so the kept
-//! notes of 16 tasks can pass 64 MiB of four-byte text (GitHub #588). Each read is one
-//! snapshot.
+//! of half [`crate::ConnectOptions::max_reply`] and at most one note more: the cap counts
+//! characters, so the kept notes of 16 tasks can pass 64 MiB of four-byte text (GitHub #588).
+//! Each read is one snapshot.
 
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
