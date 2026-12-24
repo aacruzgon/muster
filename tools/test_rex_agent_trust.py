@@ -1121,6 +1121,8 @@ class CodexWatcherRestartTest(DeliverBase):
                            ("pid_alive", lambda p: int(p) in self.live or int(p) == os.getpid()),
                            ("proc_command", lambda p: self.live.get(int(p), "")),
                            ("proc_start", lambda p: "started"),
+                           # Not the host's: there the real /proc would say `pid:[1]` has ended.
+                           ("pid_namespace", lambda: "pid:[2]"),
                            ("pane_alive", lambda m: self.pane),
                            ("rex_program_status", lambda m: None),
                            ("screen_has_trust_prompt", lambda m: False)):
@@ -1858,6 +1860,8 @@ class CodexWatcherRestartTest(DeliverBase):
         for pid, ns in namespaces.items():
             os.makedirs(os.path.join(proc, str(pid), "ns"))
             os.symlink(ns, os.path.join(proc, str(pid), "ns", "pid"))
+            with open(os.path.join(proc, str(pid), "status"), "w") as f:
+                f.write("Name:\tx\nNSpid:\t%d%s\n" % (pid, "" if ns == self.INIT else "\t3"))
         patches = [mock.patch.object(self.ra, "PROC", proc),
                    mock.patch.object(self.ra, "pid_namespace", lambda: self.INIT)]
         for patch in patches:
@@ -1892,6 +1896,22 @@ class CodexWatcherRestartTest(DeliverBase):
             other = os.getuid() + 1
             with mock.patch.object(self.ra.os, "getuid", lambda: other):
                 self.assertTrue(self.ra.pidns_ended("pid:[99]"))  # another user's: not a sandbox of ours
+
+    def test_a_host_process_whose_namespace_cannot_be_read_holds_nothing(self):
+        # `systemd --user`, `(sd-pam)`, ssh-agent: ours, never readable, always there.
+        proc = self.fake_proc({1: self.INIT, 7: self.INIT})
+        real_readlink = os.readlink
+
+        def readlink(path, *a, **kw):
+            if "/7/" in path:
+                raise PermissionError(13, "denied")
+            return real_readlink(path, *a, **kw)
+
+        with mock.patch.object(self.ra.os, "readlink", readlink):
+            self.assertTrue(self.ra.pidns_ended("pid:[99]"))
+            with open(os.path.join(proc, "7", "status"), "w") as f:
+                f.write("Name:\tx\n")  # a kernel that doesn't say: it may be the sandbox
+            self.assertFalse(self.ra.pidns_ended("pid:[99]"))
 
     def test_only_the_initial_namespace_can_say_a_sandbox_has_ended(self):
         self.fake_proc({1: "pid:[5]"})
@@ -1994,6 +2014,33 @@ class CodexWatcherRestartTest(DeliverBase):
                 return self.ra.deliver(name, "go on", sender="orch", raise_on_error=True)
         except self.ra.DeliverError as e:
             return str(e)
+
+    def test_a_send_to_a_gone_pane_from_a_sandbox_records_nothing(self):
+        d = self.codex("n11", gave_up=False, watcher_pid=4242, state="working", pidns="pid:[1]")
+        self.pane = False
+        self.no_grace()
+        before = self.files(d)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.cmd_send(argparse.Namespace(name="n11", text="go on", paste=False))
+        self.assertEqual(self.files(d), before)
+
+    def test_a_tell_goes_with_no_lock_to_take_in_a_run_dir_it_cannot_write(self):
+        if os.geteuid() == 0:
+            self.skipTest("root writes a read-only folder")
+        d = self.codex("n12", gave_up=False, watcher_pid=4242, state="done")
+        self.assertFalse(os.path.exists(os.path.join(d, "watcher.lock")))  # none to open there
+        sent = []
+        modes = [(p, os.stat(p).st_mode) for p in [d] + [os.path.join(d, n) for n in os.listdir(d)]]
+        try:
+            for p, mode in modes:
+                os.chmod(p, mode & ~0o222)
+            with mock.patch.object(self.ra, "closing_in_progress", lambda dd: False):
+                note = self.tell_or_error("n12", sent)
+        finally:
+            for p, mode in modes:
+                os.chmod(p, mode)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("codex worker n12", note)
 
     def test_a_tell_to_a_closed_worker_sends_nothing(self):
         d = self.codex("n9", gave_up=False, watcher_pid=4242, state="closed")
@@ -2134,6 +2181,28 @@ class CodexWatcherRestartTest(DeliverBase):
         got = self.ra.read_json(os.path.join(d, "meta.json"))
         self.assertEqual((got["block"], got["revived"], got["watcher_pid"]),
                          ("block:new", 2, 900000))
+
+
+class RealPidNamespaceTest(Base):
+    """On the real /proc: a user's own unreadable processes (systemd --user) are always there."""
+
+    def test_a_real_sandbox_holds_while_it_lives_and_not_after(self):
+        if self.ra.pid_namespace() != self.ra.INIT_PIDNS:
+            self.skipTest("not in the initial pid namespace")
+        cmd = ["unshare", "-rpf", "--kill-child", "sh", "-c", "readlink /proc/self/ns/pid; read x"]
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            self.skipTest("no unshare")
+        with p:
+            ns = p.stdout.readline().strip()
+            if not ns:
+                self.skipTest("unprivileged user namespaces are off")
+            self.assertFalse(self.ra.pidns_ended(ns))
+            p.stdin.close()
+            p.wait(10)
+        self.assertTrue(self.ra.pidns_ended(ns))
 
 
 class StatusNoCheckTest(DeliverBase):

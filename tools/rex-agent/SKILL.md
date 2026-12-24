@@ -145,7 +145,9 @@ rex-agent config                                              # the settings in 
   while that namespace has a process, by the namespace the marker records), so it can't start
   a turn nobody watches. A `tell` checks the marker and sends under the run's `watcher.lock`,
   which `close` takes after writing it, so a message can't start a turn after `close` looked
-  for one; a second look after the stop catches a turn started in between.
+  for one (not with `close --force`, which goes on without the lock, nor a `tell` that went on
+  without it after waiting 10 s: either can still leave a turn on a closed worker, if a `tell`
+  stalls between its check and its send); a second look after the stop catches a turn started in between.
   `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
 
 Run files live in `~/.claude/rex-agent/runs/<name>/`: `task.md`, `status.json`, `result.md`

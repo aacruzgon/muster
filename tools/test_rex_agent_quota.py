@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import time
 import unittest
 from unittest import mock
@@ -56,6 +57,18 @@ class PoolExhaustionTest(Base):
         self.assertEqual(sorted(self.state()), ["agy/default#claude+gpt", "agy/default#gemini"])
         self.mark(None)
         self.assertEqual(len(self.state()), 3)
+
+    def test_an_older_rex_agents_entry_is_replaced_and_who_waits_for_it_is_kept(self):
+        old = {"provider": "agy", "account": "default", "scope": CLAUDE_GPT, "since": self.now,
+               "exhausted_until": self.now + 60, "notify": [{"name": "first"}]}
+        os.makedirs(os.path.dirname(self.ra.QUOTA_STATE), exist_ok=True)
+        self.ra.write_json(self.ra.QUOTA_STATE, {"agy/default": old})
+        self.mark(GEMINI)  # the other pool's: the old entry stays
+        self.assertEqual(sorted(self.state()), ["agy/default", "agy/default#gemini"])
+        self.mark(CLAUDE_GPT, orchestrator={"name": "second"})
+        self.assertEqual(sorted(self.state()), ["agy/default#claude+gpt", "agy/default#gemini"])
+        self.assertEqual([o["name"] for o in self.state()["agy/default#claude+gpt"]["notify"]],
+                         ["first", "second"])
 
     def test_quota_says_which_pool_is_exhausted_and_not_the_account(self):
         self.mark(CLAUDE_GPT)
@@ -105,6 +118,44 @@ class PoolExhaustionTest(Base):
             scope=self.ra.agy_scope(meta["model"]))
         self.assertEqual(list(self.state()), ["agy/default#claude+gpt"])
         self.assertIn("(claude+gpt pool)", note)
+
+    def test_a_pool_whose_reset_has_passed_warns_no_spawn(self):
+        self.windows[1]["used"] = 10
+        entry = self.mark(CLAUDE_GPT)
+        entry["exhausted_until"] = self.now - 60  # its reset passed, the recheck is pending
+        self.ra.write_json(self.ra.QUOTA_STATE, {"agy/default#claude+gpt": entry})
+        self.assertEqual(self.guard("claude-sonnet-4-6"), "")
+
+    def mark_by_hand(self, mark, pool):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(self.ra, "own_claude_session",
+                                                                lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None):
+            self.ra.cmd_quota(argparse.Namespace(clear=None, pool=pool, mark=mark, until="2h",
+                                                 json=False, provider=None, account=None,
+                                                 refresh=False, no_watch=True))
+        return out.getvalue()
+
+    def test_marking_by_hand_takes_a_pool_and_only_agys_two(self):
+        self.assertIn("(gemini pool)", self.mark_by_hand("agy/default", GEMINI))
+        self.assertEqual(list(self.state()), ["agy/default#gemini"])
+        for mark, pool in (("agy/default", "Gemini"), ("codex/default", GEMINI),
+                           ("agy/default", "other")):
+            with self.subTest(mark=mark, pool=pool), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.mark_by_hand(mark, pool)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.cmd_quota(argparse.Namespace(clear="agy/default", pool="Gemini", mark=None))
+        self.assertEqual(list(self.state()), ["agy/default#gemini"])
+
+    def test_the_text_listing_shows_each_pool(self):
+        self.mark(CLAUDE_GPT)
+        out = io.StringIO()
+        with mock.patch.object(self.ra, "load_accounts", lambda **kw: [self.acct]), \
+                contextlib.redirect_stdout(out):
+            self.ra.cmd_quota(argparse.Namespace(clear=None, mark=None, pool=None, json=False,
+                                                 provider=None, account=None, refresh=False))
+        self.assertIn("claude+gpt pool exhausted until", out.getvalue())
 
     def clear(self, pool=None):
         with contextlib.redirect_stdout(io.StringIO()):

@@ -1681,7 +1681,7 @@ class ClosingMarkerStartTest(CloseBase):
 
         def stop(meta, d_):
             with open(os.path.join(d_, self.ra.CLOSING_MARK)) as f:
-                seen["pid"], _, seen["start"] = f.read().strip().partition("\n")
+                seen["pid"], seen["start"] = f.read().split("\n")[:2]  # then its pid namespace
             return " (stand-in)", True
 
         with mock.patch.object(self.ra, "codex_stop_turn", stop):
@@ -1729,6 +1729,9 @@ class ClosingMarkerStartTest(CloseBase):
             self.assertEqual(self.ra.proc_start(123), "987654")
             with open(os.path.join(proc, "123", "stat"), "wb") as f:
                 f.write(b"123 (x) S 1 2 3 \xff\xfe\n")  # too short, and not text: no start time
+            self.assertEqual(self.ra.proc_start(123), "")
+            with open(os.path.join(proc, "123", "stat"), "wb") as f:  # a field that isn't ASCII
+                f.write(b"123 (x) " + b" ".join([b"S"] + [b"1"] * 18 + [b"\xff"]) + b"\n")
             self.assertEqual(self.ra.proc_start(123), "")
 
     def test_proc_start_reads_the_ticks_from_proc_on_linux(self):

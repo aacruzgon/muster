@@ -5244,6 +5244,16 @@ def pid_namespace():
 INIT_PIDNS = "pid:[4026531836]"  # the initial pid namespace's inode: the same on every Linux
 
 
+def pid_is_nested(pid):
+    """Whether PID, seen from the initial pid namespace, is in one inside it: `NSpid` in its
+    status (which any process may read) has a pid for each. True when that can't be told."""
+    with open(os.path.join(PROC, str(pid), "status"), "rb") as f:
+        for line in f:
+            if line.startswith(b"NSpid:"):
+                return len(line.split()) != 2
+    return True
+
+
 def pidns_ended(ns):
     """Whether pid namespace NS, a sandbox's, has no process left. Only the initial namespace
     can tell: it sees every process of the ones inside it, as a sandbox never sees its parent's.
@@ -5260,8 +5270,10 @@ def pidns_ended(ns):
             if os.readlink(os.path.join(PROC, n, "ns", "pid")) == ns:
                 return False
         except PermissionError:
+            # `systemd --user`, `(sd-pam)` and ssh-agent never let their link be read, on any
+            # Linux desktop: the pid's own namespaces, in `status`, say they are the host's.
             with contextlib.suppress(OSError):
-                if os.stat(os.path.join(PROC, n)).st_uid == os.getuid():
+                if os.stat(os.path.join(PROC, n)).st_uid == os.getuid() and pid_is_nested(n):
                     return False
         except OSError:
             continue  # it exited meanwhile
@@ -7136,8 +7148,11 @@ def cmd_revive(a):
         print("nothing to revive" if not a.names else "", end="\n" if not a.names else "")
 
 
-# Seconds to wait for a worker's watcher lock. It is held only for small file reads and writes,
-# one `ps` and one process start, so a longer wait means its holder is suspended or hung.
+# Seconds to wait for a worker's watcher lock. It is held for small file reads and writes, one
+# `ps` and one process start, and by a `tell` across its few calls to the Codex daemon (each
+# may take 20 s when the daemon hangs), so a longer wait means its holder is suspended or hung.
+# A `tell` that waits the 10 s goes on without the lock, and the watcher
+# restart after it waits for the lock again: a stuck lock costs a `tell` up to twice the wait.
 CODEX_LOCK_WAIT = 10
 
 
@@ -8159,7 +8174,10 @@ def mark_exhausted(provider, label, reason, reset_at=None, worker=None, orchestr
         entry["worker"] = worker
 
     def upd(st):
-        old = st.get(quota_key(provider, label, scope)) or {}
+        legacy = st.get(acct_key(provider, label)) or {}
+        if not scope or legacy.get("scope") != scope:
+            legacy = {}  # not an older rex-agent's entry for this pool
+        old = st.get(quota_key(provider, label, scope)) or legacy
         notify = list(old.get("notify") or [])
         if orchestrator and orchestrator.get("name"):
             o = _orch_entry(orchestrator)
@@ -8167,8 +8185,7 @@ def mark_exhausted(provider, label, reason, reset_at=None, worker=None, orchestr
                 notify.append(o)
         if notify:
             entry["notify"] = notify
-        legacy = st.get(acct_key(provider, label)) or {}
-        if scope and legacy.get("scope") == scope:  # an older rex-agent's, for this pool: replaced
+        if legacy:  # replaced
             del st[acct_key(provider, label)]
         st[quota_key(provider, label, scope)] = entry
     update_quota_state(upd)
@@ -8357,10 +8374,20 @@ def _split_acct(s):
     return p, label
 
 
+AGY_POOLS = ("gemini", "claude+gpt")  # the quota groups agy_scope tells apart
+
+
+def check_pool(a, provider):
+    """`--pool` names one of agy's quota groups, and only agy has any."""
+    if a.pool and (provider != "agy" or a.pool not in AGY_POOLS):
+        die("--pool is one of %s, of an agy account" % ", ".join(AGY_POOLS))
+
+
 def cmd_quota(a):
     now = time.time()
     if a.clear:
         p, label = _split_acct(a.clear)
+        check_pool(a, p)
 
         def clear(st):  # the account's, and each of its pools' unless one is named
             for k, e in list(st.items()):
@@ -8372,6 +8399,7 @@ def cmd_quota(a):
         return
     if a.mark:
         p, label = _split_acct(a.mark)
+        check_pool(a, p)
         until = _parse_until(a.until, now) if a.until else None
         if a.until and not until:
             die("--until takes seconds, a duration like 2h30m, or an ISO time")
