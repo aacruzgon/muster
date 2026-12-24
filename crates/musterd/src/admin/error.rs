@@ -54,6 +54,15 @@ pub(crate) enum AdminError {
     /// There is no `$HOME` to put the pre-migration export under.
     #[error("HOME isn't set, so there is nowhere to write the export")]
     NoHome,
+    /// The handlers of the signals that stop `restore-test` can't be set up.
+    #[error("can't listen for stop signals")]
+    Signals(#[source] io::Error),
+    /// `restore-test` was stopped, and has stopped its throwaway server.
+    #[error("stopped by {signal}")]
+    Stopped {
+        /// The signal, such as `SIGTERM`.
+        signal: &'static str,
+    },
     /// The export `restore-test` was given can't be read.
     #[error("can't read the export {}", .path.display())]
     Export {
@@ -126,6 +135,8 @@ impl AdminError {
             Self::Config(_)
             | Self::Password(_)
             | Self::Surreal(_)
+            | Self::Signals(_)
+            | Self::Stopped { .. }
             | Self::NoHome
             | Self::Export { .. }
             | Self::ExportFile { .. }

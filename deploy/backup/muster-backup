@@ -36,8 +36,10 @@ Steps performed on each run:
      exports (`pre-migrate-*.surql`), archives (`archive-*`), directories,
      symlinks and unrelated files are untouched.
 
-A run sent SIGTERM (the unit's `TimeoutStartSec=`, or a stop) before its hourly
-manifest is written records one with no file, and exits 1.
+A run sent SIGTERM (the unit's `TimeoutStartSec=`, or a stop), SIGINT (Ctrl-C) or SIGHUP
+(a closed terminal) stops the command it is waiting on, deletes the plaintext and exits 1;
+before its hourly manifest is written, it records one with no file. SIGINT or SIGHUP inherited
+as ignored (`nohup`, a shell script's background job) stays ignored.
 
 Exit status: 0 done, 5 database busy, 1 any other failure.
 """
@@ -62,7 +64,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, NoReturn
 import urllib.error
 import urllib.request
 
@@ -90,6 +92,11 @@ HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.(?:zst\.age|gz)$
 HOURLY_MANIFEST_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.manifest\.json$")
 DAILY_ARCHIVE_RE = re.compile(r"^muster-daily-(\d{8})\.jsonl\.(?:zst\.age|gz)$")
 DAILY_MANIFEST_RE = re.compile(r"^muster-daily-(\d{8})\.manifest\.json$")
+# The signals that stop a run: the unit's, Ctrl-C's and a closed terminal's.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# How long a child sent SIGTERM has to end before SIGKILL: `restore-test` uses it to stop
+# its throwaway SurrealDB.
+STOP_GRACE_SECONDS = 5.0
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
 
@@ -103,34 +110,51 @@ class DatabaseBusy(BackupError):
 
 
 class Terminated(BaseException):
-    """SIGTERM. A `BaseException`, so no handler of a failed step swallows it."""
+    """A stop signal. A `BaseException`, so no handler of a failed step swallows it."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signal_name = signal.Signals(signum).name
 
 
-_sigterm_deferred = 0
-_sigterm_pending = False
+_stop_deferred = 0
+_stop_pending: int | None = None
+# Every child this run started, so it can stop them however it is unwound.
+_children: list[subprocess.Popen[Any]] = []
 
 
-def _install_sigterm_handler() -> Any:
-    """Installs the SIGTERM handler and resets any deferred-signal state."""
-    global _sigterm_deferred, _sigterm_pending
-    _sigterm_deferred = 0
-    _sigterm_pending = False
-    return signal.signal(signal.SIGTERM, _raise_terminated)
+def _install_signal_handlers() -> None:
+    """Takes over `STOP_SIGNALS` and resets any deferred-signal state.
+
+    SIGINT or SIGHUP inherited as ignored is left alone, so `nohup` keeps working.
+    """
+    global _stop_deferred, _stop_pending
+    _stop_deferred = 0
+    _stop_pending = None
+    for signum in STOP_SIGNALS:
+        if signum != signal.SIGTERM and signal.getsignal(signum) == signal.SIG_IGN:
+            continue
+        signal.signal(signum, _raise_terminated)
 
 
-def _raise_terminated(_signum: int, _frame: object) -> None:
-    global _sigterm_pending
-    if _sigterm_deferred > 0:
-        _sigterm_pending = True
+def _terminate(signum: int) -> NoReturn:
+    # A second stop signal mustn't interrupt writing the manifest; SIGKILL still ends the run.
+    for each in STOP_SIGNALS:
+        signal.signal(each, signal.SIG_IGN)
+    raise Terminated(signum)
+
+
+def _raise_terminated(signum: int, _frame: object) -> None:
+    global _stop_pending
+    if _stop_deferred > 0:
+        _stop_pending = signum
         return
-    _sigterm_pending = False
-    # A second SIGTERM mustn't interrupt writing the manifest; SIGKILL still ends the run.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise Terminated
+    _stop_pending = None
+    _terminate(signum)
 
 
 @contextlib.contextmanager
-def _defer_sigterm() -> Iterator[None]:
+def _defer_stop_signals() -> Iterator[None]:
     """Delays raising `Terminated` while starting or reaping a child process.
 
     `subprocess.Popen` is not async-exception-safe: if a signal handler raises after
@@ -140,26 +164,41 @@ def _defer_sigterm() -> Iterator[None]:
     Deferring the raise until `Popen` returns lets the caller kill and reap it before
     `Terminated` unwinds.
     """
-    global _sigterm_deferred, _sigterm_pending
-    _sigterm_deferred += 1
+    global _stop_deferred, _stop_pending
+    _stop_deferred += 1
     try:
         yield
     finally:
-        _sigterm_deferred -= 1
-        if _sigterm_deferred == 0 and _sigterm_pending:
-            _sigterm_pending = False
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            raise Terminated
+        # Decrement first: a signal after the check would otherwise be deferred and lost.
+        _stop_deferred -= 1
+        if _stop_deferred == 0 and _stop_pending is not None:
+            signum, _stop_pending = _stop_pending, None
+            _terminate(signum)
+
+
+def _raise_pending() -> None:
+    if _stop_pending is not None:
+        raise Terminated(_stop_pending)
+
+
+def _popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+    """`subprocess.Popen`, recorded in `_children`. Call it under `_defer_stop_signals`."""
+    proc = subprocess.Popen(cmd, **kwargs)
+    _children.append(proc)
+    return proc
 
 
 def _stop_procs(*procs: subprocess.Popen[Any] | None) -> None:
-    """Kills and reaps any running child processes and closes their pipe handles."""
-    with _defer_sigterm():
+    """Stops and reaps any running child processes and closes their pipe handles.
+
+    Each is sent SIGTERM, and SIGKILL if it still runs `STOP_GRACE_SECONDS` later.
+    """
+    with _defer_stop_signals():
         live = [proc for proc in procs if proc is not None]
         for proc in live:
             if proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
                 except ProcessLookupError:
                     pass
         for proc in live:
@@ -169,9 +208,14 @@ def _stop_procs(*procs: subprocess.Popen[Any] | None) -> None:
                         stream.close()
                     except OSError:
                         pass
+        deadline = time.monotonic() + STOP_GRACE_SECONDS
         for proc in live:
             try:
-                proc.wait()
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
             except OSError:
                 pass
 
@@ -183,7 +227,7 @@ def _run_subprocess(
     capture_output: bool = False,
     **kwargs: Any,
 ) -> subprocess.CompletedProcess[Any]:
-    """Runs `cmd` like `subprocess.run(..., check=False)`, without its SIGTERM startup race."""
+    """Runs `cmd` like `subprocess.run(..., check=False)`, without its signal startup race."""
     if input is not None:
         if kwargs.get("stdin") is not None:
             raise ValueError("stdin and input arguments may not both be used.")
@@ -196,10 +240,9 @@ def _run_subprocess(
 
     proc: subprocess.Popen[Any] | None = None
     try:
-        with _defer_sigterm():
-            if _sigterm_pending:
-                raise Terminated
-            proc = subprocess.Popen(cmd, **kwargs)
+        with _defer_stop_signals():
+            _raise_pending()
+            proc = _popen(cmd, **kwargs)
         stdout, stderr = proc.communicate(input)
         return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     except BaseException:
@@ -721,10 +764,9 @@ def compress_and_encrypt(
     age_proc: subprocess.Popen[bytes] | None = None
     try:
         try:
-            with _defer_sigterm():
-                if _sigterm_pending:
-                    raise Terminated
-                zstd_proc = subprocess.Popen(
+            with _defer_stop_signals():
+                _raise_pending()
+                zstd_proc = _popen(
                     zstd_cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -734,10 +776,9 @@ def compress_and_encrypt(
             raise BackupError(f"cannot run {zstd_bin}: {err}") from err
 
         try:
-            with _defer_sigterm():
-                if _sigterm_pending:
-                    raise Terminated
-                age_proc = subprocess.Popen(
+            with _defer_stop_signals():
+                _raise_pending()
+                age_proc = _popen(
                     age_cmd,
                     stdin=zstd_proc.stdout,
                     stdout=subprocess.PIPE,
@@ -1105,13 +1146,22 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
     manifest_dest = cfg.export_dir / f"muster-{stamp}.manifest.json"
     # What the manifest says, filled in as the run learns it.
     known: dict[str, object] = {"kind": "surql", "time": format_rfc3339(now_utc)}
+    _children.clear()
+    work_dirs: list[Path] = []
     try:
-        return _back_up(cfg, now_utc, stamp, manifest_dest, known)
-    except Terminated:
+        return _back_up(cfg, now_utc, stamp, manifest_dest, known, work_dirs)
+    except Terminated as stopped:
+        # A signal that lands while another error is unwinding replaces it, and may skip the
+        # cleanup that was about to run. Stop signals are ignored from here, so do it again.
+        _stop_procs(*_children)
+        for work_dir in work_dirs:
+            shutil.rmtree(work_dir, ignore_errors=True)
         # A manifest already written stands: the signal came after the hourly export.
         if not manifest_dest.exists():
             write_no_export_manifest(
-                manifest_dest, known, "stopped by SIGTERM before the export was finished"
+                manifest_dest,
+                known,
+                f"stopped by {stopped.signal_name} before the export was finished",
             )
         raise
 
@@ -1122,6 +1172,7 @@ def _back_up(
     stamp: str,
     manifest_dest: Path,
     known: dict[str, object],
+    work_dirs: list[Path],
 ) -> dict[str, object]:
     if cfg.encrypt:
         check_age_can_encrypt(cfg.age_bin, cfg.age_recipient)
@@ -1130,6 +1181,7 @@ def _back_up(
     token = signin_viewer(cfg.surreal_endpoint, password)
 
     work_dir = Path(tempfile.mkdtemp(prefix="muster-backup-"))
+    work_dirs.append(work_dir)
     os.chmod(work_dir, 0o700)
     try:
         export_path = work_dir / "export.surql"
@@ -1225,7 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MUSTER_BACKUP_NOW") or None,
     )
     args = parser.parse_args(argv)
-    _install_sigterm_handler()
+    _install_signal_handlers()
     try:
         cfg = load_config()
         now = parse_utc_timestamp(args.now) if args.now else None
@@ -1236,8 +1288,10 @@ def main(argv: list[str] | None = None) -> int:
     except BackupError as err:
         print(f"muster-backup: {err}", file=sys.stderr)
         return EXIT_FAILED
-    except Terminated:
-        print("muster-backup: stopped by SIGTERM", file=sys.stderr)
+    except Terminated as stopped:
+        # After SIGHUP the terminal may be gone.
+        with contextlib.suppress(OSError):
+            print(f"muster-backup: stopped by {stopped.signal_name}", file=sys.stderr)
         return EXIT_FAILED
     print(
         f"muster-backup: ok {manifest['file']} "
