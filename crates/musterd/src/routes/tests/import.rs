@@ -3,6 +3,7 @@
 use core::num::NonZeroU32;
 use std::time::Duration;
 
+use super::super::import::MAX_PROCEDURE_LINE;
 use super::{App, Req, agent, config, id};
 use axum::http::StatusCode;
 use muster_api::Method;
@@ -418,21 +419,21 @@ async fn an_import_refuses_a_run_its_definition_or_its_audit_that_doesnt_add_up(
             "/definition/step/0/kind",
             json!("later"),
             2,
-            "unsupported value \"later\"",
+            "unknown variant `later`",
         ),
         (
             2,
             "/definition/step/1/task/exclude",
             json!("nobody"),
             2,
-            "unsupported value \"nobody\"",
+            "unknown variant `nobody`",
         ),
         (
             2,
             "/definition/step/0/evidence/head",
             json!("later"),
             2,
-            "unsupported value \"later\"",
+            "unknown variant `later`",
         ),
         (
             2,
@@ -538,6 +539,18 @@ async fn an_import_refuses_a_run_its_definition_or_its_audit_that_doesnt_add_up(
         *lines[at - 1].pointer_mut(pointer).unwrap() = value;
         refused(&lines, line, why).await;
     }
+    // A field of a definition that this build doesn't know may be a gate it can't enforce, so
+    // it is refused wherever it is, as `define` refuses it, and never dropped.
+    for at in [
+        "/definition",
+        "/definition/start",
+        "/definition/step/0",
+        "/definition/step/1/task",
+    ] {
+        let mut lines = sound.clone();
+        lines[1].pointer_mut(at).unwrap()["approvals"] = json!(2);
+        refused(&lines, 2, "unknown field `approvals`").await;
+    }
     // A closed task's run has ended.
     let mut lines = sound.clone();
     lines[2]["status"] = json!("closed");
@@ -561,7 +574,7 @@ async fn an_import_refuses_a_run_its_definition_or_its_audit_that_doesnt_add_up(
         .expect(StatusCode::OK);
     lines[7]["definition"]["description"] = json!("another");
     refused(&lines, 8, "already exists with another definition").await;
-    lines[7]["definition"]["description"] = json!("x".repeat(super::super::support::MAX_BODY));
+    lines[7]["definition"]["description"] = json!("x".repeat(MAX_PROCEDURE_LINE));
     refused(&lines, 8, "a procedure takes at most").await;
 }
 

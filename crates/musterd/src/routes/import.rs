@@ -4,15 +4,16 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
-    DecisionView, DefinitionView, ExportLine, Growing, ImportFormat, ImportReport, LinkView,
-    MAX_IMPORT_BYTES, ProcedureView, RunView, ServesView, SpawnView, StepView, TaskView,
+    DecisionView, ExportLine, Growing, ImportFormat, ImportReport, LinkView, MAX_IMPORT_BYTES,
+    ProcedureBody, ProcedureView, RunView, ServesView, TaskView,
 };
 use muster_core::{
-    Blocked, ClaimEpoch, Decision, EvidenceKind, EvidenceRules, Link, Note, ProcedureDef, Project,
-    Run, Serves, SpawnDefinition, StartDefinition, Status, StepDefinition, StepEvidence, Task,
+    Blocked, ClaimEpoch, Decision, Link, Note, Project, Run, Serves, Status, StepEvidence, Task,
     TaskRecord,
 };
 use muster_store::{ImportFile, Imported, ProcedureVersion, Store};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -25,6 +26,12 @@ const MAX_TASKS: usize = 10_000;
 /// one each. Background readers use the
 /// compact feed, so a large import's quiet history is read only by an explicit stream.
 const MAX_EVENTS: usize = 60_000;
+/// The most bytes of a `procedure` line: a definition as large as `define` takes ([`MAX_BODY`]),
+/// and room for what its export adds. That is the fields around it (its project, name, version,
+/// author and time, under 400 bytes) and the defaults its author may have left out (under 60 a
+/// step, of at most 16). `verify` and every read of a definition can answer a line of this size
+/// whole.
+pub(super) const MAX_PROCEDURE_LINE: usize = MAX_BODY + (4 << 10);
 
 pub(super) async fn import<S: Store + 'static>(
     State(state): State<AppState<S>>,
@@ -62,12 +69,8 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
     let mut events = 0;
     for (i, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         let line = i + 1;
-        let record: ExportLine = serde_json::from_slice(raw).map_err(|e| {
-            // Serde counts lines within the one line it was given.
-            let why = e.to_string();
-            let why = why.rsplit_once(" at line ").map_or(&*why, |(why, _)| why);
-            bad_input(format!("line {line}: {why} (column {})", e.column()))
-        })?;
+        let refused = |why| bad_input(format!("line {line}: {why}"));
+        let record: ExportLine = parse(raw).map_err(refused)?;
         hash.update(
             serde_json::to_vec(&record)
                 .map_err(|_| ApiError::internal("couldn't encode import line"))?,
@@ -88,21 +91,29 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
                  for each link"
             )));
         }
-        // What `define` takes, and what `verify` and every read of one can answer whole.
-        if matches!(record, ExportLine::Procedure(_)) && raw.len() > MAX_BODY {
-            return Err(bad_input(format!(
-                "line {line}: a procedure takes at most {MAX_BODY} bytes"
+        if matches!(record, ExportLine::Procedure(_)) && raw.len() > MAX_PROCEDURE_LINE {
+            return Err(refused(format!(
+                "a procedure takes at most {MAX_PROCEDURE_LINE} bytes"
             )));
         }
-        push(&mut file, line, record).map_err(|why| bad_input(format!("line {line}: {why}")))?;
+        push(&mut file, line, raw, record).map_err(refused)?;
     }
     Ok((file, Value::String(hex::encode(hash.finalize()))))
 }
 
-fn push(file: &mut ImportFile, line: usize, record: ExportLine) -> Result<(), String> {
+fn parse<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(raw).map_err(|e| {
+        // Serde counts lines within the one line it was given.
+        let why = e.to_string();
+        let why = why.rsplit_once(" at line ").map_or(&*why, |(why, _)| why);
+        format!("{why} (column {})", e.column())
+    })
+}
+
+fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> Result<(), String> {
     match record {
         ExportLine::Unknown(fields) => return Err(format!("unknown record {}", fields["record"])),
-        ExportLine::Procedure(p) => file.procedures.push((line, procedure(*p)?)),
+        ExportLine::Procedure(p) => file.procedures.push((line, procedure(*p, raw)?)),
         ExportLine::Project(p) => file.projects.push((
             line,
             Project {
@@ -144,9 +155,17 @@ fn known<T>(value: Growing<T>) -> Result<T, String> {
     }
 }
 
-/// A definition, whose record is named as its contents are. A value this build doesn't know
-/// (a step's kind, who may report it) can't be enforced, so it is refused.
-fn procedure(p: ProcedureView) -> Result<ProcedureVersion, String> {
+/// A `procedure` line's definition, read as `define` reads one: a view passes over a field it
+/// doesn't know, and `ProcedureBody` refuses it.
+#[derive(Deserialize)]
+struct Defined {
+    definition: ProcedureBody,
+}
+
+/// A definition, whose record is named as its contents are. A field or a value this build
+/// doesn't know (a step's kind, who may report it) may be a gate it can't enforce, so it is
+/// refused and never dropped.
+fn procedure(p: ProcedureView, raw: &[u8]) -> Result<ProcedureVersion, String> {
     if p.name != p.definition.name {
         return Err(format!(
             "procedure {} holds the definition of {}",
@@ -159,52 +178,9 @@ fn procedure(p: ProcedureView) -> Result<ProcedureVersion, String> {
     Ok(ProcedureVersion {
         project: p.project,
         version: p.version,
-        definition: definition(p.definition)?,
+        definition: parse::<Defined>(raw)?.definition.into(),
         defined_by: p.defined_by,
         defined_at: p.defined_at,
-    })
-}
-
-fn definition(d: DefinitionView) -> Result<ProcedureDef, String> {
-    Ok(ProcedureDef {
-        name: d.name,
-        description: d.description,
-        head: d.head,
-        on_new_head: d.on_new_head,
-        start: StartDefinition {
-            evidence: rules(d.start.map(|start| start.evidence).unwrap_or_default())?,
-        },
-        step: d.step.into_iter().map(step).collect::<Result<_, _>>()?,
-    })
-}
-
-fn rules(
-    rules: std::collections::BTreeMap<String, Growing<EvidenceKind>>,
-) -> Result<EvidenceRules, String> {
-    rules
-        .into_iter()
-        .map(|(name, kind)| Ok((name, known(kind)?)))
-        .collect()
-}
-
-fn step(s: StepView) -> Result<StepDefinition, String> {
-    let spawn = |t: SpawnView| {
-        Ok::<_, String>(SpawnDefinition {
-            title: t.title,
-            labels: t.labels,
-            body: t.body,
-            exclude: t.exclude.map(known).transpose()?,
-        })
-    };
-    Ok(StepDefinition {
-        name: s.name,
-        kind: known(s.kind)?,
-        by: s.by.map(known).transpose()?,
-        evidence: rules(s.evidence)?,
-        next: s.next,
-        on_fail: s.on_fail,
-        task: s.task.map(spawn).transpose()?,
-        breach: s.breach,
     })
 }
 

@@ -136,35 +136,50 @@ impl Rig {
         body: Option<Value>,
         status: u16,
     ) -> Value {
+        let body = body.map(|b| ("application/json", b.to_string()));
+        let (got, bytes) = self.send(who, launcher, path, body).await;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(got, status, "{operation} {path}: {answer}");
+        if (200..300).contains(&got) {
+            self.validate(operation, status, &answer);
+        }
+        answer
+    }
+
+    /// Sends a write of `body`, its type and its text, or a read if there is none. The answer's
+    /// status and bytes.
+    async fn send(
+        &self,
+        who: &str,
+        launcher: Option<&str>,
+        path: &str,
+        body: Option<(&str, String)>,
+    ) -> (u16, Vec<u8>) {
         static KEYS: AtomicU32 = AtomicU32::new(0);
         let method = if body.is_some() { "POST" } else { "GET" };
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/v1{path}"))
             .header(header::AUTHORIZATION, "Bearer mac-token")
-            .header("muster-agent", who)
-            .header(header::CONTENT_TYPE, "application/json");
+            .header("muster-agent", who);
         if let Some(launcher) = launcher {
             request = request.header("muster-agent-launcher", launcher);
         }
-        if body.is_some() {
+        if let Some((kind, _)) = &body {
             let key = KEYS.fetch_add(1, Ordering::Relaxed);
-            request = request.header("idempotency-key", format!("\"p-{key}\""));
+            request = request
+                .header(header::CONTENT_TYPE, *kind)
+                .header("idempotency-key", format!("\"p-{key}\""));
         }
-        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        let body = body.map_or_else(Body::empty, |(_, text)| Body::from(text));
         let mut request = request.body(body).unwrap();
         request
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000))));
         let response = self.app.clone().oneshot(request).await.unwrap();
-        let got = response.status();
+        let got = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        assert_eq!(got.as_u16(), status, "{operation} {path}: {answer}");
-        if got.is_success() {
-            self.validate(operation, status, &answer);
-        }
-        answer
+        (got, bytes.to_vec())
     }
 
     /// Checks `answer` against the schema of `operation`'s answer with this status.
@@ -1141,4 +1156,58 @@ async fn a_webhook_for_urgent_notices_gets_decisions_and_breaches() {
     .await;
     assert_eq!(phone.refused.load(Ordering::SeqCst), 0, "refused once");
     assert_eq!(rig.inbox(PERSON).await.len(), 4);
+}
+
+/// The largest definition `define` takes comes back from its own export: with the longest names,
+/// and with every default left out that the export writes, at each of the most steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_largest_definition_define_takes_can_be_imported_back() {
+    // A request's body, but an import's (docs/cli-and-api.md, "The HTTP API").
+    const MAX_BODY: usize = 4 << 20;
+    let (Some(rig), Some(copy)) = (rig().await, rig().await) else {
+        return;
+    };
+    let key = "u".repeat(16);
+    let project = json!({"key": key, "name": "U"});
+    rig.call(ORCH, "addProject", "/projects", Some(project), 201)
+        .await;
+    let name = |n: usize| format!("{n:0>64}");
+    let steps: Vec<Value> = (1..=16)
+        .map(|n| {
+            let mut step = json!({"name": name(n), "kind": "task",
+                                  "task": {"title": "Audit", "body": ""}});
+            if n < 16 {
+                step["next"] = json!(name(n + 1));
+            }
+            step
+        })
+        .collect();
+    let define = async |padding: usize| {
+        let body = json!({"name": name(0), "description": "x".repeat(padding), "step": steps});
+        let body = Some(("application/json", body.to_string()));
+        let path = format!("/projects/{key}/procedures");
+        let author = format!("mac:{}", "a".repeat(48));
+        rig.send(&author, None, &path, body).await.0
+    };
+    let bare = json!({"name": name(0), "description": "", "step": steps});
+    let room = MAX_BODY - bare.to_string().len();
+    assert_eq!(define(room + 1).await, 413);
+    assert_eq!(define(room).await, 200);
+
+    let export = async |rig: &Rig| {
+        let path = format!("/export?procedures=true&project={key}");
+        let (status, file) = rig.send(ORCH, None, &path, None).await;
+        assert_eq!(status, 200);
+        String::from_utf8(file).unwrap()
+    };
+    let file = export(&rig).await;
+    let line = file.lines().nth(1).unwrap();
+    assert!(line.len() > MAX_BODY + 900, "{}", line.len());
+    let body = Some(("application/x-ndjson", file.clone()));
+    let (status, report) = copy.send(ORCH, None, "/import", body).await;
+    let report = String::from_utf8(report).unwrap();
+    assert_eq!(status, 200, "{report}");
+    // Not `assert_eq!`, which would print 8 MiB.
+    let same = export(&copy).await.lines().nth(1) == Some(line);
+    assert!(same, "the copy's line differs");
 }
