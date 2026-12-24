@@ -65,7 +65,7 @@ Besides these four, the auditor's `audit` commit status is required ([Labels](#l
 | nextest, 8 at once, every server test counted as two | 8 | 25 | 13 min 34 s | 0 |
 | nextest, 16 at once, race tests grouped | 5.3 | 37 | 16 min 39 s | 2, starved |
 
-A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs, not from a run of their own.
+A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs. On the runners that day they passed with all 16 threads, beside another `check`: 12 min 13 s for the tests, where that one's `cargo test` took about 37 min 40 s. With CI held to 4 threads (`AllowedCPUs=` on `ci.slice`) three store tests failed on time limits. Before blaming a test for that, read `/sys/fs/cgroup/ci.slice/cpuset.cpus.effective`: it should say `0-15`.
 
 One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first.
 
