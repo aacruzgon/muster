@@ -172,9 +172,17 @@ other and the orchestrator.
   sockets ("Operation not permitted"). A watcher (`rex-agent codex-watch`, started by spawn,
   outside the sandbox) follows the worker's thread on the Codex daemon, records its state and
   reports, pushes them to you, and sends each reply back to any other agent that `tell`-ed it
-  (`reply-to.json`). It stops when Rex says the worker's pane is gone, or after an hour in which
-  Rex answered none of its pane checks, at least five of them (then the next `status`, `wait` or
-  `tell` that reaches Rex starts it again). Codex workers are told to address messages for others in their final message, for
+  (`reply-to.json`). It follows the pane `meta.json` names, so it stays with a worker that
+  `resume` or `revive` moved to a new pane. It stops when Rex says that pane is gone, or after an
+  hour in which Rex answered none of its pane checks, at least five of them (then the next
+  `status`, `wait` or `tell` that reaches Rex starts it again; `tell` also replaces a watcher
+  that died). A new watcher first reports, oldest first, each turn that ended while none ran, so
+  a `DONE` before the turn a `tell` started still reaches you and acts on its task. Starting and
+  stopping a watcher take the run's `watcher.lock`, waited for 10 s at most (its holder is then
+  suspended or hung): `status` and `tell` start no watcher and a later one tries again, `resume`
+  records the new pane all the same, the watcher stays for its next check, and `close` refuses
+  unless `--force`, which stops the recorded watcher without the lock.
+  Codex workers are told to address messages for others in their final message, for
   you to pass on.
 - **Share folder:** each worker gets `<share root>/<name>/` (`$REX_AGENT_SHARE_DIR` in the
   worker): `share_root` in the config, else `<worktree_root>/.agent-share` when a worktree root
