@@ -11,9 +11,9 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, EventVerb,
-    HistoryEntry, Lease, Link, NewNotice, Note, NoteKind, Notice, NoticeKind, NoticeNumber,
-    Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RepoMatch, SearchText,
-    Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
+    HistoryEntry, HistoryPosition, Lease, Link, NewNotice, Note, NoteKind, Notice, NoticeKind,
+    NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RepoMatch,
+    SearchText, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -49,6 +49,8 @@ pub(crate) struct Hooked {
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
     /// How many pages of a task's history were read.
     shows: std::sync::atomic::AtomicUsize,
+    /// Where each read of a task's history (`show`) read its events on from.
+    shown_after: Mutex<Vec<Option<HistoryPosition>>>,
     /// While set, every read of a task's history fails.
     failing_shows: std::sync::atomic::AtomicBool,
     /// How many times the unread inboxes were read.
@@ -143,6 +145,7 @@ impl Hooked {
             owed_reads: Mutex::new(Vec::new()),
             notice_faults: Mutex::new(VecDeque::new()),
             shows: std::sync::atomic::AtomicUsize::new(0),
+            shown_after: Mutex::new(Vec::new()),
             failing_shows: std::sync::atomic::AtomicBool::new(false),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
             feed_calls: Mutex::new(Vec::new()),
@@ -294,6 +297,12 @@ impl Store for Hooked {
     async fn show(&self, id: &TaskId, request: &ShowRequest) -> StoreResult<TaskSnapshot> {
         use std::sync::atomic::Ordering::SeqCst;
         self.shows.fetch_add(1, SeqCst);
+        if let Some(events) = &request.events {
+            self.shown_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(events.after);
+        }
         if self.failing_shows.load(SeqCst) {
             return Err(muster_store::StoreError::Unavailable("no history".into()));
         }
@@ -4088,6 +4097,176 @@ async fn a_history_is_read_on_from_the_event_before() {
     fx.store.failing_shows.store(true, SeqCst);
     let mut unread = super::Histories::default();
     assert!(unread.past(&*fx.store, &task, *last).await.is_err());
+}
+
+/// Tasks whose events alternate, more of them than would fill the memory given to pages of the
+/// longest histories, keep theirs: each short history is read once.
+#[tokio::test]
+async fn histories_of_tasks_whose_events_alternate_are_read_once_each() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    for _ in 0..3 {
+        for task in &tasks {
+            fx.note("mac:orch", task).await;
+        }
+    }
+    let mut histories = Vec::new();
+    for task in &tasks {
+        histories.push(fx.mem.events(task).await.unwrap());
+    }
+    let mut read = super::Histories::default();
+    for n in 0..histories[0].len() {
+        for (task, history) in tasks.iter().zip(&histories) {
+            let position = history[n].task.as_ref().unwrap().position;
+            let _ = read.past(&*fx.store, task, position).await.unwrap();
+        }
+    }
+    assert_eq!(fx.store.shows.load(SeqCst), tasks.len());
+}
+
+/// The pages read ahead never take more memory than [`super::HISTORY_HELD`]: past it they are
+/// let go, and each history's place is kept.
+#[tokio::test]
+async fn the_pages_of_histories_in_memory_are_bounded() {
+    let mut fx = Fx::new().await;
+    let size = 1 << 20;
+    let count = super::HISTORY_HELD / size + 4;
+    let mut tasks = Vec::new();
+    for _ in 0..count {
+        let task = fx.task().await;
+        let ctx = fx.ctx("mac:orch");
+        let edit = TaskPatch {
+            body: Some("x".repeat(size)),
+            ..TaskPatch::default()
+        };
+        let _ = fx
+            .mem
+            .edit_task(&ctx, &task, edit, EditGuard::RespectClaim, &rsp)
+            .await
+            .unwrap();
+        tasks.push(task);
+    }
+    let mut read = super::Histories::default();
+    for task in &tasks {
+        // Up to its creation: the edit, a megabyte, is read ahead.
+        let created = fx.mem.events(task).await.unwrap().remove(0);
+        let position = created.task.unwrap().position;
+        let _ = read.past(&*fx.store, task, position).await.unwrap();
+        let held: usize = read
+            .0
+            .values()
+            .flat_map(|r| &r.ahead)
+            .map(super::weight)
+            .sum();
+        assert!((size..=super::HISTORY_HELD).contains(&held), "{held}");
+    }
+    assert_eq!(read.0.len(), count);
+    assert!(read.0.values().all(|r| r.at.is_some()));
+}
+
+/// The notifier keeps a task's place in its history from one page of the feed to the next: an
+/// event in a later page reads on from there, not from the history's start.
+#[tokio::test]
+async fn a_history_is_read_on_from_its_place_in_the_next_page_of_the_feed() {
+    let mut fx = Fx::new().await;
+    let cursor = Versionstamp::at(fx.clock.now()).unwrap();
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    let push = fx.state.config().push.webhook.clone();
+    let pusher =
+        crate::push::Pusher::new(push, "rex-agent".into(), crate::push::PUSH_TIMEOUT).unwrap();
+    let mut notifier = super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher),
+        fx.cursor_path(),
+        super::Start::Cursor(cursor),
+        Arc::new(schedule(1_000, &[1_000])),
+    );
+    for _ in 0..2 {
+        fx.note("mac:orch", &task).await;
+        notifier.read_page(fx.state.now()).await.unwrap();
+    }
+    assert_eq!(fx.inbox("mac:w1").await.len(), 2);
+    let events = fx.mem.events(&task).await.unwrap();
+    let first_note = events.iter().find(|e| e.verb == EventVerb::NoteAdded);
+    let place = first_note.and_then(|e| e.task.as_ref()).map(|t| t.position);
+    assert_eq!(
+        *fx.store
+            .shown_after
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        [None, place]
+    );
+}
+
+/// The bound on the pages in memory is only as good as the estimate of what an event takes: it
+/// counts the whole node of a map, a list's room and each short string's own allocation.
+#[tokio::test]
+async fn the_weight_of_an_event_counts_its_maps_lists_and_short_strings() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.note("mac:orch", &task).await;
+    // A note: a map of two short strings.
+    let mut event = fx.mem.events(&task).await.unwrap().pop().unwrap();
+    assert_eq!(event.verb, EventVerb::NoteAdded);
+    let note = super::weight(&event);
+    assert!((950..1_300).contains(&note), "{note}");
+    // A thousand short names: each its place in the list and an allocation of 32 bytes.
+    let names: Vec<String> = (0..1_000).map(|n| format!("{n}.rs")).collect();
+    event.after = Some(serde_json::json!({ "files": names }));
+    let edit = super::weight(&event);
+    assert!((64_000..66_000).contains(&edit), "{edit}");
+}
+
+/// Through a backlog of several pages of the feed, what was read ahead of each history serves
+/// the later pages, so each is read once; caught up, the pages are let go.
+#[tokio::test]
+async fn a_backlog_reads_each_history_once_and_lets_its_pages_go() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let cursor = Versionstamp::at(fx.clock.now()).unwrap();
+    let mut claimed = Vec::new();
+    for _ in 0..2 {
+        let task = fx.task().await;
+        let granted = fx.claim("mac:w1", &task).await;
+        claimed.push((task, granted.token));
+    }
+    for _ in 0..super::PAGE.get() {
+        for (task, _) in &claimed {
+            fx.note("mac:orch", task).await;
+        }
+    }
+    // Read ahead with the notes, and nothing the notifier asks the history about.
+    for (task, token) in &claimed {
+        let ctx = fx.ctx("mac:w1");
+        let _ = fx.mem.release(&ctx, task, token, None, &rsp).await.unwrap();
+    }
+    let push = fx.state.config().push.webhook.clone();
+    let pusher = crate::push::Pusher::new(push, "rex-agent".into(), crate::push::PUSH_TIMEOUT);
+    let mut notifier = super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher.unwrap()),
+        fx.cursor_path(),
+        super::Start::Cursor(cursor),
+        Arc::new(schedule(1_000, &[1_000])),
+    );
+    let mut pages = 0;
+    loop {
+        notifier.read_page(fx.state.now()).await.unwrap();
+        pages += 1;
+        if notifier.feed.catching_up().is_none() {
+            break;
+        }
+    }
+    assert!(pages > 2, "{pages}");
+    assert_eq!(fx.store.shows.load(SeqCst), claimed.len());
+    assert_eq!(notifier.histories.held(), 0);
 }
 
 /// How urgent an owed notice is comes from its source event. While that can't be read the push
