@@ -686,7 +686,8 @@ fn sentence(ranked: &[Change], health: &[(Timestamp, Option<Timestamp>, CheckLev
         });
     }
     if on_you > 0 {
-        parts.push(format!("{on_you} now wait on you"));
+        let verb = if on_you == 1 { "waits" } else { "wait" };
+        parts.push(format!("{on_you} now {verb} on you"));
     }
     match (expired.len(), rerun) {
         (0, _) => {}
@@ -825,4 +826,33 @@ fn was_bucket(e: &HistoryView) -> Option<&'static str> {
         .and_then(serde_json::Value::as_str)
         == Some("person");
     Some(bucket(Some(status), person))
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+
+    use super::{Change, Rank, sentence};
+
+    #[test]
+    fn the_verb_agrees_with_how_many_now_wait_on_you() {
+        let waiting = Change {
+            rank: Rank::NeedsYou,
+            at: Timestamp::UNIX_EPOCH,
+            subject: "uwb-1".to_owned(),
+            task: None,
+            what: "now blocked on you: a choice".to_owned(),
+            why: "needs you".to_owned(),
+            unread: true,
+            alarm: false,
+        };
+        for (n, want) in [
+            (1, "1 now waits on you"),
+            (2, "2 now wait on you"),
+            (3, "3 now wait on you"),
+        ] {
+            let said = sentence(&vec![waiting.clone(); n], &[]);
+            assert!(said.starts_with(want), "{said}");
+        }
+    }
 }

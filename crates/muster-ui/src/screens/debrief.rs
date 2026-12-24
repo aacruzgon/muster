@@ -19,7 +19,7 @@ use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, 
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::debrief::{Anchor, Change, Debrief, Lane, LaneMark, Rank};
 use crate::graphic::{Graphic, SpanKind, Tone};
-use crate::model::{Model, Yours, short};
+use crate::model::{Model, Yours, need_you, short};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
 
@@ -479,12 +479,7 @@ fn ranked(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, ro
     }
     // What didn't fit joins the fold, by what it is.
     let mut parts: Vec<String> = Vec::new();
-    for (rank, word) in [
-        (Rank::NeedsYou, "need you"),
-        (Rank::WentWrong, "went wrong"),
-        (Rank::Done, "closed"),
-        (Rank::New, "new"),
-    ] {
+    for rank in [Rank::NeedsYou, Rank::WentWrong, Rank::Done, Rank::New] {
         let n = d
             .ranked
             .iter()
@@ -492,7 +487,12 @@ fn ranked(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, ro
             .filter(|ch| ch.rank == rank)
             .count();
         if n > 0 {
-            parts.push(format!("{n} {word}"));
+            parts.push(match rank {
+                Rank::NeedsYou => need_you(n),
+                Rank::WentWrong => format!("{n} went wrong"),
+                Rank::Done => format!("{n} closed"),
+                Rank::New => format!("{n} new"),
+            });
         }
     }
     parts.extend(d.folded.iter().map(|(word, n)| format!("{n} {word}")));

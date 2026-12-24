@@ -1546,7 +1546,7 @@ fn horizon(snapshot: &Snapshot, needs_you: &[NeedsYou], now: Timestamp) -> Vec<C
     if !needs_you.is_empty() {
         out.push(Coming {
             at: now,
-            what: format!("{} need you", needs_you.len()),
+            what: need_you(needs_you.len()),
             detail: "answer, or they wait".to_owned(),
             kind: ComingKind::You,
         });
@@ -1699,6 +1699,12 @@ pub fn check_name(check: &muster_api::Growing<muster_api::DoctorCheck>) -> Strin
     wire.replace('_', " ").replace("p7", "P7")
 }
 
+/// How many things need the human, the verb agreeing: `1 needs you`, `2 need you`.
+pub fn need_you(n: usize) -> String {
+    let verb = if n == 1 { "needs" } else { "need" };
+    format!("{n} {verb} you")
+}
+
 fn vitals(snapshot: &Snapshot) -> Vitals {
     let Some(text) = snapshot.metrics.as_deref() else {
         return Vitals::default();
@@ -1761,7 +1767,7 @@ pub fn short(d: SignedDuration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pr_named, prs_named, short};
+    use super::{need_you, pr_named, prs_named, short};
     use jiff::SignedDuration;
 
     #[test]
@@ -1785,6 +1791,13 @@ mod tests {
             prs_named("PR #462 is ready; it waits on pull/471 and PR #462's CI"),
             [462, 471, 462]
         );
+    }
+
+    #[test]
+    fn the_verb_agrees_with_how_many_need_you() {
+        assert_eq!(need_you(1), "1 needs you");
+        assert_eq!(need_you(2), "2 need you");
+        assert_eq!(need_you(15), "15 need you");
     }
 
     #[test]
