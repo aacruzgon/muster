@@ -197,7 +197,11 @@ impl Rig {
         self.point_at(other.addr);
     }
 
-    fn point_at(&self, addr: SocketAddr) {
+    /// Points the CLI at `addr`: a port that refuses, or a server a test stands in.
+    ///
+    /// # Panics
+    /// When the config can't be written.
+    pub fn point_at(&self, addr: SocketAddr) {
         let dir = self.home.path().join("muster");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

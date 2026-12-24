@@ -96,8 +96,10 @@ pub(super) fn execute(
 fn failure(failed: ImportFailed, check: String) -> CliError {
     let ImportFailed { error, cut_off } = failed;
     let code = error.exit_code();
+    // No answer, and every attempt failed before a connection.
+    let never_sent = !cut_off && matches!(error, ClientError::Unreachable { .. });
     let ours = match code {
-        ExitCode::Unreachable => ImportFailure::Uncertain {
+        ExitCode::Unreachable if !never_sent => ImportFailure::Uncertain {
             why: why(&error),
             check,
         },
@@ -158,6 +160,9 @@ fn recovery(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Problem;
+    use muster_testkit::net::RefusingPort;
+
     use super::*;
     use crate::commands::shared::testing::{Env, Rig};
 
@@ -342,6 +347,40 @@ mod tests {
         let detail = problem.detail();
         assert!(detail.contains("the import may have committed"), "{detail}");
         assert!(detail.contains(&cause), "{detail}");
+    }
+
+    #[test]
+    fn an_import_with_nothing_sent_doesnt_say_it_may_have_committed() {
+        let rig = Rig::new();
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        let down = RefusingPort::hold();
+        rig.point_at(down.addr());
+        let run = rig.run(&["import", "tasks.jsonl"]);
+        assert_eq!(run.code(), ExitCode::Unreachable);
+        let detail = run.problem().detail().to_owned();
+        assert!(detail.contains("no answer from"), "{detail}");
+        assert!(!detail.contains("may have committed"), "{detail}");
+        assert!(!detail.contains("muster show"), "{detail}");
+    }
+
+    #[test]
+    fn a_503_or_a_gateway_answer_says_the_import_may_have_committed() {
+        // Exit 6 from an answer: the request went out, whether or not one was cut off.
+        let down = Problem::new(ExitCode::Unreachable, "database unavailable").unwrap();
+        for error in [ClientError::Server(down), ClientError::Status(504)] {
+            let failed = ImportFailed {
+                error,
+                cut_off: false,
+            };
+            let problem = failure(failed, "Check.".to_owned()).problem();
+            assert_eq!(problem.code(), ExitCode::Unreachable);
+            let detail = problem.detail();
+            assert!(detail.contains("the import may have committed"), "{detail}");
+        }
     }
 
     #[test]
