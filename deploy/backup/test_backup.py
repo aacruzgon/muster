@@ -638,6 +638,120 @@ class StubSurrealHandler(BaseHTTPRequestHandler):
         pass
 
 
+@contextlib.contextmanager
+def stop_signals_at_default():
+    """Gives the stop signals their default actions, which a shell's background job, say,
+    inherits as ignored: the script leaves an ignored one alone, and so do its children."""
+    previous = {signum: signal.signal(signum, signal.SIG_DFL) for signum in mb.STOP_SIGNALS}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextlib.contextmanager
+def installed_stop_signals():
+    """The script's handlers, as `main` installs them, for a test that calls into it."""
+    with stop_signals_at_default():
+        # What a fresh Python has for SIGINT: it raises `KeyboardInterrupt`.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        mb._install_signal_handlers()
+        yield
+
+
+def reap_if_alive(pids: list[int]) -> None:
+    """Kills and reaps those of the test's own children `pids` that nobody has reaped.
+
+    A reaped pid may be another process's by now, so it gets no signal.
+    """
+    for pid in pids:
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue
+        if reaped == 0:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+def spawn_path(executable: str) -> str:
+    """How this platform's `Popen` starts `executable`: by `posix_spawn` only for a path, and
+    only where that can close the other descriptors (Linux with 3.13, not macOS or 3.9)."""
+    if (
+        os.path.dirname(executable)
+        and subprocess._USE_POSIX_SPAWN
+        and getattr(subprocess, "_HAVE_POSIX_SPAWN_CLOSEFROM", False)
+    ):
+        return "posix_spawn"
+    return "fork_exec"
+
+
+class SignalHandlingTests(unittest.TestCase):
+    def test_a_signal_at_any_instruction_of_the_deferral_is_raised_not_lost(self) -> None:
+        """Sends SIGTERM before each bytecode instruction of an empty deferral in turn."""
+
+        def run(at: int) -> bool:
+            seen = 0
+
+            def trace(frame, event: str, _arg: object):
+                nonlocal seen
+                frame.f_trace_opcodes = True
+                if event == "opcode":
+                    seen += 1
+                    if seen == at:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                return trace
+
+            with installed_stop_signals():
+                previous = sys.gettrace()
+                raised = False
+                try:
+                    sys.settrace(trace)
+                    with mb._defer_stop_signals():
+                        pass
+                except mb.Terminated:
+                    raised = True
+                finally:
+                    sys.settrace(previous)
+                sent = seen >= at
+                self.assertEqual(raised, sent, f"at instruction {at}")
+                self.assertEqual(mb._stop_deferred, 0, f"at instruction {at}")
+                self.assertIsNone(mb._stop_pending, f"at instruction {at}")
+            return sent
+
+        at = 1
+        while run(at):
+            at += 1
+        # The tracer saw the deferral's instructions, not only the `with` statement's.
+        self.assertGreater(at, 30)
+
+    def test_cleanup_of_a_test_never_signals_a_reaped_pid(self) -> None:
+        reaped = subprocess.Popen(["true"])
+        reaped.wait()
+        running = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        with mock.patch.object(os, "kill", wraps=os.kill) as kill:
+            reap_if_alive([reaped.pid, running.pid])
+        kill.assert_called_once_with(running.pid, signal.SIGKILL)
+
+    def test_a_child_that_ignores_sigterm_is_killed_after_the_grace(self) -> None:
+        with stop_signals_at_default():
+            proc = subprocess.Popen(
+                ["sh", "-c", "trap '' TERM; echo ready; exec sleep 300"],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        assert proc.stdout is not None
+        self.assertEqual(proc.stdout.readline(), "ready\n")
+        with mock.patch.object(mb, "STOP_GRACE_SECONDS", 0.2):
+            mb._stop_procs(proc)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+
 class UnfinishedRunTests(unittest.TestCase):
     """Runs that take no export, or are stopped, with the script run as the unit runs it.
 
@@ -681,21 +795,33 @@ class UnfinishedRunTests(unittest.TestCase):
         os.chmod(path, 0o755)
         return str(path)
 
-    def _start(self, *, busy: bool = False, feed_busy: bool = False) -> subprocess.Popen[str]:
+    def _start(
+        self,
+        *,
+        busy: bool = False,
+        feed_busy: bool = False,
+        ignored: tuple[signal.Signals, ...] = (),
+    ) -> subprocess.Popen[str]:
         server = StubSurreal(busy=busy, feed_busy=feed_busy)
         self.server = server
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.env["MUSTER_SURREAL_ENDPOINT"] = f"http://127.0.0.1:{server.server_port}"
-        proc = subprocess.Popen(
-            [sys.executable, "-I", str(SCRIPT_PATH), "--now", "2026-12-09T18:00:00Z"],
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        with stop_signals_at_default() if not ignored else contextlib.nullcontext():
+            previous = {signum: signal.signal(signum, signal.SIG_IGN) for signum in ignored}
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", str(SCRIPT_PATH), "--now", "2026-12-09T18:00:00Z"],
+                    env=self.env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            finally:
+                for signum, handler in previous.items():
+                    signal.signal(signum, handler)
         self.addCleanup(proc.communicate)
         self.addCleanup(proc.kill)
         return proc
@@ -782,21 +908,155 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertEqual(list(self.export_dir.iterdir()), [])
         self.assertEqual(list(self.work.iterdir()), [])
 
-    def test_a_run_stopped_during_the_export_records_the_missed_hour(self) -> None:
+    def _stopped_during_the_export(self, signum: signal.Signals) -> None:
         # An export that never ends, as the one `TimeoutStartSec=` is there for.
         self.env["MUSTER_SURREAL_BIN"] = self._tool(
             "surreal", f'echo $$ >> "{self.exports}"; exec sleep 300'
         )
         proc = self._start()
         child = self._pid_once_written(self.exports)
-        proc.send_signal(signal.SIGTERM)
+        proc.send_signal(signum)
         _, stderr = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 1, stderr)
-        self.assertIn("stopped by SIGTERM", stderr)
-        self._assert_no_export("stopped by SIGTERM")
+        self.assertIn(f"muster-backup: stopped by {signum.name}", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self._assert_no_export(f"stopped by {signum.name}")
         # The script ended the export it was waiting on.
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
+
+    def test_a_run_stopped_during_the_export_records_the_missed_hour(self) -> None:
+        self._stopped_during_the_export(signal.SIGTERM)
+
+    def test_a_run_interrupted_during_the_export_records_the_missed_hour(self) -> None:
+        self._stopped_during_the_export(signal.SIGINT)
+
+    def test_a_run_hung_up_during_the_export_records_the_missed_hour(self) -> None:
+        self._stopped_during_the_export(signal.SIGHUP)
+
+    def test_a_run_started_with_sighup_and_sigint_ignored_goes_on(self) -> None:
+        # As under `nohup`, or as a shell script's background job.
+        finish = self.tmp / "finish"
+        self.env["MUSTER_SURREAL_BIN"] = self._tool(
+            "surreal",
+            f'echo $$ >> "{self.exports}"; for a; do d=$a; done\n'
+            f'while [ ! -e "{finish}" ]; do sleep 0.05; done; echo x > "$d"',
+        )
+        proc = self._start(ignored=(signal.SIGHUP, signal.SIGINT))
+        self._pid_once_written(self.exports)
+        proc.send_signal(signal.SIGHUP)
+        proc.send_signal(signal.SIGINT)
+        finish.touch()
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, stderr)
+
+    def test_a_stopped_run_lets_restore_test_stop_its_server(self) -> None:
+        # A `restore-test` that, like musterd's, ends its own server when asked to stop.
+        started = self.tmp / "server.pid"
+        self.env["MUSTER_MUSTERD_BIN"] = self._tool(
+            "musterd",
+            "sleep 3571 </dev/null >/dev/null 2>&1 &\n"
+            "server=$!\n"
+            "trap 'kill $server; wait $server; exit 1' TERM\n"
+            f'echo $server > "{started}"\n'
+            "wait",
+        )
+        proc = self._start()
+        server = self._pid_once_written(started)
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        self._assert_no_export("stopped by SIGTERM")
+        command = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(server)], capture_output=True, text=True
+        ).stdout
+        if "sleep 3571" in command:
+            os.kill(server, signal.SIGKILL)
+            self.fail("restore-test's server outlived the run")
+
+    def _config(self, server: StubSurreal, export_dir: Path, **overrides: str) -> object:
+        tools = {
+            "surreal_bin": self.env["MUSTER_SURREAL_BIN"],
+            "musterd_bin": self.env["MUSTER_MUSTERD_BIN"],
+            "muster_bin": "muster",
+            "age_bin": self.env["MUSTER_AGE_BIN"],
+            "zstd_bin": self.env["MUSTER_ZSTD_BIN"],
+            **overrides,
+        }
+        return mb.Config(
+            export_dir=export_dir,
+            age_recipient=FAKE_RECIPIENT,
+            retention_hourly=48,
+            retention_daily=30,
+            surreal_endpoint=f"http://127.0.0.1:{server.server_port}",
+            pass_file=Path(self.env["MUSTER_BACKUP_PASS_FILE"]),
+            daily_jsonl=False,
+            **tools,
+        )
+
+    def _stub_server(self) -> StubSurreal:
+        server = StubSurreal(busy=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_a_signal_while_another_error_unwinds_still_cleans_up(self) -> None:
+        """The age that passed the startup check is gone when `zstd | age` starts, so that
+        error is unwinding when SIGTERM lands, first just before `zstd` is stopped, then just
+        before the plaintext is removed."""
+        server = self._stub_server()
+        now = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+        for hooked in ("stop_procs", "rmtree"):
+            with self.subTest(signal_before=hooked):
+                export_dir = self.tmp / f"exports-{hooked}"
+                work_dir = self.tmp / f"work-{hooked}"
+                work_dir.mkdir()
+                cfg = self._config(
+                    server,
+                    export_dir,
+                    age_bin=self._tool("once-age", 'cat > "$4"; rm "$0"'),
+                    zstd_bin=self._tool("slow-zstd", "exec sleep 300"),
+                )
+                spawned: list[int] = []
+                self.addCleanup(reap_if_alive, spawned)
+                orig_popen = mb._popen
+
+                def popen(cmd: list[str], **kwargs: object) -> object:
+                    proc = orig_popen(cmd, **kwargs)
+                    spawned.append(proc.pid)
+                    return proc
+
+                owner, name = (mb, "_stop_procs") if hooked == "stop_procs" else (shutil, "rmtree")
+                orig = getattr(owner, name)
+                calls: list[None] = []
+
+                def signal_first(*args: object, **kwargs: object) -> None:
+                    calls.append(None)
+                    if len(calls) == 1:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    orig(*args, **kwargs)
+
+                with installed_stop_signals(), mock.patch.object(
+                    tempfile, "tempdir", str(work_dir)
+                ), mock.patch.object(mb, "_popen", popen), mock.patch.object(
+                    owner, name, signal_first
+                ):
+                    with self.assertRaises(mb.Terminated) as stopped:
+                        mb.run_backup(cfg, now=now)
+
+                # The error that was unwinding, which the signal replaced.
+                self.assertIsInstance(stopped.exception.__context__, BaseException)
+                # The age check, the export, restore-test and zstd.
+                self.assertEqual(len(spawned), 4)
+                for pid in spawned:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                manifest_path = export_dir / "muster-20261209T180000Z.manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest["restore_test"], "not_run")
+                self.assertEqual([p.name for p in export_dir.iterdir()], [manifest_path.name])
+                self.assertEqual(list(work_dir.iterdir()), [])
 
     def test_a_run_stopped_after_the_hourly_export_keeps_its_passed_manifest(self) -> None:
         started = self.tmp / "daily.pid"
@@ -815,58 +1075,35 @@ class UnfinishedRunTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
 
-    def _reap_if_alive(self, pids: list[int]) -> None:
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
+    def test_a_signal_during_export_start_stops_the_child_and_records_the_missed_hour(self) -> None:
+        """Hits the window between child creation and communicate() deterministically.
 
-    def test_sigterm_during_export_start_stops_the_child_and_records_the_missed_hour(self) -> None:
-        """Hits the SIGTERM window between child creation and communicate() deterministically.
-
-        Covers both `posix_spawn` (absolute binary path) and `_fork_exec` (PATH lookup),
-        sending SIGTERM inside `Popen._close_pipe_fds` (before `Popen.__init__` returns)
-        and right after `Popen.__init__` returns (before `communicate()` starts).
+        For each stop signal, with the binary given as an absolute path and looked up on
+        PATH (which start the child differently where `posix_spawn` is used), the signal is
+        sent inside `Popen._close_pipe_fds` (before `Popen.__init__` returns) and right
+        after `Popen.__init__` returns (before `communicate()` starts).
         """
         surreal_abs = self._tool("surreal", "exec sleep 300")
-        server = StubSurreal(busy=False)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        server = self._stub_server()
         now = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
 
         cases = [
-            ("posix_spawn_close_pipe_fds", surreal_abs, "close_pipe_fds"),
-            ("posix_spawn_after_init", surreal_abs, "after_init"),
-            ("fork_exec_close_pipe_fds", "surreal", "close_pipe_fds"),
-            ("fork_exec_after_init", "surreal", "after_init"),
+            (signum, surreal_bin, hook_point)
+            for signum in mb.STOP_SIGNALS
+            for surreal_bin in (surreal_abs, "surreal")
+            for hook_point in ("close_pipe_fds", "after_init")
         ]
-        for label, surreal_bin, hook_point in cases:
+        for signum, surreal_bin, hook_point in cases:
+            how = spawn_path(surreal_bin)
+            found = "absolute" if os.path.dirname(surreal_bin) else "on_path"
+            label = f"{signum.name}_{found}_{how}_{hook_point}"
             with self.subTest(case=label):
                 export_dir = self.tmp / f"exports-{label}"
                 work_dir = self.tmp / f"work-{label}"
                 work_dir.mkdir()
-                cfg = mb.Config(
-                    export_dir=export_dir,
-                    age_recipient=FAKE_RECIPIENT,
-                    retention_hourly=48,
-                    retention_daily=30,
-                    surreal_endpoint=f"http://127.0.0.1:{server.server_port}",
-                    surreal_bin=surreal_bin,
-                    musterd_bin=self.env["MUSTER_MUSTERD_BIN"],
-                    muster_bin="muster",
-                    age_bin=self.env["MUSTER_AGE_BIN"],
-                    zstd_bin=self.env["MUSTER_ZSTD_BIN"],
-                    pass_file=Path(self.env["MUSTER_BACKUP_PASS_FILE"]),
-                    daily_jsonl=False,
-                )
+                cfg = self._config(server, export_dir, surreal_bin=surreal_bin)
                 spawned: list[int] = []
-                self.addCleanup(self._reap_if_alive, spawned)
+                self.addCleanup(reap_if_alive, spawned)
 
                 def is_surreal(popen: subprocess.Popen[object]) -> bool:
                     args = popen.args
@@ -879,7 +1116,7 @@ class UnfinishedRunTests(unittest.TestCase):
                     def hooked(popen: subprocess.Popen[object], *a: object, **kw: object) -> object:
                         if is_surreal(popen) and popen.pid is not None:
                             spawned.append(popen.pid)
-                            os.kill(os.getpid(), signal.SIGTERM)
+                            os.kill(os.getpid(), signum)
                         return orig(popen, *a, **kw)
 
                     patch_target = mock.patch.object(subprocess.Popen, "_close_pipe_fds", hooked)
@@ -892,27 +1129,30 @@ class UnfinishedRunTests(unittest.TestCase):
                         orig_init(popen, *a, **kw)
                         if is_surreal(popen) and popen.pid is not None:
                             spawned.append(popen.pid)
-                            os.kill(os.getpid(), signal.SIGTERM)
+                            os.kill(os.getpid(), signum)
 
                     patch_target = mock.patch.object(subprocess.Popen, "__init__", hooked_init)
 
-                prev_handler = (
-                    mb._install_sigterm_handler()
-                    if hasattr(mb, "_install_sigterm_handler")
-                    else signal.signal(signal.SIGTERM, mb._raise_terminated)
-                )
-                try:
-                    with contextlib.ExitStack() as stack:
-                        stack.enter_context(
-                            mock.patch.dict(os.environ, {"PATH": f"{self.tmp}:{self.env['PATH']}"})
-                        )
-                        stack.enter_context(mock.patch.object(tempfile, "tempdir", str(work_dir)))
-                        stack.enter_context(patch_target)
-                        with self.assertRaises(mb.Terminated):
-                            mb.run_backup(cfg, now=now)
-                finally:
-                    signal.signal(signal.SIGTERM, prev_handler)
+                by_posix_spawn: list[bool] = []
+                orig_posix_spawn = subprocess.Popen._posix_spawn
 
+                def spy(popen: subprocess.Popen[object], *a: object, **kw: object) -> object:
+                    if is_surreal(popen):
+                        by_posix_spawn.append(True)
+                    return orig_posix_spawn(popen, *a, **kw)
+
+                with installed_stop_signals(), contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.dict(os.environ, {"PATH": f"{self.tmp}:{self.env['PATH']}"})
+                    )
+                    stack.enter_context(mock.patch.object(tempfile, "tempdir", str(work_dir)))
+                    stack.enter_context(patch_target)
+                    stack.enter_context(mock.patch.object(subprocess.Popen, "_posix_spawn", spy))
+                    with self.assertRaises(mb.Terminated):
+                        mb.run_backup(cfg, now=now)
+
+                # The label says how the child was really started.
+                self.assertEqual(bool(by_posix_spawn), how == "posix_spawn")
                 self.assertEqual(len(spawned), 1, f"expected one surreal spawn in {label}")
                 child = spawned[0]
                 with self.assertRaises(ProcessLookupError):
@@ -922,12 +1162,11 @@ class UnfinishedRunTests(unittest.TestCase):
                 self.assertEqual(manifest["restore_test"], "not_run")
                 self.assertIsNone(manifest["file"])
                 self.assertIsNone(manifest["sha256"])
-                self.assertTrue(manifest["error"].startswith("stopped by SIGTERM"))
+                self.assertTrue(manifest["error"].startswith(f"stopped by {signum.name}"))
                 self.assertEqual([p.name for p in export_dir.iterdir()], [manifest_path.name])
                 self.assertEqual(list(work_dir.iterdir()), [])
-                if hasattr(mb, "_sigterm_deferred"):
-                    self.assertEqual(mb._sigterm_deferred, 0)
-                    self.assertFalse(mb._sigterm_pending)
+                self.assertEqual(mb._stop_deferred, 0)
+                self.assertIsNone(mb._stop_pending)
 
     def test_sigterm_during_compress_and_encrypt_stops_both_children(self) -> None:
         """SIGTERM during startup or execution of `zstd | age` stops and reaps both children."""
@@ -940,7 +1179,7 @@ class UnfinishedRunTests(unittest.TestCase):
             with self.subTest(hook=hook_point):
                 dest = self.tmp / f"out-{hook_point}.surql.zst.age"
                 spawned: list[int] = []
-                self.addCleanup(self._reap_if_alive, spawned)
+                self.addCleanup(reap_if_alive, spawned)
                 orig_close = subprocess.Popen._close_pipe_fds
                 orig_comm = subprocess.Popen.communicate
 
@@ -960,38 +1199,29 @@ class UnfinishedRunTests(unittest.TestCase):
                         os.kill(os.getpid(), signal.SIGTERM)
                     return orig_comm(popen, *a, **kw)
 
-                prev_handler = (
-                    mb._install_sigterm_handler()
-                    if hasattr(mb, "_install_sigterm_handler")
-                    else signal.signal(signal.SIGTERM, mb._raise_terminated)
-                )
-                try:
-                    with contextlib.ExitStack() as stack:
-                        stack.enter_context(
-                            mock.patch.object(subprocess.Popen, "_close_pipe_fds", hooked_close)
+                with installed_stop_signals(), contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        mock.patch.object(subprocess.Popen, "_close_pipe_fds", hooked_close)
+                    )
+                    stack.enter_context(
+                        mock.patch.object(subprocess.Popen, "communicate", hooked_comm)
+                    )
+                    with self.assertRaises(mb.Terminated):
+                        mb.compress_and_encrypt(
+                            src,
+                            dest,
+                            recipient=FAKE_RECIPIENT,
+                            zstd_bin=zstd_bin,
+                            age_bin=age_bin,
                         )
-                        stack.enter_context(
-                            mock.patch.object(subprocess.Popen, "communicate", hooked_comm)
-                        )
-                        with self.assertRaises(mb.Terminated):
-                            mb.compress_and_encrypt(
-                                src,
-                                dest,
-                                recipient=FAKE_RECIPIENT,
-                                zstd_bin=zstd_bin,
-                                age_bin=age_bin,
-                            )
-                finally:
-                    signal.signal(signal.SIGTERM, prev_handler)
 
                 expected_spawns = 1 if hook_point == "zstd_start" else 2
                 self.assertEqual(len(spawned), expected_spawns)
                 for pid in spawned:
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
-                if hasattr(mb, "_sigterm_deferred"):
-                    self.assertEqual(mb._sigterm_deferred, 0)
-                    self.assertFalse(mb._sigterm_pending)
+                self.assertEqual(mb._stop_deferred, 0)
+                self.assertIsNone(mb._stop_pending)
 
 
 class SystemdUnitTests(unittest.TestCase):
