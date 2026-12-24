@@ -1227,7 +1227,11 @@ mod audit {
         let began = Instant::now();
         let mut round = 0_u32;
         let window = Duration::from_secs(40);
-        while began.elapsed() < window || (!seen() && began.elapsed() < Duration::from_secs(600)) {
+        // A writer or searcher that has ended early has failed, a stale answer above all: the
+        // run stops there, since it would wait for what they can no longer bring.
+        while !jobs.iter().any(JoinHandle::is_finished)
+            && (began.elapsed() < window || (!seen() && began.elapsed() < Duration::from_secs(600)))
+        {
             round += 1;
             tokio::time::sleep(Duration::from_millis(250)).await;
             // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
@@ -1262,6 +1266,20 @@ mod audit {
                         .contains(&counts.restarts.load(Ordering::SeqCst)) =>
                 {
                     let mut held = live.write().await;
+                    // A write acknowledged and in no commit of the index, since no search is in
+                    // flight to ask for one: only the next keeper's catch-up brings it back.
+                    let lost = word(next.fetch_add(1, Ordering::SeqCst));
+                    let task = fresh(
+                        mem.create_task(
+                            &ctx(&clock, format!("crash-{round}")),
+                            new_task(&lost),
+                            &rsp,
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    held.as_ref().unwrap().state.search().changed(&task.id);
+                    acked.lock().unwrap().push((task.id, lost));
                     // The old process is gone, its index's files let go, before the next starts.
                     held.take().unwrap().crash().await;
                     *held = Some(start(Duration::from_millis(if round % 48 == 20 {
