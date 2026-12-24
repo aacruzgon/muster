@@ -8,23 +8,25 @@
 //! non-zero (6), so a caller keeps the output only on exit 0.
 //!
 //! **It asks for the procedure definitions** (`?procedures=true`), which an import of a task
-//! that follows one needs. A server from before procedures refuses a parameter it doesn't know
-//! as bad input (422), and is asked once more without that one: it has no definitions, so the
-//! file lacks nothing (docs/procedures.md, "Export").
+//! that follows one needs. A server that can't send them refuses the parameter as bad input
+//! (422). It may hold definitions all the same, which the file would lack, so the export fails
+//! with nothing written. With `--allow-missing-procedures` it is asked once more without the
+//! parameter, and the export ends with a warning on standard error (docs/procedures.md,
+//! "Export").
 //!
 //! **`--project P` writes one project**, small enough to import. Only the flag narrows it,
 //! never the repository's mapping or `MUSTER_PROJECT`, so a plain `muster export` is always the
-//! whole database. The retry keeps the project: a server that can't narrow an export refuses
-//! it, where leaving it out would write everything.
+//! whole database. The second request keeps the project: a server that can't narrow an export
+//! refuses it, where leaving it out would write everything.
 
 use std::io::{self, Write as _};
 
-use muster_api::ExportLine;
-
+use muster_api::{ExportLine, Problem};
 use muster_core::ExitCode;
 
 use super::Context;
 use super::shared::{self, CommandError, Host};
+use crate::cli::ExportArgs;
 use crate::client::{ClientError, NdjsonError};
 use crate::error::CliError;
 
@@ -32,16 +34,25 @@ use crate::error::CliError;
 /// scale, and standard output, a line writer, would write each on its own.
 const OUTPUT_BUFFER: usize = 64 * 1024;
 
+/// What `--allow-missing-procedures` says when it took an export without them.
+const MISSING: &str = "muster: warning: this export has NO procedure definitions: the server is \
+                       too old to send them. If it holds any, this file lacks them, and an \
+                       import of it is refused at the first task that follows one";
+
 /// Runs the command.
 ///
 /// # Errors
-/// The request can fail (an unknown `--project` is exit 2, and one the server can't narrow
-/// to is bad input), or the output write (other than a broken pipe).
-pub fn run(ctx: &Context) -> Result<(), CliError> {
-    shared::with_process(ctx, |host| execute(ctx, host))
+/// The request can fail (an unknown `--project` is exit 2; one the server can't narrow to, and
+/// definitions it can't send, are bad input), or the output write (other than a broken pipe).
+pub fn run(ctx: &Context, args: &ExportArgs) -> Result<(), CliError> {
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
-pub(super) fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError> {
+pub(super) fn execute(
+    ctx: &Context,
+    args: &ExportArgs,
+    host: &mut Host<'_>,
+) -> Result<(), CliError> {
     // Only the flag asks for a narrower export. Ignore the repo mapping and MUSTER_PROJECT.
     let project = ctx.project.as_ref().map(ToString::to_string);
     let project = project.as_deref().map(|key| ("project", key));
@@ -52,10 +63,22 @@ pub(super) fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError
             .stream_ndjson::<ExportLine>("/export", &query, |line| writeln!(out, "{line}"))
     };
     let mut read = ask(Some(("procedures", "true")));
-    if matches!(&read, Err(NdjsonError::Client(e)) if refused_as_bad_input(e)) {
+    let mut without = false;
+    if let Err(NdjsonError::Client(error)) = &read
+        && let Some(refused) = refused_as_bad_input(error)
+    {
+        if !args.allow_missing_procedures {
+            let said = refused.detail().to_owned();
+            return Err(CommandError::NoDefinitions { said }.into());
+        }
+        without = true;
         read = ask(None);
     }
     let written = out.flush();
+    if without && read.is_ok() {
+        // A stderr that is gone has nobody to tell.
+        let _ = writeln!(host.stderr, "{MISSING}");
+    }
     let output = match (read, written) {
         (Err(NdjsonError::Client(e)), _) => return Err(e.into()),
         (Err(NdjsonError::Each(e)), _) | (Ok(()), Err(e)) => e,
@@ -67,12 +90,18 @@ pub(super) fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError
     Err(CommandError::Output(output).into())
 }
 
-/// Whether the server refused the request itself: a `bad-input` problem (422), as it answers a
-/// query parameter it doesn't know, and answers before any line. A server that knows
-/// `procedures` never refuses it, so sending the request again without it hides no other error.
-fn refused_as_bad_input(error: &ClientError) -> bool {
-    matches!(error, ClientError::Server(problem)
-        if problem.code() == ExitCode::BadInput && problem.status() == 422)
+/// The server's refusal of the request itself, if it is one: a `bad-input` problem (422), as it
+/// answers a query parameter it doesn't know, and answers before any line. A server that knows
+/// `procedures` never refuses it.
+fn refused_as_bad_input(error: &ClientError) -> Option<&Problem> {
+    match error {
+        ClientError::Server(problem)
+            if problem.code() == ExitCode::BadInput && problem.status() == 422 =>
+        {
+            Some(problem)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -209,10 +238,11 @@ mod tests {
         (problem.status(), serde_json::to_string(&problem).unwrap())
     }
 
-    /// The parameter is dropped only for a server that refuses it as bad input, once, and the
-    /// project never is.
+    /// A server that can't send the definitions may hold some: the export fails, says so and
+    /// writes nothing, unless the flag takes one without them, with a warning. Only then is the
+    /// parameter dropped, once, and the project never is.
     #[test]
-    fn a_server_from_before_procedures_is_asked_again_without_them_and_never_without_the_project() {
+    fn an_export_without_definitions_is_refused_unless_the_flag_takes_it_with_a_warning() {
         let line = TWO_PROJECTS.lines().next().unwrap();
         let old = || problem(ExitCode::BadInput);
         let whole = (200, format!("{line}\n"));
@@ -223,13 +253,36 @@ mod tests {
             let run = rig.run(args);
             (run, targets.try_iter().collect::<Vec<_>>())
         };
-        let (run, targets) = asked(vec![old(), whole.clone()], &["export"]);
-        assert_eq!(run.out(), whole.1);
-        assert_eq!(targets, ["/v1/export?procedures=true", "/v1/export"]);
+        let (run, targets) = asked(vec![old()], &["export"]);
+        assert_eq!((run.code(), run.stdout.as_str()), (ExitCode::BadInput, ""));
+        let said = run.problem();
+        for says in [
+            "can't export procedure definitions, so nothing was exported",
+            "--allow-missing-procedures",
+            "The server said: no such parameter",
+        ] {
+            assert!(said.detail().contains(says), "{says}: {said:?}");
+        }
+        assert_eq!(targets, ["/v1/export?procedures=true"]);
 
-        let project = ["export", "--project", "uwb"];
+        let allow = "--allow-missing-procedures";
+        let (run, targets) = asked(vec![old(), whole.clone()], &["export", allow]);
+        assert_eq!(run.out(), whole.1);
+        assert!(
+            run.stderr.contains("warning") && run.stderr.contains("NO procedure definitions"),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(targets, ["/v1/export?procedures=true", "/v1/export"]);
+        // A server that can send them does, whether or not the flag is there.
+        let (run, targets) = asked(vec![whole.clone()], &["export", allow]);
+        assert_eq!((run.out(), run.stderr.as_str()), (whole.1.as_str(), ""));
+        assert_eq!(targets, ["/v1/export?procedures=true"]);
+
+        let project = ["export", allow, "--project", "uwb"];
         let (run, targets) = asked(vec![old(), old()], &project);
         assert_eq!((run.code(), run.stdout.as_str()), (ExitCode::BadInput, ""));
+        assert_eq!(run.stderr, "");
         assert_eq!(
             targets,
             [

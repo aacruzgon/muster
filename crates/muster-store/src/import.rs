@@ -111,8 +111,9 @@ pub enum ImportError {
     },
     /// A run of a definition in neither the file nor the database.
     #[error(
-        "{task} follows procedure {} version {}, whose definition is missing. An export by a \
-         CLI older than procedures leaves the definitions out: export again with a newer one",
+        "{task} follows procedure {} version {}, whose definition is missing. An export by an \
+         older CLI, or of an older server, leaves the definitions out: export again with both up \
+         to date",
         .pinned.1, .pinned.2
     )]
     MissingProcedure {

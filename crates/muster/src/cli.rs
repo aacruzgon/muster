@@ -184,7 +184,7 @@ pub enum Command {
     #[command(defer(|cmd| cmd.mut_arg("project", |arg| {
         arg.help("Write only this project. The repo mapping and MUSTER_PROJECT never narrow an export")
     })))]
-    Export,
+    Export(ExportArgs),
     /// Server reachability and versions.
     Status,
     /// Health checks: versions, clock skew, stale claims, backups.
@@ -929,6 +929,15 @@ pub struct ImportArgs {
     /// The file's format.
     #[arg(long, value_enum, default_value_t = ImportFormat::Muster)]
     pub from: ImportFormat,
+}
+
+/// `muster export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Export without procedure definitions, with a warning, if the server is too old to send
+    /// them. Otherwise that is refused and nothing is written.
+    #[arg(long)]
+    pub allow_missing_procedures: bool,
 }
 
 /// `muster schema`.

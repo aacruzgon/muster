@@ -98,6 +98,17 @@ pub enum CommandError {
         /// The command.
         verb: &'static str,
     },
+    /// An export from a server that can't send the procedure definitions, without the flag
+    /// that takes one.
+    #[error(
+        "this server can't export procedure definitions, so nothing was exported: it may hold \
+         some, and the file would lack them. Deploy a newer server first, or pass \
+         --allow-missing-procedures to export without them. The server said: {said}"
+    )]
+    NoDefinitions {
+        /// The server's own reason.
+        said: String,
+    },
     /// A command that maps the current repository, run outside one.
     #[error("the current directory isn't in a git repository")]
     NotInRepo,
@@ -153,6 +164,8 @@ pub struct Host<'a> {
     pub stdin: &'a mut dyn Read,
     /// Where the answer goes.
     pub stdout: &'a mut dyn Write,
+    /// Where a warning goes, on a command that succeeds all the same.
+    pub stderr: &'a mut dyn Write,
     /// The directory the command runs in: where the repo-mapping lookup looks.
     pub dir: &'a Path,
     /// The directory of the project cache; none, and nothing is cached.
@@ -194,9 +207,12 @@ pub fn with_stdio(
     let stdin = io::stdin();
     let stdout = io::stdout();
     let (mut input, mut output) = (stdin.lock(), stdout.lock());
+    // Not locked: a command's other threads may write to it too.
+    let mut errors = io::stderr();
     let mut host = Host {
         stdin: &mut input,
         stdout: &mut output,
+        stderr: &mut errors,
         dir: &dir,
         cache,
     };
@@ -351,6 +367,7 @@ mod tests {
         let r = f(&mut Host {
             stdin: &mut input,
             stdout: &mut output,
+            stderr: &mut io::sink(),
             dir: &dir,
             cache: None,
         });
@@ -402,6 +419,7 @@ mod tests {
         let mut host = Host {
             stdin: &mut input,
             stdout: &mut output,
+            stderr: &mut io::sink(),
             dir: &dir,
             cache: None,
         };
