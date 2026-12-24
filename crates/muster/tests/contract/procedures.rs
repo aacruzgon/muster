@@ -1197,6 +1197,9 @@ fn missing_or_malformed_evidence_releases_the_task_saying_why_and_exits_1() {
         assert_eq!(t["procedure"]["step"], json!("build"));
         let note = detail["notes"][0]["body"].as_str().unwrap();
         assert!(note.contains(says) && note.contains("Built it."), "{note}");
+        // A file that is there and doesn't read stays.
+        let kept = script.contains("MUSTER_EVIDENCE").then_some("pr 17\n");
+        assert_eq!(kept_evidence(&ran).as_deref(), kept, "{ran:?}");
     }
 }
 
@@ -1222,8 +1225,8 @@ fn a_run_already_past_its_work_step_is_left_to_the_run() {
 
 /// Where `muster run` says it kept the report, and removes it.
 #[test]
-fn a_moved_runs_unreadable_evidence_is_kept_and_the_note_says_why() {
-    for (write, says) in [
+fn unreadable_evidence_is_kept_and_the_note_says_why() {
+    let cases = [
         (
             r#"echo 'pr 17' > "$MUSTER_EVIDENCE""#,
             "line 1: evidence is KEY=VALUE",
@@ -1232,27 +1235,39 @@ fn a_moved_runs_unreadable_evidence_is_kept_and_the_note_says_why() {
             r#"head -c 65537 /dev/zero | tr '\0' '\n' > "$MUSTER_EVIDENCE""#,
             "it is over 64 KiB",
         ),
-    ] {
+    ];
+    // A run that moved while the command ran is left to itself; one that didn't is refused.
+    for ((write, says), moved) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
         let Some(r) = defined() else { return };
         define(&r, "uwb", FREE);
         r.json(&["--project", "uwb", "create", "t", "--procedure", "free"]);
-        let script = format!(
-            r#"{ORCH} step retry uwb-1 w >/dev/null && {write} && echo 'Built it.' > "$MUSTER_REPORT""#
-        );
+        let retry = if moved {
+            format!("{ORCH} step retry uwb-1 w >/dev/null && ")
+        } else {
+            String::new()
+        };
+        let script = format!(r#"{retry}{write} && echo 'Built it.' > "$MUSTER_REPORT""#);
         let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
-        assert_eq!(ran.code, 0, "{ran:?}");
-        let path = ran
-            .stderr
-            .lines()
-            .find_map(|l| l.split_once("the evidence wasn't recorded; it is in "))
-            .map_or_else(|| panic!("{ran:?}"), |(_, path)| std::path::Path::new(path));
-        assert!(path.is_file(), "{ran:?}");
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(ran.code, i32::from(!moved), "{moved}: {ran:?}");
+        assert!(kept_evidence(&ran).is_some(), "{moved}: {ran:?}");
         let detail = r.json(&["show", "uwb-1", "--notes"]);
         let note = detail["notes"][0]["body"].as_str().unwrap();
-        assert!(note.contains(says), "{says}: {note}");
-        assert!(note.ends_with("Built it.\n"), "{note}");
+        assert!(note.contains("doesn't read and is kept"), "{moved}: {note}");
+        assert!(note.contains(says), "{moved}: {says}: {note}");
+        assert!(note.ends_with("Built it.\n"), "{moved}: {note}");
     }
+}
+
+/// The evidence file `muster run` says it kept, read and removed.
+fn kept_evidence(ran: &Run) -> Option<String> {
+    let path = ran
+        .stderr
+        .lines()
+        .find_map(|l| l.split_once("the evidence wasn't recorded; it is in "))?
+        .1;
+    let text = std::fs::read_to_string(path).unwrap();
+    std::fs::remove_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+    Some(text)
 }
 
 fn kept_report(ran: &Run) -> Option<String> {
@@ -1434,6 +1449,7 @@ fn an_evidence_file_over_64_kib_is_refused_not_cut() {
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(ran.stderr.contains("over 64 KiB"), "{ran:?}");
     assert_eq!(task(&r, "uwb-1")["procedure"]["step"], json!("build"));
+    assert!(kept_evidence(&ran).is_some_and(|text| text.len() > 65536));
 }
 
 #[test]

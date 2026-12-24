@@ -44,8 +44,8 @@
 //! after an accepted pass is only said: the run has the report. When the run is past its
 //! `work` step, or has moved since the command started (sent back to its `work` step, say),
 //! the step isn't the command's to pass: the task is released with the report as a note, and
-//! the run goes on without it; an evidence file that doesn't read is kept, and the note says
-//! why its evidence isn't there. The round the run is in is read before the command starts, for
+//! the run goes on without it. Either way, an evidence file that doesn't read is kept, and
+//! the note says why its evidence isn't there. The round the run is in is read before the command starts, for
 //! that comparison.
 //!
 //! Standard output is the command's: everything here goes to stderr.
@@ -168,8 +168,9 @@ enum RunError {
     /// The command can't be waited for.
     #[error("can't wait for the command")]
     Wait(#[source] io::Error),
-    /// `MUSTER_EVIDENCE` has a line that isn't `KEY=VALUE`, or can't be read.
-    #[error("the evidence file {}: {why}", path.display())]
+    /// `MUSTER_EVIDENCE` has a line that isn't `KEY=VALUE`, is too long, or can't be read.
+    /// Whoever says this keeps the file.
+    #[error("the evidence file {} doesn't read and is kept: {why}", path.display())]
     Evidence { path: PathBuf, why: String },
     /// The server refused the pass of the run's step.
     #[error("`{program}` exited 0, and the pass of `{step}` on {task} was refused: {why}")]
@@ -553,6 +554,10 @@ fn run_instead(
         match release.write(ctx, handover, claimed) {
             Ok(did) => {
                 say(format_args!("{did} {}", claimed.task));
+                // A file that didn't read is in no note, so it stays.
+                if matches!(e, RunError::Evidence { .. }) {
+                    report.keep_evidence();
+                }
                 Err(e.into())
             }
             Err(failed) => {
