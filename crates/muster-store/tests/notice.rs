@@ -204,6 +204,43 @@ fn notices_are_numbered_in_order_and_written_once() {
     });
 }
 
+/// A write of more notices than one request looks up, half of them written before and some
+/// given twice: the rest are written once each, numbered in the order given with no gap, and
+/// only those to a recipient with a push target are owed a push.
+#[test]
+fn a_large_write_leaves_out_its_repeats_wherever_they_are() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        for who in ["mac:w1", "mac:w2"] {
+            seen(&store, who).await;
+        }
+        let rex: PushTarget = "rex".parse().unwrap();
+        let _ = fresh(
+            store
+                .set_push(&ctx("mac:w1"), Some(rex), &response)
+                .await
+                .unwrap(),
+        );
+        // `mac:w3` has never been seen, so it has no record.
+        let who = ["mac:w1", "mac:w2", "mac:w3"];
+        let one = |i: usize| notice(who[i % 3], NoticeKind::Closed, "pj-1", &format!("s{i}"));
+        let before: Vec<NewNotice> = (0..100).filter(|i| i % 2 == 0).map(one).collect();
+        assert_eq!(store.write_notices(before).await.unwrap().len(), 50);
+        let all: Vec<NewNotice> = (0..100).chain(40..60).map(one).collect();
+        let written = store.write_notices(all.clone()).await.unwrap();
+        assert_eq!(numbers(&written), (51..=100).collect::<Vec<u64>>());
+        let sources: Vec<String> = written.iter().map(|n| n.source.clone()).collect();
+        let odd: Vec<String> = (0..50).map(|i| format!("s{}", 2 * i + 1)).collect();
+        assert_eq!(sources, odd);
+        // Written again whole, nothing is, and no number is taken.
+        assert!(store.write_notices(all).await.unwrap().is_empty());
+        assert_eq!(store.notice_counter().await.unwrap().get(), 101);
+        assert_eq!(owing_now(&store).await, [("mac:w1".to_owned(), 1)]);
+    });
+}
+
 #[test]
 fn a_notice_that_doesnt_fit_its_kind_writes_nothing_of_its_batch() {
     run(|| async {

@@ -589,6 +589,18 @@ impl Stmt {
         }
     }
 
+    /// `statement` once for each of `count` items, each `#` in it the item's place from 0, as
+    /// one request: `... = $wanted[#].agent`. The planner serves each from its index, as it does
+    /// a statement sent alone, where a closure over the items (`$wanted.map(|$w| SELECT ...)`)
+    /// scans the table for each on 4.0.1. The places are all it writes into the text.
+    pub(crate) fn for_each(statement: &'static str, count: usize) -> Self {
+        let each = |place: usize| statement.replace('#', &place.to_string());
+        Self {
+            sql: Cow::Owned((0..count).map(each).collect::<Vec<_>>().join("; ")),
+            vars: Vec::new(),
+        }
+    }
+
     /// Binds `param` to `value`.
     #[must_use]
     pub(crate) fn bind(mut self, param: Param, value: impl SurrealValue) -> Self {
