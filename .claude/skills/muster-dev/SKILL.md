@@ -48,7 +48,7 @@ docs are the source of truth, and this skill links to them.
 
 Two machines ([machines.md](references/machines.md)): the **Mac**, where the orchestrator and
 most workers run and deploys start, and the **Debian PC** (`acruzgon@acruzdebian`), which runs
-the live SurrealDB and `musterd` and the three CI runners.
+the live SurrealDB and `musterd` and the four CI runners.
 
 ## Hard rules
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Sets up the three self-hosted runners that run Muster's CI
+# Sets up the four self-hosted runners that run Muster's CI
 # (.github/workflows/ci.yml) for aacruzgon/muster on the Debian PC, the machine
 # that also runs musterd and SurrealDB. It is the CI runner setup of
 # cs4471-dynamism (deploy/ci-runner/setup-runner.sh, 2026-11-23), with Muster's
 # names, caps and hidden paths; see docs/development/pull-requests.md.
 #
-#   sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]
-#   bash setup-runner.sh --dry-run [--instance 1|2|3]  # preview DNS files
+#   sudo bash setup-runner.sh [--instance 1|2|3|4] [TOKEN_FILE]
+#   bash setup-runner.sh --dry-run [--instance 1|2|3|4]  # preview DNS files
 #
 # TOKEN_FILE holds the runner registration token. The script deletes it as soon
 # as it has read it. Without TOKEN_FILE the script asks for the token, hidden.
@@ -14,12 +14,14 @@
 # registers one instance (each instance needs its own):
 #   gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token
 #
-# A runner takes one job at a time, so there are three, all as the same user
+# A runner takes one job at a time, so there are four, all as the same user
 # and with the label muster-ci. --instance 1 (the default) is debian-muster-ci
-# in ~/actions-runner; --instance N (2 or 3) is debian-muster-ci-N in
+# in ~/actions-runner; --instance N (2 to 4) is debian-muster-ci-N in
 # ~/actions-runner-N. Instances 1 and 2 also carry the label heavy, which
 # ci.yml's check job requires, so at most two builds of the workspace run at
-# once; deny and links run on any of the three. Each has its own systemd unit,
+# once. Instance 4 carries light instead: it never takes a check, so the short
+# jobs (scope, deny, links and openapi) always have a runner that isn't an hour
+# into one. Each has its own systemd unit,
 # network namespace, /tmp, cargo home and rustup home, and all run in one
 # slice, ci-muster.slice, whose caps hold for them together. That slice is a
 # child of ci.slice, the budget that every project's CI on this host shares
@@ -62,8 +64,8 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]" >&2
-  echo "       bash setup-runner.sh --dry-run [--instance 1|2|3]" >&2
+  echo "usage: sudo bash setup-runner.sh [--instance 1|2|3|4] [TOKEN_FILE]" >&2
+  echo "       bash setup-runner.sh --dry-run [--instance 1|2|3|4]" >&2
   exit 2
 }
 INSTANCE="1"
@@ -85,13 +87,18 @@ case "$INSTANCE" in
   1) SUFFIX="" ;;
   2) SUFFIX="-2" ;;
   3) SUFFIX="-3" ;;
+  4) SUFFIX="-4" ;;
   *) usage ;;
 esac
 # ci.yml's check job, the workspace's build and tests, runs only on a runner
-# labelled heavy; deny and links run on any. Two heavy runners keep the
+# labelled heavy; the short jobs run on any. Two heavy runners keep the
 # number of Muster builds at once, and so its share of the host's CI budget,
-# at two (HOST-CI-BUDGET.md).
+# at two (HOST-CI-BUDGET.md). The light runner must never be heavy: that is
+# what keeps it free for the short jobs. ci.yml asks for its label only once
+# the repository variable CI_LIGHT_RUNS_ON names it (README.md, "Heavy and
+# light runners").
 HEAVY_INSTANCES=(1 2)
+LIGHT_INSTANCE=4
 
 REPO="aacruzgon/muster"
 RUNNER_USER="muster-ci"
@@ -100,6 +107,7 @@ RUNNER_LABELS="muster-ci"
 for heavy in "${HEAVY_INSTANCES[@]}"; do
   if [[ "$INSTANCE" == "$heavy" ]]; then RUNNER_LABELS="muster-ci,heavy"; fi
 done
+if [[ "$INSTANCE" == "$LIGHT_INSTANCE" ]]; then RUNNER_LABELS="muster-ci,light"; fi
 RUNNER_VERSION="2.338.2"
 RUNNER_SHA256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 # rustup for the CI user. Jobs install the toolchain that rust-toolchain.toml
@@ -156,15 +164,15 @@ PARENT_MEMORY_HIGH="40G"
 PARENT_MEMORY_MAX="44G"
 PARENT_CPU_WEIGHT="20"
 PARENT_IO_WEIGHT="20"
-# Muster's runners, all three, in their own child of ci.slice. Its caps hold
-# for them together: three jobs at once get 32 GB between them, not 42. A cold
+# Muster's runners, all four, in their own child of ci.slice. Its caps hold
+# for them together: four jobs at once get 32 GB between them, not 56. A cold
 # check peaks at 6.8 GiB of anonymous memory, 9.9 GiB with the page cache its
 # linkers read (measured on the PC with 4 build jobs, 2026-11-24), and two run
 # at once on the heavy runners. ci.yml sets CARGO_BUILD_JOBS=8 since
 # 2026-12-08, once the other projects' CI on the PC had finished: 16 rustc and
 # linker processes between the two heavy jobs, the PC's 16 threads. That is an
-# estimated 13 GiB a job with its page cache, so 32G holds two of them and a
-# light job, where 20G was sized for 4 build jobs. At 16 processes per job,
+# estimated 13 GiB a job with its page cache, so 32G holds two of them and the
+# light jobs, where 20G was sized for 4 build jobs. At 16 processes per job,
 # three jobs filled the old 16G slice on 2026-11-24, and the links stalled while
 # the page cache was evicted under them (HOST-CI-BUDGET.md). MemoryHigh keeps
 # ci.slice's ratio (40G of 44G): from 29G the kernel reclaims and slows the
@@ -464,8 +472,8 @@ printf '%s\n' "$RUNNER_PATH" | as_user tee "$RUNNER_DIR/.path" >/dev/null
 
 # 6. Hook and network wrapper -------------------------------------------------
 # Root owns the installed copies, so jobs running as the CI user cannot edit them.
-# Both runners use them. Each copy is written next to its place and renamed
-# over it: bash reads a script while it runs it, so the other runner's
+# Every runner uses them. Each copy is written next to its place and renamed
+# over it: bash reads a script while it runs it, so another runner's
 # ci-netns.sh, and a hook that a job is running, keep reading the old file
 # instead of a half-written one.
 step "Pre-job hook and network wrapper in $LIBEXEC_DIR"
@@ -900,7 +908,7 @@ echo "public DNS configuration visible inside the running unit"
 # leaves it when step 9 restarts it onto the new unit. Stopping a slice stops
 # every unit in it, so it is stopped and deleted only once no process is left
 # in it and no runner's unit names it: after this script has run for the last
-# of the three instances.
+# of the instances.
 old_cgroup="/sys/fs/cgroup/system.slice/$OLD_SLICE"
 if [[ -e "/etc/systemd/system/$OLD_SLICE" || -d "$old_cgroup" ]]; then
   step "Old slice $OLD_SLICE"
