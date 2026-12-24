@@ -112,7 +112,7 @@ fn failure(failed: ImportFailed, check: String) -> CliError {
             error,
             ClientError::Version(VersionError::Missing { .. } | VersionError::Unreadable { .. })
         );
-    // No answer, and every attempt failed before a connection.
+    // No answer, and no attempt got as far as writing its request.
     let never_sent = !cut_off && matches!(error, ClientError::Unreachable { .. });
     let ours = match code {
         _ if committed => ImportFailure::Committed { why: why(&error) },
@@ -476,6 +476,34 @@ mod tests {
             let detail = run.problem().detail().to_owned();
             assert!(detail.contains(says), "{versions:?}: {detail}");
         }
+    }
+
+    /// An import the stand-in answers with `answer`: its exit code and message.
+    fn answered(answer: String) -> (ExitCode, String) {
+        let rig = Rig::new();
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        rig.point_at(stand_in(answer));
+        let run = rig.run(&["import", "tasks.jsonl"]);
+        assert_eq!(run.stdout, "");
+        (run.code(), run.problem().detail().to_owned())
+    }
+
+    fn answer(status: u16, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn an_answer_the_cli_refuses_to_read_says_the_import_may_have_committed() {
+        let headers = format!("X-Padding: {}\r\n", "a".repeat(100 * 1024));
+        let (_, detail) = answered(answer(200, &headers, "{}"));
+        assert!(detail.contains("the import may have committed"), "{detail}");
     }
 
     #[test]

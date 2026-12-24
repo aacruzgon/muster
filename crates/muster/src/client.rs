@@ -10,9 +10,9 @@
 //!   the deadline, and only then is the server unreachable (exit 6). An attempt is
 //!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
-//!   deadline is 5 s, two such attempts. While no attempt has reached the server
-//!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
-//!   (requirement N7). Import adds 70 s to the attempt and overall deadline.
+//!   deadline is 5 s, two such attempts. While no attempt has reached the server (no
+//!   connection was made: refused, host not found, no route, a failed TLS handshake,
+//!   connect timeout) the CLI gives up at 3 s (requirement N7). Import adds 70 s to the attempt and overall deadline.
 //!   The 3 s bound only resolving and connecting: an attempt that
 //!   connects within them has until the 5 s deadline for its answer. A write carries
 //!   one idempotency key, made when the write starts and sent again with every retry,
@@ -36,7 +36,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::io::{self, BufRead as _, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead as _, BufReader, Read};
 use std::time::Instant;
 
 use muster_api::{
@@ -49,6 +49,8 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Connector as _, DefaultConnector};
 
 use crate::config::{Launch, MachineToken, ServerUrl};
 
@@ -622,8 +624,9 @@ impl Client {
     }
 
     /// [`Self::retrying`] with any `attempt`, given the [`Limits`] of each. `cut_off` is set
-    /// once an attempt has failed in a way that doesn't rule out that the request was sent
-    /// ([`never_sent`]), so the server may have applied it; it is never cleared.
+    /// once an attempt has failed after it began to write its request ([`wire`]), so the
+    /// server may have applied it; it is never cleared. Such an attempt has also reached
+    /// the server.
     fn retrying_with<R>(
         &self,
         cut_off: &mut bool,
@@ -634,16 +637,19 @@ impl Client {
         let mut reached = false;
         loop {
             let limits = self.policy.limits(reached, start.elapsed());
+            wire::forget();
             let failure = match attempt(limits) {
                 Ok(reply) => return Ok(reply),
-                Err(e) if is_transport(&e) => e,
-                Err(e) => return Err(ClientError::Request(e)),
+                Err(e) => e,
             };
+            let written = wire::written();
+            // Before any return: an answer ureq refuses to read ends the call at once.
+            *cut_off |= written;
+            if !is_transport(&failure) {
+                return Err(ClientError::Request(failure));
+            }
             let cut = cut_short(&failure, limits, &self.policy);
-            // Resolving and connecting end before the whole attempt does, so a timeout
-            // of the whole comes after a connection, however little time it was given.
-            reached |= !never_reached(&failure);
-            *cut_off |= !never_sent(&failure);
+            reached |= written;
             let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= limit {
@@ -875,7 +881,90 @@ fn agent_for(server: &ServerUrl, config: ureq::config::Config) -> ureq::Agent {
     }
     #[cfg(not(unix))]
     let _ = server;
-    ureq::Agent::new_with_config(config)
+    ureq::Agent::with_parts(
+        config,
+        DefaultConnector::new().chain(wire::Watch),
+        DefaultResolver::default(),
+    )
+}
+
+/// Records whether an attempt began to write its request, which says whether a failed one
+/// may have been applied. An error's kind can't say it: a name that doesn't resolve, a
+/// refused certificate and a reset after the request all come as I/O errors. The record is
+/// this thread's, since ureq connects and writes on the thread that sends the request.
+mod wire {
+    use std::cell::Cell;
+
+    use ureq::Error;
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, NextTimeout, Transport,
+    };
+
+    thread_local! {
+        static WRITTEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Starts an attempt's record.
+    pub(super) fn forget() {
+        WRITTEN.set(false);
+    }
+
+    /// Whether a write has begun since [`forget`].
+    pub(super) fn written() -> bool {
+        WRITTEN.get()
+    }
+
+    /// Records a write, before it is made: one that fails part-way may have sent enough.
+    pub(super) fn record() {
+        WRITTEN.set(true);
+    }
+
+    /// The last connector of a chain: it watches the finished connection, TLS included,
+    /// so a handshake's writes aren't taken for the request's.
+    #[derive(Debug)]
+    pub(super) struct Watch;
+
+    impl<In: Transport> Connector<In> for Watch {
+        type Out = Watched<In>;
+
+        fn connect(
+            &self,
+            _: &ConnectionDetails<'_>,
+            chained: Option<In>,
+        ) -> Result<Option<Self::Out>, Error> {
+            Ok(chained.map(Watched))
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Watched<T>(T);
+
+    impl<T: Transport> Transport for Watched<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+
+        fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+            record();
+            self.0.transmit_output(amount, timeout)
+        }
+
+        fn maybe_await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            self.0.maybe_await_input(timeout)
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            self.0.await_input(timeout)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+
+        fn is_tls(&self) -> bool {
+            self.0.is_tls()
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -896,7 +985,11 @@ mod unix_http {
     use ureq::{Agent, Error};
 
     pub(super) fn agent(path: &Path, config: Config) -> Agent {
-        Agent::with_parts(config, UnixConnector(path.to_owned()), UnixResolver)
+        Agent::with_parts(
+            config,
+            UnixConnector(path.to_owned()).chain(super::wire::Watch),
+            UnixResolver,
+        )
     }
 
     #[derive(Debug)]
@@ -1008,37 +1101,6 @@ const fn is_transport(e: &ureq::Error) -> bool {
             | ureq::Error::ConnectionFailed
             | ureq::Error::Protocol(_)
     )
-}
-
-/// Whether `failure` happened before any connection to the server: nothing listens,
-/// the name doesn't resolve, or the connection wasn't made in time. A server that took
-/// the connection and said nothing, or closed it, was reached.
-fn never_reached(failure: &ureq::Error) -> bool {
-    never_sent(failure)
-        || matches!(failure, ureq::Error::Io(io) if matches!(
-            io.kind(),
-            ErrorKind::NotConnected
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NetworkDown
-                | ErrorKind::AddrNotAvailable
-        ))
-}
-
-/// Whether `failure` can only have come before a connection, so that nothing was sent.
-/// Narrower than [`never_reached`]: an operating system can report an unreachable host or
-/// network on a connection that already carried the request.
-fn never_sent(failure: &ureq::Error) -> bool {
-    match failure {
-        ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
-        ureq::Error::Io(io) => matches!(
-            io.kind(),
-            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-        ),
-        _ => false,
-    }
 }
 
 /// Whether `failure` is the deadline's own timeout: that of an attempt, or of its
@@ -1648,6 +1710,30 @@ mod tests {
         assert_eq!(seen.headers["authorization"], format!("Bearer {TOKEN}"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_request_written_to_a_unix_socket_and_not_answered_is_cut_off() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("muster.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // It takes the request, closes without an answer and is gone.
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            read_request(&mut BufReader::new(&stream)).unwrap();
+        });
+        let client = Client::with_policy(
+            path.to_str().unwrap().parse().unwrap(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:human".parse().unwrap(),
+            None,
+            fast(),
+        );
+        let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+        server.join().unwrap();
+        assert!(failed.cut_off, "{:?}", failed.error);
+        assert_eq!(failed.error.exit_code(), ExitCode::Unreachable);
+    }
+
     #[test]
     fn a_read_names_the_agent_and_the_machine_and_sends_no_key() {
         let server = TestServer::start(vec![ok(r#"{"a":1}"#)]);
@@ -1962,7 +2048,10 @@ mod tests {
             .retrying_with(&mut cut_off, |_| {
                 attempts += 1;
                 match attempts {
-                    1 => Err(ureq::Error::Io(ErrorKind::ConnectionReset.into())),
+                    1 => {
+                        wire::record();
+                        Err(ureq::Error::Io(ErrorKind::ConnectionReset.into()))
+                    }
                     2 => Err(ureq::Error::Io(ErrorKind::ConnectionRefused.into())),
                     _ => Ok(()),
                 }
@@ -2557,48 +2646,94 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failure_before_a_connection_means_the_server_was_never_reached() {
-        assert!(never_reached(&ureq::Error::ConnectionFailed));
-        assert!(never_reached(&ureq::Error::HostNotFound));
-        assert!(never_reached(&ureq::Error::Timeout(ureq::Timeout::Connect)));
-        assert!(never_reached(&ureq::Error::Io(
-            ErrorKind::ConnectionRefused.into()
-        )));
-        assert!(!never_reached(&timeout()));
-        assert!(!never_reached(&ureq::Error::Io(
-            ErrorKind::ConnectionReset.into()
-        )));
-        assert!(!never_reached(&ureq::Error::Io(
-            ErrorKind::UnexpectedEof.into()
-        )));
-    }
-
-    #[test]
-    fn only_an_attempt_that_may_have_been_sent_counts_as_cut_off() {
-        for (kind, sent) in [
-            (ErrorKind::ConnectionRefused, false),
-            (ErrorKind::NotFound, false),
-            (ErrorKind::ConnectionReset, true),
-            // Each of these can also come on a connection that is already open.
-            (ErrorKind::NotConnected, true),
-            (ErrorKind::HostUnreachable, true),
-            (ErrorKind::NetworkUnreachable, true),
-            (ErrorKind::NetworkDown, true),
-            (ErrorKind::AddrNotAvailable, true),
-        ] {
+    fn only_an_attempt_that_began_to_write_counts_as_cut_off() {
+        // The one that writes comes first: its record mustn't outlast it on this thread.
+        for written in [true, false] {
+            // Whatever the error says, one a retry may get past...
             let server = TestServer::start(vec![]);
             let mut attempts = 0;
             let mut cut_off = false;
             client(&server)
                 .retrying_with(&mut cut_off, |_| {
                     attempts += 1;
-                    match attempts {
-                        1 => Err(ureq::Error::Io(kind.into())),
-                        _ => Ok(()),
+                    if attempts > 1 {
+                        return Ok(());
                     }
+                    if written {
+                        wire::record();
+                    }
+                    Err(ureq::Error::Io(ErrorKind::Other.into()))
                 })
                 .unwrap();
-            assert_eq!(cut_off, sent, "{kind:?}");
+            assert_eq!(cut_off, written);
+            // ...and one that ends the call, as an answer ureq refuses to read does.
+            let mut cut_off = false;
+            client(&server)
+                .retrying_with(&mut cut_off, |_| {
+                    if written {
+                        wire::record();
+                    }
+                    Err::<(), _>(ureq::Error::BodyExceedsLimit(1))
+                })
+                .unwrap_err();
+            assert_eq!(cut_off, written);
+        }
+    }
+
+    #[test]
+    fn a_server_no_connection_is_made_to_is_sent_nothing_and_given_up_on_soon() {
+        // A listener that speaks plain HTTP, for a TLS handshake to fail on.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let _ = stream.unwrap().write_all(b"HTTP/1.1 400 X\r\n\r\n");
+            }
+        });
+        let port = RefusingPort::hold();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut servers = vec![
+            format!("http://{}", port.addr()),
+            "http://no-such-host.invalid:7070".to_owned(),
+            // A documentation address: no route to it, or nothing that answers.
+            "http://[2001:db8::1]:7070".to_owned(),
+            format!("https://{plain}"),
+        ];
+        // A socket this user may not open (unless the user is root).
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = dir.path().join("muster.sock");
+            let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::os::unix::net::UnixStream::connect(&path).is_err() {
+                servers.push(path.to_str().unwrap().to_owned());
+            }
+            drop(socket);
+        }
+        for server in servers {
+            // An import's deadline is over 70 s: only `unreachable` ends this soon.
+            let client = Client::with_policy(
+                server.parse().unwrap(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                fast(),
+            );
+            let start = Instant::now();
+            let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+            let took = start.elapsed();
+            let error = failed.error;
+            assert!(!failed.cut_off, "{server}: {error:?}");
+            assert!(!failed.succeeded, "{server}");
+            assert_eq!(
+                error.exit_code(),
+                ExitCode::Unreachable,
+                "{server}: {error:?}"
+            );
+            assert!(took < Duration::from_secs(20), "{server}: {took:?}");
         }
     }
 
