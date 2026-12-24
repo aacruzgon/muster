@@ -11,7 +11,10 @@
 //! which a text's bytes are never fewer than, so reading notes until their characters reach
 //! the cap reads at least the cap's bytes. Of a body and of each note only the first
 //! [`INDEXED_CHARS`] characters are read, which is all the index holds, and count towards the
-//! cap and a page's budget. Each read is one snapshot.
+//! cap and a page's budget. The notes' bodies of one read are fetched in parts, each a reply
+//! under half of [`crate::ConnectOptions::max_reply`]: the cap counts characters, so the kept
+//! notes of 16 tasks can pass 64 MiB of four-byte text (GitHub #588). Each read is one
+//! snapshot.
 
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
@@ -52,6 +55,8 @@ const NOTE_SIZES_OF: &str = "SELECT id, task, task_rev, task_seq, string::len(bo
 /// The same for every task from `$first` to `$last`, a range of one project's tasks.
 const NOTE_SIZES_IN_RANGE: &str = "SELECT id, task, task_rev, task_seq, \
     string::len(body) AS size FROM note WHERE task >= $first AND task <= $last";
+/// What a row of [`NOTE_BODIES`]' reply takes beside its body, more than enough.
+const NOTE_ROW_BYTES: u64 = 256;
 /// The bodies of the notes of `$notes`.
 const NOTE_BODIES: &str =
     "SELECT task, task_rev, task_seq, string::slice(body, 0, $cap) AS body FROM $notes";
@@ -89,8 +94,11 @@ struct NoteBody {
 /// A note's place: its task and its place in the task's history, unique (`note_task`).
 type Place = (TaskId, i64, i64);
 
-/// The notes a task's text keeps, newest first (their records and places), and their length.
-type Kept = BTreeMap<TaskId, (Vec<(RecordId, Place)>, u64)>;
+/// A note a task's text keeps: its record, its place, and its length as it is read.
+type Note = (RecordId, Place, u64);
+
+/// The notes a task's text keeps, newest first, and their length.
+type Kept = BTreeMap<TaskId, (Vec<Note>, u64)>;
 
 /// The task a note's `task` field names.
 fn task_of(record: &RecordId) -> Result<TaskId, Fail> {
@@ -131,32 +139,46 @@ fn kept_notes(sizes: Vec<NoteSize>) -> Result<Kept, Fail> {
                 if total >= cap {
                     break;
                 }
-                let size = note.size.min(indexed_chars());
-                total = total.saturating_add(u64::try_from(size).unwrap_or(0) + 1);
-                kept.push((note.id, (task.clone(), note.task_rev, note.task_seq)));
+                let size = u64::try_from(note.size.min(indexed_chars())).unwrap_or(0);
+                total = total.saturating_add(size + 1);
+                kept.push((note.id, (task.clone(), note.task_rev, note.task_seq), size));
             }
             (task, (kept, total.min(cap)))
         })
         .collect())
 }
 
-/// The bodies of `notes`, by place.
-async fn note_bodies(tx: &Tx, notes: Vec<RecordId>) -> Result<BTreeMap<Place, String>, Fail> {
-    if notes.is_empty() {
-        return Ok(BTreeMap::new());
+/// The bodies of `notes`, by place, read in parts whose replies each come to `reply` bytes
+/// and at most one note more: a character is four bytes at most.
+async fn note_bodies(
+    tx: &Tx,
+    mut notes: Vec<(RecordId, u64)>,
+    reply: u64,
+) -> Result<BTreeMap<Place, String>, Fail> {
+    let mut bodies = BTreeMap::new();
+    while !notes.is_empty() {
+        let fit = within_bytes(
+            notes.iter().map(|(_, chars)| 4 * chars + NOTE_ROW_BYTES),
+            NonZeroU64::new(reply).unwrap_or(NonZeroU64::MIN),
+        );
+        let rest = notes.split_off(fit);
+        let part: Vec<RecordId> = notes.into_iter().map(|(record, _)| record).collect();
+        notes = rest;
+        let stmt = Stmt::new(NOTE_BODIES)
+            .bind(NOTES, part)
+            .bind(CAP, indexed_chars());
+        let mut res = tx.run(stmt).await?;
+        let rows: Vec<NoteBody> = res.take(0)?;
+        for n in rows {
+            bodies.insert((task_of(&n.task)?, n.task_rev, n.task_seq), n.body);
+        }
     }
-    let stmt = Stmt::new(NOTE_BODIES)
-        .bind(NOTES, notes)
-        .bind(CAP, indexed_chars());
-    let mut res = tx.run(stmt).await?;
-    let rows: Vec<NoteBody> = res.take(0)?;
-    rows.into_iter()
-        .map(|n| Ok(((task_of(&n.task)?, n.task_rev, n.task_seq), n.body)))
-        .collect()
+    Ok(bodies)
 }
 
-/// The texts of `ids` that exist, in that order, with the notes `kept` names, each read here.
-async fn texts(tx: &Tx, ids: &[TaskId], kept: Kept) -> Result<Vec<TaskText>, Fail> {
+/// The texts of `ids` that exist, in that order, with the notes `kept` names, each read here,
+/// the notes' bodies in replies of about `reply` bytes at most ([`note_bodies`]).
+async fn texts(tx: &Tx, ids: &[TaskId], kept: Kept, reply: u64) -> Result<Vec<TaskText>, Fail> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -171,11 +193,15 @@ async fn texts(tx: &Tx, ids: &[TaskId], kept: Kept) -> Result<Vec<TaskText>, Fai
         let row: TextRow = decode(row)?;
         read.insert(task_id(row.key)?, (row.title, row.body));
     }
-    let wanted: Vec<RecordId> = kept
+    let wanted: Vec<(RecordId, u64)> = kept
         .values()
-        .flat_map(|(notes, _)| notes.iter().map(|(record, _)| record.clone()))
+        .flat_map(|(notes, _)| {
+            notes
+                .iter()
+                .map(|(record, _, chars)| (record.clone(), *chars))
+        })
         .collect();
-    let mut bodies = note_bodies(tx, wanted).await?;
+    let mut bodies = note_bodies(tx, wanted, reply).await?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let Some((title, body)) = read.remove(id) else {
@@ -183,7 +209,7 @@ async fn texts(tx: &Tx, ids: &[TaskId], kept: Kept) -> Result<Vec<TaskText>, Fai
         };
         let mut text = TaskText::new(id.clone(), title, body);
         if let Some((notes, _)) = kept.get(id) {
-            for (_, place) in notes {
+            for (_, place, _) in notes {
                 let body = bodies.remove(place).unwrap_or_default();
                 if !text.add_older_note(&body) {
                     break;
@@ -197,6 +223,7 @@ async fn texts(tx: &Tx, ids: &[TaskId], kept: Kept) -> Result<Vec<TaskText>, Fai
 
 /// [`crate::Store::task_texts`].
 pub(crate) async fn task_texts(store: &SurrealStore, ids: &[TaskId]) -> StoreResult<Vec<TaskText>> {
+    let reply = store.max_reply() / 2;
     store
         .read(|tx| async move {
             let result = async {
@@ -208,7 +235,7 @@ pub(crate) async fn task_texts(store: &SurrealStore, ids: &[TaskId]) -> StoreRes
                     let rows: Vec<NoteSize> = res.take(0)?;
                     sizes.extend(rows);
                 }
-                texts(&tx, ids, kept_notes(sizes)?).await
+                texts(&tx, ids, kept_notes(sizes)?, reply).await
             }
             .await;
             (tx, result)
@@ -223,6 +250,7 @@ pub(crate) async fn index_texts(
     after: Option<TaskNumber>,
     bytes: NonZeroU64,
 ) -> StoreResult<Vec<TaskText>> {
+    let reply = store.max_reply() / 2;
     store
         .read(|tx| async move {
             let result = async {
@@ -275,7 +303,7 @@ pub(crate) async fn index_texts(
                 tasks.truncate(fit);
                 let ids: Vec<TaskId> = tasks.into_iter().map(|(id, _)| id).collect();
                 kept.retain(|id, _| ids.binary_search(id).is_ok());
-                texts(&tx, &ids, kept).await
+                texts(&tx, &ids, kept, reply).await
             }
             .await;
             (tx, result)

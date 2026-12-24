@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, Credential, IdempotencyKey, Lease, Priority, ProjectName, Revision, Status, Task,
-    TaskId, TaskKind, Title, Versionstamp,
+    AgentId, Credential, IdempotencyKey, Lease, NoteKind, Priority, ProjectName, Revision, Status,
+    Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
@@ -1851,5 +1851,52 @@ fn a_careful_walk_over_a_sparse_table_skips_rereading_rows_ahead() {
                 "sparse={sparse_table} re-queried too often: {sparse_queries} queries (expected <= 20)"
             );
         }
+    });
+}
+
+/// The search index's text reads fetch the notes of a whole batch of tasks, and each task's cap
+/// counts characters, so in four-byte text a batch can pass the reply limit that a task is far
+/// under (GitHub #588): the notes' bodies are read in parts.
+#[test]
+fn texts_whose_notes_together_pass_the_reply_limit_are_read_in_parts() {
+    run(|| async {
+        let Some((_server, store)) = env().await else {
+            return;
+        };
+        let ids = small_tasks(&store).await;
+        let ids = &ids[..16];
+        // 80 KB each, two a task: 2.5 MiB across the batch.
+        let older = "\u{1F600}".repeat(20_000);
+        let newer = "\u{1F680}".repeat(20_000);
+        for id in ids {
+            for note in [&older, &newer] {
+                let _ = fresh(
+                    store
+                        .add_note(
+                            &at("mac:w1", t0()),
+                            id,
+                            NoteKind::Progress,
+                            note.clone(),
+                            &response,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        let want = format!("{newer}\n{older}\n");
+
+        let texts = store.task_texts(ids).await.unwrap();
+        assert_eq!(texts.len(), ids.len());
+        for (text, id) in texts.iter().zip(ids) {
+            assert_eq!(&text.task, id);
+            assert!(text.notes() == want, "{id}: {} bytes", text.notes().len());
+        }
+        let page = store
+            .index_texts(&"uwb".parse().unwrap(), None, NonZeroU64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), usize::try_from(TASKS).unwrap());
+        assert_eq!(page.iter().filter(|t| t.notes() == want).count(), ids.len());
     });
 }
