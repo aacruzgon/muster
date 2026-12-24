@@ -121,6 +121,7 @@ const LOST: &str = "task: a procedure run that doesn't read as one or whose defi
 const DEFINITION: &str = "procedure: a definition that doesn't read as one";
 const SERVES: &str = "task: serves a task that doesn't exist";
 const AWAITS: &str = "task: awaits a task that doesn't exist or doesn't serve its run";
+const UNAWAITED: &str = "task: a live run at a task step that awaits no task";
 const DECISIONS: &str = "task: decisions other than its newest decision event records";
 
 fn damage(statement: String, findings: Vec<(&'static str, String)>) -> Damage {
@@ -204,6 +205,10 @@ fn damaged_audits(runs: &Runs) -> Vec<Damage> {
         damage(
             format!("UPDATE {audited} SET procedure.awaits = 'uwb-99';"),
             vec![(AWAITS, format!("{audited} (awaits task:['uwb', 99])"))],
+        ),
+        damage(
+            format!("UPDATE {audited} SET procedure.awaits = NONE;"),
+            vec![(UNAWAITED, audited)],
         ),
         damage(
             format!("UPDATE {void} SET serves.task = task:['uwb', 99];"),
@@ -293,7 +298,7 @@ async fn restore_test_names_each_damaged_definition_run_audit_and_decision() {
         damaged_definitions(&runs),
     ]
     .concat();
-    assert_eq!(damages.len(), 21);
+    assert_eq!(damages.len(), 22);
     let test = async |(number, damage): (usize, Damage)| {
         let Damage {
             statement,

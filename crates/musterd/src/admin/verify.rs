@@ -188,6 +188,23 @@ pub(crate) struct Failing {
     pub(crate) sample: Vec<String>,
 }
 
+impl Failing {
+    const fn none() -> Self {
+        Self {
+            count: 0,
+            sample: Vec::new(),
+        }
+    }
+
+    /// Counts one more, named by `sample` while there is room for it.
+    fn add(&mut self, sample: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.sample.len() < SAMPLE {
+            self.sample.push(sample());
+        }
+    }
+}
+
 impl fmt::Display for Failing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} record(s): {}", self.count, self.sample.join(", "))?;

@@ -4,7 +4,7 @@
 //! - **A definition** reads as one, keeps `define`'s rules, and is the one its record is named
 //!   for. [`super::runs`] checks that every run names one that exists.
 //! - **`serves`** points at a task, and a run's **`awaits`** at a task that serves its current
-//!   round.
+//!   round. [`super::runs`] checks that a live run at a `task` step has one.
 //! - **A run** stands (`step`, `round`, `ended`) where the task's newest procedure event says,
 //!   and **its decisions** are those its newest decision event records, by number and whether
 //!   each is answered. Every change of either writes such an event with all of it in `after`,
@@ -24,7 +24,7 @@ use muster_core::{EventVerb, ProcedureDef, TaskId};
 use serde_json::{Value, json};
 
 use super::history::array;
-use super::{Failing, Finding, SAMPLE, VerifyError, failing, first};
+use super::{Failing, Finding, VerifyError, failing, first};
 use crate::admin::sql::Sql;
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
@@ -43,6 +43,9 @@ pub(crate) enum ProcedureGap {
     Serves,
     /// A run that awaits a task which doesn't exist, or doesn't serve its current round.
     Awaits,
+    /// A live run at a `task` step that awaits no task ([`super::runs`] finds it, reading each
+    /// step's kind).
+    Unawaited,
     /// A run that isn't where the task's newest procedure event left it, or has none.
     Run,
     /// Decisions that aren't those the task's newest decision event records, or have none.
@@ -59,6 +62,7 @@ impl ProcedureGap {
             }
             Self::Serves => "task: serves a task that doesn't exist",
             Self::Awaits => "task: awaits a task that doesn't exist or doesn't serve its run",
+            Self::Unawaited => "task: a live run at a task step that awaits no task",
             Self::Run => {
                 "task: step, round or ended other than its newest procedure event records, as \
                  in a torn export"
@@ -72,28 +76,24 @@ impl ProcedureGap {
 }
 
 /// The records found to have one gap.
-struct Found {
+pub(super) struct Found {
     gap: ProcedureGap,
     failing: Failing,
 }
 
 impl Found {
-    const fn new(gap: ProcedureGap) -> Self {
-        let failing = Failing {
-            count: 0,
-            sample: Vec::new(),
-        };
-        Self { gap, failing }
-    }
-
-    fn add(&mut self, sample: impl FnOnce() -> String) {
-        self.failing.count += 1;
-        if self.failing.sample.len() < SAMPLE {
-            self.failing.sample.push(sample());
+    pub(super) const fn new(gap: ProcedureGap) -> Self {
+        Self {
+            gap,
+            failing: Failing::none(),
         }
     }
 
-    fn finding(self) -> Option<Finding> {
+    pub(super) fn add(&mut self, sample: impl FnOnce() -> String) {
+        self.failing.add(sample);
+    }
+
+    pub(super) fn finding(self) -> Option<Finding> {
         let Self { gap, failing } = self;
         (failing.count > 0).then_some(Finding::Procedure { gap, failing })
     }

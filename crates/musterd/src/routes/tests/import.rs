@@ -461,6 +461,13 @@ async fn an_import_refuses_a_run_its_definition_or_its_audit_that_doesnt_add_up(
         (
             3,
             "/procedure/awaits",
+            Value::Null,
+            3,
+            "the run of uwb-1: it awaits no task at audit",
+        ),
+        (
+            3,
+            "/procedure/awaits",
             json!("uwb-8"),
             3,
             "missing task uwb-8",

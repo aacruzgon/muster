@@ -36,6 +36,9 @@ pub enum RunError {
     /// An awaited task at a step that spawns none, or of a run that has ended.
     #[error("it awaits a task at {0}, which waits for none")]
     Awaits(String),
+    /// A live run at a `task` step that awaits no task, though entering one spawns it.
+    #[error("it awaits no task at {0}, which waits for one")]
+    Unawaited(String),
     /// A run is live though its task is closed, which ends it.
     #[error("it is live, and its task is closed")]
     Closed,
@@ -102,10 +105,12 @@ impl ProcedureDef {
         if run.authors.len() > TRACKED {
             return Err(RunError::Authors);
         }
-        if run.awaits.is_some() && (run.ended.is_some() || current.kind != StepKind::Task) {
-            return Err(RunError::Awaits(run.step.clone()));
+        let waits = run.ended.is_none() && current.kind == StepKind::Task;
+        match (&run.awaits, waits) {
+            (Some(_), false) => Err(RunError::Awaits(run.step.clone())),
+            (None, true) => Err(RunError::Unawaited(run.step.clone())),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 

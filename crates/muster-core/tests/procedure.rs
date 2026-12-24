@@ -1740,7 +1740,11 @@ fn a_run_its_definition_could_not_have_left_is_refused() {
     run.heads = (1..=64).map(sha).collect();
     run.authors = (0..64).map(|n| agent(&format!("mac:a{n}"))).collect();
     assert_eq!(definition.check_run(&run), Ok(()));
-    // Only a live run at a `task` step awaits a task.
+    // A live run at a `task` step awaits a task, and no other does.
+    let mut lost = world.run.clone();
+    lost.awaits = None;
+    let unawaited = RunError::Unawaited("audit".to_owned());
+    assert_eq!(definition.check_run(&lost), Err(unawaited));
     let awaits = |step: &str| Err(RunError::Awaits(step.to_owned()));
     let mut ended = world.run.clone();
     ended.ended = Some(RunEnd::Detached);
