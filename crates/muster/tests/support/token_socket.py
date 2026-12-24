@@ -421,8 +421,9 @@ def attacker(pid, muster, token, counts, stop, stdout_id=None):
     """Copies what it can of `pid`'s descriptors, first while it is held at `muster`'s
     exec, then, once let go, for as long as it lives: reads every copied socket, pipe
     and file, tries to send a forged socket over every AF_UNIX socket copy, and reads any
-    descriptor received over a copied socket (counted under `socket`). `stdout_id`, if given, is `(st_dev, st_ino)` of the child's standard
-    output pipe, so thefts from it are counted under `stdout` rather than `pipe`."""
+    descriptor received over a copied socket (counted under `socket`). `stdout_id`, if
+    given, is `(st_dev, st_ino)` of the child's standard output pipe, so thefts from it
+    are counted under `stdout` rather than `pipe`."""
     pidfd = os.pidfd_open(pid)
     tried = set()
     stolen_by = {source: bytearray() for source in STOLEN_SOURCES}
