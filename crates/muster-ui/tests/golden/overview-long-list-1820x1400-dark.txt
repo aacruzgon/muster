@@ -1,5 +1,5 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
-  ◆ 2 need you    16 working   ready 5   claimed 16   blocked 2 (2 on you)   deferred 2   closed today 33   health ok · 1 warn
+  ◆ 2 need you    16 working ready 5 claimed 16 blocked 2 deferred 2 closed today 33 health ok · 1 warn 1st mac:alancruz-ad · 1m
 
  NEEDS YOU 2 ────────────────────────────── │ AGENTS 16 · sorted by who needs attention ─────────────────────────────────────────
  ┌────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago

@@ -153,6 +153,11 @@ pub const MIGRATIONS: &[Migration] = &[
         "0014_search_index_cap",
         include_str!("../../../schema/migrations/0014_search_index_cap.surql"),
     ),
+    Migration::new(
+        SchemaVersion(15),
+        "0015_notice_detail",
+        include_str!("../../../schema/migrations/0015_notice_detail.surql"),
+    ),
 ];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
@@ -468,7 +473,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(14));
+        assert_eq!(latest(), SchemaVersion(15));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the

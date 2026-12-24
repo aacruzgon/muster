@@ -191,6 +191,7 @@
       "fields": {
         "agent": "DEFINE FIELD agent ON notice TYPE string PERMISSIONS FULL",
         "created_at": "DEFINE FIELD created_at ON notice TYPE datetime PERMISSIONS FULL",
+        "detail": "DEFINE FIELD detail ON notice TYPE none | string PERMISSIONS FULL",
         "event": "DEFINE FIELD event ON notice TYPE none | record<event> PERMISSIONS FULL",
         "health": "DEFINE FIELD health ON notice TYPE none | object PERMISSIONS FULL",
         "health.check": "DEFINE FIELD health.check ON notice TYPE string PERMISSIONS FULL",

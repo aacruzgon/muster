@@ -23,7 +23,7 @@ use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::proxy::FaultProxy;
 use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
 use musterd::config::Config;
-use musterd::{AppState, serve};
+use musterd::{AppState, ClockState, Vitals, serve};
 use serde::de::DeserializeOwned;
 
 use super::Host;
@@ -135,6 +135,7 @@ pub struct Rig {
     proxy: Option<FaultProxy>,
     /// What a request is given beyond the CLI's own times.
     patience: Duration,
+    vitals: Arc<Vitals>,
 }
 
 impl Rig {
@@ -150,7 +151,7 @@ impl Rig {
             .unwrap();
         let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
         let store = Arc::new(MemStore::new(clock.clone()));
-        let addr = serve_on_loopback(&runtime, &clock, &store);
+        let (addr, vitals) = serve_on_loopback(&runtime, &clock, &store);
         let rig = Self {
             runtime,
             addr,
@@ -159,6 +160,7 @@ impl Rig {
             home: tempfile::tempdir().unwrap(),
             proxy: None,
             patience: Duration::ZERO,
+            vitals,
         };
         rig.point_at(addr);
         std::fs::create_dir_all(rig.work()).unwrap();
@@ -191,6 +193,17 @@ impl Rig {
             client: ctx.client.waiting(self.patience),
             ..ctx
         }
+    }
+
+    /// Makes the server's clock guard say its clock is behind the change feed, or in step
+    /// again: while it is behind, the server refuses writes as busy (exit 5), as a
+    /// restarted `musterd` does until its first reading of the feed.
+    pub fn clock_behind_feed(&self, behind: bool) {
+        self.vitals.set_clock(if behind {
+            ClockState::BehindFeed
+        } else {
+            ClockState::InStep
+        });
     }
 
     /// The fault proxy.
@@ -411,7 +424,7 @@ fn serve_on_loopback(
     runtime: &tokio::runtime::Runtime,
     clock: &MemClock,
     store: &Arc<MemStore>,
-) -> SocketAddr {
+) -> (SocketAddr, Arc<Vitals>) {
     let config = Config::parse(
         r#"
 bind = "100.99.23.103:7070"
@@ -440,13 +453,14 @@ database_user = "musterd"
     ));
     let shared = clock.clone();
     let state = AppState::new(Arc::clone(store), config).with_clock(Arc::new(move || shared.now()));
+    let vitals = Arc::clone(state.vitals());
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let _enter = runtime.enter();
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     runtime.spawn(serve(listener, state, auth, std::future::pending()));
-    addr
+    (addr, vitals)
 }
 
 /// Runs the command `command` names, as `commands::run` would, with `host`.

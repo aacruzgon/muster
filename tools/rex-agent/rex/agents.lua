@@ -120,6 +120,11 @@ local function read_first_line(path)
   return chunk:match("^([^\r\n]*)")
 end
 
+-- Into the server's log. `rex.log` from an action shows up nowhere (Rex 1.0.1); `print` does.
+local function log(msg)
+  print("agents: " .. msg)
+end
+
 local function decode_json(text)
   if type(text) ~= "string" or text == "" then return nil end
   local val = rex.json.decode(text)
@@ -362,7 +367,7 @@ local function remote_panes(server, timeout)
   -- Rex prints an empty Lua table as {}; any other object isn't a list of panes.
   local list = (out:match("^%s*%[") or out:match("^%s*{%s*}%s*$")) and decode_json(out)
   if not list then
-    rex.log("agents: `rex do` on " .. (server or "the Mac") .. " answered with no list of panes: "
+    log("`rex do` on " .. (server or "the Mac") .. " answered with no list of panes: "
             .. cap_utf8(one_line(out), MAX_TITLE_CHARS))
     return nil, "rex gave no list of panes"
   end
@@ -380,6 +385,16 @@ local function remote_panes(server, timeout)
   return panes
 end
 
+-- The last line of `s` that isn't blank, or nil. Line by line: an unanchored pattern for it
+-- takes time in the square of each line's length.
+local function last_line(s)
+  local last
+  for l in s:gmatch("[^\r\n]+") do
+    if l:find("%S") then last = l end
+  end
+  return last
+end
+
 -- The Muster task of each worker on `host`, by its block id, from one `rex-agent --host` call:
 -- Debian's run folders are on Debian. Its `task` column is "<id> <status>", with no title.
 -- `--no-check` only reads them: checking panes waits 2 s for each worker whose pane is gone,
@@ -389,8 +404,8 @@ local function remote_claims(host)
                           { cwd = "/", env = CLEAN_ENV, timeout = DEBIAN_CLAIMS_TIMEOUT })
   if not r or not r.ok or r.timed_out then
     local why = tostring(err)
-    if r then why = r.timed_out and "no answer in time" or (r.stderr or ""):match("([^\r\n]+)%s*$") end
-    rex.log("agents: no task ids from " .. host .. ": " .. cap_utf8(one_line(why), MAX_TITLE_CHARS))
+    if r then why = r.timed_out and "no answer in time" or last_line(r.stderr or "") end
+    log("no task ids from " .. host .. ": " .. cap_utf8(one_line(why), MAX_TITLE_CHARS))
     return {}
   end
   local claims, live = {}, {}

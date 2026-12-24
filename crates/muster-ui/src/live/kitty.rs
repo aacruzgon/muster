@@ -312,6 +312,21 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// The cap is 1024: that many files are kept for a terminal that is behind, and one
+    /// more removes the older half.
+    #[test]
+    fn up_to_1024_files_are_kept_and_one_more_removes_the_older_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        let files = Files::default();
+        let create = |n: usize| files.create(dir.path().join(n.to_string()), b"x").unwrap();
+        (0..1024).for_each(create);
+        assert_eq!(count(), 1024, "one of them may still be read");
+        create(1024);
+        assert_eq!(count(), 513);
+        assert!(!dir.path().join("511").exists() && dir.path().join("512").exists());
+    }
+
     #[test]
     fn files_a_terminal_never_takes_dont_pile_up_and_none_is_made_after_the_end() {
         let dir = tempfile::tempdir().unwrap();

@@ -705,6 +705,48 @@ fn a_void_rounds_verdict_is_refused() {
     }
 }
 
+/// A `task` step the run isn't at has no round to call void, so its verdict is refused as the
+/// wrong step, as its failure is: without a token, and with that of an audit a new head voided.
+#[test]
+fn a_verdict_of_another_step_is_the_wrong_step() {
+    let head = sha(1);
+    let fields = evidence("audit", &head);
+    let wrong = |current: &str| {
+        Err(GateError::WrongStep {
+            current: current.into(),
+            requested: "audit".into(),
+        })
+    };
+    for at in ["ci", "merge"] {
+        let world = World::at(at, &head);
+        let refused = world.decide(
+            REPORTER,
+            &Credential::NoToken,
+            None,
+            passing("audit", &fields),
+        );
+        assert_eq!(refused, wrong(at));
+    }
+
+    let mut world = World::at("audit", &head);
+    let change = world
+        .decide(
+            REPORTER,
+            &Credential::NoToken,
+            None,
+            StepAction::Head(&sha(2)),
+        )
+        .unwrap();
+    world.store(change, "mac:auditor-2");
+    let voided = world.decide(
+        "mac:auditor-1",
+        &holding(1),
+        Some(0),
+        passing("audit", &fields),
+    );
+    assert_eq!(voided, wrong("ci"));
+}
+
 fn forced(world: &World, action: StepAction<'_>) -> Result<StepChange, GateError> {
     let live = world.audits.len().checked_sub(1);
     world.decide(REPORTER, &Credential::Force, live, action)

@@ -40,13 +40,16 @@ pub enum NoticeKind {
     TakenBack,
     /// To the holder: another agent added a note to the task.
     NoteAdded,
-    /// A run changed step or ended.
+    /// To subscribers that name it: a run passed, failed, was reset, breached, detached or
+    /// abandoned.
     Step,
-    /// A decision needs its addressee.
+    /// To the agent a decision is addressed to; for one to a person, to subscribers that name
+    /// it: it was raised, or a run reached its `decision` step with it open.
     Decision,
-    /// The asker's question was answered.
+    /// To the asker: its decision was answered.
     Answered,
-    /// A holder's work was sent back or its round voided.
+    /// To the holder: the run went back to its `work` step, or made void the round of the
+    /// spawned task it holds.
     SentBack,
 }
 
@@ -106,6 +109,14 @@ impl NoticeKind {
     /// Whether a notice of this kind names a task: all but `health`.
     pub const fn names_a_task(self) -> bool {
         !matches!(self, Self::Health)
+    }
+
+    /// Whether a notice of this kind may say more than its kind does ([`NoticeDetail`]).
+    pub const fn takes_a_detail(self) -> bool {
+        matches!(
+            self,
+            Self::Step | Self::Decision | Self::Answered | Self::SentBack
+        )
     }
 
     /// The wire name, such as `lease_expiring`.
@@ -202,6 +213,58 @@ pub struct HealthChange {
     pub detail: String,
 }
 
+/// What a run's or a decision's notice says after its task, such as `pr: ci → audit (head
+/// 3f2a1c9)`: one line, at most [`NoticeDetail::MAX_CHARS`] characters. It can quote what an
+/// agent wrote (a reason, a question, an answer), so runs of whitespace become one space and
+/// other control characters go; longer text ends with `…`, and the whole of it is in the task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct NoticeDetail(String);
+
+impl NoticeDetail {
+    /// The most characters. A `rex` push of 100 notices is one argument, of at most 128 KiB on
+    /// Linux: at four bytes a character this leaves 500 bytes of each line for the rest.
+    pub const MAX_CHARS: usize = 200;
+
+    /// `text` as a notice shows it.
+    pub fn new(text: &str) -> Self {
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            let start = line.len();
+            if start > 0 {
+                line.push(' ');
+            }
+            let bare = line.len();
+            line.extend(word.chars().filter(|c| !c.is_control()));
+            if line.len() == bare {
+                line.truncate(start);
+            }
+        }
+        if line.chars().count() > Self::MAX_CHARS {
+            line = line.chars().take(Self::MAX_CHARS - 1).collect();
+            line.push('…');
+        }
+        Self(line)
+    }
+
+    /// The line.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for NoticeDetail {
+    fn from(text: String) -> Self {
+        Self::new(&text)
+    }
+}
+
+impl From<NoticeDetail> for String {
+    fn from(detail: NoticeDetail) -> Self {
+        detail.0
+    }
+}
+
 /// A notice to be written into its recipient's inbox: everything but its number, which
 /// the store gives it from `counter:notices` as it writes it.
 ///
@@ -227,6 +290,9 @@ pub struct NewNotice {
     pub created_at: Timestamp,
     /// For `health` only: the change.
     pub health: Option<HealthChange>,
+    /// For `step`, `decision`, `answered` and `sent_back` only: what it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<NoticeDetail>,
 }
 
 /// A notice whose fields don't agree with its kind: a bug in what made it.
@@ -242,11 +308,15 @@ pub enum NoticeShape {
     /// A `health` notice has no change, or another kind has one.
     #[error("a {0} notice's health change is missing or out of place")]
     Health(NoticeKind),
+    /// A notice of a kind that isn't a run's or a decision's has a detail.
+    #[error("a {0} notice has a detail")]
+    Detail(NoticeKind),
 }
 
 impl NewNotice {
     /// Checks that the fields agree with the kind: a task exactly when the kind names
-    /// one, and a health change exactly for `health`.
+    /// one, a health change exactly for `health`, and a detail only for a run's or a
+    /// decision's kinds.
     ///
     /// # Errors
     /// The first disagreement.
@@ -254,6 +324,9 @@ impl NewNotice {
         let health = matches!(self.kind, NoticeKind::Health);
         if health != self.health.is_some() {
             return Err(NoticeShape::Health(self.kind));
+        }
+        if self.detail.is_some() && !self.kind.takes_a_detail() {
+            return Err(NoticeShape::Detail(self.kind));
         }
         match (self.kind.names_a_task(), self.task.is_some()) {
             (true, false) => Err(NoticeShape::NoTask(self.kind)),
@@ -274,6 +347,7 @@ impl NewNotice {
             source: self.source,
             created_at: self.created_at,
             health: self.health,
+            detail: self.detail,
         }
     }
 }
@@ -297,6 +371,9 @@ pub struct Notice {
     pub created_at: Timestamp,
     /// For `health` only: the change.
     pub health: Option<HealthChange>,
+    /// For `step`, `decision`, `answered` and `sent_back` only: what it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<NoticeDetail>,
 }
 
 /// The most notices one read of an inbox answers (docs/notices.md, "Fetching").
@@ -516,6 +593,7 @@ mod tests {
             source: "x".into(),
             created_at: Timestamp::UNIX_EPOCH,
             health: None,
+            detail: None,
         }
     }
 
@@ -544,9 +622,39 @@ mod tests {
         let mut ready = notice(NoticeKind::Ready);
         ready.health = Some(change);
         assert_eq!(ready.check(), Err(NoticeShape::Health(NoticeKind::Ready)));
+        for kind in NoticeKind::ALL {
+            let mut detailed = notice(kind);
+            detailed.detail = Some(NoticeDetail::new("pr: ci → audit"));
+            let run = [
+                NoticeKind::Step,
+                NoticeKind::Decision,
+                NoticeKind::Answered,
+                NoticeKind::SentBack,
+            ];
+            match kind {
+                NoticeKind::Health => {}
+                _ if run.contains(&kind) => assert_eq!(detailed.check(), Ok(()), "{kind}"),
+                _ => assert_eq!(detailed.check(), Err(NoticeShape::Detail(kind))),
+            }
+        }
         let numbered = notice(NoticeKind::Ready).numbered(NoticeNumber::new(7));
         assert_eq!(numbered.number.get(), 7);
         assert_eq!(numbered.kind, NoticeKind::Ready);
+    }
+
+    #[test]
+    fn a_detail_is_one_line_of_at_most_200_characters() {
+        let of = |text: &str| NoticeDetail::new(text).as_str().to_owned();
+        assert_eq!(
+            of("  ship\n\tit?\u{1b}[31m \u{7} now\r\n"),
+            "ship it?[31m now"
+        );
+        let full = "é".repeat(200);
+        assert_eq!(of(&full), full);
+        assert_eq!(of(&format!("{full}é")), format!("{}…", "é".repeat(199)));
+        // As stored and read back.
+        let long = NoticeDetail::new(&"a b\n".repeat(200));
+        assert_eq!(NoticeDetail::new(long.as_str()), long);
     }
 
     #[test]
