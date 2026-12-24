@@ -903,6 +903,21 @@ mod tests {
             now + SignedDuration::from_secs(7_199) + SignedDuration::from_millis(652);
         let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
         assert_eq!(kept.get(), SignedDuration::from_secs(7_200));
+        // A part of a second over a whole one, however small or near half, rounds up, not to
+        // the nearest second and not past what a clock shows.
+        for over in [
+            SignedDuration::from_nanos(1),
+            SignedDuration::from_micros(1),
+            SignedDuration::from_millis(400),
+            SignedDuration::from_millis(500),
+        ] {
+            held.lease_until = now + SignedDuration::from_secs(7_200) + over;
+            let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
+            assert_eq!(kept.get(), SignedDuration::from_secs(7_201), "{over:?}");
+        }
+        held.lease_until = now + SignedDuration::from_secs(7_200);
+        let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
+        assert_eq!(kept.get(), SignedDuration::from_secs(7_200));
         // Under a second left is a second at least, which is less than was asked.
         held.lease_until = now + SignedDuration::from_millis(500);
         assert_eq!(
