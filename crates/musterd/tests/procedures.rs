@@ -32,7 +32,7 @@ const PERSON: &str = "mac:human";
 const HEAD: &str = "1111111111111111111111111111111111111111";
 
 fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -40,7 +40,7 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// `musterd`'s routes on a migrated scratch server, with the document they are checked against.

@@ -63,7 +63,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn as_user(endpoint: &str, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{endpoint}"),
         NAMESPACE,
         DATABASE,
@@ -71,7 +71,7 @@ fn as_user(endpoint: &str, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A server migrated by `muster_admin`; `None` to skip.

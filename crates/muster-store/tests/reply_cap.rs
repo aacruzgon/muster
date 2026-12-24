@@ -41,7 +41,7 @@ const CAP: usize = 1 << 20;
 const TASKS: u32 = 20;
 
 fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -49,7 +49,7 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A migrated server and a store on it whose connection takes replies up to [`CAP`].

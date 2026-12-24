@@ -55,7 +55,7 @@ struct Server {
 }
 
 fn options(address: &str, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{address}"),
         NAMESPACE,
         DATABASE,
@@ -63,7 +63,7 @@ fn options(address: &str, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// `musterd.toml`, its `backup.env` with one passed export, and a `surrealdb` cgroup with

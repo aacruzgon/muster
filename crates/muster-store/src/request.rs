@@ -366,8 +366,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = format!("surrealkv://{}", dir.path().join("db").display());
         run(move || async move {
-            let options =
-                ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
+            let options = crate::surreal::tests::patient(ConnectOptions::new(
+                endpoint,
+                "muster",
+                "main",
+                Credentials::Unauthenticated,
+            ));
             concurrent_requests_with_one_key_write_once(migrated(options).await).await;
         });
     }
@@ -459,8 +463,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = format!("surrealkv://{}", dir.path().join("db").display());
         run(move || async move {
-            let options =
-                ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
+            let options = crate::surreal::tests::patient(ConnectOptions::new(
+                endpoint,
+                "muster",
+                "main",
+                Credentials::Unauthenticated,
+            ));
             many_requests_with_one_key_write_once(&migrated(options).await, 30).await;
         });
     }

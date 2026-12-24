@@ -53,7 +53,7 @@ async fn setup() -> Option<(ScratchServer, SurrealStore)> {
 
 /// Options for `server` as `login`.
 fn as_user(server: &ScratchServer, login: &muster_testkit::surreal::Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -61,7 +61,7 @@ fn as_user(server: &ScratchServer, login: &muster_testkit::surreal::Login) -> Co
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A store on `server`, signed in as `musterd`.

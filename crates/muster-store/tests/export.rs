@@ -63,7 +63,12 @@ fn fresh<T>(w: Written<T>) -> T {
 }
 
 async fn embedded_store(endpoint: &str) -> SurrealStore {
-    let options = ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
+    let options = muster_testkit::surreal::patient(ConnectOptions::new(
+        endpoint,
+        "muster",
+        "main",
+        Credentials::Unauthenticated,
+    ));
     let conn = Connection::open(&options).await.unwrap();
     let _ = migrate::migrate(&conn).await.unwrap();
     SurrealStore::from_connection(conn, options).await.unwrap()

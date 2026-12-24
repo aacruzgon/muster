@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use muster_store::ConnectOptions;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,6 +42,17 @@ pub const VERSION_ENV: &str = "MUSTER_SURREAL_VERSION";
 pub const NAMESPACE: &str = "muster";
 /// The database production uses (docs/security.md).
 pub const DATABASE: &str = "main";
+/// The deadline a test's store call gets instead of production's 2 seconds
+/// ([`muster_store::TRANSACTION_TIMEOUT`]). A debug build on a starved runner passes 2 seconds
+/// on ordinary writes, and a test that isn't about the deadline fails there with nothing wrong
+/// (GitHub #851). A test of the deadline sets its own.
+pub const TEST_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `options` with [`TEST_TRANSACTION_TIMEOUT`] as their deadline.
+pub fn patient(mut options: ConnectOptions) -> ConnectOptions {
+    options.transaction_timeout = TEST_TRANSACTION_TIMEOUT;
+    options
+}
 
 /// The flags production's `muster-surreal` unit gives `surreal start`, besides its address and
 /// data path (docs/security.md, docs/operations.md): no default namespace or database, the

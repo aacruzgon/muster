@@ -76,7 +76,7 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
         return;
     };
     let options = |user: &muster_testkit::surreal::Login| {
-        ConnectOptions::new(
+        muster_testkit::surreal::patient(ConnectOptions::new(
             format!("ws://{}", server.address()),
             NAMESPACE,
             DATABASE,
@@ -84,7 +84,7 @@ async fn import_marker_recovers_search_and_adjacent_notices_once_even_after_rest
                 username: user.username.clone(),
                 password: Password::new(user.password.clone()),
             },
-        )
+        ))
     };
     let admin = Connection::open(&options(server.muster_admin().unwrap()))
         .await
