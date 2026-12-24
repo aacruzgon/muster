@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -792,7 +793,7 @@ class CloseBase(Base):
         super().setUp()
         # A short path: unix socket paths top out near 100 bytes.
         self.sockdir = tempfile.mkdtemp(prefix="cx")
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.sockdir, ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(self.sockdir, ignore_errors=True))
         self.sock = os.path.join(self.sockdir, "s")
         self.events = []
         ra = self.ra
@@ -901,7 +902,7 @@ class CodexTurnBase(PoolBase):
     def setUp(self):
         super().setUp()
         self.sockdir = tempfile.mkdtemp(prefix="cx")
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.sockdir, ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(self.sockdir, ignore_errors=True))
         self.sock = os.path.join(self.sockdir, "s")
         self.set_config(pools={"codex": {"agent": "codex"}}, hosts={})
         p = mock.patch.object(self.ra, "pane_alive", lambda meta: False)
@@ -925,7 +926,7 @@ class CodexTurnPoolTest(CodexTurnBase):
             self.tmp_run_remove("cx")
 
     def tmp_run_remove(self, name):
-        __import__("shutil").rmtree(os.path.join(self.mine, "runs", name))
+        shutil.rmtree(os.path.join(self.mine, "runs", name))
 
     def test_an_idle_or_completed_one_doesnt(self):
         for thread_status, turn_status in (("idle", "completed"), ("active", "completed")):
@@ -1551,8 +1552,7 @@ class ClosingMarkerEnvironmentTest(CloseBase):
             self.assertTrue(seen["closing"], tell_env)
 
     def tmp_cleanup_worker(self):
-        shutil_rmtree = __import__("shutil").rmtree
-        shutil_rmtree(os.path.join(os.environ["REX_AGENT_HOME"], "runs", "cx"), ignore_errors=True)
+        shutil.rmtree(os.path.join(os.environ["REX_AGENT_HOME"], "runs", "cx"), ignore_errors=True)
 
     def test_same_environment_still_holds(self):
         seen = self.check_during_close(env_without_locale(LANG="en_CA.UTF-8"),
@@ -1716,6 +1716,20 @@ class ClosingMarkerStartTest(CloseBase):
         with mock.patch.object(self.ra, "proc_start", lambda pid: ""), \
                 mock.patch.object(self.ra, "pid_alive", lambda pid: False):
             self.assertFalse(self.ra.closing_in_progress(d))  # a dead pid still clears it
+
+    def test_proc_start_reads_a_name_that_is_not_utf_8(self):
+        proc = os.path.join(self.tmp.name, "proc")
+        os.makedirs(os.path.join(proc, "123"))
+        fields = ["S", "1", "123", "123", "0", "-1", "4194560", "1", "0", "0", "0", "1", "2", "0", "0",
+                  "20", "0", "1", "0", "987654", "1000", "2"]
+        with open(os.path.join(proc, "123", "stat"), "wb") as f:
+            # A non-ASCII name cut at 15 bytes can end in the middle of a character.
+            f.write(b"123 (\xc3\xa9\xe2\x82) " + " ".join(fields).encode() + b"\n")
+        with mock.patch.object(self.ra, "PROC", proc):
+            self.assertEqual(self.ra.proc_start(123), "987654")
+            with open(os.path.join(proc, "123", "stat"), "wb") as f:
+                f.write(b"123 (x) S 1 2 3 \xff\xfe\n")  # too short, and not text: no start time
+            self.assertEqual(self.ra.proc_start(123), "")
 
     def test_proc_start_reads_the_ticks_from_proc_on_linux(self):
         proc = os.path.join(self.tmp.name, "proc")

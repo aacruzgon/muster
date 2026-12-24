@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1746,6 +1747,24 @@ class CodexWatcherRestartTest(DeliverBase):
             self.watch_codex("t19", turns=turns, events=[ended])
         self.assertEqual(states, ["working"])
 
+    def test_a_report_is_not_the_newest_when_a_later_turn_has_ended_too(self):
+        d = self.running("t20", state="working")
+        turns, states = [self.turn("u1")], []
+        real = self.ra.codex_turn_muster
+
+        def muster(*args):
+            states.append(self.ra.load_status(d)["state"])
+            return real(*args)
+
+        def ended():  # u1 and u2 both ended while the watcher was busy with something else
+            turns[:] = [self.turn("u2", "two"), self.turn("u1", "one")]
+            return {"method": "turn/completed", "params": {"threadId": "th-1", "turn": turns[1]}}
+
+        with mock.patch.object(self.ra, "codex_turn_muster", muster):
+            self.watch_codex("t20", turns=turns, events=[ended])
+        # Only u1 is reported here: u2's own event is what leaves the worker done.
+        self.assertEqual(states, ["working"])
+
     # ---- `status` and `wait` in a sandbox
 
     def sandboxed(self, name, **meta):
@@ -1784,6 +1803,21 @@ class CodexWatcherRestartTest(DeliverBase):
             for p, mode in modes:
                 os.chmod(p, mode)
 
+    def test_a_sandboxed_status_records_no_return_from_blocked_to_working(self):
+        d = self.sandboxed("s7", pidns="pid:[1]", state="blocked", agent="claude")
+        before = self.files(d)
+        with mock.patch.object(self.ra, "rex_program_status", lambda m: {"state": "working"}):
+            self.assertEqual(self.ra.snapshot("s7")["state"], "working")  # what it sees
+        self.assertEqual(self.files(d), before)  # and no more
+
+    def test_a_watcher_is_not_started_on_the_word_of_the_callers_old_meta(self):
+        d = self.codex("s8", pidns="pid:[1]")  # now in a sandbox's hands
+        self.ra.ensure_codex_watcher(d, "s8", {"agent": "codex"}, restart=True)  # read before
+        self.assertEqual(self.started, [])
+        d = self.codex("s9", pidns=None)  # now the host's own
+        self.ra.ensure_codex_watcher(d, "s9", {"agent": "codex", "pidns": "pid:[1]"}, restart=True)
+        self.assertEqual(self.started, ["s9"])
+
     def test_a_status_from_another_pid_namespace_only_reports(self):
         d = self.sandboxed("s2", pidns="pid:[1]")
         self.assert_only_reports(d, "s2")
@@ -1812,6 +1846,172 @@ class CodexWatcherRestartTest(DeliverBase):
         d = self.codex("s6", gave_up=False)
         self.assertTrue(self.ra.register_codex_watcher(d, "s6"))
         self.assertEqual(recorded(d), here)
+
+    # ---- a sandbox that has ended, and what a `tell` from one may do (GitHub #876)
+
+    INIT = "pid:[4026531836]"  # the initial pid namespace: the only one that sees the others
+
+    def fake_proc(self, namespaces):
+        """A /proc whose processes, by pid, are in the given namespaces; the host's is INIT."""
+        proc = os.path.join(self.tmp.name, "proc")
+        shutil.rmtree(proc, ignore_errors=True)
+        for pid, ns in namespaces.items():
+            os.makedirs(os.path.join(proc, str(pid), "ns"))
+            os.symlink(ns, os.path.join(proc, str(pid), "ns", "pid"))
+        patches = [mock.patch.object(self.ra, "PROC", proc),
+                   mock.patch.object(self.ra, "pid_namespace", lambda: self.INIT)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return proc
+
+    def test_the_host_looks_after_a_run_whose_sandbox_has_ended(self):
+        self.fake_proc({1: self.INIT, 2: self.INIT})  # nothing left in pid:[99]
+        d = self.sandboxed("n1", pidns="pid:[99]")
+        self.assertEqual(self.ra.snapshot("n1")["state"], "blocked")
+        # Its watcher died with the sandbox: another starts (and its lease keeper, for the claim).
+        self.assertEqual([c for c in self.live.values() if "codex-watch n1" in c].__len__(), 1)
+        self.assertEqual(self.ra.read_json(os.path.join(d, "meta.json"))["pidns"], self.INIT)
+
+    def test_the_host_leaves_a_run_whose_sandbox_has_a_process_left(self):
+        self.fake_proc({1: self.INIT, 7: "pid:[99]"})
+        d = self.sandboxed("n2", pidns="pid:[99]")
+        self.assert_only_reports(d, "n2")
+
+    def test_a_process_of_ours_whose_namespace_cannot_be_read_may_be_the_sandbox(self):
+        self.fake_proc({1: self.INIT, 7: "pid:[99]"})
+        real_readlink = os.readlink
+
+        def readlink(path, *a, **kw):
+            if "/7/" in path:
+                raise PermissionError(13, "denied")
+            return real_readlink(path, *a, **kw)
+
+        with mock.patch.object(self.ra.os, "readlink", readlink):
+            self.assertFalse(self.ra.pidns_ended("pid:[99]"))
+            other = os.getuid() + 1
+            with mock.patch.object(self.ra.os, "getuid", lambda: other):
+                self.assertTrue(self.ra.pidns_ended("pid:[99]"))  # another user's: not a sandbox of ours
+
+    def test_only_the_initial_namespace_can_say_a_sandbox_has_ended(self):
+        self.fake_proc({1: "pid:[5]"})
+        self.assertTrue(self.ra.pidns_ended("pid:[99]"))
+        self.assertFalse(self.ra.pidns_ended(self.INIT))  # its own parent's: never
+        self.assertFalse(self.ra.pidns_ended(None))
+        with mock.patch.object(self.ra, "pid_namespace", lambda: "pid:[5]"):
+            self.assertFalse(self.ra.pidns_ended("pid:[99]"))  # a sandbox sees none of its parent's
+        with mock.patch.object(self.ra, "pid_namespace", lambda: None):
+            self.assertFalse(self.ra.pidns_ended("pid:[99]"))  # macOS
+        with mock.patch.object(self.ra, "PROC", os.path.join(self.tmp.name, "no-proc")):
+            self.assertFalse(self.ra.pidns_ended("pid:[99]"))  # nothing to look at
+
+    def test_a_tell_to_a_gone_pane_from_a_sandbox_records_nothing_and_does_not_crash(self):
+        d = self.codex("n3", gave_up=False, watcher_pid=4242, state="working", pidns="pid:[1]")
+        self.pane = False
+        self.no_grace()
+        before = self.files(d)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.ra.deliver("n3", "go on", sender="orch")
+        self.assertIn("no longer running", self.ra._last_die[0])
+        self.assertEqual(self.files(d), before)
+
+    def test_a_tell_to_a_gone_pane_from_a_read_only_run_dir_does_not_crash(self):
+        if os.geteuid() == 0:
+            self.skipTest("root writes a read-only folder")
+        d = self.codex("n4", gave_up=False, watcher_pid=4242, state="working")
+        self.pane = False
+        self.no_grace()
+        paths = [os.path.join(d, n) for n in os.listdir(d)] + [d]
+        modes = [(p, os.stat(p).st_mode) for p in paths]
+        try:
+            for p, mode in modes:
+                os.chmod(p, mode & ~0o222)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.ra.deliver("n4", "go on", sender="orch")
+        finally:
+            for p, mode in modes:
+                os.chmod(p, mode)
+        self.assertIn("no longer running", self.ra._last_die[0])
+
+    def no_grace(self):
+        patch = mock.patch.object(self.ra, "PANE_GRACE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_tell_from_a_sandbox_leaves_the_marker_of_a_close_it_cannot_see(self):
+        d = self.codex("n5", gave_up=False, watcher_pid=4242, state="done",
+                       codex_sock=os.path.join(self.tmp.name, "sock"))
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        # A `close` on the host: its pid is nobody's here, in a namespace this one doesn't see.
+        self.ra.write_atomic(mark, "%d\nstarted\npid:[1]" % (2 ** 22 + 77))
+        with mock.patch.object(self.ra, "pid_namespace", lambda: "pid:[2]"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.ra.deliver("n5", "go on", sender="orch")
+        self.assertIn("being closed", self.ra._last_die[0])
+        self.assertTrue(os.path.exists(mark))
+
+    def test_a_marker_of_an_ended_namespace_is_stale_for_the_host(self):
+        d = self.codex("n6", gave_up=False, watcher_pid=4242, state="done")
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        self.ra.write_atomic(mark, "%d\nstarted\npid:[99]" % (2 ** 22 + 77))
+        self.fake_proc({1: self.INIT, 7: "pid:[99]"})
+        self.assertTrue(self.ra.closing_in_progress(d))
+        shutil.rmtree(os.path.join(self.tmp.name, "proc", "7"))
+        self.assertFalse(self.ra.closing_in_progress(d))
+        self.assertFalse(os.path.exists(mark))
+
+    def test_a_close_writes_the_pid_namespace_into_its_marker(self):
+        d = self.codex("n7", gave_up=False, watcher_pid=4242, state="done")
+        seen = []
+        with mock.patch.object(self.ra, "pid_namespace", lambda: "pid:[3]"):
+            self.close("n7", stop_turn=lambda: seen.append(
+                open(os.path.join(d, self.ra.CLOSING_MARK)).read().split("\n")))
+        self.assertEqual(seen[0][0], str(os.getpid()))
+        self.assertEqual(seen[0][2], "pid:[3]")
+
+    def test_a_tell_holds_the_watcher_lock_from_its_check_to_its_send(self):
+        d = self.codex("n8", gave_up=False, watcher_pid=4242, state="done")
+        self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "th-1"})
+        mark = os.path.join(d, self.ra.CLOSING_MARK)
+        sent, lock_held = [], threading.Event()
+        # A `close` that began while the tell waited for the lock: marker first, as close does.
+        with self.ra.codex_watcher_lock(d):
+            result = []
+            t = threading.Thread(target=lambda: result.append(self.tell_or_error("n8", sent)))
+            t.start()
+            time.sleep(0.3)  # the tell has passed its pane check and waits for the lock
+            self.ra.write_atomic(mark, "%d\n%s" % (os.getpid(), "started"))
+        t.join(10)
+        self.assertEqual(sent, [])
+        self.assertIn("being closed", result[0])
+
+    def tell_or_error(self, name, sent):
+        try:
+            with mock.patch.object(self.ra, "codex_deliver", lambda *a, **kw: sent.append(a) or "x"), \
+                    mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                    mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                    mock.patch.object(self.ra, "proc_start", lambda p: "started"):
+                return self.ra.deliver(name, "go on", sender="orch", raise_on_error=True)
+        except self.ra.DeliverError as e:
+            return str(e)
+
+    def test_a_tell_to_a_closed_worker_sends_nothing(self):
+        d = self.codex("n9", gave_up=False, watcher_pid=4242, state="closed")
+        self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "th-1"})
+        sent = []
+        self.assertIn("is closed", self.tell_or_error("n9", sent))
+        self.assertEqual(sent, [])
+
+    def test_a_tell_still_goes_when_the_watcher_lock_stays_held(self):
+        d = self.codex("n10", gave_up=False, watcher_pid=4242, state="done")
+        self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "th-1"})
+        sent = []
+        with mock.patch.object(self.ra, "CODEX_LOCK_WAIT", 0.2), self.ra.codex_watcher_lock(d):
+            # flock is per open file: this thread's second open of the lock is refused
+            with contextlib.redirect_stderr(io.StringIO()):
+                note = self.tell_or_error("n10", sent)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("codex worker n10", note)
 
     def test_a_status_asks_nothing_about_a_closed_workers_stopped_watcher(self):
         d = self.codex("t13", gave_up=False, watcher_pid=4242, state="closed")
