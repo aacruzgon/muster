@@ -1075,11 +1075,18 @@ mod unix_http {
 
         fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
             let timeout = timeout.for_read();
-            self.stream.set_read_timeout(remaining(timeout)?)?;
-            let n = self
-                .stream
-                .read(self.buffers.input_append_buf())
-                .map_err(|error| io_error(error, timeout))?;
+            let wait = remaining(timeout)?;
+            let n = match self.stream.set_read_timeout(wait) {
+                Ok(()) => self.stream.read(self.buffers.input_append_buf()),
+                // macOS refuses the timeout of a Unix socket whose peer has closed, with
+                // EINVAL, though what the peer sent is still to be read. That is no
+                // transport failure: a retry would throw the answer away (#881).
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    self.read_closed(error)
+                }
+                Err(error) => return Err(error.into()),
+            }
+            .map_err(|error| io_error(error, timeout))?;
             self.buffers.input_appended(n);
             Ok(n > 0)
         }
@@ -1087,6 +1094,22 @@ mod unix_http {
         fn is_open(&mut self) -> bool {
             // Open a fresh Unix connection so each request reaches the current listener.
             false
+        }
+    }
+
+    impl UnixTransport {
+        /// Reads what a closed peer left, or the end, without waiting. `refused` is the
+        /// error of the timeout that couldn't be set: it is the error again if the read
+        /// would wait, since then the peer hasn't closed and the timeout was refused for
+        /// another reason.
+        fn read_closed(&mut self, refused: io::Error) -> io::Result<usize> {
+            self.stream.set_nonblocking(true)?;
+            let read = self.stream.read(self.buffers.input_append_buf());
+            self.stream.set_nonblocking(false)?;
+            match read {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(refused),
+                read => read,
+            }
         }
     }
 
@@ -1101,6 +1124,71 @@ mod unix_http {
         match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Error::Timeout(timeout.reason),
             _ => Error::Io(error),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The transport of one end of a socket pair, with an input buffer of `size`.
+        fn transport(stream: UnixStream, size: usize) -> UnixTransport {
+            UnixTransport {
+                stream,
+                buffers: LazyBuffers::new(size, 64),
+            }
+        }
+
+        /// Reads to the end, taking each chunk out of the buffer as ureq does.
+        fn read_all(transport: &mut UnixTransport) -> Result<Vec<u8>, Error> {
+            let mut all = Vec::new();
+            while transport.await_input(NextTimeout::default())? {
+                let input = transport.buffers.input();
+                all.extend_from_slice(input);
+                let taken = input.len();
+                transport.buffers.input_consume(taken);
+            }
+            Ok(all)
+        }
+
+        /// A peer that answered and closed (#881): on macOS setting the read timeout of
+        /// what is left fails with EINVAL, and the answer was lost.
+        #[test]
+        fn an_answer_is_read_though_the_peer_has_closed() {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            (&theirs).write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            drop(theirs);
+            let mut transport = transport(ours, 1024);
+            assert_eq!(
+                read_all(&mut transport).unwrap(),
+                b"HTTP/1.1 200 OK\r\n\r\n"
+            );
+        }
+
+        /// An answer that takes several reads keeps its tail too.
+        #[test]
+        fn an_answer_of_several_reads_is_read_to_its_end_though_the_peer_has_closed() {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let answer: Vec<u8> = (0..=u8::MAX).cycle().take(1000).collect();
+            (&theirs).write_all(&answer).unwrap();
+            drop(theirs);
+            let mut transport = transport(ours, 64);
+            assert_eq!(read_all(&mut transport).unwrap(), answer);
+        }
+
+        /// A peer that is still there and silent is waited for, and times out.
+        #[test]
+        fn a_silent_open_peer_times_out() {
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let mut transport = transport(ours, 64);
+            let timeout = NextTimeout {
+                after: ureq::unversioned::transport::time::Duration::from_millis(50),
+                ..NextTimeout::default()
+            };
+            assert!(matches!(
+                transport.await_input(timeout),
+                Err(Error::Timeout(_))
+            ));
         }
     }
 }
@@ -1800,12 +1888,6 @@ mod tests {
             for act in [Act::Hang, unavailable] {
                 let (stream, _) = listener.accept().unwrap();
                 serve(&stream, &act, &log, &AtomicUsize::new(0)).unwrap();
-                if !matches!(act, Act::Hang) {
-                    // The answered connection stays open until the client closes it: on
-                    // macOS the client can't set a read timeout on a Unix socket whose
-                    // peer has closed, and loses the answer (#881).
-                    io::copy(&mut &stream, &mut io::sink()).unwrap();
-                }
             }
         });
         let client = Client::with_policy(
