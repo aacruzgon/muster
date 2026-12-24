@@ -3040,6 +3040,10 @@ components:
           type: integer
           description: A count
           minimum: 0
+        procedures:
+          type: integer
+          description: A count
+          minimum: 0
         skipped_links:
           type: array
           items:

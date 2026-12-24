@@ -84,8 +84,8 @@ pub(super) fn execute(
     host.emit(ctx.output, &report, |out| {
         writeln!(
             out,
-            "Imported {} tasks, {} links and {} notes.",
-            report.tasks, report.links, report.notes
+            "Imported {} tasks, {} links, {} notes and {} procedure definitions.",
+            report.tasks, report.links, report.notes, report.procedures
         )?;
         for link in &report.skipped_links {
             writeln!(

@@ -56,6 +56,8 @@ pub struct Existing {
 /// The part of the import report that depends on the database.
 #[derive(Debug, Default)]
 pub struct Imported {
+    /// Definitions created: those the database held, and repeated lines, aren't counted.
+    pub procedures: u32,
     /// Newly written links.
     pub links: u32,
     /// Links waiting for a task outside the imported projects.
@@ -296,8 +298,13 @@ impl ImportFile {
                 return Err(ImportError::Missing(note.task.clone()).at(*line));
             }
         }
+        let procedures = self.check_runs(existing, &projects, &tasks)?;
         let mut plan = ImportPlan {
-            procedures: self.check_runs(existing, &projects, &tasks)?,
+            result: Imported {
+                procedures: u32::try_from(procedures.len()).unwrap_or(u32::MAX),
+                ..Imported::default()
+            },
+            procedures,
             superseded: superseded(&tasks)?,
             ..ImportPlan::default()
         };

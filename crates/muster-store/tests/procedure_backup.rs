@@ -128,7 +128,8 @@ fn an_import_brings_back_every_definition_run_and_decision() {
             };
             let request = at(ORCH);
             let written = copy.import(&request, &file, &response).await.unwrap();
-            assert!(matches!(written, Written::Fresh(_)));
+            let four = |w: &_| matches!(w, Written::Fresh(Imported { procedures: 4, .. }));
+            assert!(four(&written));
             let again = copy.import(&request, &file, &response).await.unwrap();
             assert!(matches!(again, Written::Replayed(_)), "the same request");
             let got = export(&copy, ExportScope::WHOLE, 1000).await;
@@ -162,7 +163,7 @@ fn an_import_brings_back_every_definition_run_and_decision() {
             assert_eq!(timeless(&got.tasks), timeless(&expected));
 
             let mem = mem();
-            let _ = bring(&mem, &file).await.unwrap();
+            assert!(four(&bring(&mem, &file).await.unwrap()));
             let in_mem = export(&mem, ExportScope::WHOLE, 2).await;
             assert_eq!(in_mem.procedures, got.procedures);
             assert_eq!(timeless(&in_mem.tasks), timeless(&got.tasks));

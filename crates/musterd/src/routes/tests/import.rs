@@ -68,7 +68,7 @@ async fn import_replays_a_key_and_releases_claims_without_reusing_an_epoch() {
     first.expect(StatusCode::OK);
     assert_eq!(
         first.json(),
-        json!({"tasks":2,"links":1,"notes":1,"skipped_links":[]})
+        json!({"tasks":2,"links":1,"notes":1,"procedures":0,"skipped_links":[]})
     );
     // The import asks for a build of the search index, and hands over no task.
     assert_eq!(app.state.search().asked(), (vec![], 1));
@@ -206,7 +206,7 @@ async fn import_skips_missing_external_links_and_adds_them_with_the_other_projec
     report.expect(StatusCode::OK);
     assert_eq!(
         report.json(),
-        json!({"tasks":2,"links":2,"notes":1,"skipped_links":[]})
+        json!({"tasks":2,"links":2,"notes":1,"procedures":0,"skipped_links":[]})
     );
     for (task, rev) in [("uwb-2", 3), ("web-1", 5)] {
         assert_eq!(app.store.task(&id(task)).await.unwrap().rev.get(), rev);
@@ -338,7 +338,7 @@ async fn an_import_keeps_runs_and_decisions_and_closes_a_void_audit_nobody_holds
     report.expect(StatusCode::OK);
     assert_eq!(
         report.json(),
-        json!({"tasks":5,"links":0,"notes":0,"skipped_links":[]})
+        json!({"tasks":5,"links":0,"notes":0,"procedures":1,"skipped_links":[]})
     );
     let task = async |n: u32| app.store.task(&id(&format!("uwb-{n}"))).await.unwrap();
     let run = task(1).await.procedure.unwrap();
@@ -569,9 +569,8 @@ async fn an_import_refuses_a_run_its_definition_or_its_audit_that_doesnt_add_up(
     let mut lines = sound.clone();
     lines.push(sound[1].clone());
     let app = App::new();
-    app.send(request(&app, &jsonl(&lines)))
-        .await
-        .expect(StatusCode::OK);
+    let report = app.send(request(&app, &jsonl(&lines))).await;
+    assert_eq!(report.expect(StatusCode::OK).json()["procedures"], 1);
     lines[7]["definition"]["description"] = json!("another");
     refused(&lines, 8, "already exists with another definition").await;
     lines[7]["definition"]["description"] = json!("x".repeat(MAX_PROCEDURE_LINE));

@@ -1207,6 +1207,7 @@ async fn the_largest_definition_define_takes_can_be_imported_back() {
     let (status, report) = copy.send(ORCH, None, "/import", body).await;
     let report = String::from_utf8(report).unwrap();
     assert_eq!(status, 200, "{report}");
+    assert!(report.contains("\"procedures\":1"), "{report}");
     // Not `assert_eq!`, which would print 8 MiB.
     let same = export(&copy).await.lines().nth(1) == Some(line);
     assert!(same, "the copy's line differs");

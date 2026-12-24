@@ -164,7 +164,7 @@ mod tests {
         std::fs::write(copy.work().join("all.jsonl"), &whole).unwrap();
         let out = copy.run(&["import", "all.jsonl"]).out().to_owned();
         assert!(
-            out.contains("Imported 3 tasks, 1 links and 1 notes."),
+            out.contains("Imported 3 tasks, 1 links, 1 notes and 1 procedure definitions."),
             "{out}"
         );
         let timeless = |out: &str| -> Vec<serde_json::Value> {

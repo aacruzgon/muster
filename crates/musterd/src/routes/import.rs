@@ -52,6 +52,7 @@ pub(super) async fn import<S: Store + 'static>(
         tasks,
         links: result.links,
         notes,
+        procedures: result.procedures,
         skipped_links: result.skipped_links.iter().map(LinkView::from).collect(),
     });
     let written = state.store().import(&ctx, &file, &respond).await?;
