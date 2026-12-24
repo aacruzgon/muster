@@ -485,7 +485,7 @@ async fn one_after_the_other<S>(
             } else {
                 (first, second)
             };
-            let seen = ring.serially(first, second).await;
+            let seen = Box::pin(ring.serially(first, second)).await;
             let why = kept(ring, &scene, judge).await;
             if judge == Judge::Store {
                 assert_eq!(

@@ -21,6 +21,7 @@ use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{Check, Model, short};
 use crate::snapshot::VitalSample;
 use crate::theme::Ink;
+use crate::words::counted_rounded;
 
 pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     tab_row(m, c, Screen::Health);
@@ -631,9 +632,10 @@ fn memory(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
 
 fn leases(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let v = &m.vitals;
-    let figure = v
-        .expiries
-        .map_or_else(|| "–".to_owned(), |e| format!("{e:.0} expiries"));
+    let figure = v.expiries.map_or_else(
+        || "–".to_owned(),
+        |e| counted_rounded(e, "expiry", "expiries"),
+    );
     head(
         c,
         a,

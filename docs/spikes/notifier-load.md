@@ -129,6 +129,32 @@ The first N4 run started straight after the seed. `latency.py seed` had written 
 
 `musterd` was then restarted and the N4 runs above were run fresh. Filed as [#236](https://github.com/aacruzgon/muster/issues/236) (`muster-74`): handle the feed page by page, and work out `ready` only for a subscription that names it. A burst like this comes with `muster import` (Phase 4), a bulk script, or writes that go on while the notifier can't keep up.
 
+A re-measure on the code of #884 (GitHub #260, `muster-93`), twice: the first on the Mac, which is slow to write, and the second on the PC at N4's kind of rate. The notifier now handles each page of change sets in turn and keeps what it read of a task's history.
+
+**On the Mac**, with a scratch SurrealDB 4.0.1 in memory and a debug build, writers going as fast as the store takes them, with the notifier following. The writers reached only 55 to 117 writes/s, below N4's 120 to 640, so they never outran the notifier. This is a result at a low rate, not a floor of what the PC does:
+
+| Writes | Writers' rate | Notifier | Last notice after the last write |
+| --- | --- | --- | --- |
+| 3,000 creates, no subscriber | 103/s | kept pace | 0.8 s |
+| 3,000 creates, a `ready` subscriber | 117/s | kept pace | 1.9 s |
+| 100 claimed tasks and 4,000 notes | 55/s | kept pace | 1.0 s |
+
+And the same writes before the notifier starts, a backlog it then drains: 2,200 change sets (100 tasks, 2,000 notes) in 8.8 s, 250/s, while writing them took 20.7 s; 6,040 (20 tasks, 6,000 notes, 300 on each task's history) in 53 s, 113/s, against 103 s of writing. At those rates the notifier drained faster than the Mac wrote.
+
+**On the PC, a burst is still left behind** (the audit of PR #910). `musterd` built `--release` and SurrealDB 4.0.1 on SurrealKV with `sync=every`, under the deployment's memory limits, on scratch ports at nice 19; `latency.py seed` wrote the load, and one agent noted a task another agent held every 2 s, so each notice's `created_at` minus the note's answer is the lag. CI and other builds shared the PC (load 11 to 41, median 21).
+
+| Seed | Writes/s | Lag during the seed | Last notice after the last write |
+| --- | --- | --- | --- |
+| 16 workers, 50 projects of 2,000 tasks (a fifth of N4), 184,715 writes in 767 s | 241 (100 to 369 by minute) | 54 s after 1 minute, 527 s after 11 | **1,533 s** |
+| 4 workers, 4 projects of 1,500 tasks, 12,628 writes in 83 s | 152 | 15.5 s after 1 minute | **26.5 s** |
+
+- It fell behind at once: in the first minute the seed wrote 357/s and the notifier handled 89/s. The backlog peaked at about 134,000 change sets.
+- It drained once the writers stopped, at 40 to 340/s, slowest when other jobs loaded the machine. All 370 probe notices arrived. `musterd` peaked at 253 MiB, so memory is no longer the trouble that #236 found.
+- The large seed stopped at about 88% of its writes, when a 2 s database stall refused one close. N4's million writes were not run.
+- Where to look, from reading and not profiled: the notifier handles change sets one at a time. Each `created` reads the task and its links (`ready_task`) even when nobody subscribes to `ready` (#236 proposed working that out only for a subscription that names it), each `closed` reads the links too, and while catching up it goes back over the 5 s overlap after each 1 s of stamps, so at a steady rate it reads each change set about six times.
+
+So #260 is not fixed by #884: the notifier handled 89 change sets a second in the first minute on the PC, and a seed that writes faster leaves a backlog that takes minutes to drain. It is its own fix.
+
 ### The reaper at N4's scale
 
 Throughout the N4 runs, the reaper's pass ran out of the store's 2-second deadline on about 40% of passes ("a transaction ran out of time", then "the reaper's pass failed"): 10 of about 26 in the 13 minutes after `musterd` started fresh. Its `lease_expiring` scan (R4's `warn_leases`) reads the held tasks through `Store::tasks` with only a status. That is `TASKS_EVERYWHERE`, whose `(array::len($statuses) = 0 OR status IN $statuses)` SurrealDB 4.0.1 can't serve from an index: `EXPLAIN` shows a table scan, 1.38 to 1.53 s over 502,000 tasks run alone, against 2.3 ms for `status = 'in_progress'`. Filed as [#237](https://github.com/aacruzgon/muster/issues/237) (`muster-75`). Expiries still happen, since `expire_leases` commits first, but a failed pass sends no `lease_expiring` and records no successful pass for `muster doctor`.

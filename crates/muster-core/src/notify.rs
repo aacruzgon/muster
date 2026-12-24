@@ -307,6 +307,13 @@ impl<T> PushBatch<T> {
             .is_some_and(|opened| now.duration_since(opened) >= self.window)
     }
 
+    /// How long from `now` until the window passes, zero if it has; none if nothing waits.
+    pub fn wait(&self, now: Timestamp) -> Option<SignedDuration> {
+        let opened = self.opened?;
+        let left = self.window.checked_sub(now.duration_since(opened))?;
+        Some(left.max(SignedDuration::ZERO))
+    }
+
     /// Everything waiting, per recipient in the order added, leaving the batch empty.
     #[must_use]
     pub fn take(&mut self) -> BTreeMap<AgentId, Vec<T>> {
@@ -531,6 +538,7 @@ mod tests {
             epoch: ClaimEpoch::NEVER.next().unwrap(),
             claimed_at: now(),
             lease_until,
+            lease: None,
         }
     }
 
@@ -574,6 +582,21 @@ mod tests {
             summary(&n.numbered(NoticeNumber::new(1902))),
             "health notifier_lag: warn (was ok): p95 22 s (120 notices)"
         );
+    }
+
+    #[test]
+    fn a_batch_says_how_long_until_its_window_ends() {
+        let mut batch = PushBatch::new(SignedDuration::from_secs(5));
+        assert_eq!(batch.wait(now()), None, "nothing waits");
+        batch.add(agent("mac:a"), 1, now());
+        batch.add(agent("mac:b"), 2, now() + SignedDuration::from_secs(3));
+        assert_eq!(batch.wait(now()), Some(SignedDuration::from_secs(5)));
+        let later = now() + SignedDuration::from_millis(3_500);
+        assert_eq!(batch.wait(later), Some(SignedDuration::from_millis(1_500)));
+        assert!(!batch.due(later));
+        let past = now() + SignedDuration::from_secs(9);
+        assert_eq!(batch.wait(past), Some(SignedDuration::ZERO));
+        assert!(batch.due(past));
     }
 
     #[test]

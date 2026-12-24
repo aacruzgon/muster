@@ -182,7 +182,7 @@ fn export_pages_are_ordered_index_and_range_scans() {
             .into_iter()
             .chain([(NOTE_SIZES, "note_task")])
         {
-            let mut cursor = Cursor::start();
+            let mut cursor = Cursor::start(None);
             cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
             cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
             assert_eq!(cursor.skip, 2);
@@ -198,6 +198,16 @@ fn export_pages_are_ordered_index_and_range_scans() {
                 assert!(plan.contains(&part), "{part}\n{plan}");
             }
         }
+        // One project's edges: the same scan in the same order, filtered.
+        for ((_, everywhere, in_project), (sql, index, _)) in LINK_PAGES.iter().zip(INDEX_PAGES) {
+            assert_eq!(*everywhere, sql);
+            let stmt = Stmt::new(in_project).bind(PROJECT, "b".to_owned());
+            let plan = conn.explain(Cursor::start(None).bind(stmt, page(5))).await;
+            assert!(!operators(&plan).contains(&"Sort"), "{plan}");
+            for part in [format!("index: {index}"), "direction: Forward".to_owned()] {
+                assert!(plan.contains(&part), "{part}\n{plan}");
+            }
+        }
         for (sql, index, reference) in INDEX_PAGES {
             let want = pairs(&rows(&conn, Stmt::new(reference)).await, "t", "o");
             let (task, other) = if sql == NOTE_PAGE {
@@ -206,7 +216,7 @@ fn export_pages_are_ordered_index_and_range_scans() {
                 ("from_key", "to_key")
             };
             for size in [1, 2, 3, 1000] {
-                let mut cursor = Cursor::start();
+                let mut cursor = Cursor::start(None);
                 let mut got = Vec::new();
                 loop {
                     let found = rows(&conn, cursor.bind(Stmt::new(sql), page(size))).await;
@@ -233,6 +243,7 @@ fn export_index_pages_name_their_order() {
         .map(|(sql, _, _)| sql)
         .into_iter()
         .chain([NOTE_SIZES])
+        .chain(LINK_PAGES.map(|(_, _, in_project)| in_project))
     {
         let order = if sql == NOTE_PAGE || sql == NOTE_SIZES {
             " ORDER BY task, task_rev, task_seq LIMIT "
@@ -313,7 +324,14 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     assert_eq!(before.tasks.len(), 5);
 
     let (out, mut pages) = ExportPages::channel();
-    let reading = tokio::spawn(read_into(store, page(1), ALL, Duration::from_mins(1), out));
+    let reading = tokio::spawn(read_into(
+        store,
+        ExportScope::WHOLE,
+        page(1),
+        ALL,
+        Duration::from_mins(1),
+        out,
+    ));
     let mut got = Vec::new();
     for _ in 0..2 {
         got.push(pages.next().await.unwrap().unwrap());
@@ -434,6 +452,7 @@ async fn writes_between_sizes_and_pages_are_invisible(store: &SurrealStore) {
     let one = NonZeroU64::MIN;
     let reading = tokio::spawn(read_into(
         store,
+        ExportScope::WHOLE,
         page(1000),
         one,
         Duration::from_mins(1),
@@ -488,7 +507,7 @@ async fn writes_between_sizes_and_pages_are_invisible(store: &SurrealStore) {
         match page {
             ExportPage::Tasks(t) => assert_eq!(t.len(), 1, "{page:?}"),
             ExportPage::Notes(n) => assert_eq!(n.len(), 1, "{page:?}"),
-            ExportPage::Projects(_) | ExportPage::Links(_) => {}
+            ExportPage::Projects(_) | ExportPage::Procedure(_) | ExportPage::Links(_) => {}
         }
     }
     let during = ExportPages::ready(got.into_iter().map(Ok).collect())
@@ -574,6 +593,7 @@ fn an_export_held_past_its_bound_ends_unavailable() {
         let (out, pages) = ExportPages::channel();
         let reading = tokio::spawn(read_into(
             &store,
+            ExportScope::WHOLE,
             page(1),
             ALL,
             Duration::from_millis(300),
@@ -591,7 +611,14 @@ fn a_dropped_export_stops_reading() {
     run(|| async {
         let store = five_tasks().await;
         let (out, mut pages) = ExportPages::channel();
-        let reading = tokio::spawn(read_into(&store, page(1), ALL, Duration::from_mins(5), out));
+        let reading = tokio::spawn(read_into(
+            &store,
+            ExportScope::WHOLE,
+            page(1),
+            ALL,
+            Duration::from_mins(5),
+            out,
+        ));
         assert!(matches!(
             pages.next().await,
             Some(Ok(ExportPage::Projects(_)))
@@ -681,7 +708,7 @@ fn a_notes_size_in_surrealql_is_its_text_len() {
         assert_eq!(want, [0, 5, 7, 7, 4, 4, 5000]);
         let got: Vec<u64> = rows(
             &crate::surreal::tests::raw(&store),
-            Cursor::start().bind(Stmt::new(NOTE_SIZES), page(1000)),
+            Cursor::start(None).bind(Stmt::new(NOTE_SIZES), page(1000)),
         )
         .await
         .into_iter()
@@ -722,6 +749,7 @@ fn a_record_of_the_whole_budget_ends_its_page() {
         let (out, mut pages) = ExportPages::channel();
         let reading = tokio::spawn(read_into(
             &store,
+            ExportScope::WHOLE,
             page(1000),
             budget,
             Duration::from_mins(1),
@@ -732,7 +760,7 @@ fn a_record_of_the_whole_budget_ends_its_page() {
             match next.unwrap() {
                 ExportPage::Tasks(t) => tasks.push(t.iter().map(|t| t.id.number.get()).collect()),
                 ExportPage::Notes(n) => notes.push(n.iter().map(Note::text_len).collect()),
-                ExportPage::Projects(_) | ExportPage::Links(_) => {}
+                ExportPage::Projects(_) | ExportPage::Procedure(_) | ExportPage::Links(_) => {}
             }
         }
         reading.await.unwrap();

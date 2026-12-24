@@ -3,7 +3,7 @@
 //! run are in `run.rs`.
 
 use core::num::NonZeroU32;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
@@ -12,8 +12,9 @@ use muster_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use surrealdb::types::{Array, RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, Object, RecordId, SurrealValue, Value};
 
+use crate::import::ProcedureKey;
 use crate::read::{BadRecord, known_project};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -215,16 +216,23 @@ const VERSION: Param = Param::new("version");
 const DEFINITION: Param = Param::new("definition");
 const DEFINED_BY: Param = Param::new("defined_by");
 const DEFINED_AT: Param = Param::new("defined_at");
+const IDS: Param = Param::new("ids");
+const ROWS: Param = Param::new("rows");
 
 /// The keys of a project's definitions, and of one name's: a range of the record ids, so no
 /// definition is read for them. The order isn't relied on.
 const KEYS: &str = "SELECT VALUE record::id(id) FROM procedure:[$project_key]..[$project_key, ..]";
 const KEYS_OF_NAME: &str = "SELECT VALUE record::id(id) \
     FROM procedure:[$project_key, $name]..[$project_key, $name, ..]";
+/// The keys of every definition from a project on.
+const KEYS_FROM: &str = "SELECT VALUE record::id(id) FROM procedure:[$project_key]..";
+/// The keys of those of `$ids` that exist.
+const KEYS_AMONG: &str = "SELECT VALUE record::id(id) FROM $ids";
 const ONE: &str = "SELECT version, definition, defined_by, defined_at FROM ONLY $procedure_id";
 const CREATE: &str = "CREATE $procedure_id SET project = $project, name = $name, \
     version = $version, definition = $definition, defined_by = $defined_by, \
     defined_at = $defined_at RETURN NONE";
+const CREATE_ALL: &str = "INSERT INTO procedure $rows RETURN NONE";
 
 /// `procedure:[project, name, version]`.
 fn procedure_record(project: &ProjectKey, name: &str, version: u32) -> RecordId {
@@ -259,7 +267,7 @@ async fn latest_of(tx: &Tx, project: &ProjectKey, name: &str) -> Result<Option<u
 }
 
 /// One version of a definition; [`Missing::Procedure`] if it doesn't exist.
-async fn version(
+pub(crate) async fn version(
     tx: &Tx,
     project: &ProjectKey,
     name: &str,
@@ -308,6 +316,74 @@ fn missing(project: &ProjectKey, name: &str, version: Option<NonZeroU32>) -> Fai
         name: name.to_owned(),
         version,
     }))
+}
+
+/// The key of every definition, or of one project's, in order: by project, name and version.
+pub(crate) async fn keys(tx: &Tx, project: Option<&ProjectKey>) -> Result<Vec<ProcedureKey>, Fail> {
+    let stmt = match project {
+        Some(project) => Stmt::new(KEYS).bind(PROJECT_KEY, project.as_str().to_owned()),
+        // Below every project's key, since none is empty.
+        None => Stmt::new(KEYS_FROM).bind(PROJECT_KEY, String::new()),
+    };
+    read_keys(tx, stmt).await
+}
+
+async fn read_keys(tx: &Tx, stmt: Stmt) -> Result<Vec<ProcedureKey>, Fail> {
+    let keys: Vec<Json> = tx.run(stmt).await?.take(0)?;
+    let mut keys = keys
+        .into_iter()
+        .map(|key| serde_json::from_value(key).map_err(|e| BadRecord::Fields(e).into()))
+        .collect::<Result<Vec<ProcedureKey>, Fail>>()?;
+    keys.sort();
+    Ok(keys)
+}
+
+/// Those of `wanted` that exist, whole. Each is a reply of its own, as in [`list_procedures`].
+pub(crate) async fn existing(
+    tx: &Tx,
+    wanted: &BTreeSet<ProcedureKey>,
+) -> Result<BTreeMap<ProcedureKey, ProcedureDef>, Fail> {
+    let ids: Vec<RecordId> = wanted
+        .iter()
+        .map(|(project, name, version)| procedure_record(project, name, *version))
+        .collect();
+    let mut found = BTreeMap::new();
+    for ids in ids.chunks(1000) {
+        for key in read_keys(tx, Stmt::new(KEYS_AMONG).bind(IDS, ids.to_vec())).await? {
+            let held = version(tx, &key.0, &key.1, key.2).await?;
+            found.insert(key, held.definition);
+        }
+    }
+    Ok(found)
+}
+
+/// Creates each of `versions` as it is: an import's. One that exists fails the transaction.
+pub(crate) async fn create_all(tx: &Tx, versions: &[&ProcedureVersion]) -> Result<(), Fail> {
+    for page in versions.chunks(256) {
+        let mut rows = Vec::with_capacity(page.len());
+        for procedure in page {
+            let name = &procedure.definition.name;
+            let contents =
+                serde_json::to_value(&procedure.definition).map_err(BadRecord::Fields)?;
+            let mut row = Object::new();
+            row.insert(
+                "id",
+                procedure_record(&procedure.project, name, procedure.version),
+            );
+            row.insert(
+                "project",
+                RecordId::new("project", procedure.project.as_str()),
+            );
+            row.insert("name", name.clone());
+            row.insert("version", i64::from(procedure.version));
+            row.insert("definition", contents);
+            row.insert("defined_by", procedure.defined_by.to_string());
+            row.insert("defined_at", to_datetime(procedure.defined_at)?);
+            rows.push(row);
+        }
+        tx.run(Stmt::new(CREATE_ALL).bind(ROWS, rows)).await?;
+    }
+    Ok(())
 }
 
 /// [`crate::Store::define_procedure`].

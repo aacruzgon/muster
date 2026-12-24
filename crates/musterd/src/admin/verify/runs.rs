@@ -4,14 +4,17 @@
 //! store reads it as a [`Run`] and, for a live run, decodes the pinned definition's steps and
 //! looks the run's up among them.
 //! `ready` and a claim of the next ready task log a task that fails either and pass over it, so
-//! this is where one is reported. Whether a run agrees with its events is for step 5 of
-//! docs/procedures.md, "Building it".
+//! this is where one is reported. The definition of an ended run has to exist too: a definition
+//! is never deleted, so one that is gone was lost. And a live run at a `task` step awaits the
+//! task that entering the step spawned: without it the run waits for good. Whether a run agrees
+//! with its events is [`super::standing`]'s.
 
 use muster_core::{Run, SpawnExclusion, StepKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Failing, Finding, SAMPLE, VerifyError, first};
+use super::standing::{Found, ProcedureGap};
+use super::{Failing, Finding, VerifyError, first};
 use crate::admin::sql::{MAX_ANSWER, Sql};
 
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
@@ -29,8 +32,9 @@ pub(crate) const PAGE: usize = MAX_ANSWER / 2 / LARGEST_RUN;
 /// The tasks with a run. A `procedure` that isn't an object is the field check's.
 const WITH_RUN: &str = "SELECT VALUE id FROM task WHERE type::is_object(procedure) ORDER BY id";
 
-/// The finding for the tasks whose run the store can't read, if there are any.
-pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
+/// The findings for the tasks whose run the store can't read, and for those whose run waits for
+/// a task it doesn't name.
+pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
     let ids = first(sql, WITH_RUN).await?;
     let ids: Vec<&str> = ids
         .as_array()
@@ -38,10 +42,8 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
         .iter()
         .map(|id| id.as_str().ok_or(VerifyError::Answer))
         .collect::<Result<_, _>>()?;
-    let mut failing = Failing {
-        count: 0,
-        sample: Vec::new(),
-    };
+    let mut failing = Failing::none();
+    let mut unawaited = Found::new(ProcedureGap::Unawaited);
     for page in ids.chunks(PAGE) {
         // A report can be as large as a request, so only how it reads as JSON is asked, which is
         // how the store decodes it: as text or as nothing.
@@ -52,25 +54,28 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
         let query = format!(
             "SELECT id, procedure, procedure.report = NONE OR \
              string::slice(encoding::json::encode(procedure.report), 0, 1) IN ['\"', 'n'] \
-             AS report_fits, IF type::is_record(project) AND procedure.ended = NONE {{ type::record('procedure', \
+             AS report_fits, IF type::is_record(project) {{ record::exists(type::record('procedure', \
+             [record::id(project), procedure.name, procedure.version])) }} ELSE {{ false }} \
+             AS defined, IF type::is_record(project) AND procedure.ended = NONE {{ type::record('procedure', \
              [record::id(project), procedure.name, procedure.version]).definition.step\
              .{{ name, kind, exclude: task.exclude }} }} AS steps OMIT procedure.report FROM {};",
             page.join(", ")
         );
         let rows = first(sql, &query).await?;
         for row in rows.as_array().ok_or(VerifyError::Answer)? {
-            if !reads(row) {
-                failing.count += 1;
-                if failing.sample.len() < SAMPLE {
-                    let id = row.get("id").and_then(Value::as_str);
-                    failing
-                        .sample
-                        .push(id.ok_or(VerifyError::Answer)?.to_owned());
+            let id = row.get("id").and_then(Value::as_str);
+            let id = id.ok_or(VerifyError::Answer)?;
+            match read(row) {
+                None => failing.add(|| id.to_owned()),
+                Some((run, Some(StepKind::Task))) if run.awaits.is_none() => {
+                    unawaited.add(|| id.to_owned());
                 }
+                Some(_) => {}
             }
         }
     }
-    Ok((failing.count > 0).then_some(Finding::Run { failing }))
+    let unread = (failing.count > 0).then_some(Finding::Run { failing });
+    Ok(unread.into_iter().chain(unawaited.finding()).collect())
 }
 
 /// What the store decodes of each step of a live run's definition (`muster-store`'s
@@ -78,23 +83,24 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
 #[derive(Deserialize)]
 struct Step {
     name: String,
-    #[serde(rename = "kind")]
-    _kind: StepKind,
+    kind: StepKind,
     #[serde(rename = "exclude")]
     _exclude: Option<SpawnExclusion>,
 }
 
-/// Whether the store reads the row's run: it decodes, and so do the steps of a live one's
-/// definition, its own among them.
-fn reads(row: &Value) -> bool {
-    let run = row.get("procedure").cloned().unwrap_or_default();
-    let Ok(run) = serde_json::from_value::<Run>(run) else {
-        return false;
-    };
-    let has_step = || {
-        let steps = row.get("steps").cloned().unwrap_or_default();
-        serde_json::from_value::<Vec<Step>>(steps)
-            .is_ok_and(|steps| steps.iter().any(|step| step.name == run.step))
-    };
-    row.get("report_fits") == Some(&Value::Bool(true)) && (run.ended.is_some() || has_step())
+/// The row's run as the store reads it, with the kind of the step a live one is at. `None` if
+/// the store can't: the run doesn't decode, its definition doesn't exist, or, for a live one,
+/// the definition's steps don't decode or its own isn't among them.
+fn read(row: &Value) -> Option<(Run, Option<StepKind>)> {
+    let field = |key: &str| row.get(key).cloned().unwrap_or_default();
+    if ["report_fits", "defined"].map(field) != [true, true] {
+        return None;
+    }
+    let run: Run = serde_json::from_value(field("procedure")).ok()?;
+    if run.ended.is_some() {
+        return Some((run, None));
+    }
+    let steps: Vec<Step> = serde_json::from_value(field("steps")).ok()?;
+    let step = steps.into_iter().find(|step| step.name == run.step)?;
+    Some((run, Some(step.kind)))
 }

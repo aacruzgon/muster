@@ -31,7 +31,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::{AppState, ClockState, compression};
 
 /// The largest request body a write may carry, once decompressed.
-const MAX_BODY: usize = 4 << 20;
+pub(super) const MAX_BODY: usize = 4 << 20;
 
 /// What a refused request says when a request that passed authentication has no agent. The
 /// authentication layer requires the header on every `/v1` request, so this is a bug.

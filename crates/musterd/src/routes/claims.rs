@@ -44,6 +44,7 @@ fn granted(g: &ClaimGranted) -> ClaimResponse {
         token: g.token.clone(),
         epoch: g.epoch,
         lease_until: g.lease_until,
+        lease: g.lease,
         mode: g.mode,
         repeat: g.repeat,
     }
@@ -95,6 +96,7 @@ pub(super) async fn renew<S: Store + 'static>(
     let lease = lease_of(&state, body.lease)?;
     let respond = stored(StatusCode::OK, |r: &Renewed| RenewResponse {
         lease_until: r.lease_until,
+        lease: r.lease,
         mode: r.mode,
     });
     let written = state

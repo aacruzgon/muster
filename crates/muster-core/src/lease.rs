@@ -291,6 +291,32 @@ pub fn decide_renewal(
     }
 }
 
+/// The lease length a claim carries after a request for `asked` took effect at `now` and left
+/// the lease ending at `until`. `claim` is the live claim before, if the request extended one.
+///
+/// A request that moves the end carries `asked`. One that leaves it where it was (a renewal
+/// never shortens a live lease, [`decide_renewal`]) keeps the length that reached that far: the
+/// claim's own, or, for a claim made before lengths were recorded, the time left rounded up to
+/// a whole second, if that is more than `asked`. So the time left never exceeds the length
+/// reported, and the length reads in whole seconds, not as a clock's
+/// microseconds.
+pub fn granted_lease(
+    claim: Option<&Claim>,
+    now: Timestamp,
+    until: Timestamp,
+    asked: Lease,
+) -> Lease {
+    let Some(claim) = claim.filter(|c| c.lease_until == until) else {
+        return asked;
+    };
+    if let Some(kept) = claim.lease {
+        return kept.max(asked);
+    }
+    let left = until.duration_since(now);
+    let whole = SignedDuration::from_secs(left.as_secs() + i64::from(left.subsec_nanos() > 0));
+    Lease::new(whole).map_or(asked, |left| left.max(asked))
+}
+
 /// What a caller presents to act on a task that may be claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credential {
@@ -788,6 +814,7 @@ mod tests {
             epoch: epoch(e),
             claimed_at: t("2026-11-24T00:00:00Z"),
             lease_until: t(until),
+            lease: None,
         }
     }
     fn last(token: char, e: u32, ended: ClaimEnd) -> LastClaim {
@@ -848,6 +875,54 @@ mod tests {
         assert_eq!(
             decide_renewal(&tok('b'), &held, not_ready, now, &p),
             RenewDecision::Lost(LeaseLost::HeldByAnother)
+        );
+    }
+
+    #[test]
+    fn a_lease_granted_is_the_ask_unless_the_end_stayed() {
+        let now = t("2026-11-24T00:00:00Z");
+        let mins = |n| Lease::new(SignedDuration::from_mins(n)).unwrap();
+        let mut held = claim('a', 1, "2026-11-24T02:00:00Z");
+        held.lease = Some(mins(120));
+        // The end moved, or there was no claim: the lease asked for.
+        let soon = now + SignedDuration::from_mins(15);
+        assert_eq!(granted_lease(None, now, soon, mins(15)), mins(15));
+        let moved = t("2026-11-24T03:00:00Z");
+        assert_eq!(granted_lease(Some(&held), now, moved, mins(180)), mins(180));
+        // The end stayed: the claim's longer lease, whatever was asked.
+        let end = held.lease_until;
+        assert_eq!(granted_lease(Some(&held), now, end, mins(15)), mins(120));
+        // Asked for as much or more than the kept lease, with the end the same.
+        assert_eq!(granted_lease(Some(&held), now, end, mins(121)), mins(121));
+        // A claim with no recorded length: the time left, when that is more than was asked.
+        held.lease = None;
+        assert_eq!(granted_lease(Some(&held), now, end, mins(15)), mins(120));
+        assert_eq!(granted_lease(Some(&held), now, end, mins(121)), mins(121));
+        // The time left is rounded up to a whole second, so it never exceeds the length.
+        held.lease_until =
+            now + SignedDuration::from_secs(7_199) + SignedDuration::from_millis(652);
+        let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
+        assert_eq!(kept.get(), SignedDuration::from_secs(7_200));
+        // A part of a second over a whole one, however small or near half, rounds up, not to
+        // the nearest second and not past what a clock shows.
+        for over in [
+            SignedDuration::from_nanos(1),
+            SignedDuration::from_micros(1),
+            SignedDuration::from_millis(400),
+            SignedDuration::from_millis(500),
+        ] {
+            held.lease_until = now + SignedDuration::from_secs(7_200) + over;
+            let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
+            assert_eq!(kept.get(), SignedDuration::from_secs(7_201), "{over:?}");
+        }
+        held.lease_until = now + SignedDuration::from_secs(7_200);
+        let kept = granted_lease(Some(&held), now, held.lease_until, mins(15));
+        assert_eq!(kept.get(), SignedDuration::from_secs(7_200));
+        // Under a second left is a second at least, which is less than was asked.
+        held.lease_until = now + SignedDuration::from_millis(500);
+        assert_eq!(
+            granted_lease(Some(&held), now, held.lease_until, mins(15)),
+            mins(15)
         );
     }
 
@@ -1731,6 +1806,7 @@ mod tests {
                 claimed_at: t("2026-11-24T00:00:00Z"),
                 lease_until: t(NOW)
                     + SignedDuration::from_secs(i64::from(rng.below(7)) * 600 - 1800),
+                lease: None,
             }),
             1 | 2 => TaskState::Blocked(crate::task::Blocked {
                 reason: "r".into(),

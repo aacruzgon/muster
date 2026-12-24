@@ -319,6 +319,12 @@ Migration `0013_task_serves.surql` adds `task_serves` on `serves.task`. A run na
 
 Migration `0015_notice_detail.surql` adds a notice's `detail`, an optional string: what a `step`, `decision`, `answered` or `sent_back` says after its task ([Notices](notices.md#notice-kinds)). `musterd` keeps it to one line of 200 characters (`muster_core::NoticeDetail`). A notice written before has none, and reads as its kind alone. The field is new and optional, so no row is rewritten.
 
+## The claim lease migration
+
+Migration `0016_claim_lease.surql` adds `claim.lease`, `option<string>`: how long the lease the claim last got is, in the text `--lease` takes (`15m`). Nothing else reads it, so it has no index. A claim, a renewal and a revival write it with the claim's other fields, so a task and its length never disagree ([Concurrency](concurrency.md#leases)). The `claim` object's other fields can't tell it apart: `claim.claimed_at` doesn't move on a renewal, and a renewal never shortens the end, so `lease_until - claimed_at` is neither the length asked for nor the length granted.
+
+The rows the migration meets keep `claim.lease` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and `GET /v1/tasks/{id}` leaves `lease` out of such a claim, until its holder renews. Only live claims carry one (an ended claim moves to `last_claim`, which keeps no length), so such a claim lasts at most as long as its lease ran at the migration, 24 hours at the most, unless its holder renews.
+
 ## Database guards
 
 Two rules above are also the database's, as synchronous `DEFINE EVENT`s. A synchronous event runs inside the write's transaction, so its `THROW` rolls the whole write back, and it binds `musterd` as it binds anyone ([review Q3](reviews/surrealdb-docs.md#q3-database-level-guards-for-events-and-tasks), the `WHEN` clauses tested as `musterd` on 4.0.1):

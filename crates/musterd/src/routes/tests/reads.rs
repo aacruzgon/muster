@@ -472,10 +472,89 @@ async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens(
     assert_eq!(lines[3]["kind"], "blocks");
     assert_eq!(lines[4]["body"], "found it");
 
-    // Undeclared query parameter is refused.
-    app.get("/export?project=uwb")
+    // An undeclared query parameter is refused, and a value that isn't the parameter's.
+    for query in [
+        "projects=uwb",
+        "project=UWB",
+        "procedures=yes",
+        "procedures=",
+    ] {
+        app.get(&format!("/export?{query}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+}
+
+/// `procedure` lines are sent only when asked for, since a CLI from before procedures takes no
+/// record it doesn't know; and one project's lines are its share of the whole.
+#[tokio::test]
+async fn an_export_has_definitions_only_when_asked_and_can_hold_one_project() {
+    let app = App::new();
+    let at = "2026-12-13T00:00:00Z";
+    let mut file = Vec::new();
+    for key in ["uwb", "web"] {
+        file.push(
+            json!({"record": "project", "key": key, "name": key, "repos": [],
+                         "next_number": 2, "created_at": at}),
+        );
+        file.push(json!({"record": "procedure", "project": key, "name": "chore", "version": 1,
+                         "defined_by": "mac:orch", "defined_at": at,
+                         "definition": {"name": "chore", "step": [{"name": "do", "kind": "work"}]}}));
+        file.push(
+            json!({"record": "task", "schema": "muster.task/1", "id": format!("{key}-1"),
+                         "title": key, "body": "", "kind": "task", "priority": 2, "status": "open",
+                         "labels": [], "acceptance": [], "files": [], "claim_epoch": 0, "rev": 1,
+                         "created_at": at, "updated_at": at}),
+        );
+        file.push(
+            json!({"record": "note", "task": format!("{key}-1"), "author": "mac:w",
+                         "kind": "finding", "body": "x", "created_at": at}),
+        );
+    }
+    file.push(json!({"record": "link", "kind": "blocks", "from": "web-1", "to": "uwb-1"}));
+    let file: Vec<String> = file.iter().map(ToString::to_string).collect();
+    let import = super::Req::new(muster_api::Method::Post, "/import")
+        .key(&app.fresh_key())
+        .raw(&file.join("\n"))
+        .header("content-type", "application/x-ndjson");
+    app.send(import).await.expect(StatusCode::OK);
+
+    for (query, tags) in [
+        ("", "project project task task link note note"),
+        (
+            "?procedures=false",
+            "project project task task link note note",
+        ),
+        (
+            "?procedures=true",
+            "project project procedure procedure task task link note note",
+        ),
+        ("?project=uwb", "project task link note"),
+        (
+            "?procedures=true&project=uwb",
+            "project procedure task link note",
+        ),
+    ] {
+        let reply = app.get(&format!("/export{query}")).await;
+        reply.expect(StatusCode::OK);
+        let lines: Vec<Value> = reply
+            .text()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let got: Vec<&str> = lines
+            .iter()
+            .map(|l| l["record"].as_str().unwrap())
+            .collect();
+        assert_eq!(got.join(" "), tags, "{query}");
+        for line in lines.iter().filter(|l| l["record"] == "procedure") {
+            assert_eq!(line["definition"]["step"][0]["name"], "do", "{line}");
+            assert_eq!(line["defined_by"], "mac:orch");
+        }
+    }
+    app.get("/export?project=gone")
         .await
-        .expect_problem(ExitCode::BadInput);
+        .expect_problem(ExitCode::NotFound);
 }
 
 #[tokio::test]

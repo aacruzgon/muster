@@ -2291,6 +2291,7 @@ components:
       - token
       - epoch
       - lease_until
+      - lease
       - mode
       - repeat
       properties:
@@ -2299,6 +2300,9 @@ components:
           format: int32
           description: The claim's epoch.
           minimum: 0
+        lease:
+          type: string
+          description: A lease, humantime text from 1s to 24h, such as 15m
         lease_until:
           type: string
           format: date-time
@@ -2345,6 +2349,9 @@ components:
           format: int32
           description: The claim's epoch.
           minimum: 0
+        lease:
+          type: string
+          description: 'How long the lease the claim last got is, humantime text such as 15m: what the claim, or the renewal that last moved its end, asked for, or the server''s default. Absent for a claim made before the server recorded it, until the holder next renews; a renewal that leaves the end where it was then records the time left, rounded up to a whole second'
         lease_until:
           type: string
           format: date-time
@@ -3037,6 +3044,10 @@ components:
           description: A count
           minimum: 0
         notes:
+          type: integer
+          description: A count
+          minimum: 0
+        procedures:
           type: integer
           description: A count
           minimum: 0
@@ -3815,8 +3826,12 @@ components:
       description: A renewed lease.
       required:
       - lease_until
+      - lease
       - mode
       properties:
+        lease:
+          type: string
+          description: A lease, humantime text from 1s to 24h, such as 15m
         lease_until:
           type: string
           format: date-time
@@ -4112,6 +4127,9 @@ components:
           format: int32
           description: The API's major version.
           minimum: 0
+        lease_warn_before:
+          type: string
+          description: How much lease is left when the holder is warned, humantime text such as 5m
         min_cli_version:
           type: string
           description: The oldest CLI version this server supports.

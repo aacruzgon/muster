@@ -7,7 +7,7 @@
 
                                                                                         mix, unread high                   5%   1
  93                  21                  3                   1                                      medium                14%   3
- events              notices             queued              interrupts                             low                   81%  17
+ events              notices             queued              interrupt                              low                   81%  17
  Muster recorded     written to you      tier · not applied  tier · not applied                     bar = actual · tick = targe…
  1268 notices to every inbox since musterd started
                                                                                         floods      1, grouped: 12 notices in 5…

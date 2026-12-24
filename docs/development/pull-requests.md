@@ -65,7 +65,19 @@ Besides these four, the auditor's `audit` commit status is required ([Labels](#l
 | nextest, 8 at once, every server test counted as two | 8 | 25 | 13 min 34 s | 0 |
 | nextest, 16 at once, race tests grouped | 5.3 | 37 | 16 min 39 s | 2, starved |
 
-A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs. On the runners that day they passed with all 16 threads, beside another `check`: 12 min 13 s for the tests, where that one's `cargo test` took about 37 min 40 s. With CI held to 4 threads (`AllowedCPUs=` on `ci.slice`) three store tests failed on time limits. Before blaming a test for that, read `/sys/fs/cgroup/ci.slice/cpuset.cpus.effective`: it should say `0-15`.
+A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs. With CI held to 4 threads (`AllowedCPUs=` on `ci.slice`) three store tests failed on time limits. Before blaming a test for that, read `/sys/fs/cgroup/ci.slice/cpuset.cpus.effective`: it should say `0-15`.
+
+**On the runners, how much it saves varies.** Five runs on 2026-12-24, on different commits, each with all 16 threads and another `check` beside it:
+
+| `check` on the runners | Tests alone | Test step, build included | `check` |
+| --- | --- | --- | --- |
+| nextest, `bb98235e` ([run 51524659914](https://github.com/aacruzgon/muster/actions/runs/51524659914/attempts/2)) | 12 min 13 s | 20 min 18 s | 33 min 37 s, cold build |
+| nextest, `86e49bde` ([run 51650362628](https://github.com/aacruzgon/muster/actions/runs/51650362628)) | 22 min 24 s | 24 min 52 s | 27 min 54 s |
+| `cargo test`, a branch ([run 51642017142](https://github.com/aacruzgon/muster/actions/runs/51642017142)) | about 25 min 35 s | 27 min 6 s | 30 min 15 s |
+| `cargo test`, a branch ([run 51643268625](https://github.com/aacruzgon/muster/actions/runs/51643268625)) | about 25 min 54 s | 27 min 37 s | 30 min 42 s |
+| `cargo test`, `main` ([run 51636529868](https://github.com/aacruzgon/muster/actions/runs/51636529868)) | about 37 min 40 s | 41 min 34 s | 45 min 18 s |
+
+The tests took 12 to 22 minutes with nextest and 26 to 38 with `cargo test` (only `main`'s time includes the doc-tests, a difference of a few seconds). So the saving is real, but smaller than the first pair measured side by side suggested (12 min 13 s against about 37 min 40 s), and it varies with what else the PC is doing: the slowest nextest run and the fastest `cargo test` run are about 3 minutes apart. Compare several runs, not one pair.
 
 One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first.
 

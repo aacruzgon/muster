@@ -1948,6 +1948,96 @@ class UnencryptedEndToEndTests(unittest.TestCase):
             self.assertTrue((export_dir / "muster-20261209T190000Z.surql.gz").is_file())
             self.assertTrue((export_dir / "muster-20261211T190000Z.surql.gz").is_file())
 
+    def test_a_run_with_procedures_passes_and_one_that_lost_part_of_them_fails(self) -> None:
+        """Definitions, runs and decisions go through the backup as every other row does, and
+        its restore test is what says that they came back whole."""
+        import gzip
+
+        surreal_bin, musterd_bin = require_surreal_and_musterd(self)
+        db = ScratchSurreal(self, surreal_bin)
+        at = "d'2026-12-13T12:00:00Z'"
+        by = f"actor = 'mac:orch', machine = 'mac', at = {at}"
+        db.sql(
+            "CREATE procedure:['uwb', 'pr', 1] SET project = project:uwb, name = 'pr', "
+            f"version = 1, defined_by = 'mac:orch', defined_at = {at}, definition = {{ "
+            "name: 'pr', step: [{ name: 'build', kind: 'work', next: 'audit' }, "
+            "{ name: 'audit', kind: 'task', task: { title: 'Audit', body: '' } }] }; "
+            "UPDATE project:uwb SET next_number = 5; "
+            "CREATE task:['uwb', 3] SET project = project:uwb, title = 'Follows', kind = 'task', "
+            "priority = 2, status = 'open', labels = [], acceptance = [], files = [], "
+            "claim_epoch = 0, rev = 3, procedure = { name: 'pr', version: 1, step: 'audit', "
+            "since: '2026-12-13T12:00:00Z', round: 1, rounds: { build: 1, audit: 1 }, heads: [], "
+            "start: {}, evidence: { build: { fields: {}, by: 'mac:w', "
+            "at: '2026-12-13T12:00:00Z', round: 1 } }, report: 'built', authors: ['mac:w'], "
+            "awaits: 'uwb-4', breaches: 0 }, decisions = [{ n: 1, question: 'Which name?', "
+            f"options: [], to: 'person', by: 'mac:w', at: {at} }}]; "
+            "CREATE task:['uwb', 4] SET project = project:uwb, title = 'Audit', kind = 'task', "
+            "priority = 2, status = 'open', labels = [], acceptance = [], files = [], "
+            "claim_epoch = 0, rev = 1, "
+            "serves = { task: task:['uwb', 3], step: 'audit', round: 1 }; "
+            f"CREATE event:p1 SET task = task:['uwb', 3], task_rev = 1, task_seq = 0, {by}, "
+            "verb = 'created', after = { status: 'open' }; "
+            f"CREATE event:p2 SET task = task:['uwb', 3], task_rev = 1, task_seq = 1, {by}, "
+            "verb = 'procedure_started', after = { step: 'build', round: 1, ended: NULL }; "
+            f"CREATE event:p3 SET task = task:['uwb', 3], task_rev = 2, task_seq = 0, {by}, "
+            "verb = 'step_passed', after = { step: 'audit', round: 1, ended: NULL }; "
+            f"CREATE event:p4 SET task = task:['uwb', 3], task_rev = 3, task_seq = 0, {by}, "
+            "verb = 'decision_raised', after = { decisions: [{ n: 1, answered: false }] }; "
+            f"CREATE event:p5 SET task = task:['uwb', 4], task_rev = 1, task_seq = 0, {by}, "
+            "verb = 'created', after = { status: 'open' };"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pass_file = tmp_path / "backup.pass"
+            pass_file.write_text(f"{ScratchSurreal.BACKUP_PASS}\n", encoding="utf-8")
+            os.chmod(pass_file, 0o600)
+            export_dir = tmp_path / "exports"
+            cfg = mb.Config(
+                export_dir=export_dir,
+                age_recipient="",
+                retention_hourly=48,
+                retention_daily=30,
+                surreal_endpoint=db.endpoint,
+                surreal_bin=surreal_bin,
+                musterd_bin=musterd_bin,
+                muster_bin="/nonexistent/muster",
+                age_bin="/nonexistent/age",
+                zstd_bin="/nonexistent/zstd",
+                pass_file=pass_file,
+                daily_jsonl=False,
+                encrypt=False,
+            )
+            hour = datetime(2026, 12, 13, 18, 0, 0, tzinfo=timezone.utc)
+            manifest = mb.run_backup(cfg, now=hour)
+            self.assertEqual(manifest["restore_test"], "passed")
+            self.assertEqual((manifest["tasks"], manifest["events"]), (4, 8))
+            archive = export_dir / str(manifest["file"])
+            surql = gzip.decompress(archive.read_bytes()).decode("utf-8")
+            for held in ["procedure:['uwb', 'pr', 1]", "awaits: 'uwb-4'", "Which name?"]:
+                self.assertIn(held, surql)
+
+            # What a restore must not lose: each fails the run and keeps the last good export.
+            db.sql("REMOVE EVENT procedure_immutable ON procedure;")
+            for hours, damage, says in [
+                (
+                    1,
+                    "UPDATE task:['uwb', 3] SET decisions = NONE;",
+                    "decisions other than its newest decision event records",
+                ),
+                (
+                    2,
+                    "UPDATE task:['uwb', 4] SET serves = NONE;",
+                    "awaits a task that doesn't exist or doesn't serve its run",
+                ),
+                (3, "DELETE procedure:['uwb', 'pr', 1];", "whose definition is missing"),
+            ]:
+                db.sql(damage)
+                with self.assertRaises(mb.BackupError) as ctx:
+                    mb.run_backup(cfg, now=hour + timedelta(hours=hours))
+                self.assertIn("restore-test failed", str(ctx.exception))
+                self.assertIn(says, str(ctx.exception))
+                self.assertTrue(archive.is_file())
+
 
 
 if __name__ == "__main__":

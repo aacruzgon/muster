@@ -313,7 +313,7 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         .collect())
 }
 
-fn array(value: &Value) -> Result<&[Value], VerifyError> {
+pub(super) fn array(value: &Value) -> Result<&[Value], VerifyError> {
     value
         .as_array()
         .map(Vec::as_slice)

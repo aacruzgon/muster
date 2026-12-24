@@ -564,7 +564,7 @@ fn ranked(
         out.push(Change {
             rank: Rank::New,
             at,
-            subject: format!("+{} tasks", created.len()),
+            subject: format!("+{}", crate::words::counted(created.len(), "task")),
             task: None,
             what: format!("created: {}", names.join(", ")),
             why: "check scope".to_owned(),
