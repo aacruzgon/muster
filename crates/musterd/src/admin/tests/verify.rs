@@ -733,8 +733,9 @@ async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
 }
 
 /// `ready` and a claim pass over a task whose run the store can't read, so `verify` names it:
-/// a run that doesn't decode, and a live one whose definition or step isn't there. A sound run,
-/// an ended one of a definition that is gone and a task with none are no finding.
+/// a run that doesn't decode, and a live one whose definition or step isn't there. So is an ended
+/// run of a definition that is gone, which was lost, though the store reads it. A sound run and
+/// a task with none are no finding.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_the_store_cant_read_is_a_finding() {
     let Some((server, rig)) = migrated().await else {
@@ -751,7 +752,7 @@ async fn a_run_the_store_cant_read_is_a_finding() {
     };
     let sound = [
         run(201, "{}"),
-        run(202, "{ version: 9, ended: 'detached' }"),
+        run(202, "{ ended: 'detached' }"),
         task_row(203, &[]),
         // The store reads these as no report and as text.
         run(204, "{ report: NULL }"),
@@ -775,6 +776,7 @@ async fn a_run_the_store_cant_read_is_a_finding() {
     let mut bad: Vec<String> = (211..).zip(bad).map(|(n, change)| run(n, change)).collect();
     // As a damaged import leaves it: the check must go on past a project that is no record.
     bad.push(run(222, "{}").replace("project: project:uwb", "project: 'uwb'"));
+    bad.push(run(223, "{ version: 9, ended: 'detached' }"));
     let time = "d'2026-11-25T10:00:00Z'";
     server
         .sql(&format!(
@@ -801,11 +803,15 @@ async fn a_run_the_store_cant_read_is_a_finding() {
     for number in (201..207).chain(211..223) {
         assert_eq!(reads(number).await, number < 211, "uwb-{number}");
     }
+    assert!(
+        reads(223).await,
+        "the store reads no definition of an ended run"
+    );
     let line = run_finding(&rig, &server).await;
     let ids = (211..216).map(|n| format!("task:['uwb', {n}]"));
     let ids = ids.collect::<Vec<_>>().join(", ");
     assert!(
-        line.ends_with(&format!(" 12 record(s): {ids}, ...")),
+        line.ends_with(&format!(" 13 record(s): {ids}, ...")),
         "{line}"
     );
 }
@@ -886,7 +892,7 @@ async fn run_finding(rig: &Rig, server: &ScratchServer) -> String {
 
 /// The store decodes every step of a live run's definition, its `kind` and its spawned task's
 /// `exclude` with its name, so one it can't read is a finding for each live run of that
-/// definition, whichever step the run is at. An ended run's definition isn't read. (The
+/// definition, whichever step the run is at. An ended run's only has to be there. (The
 /// re-audit of `4dd7fd1c` in PR #595: only the names were checked.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_definition_whose_steps_the_store_cant_read_is_a_finding() {

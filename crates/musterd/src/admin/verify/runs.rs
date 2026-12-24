@@ -4,8 +4,9 @@
 //! store reads it as a [`Run`] and, for a live run, decodes the pinned definition's steps and
 //! looks the run's up among them.
 //! `ready` and a claim of the next ready task log a task that fails either and pass over it, so
-//! this is where one is reported. Whether a run agrees with its events is for step 5 of
-//! docs/procedures.md, "Building it".
+//! this is where one is reported. The definition of an ended run has to exist too: a definition
+//! is never deleted, so one that is gone was lost. Whether a run agrees with its events is
+//! [`super::standing`]'s.
 
 use muster_core::{Run, SpawnExclusion, StepKind};
 use serde::Deserialize;
@@ -52,7 +53,9 @@ pub(super) async fn check(sql: &Sql) -> Result<Option<Finding>, VerifyError> {
         let query = format!(
             "SELECT id, procedure, procedure.report = NONE OR \
              string::slice(encoding::json::encode(procedure.report), 0, 1) IN ['\"', 'n'] \
-             AS report_fits, IF type::is_record(project) AND procedure.ended = NONE {{ type::record('procedure', \
+             AS report_fits, IF type::is_record(project) {{ record::exists(type::record('procedure', \
+             [record::id(project), procedure.name, procedure.version])) }} ELSE {{ false }} \
+             AS defined, IF type::is_record(project) AND procedure.ended = NONE {{ type::record('procedure', \
              [record::id(project), procedure.name, procedure.version]).definition.step\
              .{{ name, kind, exclude: task.exclude }} }} AS steps OMIT procedure.report FROM {};",
             page.join(", ")
@@ -84,8 +87,8 @@ struct Step {
     _exclude: Option<SpawnExclusion>,
 }
 
-/// Whether the store reads the row's run: it decodes, and so do the steps of a live one's
-/// definition, its own among them.
+/// Whether the store reads the row's run: it decodes, its definition exists, and the steps of
+/// a live one's decode, its own among them.
 fn reads(row: &Value) -> bool {
     let run = row.get("procedure").cloned().unwrap_or_default();
     let Ok(run) = serde_json::from_value::<Run>(run) else {
@@ -96,5 +99,6 @@ fn reads(row: &Value) -> bool {
         serde_json::from_value::<Vec<Step>>(steps)
             .is_ok_and(|steps| steps.iter().any(|step| step.name == run.step))
     };
-    row.get("report_fits") == Some(&Value::Bool(true)) && (run.ended.is_some() || has_step())
+    let holds = |key: &str| row.get(key) == Some(&Value::Bool(true));
+    holds("report_fits") && holds("defined") && (run.ended.is_some() || has_step())
 }
