@@ -11,13 +11,14 @@
 //!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
 //!   deadline is 5 s, two such attempts. While no attempt has reached the server (no
-//!   connection was made: refused, host not found, no route, a failed TLS handshake,
-//!   connect timeout) the CLI gives up at 3 s (requirement N7). Import adds 70 s to the attempt and overall deadline.
-//!   The 3 s bound only resolving and connecting: an attempt that
-//!   connects within them has until the 5 s deadline for its answer. A write carries
-//!   one idempotency key, made when the write starts and sent again with every retry,
-//!   so a request the server did see is never applied twice. An answer from the server,
-//!   a problem included, ends the loop: `musterd` retries its own conflicts.
+//!   connection was made: refused, host not found, no route, a failed TLS handshake, a
+//!   socket the user may not open, connect timeout) the CLI gives up at 3 s (requirement
+//!   N7). Import adds 70 s to the attempt and overall deadline. The 3 s bound only
+//!   resolving and connecting: an attempt that connects within them has until the 5 s
+//!   deadline for its answer. A write carries one idempotency key, made when the write
+//!   starts and sent again with every retry, so a request the server did see is never
+//!   applied twice. An answer from the server, a problem included, ends the loop:
+//!   `musterd` retries its own conflicts.
 //! - **A busy read is sent again.** `musterd` answers busy (exit 5) to a task list or
 //!   history that waited too long for a turn, so a `GET` answered busy is sent again, up to
 //!   twice, a second apart, each time as a request of its own with its own deadline. One
@@ -200,6 +201,20 @@ impl Client {
         kind: Option<AgentKind>,
         policy: Policy,
     ) -> Self {
+        let roots = RootCerts::PlatformVerifier;
+        Self::with_roots(server, token, identity, kind, policy, roots)
+    }
+
+    /// As [`Client::with_policy`], checking an HTTPS server's certificate against `roots`:
+    /// a test's own CA.
+    fn with_roots(
+        server: ServerUrl,
+        token: MachineToken,
+        identity: AgentId,
+        kind: Option<AgentKind>,
+        policy: Policy,
+        roots: RootCerts,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -208,7 +223,7 @@ impl Client {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
-                    .root_certs(RootCerts::PlatformVerifier)
+                    .root_certs(roots)
                     .build(),
             )
             .user_agent(format!("muster/{CLI_VERSION}"))
@@ -1448,8 +1463,38 @@ mod tests {
 
         /// As [`TestServer::start`], on a listener the caller has bound.
         fn on(listener: TcpListener, script: Vec<Act>) -> Self {
+            Self::serving(listener, script, None)
+        }
+
+        /// As [`TestServer::start`], over TLS with a certificate for `127.0.0.1`, and the
+        /// roots that trust the CA which signed it. Both are made here, for this server.
+        fn start_tls(script: Vec<Act>) -> (Self, RootCerts) {
+            let ca = test_ca();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+                .unwrap()
+                .signed_by(&key, &ca)
+                .unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Self::serving(listener, script, Some(Arc::new(config)));
+            (server, trusting(&ca))
+        }
+
+        fn serving(
+            listener: TcpListener,
+            script: Vec<Act>,
+            tls: Option<Arc<rustls::ServerConfig>>,
+        ) -> Self {
             let addr = listener.local_addr().unwrap();
-            let url = format!("http://{addr}").parse().unwrap();
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            let url = format!("{scheme}://{addr}").parse().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let partial = Arc::new(AtomicUsize::new(0));
             let log = Arc::clone(&seen);
@@ -1464,8 +1509,17 @@ mod tests {
                     };
                     let log = Arc::clone(&log);
                     let cut = Arc::clone(&cut);
+                    let tls = tls.clone();
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &act, &log, &cut);
+                        let _ = match tls {
+                            Some(config) => rustls::ServerConnection::new(config)
+                                .map_err(std::io::Error::other)
+                                .and_then(|connection| {
+                                    let stream = rustls::StreamOwned::new(connection, stream);
+                                    serve(stream, &act, &log, &cut)
+                                }),
+                            None => serve(stream, &act, &log, &cut),
+                        };
                     });
                 }
             });
@@ -1486,6 +1540,20 @@ mod tests {
         fn partial(&self) -> usize {
             self.partial.load(Ordering::SeqCst)
         }
+    }
+
+    /// A CA and its key, made here.
+    fn test_ca() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        rcgen::CertifiedIssuer::self_signed(params, key).unwrap()
+    }
+
+    /// Roots that hold `ca` and nothing else.
+    fn trusting(ca: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>) -> RootCerts {
+        let ca = ureq::tls::Certificate::from_der(ca.der()).to_owned();
+        RootCerts::new_with_certs(&[ca])
     }
 
     /// One line of a request into `line`, which must end in `\n`: a line cut off by the
@@ -1534,12 +1602,12 @@ mod tests {
     }
 
     fn serve(
-        stream: TcpStream,
+        mut stream: impl Read + std::io::Write,
         act: &Act,
         log: &Mutex<Vec<Seen>>,
         partial: &AtomicUsize,
     ) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut reader = BufReader::new(&mut stream);
         match read_request(&mut reader) {
             Ok(seen) => log.lock().unwrap().push(seen),
             Err(e) => {
@@ -1547,7 +1615,9 @@ mod tests {
                 return Err(e);
             }
         }
-        respond(stream, act)
+        respond(&mut stream, act)?;
+        // A TLS stream may still hold part of the answer.
+        stream.flush()
     }
 
     fn respond(mut out: impl std::io::Write, act: &Act) -> std::io::Result<()> {
@@ -1716,22 +1786,90 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("muster.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        // It takes the request, closes without an answer and is gone.
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            read_request(&mut BufReader::new(&stream)).unwrap();
+        // It takes the request and closes without an answer, then tells the retry that the
+        // database is unavailable, which ends the import at once: no timer is waited for.
+        let problem = Problem::new(ExitCode::Unreachable, "database unavailable").unwrap();
+        let unavailable = Act::Answer {
+            status: problem.status(),
+            headers: vec![("Content-Type", "application/problem+json".into())],
+            body: serde_json::to_string(&problem).unwrap(),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for act in [Act::Hang, unavailable] {
+                let (stream, _) = listener.accept().unwrap();
+                serve(&stream, &act, &log, &AtomicUsize::new(0)).unwrap();
+                if !matches!(act, Act::Hang) {
+                    // The answered connection stays open until the client closes it: on
+                    // macOS the client can't set a read timeout on a Unix socket whose
+                    // peer has closed, and loses the answer (#881).
+                    io::copy(&mut &stream, &mut io::sink()).unwrap();
+                }
+            }
         });
         let client = Client::with_policy(
             path.to_str().unwrap().parse().unwrap(),
             MachineToken::from_text_for_test(TOKEN),
             "mac:human".parse().unwrap(),
             None,
-            fast(),
+            patient(),
         );
         let failed = client.import(b"{}\n".to_vec()).unwrap_err();
-        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
         assert!(failed.cut_off, "{:?}", failed.error);
+        assert_eq!(failed.status, Some(503));
         assert_eq!(failed.error.exit_code(), ExitCode::Unreachable);
+    }
+
+    #[test]
+    fn https_sends_the_token_and_reads_the_response() {
+        let (server, ca) = TestServer::start_tls(vec![ok(r#"{"ok":true}"#)]);
+        let trusting_client = |roots| {
+            Client::with_roots(
+                server.url.clone(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                patient(),
+                roots,
+            )
+        };
+        let reply: serde_json::Value = trusting_client(ca).read("/status", &[]).unwrap();
+        assert_eq!(reply, serde_json::json!({"ok": true}));
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].target, "/v1/status");
+        assert_eq!(seen[0].headers["authorization"], format!("Bearer {TOKEN}"));
+
+        // A client that trusts another CA refuses the certificate, and sends nothing. Not
+        // one with the system's roots: a system with none fails before it sees one.
+        let other = trusting_client(trusting(&test_ca()));
+        let request = Prepared {
+            content_type: "application/json",
+            method: Method::Get,
+            uri: format!("{}/v1/status", other.origin()),
+            accept: "application/json",
+            body: None,
+            key: None,
+        };
+        let limits = other.policy.limits(false, Duration::ZERO);
+        let error = other.attempt(&request, None, limits).unwrap_err();
+        let cause = match &error {
+            ureq::Error::Io(e) => e.get_ref().and_then(|e| e.downcast_ref()),
+            _ => None,
+        };
+        assert!(
+            matches!(cause, Some(rustls::Error::InvalidCertificate(_))),
+            "{error:?}"
+        );
+        assert_eq!(server.seen().len(), 1);
+
+        // The CLI's own client checks certificates, against the system's roots.
+        let own = client(&server);
+        let tls = own.agent.config().tls_config();
+        assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
+        assert!(!tls.disable_verification());
     }
 
     #[test]
@@ -2678,6 +2816,32 @@ mod tests {
                 .unwrap_err();
             assert_eq!(cut_off, written);
         }
+    }
+
+    #[test]
+    fn a_refused_retry_after_a_written_attempt_keeps_the_whole_deadline() {
+        let server = TestServer::start(vec![]);
+        let policy = Policy {
+            unreachable: Duration::from_millis(200),
+            ..fast()
+        };
+        let start = Instant::now();
+        let mut attempts = 0;
+        let error = client_with(&server, policy)
+            .retrying_with(&mut false, |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    wire::record();
+                }
+                Err::<(), _>(ureq::Error::Io(ErrorKind::ConnectionRefused.into()))
+            })
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(
+            matches!(error, ClientError::Unreachable { deadline, .. } if deadline == policy.deadline),
+            "{error:?}"
+        );
+        assert!(took > Duration::from_millis(600), "{took:?}");
     }
 
     #[test]
