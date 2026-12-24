@@ -11,11 +11,11 @@
 //!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
 //!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
 //!   deadline is 5 s, two such attempts. While no attempt has reached the server (no
-//!   connection was made: refused, host not found, no route, a failed TLS handshake,
-//!   connect timeout) the CLI gives up at 3 s (requirement N7). Import adds 70 s to the attempt and overall deadline.
-//!   The 3 s bound only resolving and connecting: an attempt that
-//!   connects within them has until the 5 s deadline for its answer. A write carries
-//!   one idempotency key, made when the write starts and sent again with every retry,
+//!   connection was made: refused, host not found, no route, a failed TLS handshake, a
+//!   socket the user may not open, connect timeout) the CLI gives up at 3 s (requirement
+//!   N7). Import adds 70 s to the attempt and overall deadline. The 3 s bound only
+//!   resolving and connecting: an attempt that connects within them has until the 5 s
+//!   deadline for its answer. A write carries one idempotency key, made when the write starts and sent again with every retry,
 //!   so a request the server did see is never applied twice. An answer from the server,
 //!   a problem included, ends the loop: `musterd` retries its own conflicts.
 //! - **A busy read is sent again.** `musterd` answers busy (exit 5) to a task list or
