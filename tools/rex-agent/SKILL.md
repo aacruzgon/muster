@@ -172,8 +172,10 @@ other and the orchestrator.
   sockets ("Operation not permitted"). A watcher (`rex-agent codex-watch`, started by spawn,
   outside the sandbox) follows the worker's thread on the Codex daemon, records its state and
   reports, pushes them to you, and sends each reply back to any other agent that `tell`-ed it
-  (`reply-to.json`). Codex workers are told to address messages for others in their final
-  message, for you to pass on.
+  (`reply-to.json`). It stops when Rex says the worker's pane is gone, or after an hour in which
+  Rex answered none of its pane checks, at least five of them (then the next `status`, `wait` or
+  `tell` that reaches Rex starts it again). Codex workers are told to address messages for others in their final message, for
+  you to pass on.
 - **Share folder:** each worker gets `<share root>/<name>/` (`$REX_AGENT_SHARE_DIR` in the
   worker): `share_root` in the config, else `<worktree_root>/.agent-share` when a worktree root
   is set, else `~/.claude/rex-agent/share/`; `REX_AGENT_SHARE` overrides it. Agents put logs,
@@ -299,11 +301,14 @@ other and the orchestrator.
     allow rules it keeps **only `read_file(...)`**, which by agy's docs only reads, and it keeps
     all your deny rules and all your `ask` rules (your decision, 2026-12-22: not copying one would
     lose its restriction). An `ask` rule makes an interactive worker stop and ask; a headless one
-    can't ask, so it is refused. Agy ranks Ask above Allow from agy 1.6.2 on: before 1.6.2, a saved
-    `allow` rule overrode an `ask` rule for the same target (agy's 1.6.2 changelog). So on 1.6.2 or
-    later an `ask` rule such as `command(muster)` also overrides the worker's own `muster` allow
-    rules. The ranking follows from that changelog, and the refusal from agy's docs and other
-    headless denials; neither was measured with an `ask` rule. It keeps no other key of
+    can't ask, so it is refused. By agy's
+    [permissions page](https://antigravity.google/docs/permissions.md) ("Antigravity CLI"), rules
+    are evaluated as Deny, then Ask, then Allow, also across different targets: its example is a
+    `command(*)` `ask` rule that prompts before a command a `command(git)` `allow` rule names. So
+    an `ask` rule such as `command(muster)` also overrides the worker's own narrower `muster`
+    allow rules. Before agy 1.6.2, a saved `allow` rule overrode an `ask` rule for the same target
+    (agy's 1.6.2 changelog). The ranking and the refusal come from agy's docs and other headless
+    denials; neither was measured with an `ask` rule. It keeps no other key of
     `permissions`. The allow rules it inherits from yours are an allowlist of one kind, so a kind
     agy adds later is dropped too; its settings file also holds the worker's own `write_file` and
     `command` rules. It inherits **no `command(...)` rule**, whatever its shape: a matched command
@@ -326,8 +331,10 @@ other and the orchestrator.
     what the worker's settings can add to stop the read. agy's changelog lists other protections
     that still apply, such as protected configuration files; the terminal sandbox also blocks reads
     of some folders. A dropped `read_file` rule can still block a sandboxed command's read in auto
-    mode (agy's changelog, 1.5.22, has `read_file` and `write_file` rules feeding the terminal
-    sandbox; not measured here). In `accept-edits`, a headless worker was refused such a read
+    mode: by agy's [sandbox page](https://antigravity.google/docs/sandbox.md) ("CLI permissions
+    integration"), the terminal sandbox takes its boundaries from the permission rules, mounting
+    `read_file` paths read-only and `write_file` paths read-write, and leaves everything outside
+    the workspace and the default system mounts inaccessible (not measured here). In `accept-edits`, a headless worker was refused such a read
     (one run), and by the docs an interactive one is prompted.
     It inherits **none of `read_url`, `execute_url`
     or `mcp`** either (the user's decision, 2026-12-22): by agy's docs (not measured), a

@@ -1264,6 +1264,9 @@ def pane_alive(meta):
 
 
 PANE_GRACE = 2.0  # seconds a gone pane gets before a worker counts as gone (pane_gone)
+# A pane check went unanswered for a whole grace period and none has been answered since: later
+# ones don't wait for Rex again, so `status` with Rex down doesn't wait per worker (#732).
+REX_SILENT = False
 
 
 def pane_gone(d, meta, grace=None):
@@ -1274,11 +1277,15 @@ def pane_gone(d, meta, grace=None):
     report its held messages as undelivered (#242). A new pane is checked until the period
     ends, not once: its first check may fail while Rex is slow to answer. A check Rex couldn't
     answer doesn't count: it is made again, and a pane Rex never answered for isn't gone. No
-    pane recorded: not gone."""
+    pane recorded: not gone. Once a whole grace period has passed without an answer (REX_SILENT),
+    a check Rex can't answer is made once, until it answers again."""
+    global REX_SILENT
     if not meta.get("block"):
         return False, meta
     first, alive = meta.get("block"), pane_alive(meta)
-    if alive:
+    if alive is not None:
+        REX_SILENT = False
+    if alive or (alive is None and REX_SILENT):
         return False, meta
     deadline = time.time() + (PANE_GRACE if grace is None else grace)
     while time.time() < deadline:
@@ -1290,6 +1297,7 @@ def pane_gone(d, meta, grace=None):
             alive = pane_alive(meta)
             if alive:
                 return False, meta
+    REX_SILENT = alive is None
     return alive is False, meta
 
 
@@ -3919,9 +3927,10 @@ AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 # or `deny` rule is what the worker's settings can add to stop that read. agy's changelog lists
 # other protections that still apply, such as protected configuration files; the terminal sandbox
 # also blocks reads of some folders. A dropped `read_file` rule can still block a sandboxed
-# command's read in auto mode (agy's changelog, 1.5.22, has `read_file` and `write_file` rules
-# feeding the terminal sandbox; not measured here). `accept-edits` refused a headless worker such
-# a read (SKILL.md).
+# command's read in auto mode: by agy's sandbox page (https://antigravity.google/docs/sandbox.md,
+# "CLI permissions integration"), the sandbox takes its boundaries from the permission rules,
+# mounting `read_file` paths read-only and `write_file` paths read-write (not measured here).
+# `accept-edits` refused a headless worker such a read (SKILL.md).
 _AGY_RULE = re.compile(r"([a-z_]+)\(([^()\n]*)\)\Z")
 AGY_INHERITED_KINDS = ("read_file",)
 
@@ -4489,7 +4498,7 @@ def agy_sessions(include_discovered=True):
         rec = read_json(p)
         if not isinstance(rec, dict) or not rec.get("session") or not rec.get("block"):
             continue
-        if not pane_alive(rec):
+        if pane_alive(rec) is False:  # no answer isn't gone
             try:
                 os.remove(p)
             except OSError:
@@ -4561,7 +4570,10 @@ def agy_pane_deliver(rec, text, defer_if_busy=True):
     into the session's inbox and starts `agy-flush` to deliver as soon as the pane is idle."""
     if not rec or not rec.get("session") or not rec.get("block"):
         return False, "no Rex pane recorded for it"
-    if not pane_alive(rec):
+    alive = pane_alive(rec)
+    if alive is None:
+        return False, "Rex didn't answer, so it wasn't sent"
+    if not alive:
         return False, "its pane or program is gone"
     name = rec.get("name")
     ps = rex_program_status(rec)
@@ -5883,6 +5895,8 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
                         rt.append(entry)
                         write_json(rt_file, rt)
                         note += "; its reply comes back to you"
+                    with contextlib.suppress(OSError):  # the message is sent all the same
+                        restart_codex_watcher(run_dir(target), target, meta)
                     return "codex worker %s: %s" % (target, note)
                 except (CodexError, OSError, EOFError) as e:
                     why = str(e)
@@ -6034,20 +6048,23 @@ def snapshot(name, check_pane=True):
         else:
             # A live worker with a claim: restart its lease keeper if it died (#167).
             ensure_lease_keeper(d, name)
-    if check_pane and state == "blocked" and meta.get("block") and meta.get("agent", "claude") in ("claude", "agy"):
+    read_pane = check_pane and not REX_SILENT and meta.get("block")
+    if read_pane and state == "blocked" and meta.get("agent", "claude") in ("claude", "agy"):
         # Approving a prompt fires no hook, so the Notification hook's "blocked" would stay
         # until Stop; Rex's program status says when the worker is back at work.
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "working":
             st = set_status(d, "working")
             state = "working"
-    if check_pane and state == "working" and meta.get("block"):
+    if read_pane and state == "working":
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "blocked":
             why = ps.get("msg") or ps.get("kind") or "waiting on a prompt"
             st = set_status(d, "blocked", message="%s (answer in the pane)" % why)
             state = "blocked"
-    if state == "working" and st.get("turn", 0) == 0 and meta.get("block") \
+    if read_pane and meta.get("agent") == "codex":
+        restart_codex_watcher(d, name, meta)
+    if read_pane and state == "working" and st.get("turn", 0) == 0 \
             and time.time() - meta.get("created", 0) > 5 and screen_has_trust_prompt(meta):
         st = dict(st, state="blocked", message="folder trust prompt: answer it in the pane")
         state = "blocked"
@@ -6362,10 +6379,24 @@ def final_text(items):
     return ((finals or msgs or [{}])[-1].get("text") or "").strip()
 
 
+# A Codex watcher gives up when Rex has answered no pane check for this long, and for at least
+# this many checks: they come only in quiet spells, so two can be an hour of events apart.
+CODEX_SILENT_SECONDS = 3600
+CODEX_SILENT_CHECKS = 5
+# In its run dir once it has: a `status` or `tell` that reaches Rex starts another, which removes it.
+CODEX_GAVE_UP = "watcher-gave-up"
+
+
+class WatchOver(Exception):
+    """Why a Codex worker's watcher is done."""
+
+
 def cmd_codex_watch(a):
     """Runs in the background for a Codex worker: records its state and reports, and pushes
     each report to the orchestrator, from the Codex daemon's events (outside Codex's sandbox)."""
     d = need_run(a.name)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(d, CODEX_GAVE_UP))
     meta = read_json(os.path.join(d, "meta.json"))
     cx_file = os.path.join(d, "codex.json")
     state = read_json(cx_file, {}) or {}
@@ -6374,13 +6405,35 @@ def cmd_codex_watch(a):
     log = lambda msg: open(os.path.join(d, "events.log"), "a").write(
         "%s watcher %s\n" % (time.strftime("%H:%M:%S"), msg))
     last_pane_check = time.time()
+    silent_since = None  # monotonic time of the first of the checks Rex hasn't answered
+    unanswered = 0       # how many in a row
+
+    def check_pane():
+        """Raise WatchOver once Rex says the pane is gone, or has answered no check for
+        CODEX_SILENT_SECONDS and CODEX_SILENT_CHECKS checks. Only the first is a death."""
+        nonlocal silent_since, unanswered
+        alive = pane_alive(meta)
+        if alive is None:
+            now = time.monotonic()  # not the wall clock: a Mac's sleep isn't silence
+            silent_since = now if silent_since is None else silent_since
+            unanswered += 1
+            if unanswered >= CODEX_SILENT_CHECKS and now - silent_since >= CODEX_SILENT_SECONDS:
+                write_atomic(os.path.join(d, CODEX_GAVE_UP), "")
+                raise WatchOver("Rex hasn't answered for %d min" % (CODEX_SILENT_SECONDS // 60))
+            return
+        silent_since, unanswered = None, 0
+        if alive is False:
+            if load_status(d).get("state") != "closed":
+                set_status(d, "exited", message="the worker's pane or program is gone")
+            raise WatchOver("pane gone")
+
     while True:
         if time.time() - last_pane_check > 15:
             last_pane_check = time.time()
-            if pane_alive(meta) is False:
-                if load_status(d).get("state") != "closed":
-                    set_status(d, "exited", message="the worker's pane or program is gone")
-                log("pane gone; stopping")
+            try:
+                check_pane()
+            except WatchOver as e:
+                log("%s; stopping" % e)
                 return
         try:
             c = Codex(sock=meta.get("codex_sock"))
@@ -6402,8 +6455,7 @@ def cmd_codex_watch(a):
                     set_status(d, "blocked", message="the watcher found no Codex thread for this "
                                "worker; check its pane (a trust or login prompt?)")
                     deadline = time.time() + 180
-                if pane_alive(meta) is False:
-                    raise EOFError("pane gone")
+                check_pane()
                 time.sleep(2)
             c.result("thread/resume", {"threadId": thread, "excludeTurns": True})
             # Catch a turn that finished before we subscribed (or while disconnected).
@@ -6415,8 +6467,7 @@ def cmd_codex_watch(a):
             while True:
                 m = c.backlog.pop(0) if c.backlog else c.recv(15)
                 if m is None:
-                    if pane_alive(meta) is False:
-                        raise EOFError("pane gone")
+                    check_pane()
                     continue
                 method = m.get("method") or ""
                 p = m.get("params") or {}
@@ -6446,12 +6497,10 @@ def cmd_codex_watch(a):
                     codex_turn_started(d, a.name, meta, thread)
                 elif method == "turn/completed":
                     finish_codex_turn(d, meta, state, cx_file, p.get("turn") or {})
+        except WatchOver as e:
+            log("%s; stopping" % e)
+            return
         except EOFError as e:
-            if "pane gone" in str(e):
-                if load_status(d).get("state") != "closed":
-                    set_status(d, "exited", message="the worker's pane or program is gone")
-                log("pane gone; stopping")
-                return
             log("disconnected: %s" % e)
         except (CodexError, OSError, ValueError) as e:
             log("error: %s" % e)
@@ -6920,7 +6969,7 @@ def cmd_revive(a):
             # `rex-agent resume NAME` points meta.json at the new pane, restarts the helpers and
             # registers itself with Rex, so the next restart brings the worker back on its own.
             meta.update(session=session, placement="tab")
-            write_json(os.path.join(d, "meta.json"), meta)
+            write_meta_keeping_watcher(d, meta)
             out = rex("window", "new", "-s", session, name, "-c", meta["cwd"], "--focus=false",
                       "--json", "--", SELF, "resume", name)
             res = json.loads(out.stdout)
@@ -6938,17 +6987,52 @@ def cmd_revive(a):
         print("nothing to revive" if not a.names else "", end="\n" if not a.names else "")
 
 
-def ensure_codex_watcher(d, name, meta):
-    """Start the Codex worker's watcher unless its recorded one is still running."""
-    wpid = meta.get("watcher_pid")
-    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
-        return
-    log = open(os.path.join(d, "watcher.log"), "a")
-    w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         start_new_session=True, close_fds=True)
-    meta["watcher_pid"] = w.pid
-    write_json(os.path.join(d, "meta.json"), meta)
+@contextlib.contextmanager
+def codex_watcher_lock(d):
+    """Held to start or stop a Codex worker's watcher, and to write back a meta.json read a
+    while ago, so `watcher_pid` names the one watcher there is. Not reentrant."""
+    import fcntl
+    with open(os.path.join(d, "watcher.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def ensure_codex_watcher(d, name, meta, restart=False):
+    """Start the Codex worker's watcher unless its recorded one is still running. `restart`
+    (for a watcher that gave up) also leaves a worker that is closed or being closed alone."""
+    path = os.path.join(d, "meta.json")
+    with codex_watcher_lock(d):
+        if restart and (load_status(d).get("state") == "closed" or closing_in_progress(d)):
+            return
+        fresh = read_json(path) or meta  # another caller may have started one since
+        wpid = fresh.get("watcher_pid")
+        if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
+            return
+        log = open(os.path.join(d, "watcher.log"), "a")
+        w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True, close_fds=True)
+        meta["watcher_pid"] = fresh["watcher_pid"] = w.pid
+        write_json(path, fresh)
+
+
+def restart_codex_watcher(d, name, meta):
+    """Start another watcher for one that gave up on a silent Rex (CODEX_GAVE_UP), once Rex
+    says the worker's pane is alive. The marker stays until the new watcher runs, so a call
+    made while the old one is still exiting doesn't lose the restart."""
+    if os.path.exists(os.path.join(d, CODEX_GAVE_UP)) and pane_alive(meta):
+        ensure_codex_watcher(d, name, meta, restart=True)
+
+
+def write_meta_keeping_watcher(d, meta):
+    """Write meta.json from a copy read a while ago (`resume`, `revive`), keeping the watcher a
+    `status` may have started since: losing its pid would get a second one started."""
+    path = os.path.join(d, "meta.json")
+    with codex_watcher_lock(d):
+        wpid = (read_json(path, {}) or {}).get("watcher_pid")
+        if wpid:
+            meta["watcher_pid"] = wpid
+        write_json(path, meta)
 
 
 def cmd_run(a):
@@ -6983,7 +7067,7 @@ def cmd_resume(a):
     # Its hooks' files from before don't say it is past its trust prompts this time (#242).
     meta["resumed_at"] = time.time()
     meta.pop("claude_pid", None)
-    write_json(os.path.join(d, "meta.json"), meta)
+    write_meta_keeping_watcher(d, meta)
     start_trust_watch(d, a.name, meta)
     if meta.get("agent") == "codex":
         if strip_codex_remote(cmd, meta) != cmd:
@@ -7128,7 +7212,8 @@ def cmd_close(a):
         closing = os.path.join(d, CLOSING_MARK)
         write_atomic(closing, "%d\n%s" % (os.getpid(), proc_start(os.getpid())))
         try:
-            stop_codex_watcher(meta, a.name)
+            with codex_watcher_lock(d):  # a restart under way records its watcher first
+                stop_codex_watcher(read_json(os.path.join(d, "meta.json")) or meta, a.name)
             turn_note, stopped = codex_stop_turn(meta, d)
             if stopped:
                 # A `tell` that passed its check just before the marker may have started a turn
