@@ -8,10 +8,11 @@
 //! - [`raster`] draws a frame as a PNG; `live` draws it in a pane with kitty images.
 //!
 //! It reads the server with the CLI's own client and configuration (`muster::client`,
-//! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]). Your push target and inbox, which the API gives only to their own agent, are
-//! read as you (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the
-//! server doesn't record you ([`snapshot::ForYou`]). It writes one thing, and only when you
-//! ask it to: your own inbox's read position, as you.
+//! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]). Your push
+//! target and inbox, which the API gives only to their own agent, are read as you
+//! (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the server
+//! doesn't record you ([`snapshot::ForYou`]). It writes one thing, and only when you ask it
+//! to: your own inbox's read position, as you.
 
 pub mod agent_detail;
 pub mod attention;

@@ -294,6 +294,45 @@ fn an_empty_inbox_keeps_no_rows_from_the_rules() {
     }
 }
 
+/// Each of the inbox's own keys has its click on a small pane too, in the wide form and the
+/// narrow one, and `e` as long as a flood is folded or was unfolded.
+#[test]
+fn every_key_of_the_inbox_is_a_click_away_on_a_small_pane() {
+    use muster_ui::canvas::Target;
+    use muster_ui::screens::inbox::{Options, draw_with};
+    let s = since_you_left();
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    for screen in [Screen::Inbox, Screen::InboxText] {
+        for cols in (20..=60).chain([80, 99, 100, 130, 171]) {
+            for rows in 5..=16 {
+                for expand in [false, true] {
+                    let mut canvas =
+                        Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+                    let mut options = Options {
+                        expand,
+                        ..Options::default()
+                    };
+                    draw_with(&model, &mut canvas, screen, &mut options);
+                    let f = canvas.finish();
+                    let page = lines(&f).join("\n");
+                    for key in ['↵', 'n', 'm', 'M', 'e', 'q'] {
+                        // Where it is drawn, not only that some region says so.
+                        let cells = f.cells.area.positions().filter(|at| {
+                            f.cells[*at].symbol() == key.to_string()
+                                && f.target_at(at.x, at.y).map(|(_, t)| t)
+                                    == Some(&Target::Key(key))
+                        });
+                        assert!(
+                            cells.count() > 0,
+                            "{screen:?} {cols}x{rows}, {expand}: no click for {key}\n{page}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whatever the pane, the question before all are marked read is whole and both its answers
 /// are there and answer a click, and nothing but them and the scrolling does; a pane with no
 /// room for it isn't asked.
@@ -304,7 +343,7 @@ fn the_question_and_both_answers_are_whole_on_any_pane() {
     let s = since_you_left();
     let model = Model::new(&s, s.taken_at, TimeZone::UTC);
     for cols in 8..=200 {
-        for rows in [2, 3, 4, 10, 24, 57] {
+        for rows in [2, 3, 4, 10, 12, 13, 24, 57] {
             let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
             let mut options = Options {
                 asks: Some(muster_core::NoticeNumber::new(2011)),
@@ -347,6 +386,10 @@ fn a_row_opens_and_its_mark_reads_on_a_click() {
     let s = since_you_left();
     for size in [(54, 57), (100, 57), (171, 57)] {
         let f = frame(&s, size);
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let Yours::Known(a) = Attention::new(&model) else {
+            panic!("your inbox was read");
+        };
         let mut opened = 0;
         for (area, target) in &f.hot {
             let Target::Notice(number) = target else {
@@ -356,7 +399,8 @@ fn a_row_opens_and_its_mark_reads_on_a_click() {
             let at = |x: u16, y: u16| f.target_at(x, y).map(|(_, t)| t.clone());
             let end = area.right() - 1;
             assert_eq!(f.cells[(end, area.y)].symbol(), "✓", "{size:?}");
-            assert_eq!(at(end, area.y), Some(Target::ReadThrough(*number)));
+            let item = a.items.iter().find(|i| i.number == *number).unwrap();
+            assert_eq!(at(end, area.y), Some(Target::ReadThrough(item.through)));
             assert_eq!(at(area.x, area.y), Some(target.clone()));
             assert_eq!(at(area.x + 20, area.bottom() - 1), Some(target.clone()));
         }

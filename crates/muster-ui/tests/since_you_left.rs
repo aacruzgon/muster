@@ -1,8 +1,8 @@
 //! The debrief (03) and the attention model (07), as facts: what ranks where, what the
 //! board was then, which tier each notice falls in and why.
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use muster_ui::attention::{Attention, Tier};
 use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::debrief::{Debrief, Rank};
@@ -296,7 +296,8 @@ fn chatter_is_three_changes_within_any_10_minutes() {
     let a = with(&[(2012, "2026-12-08T17:41:08Z", "ok", "warn")]);
     assert_eq!(a.chatter, [("notifier cursor".to_owned(), 3)]);
     let held = a.items.iter().find(|i| i.kind == "chatter").unwrap();
-    assert_eq!(held.number.get(), 1990, "the three that chattered");
+    let run: Vec<u64> = held.notices.iter().map(|n| n.get()).collect();
+    assert_eq!(run, [1976, 1983, 1990], "the three that chattered");
     let later = a.items.iter().find(|i| i.number.get() == 2012).unwrap();
     assert_eq!(later.kind, "health", "the later change is its own item");
     // Spread out, the same check doesn't chatter: no 10 minutes hold three changes.
@@ -311,6 +312,58 @@ fn chatter_is_three_changes_within_any_10_minutes() {
     }
     page.notices.sort_by_key(|n| n.created_at);
     assert_eq!(attention(&s).chatter, []);
+}
+
+/// However a flood's notices, a chattering check's and others fall among each other, reading
+/// up to an item reads some of it and every notice of the items below it, and none of an
+/// item above it; up to the first item it reads them all.
+#[test]
+fn reading_up_to_an_item_reads_nothing_of_one_above_it() {
+    let mut folded_apart = 0;
+    for seed in 0..400_u64 {
+        let mut s = fixture("since-you-left");
+        let Answer::Answered(page) = &mut s.you.as_mut().unwrap().inbox else {
+            panic!("an inbox")
+        };
+        // The same notices in another order, 25 seconds apart.
+        let mut left: Vec<_> = std::mem::take(&mut page.notices);
+        let slots: Vec<_> = left.iter().map(|n| n.number).collect();
+        let mut draw = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for (number, i) in slots.into_iter().zip(0_i64..) {
+            draw ^= draw << 13;
+            draw ^= draw >> 7;
+            draw ^= draw << 17;
+            let at = usize::try_from(draw % u64::try_from(left.len()).unwrap()).unwrap();
+            let mut n = left.swap_remove(at);
+            n.number = number;
+            n.created_at = "2026-12-08T15:00:00Z".parse::<Timestamp>().unwrap()
+                + SignedDuration::from_secs(25 * i);
+            page.notices.push(n);
+        }
+        let all: Vec<_> = page.notices.iter().map(|n| n.number).collect();
+        let a = attention(&s);
+        for items in [&a.items, &a.unfolded] {
+            let mut held: Vec<_> = items.iter().flat_map(|i| i.notices.clone()).collect();
+            held.sort_unstable();
+            assert_eq!(held, all, "{seed}: each notice is in one item");
+            assert_eq!(items[0].through, *all.last().unwrap(), "{seed}");
+            for (at, item) in items.iter().enumerate() {
+                assert_eq!(item.number, item.notices[0], "{seed}");
+                assert!(
+                    item.through >= item.number,
+                    "{seed}: it reads none of its own"
+                );
+                let above = items[..at].iter().flat_map(|i| &i.notices);
+                assert!(above.clone().all(|n| *n > item.through), "{seed}: {item:?}");
+                // And as far as that allows.
+                let next = above.min();
+                let unread = all.iter().find(|n| **n > item.through);
+                assert_eq!(unread, next, "{seed}: {item:?}");
+                folded_apart += usize::from(item.notices.iter().any(|n| *n > item.through));
+            }
+        }
+    }
+    assert!(folded_apart > 100, "{folded_apart}: too few to tell");
 }
 
 /// A flood is more than 10 within 10 minutes: 11 are one group, 10 are each their own.

@@ -164,9 +164,9 @@ impl Server {
     }
 }
 
-/// Answers one request: `inbox`'s own, and to a `GET` an empty board (the fixture's, with `tasks`), the fixture's status
-/// and doctor, `metrics` when there are any, and "not found" for what the view can do
-/// without.
+/// Answers one request: `inbox`'s own, and to a `GET` an empty board (the fixture's, with
+/// `tasks`), the fixture's status and doctor, `metrics` when there are any, and "not found"
+/// for what the view can do without.
 fn answer(
     stream: TcpStream,
     fixture: &Value,
@@ -1044,7 +1044,7 @@ fn notices_are_marked_read_on_the_server_by_key_and_by_click() {
     view.key(b'm');
     view.shows("20 unread as 7 items · read to #1871", within);
     // Up to one of them, on its own mark: the group's row ends with it.
-    view.click_after("#1969", "✓");
+    view.click_after("#1892", "✓");
     view.shows("as 4 items · read to #1969", within);
     // All of the rest, once that is confirmed.
     view.click("✓ all read");

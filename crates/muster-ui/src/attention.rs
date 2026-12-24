@@ -289,10 +289,16 @@ pub enum Subject {
 /// One notice, or a group, as the inbox shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// Its number, the newest of a group: reading through it reads the whole group, and
-    /// every item below it.
+    /// Its number, the oldest of a group: a group is where it began, which a notice that
+    /// joins it later doesn't move.
     pub number: NoticeNumber,
-    /// When, the newest of a group.
+    /// The notices it stands for, oldest first.
+    pub notices: Vec<NoticeNumber>,
+    /// How far reading up to it goes: past it and every item below it, but never past a
+    /// notice of an item above. A group that has some of its notices between those of the
+    /// items above it is read as far as the first of theirs.
+    pub through: NoticeNumber,
+    /// When, the oldest of a group.
     pub at: Timestamp,
     /// The kind in words, or `group`, `chatter`.
     pub kind: String,
@@ -644,8 +650,8 @@ fn items(
     singles(&mut each, notices, tiers, tasks);
     f.floods.sort_by_key(|f| f.0);
     Items {
-        folded: f.newest_first(),
-        unfolded: each.newest_first(),
+        folded: f.newest_first(notices),
+        unfolded: each.newest_first(notices),
         floods: f.floods,
         chatter: f.chatter,
     }
@@ -672,10 +678,19 @@ struct Folding {
 }
 
 impl Folding {
-    /// Takes its items, the newest first.
-    fn newest_first(&mut self) -> Vec<Item> {
+    /// Takes its items, the newest first, each with how far it reads ([`Item::through`]).
+    fn newest_first(&mut self, notices: &[&NoticeView]) -> Vec<Item> {
         let mut out = std::mem::take(&mut self.out);
         out.sort_by_key(|item| std::cmp::Reverse(item.number));
+        // Each item is at its oldest notice, so all of those above it are newer than the
+        // oldest of the one right above.
+        let mut above: Option<NoticeNumber> = None;
+        for item in &mut out {
+            let below = notices.iter().map(|n| n.number);
+            let below = below.filter(|n| above.is_none_or(|above| *n < above));
+            item.through = below.max().unwrap_or(item.number);
+            above = Some(item.number);
+        }
         out
     }
 }
@@ -711,7 +726,6 @@ fn chatter(f: &mut Folding, notices: &[&NoticeView]) {
 
 /// One check's chattering run, `run`, held as one item.
 fn held(f: &mut Folding, notices: &[&NoticeView], name: &str, run: &[usize]) {
-    let last = run[run.len() - 1];
     let worst = run
         .iter()
         .filter_map(|&i| notices[i].health.as_ref().map(|h| h.level))
@@ -730,8 +744,10 @@ fn held(f: &mut Folding, notices: &[&NoticeView], name: &str, run: &[usize]) {
         f.taken[i] = true;
     }
     f.out.push(Item {
-        number: notices[last].number,
-        at: notices[last].created_at,
+        number: notices[run[0]].number,
+        notices: run.iter().map(|&i| notices[i].number).collect(),
+        through: notices[run[0]].number,
+        at: notices[run[0]].created_at,
         kind: "chatter".to_owned(),
         glyph: if worst == CheckLevel::Fail {
             '●'
@@ -796,8 +812,10 @@ fn floods(f: &mut Folding, notices: &[&NoticeView], tiers: &[(Tier, String)]) {
             f.floods
                 .push((notices[group[0]].created_at, group.len(), summary.clone()));
             f.out.push(Item {
-                number: notices[last].number,
-                at: notices[last].created_at,
+                number: notices[group[0]].number,
+                notices: group.iter().map(|&j| notices[j].number).collect(),
+                through: notices[group[0]].number,
+                at: notices[group[0]].created_at,
                 kind: "group".to_owned(),
                 glyph: match tier {
                     Tier::Interrupt => '●',
@@ -851,6 +869,8 @@ fn singles(
         };
         f.out.push(Item {
             number: n.number,
+            notices: vec![n.number],
+            through: n.number,
             at: n.created_at,
             kind,
             glyph: glyph(n, tier),

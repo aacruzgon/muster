@@ -430,37 +430,48 @@ impl InboxPane {
         }
     }
 
-    /// Where the selected item is among those drawn, newest first.
+    /// Where the selected item is among those listed, newest first. One you can't see is no
+    /// selection: scrolled away, or on a pane with no room for it.
     fn at(&self) -> Option<usize> {
         let selected = self.options.selected?;
-        self.drawn.items.iter().position(|(n, _)| *n == selected)
+        let shown = &self.drawn.shown;
+        let at = self.drawn.items.iter().position(|i| i.number == selected)?;
+        // One the keys have just moved to is shown by the next frame.
+        (shown.contains(&at) || (self.options.follow && !shown.is_empty())).then_some(at)
     }
 
     /// Selects the item at `at`, if there is one, and scrolls to it.
     fn choose(&mut self, at: Option<usize>) -> bool {
-        let Some((number, _)) = at.and_then(|at| self.drawn.items.get(at)) else {
+        let listed = at.filter(|_| !self.drawn.shown.is_empty());
+        let Some(item) = listed.and_then(|at| self.drawn.items.get(at)) else {
             return false;
         };
-        self.options.selected = Some(*number);
+        self.options.selected = Some(item.number);
         self.options.follow = true;
+        self.options.landed = false;
         true
     }
 
     /// Moves the selection an item down, to an older one, or up; with none, down selects the
-    /// first one shown.
+    /// first one shown, and up the last where the selection was scrolled away.
     fn select(&mut self, way: i32) -> bool {
         let next = match self.at() {
             Some(at) if way > 0 => at.checked_add(1),
             Some(at) => at.checked_sub(1),
-            None if way > 0 => Some(usize::from(self.options.from)),
-            None => None,
+            None if way > 0 => Some(self.drawn.shown.start),
+            None => {
+                let last = self.drawn.shown.end.checked_sub(1);
+                last.filter(|_| self.options.selected.is_some())
+            }
         };
         self.choose(next)
     }
 
-    /// Selects the next notice to read: the oldest, then each newer one.
+    /// Selects the next notice to read: the oldest, then each newer one. Right after a mark
+    /// the selection is on it already, and stays.
     fn next_unread(&mut self) -> bool {
         let next = match self.at() {
+            Some(at) if self.options.landed => Some(at),
             Some(at) => at.checked_sub(1),
             None => self.drawn.items.len().checked_sub(1),
         };
@@ -1037,9 +1048,9 @@ impl View {
         Step::Redraw
     }
 
-    /// Escape: a no to a question, else back one level. An opened task closes; health opened from a notice returns to
-    /// the inbox, and another screen to the overview; on the overview, in either form, nothing happens. It never quits, so
-    /// a stray Escape (after `t`, say) can't end the view: only `q` and Ctrl-C do.
+    /// Escape: a no to a question, else back one level. An opened task closes; health opened
+    /// from a notice returns to the inbox, and another screen to the overview; on the
+    /// overview, in either form, nothing happens. It never quits, so a stray Escape (after `t`, say) can't end the view: only `q` and Ctrl-C do.
     fn back(&mut self) -> Step {
         if self.inbox.options.asks.take().is_some() || self.opened.take().is_some() {
             Step::Redraw
@@ -1155,7 +1166,12 @@ impl View {
                     Some(Target::Agent(agent)) => self.open(Focus::Agent(agent)),
                     Some(Target::Notice(number)) => {
                         self.inbox.options.selected = Some(number);
-                        self.open_notice()
+                        self.inbox.options.landed = false;
+                        // One that opens nothing is still what `m` marks now.
+                        match self.open_notice() {
+                            Step::Stay => Step::Redraw,
+                            step => step,
+                        }
                     }
                     Some(Target::ReadThrough(number)) => self.mark_read(number),
                     Some(Target::Wheel(way)) => self.wheel(way, col, row),
@@ -1381,6 +1397,13 @@ impl View {
     /// The inbox's own keys: the next unread notice, what the selected one opens, how far to
     /// mark it read, and the floods.
     fn inbox_key(&mut self, k: char) -> Step {
+        let drawn = &self.inbox.drawn;
+        let on_one = !matches!(k, 'e' | 'M');
+        if on_one && drawn.shown.is_empty() && !drawn.items.is_empty() {
+            let why = "no room to list a notice: a taller pane does";
+            self.note = Some((why.to_owned(), Instant::now() + NOTE_FOR));
+            return Step::Redraw;
+        }
         match k {
             'n' if self.inbox.next_unread() => Step::Redraw,
             'n' => Step::Stay,
@@ -1392,23 +1415,22 @@ impl View {
             }
             'M' => match self.inbox.drawn.items.first() {
                 // The position can't be moved back, so all of it waits for a yes.
-                Some(&(newest, _)) => {
-                    self.inbox.options.asks = Some(newest);
+                Some(newest) => {
+                    self.inbox.options.asks = Some(newest.through);
                     Step::Redraw
                 }
                 None => Step::Stay,
             },
             _ if self.inbox.drawn.items.is_empty() => Step::Stay,
-            _ if self.inbox.at().is_none() => {
-                let how = "select a notice first: n, j or k, or click it";
-                self.note = Some((how.to_owned(), Instant::now() + NOTE_FOR));
-                Step::Redraw
-            }
-            'm' => match self.inbox.options.selected {
-                Some(selected) => self.mark_read(selected),
-                None => Step::Stay,
+            _ => match self.inbox.at() {
+                Some(at) if k == 'm' => self.mark_read(self.inbox.drawn.items[at].through),
+                Some(_) => self.open_notice(),
+                None => {
+                    let how = "select a notice first: n, j or k, or click it";
+                    self.note = Some((how.to_owned(), Instant::now() + NOTE_FOR));
+                    Step::Redraw
+                }
             },
-            _ => self.open_notice(),
         }
     }
 
@@ -1419,7 +1441,7 @@ impl View {
             .inbox
             .at()
             .and_then(|at| self.inbox.drawn.items.get(at));
-        match subject.and_then(|(_, subject)| subject.clone()) {
+        match subject.and_then(|item| item.subject.clone()) {
             Some(Subject::Task(id)) => self.open(Focus::Task(id)),
             Some(Subject::Check(name)) => {
                 self.inbox.check = Some((name, self.screen));
@@ -4248,7 +4270,11 @@ mod tests {
                     for _ in 0..4 {
                         press(&mut view, 'j');
                     }
-                    assert_eq!(selected(&view), Some(1990));
+                    assert_eq!(
+                        selected(&view),
+                        Some(1976),
+                        "the check, at its first change"
+                    );
                     press(&mut view, 'm');
                 } else {
                     click(&mut view, &Target::ReadThrough(number(1990)));
@@ -4430,6 +4456,134 @@ mod tests {
         assert_eq!(view.key('y'), Step::Stay);
     }
 
+    /// `n` right after a mark stays on the notice the mark moved the selection to, the oldest
+    /// unread, whether or not the server has answered: `n m n m` marks one at a time.
+    #[test]
+    fn n_and_m_mark_one_notice_at_a_time() {
+        for size in SIZES {
+            for waits in [true, false] {
+                let mut view = inbox(size, Ok);
+                for (left, oldest) in [(20, 1871), (19, 1878), (18, 1885)] {
+                    press(&mut view, 'n');
+                    assert_eq!(selected(&view), Some(oldest), "{size:?}, {waits}");
+                    press(&mut view, 'm');
+                    if waits {
+                        answered(&mut view);
+                        assert_eq!(unread(&view), left, "{size:?}: #{oldest}");
+                    }
+                }
+                answered(&mut view);
+                assert_eq!(unread(&view), 18, "{size:?}, {waits}");
+                // Where the mark left it, `n` stays once and then goes on.
+                press(&mut view, 'n');
+                assert_eq!(selected(&view), Some(1892));
+                press(&mut view, 'n');
+                assert_eq!(selected(&view), Some(1976));
+            }
+        }
+    }
+
+    /// Only a notice on the pane is marked or opened. One scrolled away is no selection, and
+    /// a pane with no room for one says so instead of acting on what it doesn't show.
+    #[test]
+    fn a_notice_that_isnt_shown_is_neither_marked_nor_opened() {
+        let refuse = |n: NoticeNumber| -> Marked { panic!("marked #{n}") };
+        let mut none = 0;
+        for cols in [20, 54, 99] {
+            for rows in 5..=14 {
+                for key in ['m', '\r'] {
+                    let mut view = inbox((cols, rows), Ok);
+                    press(&mut view, 'n');
+                    let oldest = Target::Notice(number(1871));
+                    let shown = view.hot.iter().any(|(_, t)| *t == oldest);
+                    press(&mut view, key);
+                    let acted = view.inbox.marks.waiting() || !view.details.is_empty();
+                    assert_eq!(acted, shown, "{cols}x{rows}: {key:?}");
+                    if !shown {
+                        none += 1;
+                        assert!(said(&view).starts_with("no room to list a notice"));
+                        assert_eq!(press(&mut view, 'j'), Step::Stay);
+                        assert_eq!(selected(&view), None);
+                    }
+                    assert!(rows < 12 || shown, "{cols}x{rows}: no notice shown");
+                }
+            }
+        }
+        assert!(none > 0);
+        let mut view = inbox((54, 16), refuse);
+        press(&mut view, 'j');
+        while view.inbox.scroll(1) {
+            view.compose().expect("a frame");
+        }
+        for key in ['m', '\r'] {
+            press(&mut view, key);
+            assert!(said(&view).starts_with("select a notice first"));
+        }
+        assert_eq!(view.details, []);
+        // Up takes the last one shown.
+        press(&mut view, 'k');
+        assert_eq!(selected(&view), Some(1871));
+    }
+
+    /// A click on a notice that opens nothing selects it on the screen at once.
+    #[test]
+    fn a_click_on_a_notice_that_opens_nothing_shows_it_selected() {
+        let mut view = inbox(SIZES[0], Ok);
+        let you = view.snapshot.you.as_mut().expect("read as you");
+        let crate::snapshot::Answer::Answered(page) = &mut you.inbox else {
+            panic!("the inbox was read");
+        };
+        page.notices[0].task = None;
+        view.compose().expect("a frame");
+        press(&mut view, 'j');
+        let step = click(&mut view, &Target::Notice(number(1871)));
+        assert_eq!((step, selected(&view)), (Step::Redraw, Some(1871)));
+        assert_eq!(view.details, []);
+    }
+
+    /// Marking up to a row never marks a notice of a row above it, where a check's changes
+    /// are among a flood's notices; and the rest of what it is on stays listed.
+    #[test]
+    fn a_mark_never_reaches_into_a_row_above_it() {
+        let mut view = inbox(SIZES[0], Ok);
+        let you = view.snapshot.you.as_mut().expect("read as you");
+        let crate::snapshot::Answer::Answered(page) = &mut you.inbox else {
+            panic!("the inbox was read");
+        };
+        // The check's three changes come at the flood's fourth, sixth and eighth notices.
+        let from = page.notices.iter().position(|n| n.number == number(1892));
+        let from = from.expect("the flood's first");
+        let mut run: Vec<_> = page.notices.drain(from..from + 15).collect();
+        let checks = run.split_off(12);
+        let began = run[0].created_at;
+        for (check, at) in checks.into_iter().zip([3, 5, 7]) {
+            run.insert(at, check);
+        }
+        let numbers: Vec<_> = (0..15).map(|i| number(1892 + 7 * i)).collect();
+        for (n, i) in run.iter_mut().zip(0_i64..) {
+            n.number = numbers[usize::try_from(i).expect("small")];
+            n.created_at = began + jiff::SignedDuration::from_secs(20 * i);
+        }
+        page.notices.splice(from..from, run);
+        view.compose().expect("a frame");
+        let check = numbers[3];
+        let rows: Vec<_> = view.inbox.drawn.items[3..5]
+            .iter()
+            .map(|i| i.number)
+            .collect();
+        assert_eq!(rows, [check, numbers[0]], "the flood is under the check");
+        // The flood, up to the check's first change: 3 of its 12, with the 3 rows under it.
+        view.inbox.options.selected = Some(numbers[0]);
+        press(&mut view, 'm');
+        answered(&mut view);
+        assert_eq!(
+            said(&view),
+            format!("6 notices marked read, to #{}", numbers[2])
+        );
+        assert_eq!(unread(&view), 15);
+        assert!(view.inbox.drawn.items.iter().any(|i| i.kind == "chatter"));
+    }
+
     /// A write the server refused, or never answered, is said with its words and changes
     /// nothing: not the count, the position, the selection or what is asked of the poll.
     #[test]
@@ -4526,7 +4680,7 @@ mod tests {
                 assert_eq!((view.details.len(), view.screen), (0, Screen::Inbox));
                 assert_eq!(selected(&view), Some(2004), "where you were");
                 // Health, at the check; Escape goes back to the inbox, not the overview.
-                for (n, check) in [(2011, "push failures"), (1990, "notifier cursor")] {
+                for (n, check) in [(2011, "push failures"), (1976, "notifier cursor")] {
                     assert_eq!(open(&mut view, n), Step::Redraw);
                     assert_eq!(view.screen, Screen::Health);
                     let pointed = view.inbox.check.as_ref().map(|(name, _)| name.as_str());
@@ -4537,7 +4691,7 @@ mod tests {
                 }
                 // A group's notices, each on its own; `e` folds them again.
                 let folded = view.inbox.drawn.items.len();
-                assert_eq!(open(&mut view, 1969), Step::Redraw);
+                assert_eq!(open(&mut view, 1892), Step::Redraw);
                 assert_eq!(view.inbox.drawn.items.len(), folded + 11);
                 if by_key {
                     press(&mut view, 'e');
@@ -4570,7 +4724,7 @@ mod tests {
             let shows = |view: &View, n: NoticeNumber| {
                 view.hot.iter().any(|(_, t)| *t == Target::Notice(n))
             };
-            let all: Vec<NoticeNumber> = view.inbox.drawn.items.iter().map(|(n, _)| *n).collect();
+            let all: Vec<NoticeNumber> = view.inbox.drawn.items.iter().map(|i| i.number).collect();
             for n in &all {
                 assert_eq!(press(&mut view, 'j'), Step::Redraw);
                 assert_eq!(view.inbox.options.selected, Some(*n));

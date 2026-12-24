@@ -594,8 +594,8 @@ fn fitted_keys(c: &mut Canvas, hints: &[Hint], address: &str) {
 /// What of `hints` fits in `room` cells, and the gap between two: every key that must be
 /// there, then the others, the views' last; then what each does, in the same order, the
 /// views' names all or none. In a room too small for the ones that must be, `least` is what
-/// they get: the views' go first, then the others from the end, but for the first and the
-/// last.
+/// they get: with no gap between two, and where that isn't enough the views' go first, then
+/// the others from the end, but for the first and the last.
 fn fit_keys(hints: &[Hint], room: u16, least: u16) -> (Vec<(&'static str, &'static str)>, u16) {
     let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
     // A key is its own cells and a space around; one cell at least between two.
@@ -603,16 +603,25 @@ fn fit_keys(hints: &[Hint], room: u16, least: u16) -> (Vec<(&'static str, &'stat
     let word = |h: &Hint| cells(h.word) + 1;
     let mut shown: Vec<bool> = hints.iter().map(|h| h.must).collect();
     let mut used: u16 = hints.iter().filter(|h| h.must).map(bare).sum();
+    // What the gaps between those shown take.
+    let together = |shown: &[bool]| {
+        let count = shown.iter().filter(|shown| **shown).count();
+        u16::try_from(count).unwrap_or(u16::MAX)
+    };
     let end = hints.len().saturating_sub(1);
     for tabs in [true, false] {
         for (i, h) in hints.iter().enumerate().rev() {
             // The first, `esc` on a detail, and the last, `q`, stay whatever the room.
             let gives_way = h.must && h.is_tab() == tabs && (tabs || (i > 0 && i < end));
-            if gives_way && used > least + 1 {
+            if gives_way && used - together(&shown) > least {
                 shown[i] = false;
                 used -= bare(h);
             }
         }
+    }
+    if used > least + 1 {
+        let keys = hints.iter().zip(&shown).filter(|(_, shown)| **shown);
+        return (keys.map(|(h, _)| (h.key, "")).collect(), 0);
     }
     let room = room + 1;
     for tabs in [false, true] {

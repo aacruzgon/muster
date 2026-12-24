@@ -9,9 +9,9 @@
    mus-61 · read_password: strip every trailing newl…
  ◆ #1997 16:38 blocked                        queue ✓
    uwb-142 · Need measured heights of anchors 3 and …
- ▲ #1990 16:23 chatter                        queue ✓
+ ▲ #1976 16:15 chatter                        queue ✓
    notifier cursor warn→ok→warn · 3×
- · #1969 16:00 group                         record ✓
+ · #1892 15:55 group                         record ✓
    12 notices in 5m · 12 ready
  · #1885 15:24 health                        record ✓
    notifier lag ok: p95 9 s (131 notices)

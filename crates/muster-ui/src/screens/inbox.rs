@@ -20,7 +20,7 @@ use super::{
     must, not_yet, scroll_marker, section, tab_row, too_narrow, view_keys, wrap,
 };
 use crate::attention::{
-    Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, Rule, Subject, Tier, rules,
+    Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, Rule, Tier, rules,
 };
 use crate::canvas::{Canvas, Pen, Target, fit, width};
 use crate::graphic::{Graphic, Tone};
@@ -38,6 +38,9 @@ pub struct Options {
     pub from: u16,
     /// Scroll so the selected item is shown: set when the keys move it.
     pub follow: bool,
+    /// Whether the selection moved by itself to the next notice to read, as the one it was
+    /// on was read: `n` then stays on it.
+    pub landed: bool,
     /// Whether each flood's notices are shown on their own.
     pub expand: bool,
     /// The newest notice listed when all were to be marked read, while that waits for a yes:
@@ -52,8 +55,10 @@ pub struct Drawn {
     pub area: Rect,
     /// The furthest [`Options::from`] goes: 0 when every item is shown.
     pub most: u16,
-    /// Each item's number and what it opens, newest first.
-    pub items: Vec<(NoticeNumber, Option<Subject>)>,
+    /// The items listed, newest first.
+    pub items: Vec<Item>,
+    /// Which of those are on the pane: none where it has no room for one.
+    pub shown: std::ops::Range<usize>,
     /// The rows over the key row that a question too long for it has.
     pub question: u16,
 }
@@ -102,7 +107,7 @@ fn own_keys(a: &Attention, options: &Options, short: bool) -> Vec<Hint> {
         keys.insert(0, may("j k", "move"));
     }
     if a.items.len() != a.unfolded.len() {
-        keys.push(may("e", if options.expand { "fold" } else { "expand" }));
+        keys.push(must("e", if options.expand { "fold" } else { "expand" }));
     }
     keys
 }
@@ -173,7 +178,10 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     let bottom = c.height().saturating_sub(2);
     c.text_in(1, 1, &counts_words(&a), room, Pen::new(Ink::Fg2));
     let y = silent_rows(c, &a, 1, 2, room);
-    let area = Rect::new(1, y, room, bottom.saturating_sub(y) / 2);
+    // Half of what is left, and what a notice takes with its heading, the keys and the count
+    // of the rest where half is less.
+    let left = bottom.saturating_sub(y);
+    let area = Rect::new(1, y, room, (left / 2).max(left.min(5)));
     let (end, mut drawn) = inbox(m, c, &a, area, options, true);
     let mut y = end + 1;
     let mut left_out = Vec::new();
@@ -208,9 +216,20 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     if let Some(above) = ask_all(m, c, options) {
         drawn.question = above;
     } else {
-        view_keys(c, Screen::Inbox, &[], Screen::Inbox.address());
+        let own = if keys_under_heading(area) {
+            Vec::new()
+        } else {
+            own_keys(&a, options, true)
+        };
+        view_keys(c, Screen::Inbox, &own, Screen::Inbox.address());
     }
     drawn
+}
+
+/// Whether the narrow form's inbox has a row in `area` for its own keys; they are in the key
+/// row otherwise.
+const fn keys_under_heading(area: Rect) -> bool {
+    area.height > 1
 }
 
 /// The narrow form's rules, a row each from `y` and above `bottom`: of the kinds `/v1`
@@ -751,7 +770,7 @@ fn inbox(
         return (row + 1, Drawn::default());
     };
     let narrow = c.width() < NARROW_BELOW;
-    if keys_here && area.height > 3 {
+    if keys_here && keys_under_heading(area) {
         let (keys, gap) = fit_keys(&own_keys(a, options, narrow), w, w);
         draw_keys(c, x, row, &keys, gap.min(2));
         row += 1;
@@ -785,10 +804,8 @@ fn inbox(
     let drawn = Drawn {
         area: list,
         most,
-        items: items
-            .iter()
-            .map(|i| (i.number, i.subject.clone()))
-            .collect(),
+        items: items.clone(),
+        shown,
         question: 0,
     };
     (row, drawn)
@@ -818,30 +835,33 @@ fn inbox_head(c: &mut Canvas, a: &Attention, items: &[Item], x: u16, y: u16, w: 
     if button {
         let pen = Pen::new(Ink::Fg).on(Ink::Panel2);
         let at = c.text_right(x + w, y, &all, pen);
-        let area = Rect::new(at, y, x + w - at, 1);
-        c.hot(area, Target::Key('M'));
+        // On a pane with no row for the inbox the key row is drawn over this one.
+        if y + 1 < c.height() {
+            c.hot(Rect::new(at, y, x + w - at, 1), Target::Key('M'));
+        }
     }
 }
 
 /// What marks a notice read, and every one below it.
 const READ_MARK: char = '✓';
 
-/// Keeps the selection on its notice: the same number, else the next newer one, which is
-/// the next to read when it was marked read (or the group a newer notice joined it to),
-/// else the newest there is. Returns where it is in `items`.
+/// Keeps the selection on its notice: its own item or the group it is folded into, else the
+/// next newer one, which is the next to read when it was marked read, else the newest there
+/// is. Returns where it is in `items`.
 fn settle(options: &mut Options, items: &[Item], newest: &Item) -> Option<usize> {
     let selected = options.selected?;
-    let at = items
-        .iter()
-        .rposition(|i| i.number >= selected)
-        .unwrap_or(0);
+    let own = items.iter().position(|i| i.notices.contains(&selected));
+    options.landed |= own.is_none();
+    let next = || items.iter().rposition(|i| i.number >= selected);
+    let at = own.or_else(next).unwrap_or(0);
     options.selected = Some(items.get(at).unwrap_or(newest).number);
     Some(at)
 }
 
 /// Which of `n` items, each `each` rows tall, `room` rows show from [`Options::from`], a
 /// row kept each way for how many are left out; and the furthest that goes. The selected
-/// one is among them when the keys moved it.
+/// one is among them when the keys moved it. A room for an item and one such row shows one
+/// whatever the scroll, and a smaller one shows none.
 fn window(
     n: usize,
     each: usize,
@@ -854,12 +874,16 @@ fn window(
         options.from = 0;
         return (0..n, 0);
     }
+    if room <= each {
+        options.from = 0;
+        return (0..0, 0);
+    }
     let end = |from: usize| {
         let left = room.saturating_sub(usize::from(from > 0));
         if (n - from) * each <= left {
             n
         } else {
-            n.min(from + left.saturating_sub(1) / each)
+            n.min(from + (left.saturating_sub(1) / each).max(1))
         }
     };
     let most = n - (room.saturating_sub(1) / each).clamp(1, n);
@@ -920,7 +944,7 @@ fn inbox_item(
         c.highlight(area);
     }
     c.hot(area, Target::Notice(it.number));
-    c.hot(Rect::new(end, y, 2, 1), Target::ReadThrough(it.number));
+    c.hot(Rect::new(end, y, 2, 1), Target::ReadThrough(it.through));
     area.bottom()
 }
 
@@ -1215,14 +1239,18 @@ mod tests {
                             ..Options::default()
                         };
                         let (shown, most) = window(n, each, room, &mut o, selected);
-                        let marks = usize::from(shown.start > 0) + usize::from(shown.end < n);
+                        // The count under the list gives way to the one item shown.
+                        let above = usize::from(shown.start > 0);
+                        let whole = shown.len() * each + above == usize::from(room);
+                        let below = usize::from(shown.end < n && !(shown.len() == 1 && whole));
+                        let marks = above + below;
                         let case = format!("{n} x {each} in {room}, {selected:?} from {from}");
                         assert!(o.from <= most, "{case}");
                         assert!(
-                            shown.len() * each + marks <= usize::from(room).max(2),
-                            "{case}"
+                            shown.len() * each + marks <= usize::from(room).max(1),
+                            "{case}: {shown:?}"
                         );
-                        if let Some(at) = selected.filter(|_| usize::from(room) >= each + 2) {
+                        if let Some(at) = selected.filter(|_| usize::from(room) > each) {
                             assert!(shown.contains(&at), "{case}: {shown:?}");
                         }
                     }

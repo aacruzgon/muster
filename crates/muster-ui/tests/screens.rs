@@ -2345,37 +2345,42 @@ fn every_key_shown_answers_a_click() {
         }),
     ];
     for (name, draw) in draws {
-        for cols in [20, 40, 54, 80, 100, 120, 150, 171, 240] {
-            let mut canvas = Canvas::new(cols, 50, Theme::new(Mode::Dark), Pixels::Drawn);
+        let widths = [20, 40, 54, 80, 100, 120, 150, 171, 240];
+        for (cols, rows) in widths.iter().flat_map(|c| [12, 13, 50].map(|r| (*c, r))) {
+            let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
             draw(&mut canvas);
             let f = canvas.finish();
             let cap = f.theme.cell(Ink::Panel2);
-            let row = row_text(&f, 49);
+            let last = rows - 1;
+            let row = row_text(&f, last);
             let mut keys = Vec::new();
             for x in 0..cols {
-                let cell = &f.cells[(x, 49)];
+                let cell = &f.cells[(x, last)];
                 let key = cell.symbol().chars().next().unwrap();
                 if cell.bg != cap || key == ' ' {
                     continue;
                 }
-                let target = f.target_at(x, 49).map(|(_, t)| t.clone());
+                let target = f.target_at(x, last).map(|(_, t)| t.clone());
                 let wanted = match target {
                     Some(Target::Back) => "esc".contains(key),
                     ref t => *t == Some(Target::Key(key)),
                 };
-                assert!(wanted, "{name} at {cols}: {key:?} does {target:?}\n{row}");
+                assert!(
+                    wanted,
+                    "{name} at {cols}x{rows}: {key:?} does {target:?}\n{row}"
+                );
                 keys.push(key);
             }
             assert!(
                 keys.contains(&'q'),
-                "{name} at {cols}: no way to quit\n{row}"
+                "{name} at {cols}x{rows}: no way to quit\n{row}"
             );
             if !["overview", "overview as text"].contains(&name) && cols >= 40 {
                 // Back, or the overview: by the key row, or by the tab row.
                 let back = |t: &Target| matches!(t, Target::Back | Target::Key('1'));
                 assert!(
                     f.hot.iter().any(|(_, t)| back(t)),
-                    "{name} at {cols}\n{row}"
+                    "{name} at {cols}x{rows}\n{row}"
                 );
             }
         }
