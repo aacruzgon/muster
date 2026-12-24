@@ -1155,9 +1155,17 @@ fn a_ctrl_c_during_the_claim_gives_the_claim_back_and_starts_nothing() {
 
 #[test]
 fn a_ctrl_c_during_the_read_before_the_command_gives_the_claim_back_and_starts_nothing() {
+    // A read that recovers, and one that stays busy to its last try and fails: the signal is the
+    // answer to both.
+    for busy_reads in [2, usize::MAX] {
+        interrupted_during_the_read(busy_reads);
+    }
+}
+
+fn interrupted_during_the_read(busy_reads: usize) {
     let bench = Bench::with_tasks(1);
     // The read of the task's run, which `--close-on-success` makes once it has the claim.
-    let busy = Busy::before(bench.rig.server(), "GET /v1/tasks/uwb-1 HTTP", 2);
+    let busy = Busy::before(bench.rig.server(), "GET /v1/tasks/uwb-1 HTTP", busy_reads);
     bench.rig.point_at(&busy.url, MACHINE_TOKEN);
     let running = bench.start(bench.muster_run(
         &["--task", "uwb-1", "--close-on-success"],
