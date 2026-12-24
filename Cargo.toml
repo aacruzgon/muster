@@ -7,6 +7,8 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
+# Muster's own terms, with the use grant: LICENSE.
+license = "BUSL-1.1"
 
 [workspace.dependencies]
 muster-core = { path = "crates/muster-core" }

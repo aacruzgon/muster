@@ -42,3 +42,25 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 ```
+
+## Licence
+
+Muster is source-available under the [Business Source License 1.1](LICENSE) (BUSL-1.1), with an Additional Use Grant that allows free production use in the cases below. It isn't open source yet: each version becomes [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) on its Change Date, four years after that version was first made public.
+
+**Free:**
+
+- **personal use**, and **teaching and academic research** at a recognised school, college or university, at any size;
+- **organisations under all three limits**, counting the whole corporate group: fewer than 50 people, less than US$5 million in annual revenue, and less than US$5 million in total equity funding. AI agents don't count as people. Non-profits and public bodies follow the same limits, with their income or budget counted as revenue;
+- **a 60-day evaluation**, once, for any other organisation;
+- **non-production use**, by anyone: trying Muster with sample tasks, or working on Muster itself. Using it on real work is production use, software development and testing included.
+
+**You need a commercial licence:**
+
+- for production use, internal use included, once your organisation reaches any one of those limits. You have 90 days to buy one or stop;
+- at any size, to offer Muster to others as a hosted service, or to sell it or a product built on it.
+
+**To get one,** contact the licensor, Alan Cruz: _[contact address, to be filled in before publication]_.
+
+This is a summary; if it and [`LICENSE`](LICENSE) differ, `LICENSE` applies. Dependencies keep their own licences: `musterd` contains SurrealDB's crates, which are under [SurrealDB's own BUSL-1.1 terms](https://github.com/surrealdb/surrealdb/blob/v4.0.1/LICENSE).
+
+**Contributions:** issues are welcome, but code contributions aren't accepted for now ([Contributing](CONTRIBUTING.md)).
