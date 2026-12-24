@@ -1005,6 +1005,9 @@ mod audit {
         rebuilds: AtomicUsize,
         restarts: AtomicUsize,
         text_faults: AtomicUsize,
+        /// The keepers that have answered a search: 0 the first, `n` the one the `n`th
+        /// restart started.
+        answered: StdMutex<BTreeSet<usize>>,
     }
 
     /// One `musterd` process of the stress test: its state, and the keeper on a runtime of its
@@ -1055,7 +1058,8 @@ mod audit {
     /// it answers with; meanwhile the index is built again for imports, the keeper is crashed
     /// and started again (no write or search in flight across a crash: a process's routes die
     /// with it), and text reads fail. Busy answers are fine; a stale `Ok` fails the test, and so
-    /// does a failed index.
+    /// does a failed index. A keeper is crashed only once it has answered, so every restarted
+    /// keeper's answers are checked (GitHub #587).
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn stress_rebuilds_and_failed_text_reads() {
         stress(true, false).await;
@@ -1096,6 +1100,10 @@ mod audit {
         let counts = Arc::new(Counts::default());
         let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut jobs = Vec::new();
+        // Slower with restarts (GitHub #587): a new keeper reads the last seconds of writes again
+        // before it serves, from a store that copies everything it holds at every write, and
+        // at the faster pace it often doesn't finish before the next crash is due.
+        let pace = Duration::from_millis(if restarts { 200 } else { 10 });
         for w in 0..4 {
             let (mem, clock, live, acked, stop, counts, next) = (
                 Arc::clone(&mem),
@@ -1140,7 +1148,7 @@ mod audit {
                     acked.lock().unwrap().push((id, w_));
                     drop(held);
                     counts.writes.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(pace).await;
                 }
             }));
         }
@@ -1163,6 +1171,7 @@ mod audit {
                     match held.as_ref().unwrap().state.search().fresh().await {
                         Ok(index) => {
                             counts.ok.fetch_add(1, Ordering::SeqCst);
+                            counts.answered.lock().unwrap().insert(handle_id);
                             let dir = index.index_dir().unwrap();
                             if generation.as_ref() != Some(&dir) {
                                 if generation.is_some() {
@@ -1213,7 +1222,7 @@ mod audit {
         let seen = || {
             counts.ok.load(Ordering::SeqCst) > 20
                 && counts.first_after_new_index.load(Ordering::SeqCst) > 0
-                && (!restarts || counts.restarts.load(Ordering::SeqCst) > 0)
+                && (!restarts || counts.first_after_restart.load(Ordering::SeqCst) > 0)
         };
         let began = Instant::now();
         let mut round = 0_u32;
@@ -1242,7 +1251,16 @@ mod audit {
                     live.read().await.as_ref().unwrap().state.search().rebuild();
                     counts.rebuilds.fetch_add(1, Ordering::SeqCst);
                 }
-                20 if restarts && (!late || counts.restarts.load(Ordering::SeqCst) == 0) => {
+                // Only a keeper that has answered: one that hasn't is left for the next
+                // round's turn.
+                20 if restarts
+                    && (!late || counts.restarts.load(Ordering::SeqCst) == 0)
+                    && counts
+                        .answered
+                        .lock()
+                        .unwrap()
+                        .contains(&counts.restarts.load(Ordering::SeqCst)) =>
+                {
                     let mut held = live.write().await;
                     // The old process is gone, its index's files let go, before the next starts.
                     held.take().unwrap().crash().await;
@@ -1267,10 +1285,14 @@ mod audit {
         );
         // No process finds the index still held by the one before it, or loses files to it.
         assert_eq!(counts.failed.load(Ordering::SeqCst), 0, "the index failed");
+        // Every keeper that was crashed had answered; the last one answers below.
+        let crashed = counts.restarts.load(Ordering::SeqCst);
+        assert!(
+            (0..crashed).all(|k| counts.answered.lock().unwrap().contains(&k)),
+            "a keeper was crashed before any of its answers was checked: {counts:?}"
+        );
         // Once the writes stop, the last keeper (a restarted one, if there were restarts)
-        // serves, and every write acknowledged is in its index. Whether an answer came between
-        // restarts depends on the machine: a restart's catch-up of a few hundred tasks takes
-        // seconds in a debug build under load.
+        // serves, and every write acknowledged is in its index.
         let process = live.write().await.take().unwrap();
         *store.failing_texts.lock().unwrap() = 0;
         let index = tokio::time::timeout(PATIENCE, async {
