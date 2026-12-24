@@ -783,10 +783,7 @@ impl<S: Store + 'static> Notifier<S> {
     /// How long until the batch's window ends: the loop wakes then, not at its next poll, so
     /// no push is up to a poll late.
     fn batch_wait(&self) -> Duration {
-        self.batch
-            .wait(Timestamp::now())
-            .and_then(|left| Duration::try_from(left).ok())
-            .unwrap_or_default()
+        window_wait(&self.batch, Timestamp::now())
     }
 
     /// Pushes the batch once its window has passed, whatever pushes are still running; with
@@ -1127,6 +1124,15 @@ impl Drop for Submitted {
                 .unwrap_or_else(PoisonError::into_inner) = Some(receiver);
         }
     }
+}
+
+/// How long the loop may sleep for the batch's window: what is left of it, zero once it has
+/// passed or when nothing waits (the arm that sleeps is off then).
+fn window_wait<T>(batch: &PushBatch<T>, now: Timestamp) -> Duration {
+    batch
+        .wait(now)
+        .and_then(|left| Duration::try_from(left).ok())
+        .unwrap_or_default()
 }
 
 /// The time from the commit stamped `stamp` to `now`: both are the server host's clock.

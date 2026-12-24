@@ -1568,6 +1568,30 @@ async fn a_batch_is_pushed_when_its_window_ends_not_at_the_next_poll() {
     );
 }
 
+/// The loop sleeps for what is left of the batch's window, no more and not nothing: a wait of
+/// zero while the window is open would wake it again at once, and spin.
+#[test]
+fn the_loop_sleeps_for_what_is_left_of_the_batchs_window() {
+    let window = SignedDuration::from_millis(200);
+    let opened = t0();
+    let mut batch = muster_core::PushBatch::new(window);
+    assert_eq!(super::window_wait(&batch, opened), Duration::ZERO);
+    batch.add(agent("mac:w1"), (), opened);
+    assert_eq!(
+        super::window_wait(&batch, opened),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        super::window_wait(&batch, opened + SignedDuration::from_millis(50)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(super::window_wait(&batch, opened + window), Duration::ZERO);
+    assert_eq!(
+        super::window_wait(&batch, opened + SignedDuration::from_secs(3)),
+        Duration::ZERO
+    );
+}
+
 /// Each push in a `rex` log written as `"$2\n$3\n==\n"`: its recipient and the first word
 /// of each of its lines, `[muster #N]`.
 fn pushes_in(log: &Path) -> Vec<(String, Vec<String>)> {
