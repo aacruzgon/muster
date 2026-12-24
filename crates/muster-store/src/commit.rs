@@ -305,7 +305,7 @@ pub(crate) fn settled(task: &Task) -> Result<(Value, Value, Value), Fail> {
 
 /// `decisions` as the schema's array, whose instants are datetimes, or `NONE` when there are
 /// none.
-fn decisions_value(decisions: &[Decision]) -> Result<Value, Fail> {
+pub(crate) fn decisions_value(decisions: &[Decision]) -> Result<Value, Fail> {
     if decisions.is_empty() {
         return Ok(Value::None);
     }

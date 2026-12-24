@@ -439,6 +439,11 @@ pub struct ImportReport {
     /// Notes created.
     #[schema(schema_with = schema::count)]
     pub notes: u32,
+    /// Procedure definitions created: one the database already held, or an earlier line of the
+    /// file gave, isn't counted. Absent from a server that doesn't count them.
+    #[serde(default)]
+    #[schema(schema_with = schema::count, required = false)]
+    pub procedures: u32,
     /// Links left out because a task in another project hasn't been imported yet.
     #[serde(default)]
     pub skipped_links: Vec<LinkView>,

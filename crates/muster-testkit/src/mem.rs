@@ -69,11 +69,12 @@ use muster_core::{
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPage, ExportPages,
-    HistoryRequest, Inbox, InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog,
-    PushSettled, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, ShowRequest, Store,
-    StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED,
-    UnreadInbox, WriteContext, Written, event_archive_cutoff, history_cut, within_bytes,
+    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, Existing, ExpiredLease, ExportPage,
+    ExportPages, ExportScope, HistoryRequest, Inbox, InboxQuery, Missing, NewNote, NewTask, Owing,
+    PendingPush, ProcedureKey, ProcedureVersion, PushBacklog, PushSettled, ReadyQuery, Renewed,
+    Respond, SchemaVersion, SearchHit, ShowRequest, Store, StoreError, StoreResult, StoredResponse,
+    TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
+    event_archive_cutoff, history_cut, standing_events, within_bytes,
 };
 use serde_json::{Map, Value, json};
 
@@ -230,6 +231,8 @@ struct RequestRecord {
 #[derive(Debug, Clone)]
 struct State {
     projects: BTreeMap<ProjectKey, Project>,
+    /// The definitions an import brought: this store runs no procedures of its own.
+    procedures: BTreeMap<ProcedureKey, ProcedureVersion>,
     tasks: BTreeMap<TaskId, Task>,
     /// Records `muster-core` refuses, stored over the task their id names
     /// ([`MemStore::plant_record`]).
@@ -267,6 +270,7 @@ impl State {
     fn new(seed: u64) -> Self {
         Self {
             projects: BTreeMap::new(),
+            procedures: BTreeMap::new(),
             tasks: BTreeMap::new(),
             planted: BTreeMap::new(),
             links: Vec::new(),
@@ -1561,16 +1565,33 @@ impl Store for MemStore {
         })
     }
 
-    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
-        // One lock: every project, task, edge and note in one snapshot, cut into pages as
-        // the SurrealDB store's are. A bad record ends the export, as there.
+    fn export_scoped(
+        &self,
+        scope: ExportScope,
+        page: NonZeroU32,
+        bytes: NonZeroU64,
+    ) -> ExportPages {
+        // One lock: every project, definition, task, edge and note in one snapshot, cut into
+        // pages as the SurrealDB store's are. A bad record ends the export, as there.
         let st = self.lock();
+        if let Err(e) = st.known(scope.project.as_ref()) {
+            return ExportPages::ready(vec![Err(e)]);
+        }
+        let within = |key: &ProjectKey| scope.project.as_ref().is_none_or(|p| p == key);
         let size = usize::try_from(page.get()).unwrap_or(usize::MAX);
         let mut pages = vec![Ok(ExportPage::Projects(
-            st.projects.values().cloned().collect(),
+            st.projects
+                .values()
+                .filter(|p| within(&p.key))
+                .cloned()
+                .collect(),
         ))];
+        if scope.procedures {
+            let held = st.procedures.values().filter(|p| within(&p.project));
+            pages.extend(held.map(|p| Ok(ExportPage::Procedure(Box::new(p.clone())))));
+        }
         let mut tasks = Vec::new();
-        for id in st.tasks.keys() {
+        for id in st.tasks.keys().filter(|id| within(&id.project)) {
             match st.read_task(id) {
                 Ok(task) => tasks.push(task.clone()),
                 Err(e) => {
@@ -1587,11 +1608,16 @@ impl Store for MemStore {
             cut(&tasks, size, bytes, Task::text_len).map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
         );
         let mut links = st.links.clone();
+        links.retain(|l| within(&l.from().project) || within(&l.to().project));
         links.sort_by(|a, b| (a.kind(), a.from(), a.to()).cmp(&(b.kind(), b.from(), b.to())));
         for kind in links.chunk_by(|a, b| a.kind() == b.kind()) {
             pages.extend(kind.chunks(size).map(|c| Ok(ExportPage::Links(c.to_vec()))));
         }
-        let mut stored_notes: Vec<&StoredNote> = st.notes.iter().collect();
+        let mut stored_notes: Vec<&StoredNote> = st
+            .notes
+            .iter()
+            .filter(|n| within(&n.note.task.project))
+            .collect();
         stored_notes
             .sort_by(|a, b| (&a.note.task, a.place, a.seq).cmp(&(&b.note.task, b.place, b.seq)));
         let notes: Vec<Note> = stored_notes.into_iter().map(|n| n.note.clone()).collect();
@@ -1653,14 +1679,24 @@ impl Store for MemStore {
     ) -> StoreResult<Written<muster_store::Imported>> {
         use muster_store::ImportError;
         self.write(ctx, respond, |tx| {
-            let outside = file
-                .external()
-                .into_iter()
-                .filter(|id| tx.st.tasks.contains_key(*id))
-                .cloned()
-                .collect();
-            let existing: Vec<_> = tx.st.projects.values().cloned().collect();
-            let mut plan = file.plan(&existing, &outside)?;
+            let existing = Existing {
+                projects: tx.st.projects.values().cloned().collect(),
+                tasks: file
+                    .external()
+                    .into_iter()
+                    .filter(|id| tx.st.tasks.contains_key(*id))
+                    .cloned()
+                    .collect(),
+                procedures: file
+                    .definitions()
+                    .into_iter()
+                    .filter_map(|key| {
+                        let held = tx.st.procedures.get(&key)?.definition.clone();
+                        Some((key, held))
+                    })
+                    .collect(),
+            };
+            let mut plan = file.plan(&existing)?;
             if !plan.result.skipped_links.is_empty() {
                 tx.bump_graph()?;
             }
@@ -1674,7 +1710,13 @@ impl Store for MemStore {
                     },
                 );
             }
+            for procedure in &plan.procedures {
+                let name = procedure.definition.name.clone();
+                let key = (procedure.project.clone(), name, procedure.version);
+                tx.st.procedures.insert(key, (*procedure).clone());
+            }
             for (line, task) in &file.tasks {
+                let task = plan.task(task);
                 let mut t = task.clone();
                 t.created_at = tx.now;
                 t.updated_at = tx.now;
@@ -1685,14 +1727,9 @@ impl Store for MemStore {
                         .ok_or_else(|| ImportError::Exhausted(t.id.clone()).at(*line))?;
                 }
                 tx.insert_new(t);
-                tx.event(
-                    &task.id,
-                    EventVerb::Created,
-                    None,
-                    Some(json!({
-                        "status": task.status(), "claim_epoch": task.claim_epoch()
-                    })),
-                )?;
+                for (verb, after) in standing_events(task) {
+                    tx.event(&task.id, verb, None, Some(after))?;
+                }
             }
             for (_, note) in &file.notes {
                 record_note(tx, note)?;

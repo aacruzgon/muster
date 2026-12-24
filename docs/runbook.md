@@ -404,9 +404,9 @@ XDG_CONFIG_HOME="$R/client" XDG_CACHE_HOME="$R/cache" "$MUSTER" list
 jq '{time, tasks, events}' "$MANIFEST"
 ```
 
-The tasks are the ones you had when the export was made, and nothing is `in_progress`. The restore is done.
+The tasks are the ones you had when the export was made, and nothing is `in_progress`. The restore is done, but for the [procedure runs](#catch-the-procedures-up) of a real one.
 
-> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet IPv4 address>:7070"` in every machine's `config.toml`. Use the IPv4 address in `$TAILIP` from step 1. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`.
+> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet IPv4 address>:7070"` in every machine's `config.toml`. Use the IPv4 address in `$TAILIP` from step 1. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`. Then [catch the procedures up](#catch-the-procedures-up).
 
 ### 12. Clean up, and record it
 
@@ -537,9 +537,41 @@ ssh -t acruzgon@acruzdebian
    rm -rf ~/restore
    ```
 
+6. [Catch the procedures up](#catch-the-procedures-up) with GitHub.
+
 On a rebuilt PC, run `deploy/install-pc.sh` first, start at step 1, and give each machine a new token (`musterd admin token rotate mac`), since the token hashes were on the old disk.
 
 Keep `/var/lib/muster/surreal.before-restore-*` until you are sure of the restore, then delete it with `sudo rm -rf`.
+
+## Catch the procedures up
+
+After a real restore, on either machine, once `musterd` answers and before any script that reports CI results or merges runs again. A rehearsal skips it. [Procedures](procedures.md#export-import-and-restore) says why each point is as it is.
+
+A restored [procedure run](procedures.md#the-run) is as old as the export, while GitHub has moved on. Expiring the claims touched no run. The orchestrator does this, by hand:
+
+1. **Tell the user and the agents the export's time,** the `time` in its manifest, so each knows what of theirs is lost, and list the live runs:
+
+   ```sh
+   muster procedure list --runs
+   ```
+
+   With no live run, and no decision raised or answered since then, there is nothing more to do.
+
+2. **Decisions first.** What was raised or answered since the export is lost. Whoever raised one raises it again (`muster decision raise ID --question -`), and each open one (`muster list --json` shows every task's) is answered again by its addressee (`muster decision answer ID N --answer -`). Never answer a decision to `person` from a copy of the answer: the user answers it. Do this before you move any run, since a run past its `decision` step takes no new question. Two exceptions:
+   - The lost answer sent the run back (`--send-back`) and the run is now before its `decision` step: leave the question unanswered. The run stops there for it, and the send-back is given then.
+   - The run is already past its `decision` step: first bring back what followed it, a new head or the run's end, with the points below, then raise the question.
+
+3. **Compare each live run with GitHub,** the oldest step first (`muster show ID` for its head, step and evidence), and do the first of these that fits:
+
+   | On GitHub, or in what agents know | What to do |
+   | --- | --- |
+   | The run was detached since, or its task closed as `wontfix`, `duplicate` or `superseded` | Do the same again: `muster procedure detach ID --reason "…; restored from the export of <time>"`, or `muster close ID --force --outcome …` with that in the report |
+   | The pull request merged while the restored run is before `merge` | Don't report the merge: it would be recorded as a breach, though the gates had passed. `muster procedure detach ID --reason "merged as <sha>; restored from the export of <time>"`, then `muster close ID --force --outcome done --report -` |
+   | There is a newer head | `muster step head ID --head SHA`, then the next row |
+   | CI passed, or the merge or the issue's closing is still to be recorded, and the run is at that step | Report each again, in order: `muster step pass ID ci --evidence head=SHA`, and so on |
+   | The audit had given its verdict | It can't be reported for the auditor: its claim token is gone. The audit task is ready again, and its auditor or a new one claims it and gives the verdict |
+
+4. **Check:** `muster procedure list --runs` shows each run where GitHub has it. Then start the reporters again.
 
 ## When the P7 job complains
 

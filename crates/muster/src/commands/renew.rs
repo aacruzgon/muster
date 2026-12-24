@@ -171,6 +171,7 @@ mod tests {
         let mut host = crate::commands::shared::Host {
             stdin: &mut stdin,
             stdout: &mut stdout,
+            stderr: &mut std::io::sink(),
             dir: &dir,
             cache: None,
         };

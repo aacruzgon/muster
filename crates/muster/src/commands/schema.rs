@@ -182,6 +182,7 @@ mod tests {
         let mut host = Host {
             stdin: &mut input,
             stdout: &mut out,
+            stderr: &mut std::io::sink(),
             dir: &dir,
             cache: None,
         };

@@ -34,7 +34,9 @@ mod test_runtime;
 
 pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
-pub use import::{ImportError, ImportFile, ImportPlan, Imported};
+pub use import::{
+    Existing, ImportError, ImportFile, ImportPlan, Imported, ProcedureKey, standing_events,
+};
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
     RetryPolicy, SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
@@ -588,7 +590,25 @@ pub struct ArchivableEvents {
     pub has_more: bool,
 }
 
-/// Every project, task, edge and note in the store, from one read-only snapshot: an
+/// What an export holds ([`Store::export_scoped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportScope {
+    /// One project: its record, its definitions, its tasks and their notes, and every edge
+    /// with an end among its tasks. Every project when `None`.
+    pub project: Option<ProjectKey>,
+    /// Whether the procedure definitions are in it, every version of each.
+    pub procedures: bool,
+}
+
+impl ExportScope {
+    /// The whole database.
+    pub const WHOLE: Self = Self {
+        project: None,
+        procedures: true,
+    };
+}
+
+/// Every project, definition, task, edge and note in the store, from one read-only snapshot: an
 /// export's pages ([`Store::export`]) gathered by [`ExportPages::collect`]. `musterd` never
 /// gathers them; it answers each page as `application/x-ndjson` lines of
 /// `muster_api::ExportLine` as it comes.
@@ -596,6 +616,8 @@ pub struct ArchivableEvents {
 pub struct ExportSnapshot {
     /// Every project, in key order (`ORDER BY id`).
     pub projects: Vec<Project>,
+    /// Every version of every procedure, by project, name and version.
+    pub procedures: Vec<ProcedureVersion>,
     /// Every task, in id order (`ORDER BY id`).
     pub tasks: Vec<Task>,
     /// Every edge across all four link tables, in order of kind, then `from`, then `to`.
@@ -612,6 +634,9 @@ pub struct ExportSnapshot {
 pub enum ExportPage {
     /// Every project, in key order. Always the first page, sent even when there are none.
     Projects(Vec<Project>),
+    /// The next definition, by project, name and version. One can be as large as a request, so
+    /// each is a page.
+    Procedure(Box<ProcedureVersion>),
     /// The next tasks, in id order.
     Tasks(Vec<Task>),
     /// The next edges, in order of kind, then `from`, then `to`.
@@ -624,8 +649,8 @@ pub enum ExportPage {
 /// store's export holds at most three pages in memory, however large the database.
 const EXPORT_PAGES_AHEAD: usize = 2;
 
-/// The pages of one export, in order: the projects, then the tasks, the edges and the notes,
-/// from one read-only snapshot ([`Store::export`]). A page that fails ends the export: it is
+/// The pages of one export, in order: the projects, the definitions, the tasks, the edges and
+/// the notes, from one read-only snapshot ([`Store::export`]). A page that fails ends the export: it is
 /// the last item.
 ///
 /// Dropping it ends the export early: the store stops reading and lets the snapshot go.
@@ -678,6 +703,7 @@ impl ExportPages {
     pub async fn collect(mut self) -> StoreResult<ExportSnapshot> {
         let mut snapshot = ExportSnapshot {
             projects: Vec::new(),
+            procedures: Vec::new(),
             tasks: Vec::new(),
             links: Vec::new(),
             notes: Vec::new(),
@@ -685,6 +711,7 @@ impl ExportPages {
         while let Some(page) = self.next().await {
             match page? {
                 ExportPage::Projects(p) => snapshot.projects.extend(p),
+                ExportPage::Procedure(p) => snapshot.procedures.push(*p),
                 ExportPage::Tasks(t) => snapshot.tasks.extend(t),
                 ExportPage::Links(l) => snapshot.links.extend(l),
                 ExportPage::Notes(n) => snapshot.notes.extend(n),
@@ -1545,7 +1572,12 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         request: &ShowRequest,
     ) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
-    /// Every project, task, edge and note in the store, read in **one read-only
+    /// The whole database: [`Store::export_scoped`] of [`ExportScope::WHOLE`].
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+        self.export_scoped(ExportScope::WHOLE, page, bytes)
+    }
+
+    /// Every project, definition, task, edge and note in `scope`, read in **one read-only
     /// transaction**, so they are one consistent snapshot for `GET /v1/export` and
     /// `muster export` (roadmap B1), and handed out in pages of at most `page` records as
     /// they are read ([`ExportPages`]), so memory is bounded by a few pages, not the
@@ -1557,11 +1589,15 @@ pub trait Store: Send + Sync {
     /// large records don't make large pages (GitHub #444). The SurrealDB store reads the
     /// records' sizes first, then only the next page's records whole.
     ///
+    /// An unknown project is [`Missing::Project`], as the first page.
+    ///
     /// Called from within a Tokio runtime: a store may read on a task of its own.
-    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages;
+    fn export_scoped(&self, scope: ExportScope, page: NonZeroU32, bytes: NonZeroU64)
+    -> ExportPages;
 
-    /// Create the file's projects, tasks, notes and links atomically. Recheck on each
-    /// conflict. Every event carries the importing agent and `after.imported = true`.
+    /// Create the file's projects, definitions, tasks (with their runs and decisions), notes
+    /// and links atomically. Recheck on each conflict. Every event carries the importing agent
+    /// and `after.imported = true`.
     fn import(
         &self,
         ctx: &WriteContext,

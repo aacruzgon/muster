@@ -2101,8 +2101,13 @@ impl Store for SurrealStore {
         crate::telemetry::observe("show", read::show(self, id, request)).await
     }
 
-    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
-        export::export(self, page, bytes)
+    fn export_scoped(
+        &self,
+        scope: crate::ExportScope,
+        page: NonZeroU32,
+        bytes: NonZeroU64,
+    ) -> ExportPages {
+        export::export(self, scope, page, bytes)
     }
 
     async fn import(
