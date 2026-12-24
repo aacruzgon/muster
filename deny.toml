@@ -210,8 +210,8 @@ expression = "BUSL-1.1"
 license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
 
 [licenses.private]
-# The workspace's own crates are BUSL-1.1 (LICENSE). They are `publish = false`, so this skips
-# them, and the exceptions above stay SurrealDB's alone.
+# The workspace's own crates are Apache-2.0 (LICENSE). They are `publish = false`, so this skips
+# them.
 ignore = true
 
 [bans]
