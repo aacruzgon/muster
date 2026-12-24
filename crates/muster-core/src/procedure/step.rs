@@ -888,6 +888,19 @@ impl Evaluation<'_> {
         self.auto_pass(change)
     }
 
+    /// A lost claim is said before where the run is, as a pass of a `work` step says it (exit
+    /// 4). A caller refused for anything else is told the wrong step first.
+    fn lost_work_claim(&self, facts: &StepFacts<'_>, name: &str) -> Result<(), GateError> {
+        let work = self
+            .path
+            .iter()
+            .find(|step| step.name == name && step.kind == StepKind::Work);
+        match work.map(|step| self.authorize(facts, step, false, None)) {
+            Some(Err(lost @ GateError::LeaseLost(_))) => Err(lost),
+            _ => Ok(()),
+        }
+    }
+
     fn other_action(
         &self,
         change: &mut StepChange,
@@ -899,6 +912,7 @@ impl Evaluation<'_> {
         }
         match action {
             StepAction::Fail { step, head, reason } => {
+                self.lost_work_claim(facts, step)?;
                 let index = step_position(&self.path, &change.run, step)?;
                 change.revive = self.authorize(facts, self.path[index], false, None)?;
                 if head.is_some() && head != change.run.head.as_deref() {
