@@ -4708,3 +4708,51 @@ async fn a_notes_holder_from_its_commit_is_its_historys() {
         [None, of("mac:w1"), None, None, of("mac:w2"), of("mac:w3")]
     );
 }
+
+/// Of a commit's events that set or end the claim, the last one before the note decides its
+/// holder. One after the note says nothing of it, so the history is read. No commit writes
+/// either order today: the change sets are made up.
+#[tokio::test]
+async fn a_notes_holder_is_from_the_last_event_before_it() {
+    let mut fx = Fx::new().await;
+    let start = Versionstamp::at(fx.clock.now()).unwrap();
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.note("mac:orch", &task).await;
+    let mut sets = fx.mem.changes_since(start, super::PAGE).await.unwrap();
+    let noted = sets.pop().unwrap();
+    let note = noted.entries[0].clone();
+    assert_eq!(note.verb, EventVerb::NoteAdded);
+    let at = |verb: EventVerb, seq: u16, after: serde_json::Value| {
+        let mut entry = note.clone();
+        entry.verb = verb;
+        entry.before = None;
+        entry.after = Some(after);
+        entry.task.as_mut().unwrap().position.seq = seq;
+        entry
+    };
+    let holder = async |entries: Vec<HistoryEntry>, seq: u16| {
+        let set = ChangeSet {
+            entries,
+            ..noted.clone()
+        };
+        let mut about = note.task.clone().unwrap();
+        about.position.seq = seq;
+        let mut read = super::Histories::default();
+        super::commit_holder(&*fx.mem, &mut read, &set, &about)
+            .await
+            .unwrap()
+    };
+    let by = |who: &str| serde_json::json!({"claim": {"agent": who}});
+    let open = serde_json::json!({"status": "open"});
+    let blocked = at(EventVerb::Blocked, 0, open.clone());
+    let claimed = at(EventVerb::Claimed, 1, by("mac:w2"));
+    let last = holder(
+        vec![blocked, claimed, at(EventVerb::NoteAdded, 2, open.clone())],
+        2,
+    );
+    assert_eq!(last.await, Some(agent("mac:w2")));
+    let closed = at(EventVerb::Closed, 1, open);
+    let history = holder(vec![note.clone(), closed], 0).await;
+    assert_eq!(history, Some(agent("mac:w1")), "the history's");
+}
