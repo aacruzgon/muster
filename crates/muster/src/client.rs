@@ -448,8 +448,8 @@ impl Client {
             body: None,
             key: None,
         };
-        let reply = self.exchange(&request, &mut false)?;
-        if !(200..300).contains(&reply.status) {
+        let reply = self.exchange(&request, &mut false)?.decompressed()?;
+        if !reply.succeeded() {
             return error_reply(&reply);
         }
         Ok(String::from_utf8_lossy(&reply.body).into_owned())
@@ -501,12 +501,13 @@ impl Client {
     /// the transaction alone, in addition to receiving and decoding the file.
     ///
     /// # Errors
-    /// Any [`ClientError`], with whether an attempt of this call may have been sent and got
-    /// no answer: the import may have committed then, whatever the error says now.
+    /// Any [`ClientError`], with what [`ImportFailed`] says of whether the import may have
+    /// committed, whatever the error says.
     pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ImportFailed> {
         let key = new_key().map_err(|e| ImportFailed {
             error: ClientError::Key(e),
             cut_off: false,
+            succeeded: false,
         })?;
         let request = Prepared {
             method: Method::Post,
@@ -517,10 +518,18 @@ impl Client {
             key: Some(key),
         };
         let mut cut_off = false;
+        let mut succeeded = false;
         self.waiting(IMPORT_WAIT)
             .exchange(&request, &mut cut_off)
-            .and_then(|reply| interpret(&reply))
-            .map_err(|error| ImportFailed { error, cut_off })
+            .and_then(|reply| {
+                succeeded = reply.succeeded();
+                interpret(&reply.decompressed()?)
+            })
+            .map_err(|error| ImportFailed {
+                error,
+                cut_off,
+                succeeded,
+            })
     }
 
     fn send<T: DeserializeOwned>(
@@ -548,7 +557,8 @@ impl Client {
             _ => 0,
         };
         loop {
-            match interpret(&self.exchange(&request, &mut false)?) {
+            let reply = self.exchange(&request, &mut false)?.decompressed()?;
+            match interpret(&reply) {
                 Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
                     retries -= 1;
                     std::thread::sleep(self.policy.busy_pause);
@@ -568,7 +578,8 @@ impl Client {
     }
 
     /// Sends `request`, its body compressed if it is over [`COMPRESS_OVER`] and carries no
-    /// claim token, and returns the answer decompressed. A server that answers 415 gets the
+    /// claim token, and returns the answer as it came, so that the caller sees its status
+    /// even if it doesn't decompress. A server that answers 415 gets the
     /// request once more as it is, under the same key, and this client compresses no later
     /// body. `cut_off` is set as [`Self::retrying_with`] says.
     fn exchange(&self, request: &Prepared, cut_off: &mut bool) -> Result<Reply, ClientError> {
@@ -586,11 +597,11 @@ impl Client {
         {
             let reply = self.retrying(request, Some(&compressed), cut_off)?;
             if reply.status != http::StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16() {
-                return reply.decompressed();
+                return Ok(reply);
             }
             self.send_plain.store(true, Ordering::Relaxed);
         }
-        self.retrying(request, None, cut_off)?.decompressed()
+        self.retrying(request, None, cut_off)
     }
 
     /// Sends `request` until the server answers, or time runs out: the policy's
@@ -808,6 +819,11 @@ struct Reply {
 }
 
 impl Reply {
+    /// Whether the status says the request succeeded (2xx).
+    fn succeeded(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
     /// The same answer with its body decompressed.
     fn decompressed(mut self) -> Result<Self, ClientError> {
         if self.zstd {
@@ -1104,7 +1120,7 @@ fn escape(s: &str, out: &mut String) {
 /// Turns an answer into the value the caller wanted, or the error it ends in.
 fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
     check_versions(&reply.versions)?;
-    if (200..300).contains(&reply.status) {
+    if reply.succeeded() {
         // 204, and any success with nothing to say, is `null`: a `()`.
         return if reply.body.is_empty() {
             serde_json::from_value(serde_json::Value::Null)
@@ -1154,13 +1170,15 @@ fn check_versions(v: &Versions) -> Result<(), VersionError> {
     Ok(())
 }
 
-/// Why an import failed, and whether an earlier attempt of the same call may have applied it.
+/// Why an import failed, and what says whether it was applied all the same.
 #[derive(Debug)]
 pub(crate) struct ImportFailed {
     pub(crate) error: ClientError,
     /// An attempt may have been sent and got no answer (a stop cut it off, or the
     /// deadline passed), so it may have committed, however the call ended.
     pub(crate) cut_off: bool,
+    /// The call ended on a success (2xx) answer that this CLI couldn't use.
+    pub(crate) succeeded: bool,
 }
 
 /// Why a request failed.
@@ -1905,10 +1923,34 @@ mod tests {
         assert!(failed.cut_off);
         assert_eq!(server.seen().len(), 2);
 
+        assert!(!failed.succeeded);
+
         // A file small enough to be sent uncompressed.
         let server = TestServer::start(vec![Act::Hang, answered_busy()]);
         let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
         assert!(failed.cut_off);
+    }
+
+    #[test]
+    fn a_failed_import_says_whether_it_ended_on_a_success_answer() {
+        let not_zstd = Act::Answer {
+            status: 200,
+            headers: vec![("Content-Encoding", "zstd".into())],
+            body: "not zstd".to_owned(),
+        };
+        for (act, code, succeeded) in [
+            (ok("not a report"), ExitCode::Internal, true),
+            (ok(""), ExitCode::Internal, true),
+            (not_zstd, ExitCode::Internal, true),
+            (Act::Unversioned("{}"), ExitCode::VersionMismatch, true),
+            (answered_busy(), ExitCode::Busy, false),
+        ] {
+            let server = TestServer::start(vec![act.clone()]);
+            let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
+            assert_eq!(failed.error.exit_code(), code, "{act:?}");
+            assert_eq!(failed.succeeded, succeeded, "{act:?}");
+            assert!(!failed.cut_off, "{act:?}");
+        }
     }
 
     #[test]

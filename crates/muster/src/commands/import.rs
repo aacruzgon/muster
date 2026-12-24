@@ -10,7 +10,7 @@ use muster_core::ExitCode;
 use super::Context;
 use super::shared::{self, Host, repo};
 use crate::cli::{ImportArgs, ImportFormat};
-use crate::client::{ClientError, ImportFailed};
+use crate::client::{ClientError, ImportFailed, VersionError};
 use crate::error::CliError;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +23,11 @@ enum ImportFailure {
     TooLarge,
     #[error("the import may have committed ({why}). {check}")]
     Uncertain { why: String, check: String },
+    #[error(
+        "the import committed: the server answered with success, but this command couldn't \
+         use the answer ({why}). Don't send the file again"
+    )]
+    Committed { why: String },
     // Speaks for this command alone: an earlier one may have imported the file.
     #[error(
         "{why}. This command imported nothing, so sending the file again after a second is \
@@ -94,22 +99,35 @@ pub(super) fn execute(
 
 /// What to say of an import that failed, with `check`, how to tell whether it committed.
 fn failure(failed: ImportFailed, check: String) -> CliError {
-    let ImportFailed { error, cut_off } = failed;
+    let ImportFailed {
+        error,
+        cut_off,
+        succeeded,
+    } = failed;
     let code = error.exit_code();
+    // `musterd` answers with success only once the import is in, and all its answers carry
+    // the version headers: a success without them may be some other server's.
+    let committed = succeeded
+        && !matches!(
+            error,
+            ClientError::Version(VersionError::Missing { .. } | VersionError::Unreadable { .. })
+        );
     // No answer, and every attempt failed before a connection.
     let never_sent = !cut_off && matches!(error, ClientError::Unreachable { .. });
     let ours = match code {
+        _ if committed => ImportFailure::Committed { why: why(&error) },
         ExitCode::Unreachable if !never_sent => ImportFailure::Uncertain {
             why: why(&error),
             check,
         },
         // Each of these refuses one attempt and applies nothing, which says nothing of an
-        // earlier attempt of this call that was cut off.
+        // earlier attempt of this call that was cut off. A success that isn't known to be
+        // `musterd`'s may be one too.
         ExitCode::Busy
         | ExitCode::VersionMismatch
         | ExitCode::Unauthorized
         | ExitCode::Internal
-            if cut_off =>
+            if cut_off || succeeded =>
         {
             ImportFailure::Uncertain {
                 why: why(&error),
@@ -160,6 +178,9 @@ fn recovery(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::{SocketAddr, TcpListener};
+
     use muster_api::Problem;
     use muster_testkit::net::RefusingPort;
 
@@ -318,6 +339,7 @@ mod tests {
                 let failed = ImportFailed {
                     error: ClientError::Status(status),
                     cut_off,
+                    succeeded: false,
                 };
                 let problem = failure(failed, "Check.".to_owned()).problem();
                 assert_eq!(problem.code(), code);
@@ -340,6 +362,7 @@ mod tests {
                 source: ureq::Error::ConnectionFailed,
             },
             cut_off: true,
+            succeeded: false,
         };
         let problem = failure(failed, "Check.".to_owned()).problem();
         assert_eq!(problem.code(), ExitCode::Unreachable);
@@ -375,11 +398,83 @@ mod tests {
             let failed = ImportFailed {
                 error,
                 cut_off: false,
+                succeeded: false,
             };
             let problem = failure(failed, "Check.".to_owned()).problem();
             assert_eq!(problem.code(), ExitCode::Unreachable);
             let detail = problem.detail();
             assert!(detail.contains("the import may have committed"), "{detail}");
+        }
+    }
+
+    /// Something that takes one request and gives `answer`, as it stands.
+    fn stand_in(answer: String) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            reader.get_mut().write_all(answer.as_bytes()).unwrap();
+        });
+        addr
+    }
+
+    #[test]
+    fn a_success_answer_the_cli_cant_use_says_whether_the_import_committed() {
+        let cli = env!("CARGO_PKG_VERSION");
+        for (versions, code, says) in [
+            // `musterd`'s own success: the import is in.
+            (Some(("1", cli)), ExitCode::Internal, "the import committed"),
+            (
+                Some(("999", cli)),
+                ExitCode::VersionMismatch,
+                "the import committed",
+            ),
+            (
+                Some(("1", "999.0.0")),
+                ExitCode::VersionMismatch,
+                "the import committed",
+            ),
+            // Not known to be `musterd`'s.
+            (
+                Some(("one", cli)),
+                ExitCode::VersionMismatch,
+                "the import may have committed",
+            ),
+            (
+                None,
+                ExitCode::VersionMismatch,
+                "the import may have committed",
+            ),
+        ] {
+            let headers = versions.map_or_else(String::new, |(api, min)| {
+                format!("Muster-API-Version: {api}\r\nMuster-Min-CLI-Version: {min}\r\n")
+            });
+            let rig = Rig::new();
+            std::fs::write(
+                rig.work().join("tasks.jsonl"),
+                include_bytes!("../../../../tests/golden/export.jsonl"),
+            )
+            .unwrap();
+            rig.point_at(stand_in(format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n{headers}\r\n[]"
+            )));
+            let run = rig.run(&["import", "tasks.jsonl"]);
+            assert_eq!(run.code(), code, "{versions:?}");
+            assert_eq!(run.stdout, "");
+            let detail = run.problem().detail().to_owned();
+            assert!(detail.contains(says), "{versions:?}: {detail}");
         }
     }
 
