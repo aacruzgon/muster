@@ -1538,6 +1538,36 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
     assert_eq!(Some(cursor), newest.next());
 }
 
+/// A batch goes out when its window ends, not at the next poll (#304): a notice the poll
+/// wrote is pushed a window later, not up to a second.
+#[tokio::test]
+async fn a_batch_is_pushed_when_its_window_ends_not_at_the_next_poll() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = rex_logging_pushes(&fx, "nobody");
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.push_to_rex("mac:w1").await;
+    fx.start();
+    // The first poll is at the start; the note is read at the second, a second later.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.note("mac:orch", &task).await;
+    while fx.inbox("mac:w1").await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let told = std::time::Instant::now();
+    while pushes_in(&log).is_empty() {
+        assert!(told.elapsed() < Duration::from_secs(3), "no push");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Its window is 200 ms; the next poll is a second after the one that read it.
+    assert!(
+        told.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        told.elapsed()
+    );
+}
+
 /// Each push in a `rex` log written as `"$2\n$3\n==\n"`: its recipient and the first word
 /// of each of its lines, `[muster #N]`.
 fn pushes_in(log: &Path) -> Vec<(String, Vec<String>)> {

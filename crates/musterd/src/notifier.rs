@@ -559,6 +559,8 @@ impl<S: Store + 'static> Notifier<S> {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
+                // The window of the batch ends: its pushes go now, not at the next poll.
+                () = tokio::time::sleep(self.batch_wait()), if !self.batch.is_empty() => {}
                 Some(submission) = submitted.recv() => self.deliver_submitted(submission).await,
                 Some(done) = self.pushes.running.join_next_with_id(), if !self.pushes.running.is_empty() => {
                     self.push_ended(ended(done))?;
@@ -776,6 +778,15 @@ impl<S: Store + 'static> Notifier<S> {
             }
         }
         Ok(())
+    }
+
+    /// How long until the batch's window ends: the loop wakes then, not at its next poll, so
+    /// no push is up to a poll late.
+    fn batch_wait(&self) -> Duration {
+        self.batch
+            .wait(Timestamp::now())
+            .and_then(|left| Duration::try_from(left).ok())
+            .unwrap_or_default()
     }
 
     /// Pushes the batch once its window has passed, whatever pushes are still running; with
