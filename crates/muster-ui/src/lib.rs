@@ -100,6 +100,18 @@ pub fn draw(r: &Render, model: &Model<'_>, canvas: &mut Canvas) {
 /// # Errors
 /// When the image is too large to draw, or the encoder fails.
 pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::RasterError> {
+    render_png_with(snapshot, r, |model, canvas| draw(r, model, canvas))
+}
+
+/// [`render_png`] of what `draw` draws on `r`'s pane, for a screen as its keys have set it.
+///
+/// # Errors
+/// As [`render_png`].
+pub fn render_png_with(
+    snapshot: &Snapshot,
+    r: &Render,
+    draw: impl FnOnce(&Model<'_>, &mut Canvas),
+) -> Result<Vec<u8>, raster::RasterError> {
     let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
     let pixels = if r.screen.is_text() || r.cols < 60 {
         Pixels::TextOnly
@@ -108,7 +120,7 @@ pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::Ra
     };
     let theme = Theme::new(r.mode).styled(r.style);
     let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
-    draw(r, &model, &mut canvas);
+    draw(&model, &mut canvas);
     raster::png(&canvas.finish(), r.cell)
 }
 

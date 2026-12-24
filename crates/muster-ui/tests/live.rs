@@ -1046,7 +1046,15 @@ fn notices_are_marked_read_on_the_server_by_key_and_by_click() {
     // Up to one of them, on its own mark: the group's row ends with it.
     view.click_after("#1969", "✓");
     view.shows("as 4 items · read to #1969", within);
+    // All of the rest, once that is confirmed.
     view.click("✓ all read");
+    view.shows("notices read?", within);
+    assert_eq!(server.inbox().read, 1969);
+    view.click_after(" read?", " no");
+    view.shows("next unread", within);
+    view.click("✓ all read");
+    view.shows("notices read?", within);
+    view.click_after(" read?", " yes");
     view.shows("nothing unread", within);
     server.inbox().holds_polls = false;
     assert_eq!(server.inbox().read, 2011);
@@ -1090,6 +1098,8 @@ fn a_mark_the_server_refuses_is_said_and_changes_nothing() {
     view.key(b'4');
     view.shows("21 unread as 8 items", within);
     view.click("✓ all read");
+    view.shows("Mark 21 notices read?", within);
+    view.key(b'\r');
     view.shows("nothing marked read: not here", within);
     view.shows("21 unread as 8 items · read to #1870", within);
     assert_eq!(server.inbox().read, 1870);

@@ -294,8 +294,53 @@ fn an_empty_inbox_keeps_no_rows_from_the_rules() {
     }
 }
 
+/// Whatever the pane, the question before all are marked read is whole and both its answers
+/// are there and answer a click, and nothing but them and the scrolling does; a pane with no
+/// room for it isn't asked.
+#[test]
+fn the_question_and_both_answers_are_whole_on_any_pane() {
+    use muster_ui::canvas::Target;
+    use muster_ui::screens::inbox::{Options, draw_with};
+    let s = since_you_left();
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    for cols in 8..=200 {
+        for rows in [2, 3, 4, 10, 24, 57] {
+            let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+            let mut options = Options {
+                asks: Some(muster_core::NoticeNumber::new(2011)),
+                ..Options::default()
+            };
+            let drawn = draw_with(&model, &mut canvas, Screen::Inbox, &mut options);
+            let f = canvas.finish();
+            let page = lines(&f);
+            let case = format!("{cols}x{rows}:\n{}", page.join("\n"));
+            if options.asks.is_none() {
+                assert!(cols < 12 || (cols < 24 && rows <= 3), "not asked: {case}");
+                continue;
+            }
+            let last = usize::from(rows) - 1;
+            let from = last - usize::from(drawn.question);
+            let foot = page[from..].join(" ");
+            let words = foot.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(words.starts_with("Mark 21 notices read? y "), "{case}");
+            assert!(cols < 40 || drawn.question == 0, "{case}");
+            for key in ['y', 'n'] {
+                let hit = (0..cols).find(|x| {
+                    f.cells[(*x, rows - 1)].symbol() == key.to_string()
+                        && f.target_at(*x, rows - 1).map(|(_, t)| t) == Some(&Target::Key(key))
+                });
+                assert!(hit.is_some(), "no {key}: {case}");
+            }
+            for (area, target) in &f.hot {
+                let answer = area.y == rows - 1;
+                assert!(answer || matches!(target, Target::Wheel(_)), "{case}");
+            }
+        }
+    }
+}
+
 /// Each notice drawn opens on a click anywhere on its row, but on the mark at its end,
-/// which reads through it; the heading's mark reads through the newest.
+/// which reads through it; the heading's mark is `M`, which asks first.
 #[test]
 fn a_row_opens_and_its_mark_reads_on_a_click() {
     use muster_ui::canvas::Target;
@@ -320,8 +365,7 @@ fn a_row_opens_and_its_mark_reads_on_a_click() {
             let page = lines(&f);
             let y = page.iter().position(|l| l.contains("YOUR INBOX")).unwrap();
             let all = &f.hot.iter().find(|(a, _)| usize::from(a.y) == y).unwrap().1;
-            let newest = muster_core::NoticeNumber::new(2011);
-            assert_eq!(*all, Target::ReadThrough(newest));
+            assert_eq!(*all, Target::Key('M'));
         }
     }
 }

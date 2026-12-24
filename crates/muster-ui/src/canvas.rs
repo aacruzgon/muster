@@ -264,6 +264,12 @@ impl Canvas {
         }
     }
 
+    /// Takes back every click so far but what scrolls: a question is asked over them.
+    pub(crate) fn only_scrolls(&mut self) {
+        self.hot
+            .retain(|(_, target)| matches!(target, Target::Wheel(_)));
+    }
+
     /// The hover highlight over `area`: the pane and panel tones under it, and the
     /// marks on them, a step raised. Coloured panels (a chip, an alarm) keep their
     /// colour, so a highlight never changes what a colour means.

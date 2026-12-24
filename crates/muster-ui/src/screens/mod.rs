@@ -661,9 +661,12 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
 
 /// [`keys_and_address`] with `gap` cells between two keys.
 fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
-    let row = c.height().saturating_sub(1);
+    keys_from(c, 1, keys, address, gap);
+}
+
+/// Row `row` as an empty panel, over whatever was drawn there.
+fn bare_row(c: &mut Canvas, row: u16) {
     let width = c.width();
-    // Drawn last, over anything that ran into the last row.
     c.unmark(Rect::new(0, row, width, 1));
     c.text_in(
         0,
@@ -673,9 +676,17 @@ fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
         Pen::new(Ink::Fg),
     );
     c.panel(Rect::new(0, row, width, 1), Ink::Panel);
+}
+
+/// [`keys_spaced`] with the first key at column `x`.
+fn keys_from(c: &mut Canvas, x: u16, keys: &[(&str, &str)], address: &str, gap: u16) {
+    let row = c.height().saturating_sub(1);
+    let width = c.width();
+    // Drawn last, over anything that ran into the last row.
+    bare_row(c, row);
     // The address never writes over a key: "at" goes first when there is no room, then
     // the keys' last cells.
-    let keys_end = draw_keys(c, 1, row, keys, gap) + 1;
+    let keys_end = draw_keys(c, x, row, keys, gap) + 1;
     let room = width.saturating_sub(1);
     let address_w = u16::try_from(crate::canvas::width(address)).unwrap_or(u16::MAX);
     let start = room.saturating_sub(address_w);
@@ -690,6 +701,55 @@ fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
         room.saturating_sub(from),
         Pen::new(Ink::Agent),
     );
+}
+
+/// What answers a question, and the cells between two: the longest first. Enter is a yes and
+/// Escape a no whether or not there is room to say so.
+const ANSWERS: [(&[(&str, &str)], u16); 3] = [
+    (&[("y", "yes"), ("n", "no"), ("↵", "yes"), ("esc", "no")], 3),
+    (&[("y", "yes"), ("n", "no")], 2),
+    (&[("y", ""), ("n", "")], 1),
+];
+
+/// Asks `question` in place of the key row, its answers beside it; nothing else but what
+/// scrolls answers a click while it is asked. A pane too narrow for both on one row has the
+/// question on the rows above. Returns how many those are; none where the pane is too short
+/// for them, and nothing is asked.
+fn ask_row(c: &mut Canvas, question: &str, address: &str) -> Option<u16> {
+    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
+    let room = c.width().saturating_sub(2);
+    // Words give way to the address, and the address to the bare keys.
+    let beside_address = room.saturating_sub(cells(address) + 2);
+    let fitting = |before: u16| {
+        let taken = |keys: &[(&str, &str)], gap: u16| {
+            let worded = |word: &str| if word.is_empty() { 0 } else { cells(word) + 1 };
+            let each = keys.iter().map(|(key, word)| cells(key) + 2 + worded(word));
+            let between = u16::try_from(keys.len().saturating_sub(1)).unwrap_or(0);
+            before + each.sum::<u16>() + gap * between
+        };
+        [beside_address, room]
+            .into_iter()
+            .find_map(|room| ANSWERS.iter().find(|(keys, gap)| taken(keys, *gap) <= room))
+    };
+    let pen = Pen::bold(Ink::You);
+    let row = c.height().saturating_sub(1);
+    let after = cells(question).saturating_add(2);
+    if let Some((keys, gap)) = fitting(after) {
+        c.only_scrolls();
+        keys_from(c, 1 + after, keys, address, *gap);
+        c.text(1, row, question, pen);
+        return Some(0);
+    }
+    let lines = wrap(question, room);
+    let above = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let (keys, gap) = fitting(0).filter(|_| above <= row)?;
+    c.only_scrolls();
+    for (y, line) in (row - above..row).zip(&lines) {
+        bare_row(c, y);
+        c.text_in(1, y, line, room, pen);
+    }
+    keys_from(c, 1, keys, address, *gap);
+    Some(above)
 }
 
 /// Draws `keys` from `x` on row `y`, `gap` cells between two, and what a click on each

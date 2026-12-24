@@ -109,10 +109,12 @@ Wireframe 07 answers "what reaches me, why, and what was kept from me?" (`4`, `@
 | `n` | `n` in the key row | the next notice to read: the oldest, then each newer one |
 | `↵` | the notice | open what it concerns: its task's detail; for a health notice, health with its check pointed at and what it found; for a flood, its notices, each on its own |
 | `m` | the `✓` at the end of its row | mark read up to and including the selected notice |
-| `M` | `✓ all read` in the heading | mark every notice listed read |
+| `M` | `✓ all read` in the heading | mark every notice listed read, once you confirm it: `Mark N notices read?` |
+| `y` or `↵`; `n` or `esc` | `yes`; `no` beside the question | mark them; leave them as they are |
 | `e` | `e` in the key row | show a flood's notices on their own, or fold them again |
 
 - **Read is a position, not a mark on each notice**: Muster keeps the number of the last notice you read, and only moves it forward. So `m` reads the selected notice *and every older one*. `n` starts at the oldest, so `n` then `m` marks one notice alone, and since the selection then moves to the next, `m` again marks the next one. A notice in the middle can't be marked read by itself: the API has no such call.
+- **All asks first**, since the position can't be moved back: the key row becomes `Mark 21 notices read?` with its answers (on a pane under about 35 columns the question is on the rows above them). Until you answer, no other key or click does anything but scroll the list, and `q`, which quits and marks nothing. The count is of the notices listed when you asked: one that comes meanwhile isn't marked with them, and once another session has read them the question goes. `m` and a row's `✓` don't ask.
 - **All** is what the inbox lists: at most a page of 100. With more, the next page is read at once; no notice the inbox didn't list is marked read.
 - **When it changes**: the unread count, the list, your row in *every inbox* and what the overview says of them follow the server's answer, not the next poll; a poll that had begun before it doesn't bring the notices back. If the write fails nothing changes, and the key row says `nothing marked read` and why for 15 seconds. `q` right after a mark waits for it to be made.
 - **Your last look** is this position, so the [debrief](#the-debrief-since-you-left) starts from what you marked read last.

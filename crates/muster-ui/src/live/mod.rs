@@ -1037,11 +1037,11 @@ impl View {
         Step::Redraw
     }
 
-    /// Escape: back one level. An opened task closes; health opened from a notice returns to
+    /// Escape: a no to a question, else back one level. An opened task closes; health opened from a notice returns to
     /// the inbox, and another screen to the overview; on the overview, in either form, nothing happens. It never quits, so
     /// a stray Escape (after `t`, say) can't end the view: only `q` and Ctrl-C do.
     fn back(&mut self) -> Step {
-        if self.opened.take().is_some() {
+        if self.inbox.options.asks.take().is_some() || self.opened.take().is_some() {
             Step::Redraw
         } else if self.details.pop().is_some() {
             self.ask_focus();
@@ -1143,6 +1143,11 @@ impl View {
                     .rev()
                     .find(|(area, _)| area.contains((col, row).into()))
                     .map(|(_, t)| t.clone());
+                // The regions are the last frame's, which may not show the question yet.
+                let target = target.filter(|t| {
+                    let answers = matches!(t, Target::Key(_) | Target::Back | Target::Wheel(_));
+                    answers || self.inbox.options.asks.is_none()
+                });
                 match target {
                     Some(Target::Key('q')) => Step::Quit,
                     Some(Target::Key(k)) => self.key(k),
@@ -1285,6 +1290,9 @@ impl View {
 
     /// Acts on a key.
     fn key(&mut self, k: char) -> Step {
+        if let Some(through) = self.inbox.options.asks {
+            return self.answer(k, through);
+        }
         let on_detail = self.opened.is_none();
         match (k, self.details.last().map(|(f, _)| f.clone())) {
             ('b', Some(Focus::Task(id))) if on_detail => {
@@ -1355,6 +1363,21 @@ impl View {
         self.screen.view() == Screen::Inbox && self.opened.is_none() && self.details.is_empty()
     }
 
+    /// A key while the inbox asks whether to mark all read, up to `through`: yes, no, or a
+    /// scroll through what would be marked. No other key does anything until it is answered.
+    fn answer(&mut self, k: char, through: NoticeNumber) -> Step {
+        match k {
+            'y' | '\r' | '↵' => {
+                self.inbox.options.asks = None;
+                self.mark_read(through)
+            }
+            'n' => self.back(),
+            'j' => self.scroll(1),
+            'k' => self.scroll(-1),
+            _ => Step::Stay,
+        }
+    }
+
     /// The inbox's own keys: the next unread notice, what the selected one opens, how far to
     /// mark it read, and the floods.
     fn inbox_key(&mut self, k: char) -> Step {
@@ -1368,7 +1391,11 @@ impl View {
                 Step::Redraw
             }
             'M' => match self.inbox.drawn.items.first() {
-                Some(&(newest, _)) => self.mark_read(newest),
+                // The position can't be moved back, so all of it waits for a yes.
+                Some(&(newest, _)) => {
+                    self.inbox.options.asks = Some(newest);
+                    Step::Redraw
+                }
                 None => Step::Stay,
             },
             _ if self.inbox.drawn.items.is_empty() => Step::Stay,
@@ -1698,7 +1725,9 @@ impl View {
         } else {
             screens::draw(screen, &model, &mut canvas);
         }
-        if let Some((note, _)) = &self.note {
+        // A question wrapped over the key row has the note's rows until it is answered.
+        let asked_above = screen.view() == Screen::Inbox && self.inbox.drawn.question > 0;
+        if let Some((note, _)) = self.note.as_ref().filter(|_| !asked_above) {
             let address = match (&self.opened, self.details.last()) {
                 (Some((id, _)), _) => format!("@task/{id}"),
                 (None, Some((focus, _))) => focus.address(),
@@ -4229,8 +4258,10 @@ mod tests {
                 assert_eq!(view.inbox.drawn.items.len(), 3);
                 if by_key {
                     press(&mut view, 'M');
+                    press(&mut view, 'y');
                 } else {
                     click(&mut view, &Target::Key('M'));
+                    click(&mut view, &Target::Key('y'));
                 }
                 answered(&mut view);
                 assert_eq!(unread(&view), 0);
@@ -4242,6 +4273,161 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The screen's last rows as drawn, joined.
+    fn foot(view: &View) -> String {
+        let cells = view.shown.as_ref().expect("a frame");
+        let rows = cells.area.height.saturating_sub(4)..cells.area.height;
+        let text: String = rows
+            .flat_map(|y| (0..cells.area.width).map(move |x| (x, y)))
+            .map(|at| cells[at].symbol())
+            .collect();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The panes the question is asked on: wide, narrow, and one it is wrapped on.
+    const ASKED: [(u16, u16); 3] = [(171, 57), (54, 57), (20, 40)];
+    const QUESTION: &str = "Mark 21 notices read?";
+
+    /// All are marked read only once the question is answered with a yes, by `y`, Enter or a
+    /// click, however it was asked; nothing is asked of the server before.
+    #[test]
+    fn all_are_marked_read_only_after_a_yes_by_key_or_by_click() {
+        for size in ASKED {
+            for (ask_by_key, yes) in [(true, 'y'), (true, '\r'), (false, 'y'), (false, '↵')] {
+                let mut view = inbox(size, Ok);
+                let before = view.snapshot.clone();
+                if ask_by_key || size.0 < 30 {
+                    press(&mut view, 'M');
+                } else {
+                    click(&mut view, &Target::Key('M'));
+                }
+                assert!(foot(&view).contains(QUESTION), "{size:?}: {}", foot(&view));
+                assert!(!view.inbox.marks.waiting(), "{size:?}: asked before a yes");
+                assert_eq!(view.snapshot, before);
+                // Enter is named only where there is room; it answers everywhere.
+                let named = view.hot.iter().any(|(_, t)| *t == Target::Key(yes));
+                assert!(named || yes != 'y', "{size:?}");
+                if ask_by_key || !named {
+                    press(&mut view, yes);
+                } else {
+                    click(&mut view, &Target::Key(yes));
+                }
+                assert!(view.inbox.marks.waiting(), "{size:?}, {yes:?}");
+                assert!(!foot(&view).contains(QUESTION), "{size:?}, {yes:?}");
+                answered(&mut view);
+                assert_eq!(unread(&view), 0, "{size:?}, {yes:?}");
+                assert_eq!(said(&view), "21 notices marked read, to #2011");
+            }
+        }
+    }
+
+    /// A no, by `n`, Escape or a click on either, marks nothing and gives the keys back.
+    #[test]
+    fn a_no_by_key_or_by_click_marks_nothing() {
+        for size in ASKED {
+            for (by_key, no) in [
+                (true, Target::Key('n')),
+                (true, Target::Back),
+                (false, Target::Key('n')),
+                (false, Target::Back),
+            ] {
+                let mut view = inbox(size, |n| panic!("marked #{n}"));
+                let (keys, before) = (foot(&view), view.snapshot.clone());
+                let options = view.inbox.options.clone();
+                press(&mut view, 'M');
+                assert!(foot(&view).contains(QUESTION), "{size:?}: {}", foot(&view));
+                let named = view.hot.iter().any(|(_, t)| *t == no);
+                assert!(named || no == Target::Back, "{size:?}");
+                match (&no, by_key || !named) {
+                    (Target::Key(k), true) => {
+                        press(&mut view, *k);
+                    }
+                    (_, true) => {
+                        view.input(super::Input::Escape).expect("handled");
+                        view.compose().expect("a frame");
+                    }
+                    _ => {
+                        click(&mut view, &no);
+                    }
+                }
+                assert!(!view.inbox.marks.waiting(), "{size:?}, {no:?}");
+                assert_eq!(foot(&view), keys, "{size:?}, {no:?}");
+                assert_eq!((&view.snapshot, view.screen), (&before, Screen::Inbox));
+                assert_eq!(view.inbox.options, options);
+            }
+        }
+    }
+
+    /// While it is asked nothing else acts, by key or by click, but scrolling: a second `M`
+    /// or a click on a notice is not an answer. `q` still quits, and marks nothing.
+    #[test]
+    fn nothing_but_an_answer_acts_while_it_is_asked() {
+        for size in ASKED {
+            let mut view = inbox(size, |n| panic!("marked #{n}"));
+            let stale = view.hot.clone();
+            view.key('M');
+            // Before the question is drawn, the regions are still the last frame's.
+            for (area, target) in &stale {
+                if !matches!(
+                    target,
+                    Target::Wheel(_) | Target::Key('n' | 'q' | 'j' | 'k' | '↵')
+                ) {
+                    let step = view.mouse(0, area.x + 1, area.y + 1, true);
+                    assert_eq!(step, Step::Stay, "{size:?}: {target:?}");
+                }
+            }
+            view.compose().expect("a frame");
+            for key in ['M', 'm', 'e', 't', 'r', '1', '4', ' '] {
+                assert_eq!(press(&mut view, key), Step::Stay, "{size:?}: {key:?}");
+            }
+            for (_, target) in &view.hot {
+                let answer = matches!(target, Target::Key('y' | 'n' | '↵') | Target::Back);
+                let scroll = matches!(target, Target::Wheel(_));
+                assert!(answer || scroll, "{size:?}: {target:?} answers a click");
+            }
+            press(&mut view, 'j');
+            assert!(foot(&view).contains(QUESTION), "{size:?}: {}", foot(&view));
+            let quit = view.input(super::Input::Key('q')).expect("handled");
+            assert_eq!(quit, Step::Quit);
+            assert!(!view.inbox.marks.waiting());
+        }
+    }
+
+    /// The question is of the notices listed when it was asked: one that comes meanwhile
+    /// isn't marked with them, and once they are read elsewhere there is nothing to ask.
+    #[test]
+    fn the_question_keeps_to_the_notices_it_was_asked_of() {
+        let mut view = inbox(SIZES[0], Ok);
+        press(&mut view, 'M');
+        let you = view.snapshot.you.as_mut().expect("read as you");
+        let crate::snapshot::Answer::Answered(page) = &mut you.inbox else {
+            panic!("the inbox was read");
+        };
+        let mut newer = page.notices.last().expect("a notice").clone();
+        newer.number = number(2012);
+        page.notices.push(newer);
+        view.compose().expect("a frame");
+        assert_eq!(unread(&view), 22);
+        assert!(foot(&view).contains(QUESTION), "{}", foot(&view));
+        press(&mut view, 'y');
+        answered(&mut view);
+        assert_eq!(unread(&view), 1);
+        assert_eq!(said(&view), "21 notices marked read, to #2011");
+        // Asked of that one, in the singular; then another session reads it.
+        view.note = None;
+        press(&mut view, 'M');
+        assert!(
+            foot(&view).contains("Mark 1 notice read?"),
+            "{}",
+            foot(&view)
+        );
+        let you = view.snapshot.you.as_mut().expect("read as you");
+        you.read_to(number(2012));
+        view.compose().expect("a frame");
+        assert_eq!(view.inbox.options.asks, None);
+        assert_eq!(view.key('y'), Step::Stay);
     }
 
     /// A write the server refused, or never answered, is said with its words and changes
@@ -4263,6 +4449,7 @@ mod tests {
         // A snapshot file has no server to write to.
         view.inbox.marks = Marks::default();
         press(&mut view, 'M');
+        press(&mut view, 'y');
         assert!(
             said(&view).starts_with("a snapshot file"),
             "{}",
@@ -4295,6 +4482,7 @@ mod tests {
         old.you.as_mut().expect("read as you").at = jiff::Timestamp::now();
         let mut new = old.clone();
         press(&mut view, 'M');
+        press(&mut view, 'y');
         answered(&mut view);
         super::leave(&polls, old);
         assert!(view.take_polls());
@@ -4442,6 +4630,7 @@ mod tests {
     fn a_note_leaves_the_keys_readable() {
         let mut view = inbox(SIZES[0], Ok);
         press(&mut view, 'M');
+        press(&mut view, 'y');
         answered(&mut view);
         let shown = |view: &View, y: u16| {
             let cells = view.shown.as_ref().expect("a frame");
@@ -4451,6 +4640,7 @@ mod tests {
         };
         let mut view_130 = inbox((130, 50), |_| Err("no answer from the server".to_owned()));
         press(&mut view_130, 'M');
+        press(&mut view_130, 'y');
         answered(&mut view_130);
         assert!(shown(&view_130, 48).contains("nothing marked read: no answer"));
         let keys = shown(&view_130, 49);

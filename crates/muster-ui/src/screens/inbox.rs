@@ -16,8 +16,8 @@ use muster_core::{INBOX_PAGE, NoticeNumber};
 use ratatui_core::layout::Rect;
 
 use super::{
-    Hint, NARROW_BELOW, Screen, TOO_OLD, chip, draw_keys, fit_keys, fitted_keys, may, must,
-    not_yet, scroll_marker, section, tab_row, too_narrow, view_keys, wrap,
+    Hint, NARROW_BELOW, Screen, TOO_OLD, ask_row, chip, draw_keys, fit_keys, fitted_keys, may,
+    must, not_yet, scroll_marker, section, tab_row, too_narrow, view_keys, wrap,
 };
 use crate::attention::{
     Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, Rule, Subject, Tier, rules,
@@ -40,6 +40,9 @@ pub struct Options {
     pub follow: bool,
     /// Whether each flood's notices are shown on their own.
     pub expand: bool,
+    /// The newest notice listed when all were to be marked read, while that waits for a yes:
+    /// one that came since isn't marked with them. None once there is nothing left to mark.
+    pub asks: Option<NoticeNumber>,
 }
 
 /// What a frame of the inbox holds for the keys and the wheel.
@@ -51,11 +54,15 @@ pub struct Drawn {
     pub most: u16,
     /// Each item's number and what it opens, newest first.
     pub items: Vec<(NoticeNumber, Option<Subject>)>,
+    /// The rows over the key row that a question too long for it has.
+    pub question: u16,
 }
 
 /// Draws the inbox in `screen`'s form, as `options` says; returns what it drew.
 pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &mut Options) -> Drawn {
     if too_narrow(c) {
+        // Nothing is asked that isn't on the screen.
+        options.asks = None;
         return Drawn::default();
     }
     if screen.is_text() || c.width() < NARROW_BELOW {
@@ -63,6 +70,19 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &mut Op
     } else {
         wide(m, c, options)
     }
+}
+
+/// Asks in place of the key row whether to mark all read, when [`Options::asks`] says so and
+/// some of it is still unread; returns the rows it took over that row, none when it isn't
+/// asked.
+fn ask_all(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Option<u16> {
+    let through = options.asks.take()?;
+    let you = m.snapshot.you.as_ref()?;
+    let count = Some(you.unread_to(through)).filter(|n| *n > 0)?;
+    let question = format!("Mark {} read?", counted(count, "notice"));
+    let above = ask_row(c, &question, Screen::Inbox.address())?;
+    options.asks = Some(through);
+    Some(above)
 }
 
 /// What acts on your inbox, by key; `e` only where a flood is folded or was unfolded. The
@@ -98,6 +118,7 @@ fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
         Yours::Known(a) => a,
         other => {
             unavailable(m, c, &other, 1, c.width().saturating_sub(2));
+            options.asks = None;
             fitted_keys(c, &rest, Screen::Inbox.address());
             return Drawn::default();
         }
@@ -120,8 +141,12 @@ fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     c.vrule(1 + left, y, bottom.saturating_sub(y) + 1, Ink::Line);
     let y2 = rules_end + 1;
     let area = Rect::new(1, y2, left.saturating_sub(2), bottom.saturating_sub(y2) + 1);
-    let (_, drawn) = inbox(m, c, &a, area, options, false);
+    let (_, mut drawn) = inbox(m, c, &a, area, options, false);
     shelved(m, c, &a, right_x, every_end + 1, right_w, bottom);
+    if let Some(above) = ask_all(m, c, options) {
+        drawn.question = above;
+        return drawn;
+    }
     let mut keys = own_keys(&a, options, false);
     keys.extend(rest);
     fitted_keys(c, &keys, Screen::Inbox.address());
@@ -140,6 +165,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
         Yours::Known(a) => a,
         other => {
             unavailable(m, c, &other, 1, room);
+            options.asks = None;
             view_keys(c, Screen::Inbox, &[], Screen::Inbox.address());
             return Drawn::default();
         }
@@ -148,7 +174,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     c.text_in(1, 1, &counts_words(&a), room, Pen::new(Ink::Fg2));
     let y = silent_rows(c, &a, 1, 2, room);
     let area = Rect::new(1, y, room, bottom.saturating_sub(y) / 2);
-    let (end, drawn) = inbox(m, c, &a, area, options, true);
+    let (end, mut drawn) = inbox(m, c, &a, area, options, true);
     let mut y = end + 1;
     let mut left_out = Vec::new();
     if y + 2 < bottom {
@@ -179,7 +205,11 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
         let words = format!("not drawn: {} · a taller pane does", left_out.join(", "));
         c.text_in(1, bottom, &words, room, Pen::new(Ink::Fg2));
     }
-    view_keys(c, Screen::Inbox, &[], Screen::Inbox.address());
+    if let Some(above) = ask_all(m, c, options) {
+        drawn.question = above;
+    } else {
+        view_keys(c, Screen::Inbox, &[], Screen::Inbox.address());
+    }
     drawn
 }
 
@@ -759,6 +789,7 @@ fn inbox(
             .iter()
             .map(|i| (i.number, i.subject.clone()))
             .collect(),
+        question: 0,
     };
     (row, drawn)
 }
@@ -784,11 +815,11 @@ fn inbox_head(c: &mut Canvas, a: &Attention, items: &[Item], x: u16, y: u16, w: 
     let hint = if hinted { hint.as_str() } else { "" };
     let (quiet, unread) = (Pen::new(Ink::Fg3), unread.as_str());
     section(c, x, y, w, title, &[(unread, quiet), (hint, quiet)]);
-    if let Some(newest) = items.first().filter(|_| button) {
+    if button {
         let pen = Pen::new(Ink::Fg).on(Ink::Panel2);
         let at = c.text_right(x + w, y, &all, pen);
         let area = Rect::new(at, y, x + w - at, 1);
-        c.hot(area, Target::ReadThrough(newest.number));
+        c.hot(area, Target::Key('M'));
     }
 }
 

@@ -220,18 +220,29 @@ impl ForYou {
         }
     }
 
+    /// How many of the unread notices are `through` or older: what reading to it marks.
+    pub fn unread_to(&self, through: NoticeNumber) -> usize {
+        match &self.inbox {
+            Answer::Answered(page) => page.notices.partition_point(|n| n.number <= through),
+            _ => 0,
+        }
+    }
+
     /// Follows your read position to `read`, as the server answered it: the notices up to it
     /// are no longer unread. Returns how many those were. The position only moves forward,
     /// so an answer read before the move is brought up to it the same way.
     pub fn read_to(&mut self, read: NoticeNumber) -> usize {
-        let Answer::Answered(page) = &mut self.inbox else {
+        let Answer::Answered(page) = &self.inbox else {
             return 0;
         };
         if read <= page.read {
             return 0;
         }
+        let unread = self.unread_to(read);
+        let Answer::Answered(page) = &mut self.inbox else {
+            return 0;
+        };
         page.read = read;
-        let unread = page.notices.partition_point(|n| n.number <= read);
         let gone: Vec<NoticeView> = page.notices.drain(..unread).collect();
         let count = gone.len();
         if let Some(last) = gone.into_iter().last() {
