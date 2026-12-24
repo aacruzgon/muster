@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use muster_api::{ActorView, TaskDetail};
 use muster_core::TaskId;
 
-use super::{Screen, attention_line, keys_and_address, section, tab_row, too_narrow};
+use super::{Screen, keys_and_address, section, tab_row, team, too_narrow};
 use crate::canvas::{Canvas, Pen, width};
 use crate::markdown::{self, Line};
 use crate::model::Model;
@@ -87,7 +87,7 @@ pub fn draw_with(
         return 0;
     }
     tab_row(m, c, from);
-    attention_line(m, c);
+    team::overview_line(m, c);
     let w = c.width();
     let room = w.saturating_sub(2);
     let command = format!("$ muster show {id} --notes");

@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 1 need you    8 working   ready 9   claimed 8   blocked 1 (1 on you)   deferred 0   closed today 1   health ok    1st responder mac:orchestrator · 1m
+
+ NEEDS YOU 1 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:orchestrator · claude · active 1m ago  │ now    ◆ 1 need you
+ │ ◆ BLOCKED ON YOU  ops-15               30m │ │                                                                │          answer, or they wait
+ │ Which on-call rota do disk alerts page?    │ │ ▌ ◑ build-box:ops-alerts                                8m     │ projections not available yet · ready queue run-out
+ │                                            │ │ ▌   ops-21  Disk alerts to the pager                           │
+ │ an agent blocked --on person:              │ │ ▌                  working · quiet 34m                         │ VITALS gray = within normal · dashed = limit ──────────
+ │ “Which rota should the disk alerts page:   │ │ ▌   34m progress thresholds drafted; asked which rota          │ read p95
+ │ the platform's or the app's?”              │ │ ▌                (ops-15)                                      │ 18 ms ≤ 50
+ │ why you   blocked on a person              │ │ ─────────────────────────────────────────────────────────────  │
+ │ holding   no open task waits on it         │ │   ◑ mac:web-forms                                       6m     │
+ │ $ muster show ops-15 --notes               │ │     web-12  Form validation messages                           │
+ └────────────────────────────────────────────┘ │                    working · 33m                               │
+                                                │     1m  progress 9 of 14 fields; aria-live next                │
+                                                │ ─────────────────────────────────────────────────────────────  │ write p95
+ RECORDED · LAST 2 H 10 ─────────────────────── │   ◑ mac:app-csv                                         9m     │ 38 ms ≤ 100
+ 17:31  closed   app-38                         │     app-44  CSV export of invoices                             │
+ 17:17  claimed  app-47 by mac:pr212-audit      │                    working · 48m                               │
+ 17:12  blocked  ops-15 on a person             │     7m  progress streaming writer; 3 of 5 steps                │
+ 17:09  claimed  web-12 by mac:web-forms        │ ─────────────────────────────────────────────────────────────  │
+ 17:02  claimed  web-9 by build-box:web-theme   │   ◑ mac:app-login                                      11m     │
+ 16:54  claimed  app-44 by mac:app-csv          │     app-41  Login rate limits                                  │ memory
+ 16:45  claimed  ops-17 by build-box:ops-backup │                    working · 1h02m                             │ 48 % of N9
+ 16:40  claimed  app-41 by mac:app-login        │     4m  progress limiter wired per account; 12/12 tests pass   │
+ 16:36  claimed  ops-21 by build-box:ops-alerts │ ─────────────────────────────────────────────────────────────  │
+ 16:31  claimed  ops-19 by build-box:ops-tls    │   ◑ build-box:ops-backup                               12m     │
+ handled for you  not available yet             │     ops-17  Rotate nightly backups                             │
+                                                │                    working · 57m                               │
+ BOARD ──────────────────────────────────────── │     6m  progress keep 14 dailies and 8 weeklies; dry run ok    │ last export
+ app  3/10 closed                               │ ─────────────────────────────────────────────────────────────  │ 22m ≤ 2 h
+      3 claimed · 4 ready                       │   ◑ mac:pr212-audit                                    13m     │
+ ops  0/6 closed                                │     app-47  Audit PR #212: login limits                        │ 30 checks: 30 ok → 5 Health
+      1 on you · 3 claimed · 2 ready            │                    working · 25m                               │
+ uwb  0/2 closed                                │     2m  finding limiter keyed by IP only; must-fix             │ WATCHING FOR YOU as mac:human ─────────────────────────
+      2 ready                                   │ ─────────────────────────────────────────────────────────────  │ answers  ● polled 2 s ago · stream later
+ web  1/5 closed                                │   ◑ build-box:web-theme                                14m     │ push     ✓ rex
+      2 claimed · 1 ready · 1 waiting           │     web-9  Dark mode toggle                                    │ health   ✓ mac:human watches health until 19:00
+ ■ closed  ■ claimed  ■ ready  ■ waiting        │                    working · 40m                               │ inbox    0 unread
+ ■ on you                                       │     3m  progress colours moved to CSS variables; both themes   │ 1st      mac:orchestrator · claude · active 1m ago
+                                                │                  pass                                          │
+                                                │ ─────────────────────────────────────────────────────────────  │ CHECKS 30 of 30 ok ────────────────────────────────────
+                                                │ ▏ ◑ build-box:ops-tls  waiting for review · PR #88     10m     │ ✓ reachable           musterd 0.9.0, API v1
+                                                │ ▏   ops-19  Renew TLS certificates                             │ ✓ clock skew          0 s between this host and musterd
+                                                │ ▏                  reported 21m ago                            │ ✓ database            SurrealDB 4.0.1 answered a read …
+                                                │ ▏   21m report PR #88 opened; CI green; awaiting a reply       │ ✓ schema              schema version 3, expected 3
+                                                │ ─────────────────────────────────────────────────────────────  │ ✓ schema definitions  ok
+                                                │  ready queue 9 · idle workers 2                                │ ✓ stale claims        ok
+                                                │  ○ app-60  ready work 0                                    p2  │ ✓ hourly export       newest export 22 min old
+                                                │  ○ app-61  ready work 1                                    p2  │ ✓ restore test        restore test passed at 17:20
+                                                │  ○ app-62  ready work 2                                    p2  │ ✓ P7 copy             last verified copy 15.6 h old
+                                                │  ○ app-63  ready work 3                                    p2  │ ✓ drill               decrypt drill passed 3 d ago
+                                                │  ○ ops-60  ready work 0                                    p2  │ ✓ disk free           ok
+                                                │  ○ ops-61  ready work 1                                    p2  │ ✓ lingering           ok
+                                                │  +3 more · muster ready                                        │ +18 more → 5 Health
+  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview

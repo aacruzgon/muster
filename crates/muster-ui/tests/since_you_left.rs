@@ -388,3 +388,43 @@ fn an_expiry_is_queued_only_the_second_time_within_six_hours() {
     let again = a.items.iter().find(|i| i.number == 2012).unwrap();
     assert_eq!(again.tier, Tier::Ambient);
 }
+
+/// The window is `EXPIRED_AGAIN` itself, to the second: the table's figure and the live
+/// rule are one constant.
+#[test]
+fn an_expiry_is_queued_up_to_the_windows_last_second() {
+    use muster_ui::attention::{EXPIRED_AGAIN, words};
+
+    let after = |extra: i64| {
+        let mut s = fixture("since-you-left");
+        let Answer::Answered(page) = &mut s.you.as_mut().unwrap().inbox else {
+            panic!("an inbox")
+        };
+        let first = page
+            .notices
+            .iter()
+            .find(|n| n.number.get() == 1871)
+            .unwrap();
+        let at = first.created_at + EXPIRED_AGAIN + jiff::SignedDuration::from_secs(extra);
+        page.notices.push(
+            serde_json::from_value(serde_json::json!({
+                "agent": "mac:human", "number": 2012, "kind": "expired",
+                "created_at": at.to_string(), "summary": "gfs-208: the lease expired",
+                "task": "gfs-208",
+            }))
+            .unwrap(),
+        );
+        s.taken_at = at + jiff::SignedDuration::from_secs(60);
+        let a = attention(&s);
+        let it = a.items.iter().find(|i| i.number == 2012).unwrap().clone();
+        (it.tier, it.why)
+    };
+    assert_eq!(
+        after(0),
+        (
+            Tier::Queue,
+            format!("expired twice in {}", words(EXPIRED_AGAIN))
+        )
+    );
+    assert_eq!(after(1).0, Tier::Ambient);
+}

@@ -1,6 +1,6 @@
  muster 4 Inbox   ◆ 2 need you
- interrupts this hour 1 of 4 · queued 3 · shelved 0
-
+ interrupts this hour 1 of 4 · queued 3
+ shelving: not built
  YOUR INBOX 21 unread as 8 items · read to #1870 ────
  ● #2011 17:31 health                       interrupt
    push failures fail: webhook:phone 3 of 4 batches …
@@ -22,7 +22,7 @@
  FUNNEL since your last look ────────────────────────
  93 events → 21 notices → 3 queued → 1 interrupts
 
- RULES kind → tier ──────────────────────────────────
+ RULES kind → tier (computed, not applied) ──────────
  ◆ blocked on person                            QUEUE
  ● health fail                              INTERRUPT
  ▲ health warn                                  QUEUE

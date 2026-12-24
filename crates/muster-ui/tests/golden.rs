@@ -17,8 +17,11 @@ use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png};
 
 mod common;
+#[expect(dead_code, reason = "tests/overview.rs uses the rest")]
+mod worlds;
 
 use common::{fixture, three_machines, with_more_agents};
+use worlds::{one, two};
 
 /// The largest difference in one channel that counts as the same pixel.
 const CHANNEL: u8 = 24;
@@ -589,6 +592,80 @@ fn agents_narrow_dark() {
         "agents-narrow-760x1600-dark",
         "agents",
         Screen::Agents,
+        (760, 1600),
+        Mode::Dark,
+    );
+}
+
+/// `name`'s PNG of `screen` of the team's world `s`, `size` pixels.
+fn team(name: &str, s: &Snapshot, screen: Screen, size: (u16, u16), mode: Mode) {
+    check_snapshot(name, s, &render(screen, size, mode));
+}
+
+/// Nothing blocked on the human, so the overview shows the receipt.
+fn all_clear(v: &mut serde_json::Value) {
+    let t = worlds::task(v, "ops-15");
+    t["status"] = "closed".into();
+    t["outcome"] = "done".into();
+    t["blocked"] = serde_json::Value::Null;
+}
+
+#[test]
+fn overview_two_orchestrators() {
+    for (mode, name) in [(Mode::Light, "light"), (Mode::Dark, "dark")] {
+        team(
+            &format!("overview-two-orchestrators-2400x1600-{name}"),
+            &two(|_| {}),
+            Screen::Overview,
+            (2400, 1600),
+            mode,
+        );
+        team(
+            &format!("narrow-two-orchestrators-760x1600-{name}"),
+            &two(|_| {}),
+            Screen::Narrow,
+            (760, 1600),
+            mode,
+        );
+    }
+}
+
+/// The receipt: every project with active work answered for, and one that isn't.
+#[test]
+fn overview_two_orchestrators_receipt() {
+    team(
+        "overview-two-orchestrators-all-clear-2400x1600-light",
+        &two(all_clear),
+        Screen::Overview,
+        (2400, 1600),
+        Mode::Light,
+    );
+    let quiet = two(|v| {
+        all_clear(v);
+        worlds::agent(v, "build-box:orchestrator")["last_seen"] = worlds::ago(12);
+    });
+    team(
+        "overview-two-orchestrators-quiet-2400x1600-dark",
+        &quiet,
+        Screen::Overview,
+        (2400, 1600),
+        Mode::Dark,
+    );
+}
+
+#[test]
+fn overview_one_orchestrator() {
+    team(
+        "overview-one-orchestrator-2400x1600-light",
+        &one(|_| {}),
+        Screen::Overview,
+        (2400, 1600),
+        Mode::Light,
+    );
+    team(
+        "narrow-one-orchestrator-760x1600-dark",
+        &one(|_| {}),
+        Screen::Narrow,
         (760, 1600),
         Mode::Dark,
     );
