@@ -316,6 +316,7 @@ fn timeless_task(t: &Task) -> Task {
 fn normalize(snap: &ExportSnapshot) -> ExportSnapshot {
     ExportSnapshot {
         projects: snap.projects.iter().map(timeless_project).collect(),
+        procedures: snap.procedures.clone(),
         tasks: snap.tasks.iter().map(timeless_task).collect(),
         links: snap.links.clone(),
         notes: snap.notes.clone(),
@@ -332,6 +333,7 @@ fn empty_database_exports_empty_snapshot() {
                 snap,
                 ExportSnapshot {
                     projects: Vec::new(),
+                    procedures: Vec::new(),
                     tasks: Vec::new(),
                     links: Vec::new(),
                     notes: Vec::new(),
@@ -548,7 +550,7 @@ async fn page_sizes<S: Store>(store: &S, n: u32) -> (Vec<Vec<u64>>, Vec<Vec<u64>
         match next.unwrap() {
             ExportPage::Tasks(t) => tasks.push(t.iter().map(Task::text_len).collect()),
             ExportPage::Notes(n) => notes.push(n.iter().map(Note::text_len).collect()),
-            ExportPage::Projects(_) | ExportPage::Links(_) => {}
+            ExportPage::Projects(_) | ExportPage::Procedure(_) | ExportPage::Links(_) => {}
         }
     }
     (tasks, notes)

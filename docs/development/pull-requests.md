@@ -29,16 +29,59 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request, drafts included, and on every push to `main`, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the two runners labelled `heavy`, so at most two builds of the workspace run at once; `deny`, `links` and `openapi` run on any of the three ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
+`.github/workflows/ci.yml` runs on every pull request, drafts included, and on every push to `main`, on four sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the runners labelled `heavy`, which bounds how many builds of the workspace run at once; `scope`, `deny`, `links` and `openapi` run on any of them, one of which is never `heavy`, so they don't wait behind a `check` ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
 
 | Job | Runs | Required |
 | --- | --- | --- |
-| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). It sets `MUSTER_REQUIRE_TOKEN_FD=1` for them too, so the tests of `--token-fd` and `--token-socket` ([`token_fd.rs`](../../crates/muster/tests/token_fd.rs)) fail, not skip, where there is no `python3` 3.9 or later, or the sandbox lets no process open its child's memory, stop it at its exec or copy its descriptors. After them it runs the backup jobs' tests (`deploy/backup/test_backup.py` and the P7 copy's `p7_test.py`) against the `musterd` it built, with `age` 1.4.0 installed the same way and `MUSTER_REQUIRE_AGE=1`. Cargo builds 8 crates or binaries at a time, with line-tables-only debug info: two `check` jobs at once use the PC's 16 threads and stay inside the runners' shared 32 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
+| `scope` | `.github/scripts/ci_scope.py`: which paths the pull request changes, and so what `check` runs ([below](#what-a-pull-request-without-rust-runs)) | no |
+| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests (cargo-nextest, then the doc-tests: [below](#the-test-step)), `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). It sets `MUSTER_REQUIRE_TOKEN_FD=1` for them too, so the tests of `--token-fd` and `--token-socket` ([`token_fd.rs`](../../crates/muster/tests/token_fd.rs)) fail, not skip, where there is no `python3` 3.9 or later, or the sandbox lets no process open its child's memory, stop it at its exec or copy its descriptors. After them it runs the backup jobs' tests (`deploy/backup/test_backup.py` and the P7 copy's `p7_test.py`) against the `musterd` it built, with `age` 1.4.0 installed the same way and `MUSTER_REQUIRE_AGE=1`. Cargo builds 8 crates or binaries at a time, with line-tables-only debug info: two `check` jobs at once use the PC's 16 threads and stay inside the runners' shared 32 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
 | `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`), after `cargo update --dry-run` refreshes the crates.io index cache, from which cargo deny reads whether a crate is yanked | yes |
 | `links` | every relative link and anchor in the Markdown, hidden folders such as `.claude/` included, offline (lychee) | yes |
 | `openapi` | `cargo xtask openapi --check`: the committed `openapi.yaml` is what the code generates ([CLI and API](../cli-and-api.md#the-http-api)); its first line is `openapi: 3.2.0`; and oasdiff, a pinned release checked against a SHA-256 recorded in `ci.yml`, finds no change under `/v1` that breaks `main`'s `openapi.yaml`. Its warnings fail the job too, whatever the pull request's labels, and `.github/oasdiff-levels.txt` makes a removed optional response field or header an error and lowers `response-property-enum-value-added` to `info` so the growing sets of [Versioning](../versioning.md#cli-and-server-compatibility) can gain values (closed response enums are guarded instead by `muster-api`'s enum-pinning tests in `check`, since oasdiff can't scope that level per schema). A stale `openapi.yaml` also fails `check`, through `xtask`'s tests | yes |
 
 Besides these four, the auditor's `audit` commit status is required ([Labels](#labels)).
+
+#### What a pull request without Rust runs
+
+`scope` compares the pull request's merge commit with `main`. If every changed path is in `tools/`, `docs/` or `deploy/`, or is Markdown at the root or in `.claude/`, `check` skips fmt, clippy, the Rust tests and `cargo doc`. It still runs the tests of `tools/` and of `ci_scope.py` itself and, if `deploy/backup/`, `deploy/macos-launcher/` or `deploy/systemd/` changed, the backup jobs' tests, for which it builds `musterd`. `deny`, `links` and `openapi` run as always.
+
+- **What the merge box shows.** `check` runs and ends in success, on a light runner and in about two minutes, so the ruleset and [the merge rule](#the-merge-rule) read it as usual: no required check is ever left "skipped". Its log's skipped steps, and a notice titled "No Rust in this pull request" on the run's page, say what it left out.
+- **What runs everything:** any other path, among them `Cargo.toml`, `Cargo.lock`, `.github/`, `.config/`, `openapi.yaml`, `schema/`, `tests/`, `crates/` and `spikes/`; a `.rs`, `.toml`, `.lock` or `.surql` file anywhere; and the files in the light folders that Rust reads (`READ_BY_RUST` in [`ci_scope.py`](../../.github/scripts/ci_scope.py)): `docs/data-model.md`, `docs/versioning.md`, `deploy/launchd/`, `deploy/watchdog/` and the `muster` skill's `SKILL.md`. So does a push to `main`, a manual run, and a pull request whose `scope` job failed. `nightly.yml` doesn't use it.
+- **A Rust test that starts reading a file outside its crate** adds it to `READ_BY_RUST`. `test_ci_scope.py`, which every `check` runs, fails when a string in a crate's source names a file the list calls light.
+
+#### The test step
+
+`cargo nextest run --profile ci --workspace --all-features --locked`, with cargo-nextest 0.9.152 from its GitHub release, checked against a SHA-256 in `ci.yml`, then `cargo test --doc` for the doc-tests, which nextest doesn't run.
+
+`cargo test` runs the workspace's test binaries one after another, and each waits for its slowest test. nextest runs every test in a process of its own, 8 at once across all the binaries: half of the PC's threads, since two checks may run at once. [`.config/nextest.toml`](../../.config/nextest.toml) holds that number and the tests that get more room, with the reasons: the few that race a clock run first, two at once, and at most two of the store's race tests run at once. Nothing is retried (`retries = 0`), so a flaky test fails the run, and a run reports every failure, not only the first.
+
+**More at once is faster and less safe.** Most store tests fail if one call passes the store's 2-second transaction deadline, which a starved machine does to them whatever runs them. Measured on the PC on 2026-12-24, on one commit with everything built, at CI's CPU weight, always with other work and CI beside it, so read the times as rough:
+
+| Test step | Threads it could use | Mean load | Time | Failed |
+| --- | --- | --- | --- | --- |
+| `cargo test` | 16 | 35 | 21 min 27 s | 0 |
+| nextest, 16 tests at once, no groups | 16 | 55 | 9 min 14 s | 0 |
+| nextest, 16 at once, race tests grouped | 8 | 50 | 11 min 42 s | 0 |
+| nextest, 8 at once, every server test counted as two | 8 | 25 | 13 min 34 s | 0 |
+| nextest, 16 at once, race tests grouped | 5.3 | 37 | 16 min 39 s | 2, starved |
+
+A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs. With CI held to 4 threads (`AllowedCPUs=` on `ci.slice`) three store tests failed on time limits. Before blaming a test for that, read `/sys/fs/cgroup/ci.slice/cpuset.cpus.effective`: it should say `0-15`.
+
+**On the runners, how much it saves varies.** Five runs on 2026-12-24, on different commits, each with all 16 threads and another `check` beside it:
+
+| `check` on the runners | Tests alone | Test step, build included | `check` |
+| --- | --- | --- | --- |
+| nextest, `bb98235e` ([run 51524659914](https://github.com/aacruzgon/muster/actions/runs/51524659914/attempts/2)) | 12 min 13 s | 20 min 18 s | 33 min 37 s, cold build |
+| nextest, `86e49bde` ([run 51650362628](https://github.com/aacruzgon/muster/actions/runs/51650362628)) | 22 min 24 s | 24 min 52 s | 27 min 54 s |
+| `cargo test`, a branch ([run 51642017142](https://github.com/aacruzgon/muster/actions/runs/51642017142)) | about 25 min 35 s | 27 min 6 s | 30 min 15 s |
+| `cargo test`, a branch ([run 51643268625](https://github.com/aacruzgon/muster/actions/runs/51643268625)) | about 25 min 54 s | 27 min 37 s | 30 min 42 s |
+| `cargo test`, `main` ([run 51636529868](https://github.com/aacruzgon/muster/actions/runs/51636529868)) | about 37 min 40 s | 41 min 34 s | 45 min 18 s |
+
+The tests took 12 to 22 minutes with nextest and 26 to 38 with `cargo test` (only `main`'s time includes the doc-tests, a difference of a few seconds). So the saving is real, but smaller than the first pair measured side by side suggested (12 min 13 s against about 37 min 40 s), and it varies with what else the PC is doing: the slowest nextest run and the fastest `cargo test` run are about 3 minutes apart. Compare several runs, not one pair.
+
+One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first.
+
+The same command works by hand, where cargo-nextest is installed; plain `cargo test` still runs everything too. A test must not count on sharing a process, a `static` or a lock with another test: under nextest it shares none.
 
 A label change never starts a run. A ruleset reads a workflow's checks from its newest run on a commit, so a `ci.yml` run started by a label change after the push's run hid that run's checks, and the merge was refused with every required check "expected" (#158). A workflow of its own for label changes wouldn't run either: the runners' pre-job hook runs only `ci.yml` and `nightly.yml` ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)).
 

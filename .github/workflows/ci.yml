@@ -2,12 +2,23 @@
 # The job names `check`, `deny`, `links` and `openapi` are required status checks on `main`, beside
 # the auditor's `audit` status. A stale openapi.yaml also fails `check`, through xtask's own test.
 #
-# Every job runs on the three sandboxed self-hosted runners on the Debian PC (label muster-ci,
+# Every job runs on the sandboxed self-hosted runners on the Debian PC (label muster-ci,
 # deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. `check` builds the
-# workspace and needs the label heavy too, which two of the three carry; `deny`, `links` and
-# `openapi`, which builds only xtask and the crates under it, run on any of them. To run on
-# GitHub-hosted runners instead, set the repository variable CI_RUNS_ON to "ubuntu-24.04", with
-# the quotes. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and
+# workspace and needs the label heavy too. The short jobs, `scope`, `deny`, `links` and `openapi`
+# (which builds only xtask and the crates under it), run on any of the runners, one of which, the
+# light one, has no heavy label, so an hour of `check` never keeps them waiting. To send them
+# only to that one, set the repository variable CI_LIGHT_RUNS_ON to
+# ["self-hosted","muster-ci","light"] once it is registered (deploy/ci-runner/README.md, "Heavy
+# and light runners"): GitHub can't fall back from a label no runner has, so without the variable
+# they ask only for muster-ci. To run everything on GitHub-hosted runners instead, set CI_RUNS_ON
+# to "ubuntu-24.04", with the quotes; it wins over CI_LIGHT_RUNS_ON.
+#
+# `scope` reads which paths a pull request changes (.github/scripts/ci_scope.py). If none can
+# change what cargo builds or a Rust test reads (tools/, docs/, deploy/ and Markdown, less the few
+# files there that Rust reads), `check` still runs and still reports success, on a light runner,
+# with its Rust steps skipped: only the tests of tools/ and, if they changed, of the backup jobs.
+# A push to main and a manual run always run everything, as does a pull request whose scope can't
+# be read. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and
 # CARGO_TARGET_DIR (set in its systemd unit), so crates that haven't changed stay built between
 # jobs without a cache action. Every job that builds first runs .github/scripts/target-dir.sh,
 # which points cargo at a folder of that target directory keyed by the toolchain and Cargo.lock,
@@ -17,7 +28,7 @@
 # "Build folders"). CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
 # incremental-compilation state, which would grow the kept target directories on every job.
 #
-# The three runners share one 32 GiB memory cap (ci-muster.slice, setup-runner.sh), inside the
+# The runners share one 32 GiB memory cap (ci-muster.slice, setup-runner.sh), inside the
 # host's CI budget that every project's runners share (ci.slice, HOST-CI-BUDGET.md). By
 # default each job runs one rustc or linker per thread, 16 at once, and every test binary of a
 # crate that depends on SurrealDB links it, at about 0.7 GB per linker. On 2026-11-24 three
@@ -68,18 +79,52 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  check:
-    # Only the two runners labelled heavy build the workspace, so at most two builds run at once.
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
+  scope:
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      backup: ${{ steps.scope.outputs.backup }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # the pull request's merge commit, and main's head to compare it with
+      - name: Which checks the changed paths need
+        id: scope
+        run: python3 -I -B .github/scripts/ci_scope.py
+
+  check:
+    needs: scope
+    # Also after a scope job that failed: GitHub would skip this job then, and counts a skipped
+    # required check as passed. Its outputs are then empty, which below means run everything.
+    if: ${{ !cancelled() }}
+    # Only the runners labelled heavy build the workspace. A pull request with nothing to build
+    # doesn't wait for one.
+    runs-on: >-
+      ${{ fromJSON(vars.CI_RUNS_ON
+      || (needs.scope.outputs.rust == 'false' && needs.scope.outputs.backup == 'false'
+      && (vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]'))
+      || '["self-hosted","muster-ci","heavy"]') }}
+    env:
+      RUST: ${{ needs.scope.outputs.rust != 'false' }}
+      BACKUP: ${{ needs.scope.outputs.rust != 'false' || needs.scope.outputs.backup != 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: What this run skips
+        if: env.RUST != 'true'
+        run: |
+          echo "::notice title=No Rust in this pull request::fmt, clippy, the Rust tests and cargo doc are skipped (.github/scripts/ci_scope.py)"
       - name: Install the pinned toolchain
+        if: env.BACKUP == 'true'
         run: .github/scripts/retry-network.sh rustup toolchain install # reads rust-toolchain.toml
       - name: Pick the build folder for this toolchain and Cargo.lock
+        if: env.BACKUP == 'true'
         run: .github/scripts/target-dir.sh
       - name: Format
+        if: env.RUST == 'true'
         run: cargo fmt --all --check
       - name: Clippy
+        if: env.RUST == 'true'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # The tests that need a real server (the testkit's throwaway SurrealDB, docs/testing.md) run
       # on the pinned release of ADR 0001. The checksum is the SHA-256 of
@@ -89,6 +134,7 @@ jobs:
       # PINNED_VERSION in muster-testkit's surreal.rs together. MUSTER_REQUIRE_SURREAL=1 makes a
       # missing or wrong binary fail those tests instead of skipping them.
       - name: Install SurrealDB
+        if: env.BACKUP == 'true'
         env:
           SURREAL_VERSION: "4.0.1"
           SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
@@ -112,6 +158,7 @@ jobs:
       # downloading and hashing it. Only the two binaries the tests run are extracted.
       # MUSTER_REQUIRE_AGE=1 makes a missing age fail those tests instead of skipping them.
       - name: Install age
+        if: env.BACKUP == 'true'
         env:
           AGE_VERSION: "1.4.0"
           AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
@@ -127,13 +174,44 @@ jobs:
           echo "MUSTER_AGE_BIN=$dir/age" >> "$GITHUB_ENV"
           echo "MUSTER_AGE_KEYGEN_BIN=$dir/age-keygen" >> "$GITHUB_ENV"
           echo "MUSTER_REQUIRE_AGE=1" >> "$GITHUB_ENV"
+      # cargo-nextest runs every test in a process of its own, side by side across all the test
+      # binaries, where cargo test runs the binaries one after another. .config/nextest.toml says
+      # which tests may not share the machine, and why. The release's prebuilt binary; the
+      # checksum is GitHub's asset digest, confirmed by downloading and hashing it. nextest runs
+      # no doc-tests, so cargo test runs those after it.
+      - name: Install cargo-nextest
+        if: env.RUST == 'true'
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+        run: |
+          dir="$RUNNER_TEMP/cargo-nextest"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/cargo-nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$NEXTEST_SHA256  $dir/cargo-nextest.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/cargo-nextest.tar.gz" -C "$dir" --no-same-owner cargo-nextest
+          "$dir/cargo-nextest" nextest --version
+          echo "$dir" >> "$GITHUB_PATH"
       - name: Test
+        if: env.RUST == 'true'
         env:
           # Make any skip in crates/muster/tests/token_fd.rs (missing python3, or a
           # sandbox refusing /proc/<pid>/mem, ptrace, pidfd_getfd or /proc/<pid>/fd/N)
           # fail instead of passing silently.
           MUSTER_REQUIRE_TOKEN_FD: "1"
-        run: cargo test --workspace --all-features --locked
+        run: cargo nextest run --profile ci --workspace --all-features --locked
+      - name: Doc-tests
+        if: env.RUST == 'true'
+        run: cargo test --doc --workspace --all-features --locked
+      # A pull request that changes the backup jobs and no Rust needs only the musterd their tests
+      # run: with the features of the whole workspace's tests, as the Test step builds it, so the
+      # crates already built are reused, and one of its integration tests, for which cargo builds
+      # the binary.
+      - name: Build musterd for the backup tests
+        if: env.RUST != 'true' && env.BACKUP == 'true'
+        run: cargo test --workspace --all-features --locked --no-run --test startup
       # deploy/backup/test_backup.py, in this job because it runs restore-test with the musterd
       # the Test step built (cargo builds a package's binary for its integration tests), against
       # the same SurrealDB. A `cargo build` of it here would take minutes: without the
@@ -141,10 +219,13 @@ jobs:
       # runner's. The MUSTER_REQUIRE_* variables above make a missing tool a failure, not a skip.
       # p7_test.py, the P7 copy job's, needs only age and zstd.
       - name: Backup tests
+        if: env.BACKUP == 'true'
         run: |
           MUSTER_MUSTERD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/musterd" \
             python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
           python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
+      - name: CI scope's tests
+        run: python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
       # The tests of tools/ read docs/roadmap.md, so a roadmap edit backlog-to-muster can't parse
       # fails here, not when someone next builds the backlog.
       - name: Tools tests
@@ -155,12 +236,13 @@ jobs:
       - name: Load test's audit tests
         run: python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py' -v
       - name: Docs
+        if: env.RUST == 'true'
         run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
   deny:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
@@ -187,7 +269,7 @@ jobs:
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -280,7 +362,7 @@ jobs:
           ./oasdiff "$@" --fail-on WARN
 
   links:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # lychee itself, not lychee-action: v2.9.0's install step expects the binary at the top of

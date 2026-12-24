@@ -2101,8 +2101,13 @@ impl Store for SurrealStore {
         crate::telemetry::observe("show", read::show(self, id, request)).await
     }
 
-    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
-        export::export(self, page, bytes)
+    fn export_scoped(
+        &self,
+        scope: crate::ExportScope,
+        page: NonZeroU32,
+        bytes: NonZeroU64,
+    ) -> ExportPages {
+        export::export(self, scope, page, bytes)
     }
 
     async fn import(
@@ -3235,7 +3240,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:16 SET name = '0016_future', applied_at = time::now()",
+                "CREATE schema_migration:17 SET name = '0017_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3246,14 +3251,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(16),
-                        binary: crate::SchemaVersion(15),
+                        database: crate::SchemaVersion(17),
+                        binary: crate::SchemaVersion(16),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:16; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:17; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3786,7 +3791,8 @@ pub(crate) mod tests {
                     "0012_procedures",
                     "0013_task_serves",
                     "0014_search_index_cap",
-                    "0015_notice_detail"
+                    "0015_notice_detail",
+                    "0016_claim_lease"
                 ]
             );
             let denied = conn

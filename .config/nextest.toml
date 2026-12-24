@@ -1,0 +1,87 @@
+# How cargo-nextest runs the workspace's tests: `cargo nextest run --profile ci` in ci.yml's
+# `check`, or by hand (docs/development/pull-requests.md, "The test step"). nextest runs each test
+# in a process of its own, and `test-threads` of them at once across all the test binaries. A test
+# counts as one of those slots unless an override below says it needs more.
+#
+# A test here finds its own free port and temporary directory, so sharing the machine is all that
+# side-by-side tests can do to each other. That matters to three kinds:
+#
+#   - every test of the store: a call that takes over the store's 2-second transaction deadline
+#     fails, and most tests accept no such answer. This is what bounds `test-threads`;
+#   - tests that race a clock, since they assert something took less than a second, or need a lot
+#     of work done before a fixed deadline: they run first, two at once;
+#   - the race tests, which fail if a quarter of their runs pass that deadline (docs/testing.md,
+#     "A loser may give up"): two at once, each counted as two slots.
+
+[profile.default]
+# A test that passes only the second time is a finding, so nothing is retried.
+retries = 0
+
+[profile.ci]
+# Half of the PC's 16 threads, as CARGO_BUILD_JOBS in ci.yml: two `check` jobs at once share the
+# PC, and yield to everything else on it. With 16, on a third of the PC's processors, tests failed
+# on the 2-second deadline and on the clock (2026-12-24).
+test-threads = 8
+# Every failure of a run is reported, not only the first.
+fail-fast = false
+# A test still running is named after each of these; none is ever stopped for being slow.
+slow-timeout = "120s"
+# The run's times per test, in <target directory>/nextest/ci/junit.xml.
+junit.path = "junit.xml"
+
+[test-groups]
+races = { max-threads = 4 }
+
+# The first override that sets a value wins, so the special cases come first.
+
+# Against the clock: most assert a time under a second, and the switch of screens in the terminal
+# one of 1.5 s. The search index's test kills its child after up to 0.6 s, 24 times, and wants 25
+# rounds of its work done by then: it failed on a starved machine (2026-12-24). At the start,
+# before the long tests, since waiting for free slots later would leave them idle.
+[[profile.default.overrides]]
+filter = '''
+  test(=delay_slows_each_chunk_and_zero_removes_it)
+  | test(=delay_slows_a_store_call)
+  | test(=live::term::tests::a_view_held_up_loses_input_rather_than_the_q_behind_it)
+  | test(=push::tests::recipients_sharing_a_slack_name_send_in_parallel)
+  | test(=push::tests::rex_agents_standard_error_holds_no_push_up)
+  | test(=client::tests::a_busy_write_is_the_callers_to_repeat_not_retried_here)
+  | test(=a_lost_reply_doesnt_hold_up_a_switch_of_screens)
+  | test(=tests::a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead)
+'''
+priority = 100
+threads-required = 4
+
+# One thread busy for minutes, whatever runs beside it: 2,100 commits on the embedded engine's
+# debug build. Started late, they alone would hold up the end of the run.
+[[profile.default.overrides]]
+filter = '''
+  package(muster-store) & (
+    test(=surreal::tests::a_lag_too_long_to_page_is_reported_as_a_lower_bound)
+    | test(=surreal::tests::the_clock_guard_reports_the_lag_to_the_newest_stamp)
+    | test(=surreal::migrate::tests::the_schema_check_sees_drift)
+  )
+'''
+priority = 90
+
+# Races against a real server: every test that counts its racers' GaveUps, and the other tests of
+# the same binaries. In claim.rs only three do.
+[[profile.default.overrides]]
+filter = '''
+  package(muster-store) & (
+    binary(/^(concurrency|racing_links|procedure_races)$/)
+    | (binary(=claim) & (
+      test(=a_takeover_racing_another_and_the_holders_repeat_leaves_one_holder)
+      | test(=a_release_racing_a_takeover_answers_as_one_order)
+      | test(=two_claims_of_the_next_ready_task_over_three_take_one_each)
+    ))
+  )
+'''
+priority = 50
+threads-required = 2
+test-group = "races"
+
+# The other tests of up to a minute or two each: early, so that none is left running alone.
+[[profile.default.overrides]]
+filter = 'package(muster-store) & binary(/^(export|reply_cap|search|meta_matches_mem)$/)'
+priority = 40

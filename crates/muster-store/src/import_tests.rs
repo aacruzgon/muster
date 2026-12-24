@@ -778,6 +778,96 @@ fn import_at_its_limits_reads_back_from_the_feed() {
     });
 }
 
+/// The same for a file of nothing but runs, each with as many evidence fields as a definition
+/// allows and each field as short as one can be: the most values a file of 16 MiB can hold,
+/// and what the SDK writes for a value doesn't shrink with it.
+#[test]
+fn an_import_of_the_densest_runs_reads_back_from_the_feed() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let options = as_user(&server, server.musterd().unwrap());
+        let store = SurrealStore::open(options.clone()).await.unwrap();
+
+        let names: Vec<char> = ('a'..='z').chain('0'..='5').collect();
+        let rules: serde_json::Map<_, _> = names
+            .iter()
+            .map(|n| (n.to_string(), json!("int")))
+            .collect();
+        let fields: serde_json::Map<_, _> =
+            names.iter().map(|n| (n.to_string(), json!(0))).collect();
+        let steps: Vec<_> = names[..16]
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                let next = names[..16].get(n + 1);
+                json!({"name": name, "kind": "work", "evidence": rules, "next": next})
+            })
+            .collect();
+        let at = "2026-12-13T00:00:00Z";
+        let evidence: serde_json::Map<_, _> = names[..16]
+            .iter()
+            .map(|name| {
+                let given = json!({"fields": fields, "by": "m:a", "at": at, "round": 1});
+                (name.to_string(), given)
+            })
+            .collect();
+        let rounds: serde_json::Map<_, _> = names[..16]
+            .iter()
+            .map(|name| (name.to_string(), json!(1)))
+            .collect();
+        let run = json!({"name": "p", "version": 1, "step": "p", "since": at, "round": 1,
+            "rounds": rounds, "heads": [], "start": fields, "evidence": evidence,
+            "authors": [], "breaches": 0});
+        let size = run.to_string().len() + 300;
+        let tasks = u32::try_from((16 << 20) / size).unwrap();
+        let mut big = file("big", tasks);
+        big.procedures.push((
+            2,
+            ProcedureVersion {
+                project: "big".parse().unwrap(),
+                version: 1,
+                definition: serde_json::from_value(
+                    json!({"name": "p", "start": {"evidence": rules}, "step": steps}),
+                )
+                .unwrap(),
+                defined_by: "mac:x".parse().unwrap(),
+                defined_at: Timestamp::now(),
+            },
+        ));
+        for (_, task) in &mut big.tasks {
+            task.procedure = Some(Box::new(serde_json::from_value(run.clone()).unwrap()));
+        }
+        let _ = store
+            .import_within(
+                &ctx("mac:x", "big", 1, Timestamp::now()),
+                &big,
+                &respond,
+                Duration::from_mins(2),
+            )
+            .await
+            .unwrap();
+        let reader = SurrealStore::open(ConnectOptions {
+            transaction_timeout: Duration::from_secs(60),
+            ..options
+        })
+        .await
+        .unwrap();
+        let paging = crate::FeedPaging::new();
+        let changes = reader
+            .changes_since_paged(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap(), &paging)
+            .await
+            .unwrap();
+        let entries: usize = changes.iter().map(|c| c.entries.len()).sum();
+        assert_eq!(entries, 2 * usize::try_from(tasks).unwrap());
+    });
+}
+
 /// Audit of #570: the feed's contract (`BadFeed`: "except in the change feed, which skips
 /// and logs it") holds for the compact feed too. One undecodable event mustn't stop the
 /// notifier and keeper at its commit for the feed's 30 days.

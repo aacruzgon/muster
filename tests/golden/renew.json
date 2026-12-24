@@ -1,4 +1,5 @@
 {
+  "lease": "30m",
   "lease_until": "2026-11-24T00:30:00.05Z",
   "mode": "extended"
 }

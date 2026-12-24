@@ -84,8 +84,8 @@ pub(super) fn execute(
     host.emit(ctx.output, &report, |out| {
         writeln!(
             out,
-            "Imported {} tasks, {} links and {} notes.",
-            report.tasks, report.links, report.notes
+            "Imported {} tasks, {} links, {} notes and {} procedure definitions.",
+            report.tasks, report.links, report.notes, report.procedures
         )?;
         for link in &report.skipped_links {
             writeln!(
@@ -518,6 +518,26 @@ mod tests {
             "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
         )
+    }
+
+    /// A server from before the count of definitions committed the import all the same: its
+    /// report is read and printed, and isn't taken for an answer the CLI can't use.
+    #[test]
+    fn an_older_servers_report_without_the_count_of_definitions_is_read() {
+        let cli = env!("CARGO_PKG_VERSION");
+        let headers = format!("Muster-API-Version: 1\r\nMuster-Min-CLI-Version: {cli}\r\n");
+        let report = r#"{"tasks":2,"links":1,"notes":1,"skipped_links":[]}"#;
+        let rig = Rig::new();
+        std::fs::write(
+            rig.work().join("tasks.jsonl"),
+            include_bytes!("../../../../tests/golden/export.jsonl"),
+        )
+        .unwrap();
+        rig.point_at(stand_in(answer(200, &headers, report)));
+        assert_eq!(
+            rig.run(&["import", "tasks.jsonl"]).out(),
+            "Imported 2 tasks, 1 links, 1 notes and 0 procedure definitions.\n"
+        );
     }
 
     #[test]

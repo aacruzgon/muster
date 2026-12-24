@@ -16,7 +16,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [CLI and API](cli-and-api.md) | Commands, exit codes, the OpenAPI contract |
 | [Search index](search-index.md) | The tantivy index `musterd` keeps for `muster search`: its analyzer (SurrealDB's), ranking, the note cap, building it, recovery, measured at N4 |
 | [Notices](notices.md) | Who is told what: the holder and subscribers, notice kinds, `health` notices, the inbox, fetching, push adapters, delivery guarantees |
-| [Procedures](procedures.md) | *Accepted, partly built* ([ADR 0010](decisions/0010-procedures.md); the exports, this deployment's procedure and the UI are still to come): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
+| [Procedures](procedures.md) | *Accepted, partly built* ([ADR 0010](decisions/0010-procedures.md); this deployment's procedure and the UI are still to come): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
 | [Quick start on macOS](quickstart-macos.md) | One Mac, your own server, no sudo: install, a first task closed by an agent, the UI, upgrade, backups and restore, uninstall |
 | [Alpha notes](alpha.md) | What works, the known limits, what to try and how to report a bug |

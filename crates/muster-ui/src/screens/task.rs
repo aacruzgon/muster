@@ -24,6 +24,7 @@ use crate::markdown;
 use crate::model::{Display, Model, short};
 use crate::provenance::{Provenance, RUNGS, Source, Step, Story};
 use crate::theme::Ink;
+use crate::words::counted;
 
 /// The keys of the wide form's key row.
 const KEYS: [(&str, &str); 6] = [
@@ -426,7 +427,7 @@ fn lane_events(p: &Provenance) -> String {
     } else {
         " read"
     };
-    format!("{} events{read}", p.lane.events)
+    format!("{}{read}", counted(p.lane.events, "event"))
 }
 
 /// What stands for no notes: none, or that they weren't read.

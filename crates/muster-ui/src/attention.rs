@@ -706,8 +706,8 @@ fn floods(f: &mut Folding, notices: &[&NoticeView], tiers: &[(Tier, String)]) {
             kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
             let summary = format!(
-                "{} notices in {} · {}",
-                group.len(),
+                "{} in {} · {}",
+                crate::words::counted(group.len(), "notice"),
                 crate::model::short(
                     notices[last]
                         .created_at
@@ -732,7 +732,10 @@ fn floods(f: &mut Folding, notices: &[&NoticeView], tiers: &[(Tier, String)]) {
                 summary,
                 task: None,
                 tier,
-                why: format!("shown once for {} notices", group.len()),
+                why: format!(
+                    "shown once for {}",
+                    crate::words::counted(group.len(), "notice")
+                ),
             });
             i = end + 1;
         } else {

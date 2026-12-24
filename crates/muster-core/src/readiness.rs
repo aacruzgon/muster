@@ -199,6 +199,7 @@ mod tests {
             epoch: ClaimEpoch::NEVER.next().unwrap(),
             claimed_at: until - SignedDuration::from_mins(15),
             lease_until: until,
+            lease: None,
         }
     }
 

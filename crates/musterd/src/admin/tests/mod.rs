@@ -7,6 +7,7 @@ mod define_users;
 mod expire;
 mod migrate;
 mod restore;
+mod runs;
 mod socket;
 mod tokens;
 mod verify;

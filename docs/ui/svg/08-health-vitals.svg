@@ -105,7 +105,7 @@
 <text x="1905.0" y="169.4" class="m fg2" text-anchor="start" style="font-size:19px;">restore test</text>
 <rect x="2134.0" y="140.0" width="259.0" height="44.8" rx="5" fill="var(--panel)" stroke="var(--line)" stroke-width="1"/>
 <path d="M2146.5,162.4 L2150.2,166.3 L2157.5,158.0" fill="none" stroke="var(--fg3)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="2170.0" y="169.4" class="m fg2" text-anchor="start" style="font-size:19px;">P7 copy</text>
+<text x="2170.0" y="169.4" class="m fg2" text-anchor="start" style="font-size:19px;">external copy</text>
 <rect x="14.0" y="192.8" width="259.0" height="44.8" rx="5" fill="var(--panel)" stroke="var(--line)" stroke-width="1"/>
 <path d="M26.5,215.2 L30.2,219.1 L37.5,210.8" fill="none" stroke="var(--fg3)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="50.0" y="222.2" class="m fg2" text-anchor="start" style="font-size:19px;">decrypt drill</text>
@@ -340,7 +340,7 @@
 <rect x="174.0" y="1307.4" width="35.6" height="7.9" rx="0" fill="var(--fg2)"/>
 <line x1="368.0" y1="1302.4" x2="368.0" y2="1320.4" stroke="var(--fg)" stroke-width="3" stroke-linecap="butt"/>
 <text x="174.0" y="1342.4" class="s fg3" text-anchor="start" style="font-size:15px;">passed 17:20</text>
-<text x="14.0" y="1386.4" class="m fg2" text-anchor="start" style="font-size:17px;">P7 copy</text>
+<text x="14.0" y="1386.4" class="m fg2" text-anchor="start" style="font-size:17px;">external copy</text>
 <rect x="174.0" y="1370.4" width="504.4" height="22.0" rx="0" fill="var(--panel2)"/>
 <rect x="678.4" y="1370.4" width="77.6" height="22.0" rx="0" fill="var(--sel)"/>
 <rect x="756.0" y="1370.4" width="0.0" height="22.0" rx="0" fill="var(--line)"/>

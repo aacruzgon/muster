@@ -32,6 +32,7 @@ pub mod screens;
 pub mod snapshot;
 pub mod state;
 pub mod theme;
+pub mod words;
 
 use std::io::Write as _;
 use std::path::Path;
