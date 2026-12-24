@@ -8,17 +8,21 @@
 //! keeps going after a failure, so what it left is partial. The command reads no
 //! configuration and signs in to no server but its own, so it runs on the Mac too.
 //!
-//! **A stopped test leaves no server.** Its `SIGTERM` (the backup job's), `SIGINT` and `SIGHUP`
-//! stop the server before the command ends with exit 1; one inherited as ignored (`nohup`)
-//! stays ignored, on Linux. `SIGKILL` can't be caught: there the parent-death signal ends the
-//! server on Linux (`ThrowawayServer::start`), and nothing does on macOS.
+//! **A stopped test leaves no server.** Its `SIGTERM` (the backup job's), `SIGINT` and
+//! `SIGHUP` stop the server before the command ends with exit 1; a `SIGINT` or `SIGHUP`
+//! inherited as ignored (`nohup`) stays ignored. `SIGKILL` can't be caught: the parent-death
+//! signal ends the server on Linux (`ThrowawayServer::start`), and nothing does on macOS.
 
 use std::fs::File;
 use std::future::{Future, pending};
 use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::pin::pin;
+use std::process::Stdio;
 
+use rustix::process::{Pid, Signal as Sent, kill_process};
+use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::admin::env::Env;
@@ -44,7 +48,7 @@ pub(crate) async fn run(
     })?;
     let binary = surreal_cli::binary(env);
     // Listening before there is a server, so no signal finds it unguarded.
-    let mut stopped = pin!(stop_signal().map_err(AdminError::Signals)?);
+    let mut stopped = pin!(stop_signal().await.map_err(AdminError::Signals)?);
     let server = tokio::select! {
         server = ThrowawayServer::start(&binary) => server?,
         // Dropping the start kills the server it was waiting for.
@@ -60,20 +64,22 @@ pub(crate) async fn run(
 }
 
 /// Listens for the signals that stop the test from this call on, and completes with the
-/// name of the first one sent.
-fn stop_signal() -> io::Result<impl Future<Output = &'static str>> {
-    let ignored = ignored_signals();
-    let listen = |kind: SignalKind| {
-        let bit = u32::try_from(kind.as_raw_value() - 1).unwrap_or(u32::MAX);
-        if ignored.checked_shr(bit).is_some_and(|mask| mask & 1 == 1) {
+/// name of the first one sent. A `SIGINT` or `SIGHUP` inherited as ignored isn't listened
+/// for, so `nohup` keeps working. `SIGTERM` always is: the backup job stops with it.
+async fn stop_signal() -> io::Result<impl Future<Output = &'static str>> {
+    // Both are asked about before any handler is installed.
+    let (int_ignored, hup_ignored) =
+        tokio::try_join!(inherited_ignored(Sent::INT), inherited_ignored(Sent::HUP))?;
+    let listen = |kind: SignalKind, ignored: bool| {
+        if ignored {
             Ok(None)
         } else {
             signal(kind).map(Some)
         }
     };
-    let mut terminate = listen(SignalKind::terminate())?;
-    let mut interrupt = listen(SignalKind::interrupt())?;
-    let mut hangup = listen(SignalKind::hangup())?;
+    let mut terminate = listen(SignalKind::terminate(), false)?;
+    let mut interrupt = listen(SignalKind::interrupt(), int_ignored)?;
+    let mut hangup = listen(SignalKind::hangup(), hup_ignored)?;
     Ok(async move {
         tokio::select! {
             () = received(&mut terminate) => "SIGTERM",
@@ -93,19 +99,26 @@ async fn received(signal: &mut Option<Signal>) {
     }
 }
 
-/// The signals this process was started ignoring, a bit each, signal 1 the lowest: a
-/// handler would undo that. Linux says in `/proc`; elsewhere finding out takes `unsafe`, so
-/// none is taken as ignored.
-fn ignored_signals() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            let mask = status
-                .lines()
-                .find_map(|line| line.strip_prefix("SigIgn:"))?;
-            u64::from_str_radix(mask.trim(), 16).ok()
-        })
-        .unwrap_or(0)
+/// Whether this process was started ignoring `signal`, as `nohup` starts it ignoring
+/// `SIGHUP`: a handler would undo that. Reading the disposition takes `unsafe`, but a child
+/// inherits an ignored signal across `exec` (Rust's `Command` resets only `SIGPIPE`), so
+/// this sends a short-lived child the signal and sees whether it dies of it. Ask before any
+/// handler is installed: a handled signal reaches the child at its default. A child that
+/// lives through it ends by itself, a second later.
+async fn inherited_ignored(signal: Sent) -> io::Result<bool> {
+    let mut child = Command::new("/bin/sleep")
+        .arg("1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child
+        .id()
+        .and_then(|id| Pid::from_raw(i32::try_from(id).ok()?))
+        .ok_or_else(|| io::Error::other("the probe has no process id"))?;
+    kill_process(pid, signal)?;
+    Ok(child.wait().await?.signal() != Some(signal.as_raw()))
 }
 
 async fn import_and_verify(

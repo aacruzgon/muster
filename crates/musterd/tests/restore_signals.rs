@@ -7,14 +7,16 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use muster_testkit::sandbox::Sandbox;
 use muster_testkit::surreal::{BIN_ENV, Locator, REQUIRE_ENV};
-use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+use tokio::signal::unix::{SignalKind, signal};
 
 const MUSTERD: &str = env!("CARGO_BIN_EXE_musterd");
 
@@ -72,8 +74,18 @@ fn ends(pid: Pid) -> bool {
     true
 }
 
-/// A `restore-test` in a sandbox of its own, waited for until it is in `phase`, started
-/// with the signal `ignored` ignored if there is one.
+/// Whether `pid` runs, and isn't a zombie its parent has yet to reap.
+fn runs(pid: Pid) -> bool {
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.as_raw_nonzero().to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&ps.stdout);
+    ps.status.success() && !state.trim_start().starts_with('Z')
+}
+
+/// A `restore-test` in a sandbox and a process group of its own, waited for until it is in
+/// `phase`, started with the signal `ignored` ignored if there is one.
 fn start(dir: &Path, phase: Phase, real: Option<&Path>, ignored: Option<&str>) -> Run {
     let server = dir.join("server.pid");
     let import = dir.join("import.pid");
@@ -120,6 +132,7 @@ fn start(dir: &Path, phase: Phase, real: Option<&Path>, ignored: Option<&str>) -
         .arg("--manifest")
         .arg(&manifest)
         .env(BIN_ENV, &surreal)
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -161,10 +174,24 @@ fn real_surreal() -> Option<PathBuf> {
     found
 }
 
+/// Catches `SIGINT` and `SIGHUP` in this process, which `exec` turns back into their default
+/// actions in every child. A test run as a shell's background job, say, inherits them
+/// ignored, and `restore-test` would rightly leave them so.
+fn catch_stop_signals() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let _ = signal(SignalKind::interrupt()).unwrap();
+    let _ = signal(SignalKind::hangup()).unwrap();
+}
+
 /// One test, one case at a time: a script being written while another thread forks can't be
 /// run ("text file busy").
 #[test]
 fn a_stopped_or_killed_restore_test_leaves_no_server_behind() {
+    catch_stop_signals();
     let real = real_surreal();
     let phases: &[Phase] = if real.is_some() {
         &[Phase::Starting, Phase::Importing]
@@ -206,16 +233,34 @@ fn a_stopped_or_killed_restore_test_leaves_no_server_behind() {
         }
     }
 
-    // As under `nohup`: an ignored signal stays ignored, where Linux can tell.
-    if cfg!(target_os = "linux") {
-        let dir = tempfile::tempdir().unwrap();
-        let mut run = start(dir.path(), Phase::Starting, None, Some("HUP"));
-        kill_process(Pid::from_child(&run.musterd), Signal::HUP).unwrap();
-        thread::sleep(Duration::from_millis(500));
-        assert!(run.musterd.try_wait().unwrap().is_none(), "SIGHUP ended it");
-        assert!(test_kill_process(run.processes[0]).is_ok());
-        let (_, stderr) = stop(&mut run, Signal::TERM);
-        assert!(stderr.contains("stopped by SIGTERM"), "{stderr}");
-        assert!(ends(run.processes[0]));
+    // As under `nohup`: an ignored signal stays ignored. A closed terminal signals the whole
+    // process group, and SurrealDB handles `SIGHUP` and `SIGINT` even when it was started
+    // ignoring them, so the server must not be in that group.
+    for &phase in phases {
+        for (signal, name) in [(Signal::HUP, "HUP"), (Signal::INT, "INT")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut run = start(dir.path(), phase, real.as_deref(), Some(name));
+            kill_process_group(Pid::from_child(&run.musterd), signal).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            assert!(
+                run.musterd.try_wait().unwrap().is_none(),
+                "{phase:?}: SIG{name} ended it"
+            );
+            assert!(
+                runs(run.processes[0]),
+                "{phase:?}: SIG{name} ended the server"
+            );
+            let (_, stderr) = stop(&mut run, Signal::TERM);
+            assert!(stderr.contains("stopped by SIGTERM"), "{stderr}");
+            assert!(ends(run.processes[0]));
+        }
     }
+
+    // `SIGTERM` stops it even when inherited as ignored: the backup job stops it with that.
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = start(dir.path(), Phase::Starting, None, Some("TERM"));
+    let (code, stderr) = stop(&mut run, Signal::TERM);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("stopped by SIGTERM"), "{stderr}");
+    assert!(ends(run.processes[0]));
 }

@@ -315,6 +315,9 @@ impl ThrowawayServer {
                 .env("SURREAL_PASS", &root.0)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                // Out of the terminal's process group: SurrealDB stops on SIGHUP and SIGINT
+                // even when it was started ignoring them, as under `nohup`.
+                .process_group(0)
                 .spawn()
                 .map_err(|source| SurrealCliError::Run {
                     binary: binary.to_owned(),
