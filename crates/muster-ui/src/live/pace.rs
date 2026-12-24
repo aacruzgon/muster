@@ -25,9 +25,9 @@ pub(crate) const ACK_WAIT: Duration = Duration::from_secs(2);
 /// parses them.
 const OVERTAKE: Duration = Duration::from_millis(100);
 
-/// The longest the view goes without a frame while an input waits, whatever the pane has
-/// said since: a terminal whose replies keep arriving and keep naming another cell than
-/// the newest question (a row below it, on a narrow pane) holds frames back no longer.
+/// The longest the view goes without a frame, whatever the pane has said since: a terminal
+/// whose replies keep arriving and keep naming another cell than the newest question (a row
+/// below it, on a narrow pane) holds frames back no longer.
 const MOST_SILENCE: Duration = Duration::from_secs(6);
 
 /// The most frames that wait for the pane to parse them, however many inputs come: a pane
@@ -225,7 +225,7 @@ impl Pace {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ACK_WAIT, CELLS, Cell, MOST_SILENCE, MOST_UNPARSED, Pace};
+    use super::{ACK_WAIT, CELLS, Cell, MOST_UNPARSED, Pace};
 
     const fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
@@ -335,6 +335,8 @@ mod tests {
             queue.push_back(costs);
             most = most.max(queue.iter().filter(|(_, cost)| !cost.is_zero()).count());
         }
+        // The run's last stretch counts too: a pane that stopped getting frames.
+        longest = longest.max((t + ms(60_000)).duration_since(last));
         (frames, most, longest)
     }
 
@@ -463,14 +465,17 @@ mod tests {
     }
 
     /// A terminal that names the cell below the one it was asked about keeps a narrow pane
-    /// from a frame for no more than [`MOST_SILENCE`]: late replies, each naming a cell that a
+    /// from a frame for no more than six seconds, whatever [`MOST_SILENCE`] is: late replies, each naming a cell that a
     /// later question left the cursor at, kept restarting the wait for the pane's word.
     #[test]
     fn a_terminal_naming_the_row_below_doesnt_hold_frames_back_for_long() {
         for size in [(12, 24), (4, 24), (200, 50)] {
             for each in [ms(5), ms(300), ms(1000)] {
                 let (_, _, longest) = minute_on(each, 0, size, |(row, col)| (row + 1, col));
-                assert!(longest <= MOST_SILENCE, "{size:?}, {each:?}: {longest:?}");
+                assert!(
+                    longest <= Duration::from_secs(6),
+                    "{size:?}, {each:?}: {longest:?}"
+                );
             }
         }
     }
