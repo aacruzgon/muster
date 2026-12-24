@@ -1543,6 +1543,60 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
     assert_eq!(Some(cursor), newest.next());
 }
 
+/// A batch goes out when its window ends, not at the next poll (#304): a notice the poll
+/// wrote is pushed a window later, not up to a second.
+#[tokio::test]
+async fn a_batch_is_pushed_when_its_window_ends_not_at_the_next_poll() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = rex_logging_pushes(&fx, "nobody");
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.push_to_rex("mac:w1").await;
+    fx.start();
+    // The first poll is at the start; the note is read at the second, a second later.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.note("mac:orch", &task).await;
+    while fx.inbox("mac:w1").await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let told = std::time::Instant::now();
+    while pushes_in(&log).is_empty() {
+        assert!(told.elapsed() < Duration::from_secs(3), "no push");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Its window is 200 ms; the next poll is a second after the one that read it.
+    assert!(
+        told.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        told.elapsed()
+    );
+}
+
+/// The loop sleeps for what is left of the batch's window, no more and not nothing: a wait of
+/// zero while the window is open would wake it again at once, and spin.
+#[test]
+fn the_loop_sleeps_for_what_is_left_of_the_batchs_window() {
+    let window = SignedDuration::from_millis(200);
+    let opened = t0();
+    let mut batch = muster_core::PushBatch::new(window);
+    assert_eq!(super::window_wait(&batch, opened), Duration::ZERO);
+    batch.add(agent("mac:w1"), (), opened);
+    assert_eq!(
+        super::window_wait(&batch, opened),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        super::window_wait(&batch, opened + SignedDuration::from_millis(50)),
+        Duration::from_millis(150)
+    );
+    assert_eq!(super::window_wait(&batch, opened + window), Duration::ZERO);
+    assert_eq!(
+        super::window_wait(&batch, opened + SignedDuration::from_secs(3)),
+        Duration::ZERO
+    );
+}
+
 /// Each push in a `rex` log written as `"$2\n$3\n==\n"`: its recipient and the first word
 /// of each of its lines, `[muster #N]`.
 fn pushes_in(log: &Path) -> Vec<(String, Vec<String>)> {
@@ -4227,6 +4281,49 @@ async fn the_weight_of_an_event_counts_its_maps_lists_and_short_strings() {
     event.after = Some(serde_json::json!({ "files": names }));
     let edit = super::weight(&event);
     assert!((64_000..66_000).contains(&edit), "{edit}");
+}
+
+/// Each term of the estimate is pinned to the byte, against what glibc takes (measured with a
+/// counting allocator on `serde_json` 1's maps, read from text in key order): the event's four
+/// short names, a key's own allocation, a map's node, and a map of more than 11 fields, which
+/// has more than one leaf and an internal node, as a run's events have.
+#[tokio::test]
+async fn the_weight_of_an_event_counts_its_names_keys_and_large_maps_to_the_byte() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.note("mac:orch", &task).await;
+    let mut event = fx.mem.events(&task).await.unwrap().pop().unwrap();
+    event.before = None;
+    event.after = None;
+    // Itself and its four short names, 32 bytes each.
+    let bare = size_of::<HistoryEntry>() + 4 * 32;
+    assert_eq!(super::weight(&event), bare);
+    // A map of `len` fields of numbers, read from text, its keys of 5 bytes.
+    let map = |len: usize| {
+        let fields: Vec<String> = (0..len).map(|n| format!("\"k{n:04}\":1")).collect();
+        serde_json::from_str::<serde_json::Value>(&format!("{{{}}}", fields.join(","))).unwrap()
+    };
+    // (fields, what the map takes with its keys): a leaf of 640 bytes, an internal node of 736
+    // and a key of 32; the leaves of an inserted map hold 6 fields each but the last.
+    let maps = [
+        (1, 640 + 32),
+        (11, 640 + 11 * 32),
+        (12, 2 * 640 + 736 + 12 * 32),
+        (20, 3 * 640 + 736 + 20 * 32),
+        (100, 14 * 640 + 3 * 736 + 100 * 32),
+        (200, 28 * 640 + 5 * 736 + 200 * 32),
+    ];
+    for (len, bytes) in maps {
+        event.after = Some(map(len));
+        assert_eq!(super::weight(&event), bare + bytes, "{len} fields");
+    }
+    // Both sides of an event, and a map inside a map and a list.
+    event.before = Some(map(20));
+    event.after = Some(serde_json::json!({ "run": [map(12)] }));
+    // The outer map: a leaf and the key "run"; the list of one: 48 bytes.
+    let nested = 640 + 32 + 48 + 2 * 640 + 736 + 12 * 32;
+    let before = 3 * 640 + 736 + 20 * 32;
+    assert_eq!(super::weight(&event), bare + before + nested);
 }
 
 /// Through a backlog of several pages of the feed, what was read ahead of each history serves
