@@ -179,10 +179,10 @@ pub enum Command {
         arg.help("Refused because the file names the projects")
     })))]
     Import(ImportArgs),
-    /// Export the whole database as JSONL. Per-project export (--project) isn't built yet.
+    /// Export the whole database as JSONL, or with --project one project, to import elsewhere.
     // Wait until clap has copied the global flag onto this subcommand.
     #[command(defer(|cmd| cmd.mut_arg("project", |arg| {
-        arg.help("Refused until per-project export is built")
+        arg.help("Write only this project. The repo mapping and MUSTER_PROJECT never narrow an export")
     })))]
     Export,
     /// Server reachability and versions.
@@ -1219,13 +1219,13 @@ mod tests {
     }
 
     #[test]
-    fn export_help_explains_why_project_is_refused() {
+    fn export_help_says_that_only_the_flag_narrows_it() {
         let help = Cli::try_parse_from(["muster", "export", "--help"]).unwrap_err();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
         let text = help.to_string();
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            words.contains("--project <PROJECT> Refused until per-project export is built"),
+            words.contains("--project <PROJECT> Write only this project."),
             "{text}"
         );
     }
