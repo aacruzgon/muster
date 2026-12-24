@@ -25,7 +25,8 @@ enum ImportFailure {
     Uncertain { why: String, check: String },
     #[error(
         "the import committed: the server answered with success, but this command couldn't \
-         use the answer ({why}). Don't send the file again"
+         use the answer ({why}). Don't send the file again. Any links it skipped aren't \
+         listed here"
     )]
     Committed { why: String },
     // Speaks for this command alone: an earlier one may have imported the file.
@@ -485,6 +486,16 @@ mod tests {
             assert_eq!(run.stdout, "");
             let detail = run.problem().detail().to_owned();
             assert!(detail.contains(says), "{versions:?}: {detail}");
+            if says == "the import committed" {
+                // The cause, and what the lost report would have listed.
+                let cause = match code {
+                    ExitCode::Internal => "isn't what the operation returns",
+                    _ if versions == Some(("999", cli)) => "speaks API version 999",
+                    _ => "999.0.0",
+                };
+                assert!(detail.contains(cause), "{versions:?}: {detail}");
+                assert!(detail.contains("links it skipped"), "{detail}");
+            }
         }
     }
 
