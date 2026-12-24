@@ -22,6 +22,9 @@ usage:
       child was still stopped, and still MUSTER, once the first copies were taken.
       `race-trusting` is the control: its caller writes the token into the first socket
       it gets, without the peer check, so the attacker should get it every time.
+  python3 -I token_socket.py stall MUSTER TOKEN ARG...                      (Linux only)
+      One child held as `race` holds it, and never let go: prints `pid=<child>` and waits,
+      for the test to kill this process and see that the child goes with it.
 
   `claim --token-socket 3`, the token on its way out (TOKEN is the one the test's server
   answers the claim with; OUT is where the child's standard output is written):
@@ -88,6 +91,9 @@ def peer(sock):
 libc = ctypes.CDLL(None, use_errno=True)
 SYS_PIDFD_GETFD = 438
 PTRACE_TRACEME, PTRACE_DETACH = 0, 17
+PR_SET_PDEATHSIG = 1
+# The pids `spawn_held` has started, for `kill_held`.
+HELD = []
 # A held child's exit code where it may not be traced: this plus ptrace's errno.
 NOT_TRACED = 100
 
@@ -114,10 +120,18 @@ def spawn_held(file, argv, dups):
     A SIGSTOP sent after a plain spawn races the child to the end of that window, and on
     a machine starved of CPU nearly always loses. A traced process stops by itself at its
     exec, so the child asks to be traced, and is let go of with the SIGSTOP to take next:
-    from then on nothing traces it, and only a SIGCONT starts it."""
+    from then on nothing traces it, and only a SIGCONT starts it.
+
+    Nothing else would start or end it if this process died first, so the child asks the
+    kernel to kill it then (`PR_SET_PDEATHSIG`, which its exec keeps). That is for the end
+    of the thread that forked it, so only the main thread may call this."""
+    parent = os.getpid()
     pid = os.fork()
     if pid == 0:
         try:
+            # Asked too late if the parent is already gone: then end here.
+            if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
+                os._exit(NOT_TRACED)
             for fd, number in dups:
                 os.dup2(fd, number)
             if ptrace(PTRACE_TRACEME, 0, 0) != 0:
@@ -125,6 +139,7 @@ def spawn_held(file, argv, dups):
             os.execvpe(file, argv, os.environ)
         finally:
             os._exit(NOT_TRACED)
+    HELD.append(pid)
     for sig in (signal.SIGTRAP, signal.SIGSTOP):
         _, status = os.waitpid(pid, os.WUNTRACED)
         if not os.WIFSTOPPED(status):
@@ -136,6 +151,21 @@ def spawn_held(file, argv, dups):
             os.waitpid(pid, 0)
             raise NotHeld(status)
     return pid
+
+
+def kill_held(signum, _frame):
+    """On SIGTERM or SIGINT: kills every child of `spawn_held`'s that hasn't ended, then
+    takes the signal's own course. A SIGKILL can't be caught: for that one there is the
+    child's `PR_SET_PDEATHSIG`."""
+    for pid in HELD:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue  # Already waited for.
+        if not done or os.WIFSTOPPED(status):
+            os.kill(pid, signal.SIGKILL)
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
 
 
 def is_held(pid, program):
@@ -291,6 +321,12 @@ def call(muster, token, args, hold=False):
     _, status = os.waitpid(pid, 0)
     counts["exit"] = os.waitstatus_to_exitcode(status)
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
+
+
+def stall(muster, args):
+    pid, _caller, _ = spawn(muster, args, held=True)
+    print(f"pid={pid}", flush=True)
+    time.sleep(WAIT)
 
 
 def getfd(pidfd, n):
@@ -665,6 +701,8 @@ def race_claim(muster, token, trials, args, plain):
     print(" ".join(f"{k}={v}" for k, v in counts.items()))
 
 
+for sig in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, kill_held)
 mode = sys.argv[1]
 if mode == "probe":
     probe()
@@ -672,6 +710,8 @@ if mode == "probe":
 muster, token = sys.argv[2], sys.argv[3].encode()
 if mode in ("call", "hold"):
     call(muster, token, sys.argv[4:], mode == "hold")
+elif mode == "stall":
+    stall(muster, sys.argv[4:])
 elif mode in ("race", "race-trusting"):
     race(muster, token, int(sys.argv[4]), sys.argv[5:], mode == "race-trusting")
 elif mode in ("claim", "claim-drop"):

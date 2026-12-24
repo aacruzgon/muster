@@ -570,6 +570,80 @@ fn the_same_attacker_gets_the_token_from_a_caller_that_doesnt_check_its_peer() {
     assert_eq!(c["stolen_from_forged"], trials, "{out}\nstderr: {stderr}");
 }
 
+/// The state `/proc/<pid>/stat` gives (`T`: stopped by a signal; `Z`: ended, not yet
+/// waited for), `None` if there is no such process.
+#[cfg(target_os = "linux")]
+fn state_of(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// Sends the signal `name` to `pid`, through the shell's `kill`.
+#[cfg(target_os = "linux")]
+fn send_signal(name: &str, pid: u32) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"kill -s "$0" "$1""#, name, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -s {name} {pid}: {status}");
+}
+
+/// A socket caller killed while it holds a child leaves no stopped `muster` behind,
+/// whichever signal ends it: on SIGTERM and SIGINT the script kills the child, and the
+/// kernel does when the script goes (`PR_SET_PDEATHSIG`), which is all SIGKILL leaves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_caller_leaves_no_muster_stopped() {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = python() else { return };
+    if !may_copy_a_childs_descriptors(python) {
+        return;
+    }
+    let m = Muster::configured();
+    let script = script();
+    for (name, number) in [("KILL", 9), ("TERM", 15), ("INT", 2)] {
+        let mut caller = m
+            .command_of(
+                python,
+                &[
+                    "-I",
+                    &script,
+                    "stall",
+                    env!("CARGO_BIN_EXE_muster"),
+                    TOKEN,
+                    "renew",
+                    "uwb-1",
+                ],
+                &[("PATH", "/usr/bin:/bin")],
+            )
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid: u32 = BufReader::new(caller.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|l| l.strip_prefix("pid=").map(|p| p.parse().unwrap()))
+            .expect("the caller held no child");
+        assert_eq!(state_of(pid), Some('T'), "SIG{name}: the child isn't held");
+        send_signal(name, caller.id());
+        assert_eq!(caller.wait().unwrap().signal(), Some(number), "SIG{name}");
+
+        let start = Instant::now();
+        while !matches!(state_of(pid), None | Some('Z' | 'X')) {
+            if start.elapsed() > Duration::from_secs(10) {
+                let state = state_of(pid);
+                send_signal("KILL", pid);
+                panic!("SIG{name}: the held muster ({pid}) is still there, in state {state:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// What the test's server answers a claim with: `uwb-1` claimed, with [`TOKEN`].
 fn claim_answer() -> String {
     serde_json::json!({
