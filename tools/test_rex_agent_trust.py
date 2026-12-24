@@ -1692,6 +1692,60 @@ class CodexWatcherRestartTest(DeliverBase):
         self.ra.snapshot("t12")
         self.assertEqual((self.started, self.recorded(d)), (["t12"], 900000))
 
+    def test_a_turn_started_while_the_backlog_is_reported_keeps_the_worker_working(self):
+        d = self.running("t16", state="working")
+        turns, states = [self.turn("u2", "two"), self.turn("u1", "one")], []
+        real = self.ra.codex_turn_muster
+
+        def muster(*args):  # a `send` lands while the first missed turn is reported
+            if not states:
+                turns.insert(0, self.turn("u3"))
+            states.append(self.ra.load_status(d)["state"])
+            return real(*args)
+
+        with mock.patch.object(self.ra, "codex_turn_muster", muster):
+            self.watch_codex("t16", turns=turns)
+        self.assertEqual(states, ["working", "working"])
+
+    def test_the_late_start_of_a_turn_the_catch_up_reported_leaves_the_worker_done(self):
+        d = self.running("t17", state="working")
+        states = []
+        self.watch_codex("t17", turns=[self.turn("u1", "one")], events=[
+            {"method": "turn/started", "params": {"threadId": "th-1", "turn": self.turn("u1")}},
+            lambda: states.append(self.ra.load_status(d)["state"])])
+        self.assertEqual(states, ["done"])
+
+    def test_a_late_active_status_of_a_reported_turn_leaves_the_worker_done(self):
+        d = self.running("t18", state="working")
+        states = []
+        look = lambda: states.append(self.ra.load_status(d)["state"])
+        status = lambda kind: {"method": "thread/status/changed",
+                               "params": {"threadId": "th-1", "status": {"type": kind}}}
+        self.watch_codex("t18", turns=[self.turn("u1", "one")], events=[
+            status("active"),
+            {"method": "turn/started", "params": {"threadId": "th-1", "turn": self.turn("u1")}},
+            status("idle"), look,
+            # An approval answered: "active" still ends "blocked".
+            lambda: self.ra.set_status(d, "blocked") and None, status("active"), look])
+        self.assertEqual(states, ["done", "working"])
+
+    def test_a_turn_reported_late_does_not_show_the_worker_done_while_the_next_runs(self):
+        d = self.running("t19", state="working")
+        turns, states = [self.turn("u1")], []
+        real = self.ra.codex_turn_muster
+
+        def muster(*args):
+            states.append(self.ra.load_status(d)["state"])
+            return real(*args)
+
+        def ended():  # u1 ended, and a message started u2, before its event was read
+            turns[:] = [self.turn("u2"), self.turn("u1", "one")]
+            return {"method": "turn/completed", "params": {"threadId": "th-1", "turn": turns[1]}}
+
+        with mock.patch.object(self.ra, "codex_turn_muster", muster):
+            self.watch_codex("t19", turns=turns, events=[ended])
+        self.assertEqual(states, ["working"])
+
     # ---- `status` and `wait` in a sandbox
 
     def sandboxed(self, name, **meta):

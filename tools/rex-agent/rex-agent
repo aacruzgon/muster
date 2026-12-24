@@ -6536,14 +6536,23 @@ def cmd_codex_watch(a):
                                        % ", ".join(flags))
                             push_to_orchestrator(d, meta, "[rex-agent] codex worker %s is blocked "
                                                  "(%s): answer in its pane." % (a.name, ", ".join(flags)))
-                    elif s.get("type") == "active" and load_status(d).get("state") != "working":
+                    elif s.get("type") == "active" and \
+                            load_status(d).get("state") not in ("working", "done"):
+                        # Not from "done": a turn/started follows a new turn's, and one read
+                        # after the catch-up reported its turn would leave the worker working.
                         set_status(d, "working")
                 elif method == "turn/started":
+                    if (p.get("turn") or {}).get("id") in (state.get("reported") or []):
+                        continue  # it ended before the catch-up, which has reported it
                     set_status(d, "working")
                     codex_turn_started(d, a.name, meta, thread)
                 elif method == "turn/completed":
                     check_recorded()
-                    finish_codex_turn(d, meta, state, cx_file, p.get("turn") or {})
+                    turn = p.get("turn") or {}
+                    # Read late (after a long report), a message may have started the next turn.
+                    last = latest_codex_turn(c, thread)
+                    finish_codex_turn(d, meta, state, cx_file, turn, newest=not (
+                        last.get("status") == "inProgress" and last.get("id") != turn.get("id")))
         except WatchOver as e:
             log("%s; stopping" % e)
             return
@@ -6676,6 +6685,12 @@ CODEX_REPORTED_KEPT = 50  # ids of reported turns kept in codex.json, so none is
 CODEX_CATCH_UP_SPARE = 4  # turns that may start between the catch-up's two list calls
 
 
+def latest_codex_turn(c, thread):
+    """The thread's latest turn, its items left out, or {} when it has none."""
+    return (c.result("thread/turns/list", {"threadId": thread, "limit": 1,
+                                           "itemsView": "notLoaded"}).get("data") or [{}])[0]
+
+
 def codex_catch_up(c, d, meta, state, cx_file):
     """Report the turns that ended while no watcher followed the thread (before this one
     subscribed, or while it was disconnected), oldest first: a DONE before the turn a `tell`
@@ -6703,8 +6718,9 @@ def codex_catch_up(c, d, meta, state, cx_file):
         limit = ids.index(missed[-1].get("id")) + 1 + CODEX_CATCH_UP_SPARE
         full = {t.get("id"): t for t in listed(limit, "full")}
         for t in reversed(missed):
-            finish_codex_turn(d, meta, state, cx_file, full.get(t.get("id")) or t,
-                              newest=t.get("id") == ids[0])
+            # Asked again: a message sent while the older ones were reported started a turn.
+            newest = t.get("id") == ids[0] == latest_codex_turn(c, state["thread"]).get("id")
+            finish_codex_turn(d, meta, state, cx_file, full.get(t.get("id")) or t, newest=newest)
     if recent and recent[0].get("status") == "inProgress" and load_status(d).get("state") == "done":
         set_status(d, "working")  # its turn/started came before this watcher subscribed
 
