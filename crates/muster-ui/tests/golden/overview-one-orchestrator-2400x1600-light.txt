@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
-  ◆ 1 need you    8 working   ready 9   claimed 8   blocked 1 (1 on you)   deferred 0   closed today 1   health ok    1st responder mac:orchestrator · 1m
+  ◆ 1 needs you    8 working   ready 9   claimed 8   blocked 1 (1 on you)   deferred 0   closed today 1   health ok    1st responder mac:orchestrator · 1m
 
  NEEDS YOU 1 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
- ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:orchestrator · claude · active 1m ago  │ now    ◆ 1 need you
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:orchestrator · claude · active 1m ago  │ now    ◆ 1 needs you
  │ ◆ BLOCKED ON YOU  ops-15               30m │ │                                                                │          answer, or they wait
  │ Which on-call rota do disk alerts page?    │ │ ▌ ◑ build-box:ops-alerts                                8m     │ projections not available yet · ready queue run-out
  │                                            │ │ ▌   ops-21  Disk alerts to the pager                           │
@@ -49,7 +49,7 @@
                                                 │  ready queue 9 · idle workers 2                                │ ✓ stale claims        ok
                                                 │  ○ app-60  ready work 0                                    p2  │ ✓ hourly export       newest export 22 min old
                                                 │  ○ app-61  ready work 1                                    p2  │ ✓ restore test        restore test passed at 17:20
-                                                │  ○ app-62  ready work 2                                    p2  │ ✓ P7 copy             last verified copy 15.6 h old
+                                                │  ○ app-62  ready work 2                                    p2  │ ✓ external copy       last verified copy 15.6 h old
                                                 │  ○ app-63  ready work 3                                    p2  │ ✓ drill               decrypt drill passed 3 d ago
                                                 │  ○ ops-60  ready work 0                                    p2  │ ✓ disk free           ok
                                                 │  ○ ops-61  ready work 1                                    p2  │ ✓ lingering           ok

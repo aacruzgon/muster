@@ -3,7 +3,7 @@
 
  DOCTOR CHECKS 30 · gray = ok · ▲ warn · ✕ fail ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   ✓ reachable             ✓ clock skew            ✓ database              ✓ schema                ✓ schema definitions    ✓ stale claims          ✓ hourly export
-  ✓ restore test          ✓ P7 copy               ✓ drill                 ✓ disk free             ✓ lingering             ✓ clock feed            ▲ tailscale keys
+  ✓ restore test          ✓ external copy         ✓ drill                 ✓ disk free             ✓ lingering             ✓ clock feed            ▲ tailscale keys
   ✓ conflict rate         ✓ secret scan           ✓ read latency          ✓ read latency p99      ✓ write latency         ✓ write latency p99     ✓ notifier lag
   ✓ notifier lag p99      ✓ notifier cursor       ✓ unread inboxes        ✓ reaper                ✓ store deadline        ✓ memory                ✓ restarts
   ✓ push failures         ✓ health watch
@@ -37,7 +37,7 @@
  last export                                             in progress 7   ready 5   on you 2                      pushes       not available yet · older server
                22m · warn 2 h, fail 6 h                  per hour not available yet · claims and closes need     conflicts    6 since start  ✓ 0.4% of writes over the
  restore test  ✓ restore test passed at 17:20                     /v1/events by time                                                           last hour
- P7 copy       ✓ last verified copy 15.6 h old                                                                   deadline     –  ✓ 0 in the last hour
+ external copy ✓ last verified copy 15.6 h old                                                                   deadline     –  ✓ 0 in the last hour
  decrypt drill ✓ decrypt drill passed 3 d ago
 
 

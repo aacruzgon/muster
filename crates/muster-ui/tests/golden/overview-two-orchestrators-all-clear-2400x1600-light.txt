@@ -50,7 +50,7 @@
       2 ready                                   │  ○ uwb-60  ready work 0                                    p2  │ ✓ stale claims        ok
  web  1/5 closed                                │  ○ uwb-61  ready work 1                                    p2  │ ✓ hourly export       newest export 22 min old
       2 claimed · 1 ready · 1 waiting           │                                                                │ ✓ restore test        restore test passed at 17:20
- ■ closed  ■ claimed  ■ ready  ■ waiting        │ CHECKS · CONT. 30 of 30 ok ──────────────────────────────────  │ ✓ P7 copy             last verified copy 15.6 h old
+ ■ closed  ■ claimed  ■ ready  ■ waiting        │ CHECKS · CONT. 30 of 30 ok ──────────────────────────────────  │ ✓ external copy       last verified copy 15.6 h old
  ■ on you                                       │ ✓ clock feed          ok                                       │ ✓ drill               decrypt drill passed 3 d ago
                                                 │ ✓ tailscale keys      node keys expire 2027-04-04 (117 d)      │ ✓ disk free           ok
                                                 │ +16 more → 5 Health                                            │ ✓ lingering           ok

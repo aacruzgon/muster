@@ -490,6 +490,10 @@ fn the_p7_copy_warns_after_26_hours_and_the_drill_fails_after_8_days() {
 fn only_a_pass_counts_for_the_drill_and_a_missing_section_is_not_ok() {
     let [copied, drilled] = p7("{}");
     assert_eq!(copied.level, CheckLevel::Warn);
+    assert_eq!(
+        copied.detail,
+        "the receipt records no verified external copy"
+    );
     assert_eq!(drilled.level, CheckLevel::Fail);
     assert_eq!(drilled.detail, "no decrypt drill has passed");
 
@@ -524,6 +528,13 @@ fn a_receipt_that_cant_be_read_is_reported_by_both_checks() {
     assert_eq!(copied.level, CheckLevel::Warn);
     assert_eq!(drilled.level, CheckLevel::Fail);
     for result in [copied, drilled] {
+        assert!(
+            result
+                .detail
+                .starts_with("can't read the external copy receipt "),
+            "{}",
+            result.detail
+        );
         assert!(
             result.detail.contains("/state/p7-receipt.json"),
             "{}",
@@ -560,6 +571,13 @@ async fn p7_expectation_only_changes_the_checks_when_the_receipt_is_missing() {
         assert_eq!(result.check, name);
         assert_eq!(result.level, CheckLevel::Fail);
         assert!(result.detail.contains(path.to_str().unwrap()));
+        assert!(
+            result
+                .detail
+                .starts_with("an external copy receipt is expected on this host, "),
+            "{}",
+            result.detail
+        );
     }
 
     std::fs::create_dir_all(&state).unwrap();
