@@ -34,7 +34,8 @@ races = { max-threads = 4 }
 
 # The first override that sets a value wins, so the special cases come first.
 
-# Against the clock: five assert a time under a second. The two `show` tests read 20 MB answers
+# Against the clock: some assert a time under a second (the notifier's catch-up test does too, but
+# takes 17 s or more, too long to hold slots back for). The two `show` tests read 20 MB answers
 # with the CLI's own 5-second deadline, and the search index's kills its child after up to 0.6 s,
 # 24 times, and wants 25 rounds of its work done by then: one `show` test and that one failed on a
 # starved machine (2026-12-24). At the start, before the long tests, since waiting for free slots
@@ -46,6 +47,7 @@ filter = '''
   | test(=live::term::tests::a_view_held_up_loses_input_rather_than_the_q_behind_it)
   | test(=push::tests::recipients_sharing_a_slack_name_send_in_parallel)
   | test(=push::tests::rex_agents_standard_error_holds_no_push_up)
+  | test(=client::tests::a_busy_write_is_the_callers_to_repeat_not_retried_here)
   | test(=commands::show::tests::show_of_multibyte_notes_and_events_stays_under_the_cap_on_one_answer)
   | test(=commands::show::tests::show_reads_every_page_of_the_notes_and_events)
   | test(=tests::a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead)
@@ -65,9 +67,19 @@ filter = '''
 '''
 priority = 90
 
-# Races against a real server.
+# Races against a real server: every test that counts its racers' GaveUps, and the other tests of
+# the same binaries. In claim.rs only three do.
 [[profile.default.overrides]]
-filter = 'package(muster-store) & binary(/^(concurrency|racing_links|procedure_races)$/)'
+filter = '''
+  package(muster-store) & (
+    binary(/^(concurrency|racing_links|procedure_races)$/)
+    | (binary(=claim) & (
+      test(=a_takeover_racing_another_and_the_holders_repeat_leaves_one_holder)
+      | test(=a_release_racing_a_takeover_answers_as_one_order)
+      | test(=two_claims_of_the_next_ready_task_over_three_take_one_each)
+    ))
+  )
+'''
 priority = 50
 threads-required = 2
 test-group = "races"
