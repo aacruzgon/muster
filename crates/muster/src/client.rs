@@ -15,9 +15,10 @@
 //!   socket the user may not open, connect timeout) the CLI gives up at 3 s (requirement
 //!   N7). Import adds 70 s to the attempt and overall deadline. The 3 s bound only
 //!   resolving and connecting: an attempt that connects within them has until the 5 s
-//!   deadline for its answer. A write carries one idempotency key, made when the write starts and sent again with every retry,
-//!   so a request the server did see is never applied twice. An answer from the server,
-//!   a problem included, ends the loop: `musterd` retries its own conflicts.
+//!   deadline for its answer. A write carries one idempotency key, made when the write
+//!   starts and sent again with every retry, so a request the server did see is never
+//!   applied twice. An answer from the server, a problem included, ends the loop:
+//!   `musterd` retries its own conflicts.
 //! - **A busy read is sent again.** `musterd` answers busy (exit 5) to a task list or
 //!   history that waited too long for a turn, so a `GET` answered busy is sent again, up to
 //!   twice, a second apart, each time as a request of its own with its own deadline. One
