@@ -8,6 +8,8 @@
 //! `muster schema` prints and against its file in `tests/golden/`. The rig's clock is stopped,
 //! so the instants in them are the same on every run.
 
+use core::fmt::Write as _;
+
 use serde_json::{Value, json};
 
 use super::golden;
@@ -1364,6 +1366,7 @@ fn a_pass_that_ends_the_run_closes_the_task_and_exits_0() {
         ran.stderr.contains("passed the run's step on uwb-1"),
         "{ran:?}"
     );
+    assert!(!ran.stderr.contains("couldn't release"), "{ran:?}");
     let t = task(&r, "uwb-1");
     assert_eq!(
         (&t["status"], &t["report"]),
@@ -1476,4 +1479,77 @@ fn a_refused_pass_leaves_its_evidence_in_the_note() {
     let note = detail["notes"][0]["body"].as_str().unwrap();
     assert!(note.contains("pr=17\nbranch=fix\n"), "{note}");
     assert!(note.ends_with("Built it.\n"), "{note}");
+}
+
+/// A procedure whose `work` step needs no evidence, so only the round stops its pass.
+const FREE: &str = "name = \"free\"\n[[step]]\nname = \"w\"\nkind = \"work\"\nnext = \"c\"\n\
+    [[step]]\nname = \"c\"\nkind = \"check\"\nby = \"anyone\"\non_fail = \"w\"\n";
+
+/// The orchestrator's `muster`, from inside the command.
+const ORCH: &str = r#"env -u MUSTER_TASK -u MUSTER_TOKEN "$MUSTER" --agent orch"#;
+
+#[test]
+fn a_run_at_the_same_step_in_another_round_is_left_with_the_report() {
+    for (follows, moves, round) in [
+        // Started while the command ran.
+        (false, vec!["procedure start uwb-1 free"], 1),
+        // Another run, at the same step, version and round.
+        (
+            true,
+            vec![
+                "procedure detach uwb-1 --reason x",
+                "procedure start uwb-1 free",
+            ],
+            1,
+        ),
+        // A new round of the step.
+        (true, vec!["step retry uwb-1 w"], 2),
+    ] {
+        let Some(r) = defined() else { return };
+        define(&r, "uwb", FREE);
+        let mut create = vec!["--project", "uwb", "create", "t"];
+        if follows {
+            create.extend(["--procedure", "free"]);
+        }
+        r.json(&create);
+        let moved = moves.iter().fold(String::new(), |mut all, m| {
+            let _ = write!(all, "{ORCH} {m} >/dev/null && ");
+            all
+        });
+        let script = format!(
+            r#"{moved}printf 'pr=17\n' > "$MUSTER_EVIDENCE"; echo 'Built it.' > "$MUSTER_REPORT""#
+        );
+        let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
+        assert_eq!(ran.code, 0, "{moves:?}: {ran:?}");
+        let detail = r.json(&["show", "uwb-1", "--notes"]);
+        let (t, note) = (&detail["task"], &detail["notes"][0]);
+        assert_eq!(t["status"], json!("open"), "{moves:?}: {t}");
+        assert_eq!(
+            (&t["procedure"]["step"], &t["procedure"]["round"]),
+            (&json!("w"), &json!(round)),
+            "{moves:?}: {t}"
+        );
+        assert_eq!(note["kind"], json!("report"), "{moves:?}: {note}");
+        assert!(
+            note["body"]
+                .as_str()
+                .unwrap()
+                .ends_with("Evidence:\npr=17\n\nBuilt it.\n"),
+            "{moves:?}: {note}"
+        );
+    }
+}
+
+#[test]
+fn a_moved_run_whose_release_fails_keeps_the_report() {
+    let Some(r) = defined() else { return };
+    define(&r, "uwb", FREE);
+    r.json(&["--project", "uwb", "create", "t", "--procedure", "free"]);
+    let busy = Busy::before(r.server(), "/uwb-1/release", usize::MAX);
+    r.point_at(&busy.url, MACHINE_TOKEN);
+    let script =
+        format!(r#"{ORCH} step retry uwb-1 w >/dev/null && echo 'Built it.' > "$MUSTER_REPORT""#);
+    let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert_eq!(kept_report(&ran).as_deref(), Some("Built it.\n"), "{ran:?}");
 }

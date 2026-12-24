@@ -309,8 +309,15 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
         .command
         .first()
         .map_or_else(Default::default, |p| p.to_string_lossy().into_owned());
-    // A signal that came while the claim was made: the command isn't there to get it, so it
-    // is for this process, which gives the claim back and goes.
+    // The round the run is in, before the command can move it: a run that moves while the
+    // command runs is not passed on (`run_instead`).
+    let at_start = if args.close_on_success {
+        round_at_start(&ctx, &claimed)
+    } else {
+        Ok(None)
+    };
+    // A signal that came while the claim was made or the run was read: the command isn't there
+    // to get it, so it is for this process, which gives the claim back and goes.
     if let Some(signal) = interrupted(&inbox) {
         let note =
             format!("muster run was interrupted by signal {signal} before `{program}` started");
@@ -320,22 +327,16 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
             signal: Some(signal),
         });
     }
-    // The round the run is in, before the command can move it: a run that moves while the
-    // command runs is not passed on (`run_instead`).
-    let at_start = if args.close_on_success {
-        match round_at_start(&ctx, &claimed) {
-            Ok(round) => round,
-            Err(e) => {
-                let note = format!(
-                    "muster run couldn't read the task's run before starting `{program}`: {}",
-                    e.problem().detail()
-                );
-                give_back(&ctx, &handover, &claimed, note);
-                return Err(e);
-            }
+    let at_start = match at_start {
+        Ok(round) => round,
+        Err(e) => {
+            let note = format!(
+                "muster run couldn't read the task's run before starting `{program}`: {}",
+                e.problem().detail()
+            );
+            give_back(&ctx, &handover, &claimed, note);
+            return Err(e);
         }
-    } else {
-        None
     };
     let mut child = match start(&ctx, &args.command, &claimed, &run_id, &report) {
         Ok(child) => child,
@@ -499,8 +500,14 @@ fn run_instead(
     };
     let leave = |report: &mut ReportDir, why: String| {
         say(format_args!("{why}"));
+        // The evidence the command wrote, as far as it reads, goes in the note with the report.
+        let given = read_evidence(&report.evidence()).unwrap_or_default();
         let release = Record::Release {
-            note: Some(format!("{}; {why}\n\n{text}", ended.describe(program))),
+            note: Some(format!(
+                "{}; {why}\n\n{}{text}",
+                ended.describe(program),
+                evidence_lines(&given)
+            )),
             kind: NoteKind::Report,
         };
         match release.write(ctx, handover, claimed) {
@@ -576,16 +583,23 @@ fn run_instead(
 /// The note a release leaves when a pass couldn't be made: why, the evidence it was given,
 /// then the report, which would otherwise be lost.
 fn refused_note(why: &RunError, evidence: &[EvidenceArg], report: &str) -> String {
-    let mut note = format!("muster run didn't pass the run's step: {why}\n\n");
+    format!(
+        "muster run didn't pass the run's step: {why}\n\n{}{report}",
+        evidence_lines(evidence)
+    )
+}
+
+/// `Evidence:`, a `KEY=VALUE` line for each field, and a blank line; nothing for none.
+fn evidence_lines(evidence: &[EvidenceArg]) -> String {
+    let mut lines = String::new();
     if !evidence.is_empty() {
-        note.push_str("Evidence:\n");
+        lines.push_str("Evidence:\n");
         for given in evidence {
-            let _ = writeln!(note, "{}={}", given.key, given.value);
+            let _ = writeln!(lines, "{}={}", given.key, given.value);
         }
-        note.push('\n');
+        lines.push('\n');
     }
-    note.push_str(report);
-    note
+    lines
 }
 
 /// The round the task's run is in now, if the run is live, and whether its step is a `work`
