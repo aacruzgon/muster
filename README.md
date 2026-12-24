@@ -50,7 +50,7 @@ Muster is open source under the [Apache License 2.0](LICENSE). You may use, chan
 **`musterd` also contains SurrealDB code, which isn't open source yet.** The server is built with SurrealDB's crates and runs beside a SurrealDB server, both under [SurrealDB's own licence](https://github.com/surrealdb/surrealdb/blob/v4.0.1/LICENSE) (Business Source License 1.1). Muster's licence doesn't change those terms:
 
 - **You may run Muster**, commercially too.
-- **You may not offer SurrealDB to others as a database service**, meaning one that lets people outside your organisation create, manage or control its schemas or tables. Before you host Muster for customers, read SurrealDB's licence, and ask SurrealDB if you're unsure.
+- **You may not offer SurrealDB to others as a database service**, meaning one that lets anyone other than your own employees, or contractors working for you, create, manage or control its schemas or tables. Before you host Muster for customers, read SurrealDB's licence, and ask SurrealDB if you're unsure.
 - **If you give someone a built `musterd`**, include SurrealDB's licence with it.
 - SurrealDB 4.0.1 becomes Apache-2.0 on 2030-11-03 at the latest.
 
