@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import io
 import json
 import os
 from pathlib import Path
@@ -688,6 +689,36 @@ def spawn_path(executable: str) -> str:
 
 
 class SignalHandlingTests(unittest.TestCase):
+    def test_stop_signals_after_the_first_are_ignored(self) -> None:
+        """A second one, of the same kind or another, mustn't interrupt writing the manifest."""
+        with installed_stop_signals():
+            with self.assertRaises(mb.Terminated):
+                os.kill(os.getpid(), signal.SIGTERM)
+            for signum in mb.STOP_SIGNALS:
+                os.kill(os.getpid(), signum)
+                self.assertEqual(signal.getsignal(signum), signal.SIG_IGN, signum.name)
+
+    def test_sigterm_is_taken_over_even_when_inherited_as_ignored(self) -> None:
+        with stop_signals_at_default():
+            for signum in mb.STOP_SIGNALS:
+                signal.signal(signum, signal.SIG_IGN)
+            mb._install_signal_handlers()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            with self.assertRaises(mb.Terminated):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    def test_a_stopped_run_exits_1_though_its_terminal_is_gone(self) -> None:
+        class GoneTerminal(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError(5, "Input/output error")
+
+        stopped = mb.Terminated(signal.SIGHUP)
+        with stop_signals_at_default(), mock.patch.object(mb, "load_config"), mock.patch.object(
+            mb, "run_backup", side_effect=stopped
+        ), contextlib.redirect_stderr(GoneTerminal()):
+            self.assertEqual(mb.main([]), mb.EXIT_FAILED)
+
     def test_a_signal_at_any_instruction_of_the_deferral_is_raised_not_lost(self) -> None:
         """Sends SIGTERM before each bytecode instruction of an empty deferral in turn."""
 
