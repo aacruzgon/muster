@@ -70,6 +70,18 @@ class PoolExhaustionTest(Base):
         self.assertEqual([o["name"] for o in self.state()["agy/default#claude+gpt"]["notify"]],
                          ["first", "second"])
 
+    def test_a_pool_with_an_old_and_a_new_entry_keeps_the_waiters_of_both(self):
+        base = {"provider": "agy", "account": "default", "scope": CLAUDE_GPT, "since": self.now,
+                "exhausted_until": self.now + 60}
+        os.makedirs(os.path.dirname(self.ra.QUOTA_STATE), exist_ok=True)
+        self.ra.write_json(self.ra.QUOTA_STATE, {
+            "agy/default": dict(base, notify=[{"name": "old"}, {"name": "both"}]),
+            "agy/default#claude+gpt": dict(base, notify=[{"name": "new"}, {"name": "both"}])})
+        self.mark(CLAUDE_GPT, orchestrator={"name": "latest"})
+        self.assertEqual(list(self.state()), ["agy/default#claude+gpt"])
+        self.assertEqual([o["name"] for o in self.state()["agy/default#claude+gpt"]["notify"]],
+                         ["new", "both", "old", "latest"])
+
     def test_quota_says_which_pool_is_exhausted_and_not_the_account(self):
         self.mark(CLAUDE_GPT)
         rec = self.ra.quota_for(self.acct, now=self.now)

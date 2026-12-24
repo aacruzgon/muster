@@ -8177,8 +8177,13 @@ def mark_exhausted(provider, label, reason, reset_at=None, worker=None, orchestr
         legacy = st.get(acct_key(provider, label)) or {}
         if not scope or legacy.get("scope") != scope:
             legacy = {}  # not an older rex-agent's entry for this pool
-        old = st.get(quota_key(provider, label, scope)) or legacy
-        notify = list(old.get("notify") or [])
+        # Both may exist (an older rex-agent's, and a newer one's written since): all who wait.
+        notify = []
+        for old in (st.get(quota_key(provider, label, scope)) or {}, legacy):
+            for x in old.get("notify") or []:
+                if not any(y.get("name") == x.get("name") and y.get("host") == x.get("host")
+                           for y in notify):
+                    notify.append(x)
         if orchestrator and orchestrator.get("name"):
             o = _orch_entry(orchestrator)
             if not any(x.get("name") == o.get("name") and x.get("host") == o.get("host") for x in notify):
