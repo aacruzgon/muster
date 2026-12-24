@@ -368,7 +368,7 @@ impl Client {
             body: None,
             key: None,
         };
-        let response = self.retrying_with(|limits| self.open(&request, limits))?;
+        let response = self.retrying_with(&mut false, |limits| self.open(&request, limits))?;
         let (status, versions, zstd) = head(&response);
         check_versions(&versions).map_err(ClientError::from)?;
         let body = response.into_body();
@@ -448,7 +448,7 @@ impl Client {
             body: None,
             key: None,
         };
-        let reply = self.exchange(&request)?;
+        let reply = self.exchange(&request, &mut false)?;
         if !(200..300).contains(&reply.status) {
             return error_reply(&reply);
         }
@@ -499,16 +499,28 @@ impl Client {
 
     /// One Muster JSONL file, with one key across retries. The server gets 60 s for
     /// the transaction alone, in addition to receiving and decoding the file.
-    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ClientError> {
+    ///
+    /// # Errors
+    /// Any [`ClientError`], with whether an attempt of this call may have been sent and got
+    /// no answer: the import may have committed then, whatever the error says now.
+    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ImportFailed> {
+        let key = new_key().map_err(|e| ImportFailed {
+            error: ClientError::Key(e),
+            cut_off: false,
+        })?;
         let request = Prepared {
             method: Method::Post,
             uri: format!("{}/v1/import?from=muster", self.origin()),
             content_type: "application/x-ndjson",
             accept: "application/json",
             body: Some(body),
-            key: Some(new_key().map_err(ClientError::Key)?),
+            key: Some(key),
         };
-        interpret(&self.waiting(IMPORT_WAIT).exchange(&request)?)
+        let mut cut_off = false;
+        self.waiting(IMPORT_WAIT)
+            .exchange(&request, &mut cut_off)
+            .and_then(|reply| interpret(&reply))
+            .map_err(|error| ImportFailed { error, cut_off })
     }
 
     fn send<T: DeserializeOwned>(
@@ -536,7 +548,7 @@ impl Client {
             _ => 0,
         };
         loop {
-            match interpret(&self.exchange(&request)?) {
+            match interpret(&self.exchange(&request, &mut false)?) {
                 Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
                     retries -= 1;
                     std::thread::sleep(self.policy.busy_pause);
@@ -558,8 +570,8 @@ impl Client {
     /// Sends `request`, its body compressed if it is over [`COMPRESS_OVER`] and carries no
     /// claim token, and returns the answer decompressed. A server that answers 415 gets the
     /// request once more as it is, under the same key, and this client compresses no later
-    /// body.
-    fn exchange(&self, request: &Prepared) -> Result<Reply, ClientError> {
+    /// body. `cut_off` is set as [`Self::retrying_with`] says.
+    fn exchange(&self, request: &Prepared, cut_off: &mut bool) -> Result<Reply, ClientError> {
         if !self.send_plain.load(Ordering::Relaxed)
             && let Some(body) = request
                 .body
@@ -572,13 +584,13 @@ impl Client {
             // Compressing in memory doesn't fail, and the body can go as it is if it did.
             && let Ok(compressed) = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)
         {
-            let reply = self.retrying(request, Some(&compressed))?;
+            let reply = self.retrying(request, Some(&compressed), cut_off)?;
             if reply.status != http::StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16() {
                 return reply.decompressed();
             }
             self.send_plain.store(true, Ordering::Relaxed);
         }
-        self.retrying(request, None)?.decompressed()
+        self.retrying(request, None, cut_off)?.decompressed()
     }
 
     /// Sends `request` until the server answers, or time runs out: the policy's
@@ -593,13 +605,17 @@ impl Client {
         &self,
         request: &Prepared,
         compressed: Option<&[u8]>,
+        cut_off: &mut bool,
     ) -> Result<Reply, ClientError> {
-        self.retrying_with(|limits| self.attempt(request, compressed, limits))
+        self.retrying_with(cut_off, |limits| self.attempt(request, compressed, limits))
     }
 
-    /// [`Self::retrying`] with any `attempt`, given the [`Limits`] of each.
+    /// [`Self::retrying`] with any `attempt`, given the [`Limits`] of each. `cut_off` is set
+    /// once an attempt has failed in a way that doesn't rule out that the request was sent
+    /// ([`never_sent`]), so the server may have applied it; it is never cleared.
     fn retrying_with<R>(
         &self,
+        cut_off: &mut bool,
         mut attempt: impl FnMut(Limits) -> Result<R, ureq::Error>,
     ) -> Result<R, ClientError> {
         let start = Instant::now();
@@ -616,6 +632,7 @@ impl Client {
             // Resolving and connecting end before the whole attempt does, so a timeout
             // of the whole comes after a connection, however little time it was given.
             reached |= !never_reached(&failure);
+            *cut_off |= !never_sent(&failure);
             let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= limit {
@@ -981,19 +998,28 @@ const fn is_transport(e: &ureq::Error) -> bool {
 /// the name doesn't resolve, or the connection wasn't made in time. A server that took
 /// the connection and said nothing, or closed it, was reached.
 fn never_reached(failure: &ureq::Error) -> bool {
+    never_sent(failure)
+        || matches!(failure, ureq::Error::Io(io) if matches!(
+            io.kind(),
+            ErrorKind::NotConnected
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::AddrNotAvailable
+        ))
+}
+
+/// Whether `failure` can only have come before a connection, so that nothing was sent.
+/// Narrower than [`never_reached`]: an operating system can report an unreachable host or
+/// network on a connection that already carried the request.
+fn never_sent(failure: &ureq::Error) -> bool {
     match failure {
         ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed
         | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
         ureq::Error::Io(io) => matches!(
             io.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::NotFound
-                | ErrorKind::NotConnected
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NetworkDown
-                | ErrorKind::AddrNotAvailable
+            ErrorKind::ConnectionRefused | ErrorKind::NotFound
         ),
         _ => false,
     }
@@ -1126,6 +1152,15 @@ fn check_versions(v: &Versions) -> Result<(), VersionError> {
         });
     }
     Ok(())
+}
+
+/// Why an import failed, and whether an earlier attempt of the same call may have applied it.
+#[derive(Debug)]
+pub(crate) struct ImportFailed {
+    pub(crate) error: ClientError,
+    /// An attempt may have been sent and got no answer (a stop cut it off, or the
+    /// deadline passed), so it may have committed, however the call ended.
+    pub(crate) cut_off: bool,
 }
 
 /// Why a request failed.
@@ -1857,6 +1892,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_import_says_whether_an_earlier_attempt_was_cut_off() {
+        let body = include_bytes!("../../../tests/golden/export.jsonl");
+        let server = TestServer::start(vec![answered_busy()]);
+        let failed = client(&server).import(body.to_vec()).unwrap_err();
+        assert_eq!(failed.error.exit_code(), ExitCode::Busy);
+        assert!(!failed.cut_off);
+
+        let server = TestServer::start(vec![Act::Hang, answered_busy()]);
+        let failed = client(&server).import(body.to_vec()).unwrap_err();
+        assert_eq!(failed.error.exit_code(), ExitCode::Busy);
+        assert!(failed.cut_off);
+        assert_eq!(server.seen().len(), 2);
+    }
+
+    #[test]
     fn only_a_body_over_1_kib_is_sent_compressed() {
         let server = TestServer::start(vec![ok("{}"), ok("{}")]);
         let c = client(&server);
@@ -2456,6 +2506,35 @@ mod tests {
         assert!(!never_reached(&ureq::Error::Io(
             ErrorKind::UnexpectedEof.into()
         )));
+    }
+
+    #[test]
+    fn only_an_attempt_that_may_have_been_sent_counts_as_cut_off() {
+        for (kind, sent) in [
+            (ErrorKind::ConnectionRefused, false),
+            (ErrorKind::NotFound, false),
+            (ErrorKind::ConnectionReset, true),
+            // Each of these can also come on a connection that is already open.
+            (ErrorKind::NotConnected, true),
+            (ErrorKind::HostUnreachable, true),
+            (ErrorKind::NetworkUnreachable, true),
+            (ErrorKind::NetworkDown, true),
+            (ErrorKind::AddrNotAvailable, true),
+        ] {
+            let server = TestServer::start(vec![]);
+            let mut attempts = 0;
+            let mut cut_off = false;
+            client(&server)
+                .retrying_with(&mut cut_off, |_| {
+                    attempts += 1;
+                    match attempts {
+                        1 => Err(ureq::Error::Io(kind.into())),
+                        _ => Ok(()),
+                    }
+                })
+                .unwrap();
+            assert_eq!(cut_off, sent, "{kind:?}");
+        }
     }
 
     /// A listener on exactly `addr`: another test's, had it been given that port.
