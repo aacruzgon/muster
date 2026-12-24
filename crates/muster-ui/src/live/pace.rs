@@ -72,6 +72,9 @@ pub(crate) struct Pace {
     area: Option<(u16, u16, u16)>,
     /// How many replies in a row named a cell that couldn't have been asked about.
     unnamed: usize,
+    /// A reply has named a cell that was asked about: the terminal does name them, and a
+    /// reply that doesn't is a key's (a held Shift+F3), never an answer.
+    names: bool,
 }
 
 impl Pace {
@@ -123,12 +126,14 @@ impl Pace {
         let at = match self.unparsed.iter().position(|sent| sent.cell == cell) {
             Some(at) => {
                 self.unnamed = 0;
+                self.names = true;
                 at
             }
             // A reply to a question long answered, or sent again, names a cell that was
             // asked about: it says nothing. One that couldn't have been is a terminal's
-            // habit when it does it every time, and then it answers in turn.
-            None if self.foreign(cell) && !self.unparsed.is_empty() => {
+            // habit when it does it every time and has never got one right, and then it
+            // answers in turn.
+            None if !self.names && self.foreign(cell) && !self.unparsed.is_empty() => {
                 self.unnamed += 1;
                 if self.unnamed < NOT_NAMED {
                     return;
@@ -378,6 +383,70 @@ mod tests {
         assert_eq!(pace.behind(), 2);
         pace.parsed((1, 6), t);
         assert_eq!(pace.behind(), 1);
+    }
+
+    /// `cells` as the pane's replies, at `t`.
+    fn reply(pace: &mut Pace, cells: &[Cell], t: Instant) {
+        for cell in cells {
+            pace.parsed(*cell, t);
+        }
+    }
+
+    /// What counts as a terminal's habit, and what doesn't: on a pane of 200 by 50 the cells
+    /// are in row 2, columns 1 to 32.
+    #[test]
+    fn only_replies_that_no_question_could_have_left_are_a_terminals_habit() {
+        let t = Instant::now();
+        let behind = |sent: usize, replies: &[Cell]| {
+            let mut pace = Pace::default();
+            for _ in 0..sent {
+                send(&mut pace, t);
+            }
+            reply(&mut pace, replies, t);
+            pace.behind()
+        };
+        // Four in a row, off the row, past the last column or past the last row.
+        for off in [(1, 5), (3, 5), (2, 33), (50, 200)] {
+            assert_eq!(behind(6, &[off; 4]), 2, "{off:?}");
+            assert_eq!(behind(6, &[off; 3]), 6, "{off:?}");
+        }
+        // Cells that were asked about, late or twice over, say nothing, in any number.
+        assert_eq!(behind(6, &[(2, 32); 12]), 6);
+        // Nothing outstanding: nothing to answer, and no panic.
+        assert_eq!(behind(0, &[(1, 1); 9]), 0);
+        // A match in between starts the count again, and ends the habit for good: a pane
+        // that names its cells never has its strays taken for answers.
+        let mut pace = Pace::default();
+        let cells: Vec<Cell> = (0..8).map(|_| send(&mut pace, t)).collect();
+        reply(&mut pace, &[(1, 2); 3], t);
+        pace.parsed(cells[0], t);
+        assert_eq!(pace.behind(), 7);
+        reply(&mut pace, &[(1, 2); 3], t);
+        assert_eq!(pace.behind(), 7, "three and three are not four in a row");
+        reply(&mut pace, &[(1, 2); 20], t);
+        assert_eq!(
+            pace.behind(),
+            7,
+            "a pane that names its cells has none taken"
+        );
+    }
+
+    /// A held Shift+F3 reads as replies naming cells in the first row: on a slow pane that
+    /// names its cells they must not release frames.
+    #[test]
+    fn a_held_shift_f3_doesnt_let_a_slow_pane_fall_behind() {
+        let t = Instant::now();
+        let mut pace = Pace::default();
+        let first = send(&mut pace, t);
+        pace.parsed(first, t + ms(10));
+        for _ in 0..3 {
+            send(&mut pace, t + ms(20));
+        }
+        assert_eq!(pace.behind(), 3);
+        for n in 0..200 {
+            pace.parsed((1, 2), t + ms(30 + n));
+        }
+        assert_eq!(pace.behind(), 3);
     }
 
     /// The wait to ask again is [`ACK_WAIT`] at most, however often it has been asked.

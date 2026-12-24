@@ -1,5 +1,5 @@
-//! Counts in words that agree in number: `1 task`, `2 tasks`. Every count the screens write
-//! takes its noun from here, so none says `1 tasks` (GitHub #859).
+//! Counts in words that agree in number: `1 task`, `2 tasks`. Counts that can be one
+//! take their noun from here, so none says `1 tasks` (GitHub #859).
 
 /// `noun` as `n` of it are said: `one` for 1, `many` for any other number, 0 included.
 #[must_use]
@@ -24,7 +24,7 @@ pub fn counted_as(n: usize, one: &str, many: &str) -> String {
 #[must_use]
 pub fn counted_rounded(n: f64, one: &str, many: &str) -> String {
     let word = if (0.5..1.5).contains(&n) { one } else { many };
-    format!("{n:.0} {word}")
+    format!("{:.0} {word}", n.round())
 }
 
 #[cfg(test)]
@@ -43,6 +43,7 @@ mod tests {
         assert_eq!(noun(2, "event", "events"), "events");
         assert_eq!(counted_rounded(1.0, "notice", "notices"), "1 notice");
         assert_eq!(counted_rounded(1.4, "notice", "notices"), "1 notice");
+        assert_eq!(counted_rounded(0.5, "notice", "notices"), "1 notice");
         assert_eq!(counted_rounded(0.4, "notice", "notices"), "0 notices");
         assert_eq!(counted_rounded(214.0, "notice", "notices"), "214 notices");
     }

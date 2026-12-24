@@ -636,17 +636,7 @@ impl View {
                 self.note = None;
                 dirty = true;
             }
-            if let Some(why) = self.reads.failure() {
-                self.note = Some((
-                    format!("read positions not kept: {why}"),
-                    Instant::now() + NOTE_FOR,
-                ));
-                dirty = true;
-            }
-            if let Some(note) = self.reads.style_failure() {
-                self.note = Some((note, Instant::now() + NOTE_FOR));
-                dirty = true;
-            }
+            dirty |= self.say_what_was_not_kept();
             if self.follow.polls() && self.follow.asked.elapsed() >= BACKGROUND_POLL {
                 self.ask_background()?;
             }
@@ -960,6 +950,24 @@ impl View {
         self.theme = Theme::new(mode).styled(self.theme.style());
         self.redraw_all("theme");
         Step::Redraw
+    }
+
+    /// Notes what the savers couldn't keep, if they have said so since: the read positions,
+    /// or the style that is still the one in use (a later `c` has made an earlier one's
+    /// failure moot). Returns whether it did.
+    fn say_what_was_not_kept(&mut self) -> bool {
+        let note = if let Some(why) = self.reads.failure() {
+            format!("read positions not kept: {why}")
+        } else if let Some((style, note)) = self.reads.style_failure() {
+            if style != self.theme.style() {
+                return false;
+            }
+            note
+        } else {
+            return false;
+        };
+        self.note = Some((note, Instant::now() + NOTE_FOR));
+        true
     }
 
     /// Switches the task view's style and keeps it in `ui.toml`, which the disk takes its
@@ -1622,31 +1630,48 @@ impl View {
 
 /// The read positions, where they are kept, and whether keeping them has failed; and the
 /// style `c` chose, which is kept the same way.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Kept {
     reads: Reads,
     path: Option<PathBuf>,
     /// Writes them, once one has moved.
-    saver: Option<Saver<(Reads, Timestamp)>>,
+    saver: Option<Saver<(Reads, Timestamp), String>>,
     /// Writes the style, once `c` has chosen one.
-    style: Option<Saver<(PathBuf, Style)>>,
+    style: Option<Saver<(PathBuf, Style), (Style, String)>>,
+    /// How it writes the style: a test holds it.
+    write_style: fn(&Path, Style) -> Result<(), String>,
     /// A failure is said once, not each time.
     failed: bool,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self {
+            reads: Reads::default(),
+            path: None,
+            saver: None,
+            style: None,
+            write_style: |path, style| {
+                crate::config::save_style(path, style).map_err(|e| e.to_string())
+            },
+            failed: false,
+        }
+    }
 }
 
 /// A thread that writes what it is asked to keep. A write ends with a flush of the disk,
 /// which a busy one takes its time over, so the loop doesn't wait for it.
 #[derive(Debug)]
-struct Saver<T> {
+struct Saver<T, E> {
     ask: mpsc::Sender<T>,
-    failures: Receiver<String>,
+    failures: Receiver<E>,
     thread: thread::JoinHandle<()>,
 }
 
-impl<T: Send + 'static> Saver<T> {
+impl<T: Send + 'static, E: Send + 'static> Saver<T, E> {
     /// Starts the thread, which has `save` keep what it is asked to; `save` says why it
     /// couldn't.
-    fn start(mut save: impl FnMut(T) -> Result<(), String> + Send + 'static) -> Self {
+    fn start(mut save: impl FnMut(T) -> Result<(), E> + Send + 'static) -> Self {
         let (ask, asked) = mpsc::channel::<T>();
         let (tx, failures) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -1677,13 +1702,10 @@ impl<T: Send + 'static> Saver<T> {
 impl Kept {
     /// The positions kept at `path`, if it names a file.
     fn open(path: Option<PathBuf>) -> Self {
-        Self {
-            reads: path.as_deref().map(Reads::load).unwrap_or_default(),
-            path,
-            saver: None,
-            style: None,
-            failed: false,
-        }
+        let mut kept = Self::default();
+        kept.reads = path.as_deref().map(Reads::load).unwrap_or_default();
+        kept.path = path;
+        kept
     }
 
     /// Reads `agent` up to `at` and, when that moved it, has the positions kept as of
@@ -1709,10 +1731,11 @@ impl Kept {
 
     /// Has `style` kept in the file at `path`.
     fn keep_style(&mut self, path: &Path, style: Style) {
+        let write = self.write_style;
         let saver = self.style.get_or_insert_with(|| {
-            Saver::start(|(path, style): (PathBuf, Style)| {
-                crate::config::save_style(&path, style)
-                    .map_err(|e| format!("colour: {} (not kept: {e})", style.name()))
+            Saver::start(move |(path, style): (PathBuf, Style)| {
+                write(&path, style)
+                    .map_err(|e| (style, format!("colour: {} (not kept: {e})", style.name())))
             })
         });
         let _ = saver.ask.send((path.to_owned(), style));
@@ -1724,8 +1747,8 @@ impl Kept {
         (!std::mem::replace(&mut self.failed, true)).then_some(why)
     }
 
-    /// The note for a style that couldn't be kept.
-    fn style_failure(&mut self) -> Option<String> {
+    /// The style that couldn't be kept, and the note for it.
+    fn style_failure(&mut self) -> Option<(Style, String)> {
         self.style.as_ref()?.failures.try_recv().ok()
     }
 
@@ -1748,10 +1771,13 @@ impl Drop for Kept {
 
 /// What a test sets to hold up the saving of the read positions: the file it names must
 /// exist before they are written, which lets a test end the view while one is in the
-/// making. Nothing sets it otherwise.
+/// making. Nothing sets it otherwise, and a release build doesn't look.
+#[cfg(debug_assertions)]
 const HOLD_SAVES_ENV: &str = "MUSTER_UI_HOLD_SAVES_UNTIL";
 
-/// Waits for the file [`HOLD_SAVES_ENV`] names, if it names one, for up to 20 s.
+/// Waits for the file [`HOLD_SAVES_ENV`] names, if it names one, for up to 20 s. Only a
+/// build with debug assertions, which is what the tests run, looks.
+#[cfg(debug_assertions)]
 fn held_for_a_test() {
     let Some(until) = std::env::var_os(HOLD_SAVES_ENV).map(PathBuf::from) else {
         return;
@@ -1761,6 +1787,10 @@ fn held_for_a_test() {
         thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// A release build doesn't look.
+#[cfg(not(debug_assertions))]
+const fn held_for_a_test() {}
 
 /// The note that `ui.toml` couldn't give the style, and until when it shows.
 fn warning_note(warning: &str) -> (String, Instant) {
@@ -2042,7 +2072,7 @@ fn reads(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -3646,33 +3676,38 @@ mod tests {
         ));
     }
 
-    /// `c` doesn't wait for the disk: the style is kept on a thread of its own, and a
-    /// style that couldn't be kept is said when that is known. A `ui.toml` that is a pipe
-    /// holds the write until something opens the other end.
+    /// While set, [`held_write`] holds the write of the style.
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A write of the style that waits while [`HELD`], for 20 s at most.
+    fn held_write(path: &Path, style: Style) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs(20);
+        while HELD.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        crate::config::save_style(path, style).map_err(|e| e.to_string())
+    }
+
+    /// `c` doesn't wait for the disk: the style is kept on a thread of its own, however long
+    /// the write takes.
     #[test]
     fn c_does_not_wait_for_ui_toml_to_be_written() {
+        use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("ui.toml");
-        let made = std::process::Command::new("mkfifo").arg(&path).status();
-        assert!(made.expect("mkfifo runs").success());
         let mut view = still(Some(path.clone()), None);
+        view.reads.write_style = held_write;
         view.opened = Some(("mus-88".parse().expect("an id"), 0));
-        let release = {
-            let path = path.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(3));
-                // Opening the pipe for writing lets the write go on, with nothing to read.
-                drop(std::fs::OpenOptions::new().write(true).open(path));
-            })
-        };
+        HELD.store(true, Ordering::SeqCst);
         let at = Instant::now();
         assert_eq!(view.key('c'), Step::Redraw);
-        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        let took = at.elapsed();
+        HELD.store(false, Ordering::SeqCst);
+        assert!(took < Duration::from_secs(5), "{took:?}");
         assert_eq!(
             view.note.as_ref().map(|n| n.0.as_str()),
             Some("colour: quiet")
         );
-        release.join().expect("released");
         view.reads.finish();
         assert_eq!(
             crate::config::style(&path).expect("kept"),
@@ -3680,25 +3715,61 @@ mod tests {
         );
     }
 
-    /// A style that can't be kept is said by the loop when it comes to know.
-    #[test]
-    fn a_style_that_cant_be_kept_is_said_when_it_is_known() {
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        // A file where the directory should be.
-        std::fs::write(dir.path().join("config"), "").expect("written");
-        let mut view = still(Some(dir.path().join("config").join("ui.toml")), None);
-        view.opened = Some(("mus-88".parse().expect("an id"), 0));
-        assert_eq!(view.key('c'), Step::Redraw);
-        let until = Instant::now() + Duration::from_secs(20);
-        let said = loop {
-            if let Some(note) = view.reads.style_failure() {
-                break note;
-            }
-            assert!(Instant::now() < until, "never said");
+    /// The writes `refuses_quiet` has seen.
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A write that fails for the quiet style only.
+    fn refuses_quiet(_: &Path, style: Style) -> Result<(), String> {
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if style == Style::Quiet {
+            Err("not today".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Waits until `WRITES` has reached `n`.
+    fn writes_reach(n: usize) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while WRITES.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(Instant::now() < end, "never written");
             thread::sleep(Duration::from_millis(5));
-        };
-        assert!(said.starts_with("colour: quiet (not kept: "), "{said}");
-        // And one that has nowhere to go, at once.
+        }
+    }
+
+    /// A style that can't be kept is said by the loop when it comes to know; one that a
+    /// later `c` has replaced, and that was kept, is not.
+    #[test]
+    fn a_style_that_cant_be_kept_is_said_when_it_is_known_and_only_while_it_is_the_style() {
+        use std::sync::atomic::Ordering;
+        let mut view = still(Some(PathBuf::from("ui.toml")), None);
+        view.reads.write_style = refuses_quiet;
+        view.opened = Some(("mus-88".parse().expect("an id"), 0));
+        let before = WRITES.load(Ordering::SeqCst);
+        assert_eq!(view.key('c'), Step::Redraw);
+        let end = Instant::now() + Duration::from_secs(20);
+        while !view.say_what_was_not_kept() {
+            assert!(Instant::now() < end, "never said");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            view.note.as_ref().map(|n| n.0.as_str()),
+            Some("colour: quiet (not kept: not today)")
+        );
+        // Vivid again, which is kept; then quiet, which isn't, and vivid once more: the
+        // second write starts only after the failure of the first was sent, so by the
+        // time the third has started the loop has a failure of a style no longer in use.
+        for n in 2..=4 {
+            assert_eq!(view.key('c'), Step::Redraw);
+            writes_reach(before + n);
+        }
+        assert_eq!(view.theme.style(), Style::Vivid);
+        assert!(!view.say_what_was_not_kept(), "said of a style not in use");
+        assert_eq!(
+            view.note.as_ref().map(|n| n.0.as_str()),
+            Some("colour: vivid")
+        );
+        // And one that has nowhere to go is said at once.
         let mut view = still(None, None);
         view.opened = Some(("mus-88".parse().expect("an id"), 0));
         view.key('c');
