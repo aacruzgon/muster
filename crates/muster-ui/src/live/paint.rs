@@ -90,10 +90,10 @@ impl Painter {
     /// Asks for `jobs`, and for nothing else any more: what was asked for before and isn't
     /// among them is given up, begun or not.
     pub(crate) fn want(&mut self, jobs: Vec<Job>) {
-        let wanted: HashSet<Key> = jobs.iter().map(|j| j.key).collect();
+        let wanted: HashMap<Key, Medium> = jobs.iter().map(|j| (j.key, j.medium)).collect();
         let (kept, gone): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.ready)
             .into_iter()
-            .partition(|(key, _)| wanted.contains(key));
+            .partition(|(key, image)| wanted.get(key) == Some(&image.packed.medium()));
         self.ready = kept;
         self.unused.extend(gone.into_values().map(|i| i.packed));
         let missing: Vec<Job> = jobs
@@ -291,6 +291,8 @@ mod tests {
         let mut painter = Painter::new(files.clone());
         painter.want(vec![job(0, 1, Medium::TempFile)]);
         painter.collect(soon()).expect("made");
+        let first = files.held().remove(0);
+        assert!(first.exists());
         // Made, then given up before it was placed; and one given up in the making.
         painter.want(vec![job(0, 2, Medium::TempFile)]);
         painter.want(vec![job(0, 3, Medium::TempFile)]);
@@ -304,19 +306,33 @@ mod tests {
         painter.want(vec![job(0, 4, Medium::Inline)]);
         painter.collect(soon()).expect("made");
         assert_eq!(files.held(), std::slice::from_ref(&kept));
+        assert!(!first.exists(), "its file is left on the disk");
         files.remove_all();
         assert!(!kept.exists());
     }
 
     #[test]
     fn an_image_made_for_the_medium_before_is_not_placed() {
-        let mut painter = Painter::new(Files::default());
-        painter.want(vec![job(0, 1, Medium::TempFile)]);
-        painter.want(vec![job(0, 1, Medium::Inline)]);
-        painter.collect(soon()).expect("made");
-        let made = painter.take();
-        assert_eq!(made.len(), 1);
-        assert!(matches!(made[0].1.packed, Packed::Inline(_)));
+        // Taken in already when the medium changes, or made and still to be taken in.
+        for taken_in in [true, false] {
+            let files = Files::default();
+            let mut painter = Painter::new(files.clone());
+            painter.want(vec![job(0, 1, Medium::TempFile)]);
+            let end = soon();
+            while files.held().is_empty() {
+                assert!(Instant::now() < end, "never made");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if taken_in {
+                painter.collect(soon()).expect("made");
+            }
+            painter.want(vec![job(0, 1, Medium::Inline)]);
+            painter.collect(soon()).expect("made");
+            let made = painter.take();
+            assert_eq!(made.len(), 1);
+            assert!(matches!(made[0].1.packed, Packed::Inline(_)), "{taken_in}");
+            files.remove_all();
+        }
     }
 
     #[test]

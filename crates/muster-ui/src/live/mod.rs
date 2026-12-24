@@ -16,10 +16,12 @@
 mod cells;
 mod kitty;
 mod out;
+mod pace;
 mod paint;
 mod term;
 
 use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Write as _;
 use std::iter;
@@ -39,6 +41,7 @@ use ratatui_core::layout::Rect;
 
 pub use self::kitty::Medium;
 use self::kitty::{Files, Images, Slot};
+use self::pace::{ACK_WAIT, Cell, Pace};
 use self::paint::{Job, Painter};
 use self::term::{Asked, Input, Pane, PaneSize, Quit};
 use crate::canvas::{Canvas, Frame, List, Pixels, Target};
@@ -112,15 +115,6 @@ const PROBE_WAIT: Duration = Duration::from_millis(500);
 /// How long a new pane may keep the server's default size before it is believed.
 const FIRST_SIZE_WAIT: Duration = Duration::from_secs(1);
 
-/// How long a frame may wait for the pane to parse the one before it.
-const ACK_WAIT: Duration = Duration::from_secs(2);
-
-/// How long a frame that answers an input waits for that: a reply that comes late, or
-/// never, must not hold up a key. Each frame sent ahead of a reply doubles the wait of the
-/// next, up to [`ACK_WAIT`], so a slow pane isn't sent one after another that it hasn't
-/// parsed.
-const OVERTAKE: Duration = Duration::from_millis(100);
-
 /// How long a frame waits for its images, so that they come with its text. Making a whole
 /// screen's takes less unless the disk is busy; then the text is shown first, and each
 /// image once it is made.
@@ -188,6 +182,7 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     });
     let inputs = term::reader(quit.clone());
     let mut signal = None;
+    let mut reads = None;
     let mut result = View::start(source, options, &inputs, files).and_then(|mut view| {
         let result = view.run(&inputs, &quit);
         signal = view.signal;
@@ -202,9 +197,12 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
         // An error or a signal leaves the same way a quit does: our images deleted, then
         // the pane given back. The temporary files go when `view` drops, on a panic too.
         view.close();
+        reads = Some(std::mem::take(&mut view.reads));
         result
     });
     drop(pane);
+    // Waits until the read positions are on the disk, which the pane needn't.
+    drop(reads);
     // A pane given up on is the end that was asked for, not a failure; the signal that
     // asked may have come while the view was still writing.
     if out::stuck() {
@@ -304,6 +302,8 @@ struct View {
     /// Makes the images the frame on screen is still to get.
     painter: Painter,
     pace: Pace,
+    /// Writes to the pane.
+    write: fn(&str) -> std::io::Result<()>,
     /// A note in the key row, and until when it shows.
     note: Option<(String, Instant)>,
     drawn_second: i64,
@@ -313,19 +313,6 @@ struct View {
     redraw: Option<&'static str>,
     /// The last background the pane answered, so the trace notes a change once.
     background: Option<f64>,
-}
-
-/// What the next frame goes by: the one before it, and the input it answers.
-#[derive(Debug, Default)]
-struct Pace {
-    /// When the last frame was sent, until the pane says that it has parsed it.
-    in_flight: Option<Instant>,
-    /// How many frames have been sent ahead of a reply since the last one ([`OVERTAKE`]).
-    overtook: u32,
-    /// When the first input the next frame answers arrived.
-    asked: Option<Instant>,
-    /// How long the pane took to parse the last frame, once it has said so.
-    parsed: Option<Duration>,
 }
 
 /// The Agents tab as the view keeps it.
@@ -416,6 +403,8 @@ impl GraphPane {
 /// One frame's escapes and what the trace says of it.
 struct Composed {
     out: String,
+    /// Where it leaves the cursor, which names it ([`Pace`]).
+    cell: Cell,
     size: PaneSize,
     /// Why it is drawn in full, when it is.
     full: Option<&'static str>,
@@ -551,6 +540,7 @@ impl View {
             images: Images::new(medium, files.clone()),
             painter: Painter::new(files),
             pace: Pace::default(),
+            write: out::write,
             note: options.warning.as_deref().map(warning_note),
             drawn_second: 0,
             signal: None,
@@ -632,14 +622,6 @@ impl View {
                 self.note = None;
                 dirty = true;
             }
-            if self
-                .pace
-                .in_flight
-                .is_some_and(|at| at.elapsed() > ACK_WAIT)
-            {
-                self.pace.in_flight = None;
-                self.pace.overtook = 0;
-            }
             if let Some(why) = self.reads.failure() {
                 self.note = Some((
                     format!("read positions not kept: {why}"),
@@ -650,12 +632,9 @@ impl View {
             if self.follow.polls() && self.follow.asked.elapsed() >= BACKGROUND_POLL {
                 self.ask_background()?;
             }
-            if dirty && self.may_draw() && self.settled() {
-                self.frame()?;
+            dirty = self.send(dirty)?;
+            if !dirty {
                 self.drawn_second = second;
-                dirty = false;
-            } else if self.pace.in_flight.is_none() && self.painter.busy() {
-                self.late_images()?;
             }
         }
         Ok(())
@@ -699,39 +678,57 @@ impl View {
         polled
     }
 
-    /// Whether the next frame may be sent: the pane has parsed the last one, or the next
-    /// answers an input and has waited [`OVERTAKE`]. One that answers none also waits for
-    /// the images still to come to the last, which it might ask for again from the first.
+    /// Sends what may go to the pane now: the next frame when the screen is `dirty`, or the
+    /// images its last one went without; or asks again whether it has parsed them. Returns
+    /// whether the screen still is.
+    fn send(&mut self, dirty: bool) -> anyhow::Result<bool> {
+        if dirty && self.may_draw() && self.settled() {
+            self.frame()?;
+            return Ok(false);
+        }
+        // Not when everything is to be drawn again, which sends them too: after a refusal,
+        // by another medium than these were made for.
+        if self.painter.busy()
+            && self.shown.is_some()
+            && self.pace.left(false, Instant::now()).is_zero()
+        {
+            self.late_images()?;
+        }
+        if self.pace.ask_again_in(Instant::now()) == Some(Duration::ZERO) {
+            let (row, col) = self.pace.cell(self.size.cols, self.size.rows);
+            (self.write)(&format!("\x1b[{row};{col}H\x1b[6n"))?;
+            self.pace.sent_again((row, col), Instant::now());
+        }
+        Ok(dirty)
+    }
+
+    /// Whether the next frame may be sent, by the pane ([`Pace::left`]) and by the images:
+    /// one that answers no input waits for those still to come to the last, which it might
+    /// ask for again from the first, unless everything is to be drawn again anyway.
     fn may_draw(&self) -> bool {
         let answers = self.pace.asked.is_some();
-        let parsed = self
-            .pace
-            .in_flight
-            .is_none_or(|at| answers && at.elapsed() >= self.overtake_after());
         let complete = self
             .painter
             .since()
-            .is_none_or(|since| answers || since.elapsed() >= ACK_WAIT);
-        parsed && complete
-    }
-
-    /// How long an input's frame waits for the reply to the last one.
-    fn overtake_after(&self) -> Duration {
-        OVERTAKE
-            .saturating_mul(1 << self.pace.overtook.min(16))
-            .min(ACK_WAIT)
+            .is_none_or(|since| answers || since.elapsed() >= ACK_WAIT)
+            || self.shown.is_none();
+        complete && self.pace.left(answers, Instant::now()).is_zero()
     }
 
     /// How long the loop may sleep: a tick, or less while a resize settles, images are
-    /// being made or an input's frame is about to go ahead of a late reply.
+    /// being made, or a late reply is about to be asked for again or gone ahead of.
     fn wait(&self) -> Duration {
         let mut wait = self.settling();
         if self.painter.busy() {
             wait = wait.min(IMAGES_TICK);
         }
-        if let (Some(at), Some(_)) = (self.pace.in_flight, self.pace.asked) {
-            let left = self.overtake_after().saturating_sub(at.elapsed());
-            wait = wait.min(left.max(Duration::from_millis(1)));
+        let now = Instant::now();
+        if let Some(again) = self.pace.ask_again_in(now) {
+            wait = wait.min(again.max(Duration::from_millis(1)));
+            if self.pace.asked.is_some() {
+                let left = self.pace.left(true, now);
+                wait = wait.min(left.max(Duration::from_millis(1)));
+            }
         }
         wait
     }
@@ -786,9 +783,8 @@ impl View {
                 self.signal = Some(signal);
                 Step::Quit
             }
-            Input::CursorReport => {
-                self.pace.parsed = self.pace.in_flight.take().map(|at| at.elapsed());
-                self.pace.overtook = 0;
+            Input::CursorReport { row, col } => {
+                self.pace.parsed((row, col), Instant::now());
                 Step::Stay
             }
             Input::Key(k) => self.key(k),
@@ -929,7 +925,7 @@ impl View {
     /// Asks the pane for its background; the answer comes as an input.
     fn ask_background(&mut self) -> anyhow::Result<()> {
         self.follow.asked = Instant::now();
-        out::write(ASK_BACKGROUND)?;
+        (self.write)(ASK_BACKGROUND)?;
         Ok(())
     }
 
@@ -1106,7 +1102,7 @@ impl View {
     fn close(&mut self) {
         let mut out = String::new();
         self.images.clear(&mut out);
-        let _ = out::write(&out);
+        let _ = (self.write)(&out);
     }
 
     /// Acts on a key.
@@ -1272,20 +1268,24 @@ impl View {
     }
 
     /// Draws one frame: the changed cells, then the changed images, in one
-    /// synchronized update, then `CSI 6n` to learn when the pane has parsed it.
+    /// synchronized update, then `CSI 6n` to learn when the pane has parsed it ([`Pace`]).
     fn frame(&mut self) -> anyhow::Result<()> {
         let started = Instant::now();
         let composed = self.compose()?;
         let writing = Instant::now();
-        out::write(&composed.out)?;
+        (self.write)(&composed.out)?;
         self.trace_frame(started, writing, &composed);
-        if self.pace.in_flight.is_some() {
-            self.pace.overtook += 1;
-        }
-        self.pace.in_flight = Some(Instant::now());
+        self.pace.sent(composed.cell, Instant::now());
         self.pace.asked = None;
-        self.pace.parsed = None;
         Ok(())
+    }
+
+    /// Ends a frame's escapes: the cursor left at the cell that names it, the synchronized
+    /// update closed, and where the cursor is asked for. Returns the cell.
+    fn end_frame(&mut self, out: &mut String) -> Cell {
+        let (row, col) = self.pace.cell(self.size.cols, self.size.rows);
+        let _ = write!(out, "\x1b[{row};{col}H\x1b[?2026l\x1b[6n");
+        (row, col)
     }
 
     /// Sends the images made since the last frame, which it was shown without.
@@ -1297,9 +1297,9 @@ impl View {
         if sent == 0 {
             return Ok(());
         }
-        out.push_str("\x1b[?2026l\x1b[6n");
-        out::write(&out)?;
-        self.pace.in_flight = Some(Instant::now());
+        let cell = self.end_frame(&mut out);
+        (self.write)(&out)?;
+        self.pace.sent(cell, Instant::now());
         self.trace(format_args!(
             "{sent} images late  {} bytes  render {:.1} pack {:.1}",
             out.len(),
@@ -1310,9 +1310,10 @@ impl View {
     }
 
     /// The trace's line for a frame: its time to build and write, size, whether it was
-    /// drawn in full and why, the images sent and its bytes; how long each part took, and
-    /// the pane to parse the frame before; and how long after the input it answers it was
-    /// sent, and what of that it waited before it was begun. All in milliseconds.
+    /// drawn in full and why, the images sent and its bytes; how long each part took; how long
+    /// the pane took to parse the frame before, or how many it hasn't said it has; and how
+    /// long after the input it answers it was sent, and what of that it waited before it was
+    /// begun. All in milliseconds.
     fn trace_frame(&mut self, started: Instant, writing: Instant, f: &Composed) {
         if self.trace.is_none() {
             return;
@@ -1325,10 +1326,7 @@ impl View {
                 ms(started.saturating_duration_since(at)),
             )
         });
-        let before = self.pace.parsed.map_or_else(
-            || "the last not known parsed".to_owned(),
-            |took| format!("the last parsed in {:.1}", ms(took)),
-        );
+        let before = self.pace.before();
         let full = f
             .full
             .map_or_else(|| "0 full".to_owned(), |why| format!("1 full ({why})"));
@@ -1481,7 +1479,7 @@ impl View {
             self.images.clear(&mut out);
             0
         };
-        out.push_str("\x1b[?2026l\x1b[6n");
+        let at = self.end_frame(&mut out);
         self.resizing = None;
         let marks = frame.marks.len();
         self.hot = frame.hot;
@@ -1493,6 +1491,7 @@ impl View {
         self.shown = Some(frame.cells);
         Ok(Composed {
             out,
+            cell: at,
             size,
             full,
             sent,
@@ -2198,6 +2197,16 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// What this test's view has written.
+        static WRITTEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
+    /// What this test's view has written since the last call.
+    fn written() -> String {
+        WRITTEN.take()
+    }
+
     /// A view as the loop keeps it, with no pane: for what keys do.
     fn still(config: Option<PathBuf>, warning: Option<&str>) -> View {
         View {
@@ -2240,6 +2249,10 @@ mod tests {
             images: Images::new(Medium::Inline, super::Files::default()),
             painter: super::Painter::new(super::Files::default()),
             pace: super::Pace::default(),
+            write: |text| {
+                WRITTEN.with_borrow_mut(|written| written.push_str(text));
+                Ok(())
+            },
             note: warning.map(warning_note),
             drawn_second: 0,
             signal: None,
@@ -2822,33 +2835,192 @@ mod tests {
         assert!(view.may_draw());
     }
 
-    #[test]
-    fn only_an_inputs_frame_goes_ahead_of_a_reply_and_each_waits_longer() {
-        use std::time::Duration;
-
-        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+    /// The overview on a pane that draws images from files, which `files` holds up.
+    fn drawn(files: &super::Files) -> View {
         let mut view = still(None, None);
-        assert!(view.may_draw());
-        view.pace.in_flight = ago(1900);
-        assert!(!view.may_draw(), "the clock's frame waits for the reply");
-        view.pace.asked = Some(Instant::now());
-        assert!(view.may_draw());
-        view.pace.in_flight = Some(Instant::now());
-        assert!(!view.may_draw(), "a reply gets a moment to come");
-        assert!(view.wait() <= super::OVERTAKE);
-        for (overtook, wait) in [
-            (0, 100),
-            (1, 200),
-            (2, 400),
-            (4, 1600),
-            (5, 2000),
-            (99, 2000),
-        ] {
-            view.pace.overtook = overtook;
-            assert_eq!(view.overtake_after(), Duration::from_millis(wait));
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+            .expect("the fixture");
+        view.graphics = true;
+        view.size = PaneSize {
+            cols: 200,
+            rows: 60,
+            width_px: 2800,
+            height_px: 1680,
+        };
+        view.images = Images::new(Medium::TempFile, files.clone());
+        view.painter = super::Painter::new(files.clone());
+        view
+    }
+
+    /// Waits until every image asked for is made.
+    fn made(view: &mut View) {
+        view.painter
+            .collect(Instant::now() + std::time::Duration::from_secs(20))
+            .expect("made");
+    }
+
+    /// The pane's reply to the last frame in `out`.
+    fn reply(out: &str) -> super::Input {
+        let (before, _) = out.rsplit_once("H\x1b[?2026l\x1b[6n").expect("a frame");
+        let (_, cell) = before.rsplit_once("\x1b[").expect("a cell");
+        let (row, col) = cell.split_once(';').expect("a row and a column");
+        super::Input::CursorReport {
+            row: row.parse().expect("a row"),
+            col: col.parse().expect("a column"),
         }
-        view.input(super::Input::CursorReport).expect("handled");
-        assert_eq!((view.pace.in_flight, view.pace.overtook), (None, 0));
+    }
+
+    /// The images a frame went without follow it once the pane has parsed it, and the
+    /// clock's next frame waits until it has parsed them too.
+    #[test]
+    fn late_images_are_sent_by_themselves_once_the_pane_has_parsed_their_frame() {
+        let files = super::Files::default();
+        let mut view = drawn(&files);
+        view.pace.asked = Some(Instant::now());
+        let disk = files.hold();
+        assert!(!view.send(true).expect("sent"), "drawn");
+        drop(disk);
+        let frame = written();
+        assert_eq!(frame.matches(",t=t;").count(), 0, "none could be made");
+        made(&mut view);
+        assert!(!view.send(false).expect("nothing to send"));
+        assert!(
+            !written().contains("\x1b_G"),
+            "sent before the pane was ready"
+        );
+        view.input(reply(&frame)).expect("handled");
+        assert!(!view.send(false).expect("sent"));
+        let images = written();
+        assert!(images.matches(",t=t;").count() > 5, "{images:?}");
+        assert!(!view.painter.busy(), "all of them");
+        assert_eq!(view.pace.behind(), 1);
+        assert!(view.send(true).expect("not yet"), "the clock's waits");
+        assert!(!written().contains("\x1b[?2026h"));
+        view.input(reply(&images)).expect("handled");
+        assert!(!view.send(true).expect("sent"));
+        assert_ne!(written(), "");
+    }
+
+    /// Late images made as files aren't placed once the pane has refused one: under the ids
+    /// of those sent inline, their own refusals would end the images for good.
+    #[test]
+    fn late_images_of_the_medium_before_are_never_sent() {
+        let files = super::Files::default();
+        let mut view = drawn(&files);
+        view.pace.asked = Some(Instant::now());
+        let disk = files.hold();
+        view.send(true).expect("sent");
+        drop(disk);
+        let frame = written();
+        made(&mut view);
+        view.input(reply(&frame)).expect("handled");
+        let first = super::kitty::FIRST_ID;
+        assert_eq!(view.input(refusal(first)).expect("handled"), Step::Redraw);
+        // A drag has begun, so the frame that draws everything again isn't due yet.
+        view.resizing = Some((Instant::now(), Instant::now()));
+        assert!(view.send(true).expect("nothing to send"), "still to draw");
+        assert_eq!(written(), "");
+        view.resizing = None;
+        assert!(!view.send(true).expect("sent"));
+        made(&mut view);
+        view.input(reply(&written())).expect("handled");
+        view.send(false).expect("sent");
+        assert!(!written().contains(",t=t;"));
+        assert!(view.graphics);
+    }
+
+    /// A key's frame leaves no image of the state before it where the new one is still being
+    /// made; the clock's frame keeps the old one until then, so none flickers.
+    #[test]
+    fn only_a_frame_that_answers_no_input_keeps_an_image_it_replaces() {
+        for by_key in [true, false] {
+            let files = super::Files::default();
+            let mut view = drawn(&files);
+            let disk = files.hold();
+            view.compose().expect("a frame");
+            drop(disk);
+            made(&mut view);
+            let mut before = std::collections::HashMap::new();
+            for ((slot, hash), image) in view.painter.take() {
+                view.images
+                    .show(&mut String::new(), slot, hash, &image.packed, image.size);
+                before.insert(slot, hash);
+            }
+            // The leases have run on: their images change where they are.
+            view.snapshot.taken_at += jiff::SignedDuration::from_mins(2);
+            view.pace.asked = by_key.then(Instant::now);
+            let disk = files.hold();
+            view.compose().expect("a frame");
+            drop(disk);
+            made(&mut view);
+            let mut replaced = 0;
+            for ((slot, _), _) in view.painter.take() {
+                if let Some(hash) = before.get(&slot) {
+                    replaced += 1;
+                    assert_eq!(view.images.shows(slot, *hash), !by_key, "{slot:?}");
+                }
+            }
+            assert!(replaced > 0, "no image changed where it is");
+        }
+    }
+
+    #[test]
+    fn a_reply_to_an_older_frame_doesnt_let_the_next_go_at_once() {
+        let mut view = still(None, None);
+        let mut frames = Vec::new();
+        for _ in 0..super::pace::MOST_UNPARSED {
+            view.pace.asked = Some(Instant::now());
+            view.frame().expect("sent");
+            frames.push(written());
+        }
+        assert!(view.pace.asked.is_none(), "answered");
+        view.pace.asked = Some(Instant::now());
+        view.input(reply(&frames[0])).expect("handled");
+        assert_eq!(view.pace.behind(), super::pace::MOST_UNPARSED - 1);
+        assert!(!view.may_draw());
+        // It is looked at again when it may go, not at the next tick.
+        assert!(view.wait() < super::TICK);
+        view.input(reply(&frames[2])).expect("handled");
+        assert!(view.may_draw());
+    }
+
+    /// An overdue reply is asked for again, without a frame, though no input comes: the
+    /// clock's next frame would otherwise wait out a lost one.
+    #[test]
+    fn an_overdue_reply_is_asked_for_again() {
+        let mut view = still(None, None);
+        view.frame().expect("sent");
+        written();
+        assert!(view.wait() < super::TICK, "looked at at the next tick");
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        assert!(!view.may_draw());
+        view.send(false).expect("asked");
+        let asked = written();
+        assert!(asked.ends_with("H\x1b[6n"), "{asked:?}");
+        assert!(!asked.contains("2026"), "a frame was sent");
+        view.input(reply(&asked.replace("\x1b[6n", "\x1b[?2026l\x1b[6n")))
+            .expect("handled");
+        assert!(view.may_draw());
+    }
+
+    /// The last position read is on the disk once the view has gone, however fast it
+    /// followed the ones before.
+    #[test]
+    fn the_newest_read_positions_are_kept_when_the_view_ends() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let now = jiff::Timestamp::now();
+        for round in 0..20 {
+            let path = dir.path().join(format!("read-{round}.toml"));
+            let mut kept = super::Kept::open(Some(path.clone()));
+            for n in 0..200 {
+                let agent: muster_core::AgentId =
+                    format!("mac:a{}", n % 7).parse().expect("an agent");
+                kept.mark(&agent, now + jiff::SignedDuration::from_millis(n), now);
+            }
+            let newest = kept.reads.clone();
+            drop(kept);
+            assert_eq!(crate::state::Reads::load(&path), newest);
+        }
     }
 
     #[test]

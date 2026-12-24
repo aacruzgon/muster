@@ -56,6 +56,16 @@ pub(crate) enum Packed {
     Inline(String),
 }
 
+impl Packed {
+    /// The medium it was packed for.
+    pub(crate) const fn medium(&self) -> Medium {
+        match self {
+            Self::File(_) => Medium::TempFile,
+            Self::Inline(_) => Medium::Inline,
+        }
+    }
+}
+
 /// Where a mark sits, in cells: its slot.
 pub(crate) type Slot = (u16, u16, u16, u16);
 

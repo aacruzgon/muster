@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +26,12 @@ const PROBE: &[u8] = b"\x1b[?1016$p";
 
 /// The size most runs have.
 const PANE: (u16, u16) = (120, 40);
+
+/// The end of each frame: the synchronized update closed, and where the cursor is, asked.
+const FRAME_END: &[u8] = b"\x1b[?2026l\x1b[6n";
+
+/// Where the cursor is, asked.
+const ASKED: &[u8] = b"\x1b[6n";
 
 /// The keys of an image sent as a temporary file, and of one sent inline.
 const FILE_IMAGE: &[u8] = b",t=t;";
@@ -169,6 +175,11 @@ struct Taking {
     stalled: AtomicBool,
     /// What is read isn't answered: the frames' cursor reports are lost.
     mute: AtomicBool,
+    /// How long the pane takes to parse a frame, in milliseconds; it parses one at a time.
+    parse: AtomicU64,
+    /// The frames read and not parsed yet, and the most there have been.
+    unparsed: AtomicUsize,
+    most_unparsed: AtomicUsize,
     /// Bytes read a second, or 0 for as fast as they come.
     rate: AtomicUsize,
     /// The view is done with, and so is its reader.
@@ -242,16 +253,23 @@ impl View {
         let taking = Arc::clone(&self.taking);
         // An answer's write blocks while the pty's input is full, as it is in a flood, so
         // it has a thread of its own: a reader held in it would read nothing further.
-        let (answer, answers) = mpsc::channel::<()>();
+        let (answer, answers) = mpsc::channel::<(String, bool)>();
+        let parsing = Arc::clone(&self.taking);
         thread::spawn(move || {
-            for () in answers {
-                if to.write_all(b"\x1b[1;1R").is_err() {
+            for (cell, whole) in answers {
+                if whole {
+                    thread::sleep(Duration::from_millis(parsing.parse.load(Ordering::SeqCst)));
+                    parsing.unparsed.fetch_sub(1, Ordering::SeqCst);
+                }
+                if to.write_all(format!("\x1b[{cell}R").as_bytes()).is_err() {
                     return;
                 }
             }
         });
         thread::spawn(move || {
             let mut buf = vec![0_u8; 65536];
+            // What has been read of a frame whose end is still to come.
+            let mut frame = Vec::new();
             let wait = Timespec {
                 tv_sec: 0,
                 tv_nsec: 10_000_000,
@@ -272,8 +290,18 @@ impl View {
                 };
                 let chunk = &buf[..n];
                 out.lock().expect("not poisoned").extend_from_slice(chunk);
-                if contains(chunk, b"\x1b[6n") && !taking.mute.load(Ordering::SeqCst) {
-                    let _ = answer.send(());
+                frame.extend_from_slice(chunk);
+                while let Some(end) = find(&frame, ASKED) {
+                    let sent: Vec<u8> = frame.drain(..end + ASKED.len()).collect();
+                    // Else only the cursor is asked for, which takes no time.
+                    let whole = sent.ends_with(FRAME_END);
+                    if !taking.mute.load(Ordering::SeqCst) {
+                        if whole {
+                            let behind = taking.unparsed.fetch_add(1, Ordering::SeqCst) + 1;
+                            taking.most_unparsed.fetch_max(behind, Ordering::SeqCst);
+                        }
+                        let _ = answer.send((cursor(&sent), whole));
+                    }
                 }
                 if rate > 0 {
                     thread::sleep(Duration::from_millis(50));
@@ -321,33 +349,22 @@ impl View {
 
     /// Reads until the view has drawn the board with its images, then takes nothing more
     /// and resizes the pane, which leaves the view writing a whole frame, far more than a
-    /// pseudo-terminal holds unread. (The first frame won't do: drawn before the server
-    /// answers, it has no image and is small.)
+    /// pseudo-terminal holds unread, if it wasn't in the middle of one. (The first frame
+    /// won't do: drawn before the server answers, it has no image and is small.)
     fn stall_in_a_whole_frame(&self) {
         until("no image was drawn", || self.written(FILE_IMAGE));
-        let tmp = self.dir.path().join("tmp");
-        // The view may be held up in less than a whole frame, the images made too late for
-        // the last one say, and then sees no resize: it goes on, and is stalled again.
-        for shorter in 0..10 {
-            self.taking.stalled.store(true, Ordering::SeqCst);
-            // As a terminal that had taken every file would leave them.
-            for file in std::fs::read_dir(&tmp).expect("the directory").flatten() {
-                let _ = std::fs::remove_file(file.path());
+        self.taking.stalled.store(true, Ordering::SeqCst);
+        self.resize((590, 290));
+        // Full for a while: the view waits for room in the middle of a write.
+        let mut full = Instant::now();
+        until("no write was held up", || {
+            let mut room = [PollFd::new(&self.slave, PollFlags::OUT)];
+            if poll(&mut room, Some(&Timespec::default())) != Ok(0) {
+                full = Instant::now();
             }
-            self.resize((590, 290 - shorter));
-            // Most of the frame's images made: it is on its way to the pane.
-            let end = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < end {
-                if self.images_left() >= 20 {
-                    thread::sleep(Duration::from_millis(500));
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            self.taking.stalled.store(false, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(500));
-        }
-        panic!("no whole frame was started");
+            full.elapsed() >= Duration::from_millis(500)
+        });
+        assert!(self.images_left() > 0, "no image's file waits");
     }
 
     /// The view's resident memory, in bytes.
@@ -454,12 +471,24 @@ fn winsize((cols, rows): (u16, u16)) -> Winsize {
 }
 
 fn contains(bytes: &[u8], part: &[u8]) -> bool {
-    bytes.windows(part.len()).any(|w| w == part)
+    find(bytes, part).is_some()
+}
+
+fn find(bytes: &[u8], part: &[u8]) -> Option<usize> {
+    bytes.windows(part.len()).position(|w| w == part)
+}
+
+/// Where what was `sent` last moved the cursor, as a report says it.
+fn cursor(sent: &[u8]) -> String {
+    let text = String::from_utf8_lossy(sent);
+    let (before, _) = text.rsplit_once('H').expect("a move");
+    let (_, cell) = before.rsplit_once("\x1b[").expect("a move");
+    cell.to_owned()
 }
 
 /// Waits until `done`, and fails with `what` if it isn't within half a minute: far longer
 /// than any of this takes, so a busy machine doesn't fail it.
-fn until(what: &str, done: impl Fn() -> bool) {
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     while !done() {
         assert!(Instant::now() < end, "{what}");
@@ -578,6 +607,29 @@ fn a_lost_reply_doesnt_hold_up_a_switch_of_screens() {
         took < Duration::from_millis(1500),
         "two switches took {took:?}"
     );
+    view.key(b'q');
+    let status = view.ended(Duration::from_secs(5), "q");
+    assert!(status.success(), "{status:?}");
+}
+
+/// A pane that takes a while to parse each frame is never more than a few behind, however
+/// fast the keys come, so it shows the last one's screen soon after it.
+#[test]
+fn a_pane_slow_to_parse_isnt_sent_ever_more_frames() {
+    let server = Server::busy();
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", Duration::from_secs(30));
+    view.taking.parse.store(150, Ordering::SeqCst);
+    view.taking.most_unparsed.store(0, Ordering::SeqCst);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(4) {
+        for key in *b"54" {
+            view.key(key);
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    let most = view.taking.most_unparsed.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&most), "{most} frames behind");
     view.key(b'q');
     let status = view.ended(Duration::from_secs(5), "q");
     assert!(status.success(), "{status:?}");
@@ -705,7 +757,7 @@ fn a_slow_pane_is_waited_for_and_given_back() {
         view.gave_the_pane_back();
         // The frame on its way arrived whole, rather than cut short for the reset.
         assert!(
-            contains(&view.out()[asked..], b"\x1b[?2026l\x1b[6n"),
+            contains(&view.out()[asked..], FRAME_END),
             "the frame was cut"
         );
     }
