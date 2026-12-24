@@ -337,6 +337,16 @@ async fn assert_newest_kept<S: Store>(store: &S, tasks: &[TaskId]) {
     }
 }
 
+/// The archive's delete by the clock as it is now, as `musterd` calls it. The guard takes a
+/// cut-off for a minute only, and on a loaded machine a test's setup alone can outlast that:
+/// a delete by the test's first `now` is then refused (GitHub #867).
+async fn delete_now<S: Store>(store: &S, ids: &[EventId]) -> u64 {
+    store
+        .delete_archived_events(Timestamp::now(), ids)
+        .await
+        .unwrap()
+}
+
 /// `delete_archived_events` refuses `ids` with [`StoreError::Retained`] naming `kept`, and
 /// deletes nothing.
 async fn assert_retained<S: Store>(store: &S, now: Timestamp, ids: &[EventId], kept: &EventId) {
@@ -489,13 +499,10 @@ impl<S: Store> Probe for S {
                 }
                 assert!(page.events.len() <= 3);
                 let page_ids = ids(&page.events);
-                let deleted = self.delete_archived_events(now, &page_ids).await.unwrap();
+                let deleted = delete_now(self, &page_ids).await;
                 assert_eq!(deleted, u64::try_from(page_ids.len()).unwrap());
                 // The job's recovery repeats the delete: it deletes nothing more.
-                assert_eq!(
-                    self.delete_archived_events(now, &page_ids).await.unwrap(),
-                    0
-                );
+                assert_eq!(delete_now(self, &page_ids).await, 0);
                 total += deleted;
             }
         })
@@ -620,7 +627,7 @@ fn the_archive_keeps_a_tasks_newest_run_and_decision_events() {
             ]
         );
         let ids = ids(&old.events);
-        assert_eq!(store.delete_archived_events(now, &ids).await.unwrap(), 3);
+        assert_eq!(delete_now(&store, &ids).await, 3);
         assert_eq!(verbs().await, kept);
     });
 }
@@ -723,11 +730,7 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
             assert_eq!(got, [format!("big{bytes}")]);
             assert!(page.has_more, "{bytes}");
             assert_eq!(body_len(&page.events[0]), bytes);
-            let deleted = store
-                .delete_archived_events(now, &ids(&page.events))
-                .await
-                .unwrap();
-            assert_eq!(deleted, 1);
+            assert_eq!(delete_now(&store, &ids(&page.events)).await, 1);
         }
         let last = all_archivable(&store, now).await;
         assert_eq!(ids(&last.events), [EventId::new("small").unwrap()]);
@@ -778,13 +781,7 @@ fn an_event_too_large_to_read_is_refused_by_name() {
             read[0][0]["after"]["body"].as_str().unwrap().len(),
             HUGE_BYTES
         );
-        assert_eq!(
-            store
-                .delete_archived_events(now, core::slice::from_ref(&huge))
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(delete_now(&store, slice::from_ref(&huge)).await, 1);
         let left = all_archivable(&store, now).await;
         assert_eq!(ids(&left.events), [EventId::new("last").unwrap()]);
     });
@@ -1241,7 +1238,7 @@ fn the_archive_keeps_each_tasks_newest_status_event() {
             .await
             .unwrap();
         let ids = ["e0", "later0"].map(|id| EventId::new(id).unwrap());
-        assert_eq!(store.delete_archived_events(now, &ids).await.unwrap(), 2);
+        assert_eq!(delete_now(&store, &ids).await, 2);
     });
 }
 
