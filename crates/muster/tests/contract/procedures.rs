@@ -1597,9 +1597,14 @@ fn a_moved_run_whose_release_fails_keeps_the_report() {
     r.json(&["--project", "uwb", "create", "t", "--procedure", "free"]);
     let busy = Busy::before(r.server(), "/uwb-1/release", usize::MAX);
     r.point_at(&busy.url, MACHINE_TOKEN);
-    let script =
-        format!(r#"{ORCH} step retry uwb-1 w >/dev/null && echo 'Built it.' > "$MUSTER_REPORT""#);
+    let script = format!(
+        r#"{ORCH} step retry uwb-1 w >/dev/null && echo 'pr 17' > "$MUSTER_EVIDENCE" &&
+           echo 'Built it.' > "$MUSTER_REPORT""#
+    );
     let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
     assert_eq!(ran.code, 5, "{ran:?}");
+    // The evidence file is kept too, and said to be once.
+    let said = ran.stderr.matches("the evidence wasn't recorded").count();
+    assert_eq!(said, 1, "{ran:?}");
     assert_eq!(kept_report(&ran).as_deref(), Some("Built it.\n"), "{ran:?}");
 }

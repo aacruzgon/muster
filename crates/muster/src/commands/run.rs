@@ -1403,6 +1403,8 @@ fn kind_argument(kind: NoteKind) -> &'static str {
 struct ReportDir {
     path: PathBuf,
     keep: bool,
+    /// Whether stderr has said the evidence file is kept, which it says once.
+    said_evidence: bool,
 }
 
 impl ReportDir {
@@ -1417,7 +1419,11 @@ impl ReportDir {
                 path: path.clone(),
                 source,
             })?;
-        Ok(Self { path, keep: false })
+        Ok(Self {
+            path,
+            keep: false,
+            said_evidence: false,
+        })
     }
 
     /// The report file's path. The command makes the file, or doesn't.
@@ -1445,8 +1451,9 @@ impl ReportDir {
 
     /// Keeps an evidence file, if there is one, and says where it is.
     fn keep_evidence(&mut self) {
-        if std::fs::symlink_metadata(self.evidence()).is_ok() {
+        if !self.said_evidence && std::fs::symlink_metadata(self.evidence()).is_ok() {
             self.keep = true;
+            self.said_evidence = true;
             say(format_args!(
                 "the evidence wasn't recorded; it is in {}",
                 self.evidence().display()
