@@ -100,11 +100,10 @@ gh api -X POST repos/aacruzgon/muster/actions/runners/<id>/labels -f 'labels[]=h
 
 Add `heavy` **before** a `ci.yml` that requires it reaches any branch: until a runner carries `heavy`, every `check` job waits for one, for up to 24 hours. The label takes effect for the next job a runner picks up, with no restart.
 
-**Instance 3 carries `heavy` too, added by hand** (seen on 2026-12-23), so three builds can run at once, one more than `setup-runner.sh` sets up and [the budget](HOST-CI-BUDGET.md#the-ledger) counts: three cold checks would want about 39 GiB with their page cache, over `ci-muster.slice`'s 29G and 32G. Take the label off to go back to two, or put it back, with the runner's id from the list above:
+**Two is the number to keep.** Instance 3 carried `heavy` as well until 2026-12-24. Three cold checks at once would want about 39 GiB with their page cache, over `ci-muster.slice`'s 29G and 32G, and three test steps share the CPU so thinly that tests fail on their deadlines, with no more finished in an hour than by two ([the measurements](HOST-CI-BUDGET.md#the-ledger)). To take the label off a runner, with its id from the list above:
 
 ```sh
 gh api -X DELETE repos/aacruzgon/muster/actions/runners/<id>/labels/heavy
-gh api -X POST repos/aacruzgon/muster/actions/runners/<id>/labels -f 'labels[]=heavy'
 ```
 
 ## Build folders

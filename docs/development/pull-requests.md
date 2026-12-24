@@ -43,7 +43,7 @@ Besides these four, the auditor's `audit` commit status is required ([Labels](#l
 
 #### What a pull request without Rust runs
 
-`scope` compares the pull request's merge commit with `main`. If every changed path is in `tools/`, `docs/` or `deploy/`, or is Markdown at the root or in `.claude/`, `check` skips fmt, clippy, the Rust tests and `cargo doc`. It still runs the tests of `tools/` and of `ci_scope.py` itself and, if `deploy/backup/` or `deploy/systemd/` changed, the backup jobs' tests, for which it builds `musterd`. `deny`, `links` and `openapi` run as always.
+`scope` compares the pull request's merge commit with `main`. If every changed path is in `tools/`, `docs/` or `deploy/`, or is Markdown at the root or in `.claude/`, `check` skips fmt, clippy, the Rust tests and `cargo doc`. It still runs the tests of `tools/` and of `ci_scope.py` itself and, if `deploy/backup/`, `deploy/macos-launcher/` or `deploy/systemd/` changed, the backup jobs' tests, for which it builds `musterd`. `deny`, `links` and `openapi` run as always.
 
 - **What the merge box shows.** `check` runs and ends in success, on a light runner and in about two minutes, so the ruleset and [the merge rule](#the-merge-rule) read it as usual: no required check is ever left "skipped". Its log's skipped steps, and a notice titled "No Rust in this pull request" on the run's page, say what it left out.
 - **What runs everything:** any other path, among them `Cargo.toml`, `Cargo.lock`, `.github/`, `.config/`, `openapi.yaml`, `schema/`, `tests/`, `crates/` and `spikes/`; a `.rs`, `.toml`, `.lock` or `.surql` file anywhere; and the files in the light folders that Rust reads (`READ_BY_RUST` in [`ci_scope.py`](../../.github/scripts/ci_scope.py)): `docs/data-model.md`, `docs/versioning.md`, `deploy/launchd/`, `deploy/watchdog/` and the `muster` skill's `SKILL.md`. So does a push to `main`, a manual run, and a pull request whose `scope` job failed. `nightly.yml` doesn't use it.
@@ -65,7 +65,7 @@ Besides these four, the auditor's `audit` commit status is required ([Labels](#l
 | nextest, 8 at once, every server test counted as two | 8 | 25 | 13 min 34 s | 0 |
 | nextest, 16 at once, race tests grouped | 5.3 | 37 | 16 min 39 s | 2, starved |
 
-A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs and haven't had a whole run of their own yet.
+A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs, not from a run of their own.
 
 One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first.
 
