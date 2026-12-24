@@ -199,11 +199,16 @@ fn a_stopped_or_killed_restore_test_leaves_no_server_behind() {
         &[Phase::Starting]
     };
     for &phase in phases {
-        for (signal, name) in [
+        let mut signals = vec![
             (Signal::TERM, "SIGTERM"),
             (Signal::INT, "SIGINT"),
             (Signal::HUP, "SIGHUP"),
-        ] {
+        ];
+        // Not on macOS, where a `SIGQUIT` nobody handles raises a crash report.
+        if cfg!(target_os = "linux") {
+            signals.push((Signal::QUIT, "SIGQUIT"));
+        }
+        for (signal, name) in signals {
             let dir = tempfile::tempdir().unwrap();
             let mut run = start(dir.path(), phase, real.as_deref(), None);
             let (code, stderr) = stop(&mut run, signal);
@@ -256,11 +261,21 @@ fn a_stopped_or_killed_restore_test_leaves_no_server_behind() {
         }
     }
 
-    // `SIGTERM` stops it even when inherited as ignored: the backup job stops it with that.
-    let dir = tempfile::tempdir().unwrap();
-    let mut run = start(dir.path(), Phase::Starting, None, Some("TERM"));
-    let (code, stderr) = stop(&mut run, Signal::TERM);
-    assert_eq!(code, Some(1), "{stderr}");
-    assert!(stderr.contains("stopped by SIGTERM"), "{stderr}");
-    assert!(ends(run.processes[0]));
+    // `SIGTERM` stops it even when inherited as ignored, as the backup job stops it with
+    // that; `SIGQUIT` does too.
+    let mut always = vec![(Signal::TERM, "TERM")];
+    if cfg!(target_os = "linux") {
+        always.push((Signal::QUIT, "QUIT"));
+    }
+    for (signal, name) in always {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = start(dir.path(), Phase::Starting, None, Some(name));
+        let (code, stderr) = stop(&mut run, signal);
+        assert_eq!(code, Some(1), "SIG{name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("stopped by SIG{name}")),
+            "{stderr}"
+        );
+        assert!(ends(run.processes[0]));
+    }
 }
