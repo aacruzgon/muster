@@ -391,7 +391,7 @@ fn notes(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
         ],
     );
     let mut first = y + 1;
-    if let Some(said) = &p.read.notes_busy {
+    if let Some(said) = &p.read.notes_as_of {
         // Above the notes, so it is read before them.
         for line in markdown::wrap_plain(said, w, 2) {
             c.text_in(x, first, &line, w, Pen::new(Ink::Warn));
@@ -1025,7 +1025,7 @@ fn provenance_title(l: &mut Lines) {
 /// The narrow form's notes, newest first, and its links.
 fn narrow_notes_and_links(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
     l.title("NOTES", "newest first");
-    if let Some(said) = &p.read.notes_busy {
+    if let Some(said) = &p.read.notes_as_of {
         l.text(said.clone(), Pen::new(Ink::Warn));
     } else if !p.read.notes {
         l.text(no_notes(p), Pen::new(Ink::Fg3));

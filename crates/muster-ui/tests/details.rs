@@ -681,3 +681,71 @@ fn work_that_went_up_before_audit_tasks_began_is_not_a_miss_wherever_it_is_drawn
     let r = agent(&s, "mac:r4-notifier").record;
     assert_eq!((r.due, r.missed, r.before_audits), (4, 0, 2));
 }
+
+/// Notes a failed read left as they were say as of when, on both details in both forms, and
+/// no silence is told of the time since (GitHub #533).
+#[test]
+fn notes_kept_from_an_older_read_say_as_of_when() {
+    let said = "notes as of 17:12 (the last read of them failed)";
+    let half_past = SignedDuration::from_mins(30);
+    for (name, focus) in [
+        ("task-detail", Focus::Task(id("mus-74"))),
+        (
+            "agent-detail",
+            Focus::Agent("mac:r4-notifier".parse().unwrap()),
+        ),
+    ] {
+        let mut s = fixture(name);
+        let at = s.taken_at - half_past;
+        for cols in [171, 54] {
+            let page = text(&s, focus.clone(), cols);
+            assert!(!page.contains("notes as of"), "{name}, {cols}:\n{page}");
+        }
+        let dossiers = s.dossiers.as_mut().unwrap();
+        dossiers.failure = Some("mus-1: the server is busy".to_owned());
+        // Only the task whose notes are shown is marked: another's age says nothing here.
+        dossiers.as_of.insert(id("mus-999"), at);
+        assert!(!text(&s, focus.clone(), 171).contains("notes as of"));
+        let shown = match &focus {
+            Focus::Task(task) => task.clone(),
+            Focus::Agent(_) => id("mus-88"),
+        };
+        s.dossiers.as_mut().unwrap().as_of.insert(shown, at);
+        for cols in [171, 54] {
+            let page = text(&s, focus.clone(), cols);
+            let words = page.split_whitespace().collect::<Vec<_>>().join(" ");
+            // The wide forms wrap it in a column beside another.
+            let whole = if cols == 54 {
+                said
+            } else {
+                "notes as of 17:12"
+            };
+            assert!(words.contains(whole), "{name}, {cols}:\n{page}");
+        }
+    }
+    let mut s = fixture("agent-detail");
+    let at = s.taken_at - half_past;
+    s.dossiers.as_mut().unwrap().as_of.insert(id("mus-88"), at);
+    assert_eq!(agent(&s, "mac:r4-notifier").seen_until, Some(at));
+}
+
+/// `/metrics` names the inboxes that hold an unread notice: an agent it doesn't name has
+/// none, unless it leaves some unnamed or has no count at all.
+#[test]
+fn an_agent_metrics_doesnt_name_has_no_unread_notice() {
+    let mut s = fixture("agent-detail");
+    let name = "mac:r4-notifier";
+    let mut unread = |metrics: &str| {
+        s.metrics = Some(metrics.to_owned());
+        agent(&s, name).unread
+    };
+    assert_eq!(
+        unread("muster_inbox_unread{agent=\"mac:other\"} 4\n"),
+        Some(0.0)
+    );
+    let none = "muster_inbox_unread{agent=\"other\"} 0\nmuster_inbox_unread_other_inboxes 0\n";
+    assert_eq!(unread(none), Some(0.0));
+    let past_the_cap = "muster_inbox_unread{agent=\"other\"} 9\n";
+    assert_eq!(unread(past_the_cap), None);
+    assert_eq!(unread("muster_notices_total 4\n"), None);
+}

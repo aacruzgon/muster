@@ -106,9 +106,13 @@ pub struct Dossiers {
     /// Each task read, with all its notes and events.
     pub details: Vec<TaskDetail>,
     /// Why a read failed, when one did: the details read before it, or kept from the
-    /// last read at the same revision, are still here.
+    /// last read, are still here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The tasks among them that have changed since they were read, as the failure left
+    /// them, each with up to when what is kept was the whole of it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub as_of: BTreeMap<TaskId, Timestamp>,
 }
 
 impl Dossiers {

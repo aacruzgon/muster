@@ -27,7 +27,9 @@
 //!   audit recorded and counts neither way.
 
 use jiff::{SignedDuration, Timestamp};
-use muster_api::{ActorView, AgentView, Growing, HistoryView, NoteView, TaskView};
+use muster_api::{
+    ActorView, AgentView, Growing, HistoryView, INBOX_UNREAD_OTHER_LABEL, NoteView, TaskView,
+};
 use muster_core::{Agent, AgentId, AgentKind, EventVerb, Outcome, TaskKind};
 
 use crate::focus::{self, Make, Role};
@@ -148,9 +150,9 @@ pub struct AgentDetail {
     /// Whether its task's notes were read, in full or by the poll: without them, no
     /// note, plan or silence is known.
     pub notes_read: bool,
-    /// When the notes shown are a busy poll's, or there are none for that: what to say
-    /// ([`Model::busy_notes`]).
-    pub notes_busy: Option<String>,
+    /// When the notes shown aren't as of now, or there are none as the server was busy:
+    /// what to say ([`Model::old_notes`]).
+    pub notes_as_of: Option<String>,
     /// Up to when the notes were read; none when they never were.
     pub seen_until: Option<Timestamp>,
     /// Supervision, when it holds a claim.
@@ -191,11 +193,10 @@ impl AgentDetail {
                     .iter()
                     .any(|d| d.task.id == *id && d.notes.is_some())
             });
-        let notes_busy = id
-            .filter(|_| full.is_none())
-            .and_then(|id| m.busy_notes(id, false));
+        let notes_as_of = id.and_then(|id| m.old_notes(id, full.is_some()));
         let seen_until = match id.and_then(|id| s.busy_notes.get(id)) {
             Some(read_at) if full.is_none() => *read_at,
+            _ if full.is_some() => id.and_then(|id| m.kept_until(id)).or(Some(m.now)),
             _ => notes_read.then_some(m.now),
         };
         let record_tasks = focus::record(s, agent, m.now);
@@ -225,7 +226,7 @@ impl AgentDetail {
             plan: plan(&notes, agent),
             notes: newest_first,
             notes_read,
-            notes_busy,
+            notes_as_of,
             seen_until,
             more_claims: claims.len().saturating_sub(1),
             touch,
@@ -517,10 +518,16 @@ fn audits(
     }
 }
 
-/// `agent`'s unread notices from `/metrics` (`muster_inbox_unread`).
+/// `agent`'s unread notices from `/metrics` (`muster_inbox_unread`), which names only the
+/// inboxes that hold some: 0 when they were counted, all of them are named and this agent's,
+/// which the server lists, isn't; none when that can't be told.
 fn unread(s: &Snapshot, agent: &AgentId) -> Option<f64> {
     let scrape = Scrape::parse(s.metrics.as_deref()?);
-    scrape.sum_by("muster_inbox_unread", "agent", &agent.to_string())
+    let of = |label: &str| scrape.sum_by("muster_inbox_unread", "agent", label);
+    let unnamed = of(INBOX_UNREAD_OTHER_LABEL).unwrap_or(0.0);
+    let counted = scrape.has("muster_inbox_unread") && unnamed <= 0.0;
+    of(&agent.to_string())
+        .or_else(|| (counted && focus::agent_view(s, agent).is_some()).then_some(0.0))
 }
 
 #[cfg(test)]

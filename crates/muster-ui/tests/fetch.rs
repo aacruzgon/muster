@@ -11,6 +11,7 @@ use std::thread;
 
 use muster::client::Client;
 use muster::config::{Environment, Settings};
+use muster_ui::focus::{self, Focus};
 use muster_ui::snapshot::{Answer, History, Snapshot};
 use serde_json::{Value, json};
 
@@ -391,4 +392,49 @@ fn a_history_read_that_stays_busy_keeps_the_events_already_read() {
     let history = &snapshot["history"]["answered"];
     assert_eq!(ids(&history["tasks"], "/task"), ["uwb-1"], "{snapshot}");
     assert_eq!(history["not_read"], 1);
+}
+
+/// A detail screen's read that fails keeps what the last one read of a task that has changed
+/// since, with up to when that was the whole of it: the last read's time, however many fail
+/// after it (GitHub #533). A task that hasn't changed is as of now.
+#[test]
+fn a_detail_read_that_fails_says_up_to_when_what_it_keeps_is() {
+    let server = BusyServer::start("/tasks/uwb-1?", 0);
+    let client = server.client();
+    let focus = Focus::Agent("mac:w".parse().expect("an agent"));
+    let id = |id: &str| -> muster_core::TaskId { id.parse().expect("an id") };
+    let rev = |rev: i64| -> muster_core::Revision {
+        serde_json::from_value(json!(rev)).expect("a revision")
+    };
+    let at = |s: i64| jiff::Timestamp::from_second(s).expect("a time");
+    let now: Vec<_> = {
+        let tasks = server.tasks.lock().expect("the tasks");
+        let rev_of = |i: usize| rev(tasks[i]["rev"].as_i64().expect("a revision"));
+        vec![(id("uwb-1"), rev_of(0)), (id("uwb-2"), rev_of(1))]
+    };
+    let first = focus::read(&client, &focus, &now, None, at(100));
+    assert_eq!((first.details.len(), first.failure.is_none()), (2, true));
+    assert!(first.as_of.is_empty());
+
+    // The first one changes, and can't be read.
+    server.left.store(usize::MAX, Ordering::SeqCst);
+    let changed = vec![(id("uwb-1"), rev(9_999)), now[1].clone()];
+    let second = focus::read(&client, &focus, &changed, Some(&first), at(200));
+    assert_eq!(second.details, first.details, "both are kept");
+    assert!(second.failure.is_some());
+    let kept: Vec<_> = second
+        .as_of
+        .iter()
+        .map(|(t, at)| (t.clone(), *at))
+        .collect();
+    assert_eq!(kept, [(id("uwb-1"), at(100))]);
+    let third = focus::read(&client, &focus, &changed, Some(&second), at(300));
+    assert_eq!(
+        third.as_of, second.as_of,
+        "no later than the read that was whole"
+    );
+
+    server.left.store(0, Ordering::SeqCst);
+    let fourth = focus::read(&client, &focus, &changed, Some(&third), at(400));
+    assert!(fourth.as_of.is_empty() && fourth.failure.is_none());
 }

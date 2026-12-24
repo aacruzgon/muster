@@ -244,7 +244,7 @@ fn intent(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16
         ],
     );
     row += 1;
-    if let Some(said) = &d.notes_busy {
+    if let Some(said) = &d.notes_as_of {
         // Above the notes, so it is read before them.
         for line in markdown::wrap_plain(said, w, 2) {
             c.text_in(x, row, &line, w, Pen::new(Ink::Warn));
@@ -613,7 +613,7 @@ const fn no_notes(d: &AgentDetail) -> &'static str {
 fn no_plan(d: &AgentDetail) -> &'static str {
     if d.notes_read {
         "none posted: none of its notes has a task list (- [ ] a step)"
-    } else if d.notes_busy.is_some() {
+    } else if d.notes_as_of.is_some() {
         "plan not read (server busy)"
     } else {
         "plan not read yet"
@@ -971,7 +971,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     }
     l.text(record_foot(&d.record), Pen::new(Ink::Fg3));
     l.title("NOTES", "newest first");
-    if let Some(said) = &d.notes_busy {
+    if let Some(said) = &d.notes_as_of {
         l.text(said.clone(), Pen::new(Ink::Warn));
     } else if d.notes.is_empty() {
         l.text(no_notes(d), Pen::new(Ink::Fg3));

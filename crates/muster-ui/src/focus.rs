@@ -8,9 +8,11 @@
 //! moved since it was last read is not read again, so a closed task costs one read.
 //! GET requests only, through the CLI's client.
 
+use std::collections::BTreeMap;
+
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
-use muster_api::{AgentView, Growing, LinkView, NoteView, TaskView};
+use muster_api::{AgentView, Growing, LinkView, NoteView, TaskDetail, TaskView};
 use muster_core::{AgentId, LinkKind, NoteKind, Revision, TaskId};
 use serde::{Deserialize, Serialize};
 
@@ -317,7 +319,8 @@ pub fn wanted(snapshot: &Snapshot, focus: &Focus, now: Timestamp) -> Vec<(TaskId
 /// Reads each task of `wanted` in full, keeping from `kept` (the last read for the same
 /// focus) each task at the same revision. A failed read stops the reading (a busy server
 /// gets no more requests this round): its words are kept, with what was read before it
-/// and what `kept` holds for the rest.
+/// and what `kept` holds for the rest, each with up to when it was current
+/// ([`Dossiers::as_of`]).
 pub fn read(
     client: &Client,
     focus: &Focus,
@@ -328,6 +331,14 @@ pub fn read(
     let kept = kept.filter(|k| k.focus == *focus);
     let mut details = Vec::with_capacity(wanted.len());
     let mut failure = None;
+    let mut as_of = BTreeMap::new();
+    let mut keep = |id: &TaskId, old: Option<&TaskDetail>, details: &mut Vec<TaskDetail>| {
+        if let (Some(old), Some(kept)) = (old, kept) {
+            // Still behind from an earlier failure, or current until this read.
+            as_of.insert(id.clone(), kept.as_of.get(id).copied().unwrap_or(kept.at));
+            details.push(old.clone());
+        }
+    };
     for (id, rev) in wanted {
         let old = kept.and_then(|k| k.task(id));
         if let Some(old) = old.filter(|d| d.task.rev == *rev) {
@@ -335,18 +346,14 @@ pub fn read(
             continue;
         }
         if failure.is_some() {
-            if let Some(old) = old {
-                details.push(old.clone());
-            }
+            keep(id, old, &mut details);
             continue;
         }
         match client.task_detail(id, true, true) {
             Ok(d) => details.push(d),
             Err(e) => {
                 failure = Some(format!("{id}: {e}"));
-                if let Some(old) = old {
-                    details.push(old.clone());
-                }
+                keep(id, old, &mut details);
             }
         }
     }
@@ -355,6 +362,7 @@ pub fn read(
         at: now,
         details,
         failure,
+        as_of,
     }
 }
 
