@@ -1125,7 +1125,7 @@ fn a_shorter_renewal_keeps_a_longer_lease() {
 
 #[test]
 fn a_claim_made_before_lengths_were_recorded_has_none_until_it_is_renewed() {
-    // Migration 0015: a claim written before it has no `lease`. It reads as none, never as a
+    // Migration 0016: a claim written before it has no `lease`. It reads as none, never as a
     // guess; a renewal that moves the end records its own length, and one that doesn't records
     // the time left, so the length is never shorter than what remains.
     run(|| async {
