@@ -67,7 +67,7 @@ Besides these four, the auditor's `audit` commit status is required ([Labels](#l
 
 A second run at 5.3 threads was stopped a third of the way through, with one test failed on the 2-second deadline. The settings in the file now, 8 at once and no double count for server tests, come from these runs. With CI held to 4 threads (`AllowedCPUs=` on `ci.slice`) three store tests failed on time limits. Before blaming a test for that, read `/sys/fs/cgroup/ci.slice/cpuset.cpus.effective`: it should say `0-15`.
 
-**On the runners it saves less, and how much varies.** Five runs on 2026-12-24, on different commits, each with all 16 threads and another `check` beside it:
+**On the runners, how much it saves varies.** Five runs on 2026-12-24, on different commits, each with all 16 threads and another `check` beside it:
 
 | `check` on the runners | Tests alone | Test step, build included | `check` |
 | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ A second run at 5.3 threads was stopped a third of the way through, with one tes
 | `cargo test`, a branch ([run 51643268625](https://github.com/aacruzgon/muster/actions/runs/51643268625)) | about 25 min 54 s | 27 min 37 s | 30 min 42 s |
 | `cargo test`, `main` ([run 51636529868](https://github.com/aacruzgon/muster/actions/runs/51636529868)) | about 37 min 40 s | 41 min 34 s | 45 min 18 s |
 
-The tests took 12 to 22 minutes with nextest and 26 to 38 with `cargo test` (its times include the doc-tests, which take nextest a few seconds more). So the saving is real, but smaller than the first pair measured side by side suggested (12 min 13 s against about 37 min 40 s), and it varies with what else the PC is doing: the closest two runs are about 3 minutes apart. Compare several runs, not one pair.
+The tests took 12 to 22 minutes with nextest and 26 to 38 with `cargo test` (only `main`'s time includes the doc-tests, a difference of a few seconds). So the saving is real, but smaller than the first pair measured side by side suggested (12 min 13 s against about 37 min 40 s), and it varies with what else the PC is doing: the slowest nextest run and the fastest `cargo test` run are about 3 minutes apart. Compare several runs, not one pair.
 
 One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first.
 
