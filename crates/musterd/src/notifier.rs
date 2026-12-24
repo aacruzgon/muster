@@ -81,14 +81,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, DecisionAddressee, EventFacts, EventId, EventTask, EventVerb, HistoryEntry,
-    HistoryPosition, LinkKind, NewNotice, Notice, NoticeKind, NoticeNumber, Past, PushBatch,
-    PushTarget, Readiness, ReadinessFacts, Revision, RunFacts, RunLabel, RunMove, SpawnRound,
-    Status, Subscription, Task, TaskId, Versionstamp, assess, decision_notices, deferral_source,
-    event_notices, event_source, is_imported, ready_notices, revision_source, run_notices,
-    snapshot_holder,
+    HistoryPosition, LinkKind, NewNotice, Notice, NoticeKind, NoticeNumber, Past, ProjectKey,
+    PushBatch, PushTarget, Readiness, ReadinessFacts, Revision, RunFacts, RunLabel, RunMove,
+    SpawnRound, Status, Subscription, Task, TaskId, Versionstamp, assess, decision_notices,
+    deferral_source, event_notices, event_source, is_imported, ready_notices, revision_source,
+    run_notices, snapshot_holder, subscribers,
 };
 use muster_store::{
     ChangeSet, FeedPaging, HistoryRequest, Owing, PendingPush, PushSettled, ShowRequest, Store,
@@ -120,6 +121,12 @@ pub const PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
 
 /// The most notices one transaction writes.
 pub const WRITE_BATCH: usize = 100;
+
+/// How many change sets' readiness the notifier reads from the store at once: a close's links
+/// alone are several requests one after the other, and read a change set at a time they held a
+/// burst of writes minutes back (GitHub #260). The store's connection takes 256 transactions at
+/// once, and the requests' reads share SurrealDB with these, so a few.
+pub const READS: usize = 8;
 
 /// How many ready tasks the scan at a start with no cursor writes notices for at a time.
 pub const SCAN_PAGE: usize = 50;
@@ -659,12 +666,22 @@ impl<S: Store + 'static> Notifier<S> {
         let Page { fresh, end } = self.feed.sort_read(page, self.paging.cut_short());
         if !fresh.is_empty() {
             let subscriptions = self.state.feed_store().subscriptions(now).await?;
-            for set in &fresh {
+            for sets in fresh.chunks(READS) {
+                // Read together, delivered one at a time in the feed's order: a read that
+                // fails stops at its change set, after those before it.
                 let store = self.state.feed_store();
-                let histories = &mut self.histories;
-                let notices = changeset_notices(store, histories, set, &subscriptions, now).await?;
-                self.deliver(notices, Some(set.versionstamp)).await?;
-                self.feed.delivered(set.versionstamp);
+                let reads = sets
+                    .iter()
+                    .map(|set| ready_after(store, set, &subscriptions, now));
+                for (set, ready) in sets.iter().zip(join_all(reads).await) {
+                    let store = self.state.feed_store();
+                    let histories = &mut self.histories;
+                    let notices =
+                        changeset_notices(store, histories, set, &ready?, &subscriptions, now)
+                            .await?;
+                    self.deliver(notices, Some(set.versionstamp)).await?;
+                    self.feed.delivered(set.versionstamp);
+                }
             }
         }
         self.feed.finish(end);
@@ -1824,14 +1841,69 @@ impl Histories {
     }
 }
 
+/// Whether a `ready` about a task in `project` would go to anyone at `now`. Whether a task is
+/// ready takes several reads, so they are made only for a subscription that hears of it (#260).
+fn ready_is_heard(subscriptions: &[Subscription], project: &ProjectKey, now: Timestamp) -> bool {
+    !subscribers(subscriptions, Some(project), NoticeKind::Ready, now).is_empty()
+}
+
+/// The tasks that `set` left ready and a subscriber hears of, by the event that did: the task
+/// itself for one that can make it ready on its own (`created`, `unblocked`, `reopened`), and
+/// for a close each task it blocked. It needs nothing of the change sets before `set`, so
+/// several are read at once ([`READS`]).
+async fn ready_after<S: Store>(
+    store: &S,
+    set: &ChangeSet,
+    subscriptions: &[Subscription],
+    now: Timestamp,
+) -> StoreResult<HashMap<EventId, Vec<TaskId>>> {
+    let mut found = HashMap::new();
+    let heard = |task: &TaskId| ready_is_heard(subscriptions, &task.project, now);
+    // A close can leave a task of another project ready, so its links are read for a
+    // subscription to any.
+    let anywhere = subscriptions
+        .iter()
+        .any(|s| s.notices.contains(&NoticeKind::Ready) && s.expires_at.is_none_or(|t| t > now));
+    if !anywhere {
+        return Ok(found);
+    }
+    for entry in set.entries.iter().filter(|entry| !is_imported(entry)) {
+        let Some(task) = entry.task.as_ref().map(|about| &about.id) else {
+            continue;
+        };
+        let candidates = match entry.verb {
+            EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened => vec![task.clone()],
+            EventVerb::Closed => store
+                .links(task, NonZeroU32::MIN)
+                .await?
+                .iter()
+                .filter(|link| link.kind() == LinkKind::Blocks && link.from() == task)
+                .map(|link| link.to().clone())
+                .collect(),
+            _ => continue,
+        };
+        let mut ready = Vec::new();
+        for candidate in candidates {
+            if heard(&candidate) && ready_task(store, &candidate, now).await?.is_some() {
+                ready.push(candidate);
+            }
+        }
+        if !ready.is_empty() {
+            found.insert(entry.id.clone(), ready);
+        }
+    }
+    Ok(found)
+}
+
 /// The notices one change set makes, with the event each came from: each event's own
 /// ([`muster_core::event_notices`], [`muster_core::decision_notices`] and, for a run's,
-/// [`run_event_notices`]), and a `ready` for each task a close left ready. An event an import
-/// wrote makes none of any kind.
+/// [`run_event_notices`]), and a `ready` for each task a close left ready, `ready` being what
+/// [`ready_after`] read of the set. An event an import wrote makes none of any kind.
 async fn changeset_notices<'a, S: Store>(
     store: &S,
     histories: &mut Histories,
     set: &'a ChangeSet,
+    ready: &HashMap<EventId, Vec<TaskId>>,
     subscriptions: &[Subscription],
     now: Timestamp,
 ) -> StoreResult<Vec<(NewNotice, Option<&'a HistoryEntry>)>> {
@@ -1849,16 +1921,11 @@ async fn changeset_notices<'a, S: Store>(
             EventVerb::NoteAdded => commit_holder(store, histories, set, about).await?,
             _ => None,
         };
-        let ready = match entry.verb {
-            EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened => {
-                ready_task(store, task, now).await?.is_some()
-            }
-            _ => false,
-        };
+        let left_ready = ready.get(&entry.id).map_or(&[][..], Vec::as_slice);
         let facts = EventFacts {
             entry,
             holder: holder.as_ref(),
-            ready,
+            ready: left_ready.contains(task),
         };
         let mut notices = event_notices(&facts, subscriptions, now);
         notices.extend(decision_notices(entry, subscriptions, now));
@@ -1868,21 +1935,11 @@ async fn changeset_notices<'a, S: Store>(
         }
         out.extend(notices.into_iter().map(|notice| (notice, Some(entry))));
         if entry.verb == EventVerb::Closed {
-            for link in store.links(task, NonZeroU32::MIN).await? {
-                if link.kind() == LinkKind::Blocks && link.from() == task {
-                    let dependant = link.to();
-                    if ready_task(store, dependant, now).await?.is_some() {
-                        for notice in ready_notices(
-                            dependant,
-                            Some(&entry.id),
-                            &event_source(&entry.id),
-                            subscriptions,
-                            now,
-                        ) {
-                            out.push((notice, Some(entry)));
-                        }
-                    }
-                }
+            let source = event_source(&entry.id);
+            for dependant in left_ready {
+                let notices =
+                    ready_notices(dependant, Some(&entry.id), &source, subscriptions, now);
+                out.extend(notices.into_iter().map(|notice| (notice, Some(entry))));
             }
         }
     }
@@ -1957,7 +2014,10 @@ async fn run_event_notices<S: Store>(
         .filter(|d| past.open.contains(&d.n) && d.to == DecisionAddressee::Person)
         .map(|d| d.n)
         .collect();
-    let ready = last && past.holder.is_none() && ready_task(store, task, now).await?.is_some();
+    let ready = last
+        && past.holder.is_none()
+        && ready_is_heard(subscriptions, &task.project, now)
+        && ready_task(store, task, now).await?.is_some();
     let facts = RunFacts {
         entry,
         change: &change,
@@ -1974,8 +2034,23 @@ async fn run_event_notices<S: Store>(
     Ok(run_notices(&facts, subscriptions, now))
 }
 
+/// Whether an event of this verb says by itself who holds its task after it, as
+/// [`Past::then`] reads it.
+const fn sets_holder(verb: EventVerb) -> bool {
+    matches!(
+        verb,
+        EventVerb::Claimed
+            | EventVerb::Revived
+            | EventVerb::Expired
+            | EventVerb::Released
+            | EventVerb::Closed
+            | EventVerb::Blocked
+    )
+}
+
 /// The holder of `task`'s claim when a commit began: from the `before` of an event of the
-/// same change set that ended the claim, or else from the task's history before `event`.
+/// same change set that ended the claim, or else from the task's history up to `event`, the
+/// change set's own part of it if that already says.
 async fn commit_holder<S: Store>(
     store: &S,
     histories: &mut Histories,
@@ -1991,7 +2066,21 @@ async fn commit_holder<S: Store>(
         return Ok(ended);
     }
     // Otherwise the task's history up to the event says who held it: a claim or a revive
-    // starts a holder, an event that ends the claim ends it.
+    // starts a holder, an event that ends the claim ends it. The last of those decides,
+    // whatever came before, so when the commit wrote it (a close of a task nobody held, whose
+    // report is a note after it) the history isn't read (#260).
+    let position = |e: &HistoryEntry| e.task.as_ref().map(|t| t.position);
+    let decides = set
+        .entries
+        .iter()
+        .filter(|e| e.task.as_ref().is_some_and(|t| t.id == event.id))
+        .filter(|e| position(e) < Some(event.position) && sets_holder(e.verb))
+        .max_by_key(|e| position(e));
+    if let Some(entry) = decides {
+        let mut past = Past::default();
+        past.then(entry);
+        return Ok(past.holder);
+    }
     let past = histories.past(store, &event.id, event.position).await?;
     Ok(past.holder)
 }
