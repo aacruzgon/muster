@@ -664,9 +664,12 @@ impl<S: Store + 'static> Notifier<S> {
                 self.deliver(notices, Some(set.versionstamp)).await?;
                 self.feed.delivered(set.versionstamp);
             }
-            self.histories.drop_pages();
         }
         self.feed.finish(end);
+        // The pages read ahead serve the next page of a backlog; caught up, they are let go.
+        if self.feed.catching_up().is_none() {
+            self.histories.drop_pages();
+        }
         Ok(())
     }
 
@@ -1671,8 +1674,29 @@ const HISTORY_ENTRIES: NonZeroU32 = NonZeroU32::new(1_000).expect("not zero");
 /// How many tasks' histories [`Histories`] remembers the place of, a few hundred bytes each.
 const HISTORIES: usize = 1_000;
 
-/// How many of them have a page in memory at once, each of [`HISTORY_BYTES`] or one event.
-const HISTORY_PAGES: usize = 4;
+/// The most memory [`Histories`] gives to the pages it read ahead, as [`weight`] counts it: as
+/// much as the text of four pages of [`HISTORY_BYTES`], and more than 10,000 notes, so tasks
+/// whose events alternate keep theirs. A page heavier than this by itself is held alone.
+const HISTORY_HELD: usize = 16 << 20;
+
+/// About the heap `entry` takes: itself and its `before` and `after`.
+fn weight(entry: &HistoryEntry) -> usize {
+    fn of(value: &serde_json::Value) -> usize {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(|v| size_of::<Value>() + of(v)).sum(),
+            // A B-tree node has room for 11 fields, taken or not.
+            Value::Object(fields) => {
+                fields.len().next_multiple_of(11) * size_of::<(String, Value)>()
+                    + fields.iter().map(|(k, v)| k.len() + of(v)).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    let values = [&entry.before, &entry.after];
+    size_of::<HistoryEntry>() + values.into_iter().flatten().map(of).sum::<usize>()
+}
 
 /// A page of `task`'s history after `after`, in commit order, and where the next one starts if
 /// more follow; none if the task is gone.
@@ -1698,7 +1722,8 @@ async fn history_page<S: Store>(
 
 /// What the notifier has read of the tasks' histories: a task's next event is read on from its
 /// last, so a burst of events on one task reads its history once, not once for each. A history
-/// only grows at its end, so what was read stays true.
+/// only grows at its end, so what was read stays true, and what was read ahead serves the
+/// later pages of a backlog, within [`HISTORY_HELD`].
 #[derive(Debug, Default)]
 struct Histories(HashMap<TaskId, Reading>);
 
@@ -1710,6 +1735,8 @@ struct Reading {
     at: Option<HistoryPosition>,
     /// The events after `at` that were read with it.
     ahead: VecDeque<HistoryEntry>,
+    /// The [`weight`] of the page they were read in.
+    weight: usize,
 }
 
 impl Reading {
@@ -1724,6 +1751,8 @@ impl Reading {
             self.past.then(&entry);
             self.at = self.at.max(position);
         }
+        // A page read to its end gives its buffer back.
+        self.ahead = VecDeque::new();
         self.at >= Some(upto)
     }
 }
@@ -1747,17 +1776,25 @@ impl Histories {
             reading = Reading::default();
         }
         while !reading.reach(upto) {
-            if self.0.values().filter(|r| !r.ahead.is_empty()).count() >= HISTORY_PAGES {
+            let page = match history_page(store, task, reading.at).await? {
+                Some((page, _)) if !page.is_empty() => page,
+                _ => break,
+            };
+            reading.weight = page.iter().map(weight).sum();
+            if self.held() + reading.weight > HISTORY_HELD {
                 self.drop_pages();
             }
-            match history_page(store, task, reading.at).await? {
-                Some((page, _)) if !page.is_empty() => reading.ahead = page.into(),
-                _ => break,
-            }
+            reading.ahead = page.into();
         }
         let past = reading.past.clone();
         self.0.insert(task.clone(), reading);
         Ok(past)
+    }
+
+    /// The [`weight`] of the pages in memory.
+    fn held(&self) -> usize {
+        let pages = self.0.values().filter(|r| !r.ahead.is_empty());
+        pages.map(|r| r.weight).sum()
     }
 
     /// Lets the pages in memory go, and keeps each history's place.

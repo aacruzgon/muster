@@ -4048,6 +4048,122 @@ async fn a_history_is_read_on_from_the_event_before() {
     assert!(unread.past(&*fx.store, &task, *last).await.is_err());
 }
 
+/// Tasks whose events alternate, more of them than would fill the memory given to pages of the
+/// longest histories, keep theirs: each short history is read once.
+#[tokio::test]
+async fn histories_of_tasks_whose_events_alternate_are_read_once_each() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    for _ in 0..3 {
+        for task in &tasks {
+            fx.note("mac:orch", task).await;
+        }
+    }
+    let mut histories = Vec::new();
+    for task in &tasks {
+        histories.push(fx.mem.events(task).await.unwrap());
+    }
+    let mut read = super::Histories::default();
+    for n in 0..histories[0].len() {
+        for (task, history) in tasks.iter().zip(&histories) {
+            let position = history[n].task.as_ref().unwrap().position;
+            let _ = read.past(&*fx.store, task, position).await.unwrap();
+        }
+    }
+    assert_eq!(fx.store.shows.load(SeqCst), tasks.len());
+}
+
+/// The pages read ahead never take more memory than [`super::HISTORY_HELD`]: past it they are
+/// let go, and each history's place is kept.
+#[tokio::test]
+async fn the_pages_of_histories_in_memory_are_bounded() {
+    let mut fx = Fx::new().await;
+    let size = 1 << 20;
+    let count = super::HISTORY_HELD / size + 4;
+    let mut tasks = Vec::new();
+    for _ in 0..count {
+        let task = fx.task().await;
+        let ctx = fx.ctx("mac:orch");
+        let edit = TaskPatch {
+            body: Some("x".repeat(size)),
+            ..TaskPatch::default()
+        };
+        let _ = fx
+            .mem
+            .edit_task(&ctx, &task, edit, EditGuard::RespectClaim, &rsp)
+            .await
+            .unwrap();
+        tasks.push(task);
+    }
+    let mut read = super::Histories::default();
+    for task in &tasks {
+        // Up to its creation: the edit, a megabyte, is read ahead.
+        let created = fx.mem.events(task).await.unwrap().remove(0);
+        let position = created.task.unwrap().position;
+        let _ = read.past(&*fx.store, task, position).await.unwrap();
+        let held: usize = read
+            .0
+            .values()
+            .flat_map(|r| &r.ahead)
+            .map(super::weight)
+            .sum();
+        assert!((size..=super::HISTORY_HELD).contains(&held), "{held}");
+    }
+    assert_eq!(read.0.len(), count);
+    assert!(read.0.values().all(|r| r.at.is_some()));
+}
+
+/// Through a backlog of several pages of the feed, what was read ahead of each history serves
+/// the later pages, so each is read once; caught up, the pages are let go.
+#[tokio::test]
+async fn a_backlog_reads_each_history_once_and_lets_its_pages_go() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fx = Fx::new().await;
+    let cursor = Versionstamp::at(fx.clock.now()).unwrap();
+    let mut claimed = Vec::new();
+    for _ in 0..2 {
+        let task = fx.task().await;
+        let granted = fx.claim("mac:w1", &task).await;
+        claimed.push((task, granted.token));
+    }
+    for _ in 0..super::PAGE.get() {
+        for (task, _) in &claimed {
+            fx.note("mac:orch", task).await;
+        }
+    }
+    // Read ahead with the notes, and nothing the notifier asks the history about.
+    for (task, token) in &claimed {
+        let ctx = fx.ctx("mac:w1");
+        let _ = fx.mem.release(&ctx, task, token, None, &rsp).await.unwrap();
+    }
+    let push = fx.state.config().push.webhook.clone();
+    let pusher = crate::push::Pusher::new(push, "rex-agent".into(), crate::push::PUSH_TIMEOUT);
+    let mut notifier = super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher.unwrap()),
+        fx.cursor_path(),
+        super::Start::Cursor(cursor),
+        Arc::new(schedule(1_000, &[1_000])),
+    );
+    let mut pages = 0;
+    loop {
+        notifier.read_page(fx.state.now()).await.unwrap();
+        pages += 1;
+        if notifier.feed.catching_up().is_none() {
+            break;
+        }
+    }
+    assert!(pages > 2, "{pages}");
+    assert_eq!(fx.store.shows.load(SeqCst), claimed.len());
+    assert_eq!(notifier.histories.held(), 0);
+}
+
 /// How urgent an owed notice is comes from its source event. While that can't be read the push
 /// waits, with no try counted: taken for normal, it would be filtered out and never go. `rex`
 /// has no use for it, so nothing is read for one.
