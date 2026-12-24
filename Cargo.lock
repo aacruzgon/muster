@@ -3535,6 +3535,7 @@ name = "muster-testkit"
 version = "0.2.0"
 dependencies = [
  "fastrand",
+ "getrandom 0.4.3",
  "insta",
  "jiff",
  "muster-core",

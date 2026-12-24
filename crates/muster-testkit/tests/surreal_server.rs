@@ -88,6 +88,38 @@ async fn two_servers_get_different_ports_and_passwords() {
     b.signin_root(b.root()).await.unwrap();
 }
 
+/// Two servers started at the same instant are two servers, though `fastrand`, which picks
+/// their ports, holds the same seed in both. It seeds itself from the clock and the thread's
+/// number alone, so two test processes can come to the same one (GitHub #749): both servers
+/// then took one port and one root password, and the second test's setup found the first's
+/// server in place of its own and failed on it, "The namespace 'muster' already exists".
+#[test]
+fn servers_started_together_with_one_seed_are_not_taken_for_each_other() {
+    let together = std::sync::Barrier::new(2);
+    let start = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        fastrand::seed(749);
+        together.wait();
+        runtime.block_on(ScratchServer::start_or_skip(Storage::Memory))
+    };
+    // Both are kept until both have started.
+    let servers = std::thread::scope(|scope| {
+        let both = [scope.spawn(start), scope.spawn(start)];
+        both.map(|thread| thread.join().unwrap())
+    });
+    if let [Some(one), Some(other)] = servers {
+        assert_ne!(one.addr(), other.addr(), "each on its own port");
+        assert_ne!(
+            one.root().password,
+            other.root().password,
+            "each with its own root password"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_committed_write_survives_sigkill_and_a_restart_on_the_same_data() {
     let Some(mut server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
