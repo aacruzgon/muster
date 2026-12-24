@@ -4163,6 +4163,25 @@ async fn a_history_is_read_on_from_its_place_in_the_next_page_of_the_feed() {
     );
 }
 
+/// The bound on the pages in memory is only as good as the estimate of what an event takes: it
+/// counts the whole node of a map, a list's room and each short string's own allocation.
+#[tokio::test]
+async fn the_weight_of_an_event_counts_its_maps_lists_and_short_strings() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.note("mac:orch", &task).await;
+    // A note: a map of two short strings.
+    let mut event = fx.mem.events(&task).await.unwrap().pop().unwrap();
+    assert_eq!(event.verb, EventVerb::NoteAdded);
+    let note = super::weight(&event);
+    assert!((950..1_300).contains(&note), "{note}");
+    // A thousand short names: each its place in the list and an allocation of 32 bytes.
+    let names: Vec<String> = (0..1_000).map(|n| format!("{n}.rs")).collect();
+    event.after = Some(serde_json::json!({ "files": names }));
+    let edit = super::weight(&event);
+    assert!((64_000..66_000).contains(&edit), "{edit}");
+}
+
 /// Through a backlog of several pages of the feed, what was read ahead of each history serves
 /// the later pages, so each is read once; caught up, the pages are let go.
 #[tokio::test]

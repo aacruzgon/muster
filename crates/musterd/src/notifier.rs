@@ -9,8 +9,10 @@
 //! reaches a change set more than [`CATCH_UP_SPAN`] past the newest stamp any read had
 //! returned when it last went back: a commit that a full page passed before it was visible
 //! is read there, with no clock involved ([`crate::feed`], which `GET /v1/stream` shares).
-//! What it holds is one page of change sets and the notices waiting for their push (at most
-//! [`HOLD`] a recipient in each place, below), never
+//! What it holds is one page of change sets, the notices waiting for their push (at most
+//! [`HOLD`] a recipient in each place, below) and what it read of the tasks' histories (its
+//! place in up to 1,000 of them and, until it has caught up, at most about 16 MiB of events read
+//! ahead, or one heavier page), never
 //! the feed from the overlap to the end, which after a burst of writes ran to gigabytes
 //! (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
@@ -1676,26 +1678,43 @@ const HISTORIES: usize = 1_000;
 
 /// The most memory [`Histories`] gives to the pages it read ahead, as [`weight`] counts it: as
 /// much as the text of four pages of [`HISTORY_BYTES`], and more than 10,000 notes, so tasks
-/// whose events alternate keep theirs. A page heavier than this by itself is held alone.
+/// whose events alternate keep theirs. A page heavier than this by itself is held alone, until
+/// it is read to its end, another page is read or the notifier has caught up with the feed.
 const HISTORY_HELD: usize = 16 << 20;
 
-/// About the heap `entry` takes: itself and its `before` and `after`.
+/// About the heap `entry` takes: itself, its short strings, and its `before` and `after`, each
+/// allocation as the allocator sizes it.
 fn weight(entry: &HistoryEntry) -> usize {
-    fn of(value: &serde_json::Value) -> usize {
-        use serde_json::Value;
+    use serde_json::Value;
+    /// What glibc takes for an allocation: 8 bytes of its own, rounded up to 16, 32 at least.
+    fn block(bytes: usize) -> usize {
+        if bytes == 0 {
+            0
+        } else {
+            (bytes + 8).next_multiple_of(16).max(32)
+        }
+    }
+    fn of(value: &Value) -> usize {
         match value {
-            Value::String(text) => text.len(),
-            Value::Array(items) => items.iter().map(|v| size_of::<Value>() + of(v)).sum(),
+            Value::String(text) => block(text.capacity()),
+            Value::Array(items) => {
+                let list = block(items.capacity() * size_of::<Value>());
+                list + items.iter().map(of).sum::<usize>()
+            }
             // A B-tree node has room for 11 fields, taken or not.
             Value::Object(fields) => {
-                fields.len().next_multiple_of(11) * size_of::<(String, Value)>()
-                    + fields.iter().map(|(k, v)| k.len() + of(v)).sum::<usize>()
+                let nodes = fields.len().div_ceil(11) * block(11 * size_of::<(String, Value)>());
+                let held = fields.iter().map(|(k, v)| block(k.capacity()) + of(v));
+                nodes + held.sum::<usize>()
             }
             _ => 0,
         }
     }
+    // Its id, its task's project and its actor's two names.
+    let names = 4 * block(1);
     let values = [&entry.before, &entry.after];
-    size_of::<HistoryEntry>() + values.into_iter().flatten().map(of).sum::<usize>()
+    let values = values.into_iter().flatten().map(of).sum::<usize>();
+    size_of::<HistoryEntry>() + names + values
 }
 
 /// A page of `task`'s history after `after`, in commit order, and where the next one starts if
