@@ -200,6 +200,20 @@ impl Client {
         kind: Option<AgentKind>,
         policy: Policy,
     ) -> Self {
+        let roots = RootCerts::PlatformVerifier;
+        Self::with_roots(server, token, identity, kind, policy, roots)
+    }
+
+    /// As [`Client::with_policy`], checking an HTTPS server's certificate against `roots`:
+    /// a test's own CA.
+    fn with_roots(
+        server: ServerUrl,
+        token: MachineToken,
+        identity: AgentId,
+        kind: Option<AgentKind>,
+        policy: Policy,
+        roots: RootCerts,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -208,7 +222,7 @@ impl Client {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
-                    .root_certs(RootCerts::PlatformVerifier)
+                    .root_certs(roots)
                     .build(),
             )
             .user_agent(format!("muster/{CLI_VERSION}"))
@@ -1448,8 +1462,42 @@ mod tests {
 
         /// As [`TestServer::start`], on a listener the caller has bound.
         fn on(listener: TcpListener, script: Vec<Act>) -> Self {
+            Self::serving(listener, script, None)
+        }
+
+        /// As [`TestServer::start`], over TLS with a certificate for `127.0.0.1`, and the
+        /// CA that signed it. Both and their keys are made here, for this server.
+        fn start_tls(script: Vec<Act>) -> (Self, RootCerts) {
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+                .unwrap()
+                .signed_by(&key, &ca)
+                .unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Self::serving(listener, script, Some(Arc::new(config)));
+            let ca = ureq::tls::Certificate::from_der(ca.der()).to_owned();
+            (server, RootCerts::new_with_certs(&[ca]))
+        }
+
+        fn serving(
+            listener: TcpListener,
+            script: Vec<Act>,
+            tls: Option<Arc<rustls::ServerConfig>>,
+        ) -> Self {
             let addr = listener.local_addr().unwrap();
-            let url = format!("http://{addr}").parse().unwrap();
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            let url = format!("{scheme}://{addr}").parse().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let partial = Arc::new(AtomicUsize::new(0));
             let log = Arc::clone(&seen);
@@ -1464,8 +1512,17 @@ mod tests {
                     };
                     let log = Arc::clone(&log);
                     let cut = Arc::clone(&cut);
+                    let tls = tls.clone();
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &act, &log, &cut);
+                        let _ = match tls {
+                            Some(config) => rustls::ServerConnection::new(config)
+                                .map_err(std::io::Error::other)
+                                .and_then(|connection| {
+                                    let stream = rustls::StreamOwned::new(connection, stream);
+                                    serve(stream, &act, &log, &cut)
+                                }),
+                            None => serve(stream, &act, &log, &cut),
+                        };
                     });
                 }
             });
@@ -1534,12 +1591,12 @@ mod tests {
     }
 
     fn serve(
-        stream: TcpStream,
+        mut stream: impl Read + std::io::Write,
         act: &Act,
         log: &Mutex<Vec<Seen>>,
         partial: &AtomicUsize,
     ) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut reader = BufReader::new(&mut stream);
         match read_request(&mut reader) {
             Ok(seen) => log.lock().unwrap().push(seen),
             Err(e) => {
@@ -1547,7 +1604,9 @@ mod tests {
                 return Err(e);
             }
         }
-        respond(stream, act)
+        respond(&mut stream, act)?;
+        // A TLS stream may still hold part of the answer.
+        stream.flush()
     }
 
     fn respond(mut out: impl std::io::Write, act: &Act) -> std::io::Result<()> {
