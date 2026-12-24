@@ -24,9 +24,9 @@ use muster_core::{
 };
 use muster_store::{
     ArchivableEvents, CloseRequest, ConnectOptions, Connection, Credentials, DecisionAnswer,
-    DecisionQuestion, EVENT_RETENTION, NewTask, Password, ProcedureStart, RequestHash, StepOutcome,
-    StepRequest, Store, StoreError, StoredResponse, SurrealStore, TaskPatch, WriteContext, Written,
-    event_archive_cutoff, migrate,
+    DecisionQuestion, EVENT_RETENTION, MAX_REPLY, NewTask, Password, ProcedureStart, RequestHash,
+    StepOutcome, StepRequest, Store, StoreError, StoredResponse, SurrealStore, TaskPatch,
+    WriteContext, Written, event_archive_cutoff, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::proxy::FaultProxy;
@@ -637,10 +637,21 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
     )
 }
 
+/// Reply limit used by the large-event archive tests, matching `reply_cap.rs`: 1 MiB instead
+/// of the 64 MiB default (64x smaller), so the archive's 1/8 page budget (128 KiB) and 15/16
+/// single-event cap (960 KiB) are exercised without writing tens of megabytes to SurrealDB.
+const LARGE_EVENT_CAP: usize = 1 << 20;
+
 /// A scratch server at the current schema and a store on it, reached through a proxy that
 /// counts the bytes SurrealDB answers with; `None` without a `surreal` binary. The large
 /// events' tests aren't about speed, so their calls get longer than the store's 2 seconds.
 async fn proxied_store() -> Option<(ScratchServer, FaultProxy, SurrealStore)> {
+    proxied_store_with_cap(MAX_REPLY).await
+}
+
+async fn proxied_store_with_cap(
+    max_reply: usize,
+) -> Option<(ScratchServer, FaultProxy, SurrealStore)> {
     let server = ScratchServer::start_or_skip(Storage::Memory).await?;
     let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
         .await
@@ -650,17 +661,30 @@ async fn proxied_store() -> Option<(ScratchServer, FaultProxy, SurrealStore)> {
     let mut options = as_user(&server, server.musterd().unwrap());
     options.endpoint = format!("ws://{}", proxy.address());
     options.transaction_timeout = Duration::from_secs(20);
+    options.max_reply = max_reply;
     let store = SurrealStore::open(options).await.unwrap();
     Some((server, proxy, store))
 }
 
 /// Seeds the task-less event `id`, `second` seconds into 2020, whose `after` body is
-/// `megabytes` million bytes: more than a request may carry, so it is written in SQL.
-async fn seed_large_event(server: &ScratchServer, id: &str, second: u32, megabytes: usize) {
-    let body = vec!["$mb"; megabytes].join(" + ");
+/// `bytes` bytes long, written directly in SQL so it isn't bounded by the HTTP API's
+/// request cap. `string::repeat` caps one call at 1 MiB, so larger bodies join chunks.
+async fn seed_event_of_bytes(server: &ScratchServer, id: &str, second: u32, bytes: usize) {
+    const MAX_REPEAT: usize = 1_000_000;
+    let mut parts = Vec::new();
+    let mut left = bytes;
+    while left > 0 {
+        let n = left.min(MAX_REPEAT);
+        parts.push(format!("string::repeat('x', {n})"));
+        left -= n;
+    }
+    let body = if parts.is_empty() {
+        "''".to_owned()
+    } else {
+        parts.join(" + ")
+    };
     let sql = format!(
-        "LET $mb = string::repeat('x', 1000000); \
-         CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+        "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
          at = d'2020-01-01T00:00:{second:02}Z', after = {{ body: {body} }} \
          RETURN NONE;"
     );
@@ -674,27 +698,31 @@ fn body_len(event: &HistoryEntry) -> usize {
         .len()
 }
 
-/// An event over the batch's 8 MiB budget goes alone, up to what one reply can carry: the
-/// archive takes each and moves on, and never answers an empty batch with more left.
+/// An event over the batch's 1/8 reply budget goes alone, up to what one reply can carry
+/// (15/16 of `max_reply`): the archive takes each and moves on, and never answers an empty
+/// batch with more left.
 #[test]
 fn a_large_event_is_archived_in_a_batch_of_its_own() {
     run(|| async {
-        let Some((server, _proxy, store)) = proxied_store().await else {
+        let Some((server, proxy, store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
             return;
         };
-        let sizes = [18, 40, 58];
-        for (second, megabytes) in (0..).zip(sizes) {
-            seed_large_event(&server, &format!("big{megabytes}"), second, megabytes).await;
+        // Scaled down 64x with `LARGE_EVENT_CAP` (1 MiB -> 128 KiB page, 960 KiB single-event):
+        // each exceeds the page budget and fits inside the single-event budget and WS cap.
+        let sizes = [280_000, 640_000, 920_000];
+        for (second, bytes) in (0..).zip(sizes) {
+            seed_event_of_bytes(&server, &format!("big{bytes}"), second, bytes).await;
         }
-        seed_large_event(&server, "small", 3, 1).await;
+        seed_event_of_bytes(&server, "small", 3, 16_000).await;
 
         let now = Timestamp::now();
-        for megabytes in sizes {
+        let connections = proxy.connections();
+        for bytes in sizes {
             let page = store.archivable_events(now, limit(1000)).await.unwrap();
             let got: Vec<&str> = page.events.iter().map(|e| e.id.as_str()).collect();
-            assert_eq!(got, [format!("big{megabytes}")]);
-            assert!(page.has_more, "{megabytes}");
-            assert_eq!(body_len(&page.events[0]), megabytes * 1_000_000);
+            assert_eq!(got, [format!("big{bytes}")]);
+            assert!(page.has_more, "{bytes}");
+            assert_eq!(body_len(&page.events[0]), bytes);
             let deleted = store
                 .delete_archived_events(now, &ids(&page.events))
                 .await
@@ -703,6 +731,7 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
         }
         let last = all_archivable(&store, now).await;
         assert_eq!(ids(&last.events), [EventId::new("small").unwrap()]);
+        assert_eq!(proxy.connections(), connections);
     });
 }
 
@@ -710,13 +739,16 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
 /// operator reads it over SurrealDB's HTTP API and deletes it by its id.
 #[test]
 fn an_event_too_large_to_read_is_refused_by_name() {
+    // Exceeds both the 960 KiB single-event budget and the 1 MiB WebSocket message cap,
+    // so removing the refusal actually trips the SDK's reply limit.
+    const HUGE_BYTES: usize = 1_100_000;
     run(|| async {
-        let Some((server, _proxy, store)) = proxied_store().await else {
+        let Some((server, proxy, store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
             return;
         };
-        seed_large_event(&server, "first", 0, 1).await;
-        seed_large_event(&server, "huge", 1, 70).await;
-        seed_large_event(&server, "last", 2, 1).await;
+        seed_event_of_bytes(&server, "first", 0, 16_000).await;
+        seed_event_of_bytes(&server, "huge", 1, HUGE_BYTES).await;
+        seed_event_of_bytes(&server, "last", 2, 16_000).await;
 
         let now = Timestamp::now();
         let page = store.archivable_events(now, limit(1000)).await.unwrap();
@@ -727,22 +759,24 @@ fn an_event_too_large_to_read_is_refused_by_name() {
             .await
             .unwrap();
 
+        let connections = proxy.connections();
         let huge = EventId::new("huge").unwrap();
         let err = store.archivable_events(now, limit(1000)).await.unwrap_err();
         match &err {
             StoreError::EventTooLarge { id, bytes } => {
                 assert_eq!(id, &huge);
-                assert!(*bytes > 70_000_000, "{bytes}");
+                assert!(*bytes > u64::try_from(HUGE_BYTES).unwrap(), "{bytes}");
             }
             other => panic!("not too large: {other:?}"),
         }
         assert_eq!(err.exit_code(), ExitCode::Internal);
         assert!(err.to_string().contains("event huge "), "{err}");
+        assert_eq!(proxy.connections(), connections);
 
         let read = server.sql("SELECT * FROM event:huge").await.unwrap();
         assert_eq!(
             read[0][0]["after"]["body"].as_str().unwrap().len(),
-            70_000_000
+            HUGE_BYTES
         );
         assert_eq!(
             store
@@ -790,7 +824,7 @@ fn the_archives_delete_answers_no_whole_events() {
         };
         let mut list = Vec::new();
         for n in 0..16 {
-            seed_large_event(&server, &format!("e{n}"), n, 1).await;
+            seed_event_of_bytes(&server, &format!("e{n}"), n, 1_000_000).await;
             list.push(EventId::new(format!("e{n}")).unwrap());
         }
 
@@ -812,8 +846,8 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
         let Some((server, _proxy, store)) = proxied_store().await else {
             return;
         };
-        seed_large_event(&server, "gone", 0, 1).await;
-        seed_large_event(&server, "kept", 1, 1).await;
+        seed_event_of_bytes(&server, "gone", 0, 1_000_000).await;
+        seed_event_of_bytes(&server, "kept", 1, 1_000_000).await;
         let mirrors = || async {
             let rows = server
                 .sql(

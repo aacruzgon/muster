@@ -39,13 +39,16 @@ const LIMIT: Param = Param::new("limit");
 const SELECT_BATCH: u32 = 1000;
 /// Size only a few candidates at a time, since sizing reads both snapshots whole.
 const SIZE_BATCH: usize = 16;
-// Both budgets are under the SDK's 64 MiB message limit. Once `ConnectOptions::max_reply`
-// is here (pull request #462), derive them from it, so that they follow the connection's.
-/// The budget for a batch: far under the limit.
-const PAGE_BYTES: u64 = 8 << 20;
-/// The largest event, which goes in a batch of its own: the limit less headroom for the CBOR
-/// envelope and the extra tags the SDK's CBOR variant can use for typed numbers.
-const SINGLE_EVENT_BYTES: u64 = 60 << 20;
+/// Derives the archive's multi-event page budget and single-event cap from
+/// [`crate::ConnectOptions::max_reply`]: an eighth for a page (8 MiB at the default 64 MiB
+/// limit) and fifteen sixteenths for a single event in a batch of its own (60 MiB at 64 MiB),
+/// leaving a sixteenth of headroom for the CBOR envelope and the extra tags the SDK's CBOR
+/// variant can use for typed numbers.
+fn budgets(max_reply: u64) -> (u64, u64) {
+    let page = max_reply / 8;
+    let single_event = max_reply - max_reply / 16;
+    (page, single_event)
+}
 /// Covers the columns outside the snapshots, including the projected event and task keys.
 const ROW_OVERHEAD: u64 = 1024;
 
@@ -219,6 +222,7 @@ pub(crate) async fn archivable_events(
     let wanted =
         usize::try_from(limit).map_err(|_| StoreError::Unavailable(Box::new(CountOverflow)))?;
     let fetch = i64::from(limit) + 1;
+    let (page_bytes, single_event_bytes) = budgets(store.max_reply());
     store
         .read(|tx| async move {
             let result = async {
@@ -226,7 +230,13 @@ pub(crate) async fn archivable_events(
                     .run(Stmt::new(CANDIDATES).bind(CUTOFF, at).bind(LIMIT, fetch))
                     .await?;
                 let mut ids: Vec<RecordId> = res.take((0, "id"))?;
-                let keep = sized_prefix(&tx, &ids[..ids.len().min(wanted)]).await?;
+                let keep = sized_prefix(
+                    &tx,
+                    &ids[..ids.len().min(wanted)],
+                    page_bytes,
+                    single_event_bytes,
+                )
+                .await?;
                 let has_more = keep < ids.len();
                 ids.truncate(keep);
                 let events = if ids.is_empty() {
@@ -255,7 +265,12 @@ pub(crate) async fn archivable_events(
 }
 
 /// Count the oldest candidates that fit, in the same snapshot as their full read.
-async fn sized_prefix(tx: &Tx, ids: &[RecordId]) -> Result<usize, Fail> {
+async fn sized_prefix(
+    tx: &Tx,
+    ids: &[RecordId],
+    page_bytes: u64,
+    single_event_bytes: u64,
+) -> Result<usize, Fail> {
     let mut used = 0_u64;
     let mut keep = 0;
     for batch in ids.chunks(SIZE_BATCH) {
@@ -265,10 +280,10 @@ async fn sized_prefix(tx: &Tx, ids: &[RecordId]) -> Result<usize, Fail> {
         for (size, key) in sizes.into_iter().zip(keys) {
             let bytes = size.saturating_add(ROW_OVERHEAD);
             let next = used.saturating_add(bytes);
-            if keep != 0 && next > PAGE_BYTES {
+            if keep != 0 && next > page_bytes {
                 return Ok(keep);
             }
-            if bytes > SINGLE_EVENT_BYTES {
+            if bytes > single_event_bytes {
                 let id = EventId::new(key).map_err(|_| BadRecord::Key("event"))?;
                 return Err(StoreError::EventTooLarge { id, bytes }.into());
             }
@@ -387,7 +402,18 @@ mod tests {
 
     use muster_core::EventVerb;
 
-    use super::MARKER;
+    use super::{MARKER, budgets};
+
+    #[test]
+    fn budgets_match_production_defaults_and_scale_with_max_reply() {
+        let default = u64::try_from(crate::MAX_REPLY).unwrap();
+        assert_eq!(budgets(default), (8 << 20, 60 << 20));
+        assert_eq!(budgets(1 << 20), (128 << 10, 960 << 10));
+        for cap in [0, 1, 15, 16, 4096, 1 << 20, default, u64::MAX] {
+            let (page, single) = budgets(cap);
+            assert!(page <= single && single <= cap, "{cap}: ({page}, {single})");
+        }
+    }
 
     /// The guard as the last migration that defines it leaves it.
     const GUARD: &str = include_str!("../../../schema/migrations/0012_procedures.surql");

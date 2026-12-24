@@ -120,9 +120,9 @@ pub struct ConnectOptions {
     /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
     /// own limit on one WebSocket message. A reply past it fails every call in flight on the
     /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
-    /// with the data are sized to stay far under it (the change feed's pages come to an
-    /// eighth of it). Tests set it low to reach it with a few tasks. An embedded engine has
-    /// no messages and ignores it.
+    /// with the data are sized to stay far under it (the change feed's and archive's pages come
+    /// to an eighth of it, and a single archived event to fifteen sixteenths). Tests set it low
+    /// to reach it with a few tasks. An embedded engine has no messages and ignores it.
     pub max_reply: usize,
 }
 
@@ -1585,6 +1585,11 @@ impl SurrealStore {
     /// The bytes a page of the change feed should come to ([`ConnectOptions::feed_budget`]).
     pub(crate) fn feed_budget(&self) -> u64 {
         self.shared.options.feed_budget()
+    }
+
+    /// The largest reply the connection takes ([`ConnectOptions::max_reply`]).
+    pub(crate) fn max_reply(&self) -> u64 {
+        u64::try_from(self.shared.options.max_reply).unwrap_or(u64::MAX)
     }
 
     /// A new call's deadline.
