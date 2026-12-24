@@ -129,6 +129,16 @@ The first N4 run started straight after the seed. `latency.py seed` had written 
 
 `musterd` was then restarted and the N4 runs above were run fresh. Filed as [#236](https://github.com/aacruzgon/muster/issues/236) (`muster-74`): handle the feed page by page, and work out `ready` only for a subscription that names it. A burst like this comes with `muster import` (Phase 4), a bulk script, or writes that go on while the notifier can't keep up.
 
+A re-measure on the code of #884 (GitHub #260, `muster-93`), on the Mac with a scratch SurrealDB 4.0.1 in memory and a debug build, so a floor of what the PC does, not its N4 run: the notifier handles each page of change sets in turn and keeps what it read of a task's history. Writers going as fast as the store takes them, with the notifier following:
+
+| Writes | Writers' rate | Notifier | Last notice after the last write |
+| --- | --- | --- | --- |
+| 3,000 creates, no subscriber | 103/s | kept pace | 0.8 s |
+| 3,000 creates, a `ready` subscriber | 117/s | kept pace | 1.9 s |
+| 100 claimed tasks and 4,000 notes | 55/s | kept pace | 1.0 s |
+
+And the same writes before the notifier starts, a backlog it then drains: 2,200 change sets (100 tasks, 2,000 notes) in 8.8 s, 250/s, while writing them took 20.7 s; 6,040 (20 tasks, 6,000 notes, 300 on each task's history) in 53 s, 113/s, against 103 s of writing. So the notifier drains a backlog at twice the rate the store takes writes, and a burst is no longer left minutes behind. The N4 seed's 120 to 640 writes/s on the PC has not been rerun: `tests/latency/notifier.py run` is the way to do it ([How to run it again](#how-to-run-it-again)).
+
 ### The reaper at N4's scale
 
 Throughout the N4 runs, the reaper's pass ran out of the store's 2-second deadline on about 40% of passes ("a transaction ran out of time", then "the reaper's pass failed"): 10 of about 26 in the 13 minutes after `musterd` started fresh. Its `lease_expiring` scan (R4's `warn_leases`) reads the held tasks through `Store::tasks` with only a status. That is `TASKS_EVERYWHERE`, whose `(array::len($statuses) = 0 OR status IN $statuses)` SurrealDB 4.0.1 can't serve from an index: `EXPLAIN` shows a table scan, 1.38 to 1.53 s over 502,000 tasks run alone, against 2.3 ms for `status = 'in_progress'`. Filed as [#237](https://github.com/aacruzgon/muster/issues/237) (`muster-75`). Expiries still happen, since `expire_leases` commits first, but a failed pass sends no `lease_expiring` and records no successful pass for `muster doctor`.
