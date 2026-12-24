@@ -1221,6 +1221,40 @@ fn a_run_already_past_its_work_step_is_left_to_the_run() {
 // ---- from the audit of PR #813 ---------------------------------------------------------------
 
 /// Where `muster run` says it kept the report, and removes it.
+#[test]
+fn a_moved_runs_unreadable_evidence_is_kept_and_the_note_says_why() {
+    for (write, says) in [
+        (
+            r#"echo 'pr 17' > "$MUSTER_EVIDENCE""#,
+            "line 1: evidence is KEY=VALUE",
+        ),
+        (
+            r#"head -c 65537 /dev/zero | tr '\0' '\n' > "$MUSTER_EVIDENCE""#,
+            "it is over 64 KiB",
+        ),
+    ] {
+        let Some(r) = defined() else { return };
+        define(&r, "uwb", FREE);
+        r.json(&["--project", "uwb", "create", "t", "--procedure", "free"]);
+        let script = format!(
+            r#"{ORCH} step retry uwb-1 w >/dev/null && {write} && echo 'Built it.' > "$MUSTER_REPORT""#
+        );
+        let ran = muster_run_with(&r, &script, &[("MUSTER", env!("CARGO_BIN_EXE_muster"))]);
+        assert_eq!(ran.code, 0, "{ran:?}");
+        let path = ran
+            .stderr
+            .lines()
+            .find_map(|l| l.split_once("the evidence wasn't recorded; it is in "))
+            .map_or_else(|| panic!("{ran:?}"), |(_, path)| std::path::Path::new(path));
+        assert!(path.is_file(), "{ran:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let detail = r.json(&["show", "uwb-1", "--notes"]);
+        let note = detail["notes"][0]["body"].as_str().unwrap();
+        assert!(note.contains(says), "{says}: {note}");
+        assert!(note.ends_with("Built it.\n"), "{note}");
+    }
+}
+
 fn kept_report(ran: &Run) -> Option<String> {
     let path = ran
         .stderr

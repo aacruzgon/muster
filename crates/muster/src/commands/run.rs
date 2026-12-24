@@ -44,7 +44,8 @@
 //! after an accepted pass is only said: the run has the report. When the run is past its
 //! `work` step, or has moved since the command started (sent back to its `work` step, say),
 //! the step isn't the command's to pass: the task is released with the report as a note, and
-//! the run goes on without it. The round the run is in is read before the command starts, for
+//! the run goes on without it; an evidence file that doesn't read is kept, and the note says
+//! why its evidence isn't there. The round the run is in is read before the command starts, for
 //! that comparison.
 //!
 //! Standard output is the command's: everything here goes to stderr.
@@ -500,13 +501,20 @@ fn run_instead(
     };
     let leave = |report: &mut ReportDir, why: String| {
         say(format_args!("{why}"));
-        // The evidence the command wrote, as far as it reads, goes in the note with the report.
-        let given = read_evidence(&report.evidence()).unwrap_or_default();
+        // The evidence the command wrote goes in the note with the report. A file that doesn't
+        // read is kept, and the note says why it isn't there.
+        let evidence = match read_evidence(&report.evidence()) {
+            Ok(given) => evidence_lines(&given),
+            Err(unread) => {
+                let path = report.evidence();
+                report.keep_evidence();
+                format!("{}\n\n", RunError::Evidence { path, why: unread })
+            }
+        };
         let release = Record::Release {
             note: Some(format!(
-                "{}; {why}\n\n{}{text}",
-                ended.describe(program),
-                evidence_lines(&given)
+                "{}; {why}\n\n{evidence}{text}",
+                ended.describe(program)
             )),
             kind: NoteKind::Report,
         };
@@ -1427,6 +1435,11 @@ impl ReportDir {
                 self.file().display()
             ));
         }
+        self.keep_evidence();
+    }
+
+    /// Keeps an evidence file, if there is one, and says where it is.
+    fn keep_evidence(&mut self) {
         if std::fs::symlink_metadata(self.evidence()).is_ok() {
             self.keep = true;
             say(format_args!(
