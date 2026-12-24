@@ -37,7 +37,7 @@ A Debian 13 machine, x86_64 with 16 threads, always on: `ssh acruzgon@acruzdebia
   `muster-surreal.service` (a system unit, SurrealDB on `127.0.0.1:8000`), `musterd.service`
   (a user unit, on `100.99.23.103:7070`), the hourly backup timer. **Never touch them** or
   their data, config or passwords.
-- **The CI runners:** three sandboxed self-hosted runners (user `muster-ci`) under a memory
+- **The CI runners:** four sandboxed self-hosted runners (user `muster-ci`) under a memory
   budget that every project's CI on the PC shares ([HOST-CI-BUDGET.md](../../../../deploy/ci-runner/HOST-CI-BUDGET.md)).
 - **Checkout:** `~/Github/muster`. Workers may run here too (`rex-agent --host debian spawn`).
 - **Builds:** `CARGO_BUILD_JOBS=8`, one workspace build at a time

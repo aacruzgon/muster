@@ -1,16 +1,16 @@
 # CI runners
 
-Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on three self-hosted runners on the Debian PC, the machine that also runs `musterd` and SurrealDB. GitHub-hosted runners stopped starting this account's private-repository jobs on 13 November 2026 (the included Actions minutes ran out), and self-hosted runners use no minutes. The setup is the CI runner setup of `cs4471-dynamism` (`deploy/ci-runner/`, 23 November 2026) with Muster's names and caps; the reasoning behind each part is in that repository's README and in the comments of [`setup-runner.sh`](setup-runner.sh).
+Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on four self-hosted runners on the Debian PC, the machine that also runs `musterd` and SurrealDB. GitHub-hosted runners stopped starting this account's private-repository jobs on 13 November 2026 (the included Actions minutes ran out), and self-hosted runners use no minutes. The setup is the CI runner setup of `cs4471-dynamism` (`deploy/ci-runner/`, 23 November 2026) with Muster's names and caps; the reasoning behind each part is in that repository's README and in the comments of [`setup-runner.sh`](setup-runner.sh).
 
 | | |
 |---|---|
-| Runner names | `debian-muster-ci`, `debian-muster-ci-2`, `debian-muster-ci-3` |
-| Labels | `self-hosted`, `Linux`, `X64`, `muster-ci`; instances 1 and 2 also `heavy` ([below](#heavy-and-light-runners)) |
+| Runner names | `debian-muster-ci`, `debian-muster-ci-2`, `debian-muster-ci-3`, `debian-muster-ci-4` |
+| Labels | `self-hosted`, `Linux`, `X64`, `muster-ci`; instances 1 and 2 also `heavy`, and instance 4 `light` ([below](#heavy-and-light-runners)) |
 | User | `muster-ci`, its own group only: no sudo, no Docker, not the `muster` user that owns the live database |
 | Services | `actions.runner.aacruzgon-muster.debian-muster-ci[-N].service`, all in `ci-muster.slice`, a child of the host's CI budget, `ci.slice` ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)) |
 | Egress rule | `muster-ci-egress.service`, nftables table `inet muster_ci` |
 | Per runner | its own folder (`~/actions-runner[-N]`), cargo and rustup homes (`~/.cargo[-N]`, `~/.rustup[-N]`) and target directory (`~/target[-N]`) |
-| Jobs at a time | Three, one per runner, of which at most two are `check` or another job that needs `heavy` |
+| Jobs at a time | Four, one per runner, of which at most as many as carry `heavy` build the workspace |
 
 ## What a job can't reach
 
@@ -19,11 +19,11 @@ A job runs code from any branch or pull request, so it is contained rather than 
 - **The live database.** Each runner, and so each job, has a network namespace of its own: `127.0.0.1` in a job is the job's own loopback, so a test can start its own SurrealDB or `musterd` there, but the live SurrealDB on the PC's loopback (port 8000) is unreachable. The egress rule blocks the PC's own addresses, the home network, the tailnet (so `musterd` on 7070 too) and all IPv6. SurrealDB's data (`/var/lib/muster`) and the database's root password (`/etc/muster`) are inaccessible ([operations](../../docs/operations.md#services-on-the-pc), [security](../../docs/security.md)). `musterd`'s state, configuration, tokens and admin socket are in `acruzgon`'s home and `/run/user`, hidden with the other homes.
 - **Other projects' runners and the user's files.** `/home` shows only `muster-ci`'s home; other users' processes are invisible; the Docker sockets are unusable.
 - **The PC's Tailscale daemon.** `/run/tailscale`, which holds `tailscaled`'s world-writable socket, is inaccessible: `tailscaled` makes connections as root for callers of its LocalAPI, past the egress rule. Each runner starts after `tailscaled`, and the setup also checks inside each running runner that the socket isn't there. **A restart of `tailscaled` (a package upgrade's included) undoes this in runners already running** by replacing the folder. Run `setup-runner.sh` again for each instance to [restore the mount](HOST-CI-BUDGET.md#hiding-the-hosts-tailscaled-socket). The PC covers that on the host, outside this setup: a drop-in, `/etc/systemd/system/tailscaled.service.d/50-socket-access.conf`, makes the folder `root:acruzgon`, mode 0750, on every start of `tailscaled`, so `muster-ci` can't enter it (a new host needs the same).
-- **The user's work.** All three runners together are capped at 32 GB of memory with no swap, and slowed down from 29 GB; each is capped at 14 GB, with CPU weight 20 (the default is 100), so CI uses idle CPU and yields to everything else. They set I/O weight 20 too, which has no effect on the PC's disk today, so CI's use of the disk is not de-prioritised ([Disk priority](HOST-CI-BUDGET.md#disk-priority), follow-up CI5). Every project's CI on the PC shares one budget above that, `ci.slice`: it reclaims from 40 GB and stops at 44 GB ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)). The CPU (8 cores, 16 threads) is shared with the other projects' runners: when they run CI at once, each job takes longer.
+- **The user's work.** All four runners together are capped at 32 GB of memory with no swap, and slowed down from 29 GB; each is capped at 14 GB, with CPU weight 20 (the default is 100), so CI uses idle CPU and yields to everything else. They set I/O weight 20 too, which has no effect on the PC's disk today, so CI's use of the disk is not de-prioritised ([Disk priority](HOST-CI-BUDGET.md#disk-priority), follow-up CI5). Every project's CI on the PC shares one budget above that, `ci.slice`: it reclaims from 40 GB and stops at 44 GB ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)). The CPU (8 cores, 16 threads) is shared with the other projects' runners: when they run CI at once, each job takes longer.
 
 `setup-runner.sh` checks each of these from inside the sandbox, with the unit's own settings, before it starts a runner, and fails if any of them doesn't hold. `/var/lib/muster` and `/etc/muster` don't exist until Muster is installed on the PC ([risks](../../docs/risks.md), item 2), and a runner started before they existed doesn't hide them: **run `setup-runner.sh` again for each instance after creating them**. It then checks them too, and restarts each runner onto them.
 
-What a job can change is its runner's own state, which outlives the job: the runner's folder (including the `.env` that sets the hook), the cargo and rustup homes and the target directories, all three runners' alike, since they run as one user. A job can therefore change what later jobs run, on any branch, `main` included: CI's results are only as trustworthy as every branch it runs. The audit of a pull request is what checks that its CI ran what `main`'s `ci.yml` would have; [Reset](#operating-them) the runners if one may have been tampered with.
+What a job can change is its runner's own state, which outlives the job: the runner's folder (including the `.env` that sets the hook), the cargo and rustup homes and the target directories, all the runners' alike, since they run as one user. A job can therefore change what later jobs run, on any branch, `main` included: CI's results are only as trustworthy as every branch it runs. The audit of a pull request is what checks that its CI ran what `main`'s `ci.yml` would have; [Reset](#operating-them) the runners if one may have been tampered with.
 
 The pre-job hook ([`job-started.sh`](job-started.sh)) logs every job and refuses workflows other than `ci.yml` and `nightly.yml`, events other than `pull_request`, `push`, `schedule` and `workflow_dispatch`, and `nightly.yml` on any event but `schedule` and `workflow_dispatch`; it is a tripwire, not the boundary, since a job can turn it off for later jobs.
 
@@ -33,7 +33,7 @@ A job asks public resolvers (1.1.1.1, 9.9.9.9 and 8.8.8.8), not the PC's resolve
 
 `setup-runner.sh` installs `/etc/runner-dns/resolve/stub-resolv.conf` and `resolv.conf` in that same directory, both listing the three public resolvers with no search domains. Each runner's `75-runner-dns.conf` drop-in binds the directory over `/run/systemd/resolve`. The host's `/etc/resolv.conf` must link to either of those names under `/run/systemd/resolve`, so the same link in a job leads to the public resolver file. The mount hides resolved's Varlink socket, so glibc falls through from its `resolve` module to `dns`. The drop-in also hides Avahi's socket.
 
-Setup uses the exact paths and contents already installed by the PC's `/home/acruzgon/runner-dns.sh`, including one drop-in per unit, and leaves identical files in place. New runners get these files directly from setup. On the PC the host script also manages the D-Bus policy at `/etc/dbus-1/system.d/runner-dns.conf`, which blocks direct requests from `muster-ci` to resolved and Avahi, and the `inet runner_dns` nftables table, which restricts its DNS traffic to the three public resolvers. That table runs before `inet muster_ci` and rejects access to the 127.0.0.53 stub that Muster's egress rule allows for host-side setup. Setup installs neither: on a host without `runner-dns.sh`, a job can still ask resolved over D-Bus and send DNS queries to any public server. Use `sudo bash ~/runner-dns.sh check` on the PC to verify those host-wide protections.
+Setup uses the exact paths and contents already installed by the PC's `/home/acruzgon/runner-dns.sh`, including one drop-in per unit, and leaves identical files in place. New runners get these files directly from setup. On the PC the host script also manages the D-Bus policy at `/etc/dbus-1/system.d/runner-dns.conf`, which blocks direct requests from `muster-ci` to resolved and Avahi, and the `inet runner_dns` nftables table, which restricts its DNS traffic to the three public resolvers. That table runs before `inet muster_ci` and rejects access to the 127.0.0.53 stub that Muster's egress rule allows for host-side setup. Setup installs neither: on a host without `runner-dns.sh`, a job can still ask resolved over D-Bus and send DNS queries to any public server. Both hold for the user `muster-ci`, and so for every instance. Use `sudo bash ~/runner-dns.sh check` on the PC to verify those host-wide protections; it checks the units its own list names, so add a new instance's unit to that list.
 
 The setup's DNS and HTTPS probes run with the job's DNS mounts and network wrapper, and setup verifies the resolver file and hidden sockets inside the running unit's mount namespace. The earlier host-side downloads still use the host's network and resolver view. Run `bash deploy/ci-runner/setup-runner.sh --dry-run --instance N` from a Debian checkout to preview the three DNS files for instance `N` without sudo.
 
@@ -54,27 +54,58 @@ The kernel log shows why the PC's link goes down (`sudo journalctl -k -g 'igb|en
 ```sh
 ssh acruzdebian 'mkdir -m 700 -p ~/muster-ci-setup'
 scp ~/Github/muster/deploy/ci-runner/*.sh acruzdebian:muster-ci-setup/
-for i in 1 2 3; do
+for i in 1 2 3 4; do
   gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token \
     | ssh acruzdebian "umask 077; cat > ~/muster-ci-setup/token-$i"
 done
-ssh -t acruzdebian 'cd ~/muster-ci-setup && for i in 1 2 3; do sudo bash setup-runner.sh --instance $i token-$i || break; done'
+ssh -t acruzdebian 'cd ~/muster-ci-setup && for i in 1 2 3 4; do sudo bash setup-runner.sh --instance $i token-$i || break; done'
 ```
 
 `sudo` asks once. The script deletes each token file as it reads it. It can be run again at any time, per instance, without a token while the runner stays registered. It reinstalls the hook, the wrapper, the egress rule, Muster's slice and the unit, ensures the DNS files are in place, and repeats every check. It restarts a running runner after its current job if the unit or `ci-netns.sh` changed, or if the script can't confirm that the public resolver file is in use or the `tailscaled` socket is hidden. It verifies those mounts in the running unit. It installs `ci.slice` only if it is missing, and never rewrites it. Run on an install from before `ci.slice`, it moves each runner from `system-musterci.slice` into `ci-muster.slice` as it restarts it, and the run for the last instance stops and deletes the old slice once it is empty. Run it again after editing a file here, after a firewall change, after the PC's network changes, after creating Muster's paths on the PC, and after a restart of `tailscaled`.
 
+To add one instance to a host that has the others, such as the light runner, do the same for it alone:
+
+```sh
+ssh acruzdebian 'mkdir -m 700 -p ~/muster-ci-setup'
+scp ~/Github/muster/deploy/ci-runner/*.sh acruzdebian:muster-ci-setup/
+gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token \
+  | ssh acruzdebian 'umask 077; cat > ~/muster-ci-setup/token-4'
+ssh -t acruzdebian 'cd ~/muster-ci-setup && sudo bash setup-runner.sh --instance 4 token-4'
+```
+
+It reloads the egress rule in place, reinstalls the shared hook, wrapper and slice file, and starts the new runner; it doesn't restart the others.
+
 ## Heavy and light runners
 
-`check` builds and tests the whole workspace, and is what fills memory: up to 8 compiles and links at once (`CARGO_BUILD_JOBS` in [`ci.yml`](../../.github/workflows/ci.yml)), each up to about 0.7 GB for a binary that links SurrealDB. It runs only on a runner with the label `heavy`, which instances 1 and 2 carry, so at most two builds run at once; so do [`nightly.yml`](../../.github/workflows/nightly.yml)'s `surrealdb-newest` and `mutants`. `deny`, `links` and the nightly `deny-fresh` need only `muster-ci` and run on any of the three, instance 3 included.
+`check` builds and tests the whole workspace, and is what fills memory: up to 8 compiles and links at once (`CARGO_BUILD_JOBS` in [`ci.yml`](../../.github/workflows/ci.yml)), each up to about 0.7 GB for a binary that links SurrealDB. It runs only on a runner with the label `heavy`, which `setup-runner.sh` gives instances 1 and 2, so that at most two builds run at once; so do [`nightly.yml`](../../.github/workflows/nightly.yml)'s `surrealdb-newest` and `mutants`. The short jobs, `scope`, `deny`, `links` and `openapi`, need only `muster-ci` and run on any idle runner, as do the nightly `deny-fresh` and the report jobs.
 
-`setup-runner.sh` gives instances 1 and 2 the label when it registers them. A runner registered before the label existed gets it from a repository admin: find the runners' ids, then add the label to `debian-muster-ci` and `debian-muster-ci-2`:
+**Instance 4 is the light runner:** it carries `light` and never `heavy`, so no `check` can take it, and a short job waits at most for the other short jobs in front of it. Before it, all three runners could be an hour into a `check` while a one-minute job waited. It has the same sandbox, egress rule, slice and caps as the others. A pull request that changes nothing Rust reads runs its `check` there too ([what a pull request runs](../../docs/development/pull-requests.md#what-a-pull-request-without-rust-runs)).
+
+GitHub has no fallback in `runs-on`: a job that asks for a label no runner carries waits for up to 24 hours and then fails. So `ci.yml` asks for `light` only if a repository variable tells it to:
+
+- **Without `CI_LIGHT_RUNS_ON`** (the default), the short jobs ask for `muster-ci` alone. GitHub gives them to whichever runner is idle, instance 4 or a heavy one, and they keep running if instance 4 is stopped or was never set up.
+- **With it,** they run only on instance 4, and never hold a heavy runner for their minute. Set it once the runner shows as idle, and delete it before stopping that runner for good:
+
+```sh
+gh variable set CI_LIGHT_RUNS_ON --repo aacruzgon/muster --body '["self-hosted","muster-ci","light"]'
+gh variable delete CI_LIGHT_RUNS_ON --repo aacruzgon/muster
+```
+
+`setup-runner.sh` gives instances 1 and 2 the label `heavy`, and instance 4 `light`, when it registers them. A runner registered before the label existed gets it from a repository admin: find the runners' ids, then add the label to `debian-muster-ci` and `debian-muster-ci-2`:
 
 ```sh
 gh api repos/aacruzgon/muster/actions/runners --jq '.runners[] | [.id, .name, ([.labels[].name] | join(","))] | @tsv'
 gh api -X POST repos/aacruzgon/muster/actions/runners/<id>/labels -f 'labels[]=heavy'
 ```
 
-Add the label **before** a `ci.yml` that requires it reaches any branch: until a runner carries `heavy`, every `check` job waits for one, for up to 24 hours. The label takes effect for the next job a runner picks up, with no restart. To go back to three builds at once, add `heavy` to `debian-muster-ci-3` too.
+Add `heavy` **before** a `ci.yml` that requires it reaches any branch: until a runner carries `heavy`, every `check` job waits for one, for up to 24 hours. The label takes effect for the next job a runner picks up, with no restart.
+
+**Instance 3 carries `heavy` too, added by hand** (seen on 2026-12-23), so three builds can run at once, one more than `setup-runner.sh` sets up and [the budget](HOST-CI-BUDGET.md#the-ledger) counts: three cold checks would want about 39 GiB with their page cache, over `ci-muster.slice`'s 29G and 32G. Take the label off to go back to two, or put it back, with the runner's id from the list above:
+
+```sh
+gh api -X DELETE repos/aacruzgon/muster/actions/runners/<id>/labels/heavy
+gh api -X POST repos/aacruzgon/muster/actions/runners/<id>/labels -f 'labels[]=heavy'
+```
 
 ## Build folders
 
@@ -92,7 +123,7 @@ Each runner's target directory, with its [build folders](#build-folders), can st
 
 ## No shared compiler cache
 
-A shared sccache, so that a dependency one runner has built is not built again by the other two, was measured on the PC on 2026-11-24 and left out. The test was sccache 0.20.1 (checksummed release), a local disk cache and CI's settings (`CARGO_INCREMENTAL=0`, line-tables-only, 4 build jobs), with cold builds of the workspace's tests (`cargo test --workspace --all-features --no-run`) from two checkouts in different directories:
+A shared sccache, so that a dependency one runner has built is not built again by the others, was measured on the PC on 2026-11-24 and left out. The test was sccache 0.20.1 (checksummed release), a local disk cache and CI's settings (`CARGO_INCREMENTAL=0`, line-tables-only, 4 build jobs), with cold builds of the workspace's tests (`cargo test --workspace --all-features --no-run`) from two checkouts in different directories:
 
 | Cold build | Time | Cache hits |
 | --- | --- | --- |
@@ -103,7 +134,7 @@ A shared sccache, so that a dependency one runner has built is not built again b
 
 The PC's disk load varied between the runs (I/O pressure 20 to 70%), so the times are rough. sccache's keys include absolute paths unless `SCCACHE_BASEDIRS` strips them, as its documentation says, so every run above but the first set it. With it, but with a cargo home per runner as now, the crates that miss are the expensive ones: `surrealdb_core` and the crates built on it. With one shared cargo home, the surrealdb family still misses, and the gain is about 10% of a cold build. sccache never caches what dominates `check` anyway: links, proc macros, and clippy's check-only builds, which emit no object code. A runner's kept target directory already spares it the dependencies between jobs, so sccache would help only a runner's first build after a prune or a reset.
 
-It would also add risks. sccache's documentation says that its local disk cache supports one server at a time, and each runner's namespace would run its own. Its source shows what goes wrong: a server reads the cache's index once when it starts, so it doesn't see what the other servers add. When it starts, it deletes their half-written entries, and it evicts entries by its own count alone. Making the cache safe would take one server shared over a Unix socket, which is a new service that all three runners depend on.
+It would also add risks. sccache's documentation says that its local disk cache supports one server at a time, and each runner's namespace would run its own. Its source shows what goes wrong: a server reads the cache's index once when it starts, so it doesn't see what the other servers add. When it starts, it deletes their half-written entries, and it evicts entries by its own count alone. Making the cache safe would take one server shared over a Unix socket, which is a new service that every runner depends on.
 
 ## Switching to GitHub-hosted runners
 
@@ -121,6 +152,6 @@ sudo nft list table inet muster_ci                        # egress rule and its 
 du -sh ~muster-ci/target*                                 # build output, kept between jobs
 ```
 
-The target directories grow as branches come and go, until the hook [prunes](#pruning-the-target-directories) one. To reset what jobs can leave behind (and so what a job could have tampered with), stop the three services, delete `~muster-ci/target*`, `.cargo*`, `.rustup*` and `actions-runner*/_work`, and run `setup-runner.sh --instance N` for each.
+The target directories grow as branches come and go, until the hook [prunes](#pruning-the-target-directories) one. To reset what jobs can leave behind (and so what a job could have tampered with), stop the four services, delete `~muster-ci/target*`, `.cargo*`, `.rustup*` and `actions-runner*/_work`, and run `setup-runner.sh --instance N` for each.
 
-To remove them: stop and disable the three runner services and `muster-ci-egress.service`, delete their unit files and drop-in folders, `ci-muster.slice` (not `ci.slice`, which the other projects share) and `/usr/local/libexec/muster-ci`, remove the runners in the repository's settings (Actions > Runners), and delete the user with `userdel -r muster-ci`.
+To remove them: stop and disable the four runner services and `muster-ci-egress.service`, delete their unit files and drop-in folders, `ci-muster.slice` (not `ci.slice`, which the other projects share) and `/usr/local/libexec/muster-ci`, remove the runners in the repository's settings (Actions > Runners), and delete the user with `userdel -r muster-ci`.
