@@ -709,6 +709,24 @@ fn the_same_agents_close_of_a_later_claim_is_a_lost_lease() {
 // ---- renewal ----------------------------------------------------------------------------
 
 #[test]
+fn it_asks_for_the_default_lease_when_none_is_given() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(r#"touch "$OUT/ready"; {UNTIL_STOPPED}"#);
+    let running = bench.start(bench.muster_run(&["--task", "uwb-1"], &script));
+    bench.ticking(|| {
+        bench.wait_for("ready");
+        let claim = bench.task().claim.unwrap();
+        assert_eq!(
+            claim.lease_until.duration_since(claim.claimed_at),
+            SignedDuration::from_mins(15)
+        );
+        bench.stop();
+        let ran = running.wait();
+        assert_eq!(ran.code, 0, "{ran:?}");
+    });
+}
+
+#[test]
 fn it_renews_on_its_timer() {
     let bench = Bench::with_tasks(1);
     let script = format!(r#"touch "$OUT/ready"; {UNTIL_STOPPED}"#);

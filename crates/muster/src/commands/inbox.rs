@@ -85,6 +85,7 @@ mod tests {
             event: None,
             source: source.into(),
             created_at: rig.now(),
+            detail: None,
             health: None,
         }
     }

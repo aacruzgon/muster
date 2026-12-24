@@ -13,8 +13,10 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -937,13 +939,381 @@ class UnansweredPaneCheckTest(DeliverBase):
         self.assertEqual(seen, ["working", "working"])
         self.assertEqual(self.ra.load_status(d)["state"], "exited")
 
+    def watch(self, name, alive, thread="th-1", daemon=True, clock=None):
+        """Run NAME's Codex watcher until it ends, with `alive` answering its pane checks and a
+        daemon that never sends anything (or isn't there). THREAD None: none is found."""
+        d = self.ra.run_dir(name)
+        if thread:
+            self.ra.write_json(os.path.join(d, "codex.json"), {"thread": thread})
+        real, calls = time.time, []
+
+        class Daemon:
+            def __init__(self, **kw):
+                if not daemon:
+                    raise OSError("no daemon")
+                self.backlog = []
+
+            def result(self, *a, **kw):
+                return {"data": []}
+
+            def recv(self, timeout):
+                return None
+
+            def close(self):
+                pass
+
+        def check(meta):
+            calls.append(self.ra.load_status(d)["state"])
+            if len(calls) > 50:
+                self.fail("the watcher doesn't end")
+            return alive(len(calls))
+
+        ticks = [0]
+
+        def later():  # past the watcher's 15 s between pane checks
+            ticks[0] += 20
+            return real() + ticks[0]
+
+        with mock.patch.object(self.ra, "pane_alive", check), \
+                mock.patch.object(self.ra, "Codex", Daemon), \
+                mock.patch.object(self.ra, "find_codex_thread", lambda *a: None), \
+                mock.patch.object(self.ra.time, "time", later if not daemon else real), \
+                mock.patch.object(self.ra.time, "monotonic", clock or time.monotonic), \
+                mock.patch.object(self.ra.time, "sleep", lambda s: None):
+            self.ra.cmd_codex_watch(argparse.Namespace(name=name))
+        return calls
+
+    def test_the_codex_watchers_waits_keep_a_worker_rex_cannot_be_asked_about(self):
+        # While it looks for the thread, and while it waits for the thread's events.
+        for name, thread in (("w1", None), ("w2", "th-1")):
+            with self.subTest(thread=thread):
+                d, _ = self.make_run(name, agent="codex")
+                self.ra.set_status(d, "working")
+                calls = self.watch(name, lambda n: None if n == 1 else False, thread=thread)
+                self.assertEqual(calls, ["working", "working"])
+                self.assertEqual(self.ra.load_status(d)["state"], "exited")
+
+    def test_the_codex_watcher_ends_after_an_hour_without_an_answer_from_rex(self):
+        self.assertEqual(self.ra.CODEX_SILENT_SECONDS, 3600)
+        for name, daemon in (("s1", True), ("s2", False)):
+            with self.subTest(daemon=daemon):
+                d, _ = self.make_run(name, agent="codex")
+                self.ra.set_status(d, "working")
+                clock = [0]
+
+                def monotonic():
+                    clock[0] += 600
+                    return clock[0]
+
+                # Five unanswered checks, then an answer, which starts the hour again.
+                calls = self.watch(name, lambda n: True if n == 6 else None, daemon=daemon,
+                                   clock=monotonic)
+                self.assertEqual(len(calls), 6 + 7)
+                # Silence isn't a death: the worker stays as it was.
+                self.assertEqual(self.ra.load_status(d)["state"], "working")
+                with open(os.path.join(d, "events.log")) as f:
+                    self.assertIn("watcher Rex hasn't answered for 60 min", f.read())
+                # Once Rex answers again, `status` starts a new watcher, once.
+                started = []
+
+                def start(dd, n, m, restart=False):  # as the new watcher does, at its start
+                    started.append(n)
+                    os.unlink(os.path.join(dd, self.ra.CODEX_GAVE_UP))
+
+                with self.rex_exits(0, '{"child": {"pid": 1}}'), \
+                        mock.patch.object(self.ra, "ensure_codex_watcher", start):
+                    self.ra.snapshot(name)
+                    self.ra.snapshot(name)
+                self.assertEqual(started, [name])
+
+    def test_a_status_with_rex_down_waits_for_it_once_not_for_each_worker(self):
+        for name in ("q1", "q2"):
+            d, _ = self.make_run(name)
+            self.ra.set_status(d, "working")
+        asked, slept, code, real_sleep = [], [], [4], time.sleep
+
+        def rex(*a, check=True, timeout=None):
+            asked.append(a[-1] if a[0] == "block" else a[0])
+            return argparse.Namespace(returncode=code[0], stdout='{"child": {"pid": 1}}',
+                                      stderr="")
+
+        def sleep(s):
+            slept.append(s)
+            real_sleep(s)
+
+        with mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "PANE_GRACE", 0.3), \
+                mock.patch.object(self.ra.time, "sleep", sleep), \
+                mock.patch.object(self.ra, "live_claim", lambda dd: {"task": "t-1"}), \
+                mock.patch.object(self.ra, "muster_release_dead",
+                                  lambda *a: self.fail("released")), \
+                mock.patch.object(self.ra, "ensure_lease_keeper", lambda dd, n: None):
+            self.ra.snapshot("q1")
+            self.assertTrue(slept)
+            del asked[:], slept[:]
+            self.assertEqual(self.ra.snapshot("q2")["state"], "working")
+            # One check for the state and one for the claim; no screen or status read.
+            self.assertEqual((asked, slept), (["process", "process"], []))
+            code[0] = 0
+            self.ra.snapshot("q2")  # Rex answers again,
+            code[0] = 4
+            del slept[:]
+            self.ra.snapshot("q2")  # so the next silence gets its grace period again
+            self.assertTrue(slept)
+
+    def test_two_unanswered_checks_an_hour_apart_do_not_end_the_codex_watcher(self):
+        d, _ = self.make_run("s3", agent="codex")
+        self.ra.set_status(d, "working")
+        # Four misses, then an answer, which starts the count again too.
+        clock = iter((0, 1, 2, 3, 10, 3700))
+        answers = {5: True, 8: False}
+        calls = self.watch("s3", answers.get, clock=lambda: next(clock))
+        self.assertEqual(len(calls), 8)
+
+    def test_a_tell_to_an_agy_session_says_rex_did_not_answer(self):
+        rec = {"name": "agy-abc", "session": "session:s", "block": "block:b"}
+        for code, why in ((4, "Rex didn't answer"), (3, "its pane or program is gone")):
+            with self.subTest(code=code), self.rex_exits(code):
+                ok, note = self.ra.agy_pane_deliver(rec, "hi")
+                self.assertFalse(ok)
+                self.assertIn(why, note)
+
+    def test_an_agy_session_record_outlives_a_check_rex_cannot_answer(self):
+        path = os.path.join(self.ra.AGY_SESSIONS, "agy-abc.json")
+        os.makedirs(self.ra.AGY_SESSIONS)
+        self.ra.write_json(path, {"name": "agy-abc", "session": "session:s", "block": "block:b"})
+        with self.rex_exits(4):
+            got = self.ra.agy_sessions(include_discovered=False)
+        self.assertEqual([r["name"] for r in got], ["agy-abc"])
+        self.assertTrue(os.path.exists(path))
+        with self.rex_exits(3):
+            self.assertEqual(self.ra.agy_sessions(include_discovered=False), [])
+        self.assertFalse(os.path.exists(path))
+
+
+class CodexWatcherRestartTest(DeliverBase):
+    """A Codex watcher that gave up on a silent Rex leaves `watcher-gave-up`, and `status` or
+    `tell` starts another: one, however many ask at once, and none for a worker being closed."""
+
+    def setUp(self):
+        super().setUp()
+        self.live, self.started, self.killed = {}, [], []
+        self.pane, self.on_popen = True, None
+        test, ra = self, self.ra
+
+        class Watcher:
+            def __init__(self, cmd, **kw):
+                time.sleep(0.02)  # long enough for another caller to get here too
+                self.pid = 900000 + len(test.started)
+                test.started.append(cmd[-1])
+                test.live[self.pid] = " ".join(cmd)
+                if test.on_popen:
+                    test.on_popen()
+
+        class Subprocess:
+            Popen = Watcher
+
+            def __getattr__(self, name):
+                return getattr(subprocess, name)
+
+        for name, fake in (("subprocess", Subprocess()),
+                           ("pid_alive", lambda p: int(p) in self.live or int(p) == os.getpid()),
+                           ("proc_command", lambda p: self.live.get(int(p), "")),
+                           ("proc_start", lambda p: "started"),
+                           ("pane_alive", lambda m: self.pane),
+                           ("rex_program_status", lambda m: None),
+                           ("screen_has_trust_prompt", lambda m: False)):
+            patch = mock.patch.object(ra, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def codex(self, name, gave_up=True, state="working", **meta):
+        meta = dict({"agent": "codex", "cwd": self.tmp.name, "launch": ["env", "codex"]}, **meta)
+        d, _ = self.make_run(name, **meta)
+        self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "th-1"})
+        self.ra.set_status(d, state)
+        if gave_up:
+            open(os.path.join(d, self.ra.CODEX_GAVE_UP), "w").close()
+        return d
+
+    def recorded(self, d):
+        return self.ra.read_json(os.path.join(d, "meta.json")).get("watcher_pid")
+
+    def resume(self, name, whoami=lambda: None, daemon=lambda: None):
+        def rex(*a, check=True, timeout=None):
+            whoami()
+            ids = {"session_id": "session:s", "block_id": "block:b"}
+            return argparse.Namespace(returncode=0, stdout=json.dumps(ids), stderr="")
+
+        with mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "start_codex_daemon", lambda *a: daemon()), \
+                mock.patch.object(self.ra, "codex_extra_roots", lambda *a: None), \
+                mock.patch.object(self.ra, "exec_worker", lambda *a: None):
+            self.ra.cmd_resume(argparse.Namespace(name=name))
+
+    def close(self, name, stop_turn=lambda: None):
+        def stopped(meta, d):
+            stop_turn()
+            return "", True
+
+        def kill(pid, sig):
+            self.killed.append(pid)
+            self.live.pop(pid, None)
+
+        with mock.patch.object(self.ra, "codex_stop_turn", stopped), \
+                mock.patch.object(self.ra, "close_worker_pane", lambda *a: ""), \
+                mock.patch.object(self.ra, "keeper_pid", lambda *a: None), \
+                mock.patch.object(self.ra, "CLOSE_SETTLE", 0), \
+                mock.patch.object(self.ra.os, "kill", kill), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_close(argparse.Namespace(name=name, done=False, blocked=None,
+                                                 remove_worktree=False, force=False))
+
+    def test_statuses_at_once_start_one_watcher_where_two_unlinks_can_succeed(self):
+        d = self.codex("c1")
+        real, ready = os.unlink, threading.Barrier(6)
+
+        def unlink(path, *a, **kw):  # APFS: two processes deleting one file can both succeed
+            with contextlib.suppress(FileNotFoundError):
+                real(path, *a, **kw)
+
+        def alive(meta):
+            ready.wait(5)
+            return True
+
+        with mock.patch.object(self.ra.os, "unlink", unlink), \
+                mock.patch.object(self.ra, "pane_alive", alive), \
+                mock.patch.object(self.ra, "pane_gone", lambda d, meta: (False, meta)):
+            threads = [threading.Thread(target=self.ra.snapshot, args=("c1",)) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(self.started, ["c1"])
+        self.assertEqual(self.recorded(d), 900000)
+
+    def test_a_status_while_resume_starts_the_worker_leaves_it_one_watcher(self):
+        # Before `resume` writes meta.json (Rex restores a pane under its old id), and after.
+        for name, when in (("r1", "whoami"), ("r2", "daemon")):
+            with self.subTest(when=when):
+                d = self.codex(name)
+                del self.started[:]
+                self.resume(name, **{when: lambda: self.ra.snapshot(name) and None})
+                self.assertEqual(self.started, [name])
+                self.assertIn(self.recorded(d), self.live)
+
+    def test_a_revive_keeps_the_watcher_a_status_started_meanwhile(self):
+        d = self.codex("v1", window="w1")
+
+        def command(name, dd, meta):
+            self.ra.snapshot("v1")
+            return ["codex"], ""
+
+        def rex(*a, check=True, timeout=None):
+            return argparse.Namespace(returncode=0, stdout='{"window_id": "w2"}', stderr="")
+
+        with mock.patch.object(self.ra, "revive_command", command), \
+                mock.patch.object(self.ra, "revive_pool_reserve", lambda *a: (None, "", False)), \
+                mock.patch.object(self.ra, "release_pool", lambda r: None), \
+                mock.patch.object(self.ra, "session_layout", lambda s: ([], [])), \
+                mock.patch.object(self.ra, "pane_process", lambda *a: {}), \
+                mock.patch.object(self.ra, "is_plain_shell", lambda i: True), \
+                mock.patch.object(self.ra, "REVIVE_SETTLE", 0), \
+                mock.patch.object(self.ra, "rex", rex), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_revive(argparse.Namespace(names=["v1"], session=None, dry_run=False))
+        self.assertEqual(self.started, ["v1"])
+        self.assertEqual(self.recorded(d), 900000)
+
+    def test_a_status_while_close_stops_the_turn_starts_no_watcher(self):
+        d = self.codex("k1")
+        self.close("k1", stop_turn=lambda: self.ra.snapshot("k1"))
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.ra.load_status(d)["state"], "closed")
+
+    def test_close_stops_a_watcher_a_status_is_starting(self):
+        d = self.codex("k2")
+        closing = threading.Thread(target=self.close, args=("k2",))
+
+        def close_meanwhile():  # the watcher runs, its pid not yet in meta.json
+            closing.start()
+            closing.join(0.5)
+
+        self.on_popen = close_meanwhile
+        self.ra.snapshot("k2")
+        closing.join(10)
+        self.assertEqual(self.killed, [900000])
+        self.assertEqual(self.ra.load_status(d)["state"], "closed")
+
+    def test_a_status_as_the_watcher_gives_up_does_not_lose_the_restart(self):
+        d = self.codex("l1", gave_up=False, watcher_pid=4242)
+        self.live[4242] = "rex-agent codex-watch l1"
+        real = self.ra.write_atomic
+
+        def write(path, *a, **kw):
+            real(path, *a, **kw)
+            if path.endswith(self.ra.CODEX_GAVE_UP):  # written, and the watcher not yet gone
+                self.pane = True
+                self.ra.snapshot("l1")
+                self.pane = None
+
+        class Daemon:
+            def __init__(self, **kw):
+                self.backlog = []
+
+            def result(self, *a, **kw):
+                return {"data": []}
+
+            def recv(self, timeout):
+                return None
+
+            def close(self):
+                pass
+
+        clock = iter(range(0, 10 ** 6, 1000))
+        self.pane = None
+        with mock.patch.object(self.ra, "write_atomic", write), \
+                mock.patch.object(self.ra, "Codex", Daemon), \
+                mock.patch.object(self.ra.time, "monotonic", lambda: next(clock)):
+            self.ra.cmd_codex_watch(argparse.Namespace(name="l1"))
+        del self.live[4242]
+        self.pane = True
+        self.ra.snapshot("l1")
+        self.assertEqual(self.started, ["l1"])
+        # The new watcher removes the marker as it starts.
+        self.assertTrue(os.path.exists(os.path.join(d, self.ra.CODEX_GAVE_UP)))
+        self.pane = False
+        with mock.patch.object(self.ra, "Codex", Daemon):
+            with mock.patch.object(self.ra.time, "time", iter(range(0, 10 ** 6, 20)).__next__):
+                self.ra.cmd_codex_watch(argparse.Namespace(name="l1"))
+        self.assertFalse(os.path.exists(os.path.join(d, self.ra.CODEX_GAVE_UP)))
+
+    def test_no_watcher_for_a_closed_worker_or_a_pane_that_is_not_alive(self):
+        self.codex("n1", state="closed")
+        self.ra.snapshot("n1")
+        self.codex("n2", state="done")
+        for self.pane in (False, None):
+            self.ra.snapshot("n2")
+        self.assertEqual(self.started, [])
+
+    def test_a_tell_starts_a_watcher_that_gave_up(self):
+        self.codex("t1", codex_sock=os.path.join(self.tmp.name, "sock"), state="done")
+        with mock.patch.object(self.ra, "codex_deliver", lambda *a, **kw: "started a turn"), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None):
+            note = self.ra.deliver("t1", "go on", sender="orch")
+        self.assertEqual(note, "codex worker t1: started a turn")
+        self.assertEqual(self.started, ["t1"])
+
+
 class StatusNoCheckTest(DeliverBase):
     """`status --no-check`, which the Rex picker asks another host's task ids with."""
 
     def test_status_no_check_reads_the_runs_without_waiting_on_any_pane(self):
         # Two gone workers cost a checking `status` 2 s each, past the Rex picker's 4 s limit.
+        # Over 5 s old and on turn 0: a checking `status` also reads its screen for a trust prompt.
         for name in ("n1", "n2"):
-            d, _ = self.make_run(name)
+            d, _ = self.make_run(name, created=time.time() - 60)
             self.ra.set_status(d, "working")
             self.ra.write_json(os.path.join(d, "muster.json"), {"task": "t-" + name})
         out = io.StringIO()

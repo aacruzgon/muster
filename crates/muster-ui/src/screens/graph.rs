@@ -12,8 +12,8 @@ use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, attention_line, chip, keys_and_address, more_marker, section, tab_row,
-    too_narrow, wrap,
+    NARROW_BELOW, Screen, chip, keys_and_address, more_marker, section, tab_row, team, too_narrow,
+    wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
 use crate::frontier::{Band, Frontier, HOPS, Node, frontier};
@@ -88,7 +88,7 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         draw_text(m, c, &picture, options)
     } else {
         tab_row(m, c, Screen::Graph);
-        attention_line(m, c);
+        team::overview_line(m, c);
         draw_wide(m, c, picture, options)
     };
     let keys: &[(&str, &str)] = if c.width() < NARROW_BELOW {

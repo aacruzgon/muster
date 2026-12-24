@@ -120,9 +120,9 @@ pub struct ConnectOptions {
     /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
     /// own limit on one WebSocket message. A reply past it fails every call in flight on the
     /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
-    /// with the data are sized to stay far under it (the change feed's pages come to an
-    /// eighth of it). Tests set it low to reach it with a few tasks. An embedded engine has
-    /// no messages and ignores it.
+    /// with the data are sized to stay far under it (the change feed's and archive's pages come
+    /// to an eighth of it, and a single archived event to fifteen sixteenths). Tests set it low
+    /// to reach it with a few tasks. An embedded engine has no messages and ignores it.
     pub max_reply: usize,
 }
 
@@ -1585,6 +1585,11 @@ impl SurrealStore {
     /// The bytes a page of the change feed should come to ([`ConnectOptions::feed_budget`]).
     pub(crate) fn feed_budget(&self) -> u64 {
         self.shared.options.feed_budget()
+    }
+
+    /// The largest reply the connection takes ([`ConnectOptions::max_reply`]).
+    pub(crate) fn max_reply(&self) -> u64 {
+        u64::try_from(self.shared.options.max_reply).unwrap_or(u64::MAX)
     }
 
     /// A new call's deadline.
@@ -3230,7 +3235,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:16 SET name = '0016_future', applied_at = time::now()",
+                "CREATE schema_migration:17 SET name = '0017_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3241,14 +3246,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(16),
-                        binary: crate::SchemaVersion(15),
+                        database: crate::SchemaVersion(17),
+                        binary: crate::SchemaVersion(16),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:16; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:17; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3781,7 +3786,8 @@ pub(crate) mod tests {
                     "0012_procedures",
                     "0013_task_serves",
                     "0014_search_index_cap",
-                    "0015_claim_lease"
+                    "0015_notice_detail",
+                    "0016_claim_lease"
                 ]
             );
             let denied = conn

@@ -181,6 +181,7 @@ impl Watch {
                     event: None,
                     source: format!("{}@{at}", change.check),
                     created_at: *at,
+                    detail: None,
                     health: Some(change.clone()),
                 })
             })

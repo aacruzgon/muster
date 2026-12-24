@@ -1892,6 +1892,7 @@ fn a_notice_view_shows_its_notice_and_a_health_change_by_name() {
         event: None,
         source: "notifier_lag@2026-11-24T00:00:00Z".into(),
         created_at: t0(),
+        detail: None,
         health: Some(muster_core::HealthChange {
             check: "notifier_lag".into(),
             level: muster_core::HealthLevel::Warn,

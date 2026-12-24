@@ -1,49 +1,49 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
-  ◆ 2 need you    interrupts this hour 1 of 4 · queued 3 · shelved 0    push: rex
+  ◆ 2 need you    interrupts this hour 1 of 4 · queued 3 · shelving: not built    push: rex
 
- SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION ───────────────────────────────    YOUR ATTENTION BUDGET default ───────────
+ SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION tiers not applied ─────────────    YOUR ATTENTION BUDGET default ───────────
                                                                                         interrupts
                                                                                         per hour    1 used of 4 · ISA-18.2 mana…
 
                                                                                         mix, unread high                   5%   1
  93                  21                  3                   1                                      medium                14%   3
  events              notices             queued              interrupts                             low                   81%  17
- Muster recorded     written to you      for your next look  pushed at once                         bar = actual · tick = targe…
+ Muster recorded     written to you      tier · not applied  tier · not applied                     bar = actual · tick = targe…
  1268 notices to every inbox since musterd started
                                                                                         floods      1, grouped: 12 notices in 5…
                                                                                         chatter     notifier cursor 3× → held a…
 
- RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO every item needs a response, or it is n│tEVERY INBOX muster_inbox_unread ─────────
- kind              first to   reaches you when       you respond    shelvetier        │ agent                              unread
- ◆ blocked on per… orchestra… it can't decide it (n… answer, unblo… no    QUEUE       │ mac:human                              21
- ● health fail     both       at once, also in quie… muster doctor  1 h   INTERRUPT   │ mac:uwb-fw-ota                          2
- ▲ health warn     orchestra… still warn at your ne… schedule       yes   QUEUE       │ debian:codex-c4-run                     1
- ✕ expired         orchestra… same task twice in 6 h look at the w… yes   QUEUE       │ mac:alancruz-ad                         0
- ● orchestrator s… UI rule    10 m silent with work… open its pane  no    INTERRUPT   │ mac:r4-notifier                         0
- ● can't vouch     UI rule    30 s without an answer muster doctor  no    SCREEN      │ push target and last push per agent: not
- · health ok · bl… orchestra… never: a recovery, a … —              —     RECORD      │ available yet · the API keeps them the
- · lease_expiring… the holder never: the holder's o… —              —     RECORD      │ agent's own (DESIGN.md §8, item 6)
- · ready/claimed/… orchestra… never: debrief only    —              —     RECORD      │
- ◆ ask · later     orchestra… escalated, or due in … answer         no    QUEUE       │ SHELVED AND SCHEDULED ───────────────────
- ◆ close gate · l… orchestra… evidence short after … approve, reop… no    QUEUE       │ ◷ mus-132 deferred… Dec 08 18:00 deferral
- ▲ no_progress · … orchestra… second time for a cla… look           yes   AMBIENT     │ ◷ mus-133 deferred… Jan 07 17:42 deferral
- tiers: INTERRUPT pushed now · QUEUE waits for your next look · AMBIENT strips and vit│lnot available yet · shelving, which expi…
+ RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built ─────────────────  │ EVERY INBOX muster_inbox_unread ─────────
+ kind              first to*  reaches you when      you respond   shelve* tier        │ agent                              unread
+ ◆ blocked on per… orchestra… it can't decide it (… answer, unbl… no      QUEUE       │ mac:human                              21
+ ● health fail     both       at once, unless quiet muster doctor 1 h     INTERRUPT   │ mac:uwb-fw-ota                          2
+ ▲ health warn     orchestra… still warn at your n… schedule      yes     QUEUE       │ debian:codex-c4-run                     1
+ ✕ expired         orchestra… twice in 6 h, same t… look at the … yes     QUEUE       │ mac:alancruz-ad                         0
+ ● orchestrator s… UI rule    10 m silent with wor… open its pane no      INTERRUPT   │ mac:r4-notifier                         0
+ ● can't vouch     UI rule    30 s without an answ… muster doctor no      SCREEN      │ push target and last push per agent: not
+ · health ok · bl… orchestra… never: a recovery, a… —             —       RECORD      │ available yet · the API keeps them the
+ · lease_expiring… the holder never: the holder's … —             —       RECORD      │ agent's own (DESIGN.md §8, item 6)
+ · ready/claimed/… orchestra… never: debrief only   —             —       RECORD      │
+ ◆ ask · later     orchestra… escalated, or due in… answer        no      QUEUE       │ SHELVED AND SCHEDULED ───────────────────
+ ◆ close gate · l… orchestra… evidence short after… approve, reo… no      QUEUE       │ ◷ mus-132 deferred… Dec 08 18:00 deferral
+ ▲ no_progress · … orchestra… second time for a cl… look          yes     AMBIENT     │ ◷ mus-133 deferred… Jan 07 17:42 deferral
+ tiers, not applied: INTERRUPT would push now · QUEUE would wait for your next look   │ not available yet · shelving, which expi…
+ * Design, not built: shelving, and the routing in gray under first to (a holder's    │
+ own notices do go to it alone). musterd pushes each notice by your push target's     │
+ own settings, whatever its tier; a webhook's quiet hours hold a health fail unless   │
+ it sets quiet_allow_health_fail. Gray rows are kinds /v1 doesn't write yet. Every    │
+ item needs a response, or it is not sent: the design's rule. AMBIENT strips and      │
+ vitals · RECORD debrief only.                                                        │
                                                                                       │
  YOUR INBOX 21 unread as 8 items · read to #1870 ───────────────────────────────────  │
- ● #2011 17:31 health    push failures fail: webhook:p…  interrupt · health fail: a…  │
- ◆ #2004 17:16 blocked   mus-61 · read_password: strip…  queue · waits for your nex…  │
- ◆ #1997 16:38 blocked   uwb-142 · Need measured heigh…  queue · waits for your nex…  │
+ ● #2011 17:31 health    push failures fail: webhook:pho…  interrupt · a health fail  │
+ ◆ #2004 17:16 blocked   mus-61 · read_password: strip…  queue · still blocked on y…  │
+ ◆ #1997 16:38 blocked   uwb-142 · Need measured heigh…  queue · still blocked on y…  │
  ▲ #1990 16:23 chatter   notifier cursor warn→ok→warn · 3×       queue · held as one  │
  · #1969 16:00 group     12 notices in 5m · 12 ready     record · shown once for 12…  │
  · #1885 15:24 health    notifier lag ok: p95 9 s (131 …  record · paired with #1878  │
  · #1878 15:10 health    notifier lag warn: p95 22 s (…  record · cleared itself at…  │
  ✕ #1871 14:20 expired   gfs-208: the lease expired      ambient · the orchestrator…  │
-                                                                                      │
-                                                                                      │
-                                                                                      │
-                                                                                      │
-                                                                                      │
-                                                                                      │
                                                                                       │
                                                                                       │
                                                                                       │

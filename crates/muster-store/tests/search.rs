@@ -985,20 +985,24 @@ fn migration_0014_cuts_the_indexes_of_rows_written_before_it_even_on_a_second_ru
             "{first}"
         );
         let _ = server.sql(first).await.unwrap();
-        let report = migrate::migrate(&admin).await.unwrap();
+        let to_0014 = &MIGRATIONS[..14];
+        let report = migrate::migrate_with(&admin, to_0014, MigrateOptions::default())
+            .await
+            .unwrap();
         assert_eq!(report.before, Some(SchemaVersion(13)));
-        assert_eq!(report.applied, [14, 15].map(SchemaVersion));
+        assert_eq!(report.applied, [SchemaVersion(14)]);
         assert_eq!(found().await, [1, 1, 0, 0]);
 
         // The whole file once more, through the runner, which waits for the builds.
-        let _ = server
-            .sql("DELETE schema_migration:14; DELETE schema_migration:15;")
+        let _ = server.sql("DELETE schema_migration:14;").await.unwrap();
+        let again = migrate::migrate_with(&admin, to_0014, MigrateOptions::default())
             .await
             .unwrap();
-        let again = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(again.applied, [14, 15].map(SchemaVersion));
+        assert_eq!(again.applied, [SchemaVersion(14)]);
         assert_eq!(found().await, [1, 1, 0, 0]);
-        // And musterd's store, which checks the schema, opens on it and searches it.
+        // And musterd's store, which checks the schema, opens on it and searches it, with the
+        // migrations since.
+        let _ = migrate::migrate(&admin).await.unwrap();
         let store = store_on(&server).await;
         let key: ProjectKey = "p".parse().unwrap();
         assert_eq!(search(&store, Some(&key), "zebra otter").await.len(), 1);
@@ -1091,7 +1095,10 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
         // Of the migrations after it, only 0014 rebuilds indexes (the body's and the
         // notes'), and these rows read as they did.
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.applied, [10, 11, 12, 13, 14, 15].map(SchemaVersion));
+        assert_eq!(
+            report.applied,
+            [10, 11, 12, 13, 14, 15, 16].map(SchemaVersion)
+        );
         assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.
         let store = store_on(&server).await;

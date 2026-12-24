@@ -26,16 +26,16 @@ use ratatui_core::layout::Rect;
 
 use super::machines::{self, Form as MachineForm};
 use super::{
-    Screen, TOO_OLD, attention_line, calm_head, check_mark, failing_lines, idle_words, key_row,
-    more_marker, not_yet, push_words, responder_words, section, tab_row, unread_words, window,
-    wrap,
+    Screen, TOO_OLD, calm_head, check_mark, failing_lines, idle_words, key_row, more_marker,
+    not_yet, push_words, responder_words, section, silent_lines, tab_row, team, unread_words,
+    window, wrap,
 };
 use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
 use crate::markdown;
 use crate::model::{
-    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER,
-    SEEN_WITHIN, Strip, Yours, short,
+    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, Orchestrator,
+    ProjectTeam, QUIET_AFTER, SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
 
@@ -46,7 +46,7 @@ const fn left_width(cols: u16) -> u16 {
 
 pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     tab_row(m, c, Screen::Overview);
-    attention_line(m, c);
+    team::overview_line(m, c);
     let top = 3;
     let rows = c.height().saturating_sub(top + 1);
     let w = c.width();
@@ -116,9 +116,11 @@ const LEAST_STRIPS: u16 = 2;
 /// The narrowest column that holds two vitals side by side.
 const TWO_VITALS: u16 = 52;
 
-/// The rows of the agents' column apart from its strips: its head, the first
-/// responder, the gap under it and the ready queue's line.
-const AGENTS_CHROME: u16 = 4;
+/// The rows of the agents' column apart from its strips: its head, the bands, the gap
+/// under them and the ready queue's line.
+fn agents_chrome(m: &Model<'_>) -> u16 {
+    band_rows(m).saturating_add(3)
+}
 
 /// Two columns: the agents, and the right column folded under them. When both fit
 /// whole, that is what is drawn. Else the right column takes a shorter form, its
@@ -128,7 +130,8 @@ fn folded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
     let rows = rows_from(c, y);
     let each = strip_rows(form_of(m)) + 1;
     let n = u16::try_from(m.strips.len()).unwrap_or(u16::MAX);
-    let need = AGENTS_CHROME.saturating_add(n.saturating_mul(each).max(1));
+    let chrome = agents_chrome(m);
+    let need = chrome.saturating_add(n.saturating_mul(each).max(1));
     // The rows the agents have over a column of this form, and the blank between.
     let room = |c: &Canvas, under: Under| {
         let mut scratch = c.scratch();
@@ -143,7 +146,7 @@ fn folded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
     let mut left = room(c, under);
     if left < need {
         // The fewest rows with that many strips and the "+N more" under them.
-        let holding = |strips: u16| need.min(AGENTS_CHROME + 1 + strips * each);
+        let holding = |strips: u16| need.min(chrome + 1 + strips * each);
         for (machines, horizon) in FOLDED {
             under = Under {
                 machines,
@@ -329,8 +332,71 @@ fn frame(c: &mut Canvas, x: u16, y: u16, w: u16, h: u16, ink: Ink) {
     }
 }
 
-/// The all-clear (02): the calm stated in words, and the receipt that backs it.
+/// What the all-clear gives up on a short pane, so that what would break the calm,
+/// and where that is pushed, stay on the screen.
+#[derive(Debug, Clone, Copy)]
+struct Squeeze {
+    /// The two silence rules of several orchestrators, in one line.
+    fold: bool,
+    /// The blank rows dropped: the one over what would break the calm, then the one
+    /// over the receipt.
+    gaps: u8,
+    /// The receipt's lines kept beside its warnings and failures; the rest are counted.
+    calm: usize,
+}
+
+/// One line of the receipt: how it went, what was checked, and its source.
+type Check = (Option<CheckLevel>, String, String);
+
+/// The all-clear (02), cut no more than it takes to hold its escalation line: the
+/// silence rules fold first, then the blank rows go, then receipt lines that warn of
+/// nothing.
 fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+    let receipt = receipt(m);
+    let calm = receipt.iter().filter(|line| !warns(line)).count();
+    let whole = Squeeze {
+        fold: false,
+        gaps: 0,
+        calm,
+    };
+    let tight = Squeeze {
+        fold: true,
+        gaps: 2,
+        calm: 0,
+    };
+    let squeeze = [(false, 0), (true, 0), (true, 1), (true, 2)]
+        .map(|(fold, gaps)| Squeeze {
+            fold,
+            gaps,
+            ..whole
+        })
+        .into_iter()
+        // Leaving out one line alone saves no row: the count takes its place.
+        .chain(
+            (0..calm.saturating_sub(1))
+                .rev()
+                .map(|calm| Squeeze { calm, ..tight }),
+        )
+        .find(|s| {
+            let pushed = calm_column(m, &mut c.scratch(), x, y, w, &receipt, *s).0;
+            // The key row is the pane's last.
+            pushed + 1 < c.height()
+        })
+        .unwrap_or(tight);
+    calm_column(m, c, x, y, w, &receipt, squeeze).1
+}
+
+/// The calm stated in words, and the receipt that backs it. Returns the row of the
+/// escalation line, and the row after the column.
+fn calm_column(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    x: u16,
+    y: u16,
+    w: u16,
+    receipt: &[Check],
+    squeeze: Squeeze,
+) -> (u16, u16) {
     let vouch = matches!(m.freshness, Freshness::Live { .. });
     let (head, ink) = calm_head(m);
     c.text_in(x, y, &head, w, Pen::bold(ink));
@@ -351,6 +417,7 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     } else {
         y
     };
+    let y = silent_lines(m, c, x, y + 1, w) - 1;
     let checked = m.snapshot.answered_at.map_or_else(
         || "never answered".to_owned(),
         |at| {
@@ -362,26 +429,45 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         },
     );
     c.text_in(x, y + 1, &checked, w, Pen::new(Ink::Fg3));
-    let mut y = y + 3;
+    let mut y = y + if squeeze.gaps < 2 { 3 } else { 2 };
     section(c, x, y, w, "RECEIPT: WHAT WAS CHECKED", &[]);
     y += 1;
-    for (level, text, source) in receipt(m) {
-        receipt_line(c, x, y, w, level, &text, &source, vouch);
+    let shown = kept(receipt, squeeze.calm);
+    for (level, text, source) in &shown {
+        receipt_line(c, x, y, w, *level, text, source, vouch);
         y += 1;
     }
-    y += 1;
+    let left_out = receipt.len() - shown.len();
+    if left_out > 0 {
+        let more = format!("+{left_out} more, no warning");
+        c.text_in(x + 2, y, &more, w.saturating_sub(2), Pen::new(Ink::Fg3));
+        y += 1;
+    }
+    y = paused(m, c, x, y, w);
+    y += u16::from(squeeze.gaps < 1);
     section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
     y += 1;
-    for rule in [
+    let silence = short(SEEN_WITHIN);
+    let silent = format!("1st responder silent {silence}, work waiting");
+    let either = format!("1st responder silent {silence}, or a project's");
+    let mut rules = vec![
         "a worker blocks on a person",
         "a health check reaches fail",
         "an answer over 30 s old: it can't vouch",
-    ] {
+    ];
+    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
+    match (m.team.several().is_some(), squeeze.fold) {
+        (false, _) => rules.push(&silent),
+        (true, false) => rules.extend([&silent, "a busy project's 1st quiet, another live"]),
+        (true, true) => rules.push(&either),
+    }
+    for rule in rules {
         c.text(x, y, "·", Pen::new(Ink::Fg3));
         c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
         y += 1;
     }
     // The escalation path that works while the UI is closed: your push target.
+    let pushed = y;
     let at = c.text(x, y, "→ pushed while closed  ", Pen::new(Ink::Fg2));
     let (text, ink) = match m.push() {
         Yours::Known(Some(target)) => (format!("to {target}"), Ink::Fg),
@@ -412,12 +498,33 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     y += 1;
     let at = c.text(x, y, "estimate    ", Pen::new(Ink::Fg3));
     not_yet(c, at, y, (x + w).saturating_sub(at), "");
-    y + 1
+    (pushed, y + 1)
+}
+
+/// Whether a receipt line is a warning or a failure, which is never left out.
+const fn warns(line: &Check) -> bool {
+    matches!(line.0, Some(CheckLevel::Warn | CheckLevel::Fail))
+}
+
+/// The receipt's warnings and failures and `calm` of its other lines, in its order;
+/// the checks not made are the first left out.
+fn kept(receipt: &[Check], calm: usize) -> Vec<&Check> {
+    let mut others: Vec<usize> = (0..receipt.len())
+        .filter(|i| !warns(&receipt[*i]))
+        .collect();
+    others.sort_by_key(|i| receipt[*i].0.is_none());
+    others.truncate(calm);
+    receipt
+        .iter()
+        .enumerate()
+        .filter(|(i, line)| warns(line) || others.contains(i))
+        .map(|(_, line)| line)
+        .collect()
 }
 
 /// The receipt's lines: each a check that would have put something in front of the
 /// human, with its source. `None` is a check not made, and its source says why.
-fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
+fn receipt(m: &Model<'_>) -> Vec<Check> {
     let ok_if = |good: bool| {
         Some(if good {
             CheckLevel::Ok
@@ -490,8 +597,70 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
             format!("not available yet · {}", DoctorCheck::HealthWatch)
         },
     ));
-    out.push(responder_check(m));
+    out.extend(responder_checks(m));
     out
+}
+
+/// The receipt's lines on who answers. With several current orchestrators, a check of
+/// each project with active work; else the one first responder's, and a warning for
+/// each project with active work that nobody watches.
+fn responder_checks(m: &Model<'_>) -> Vec<Check> {
+    let source = || "GET /v1/agents".to_owned();
+    let several = m.team.several().is_some();
+    let warnings = m
+        .team
+        .uncovered(m.now)
+        // With one, the line on it says it is quiet.
+        .filter(move |(_, first)| several || first.is_none())
+        .map(|(p, first)| {
+            let mut words = team::warning(m, p, first);
+            if first.is_some() {
+                let claims = p.holding.len();
+                let plural = if claims == 1 { "claim" } else { "claims" };
+                words = format!("{words}, {claims} {plural}");
+            }
+            (Some(CheckLevel::Warn), words, source())
+        });
+    if !several {
+        return std::iter::once(responder_check(m))
+            .chain(warnings)
+            .collect();
+    }
+    let warnings: Vec<_> = warnings.collect();
+    let active = || m.team.projects.iter().filter(|p| p.active());
+    let uncovered: Vec<&ProjectTeam> = m.team.uncovered(m.now).map(|(p, _)| p).collect();
+    let covered: Vec<&str> = active()
+        .filter(|p| !uncovered.iter().any(|u| u.key == p.key))
+        .map(|p| p.key.as_str())
+        .collect();
+    let words = if !covered.is_empty() {
+        Some(format!("first responders active · {}", covered.join(", ")))
+    } else if active().next().is_none() {
+        Some("no project has active work".to_owned())
+    } else {
+        None
+    };
+    words
+        .map(|words| (Some(CheckLevel::Ok), words, source()))
+        .into_iter()
+        .chain(warnings)
+        .collect()
+}
+
+/// With several current orchestrators, the paused projects on one gray line under the
+/// receipt, cut where they don't fit: they are checked by nothing above. Returns the
+/// row after it.
+fn paused(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+    let paused = team::paused(m);
+    if m.team.several().is_none() || paused.is_empty() {
+        return y;
+    }
+    let [long, short] = ["1st quiet", "quiet"]
+        .map(|quiet| format!("paused: {}", team::paused_words(m, &paused, quiet)));
+    let fits = crate::canvas::width(&long) <= usize::from(w);
+    let words = if fits { long } else { short };
+    c.text_in(x, y, &words, w, Pen::new(Ink::Fg3));
+    y + 1
 }
 
 /// The receipt's line on the first responder: active when it was seen within
@@ -854,11 +1023,11 @@ const fn strip_rows(form: Form) -> u16 {
     }
 }
 
-/// The agents' column, in at most `rows` rows: the first responder's band, then one
-/// strip per claim. When the strips don't fit, the list shows those that do, from
-/// where it is scrolled to, and counts the rest over and under them. When they all
-/// fit on a tall pane, each shares the rows to spare for more of its note and older
-/// ones.
+/// The agents' column, in at most `rows` rows: the first responder's band, or a band
+/// per current orchestrator when there are several, then one strip per claim. When the
+/// strips don't fit, the list shows those that do, from where it is scrolled to, and
+/// counts the rest over and under them. When they all fit on a tall pane, each shares
+/// the rows to spare for more of its note and older ones.
 fn agents(
     m: &Model<'_>,
     c: &mut Canvas,
@@ -887,19 +1056,7 @@ fn agents(
             (&format!(" · {order}"), Pen::new(Ink::Fg3)),
         ],
     );
-    let mut y = y + 1;
-    c.panel(Rect::new(x, y, w, 1), Ink::AgentBg);
-    let at = c.spans(
-        x + 1,
-        y,
-        &[
-            ("◑ ", Pen::new(Ink::Agent)),
-            ("first responder  ", Pen::bold(Ink::Agent)),
-        ],
-    );
-    let (responder, ink) = responder_words(m, false);
-    c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
-    y += 2;
+    let mut y = bands(m, c, x, y + 1, w) + 1;
     if m.strips.is_empty() {
         c.text(
             x + 1,
@@ -914,7 +1071,7 @@ fn agents(
     let shown = window(
         total,
         base + 1,
-        rows.saturating_sub(AGENTS_CHROME),
+        rows.saturating_sub(agents_chrome(m)),
         1,
         1,
         c.agents_from(),
@@ -928,7 +1085,7 @@ fn agents(
         }
         _ => 0,
     };
-    // Over the strips, in the gap under the first responder.
+    // Over the strips, in the gap under the bands.
     more_marker(c, x + 1, y - 1, w - 1, shown.start, true);
     for s in m.strips.iter().take(shown.end).skip(shown.start) {
         y = strip(m, c, s, x, y, w, form, extra) + 1;
@@ -960,6 +1117,99 @@ fn agents(
         most: u16::try_from(total - shown.len()).unwrap_or(u16::MAX),
     });
     y
+}
+
+/// The most bands the agents' column draws before it counts the rest.
+const BANDS: usize = 3;
+
+/// The band at the head of the agents' column: the first responder's, or with several
+/// current orchestrators one line each, at most [`BANDS`]. Returns the row after.
+fn bands(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+    let Some(current) = m.team.several() else {
+        c.panel(Rect::new(x, y, w, 1), Ink::AgentBg);
+        let at = c.spans(
+            x + 1,
+            y,
+            &[
+                ("◑ ", Pen::new(Ink::Agent)),
+                ("first responder  ", Pen::bold(Ink::Agent)),
+            ],
+        );
+        let (responder, ink) = responder_words(m, false);
+        c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
+        return y + 1;
+    };
+    let mut shown: Vec<&Orchestrator> = current.iter().copied().take(BANDS).collect();
+    // The one the attention line names always has a band: the last, where its own
+    // would be past it.
+    let named = team::answering(m, &current).0;
+    if shown.iter().all(|o| o.member.agent != named.member.agent)
+        && let Some(last) = shown.last_mut()
+    {
+        *last = named;
+    }
+    let mut y = y;
+    for o in shown {
+        band(m, c, o, x, y, w);
+        y += 1;
+    }
+    if current.len() > BANDS {
+        let more = format!("+{} more → 3 Agents", current.len() - BANDS);
+        let end = c.text_in(x + 1, y, &more, w.saturating_sub(1), Pen::new(Ink::Fg3));
+        c.hot(
+            Rect::new(x + 1, y, end.saturating_sub(x + 1), 1),
+            Target::Key('3'),
+        );
+        y += 1;
+    }
+    y
+}
+
+/// The rows [`bands`] takes.
+fn band_rows(m: &Model<'_>) -> u16 {
+    m.team.several().map_or(1, |current| {
+        let rows = current.len().min(BANDS) + usize::from(current.len() > BANDS);
+        u16::try_from(rows).unwrap_or(u16::MAX)
+    })
+}
+
+/// `◑ mac:orchestrator  1st · app      active 1m ago`. Where it doesn't all fit, the
+/// age is shortened, then the projects cut, then the age goes: the name last.
+fn band(m: &Model<'_>, c: &mut Canvas, o: &Orchestrator, x: u16, y: u16, w: u16) {
+    c.panel(Rect::new(x, y, w, 1), Ink::AgentBg);
+    let ink = team::ink(m, o);
+    let at = c.text(x + 1, y, "◑ ", Pen::new(ink));
+    let name = o.member.agent.to_string();
+    let (second, projects) = team::answers(o);
+    let head = if second { "  2nd · " } else { "  1st · " };
+    let projects = projects.join(" · ");
+    let cells = |s: &str| u16::try_from(crate::canvas::width(s)).unwrap_or(u16::MAX);
+    let right = (x + w).saturating_sub(1);
+    let room = right.saturating_sub(at);
+    let named = cells(&name).saturating_add(cells(head));
+    let whole = named.saturating_add(cells(&projects));
+    let short = team::age(m, &o.member);
+    let age = [team::activity(m, &o.member), short.clone()]
+        .into_iter()
+        .find(|age| whole.saturating_add(cells(age) + 2) <= room)
+        // With the projects cut, a few cells of them left.
+        .or_else(|| (named.saturating_add(cells(&short) + 6) <= room).then_some(short));
+    let end = at
+        + age
+            .as_ref()
+            .map_or(room, |a| room.saturating_sub(cells(a) + 2));
+    let next = c.text_in(at, y, &name, end.saturating_sub(at), Pen::bold(ink));
+    let next = c.text_in(next, y, head, end.saturating_sub(next), Pen::new(Ink::Fg2));
+    c.text_in(
+        next,
+        y,
+        &projects,
+        end.saturating_sub(next),
+        Pen::new(Ink::Fg),
+    );
+    if let Some(age) = age {
+        c.text_right(right, y, &age, Pen::new(ink));
+    }
 }
 
 /// On a tall pane, the ready queue under the strips, in the server's order, as many
@@ -1323,7 +1573,7 @@ fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let shown = m.horizon.len().min(HORIZON);
     let history = u16::from(m.samples.len() < 2);
     let vitals_rows = 1 + 3 * 3 + 3 + history + 1;
-    let watching_rows = 6;
+    let watching_rows = 5 + first_rows(m);
     let below = vitals_rows + 1 + watching_rows;
     let (form, kept) = fit_machines(m, rows_from(c, y), shown, below);
     // The machines' rows between the horizon and the vitals, with the gap under them.
@@ -1727,9 +1977,89 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(ink));
     y += 1;
     let at = key(c, y, "1st");
-    let (responder, ink) = responder_words(m, false);
-    c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
-    y + 1
+    let Some(current) = m.team.several() else {
+        let (responder, ink) = responder_words(m, false);
+        c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
+        return y + 1;
+    };
+    firsts(m, c, &current, at, y, (x + w).saturating_sub(at))
+}
+
+/// WATCHING FOR YOU's `1st` lines with several current orchestrators: each one's
+/// projects, its name and its age in columns, and that each active project has one.
+/// Returns the row after them.
+fn firsts(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    current: &[&Orchestrator],
+    x: u16,
+    y: u16,
+    room: u16,
+) -> u16 {
+    let cells = |s: &str| u16::try_from(crate::canvas::width(s)).unwrap_or(u16::MAX);
+    let rows: Vec<(String, String, String)> = current
+        .iter()
+        .map(|o| {
+            let (second, projects) = team::answers(o);
+            let mark = if second { " 2nd" } else { "" };
+            (
+                format!("{}{mark}", projects.join(" ")),
+                o.member.agent.to_string(),
+                team::age(m, &o.member),
+            )
+        })
+        .collect();
+    // The projects give way to the longest name and its age.
+    let named = rows
+        .iter()
+        .map(|(_, name, age)| cells(name).saturating_add(cells(age) + 1))
+        .max()
+        .unwrap_or(0);
+    let column = rows
+        .iter()
+        .map(|(projects, ..)| cells(projects))
+        .max()
+        .unwrap_or(0)
+        .min(room.saturating_sub(named.saturating_add(2)).max(3));
+    let name_at = x + column + 2;
+    let end = x + room;
+    let mut y = y;
+    for (o, (projects, name, age)) in current.iter().zip(&rows) {
+        c.text_in(x, y, projects, column, Pen::new(Ink::Fg));
+        let for_name = end.saturating_sub(name_at);
+        // The age goes before the name is cut.
+        let kept = cells(name).saturating_add(cells(age) + 1) <= for_name;
+        let pen = Pen::new(team::ink(m, o));
+        let next = c.text_in(name_at, y, name, for_name, pen);
+        if kept {
+            c.text(next + 1, y, age, Pen::new(Ink::Fg3));
+        }
+        y += 1;
+    }
+    if each_has_one(m) {
+        c.text_in(
+            name_at,
+            y,
+            "each active project has one",
+            end.saturating_sub(name_at),
+            Pen::new(Ink::Fg3),
+        );
+        y += 1;
+    }
+    y
+}
+
+/// Whether there is active work, and a live first responder for all of it.
+fn each_has_one(m: &Model<'_>) -> bool {
+    m.team.projects.iter().any(ProjectTeam::active) && m.team.uncovered(m.now).next().is_none()
+}
+
+/// The rows of WATCHING FOR YOU's `1st`.
+fn first_rows(m: &Model<'_>) -> u16 {
+    m.team.several().map_or(1, |current| {
+        let rows = current.len() + usize::from(each_has_one(m));
+        u16::try_from(rows).unwrap_or(u16::MAX)
+    })
 }
 
 #[cfg(test)]

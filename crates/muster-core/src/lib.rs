@@ -18,6 +18,7 @@ mod procedure;
 mod project;
 mod readiness;
 mod remote;
+mod run_notice;
 mod search;
 mod subscription;
 mod task;
@@ -49,7 +50,8 @@ pub use machine::{
 pub use note::{Note, NoteKind};
 pub use notice::{
     HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
-    Notice, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError, WebhookName,
+    Notice, NoticeDetail, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError,
+    WebhookName,
 };
 pub use notify::{
     EventFacts, PushBatch, deferral_source, event_notices, event_source, lease_expiring,
@@ -60,6 +62,9 @@ pub use procedure::*;
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, SpawnRound, assess};
 pub use remote::{RemoteError, RepoRemote};
+pub use run_notice::{
+    Back, Past, RunFacts, RunLabel, RunMove, decision_notices, is_imported, run_notices,
+};
 pub use search::{
     INDEXED_CHARS, MAX_SEARCH_BYTES, MAX_SEARCH_WORDS, STOPWORDS, SearchField, SearchText,
     SearchTextError, indexed_part, is_stopword,

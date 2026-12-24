@@ -186,11 +186,11 @@ impl Out {
     }
 
     /// [`abandon`], on the pane `to`.
-    fn abandon(&'static self, to: &'static File, leave: &'static str) {
+    fn abandon(&'static self, to: &'static File, leave: String) {
         self.abandoned.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            self.reset(to, leave);
+            self.reset(to, &leave);
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(STALL);
@@ -248,7 +248,7 @@ pub(crate) fn restore(leave: &str) {
 
 /// Resets the pane's modes while the view's own thread is held up, which writes nothing
 /// after this. Waited for on another thread, and not for long where the handle blocks.
-pub(crate) fn abandon(leave: &'static str) {
+pub(crate) fn abandon(leave: String) {
     if let Ok(to) = handle() {
         PANE.abandon(to, leave);
     }
@@ -402,10 +402,14 @@ mod tests {
         Out::new().reset(&slave, "LEAVE");
         let got = taken(&master, None);
         // The end of a string, the end of a synchronized update, then the reset.
+        let kept = got.strip_suffix(b"\x1b\\\x1b[?2026lLEAVE");
+        let tail = String::from_utf8_lossy(&got[got.len().saturating_sub(40)..]);
+        // Before them, only what the flush left of the filling: what the terminal's end
+        // had already taken in. How much that is, is the system's own affair: some on
+        // Linux, and none where the flush empties the whole queue, as macOS does.
         assert!(
-            got.ends_with(b"a\x1b\\\x1b[?2026lLEAVE"),
-            "{:?}",
-            String::from_utf8_lossy(&got[got.len().saturating_sub(40)..])
+            kept.is_some_and(|kept| kept.iter().all(|&b| b == b'a')),
+            "{tail:?}"
         );
         assert!(got.len() < filled, "{} of {filled} kept", got.len());
     }
@@ -415,7 +419,7 @@ mod tests {
         let (master, slave) = pane();
         let out: &'static Out = Box::leak(Box::new(Out::new()));
         let slave: &'static File = Box::leak(Box::new(slave));
-        out.abandon(slave, "LEAVE");
+        out.abandon(slave, "LEAVE".to_owned());
         // The view's thread, should it come to write: it waits for the process to end.
         let view = thread::spawn(move || out.write(slave, "a frame"));
         assert_eq!(taken(&master, None), b"\x1b\\\x1b[?2026lLEAVE");

@@ -267,6 +267,8 @@ function json.decode(str)
   return val
 end
 
+local real_print = print
+
 local function write_result(payload)
   local encoded = json.encode(payload)
   if result_path then
@@ -274,7 +276,7 @@ local function write_result(payload)
     out:write(encoded)
     out:close()
   else
-    print(encoded)
+    real_print(encoded)
   end
 end
 
@@ -297,9 +299,12 @@ local api_calls = array()
 local client_calls = array()
 local log_calls = array()
 
+print = function(msg) log_calls[#log_calls + 1] = msg end
+
 rex = {
   json = { decode = decode_fn, encode = json.encode },
-  log = function(msg) log_calls[#log_calls + 1] = msg end,
+  -- From an action, rex.log reaches no log; print reaches the server's (#732).
+  log = function() end,
   match = { name = "<name>" },
   action = function(spec) actions[spec.name] = spec end,
   set = function(k, v) settings[k] = v end,
@@ -1491,6 +1496,14 @@ class AgentsLuaTest(unittest.TestCase):
         answer = {"ok": False, "code": 2, "stdout": "", "stderr": stderr}
         self.assertEqual(self.go(self.debian_up(status_exec=answer))["log_calls"], [
             "agents: no task ids from debian: rex-agent: error: unrecognized arguments: --no-check",
+        ])
+
+    def test_huge_error_output_logs_its_last_line_at_once(self):
+        # A pattern for the last line takes minutes on a line this long (the harness gives 15 s).
+        stderr = "x" * 300000 + "\nrex-agent: error: the last line\r\n \n\n"
+        answer = {"ok": False, "code": 1, "stdout": "", "stderr": stderr}
+        self.assertEqual(self.go(self.debian_up(status_exec=answer))["log_calls"], [
+            "agents: no task ids from debian: rex-agent: error: the last line",
         ])
 
     def test_debians_text_loses_its_control_characters(self):
