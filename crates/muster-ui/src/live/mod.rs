@@ -3713,11 +3713,11 @@ mod tests {
     fn a_saver_finishes_what_it_was_asked_before_it_ends() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("kept");
-        let (hold, held) = mpsc::channel::<()>();
+        let (release, waiting) = mpsc::channel::<()>();
         let saver = {
             let path = path.clone();
             super::Saver::start(move |n: u8| {
-                let _ = held.recv();
+                let _ = waiting.recv();
                 std::fs::write(&path, [n]).map_err(|e| e.to_string())
             })
         };
@@ -3725,7 +3725,7 @@ mod tests {
         let ended = thread::spawn(move || saver.finish());
         thread::sleep(Duration::from_millis(100));
         assert!(!ended.is_finished(), "it didn't wait");
-        hold.send(()).expect("released");
+        release.send(()).expect("released");
         ended.join().expect("ended");
         assert_eq!(std::fs::read(&path).expect("kept"), [7]);
     }
