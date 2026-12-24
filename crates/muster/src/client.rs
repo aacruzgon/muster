@@ -1467,12 +1467,9 @@ mod tests {
         }
 
         /// As [`TestServer::start`], over TLS with a certificate for `127.0.0.1`, and the
-        /// CA that signed it. Both and their keys are made here, for this server.
+        /// roots that trust the CA which signed it. Both are made here, for this server.
         fn start_tls(script: Vec<Act>) -> (Self, RootCerts) {
-            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
-            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let key = rcgen::KeyPair::generate().unwrap();
-            let ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
+            let ca = test_ca();
             let key = rcgen::KeyPair::generate().unwrap();
             let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
                 .unwrap()
@@ -1487,8 +1484,7 @@ mod tests {
                 .unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let server = Self::serving(listener, script, Some(Arc::new(config)));
-            let ca = ureq::tls::Certificate::from_der(ca.der()).to_owned();
-            (server, RootCerts::new_with_certs(&[ca]))
+            (server, trusting(&ca))
         }
 
         fn serving(
@@ -1544,6 +1540,20 @@ mod tests {
         fn partial(&self) -> usize {
             self.partial.load(Ordering::SeqCst)
         }
+    }
+
+    /// A CA and its key, made here.
+    fn test_ca() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        rcgen::CertifiedIssuer::self_signed(params, key).unwrap()
+    }
+
+    /// Roots that hold `ca` and nothing else.
+    fn trusting(ca: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>) -> RootCerts {
+        let ca = ureq::tls::Certificate::from_der(ca.der()).to_owned();
+        RootCerts::new_with_certs(&[ca])
     }
 
     /// One line of a request into `line`, which must end in `\n`: a line cut off by the
@@ -1815,27 +1825,51 @@ mod tests {
     #[test]
     fn https_sends_the_token_and_reads_the_response() {
         let (server, ca) = TestServer::start_tls(vec![ok(r#"{"ok":true}"#)]);
-        let client = Client::with_roots(
-            server.url.clone(),
-            MachineToken::from_text_for_test(TOKEN),
-            "mac:human".parse().unwrap(),
-            None,
-            patient(),
-            ca,
-        );
-        let reply: serde_json::Value = client.read("/status", &[]).unwrap();
+        let trusting_client = |roots| {
+            Client::with_roots(
+                server.url.clone(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                patient(),
+                roots,
+            )
+        };
+        let reply: serde_json::Value = trusting_client(ca).read("/status", &[]).unwrap();
         assert_eq!(reply, serde_json::json!({"ok": true}));
         let seen = server.seen();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].target, "/v1/status");
         assert_eq!(seen[0].headers["authorization"], format!("Bearer {TOKEN}"));
 
-        // The CLI's own client, with the system's roots, sends that server nothing.
-        let error = client_with(&server, fast())
-            .read::<serde_json::Value>("/status", &[])
-            .unwrap_err();
-        assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error:?}");
+        // A client that trusts another CA refuses the certificate, and sends nothing. Not
+        // one with the system's roots: a system with none fails before it sees one.
+        let other = trusting_client(trusting(&test_ca()));
+        let request = Prepared {
+            content_type: "application/json",
+            method: Method::Get,
+            uri: format!("{}/v1/status", other.origin()),
+            accept: "application/json",
+            body: None,
+            key: None,
+        };
+        let limits = other.policy.limits(false, Duration::ZERO);
+        let error = other.attempt(&request, None, limits).unwrap_err();
+        let cause = match &error {
+            ureq::Error::Io(e) => e.get_ref().and_then(|e| e.downcast_ref()),
+            _ => None,
+        };
+        assert!(
+            matches!(cause, Some(rustls::Error::InvalidCertificate(_))),
+            "{error:?}"
+        );
         assert_eq!(server.seen().len(), 1);
+
+        // The CLI's own client checks certificates, against the system's roots.
+        let own = client(&server);
+        let tls = own.agent.config().tls_config();
+        assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
+        assert!(!tls.disable_verification());
     }
 
     #[test]
