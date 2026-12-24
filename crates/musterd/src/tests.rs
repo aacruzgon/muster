@@ -123,8 +123,9 @@ impl Store for StatusOnly {
     async fn show(&self, _: &TaskId, _: &ShowRequest) -> StoreResult<TaskSnapshot> {
         self.other()
     }
-    fn export(
+    fn export_scoped(
         &self,
+        _: muster_store::ExportScope,
         page: std::num::NonZeroU32,
         bytes: std::num::NonZeroU64,
     ) -> muster_store::ExportPages {

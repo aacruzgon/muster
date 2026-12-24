@@ -3860,6 +3860,51 @@ async fn import_tasks_returns_200_import_report() {
     .await;
 }
 
+/// `?procedures=true` and `?project=` are the document's, and so is a `procedure` line, and the
+/// run and the decisions of a task's.
+#[tokio::test]
+async fn export_tasks_with_procedures_returns_lines_of_the_document() {
+    let srv = LiveServer::start().await;
+    let at = "2026-12-13T00:00:00Z";
+    let lines = [
+        json!({"record": "project", "key": "uwb", "name": "UWB", "repos": [], "next_number": 2,
+               "created_at": at}),
+        json!({"record": "procedure", "project": "uwb", "name": "pr", "version": 1,
+               "defined_by": "mac:orch", "defined_at": at, "definition": {
+                   "name": "pr", "start": {"evidence": {"issue": "int"}}, "step": [
+                       {"name": "build", "kind": "work", "evidence": {"head": "sha"},
+                        "next": "audit"},
+                       {"name": "audit", "kind": "task",
+                        "task": {"title": "Audit", "body": "", "exclude": "authors"}}]}}),
+        json!({"record": "task", "schema": "muster.task/1", "id": "uwb-1", "title": "Follows",
+               "body": "", "kind": "task", "priority": 2, "status": "open", "labels": [],
+               "acceptance": [], "files": [], "claim_epoch": 0, "rev": 1, "created_at": at,
+               "updated_at": at,
+               "procedure": {"name": "pr", "version": 1, "step": "build", "since": at,
+                             "round": 1, "rounds": {"build": 1}, "heads": [],
+                             "start": {"issue": 545}, "evidence": {}, "authors": ["mac:w"],
+                             "breaches": 0, "ended": "detached"},
+               "decisions": [{"n": 1, "question": "Which?", "options": ["a"], "to": "person",
+                              "by": "mac:w", "at": at}]}),
+    ];
+    let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    srv.check(
+        "importTasks",
+        Req::post("/v1/import")
+            .key(srv.fresh_key())
+            .header("content-type", "application/x-ndjson")
+            .raw(lines.join("\n").into_bytes()),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+    for (query, count) in [("?procedures=true&project=uwb", 3), ("?project=uwb", 2)] {
+        let export = Req::get(format!("/v1/export{query}"));
+        let exported = srv.check("exportTasks", export, StatusCode::OK, None).await;
+        assert_eq!(exported.text().lines().count(), count, "{query}");
+    }
+}
+
 #[tokio::test]
 async fn list_inbox_returns_200_inbox_page() {
     let srv = LiveServer::start().await;

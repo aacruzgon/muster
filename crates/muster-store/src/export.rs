@@ -1,5 +1,5 @@
-//! Export: every project, task, edge and note from one read-only snapshot, read and handed
-//! out a page at a time (roadmap **B1**; GitHub #392).
+//! Export: every project, definition, task, edge and note from one read-only snapshot, read and
+//! handed out a page at a time (roadmap **B1**; GitHub #392).
 //!
 //! Runs in [`SurrealStore::read_snapshot`], one `BEGIN READ ONLY` transaction held for up to
 //! [`EXPORT_TIMEOUT`], so projects, tasks, edges and notes come from one snapshot: a concurrent
@@ -27,6 +27,14 @@
 //!   skipping the rows of that task already sent (`START`). Both indexes are `UNIQUE`, so the
 //!   order has no ties, and the skip is never more than one task's edges or notes.
 //!
+//! **One project** ([`ExportScope::project`]) is read by the same statements for its tasks and
+//! notes, from its first task on, and ends at the first of another project's: a sizing statement
+//! may size a few of those, and none is read whole or decoded. Its edges, those of another
+//! project's task to one of its own included, have statements of their own, which filter the
+//! pair index's scan by project.
+//!
+//! **Definitions** are read one to a page, each by its key: one can be as large as a request.
+//!
 //! `export_pages_are_ordered_index_and_range_scans` (`export_tests.rs`) fails if a plan
 //! gains a `Sort` or loses its range, index or `Limit`.
 //!
@@ -39,20 +47,22 @@ use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
 use jiff::Timestamp;
-use muster_core::{AgentId, Link, LinkKind, Note, NoteKind, Task, TaskId};
+use muster_core::{AgentId, Link, LinkKind, Note, NoteKind, ProjectKey, Task, TaskId};
 use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
-use crate::meta::projects_in;
+use crate::meta::{load_project, projects_in};
+use crate::procedure::{keys, version};
 use crate::read::{BadRecord, stored_task, task_id, text_len};
 use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx};
-use crate::{ExportPage, ExportPages, ExportSender, within_bytes};
+use crate::{ExportPage, ExportPages, ExportScope, ExportSender, within_bytes};
 
 const AFTER_PROJECT: Param = Param::new("after_project");
 const AFTER_NUMBER: Param = Param::new("after_number");
 const FROM_TASK: Param = Param::new("from_task");
 const SKIP: Param = Param::new("skip");
 const PAGE: Param = Param::new("page");
+const PROJECT: Param = Param::new("project");
 
 /// The next page of tasks after `[$after_project, $after_number]`; `['', 0]` is below every
 /// task's key, since no project key is empty.
@@ -83,12 +93,37 @@ pub(crate) const NOTE_SIZES: &str = "SELECT record::id(task) AS key, \
     string::len(body) AS size FROM note \
     WHERE task >= $from_task ORDER BY task, task_rev, task_seq LIMIT $page START $skip";
 
-/// Each link table's page, in the order the export sends them: [`LinkKind`]'s.
-const LINK_PAGES: [(LinkKind, &str); 4] = [
-    (LinkKind::Blocks, BLOCKS_PAGE),
-    (LinkKind::ParentOf, PARENT_OF_PAGE),
-    (LinkKind::RelatesTo, RELATES_TO_PAGE),
-    (LinkKind::Duplicates, DUPLICATES_PAGE),
+/// The edges with an end in `$project`, from `$from_task` on, in the order of the whole export.
+macro_rules! links_of_project {
+    ($table:literal) => {
+        concat!(
+            "SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM ",
+            $table,
+            " WHERE in >= $from_task AND (record::id(in)[0] = $project \
+             OR record::id(out)[0] = $project) ORDER BY in, out LIMIT $page START $skip"
+        )
+    };
+}
+
+/// Each link table's page, of every project and of one, in the order the export sends them:
+/// [`LinkKind`]'s.
+pub(crate) const LINK_PAGES: [(LinkKind, &str, &str); 4] = [
+    (LinkKind::Blocks, BLOCKS_PAGE, links_of_project!("blocks")),
+    (
+        LinkKind::ParentOf,
+        PARENT_OF_PAGE,
+        links_of_project!("parent_of"),
+    ),
+    (
+        LinkKind::RelatesTo,
+        RELATES_TO_PAGE,
+        links_of_project!("relates_to"),
+    ),
+    (
+        LinkKind::Duplicates,
+        DUPLICATES_PAGE,
+        links_of_project!("duplicates"),
+    ),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +151,11 @@ fn task_record(project: &str, number: i64) -> RecordId {
     RecordId::new("task", key)
 }
 
+/// The key below every task's, or below every one of `project`'s: numbers start at 1.
+fn before_tasks(project: Option<&ProjectKey>) -> (String, i64) {
+    (project.map_or_else(String::new, ToString::to_string), 0)
+}
+
 /// Where the next page of an index read by task starts: at `from`, past the `skip` rows of
 /// `from` already sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,10 +165,10 @@ struct Cursor {
 }
 
 impl Cursor {
-    /// Below every task.
-    fn start() -> Self {
+    /// Below every task, or every one of `project`.
+    fn start(project: Option<&ProjectKey>) -> Self {
         Self {
-            from: (String::new(), 0),
+            from: before_tasks(project),
             skip: 0,
         }
     }
@@ -187,13 +227,26 @@ struct SizeRow {
     size: u64,
 }
 
-/// The rows `stmt` sizes, within `bound`.
-async fn size_rows(tx: &Tx, bound: Duration, stmt: Stmt) -> Result<Vec<SizeRow>, Fail> {
-    page_rows(tx, bound, stmt)
+/// The rows `stmt` sizes, within `bound`, up to the first of a project other than `project`: the
+/// records come in key order, so the ones after it aren't the export's either, and fewer rows
+/// than were asked for end the sizing.
+async fn size_rows(
+    tx: &Tx,
+    bound: Duration,
+    stmt: Stmt,
+    project: Option<&ProjectKey>,
+) -> Result<Vec<SizeRow>, Fail> {
+    let mut rows = page_rows(tx, bound, stmt)
         .await?
         .into_iter()
         .map(decode)
-        .collect()
+        .collect::<Result<Vec<SizeRow>, Fail>>()?;
+    if let Some(project) = project {
+        let own = rows.iter().take_while(|row| row.key.0 == project.as_str());
+        let own = own.count();
+        rows.truncate(own);
+    }
+    Ok(rows)
 }
 
 /// How much one page of tasks or notes holds.
@@ -284,14 +337,20 @@ fn number_of((project, number): (String, u32)) -> (String, i64) {
     (project, i64::from(number))
 }
 
-async fn send_tasks(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
-    let mut after = (String::new(), 0_i64);
+async fn send_tasks(
+    tx: &Tx,
+    bound: Duration,
+    limits: Limits,
+    project: Option<&ProjectKey>,
+    out: &ExportSender,
+) -> Sent {
+    let mut after = before_tasks(project);
     let mut sized_to = after.clone();
     let mut sizes = Sizes::new(limits);
     loop {
         while let Some(batch) = sizes.wants() {
             let stmt = after_task(TASK_SIZES, &sized_to, batch);
-            let rows = size_rows(tx, bound, stmt).await?;
+            let rows = size_rows(tx, bound, stmt, project).await?;
             sizes.add(rows.iter().map(|row| row.size), batch);
             if let Some(last) = rows.into_iter().next_back() {
                 sized_to = number_of(last.key);
@@ -314,11 +373,22 @@ async fn send_tasks(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender
     }
 }
 
-async fn send_links(tx: &Tx, bound: Duration, page: NonZeroU32, out: &ExportSender) -> Sent {
-    for (kind, sql) in LINK_PAGES {
-        let mut cursor = Cursor::start();
+async fn send_links(
+    tx: &Tx,
+    bound: Duration,
+    page: NonZeroU32,
+    project: Option<&ProjectKey>,
+    out: &ExportSender,
+) -> Sent {
+    for (kind, everywhere, in_project) in LINK_PAGES {
+        // An edge from another project's task may come before the project's own.
+        let mut cursor = Cursor::start(None);
         loop {
-            let rows = page_rows(tx, bound, cursor.bind(Stmt::new(sql), page)).await?;
+            let stmt = match project {
+                Some(project) => Stmt::new(in_project).bind(PROJECT, project.as_str().to_owned()),
+                None => Stmt::new(everywhere),
+            };
+            let rows = page_rows(tx, bound, cursor.bind(stmt, page)).await?;
             let got = rows.len();
             let links = rows
                 .into_iter()
@@ -353,14 +423,20 @@ fn exported_note(row: serde_json::Value) -> Result<Note, Fail> {
     })
 }
 
-async fn send_notes(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
-    let mut cursor = Cursor::start();
-    let mut sized_to = Cursor::start();
+async fn send_notes(
+    tx: &Tx,
+    bound: Duration,
+    limits: Limits,
+    project: Option<&ProjectKey>,
+    out: &ExportSender,
+) -> Sent {
+    let mut cursor = Cursor::start(project);
+    let mut sized_to = Cursor::start(project);
     let mut sizes = Sizes::new(limits);
     loop {
         while let Some(batch) = sizes.wants() {
             let stmt = sized_to.bind(Stmt::new(NOTE_SIZES), batch);
-            let rows = size_rows(tx, bound, stmt).await?;
+            let rows = size_rows(tx, bound, stmt, project).await?;
             sizes.add(rows.iter().map(|row| row.size), batch);
             let tasks = rows
                 .into_iter()
@@ -383,21 +459,52 @@ async fn send_notes(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender
     }
 }
 
+async fn send_procedures(
+    tx: &Tx,
+    bound: Duration,
+    project: Option<&ProjectKey>,
+    out: &ExportSender,
+) -> Sent {
+    for (project, name, number) in tx.within(bound, keys(tx, project)).await? {
+        let found = tx
+            .within(bound, version(tx, &project, &name, number))
+            .await?;
+        if !out.send(Ok(ExportPage::Procedure(Box::new(found)))).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Every page of the export, in order, sent to `out` as each is read.
-async fn send_all(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender) -> Sent {
-    let projects = tx.within(bound, projects_in(tx)).await?;
+async fn send_all(
+    tx: &Tx,
+    bound: Duration,
+    limits: Limits,
+    scope: &ExportScope,
+    out: &ExportSender,
+) -> Sent {
+    let project = scope.project.as_ref();
+    let projects = match project {
+        Some(key) => vec![tx.within(bound, load_project(tx, key)).await?],
+        None => tx.within(bound, projects_in(tx)).await?,
+    };
     if !out.send(Ok(ExportPage::Projects(projects))).await {
         return Ok(false);
     }
-    Ok(send_tasks(tx, bound, limits, out).await?
-        && send_links(tx, bound, limits.page, out).await?
-        && send_notes(tx, bound, limits, out).await?)
+    if scope.procedures && !send_procedures(tx, bound, project, out).await? {
+        return Ok(false);
+    }
+    Ok(send_tasks(tx, bound, limits, project, out).await?
+        && send_links(tx, bound, limits.page, project, out).await?
+        && send_notes(tx, bound, limits, project, out).await?)
 }
 
 /// Reads the export into `out`, ending in an error page if it fails. `whole` bounds the
 /// snapshot ([`EXPORT_TIMEOUT`] in production).
 pub(crate) fn read_into(
     store: &SurrealStore,
+    scope: ExportScope,
     page: NonZeroU32,
     bytes: NonZeroU64,
     whole: Duration,
@@ -408,9 +515,9 @@ pub(crate) fn read_into(
     async move {
         let sent = store
             .read_snapshot(whole, |tx, bound| {
-                let out = out.clone();
+                let (scope, out) = (scope.clone(), out.clone());
                 async move {
-                    let result = send_all(&tx, bound, limits, &out).await;
+                    let result = send_all(&tx, bound, limits, &scope, &out).await;
                     (tx, result)
                 }
             })
@@ -422,10 +529,15 @@ pub(crate) fn read_into(
     }
 }
 
-/// [`crate::Store::export`]: the export's pages, read on a task of their own.
-pub(crate) fn export(store: &SurrealStore, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
+/// [`crate::Store::export_scoped`]: the export's pages, read on a task of their own.
+pub(crate) fn export(
+    store: &SurrealStore,
+    scope: ExportScope,
+    page: NonZeroU32,
+    bytes: NonZeroU64,
+) -> ExportPages {
     let (out, pages) = ExportPages::channel();
-    tokio::spawn(read_into(store, page, bytes, EXPORT_TIMEOUT, out));
+    tokio::spawn(read_into(store, scope, page, bytes, EXPORT_TIMEOUT, out));
     pages
 }
 
@@ -438,7 +550,14 @@ pub(crate) async fn export_within(
     whole: Duration,
 ) -> crate::StoreResult<crate::ExportSnapshot> {
     let (out, pages) = ExportPages::channel();
-    tokio::spawn(read_into(store, page, bytes, whole, out));
+    tokio::spawn(read_into(
+        store,
+        ExportScope::WHOLE,
+        page,
+        bytes,
+        whole,
+        out,
+    ));
     pages.collect().await
 }
 

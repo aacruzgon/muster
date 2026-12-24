@@ -6,9 +6,9 @@ use std::time::Duration;
 use super::{App, Req, agent, config, id};
 use axum::http::StatusCode;
 use muster_api::Method;
-use muster_core::{ExitCode, SearchText};
+use muster_core::{ExitCode, Outcome, RunEnd, SearchText, Status};
 use muster_store::Store;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const EXPORT: &str = include_str!("../../../../../tests/golden/export.jsonl");
 
@@ -253,6 +253,348 @@ async fn import_counts_two_history_entries_for_each_link() {
     let problem = refused.expect_problem(ExitCode::BadInput);
     assert!(
         problem.detail().contains("line 30001:") && problem.detail().contains("history"),
+        "{problem:?}"
+    );
+}
+
+// ---- Procedures -----------------------------------------------------------------------------
+
+/// A project whose task 1 follows `pr` and awaits its audit, task 2, which its auditor holds;
+/// whose task 3 is a void audit of an ended run, task 4; and whose task 5 has two decisions.
+fn with_runs() -> Vec<Value> {
+    let at = "2026-12-13T00:00:00Z";
+    let task = |n: u32, more: Value| {
+        let mut line = json!({
+            "record": "task", "schema": "muster.task/1", "id": format!("uwb-{n}"),
+            "title": format!("Task {n}"), "body": "", "kind": "task", "priority": 2,
+            "status": "open", "labels": [], "acceptance": [], "files": [], "claim_epoch": 0,
+            "rev": 1, "created_at": at, "updated_at": at
+        });
+        for (key, value) in more.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        line
+    };
+    let run = |more: Value| {
+        let head = "a".repeat(40);
+        let mut run = json!({
+            "name": "pr", "version": 2, "step": "audit", "since": at, "round": 1,
+            "rounds": {"build": 1, "audit": 1}, "head": head, "heads": [head],
+            "start": {"issue": 545},
+            "evidence": {"build": {"fields": {"head": head}, "by": "mac:w", "at": at, "round": 1}},
+            "report": "built", "authors": ["mac:w"], "breaches": 0
+        });
+        for (key, value) in more.as_object().unwrap() {
+            run[key] = value.clone();
+        }
+        run
+    };
+    let held = json!({"agent": "mac:a", "epoch": 1, "claimed_at": at, "lease_until": at});
+    let audit = |of: &str| {
+        json!({"status": "in_progress", "claim": held, "claim_epoch": 1,
+               "serves": {"task": of, "step": "audit", "round": 1}})
+    };
+    let decision = |n: u32| {
+        json!({"n": n, "question": "Which?", "options": ["a"], "to": "person", "by": "mac:w",
+               "at": at})
+    };
+    let mut answered = decision(1);
+    answered["answer"] = json!("a");
+    answered["answered_by"] = json!("mac:human");
+    answered["answered_at"] = json!(at);
+    vec![
+        json!({"record": "project", "key": "uwb", "name": "UWB", "repos": [], "next_number": 9,
+               "created_at": at}),
+        json!({"record": "procedure", "project": "uwb", "name": "pr", "version": 2,
+        "defined_by": "mac:orch", "defined_at": at, "definition": {
+            "name": "pr", "head": "head", "on_new_head": "audit",
+            "start": {"evidence": {"issue": "int"}},
+            "step": [
+                {"name": "build", "kind": "work", "evidence": {"head": "sha"},
+                 "next": "audit"},
+                {"name": "audit", "kind": "task", "on_fail": "build",
+                 "task": {"title": "Audit {title}", "body": "", "exclude": "authors"}}
+            ]}}),
+        task(1, json!({"procedure": run(json!({"awaits": "uwb-2"}))})),
+        task(2, audit("uwb-1")),
+        task(3, audit("uwb-4")),
+        task(4, json!({"procedure": run(json!({"ended": "detached"}))})),
+        task(5, json!({"decisions": [answered, decision(2)]})),
+    ]
+}
+
+fn jsonl(lines: &[Value]) -> String {
+    let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    lines.join("\n")
+}
+
+#[tokio::test]
+async fn an_import_keeps_runs_and_decisions_and_closes_a_void_audit_nobody_holds() {
+    let app = App::new();
+    // References are checked against the whole file, whatever the order of its lines.
+    let backwards: Vec<Value> = with_runs().into_iter().rev().collect();
+    let report = app.send(request(&app, &jsonl(&backwards))).await;
+    report.expect(StatusCode::OK);
+    assert_eq!(
+        report.json(),
+        json!({"tasks":5,"links":0,"notes":0,"skipped_links":[]})
+    );
+    let task = async |n: u32| app.store.task(&id(&format!("uwb-{n}"))).await.unwrap();
+    let run = task(1).await.procedure.unwrap();
+    assert_eq!((run.step.as_str(), run.version), ("audit", 2));
+    assert_eq!(run.awaits, Some(id("uwb-2")));
+    assert_eq!(task(2).await.status(), Status::Open, "its round is live");
+    let void = task(3).await;
+    assert_eq!(void.state().closure().unwrap().outcome, Outcome::Superseded);
+    assert_eq!(void.claim_epoch().get(), 1);
+    assert_eq!(task(5).await.decisions.len(), 2);
+
+    let after = async |n: u32| -> Vec<(String, Value)> {
+        let events = app.store.events(&id(&format!("uwb-{n}"))).await.unwrap();
+        let events = events.into_iter();
+        events
+            .map(|e| (e.verb.as_str().to_owned(), e.after.unwrap()))
+            .collect()
+    };
+    let event = |verb: &str, after: Value| (verb.to_owned(), after);
+    assert_eq!(
+        after(1).await,
+        [
+            event(
+                "created",
+                json!({"status": "open", "claim_epoch": 0, "imported": true})
+            ),
+            event(
+                "procedure_started",
+                json!({"step": "audit", "round": 1, "ended": null, "imported": true})
+            ),
+        ]
+    );
+    assert_eq!(after(3).await[0].1["status"], "closed");
+    assert_eq!(after(4).await[1].1["ended"], "detached");
+    assert_eq!(
+        after(5).await[1],
+        event(
+            "decision_raised",
+            json!({"decisions": [{"n": 1, "answered": true}, {"n": 2, "answered": false}],
+                   "imported": true})
+        )
+    );
+}
+
+/// One wrong line refuses the whole file, naming the line and why.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "a table of one wrong line each")]
+async fn an_import_refuses_a_run_its_definition_or_its_audit_that_doesnt_add_up() {
+    let sound = with_runs();
+    let refused = async |lines: &[Value], line: usize, why: &str| {
+        let app = App::new();
+        let problem = app
+            .send(request(&app, &jsonl(lines)))
+            .await
+            .expect_problem(ExitCode::BadInput);
+        let detail = problem.detail();
+        assert!(
+            detail.contains(&format!("line {line}:")) && detail.contains(why),
+            "wants line {line}, {why}: {detail}"
+        );
+        assert_eq!(app.store.projects().await.unwrap(), []);
+    };
+    // Each change of one line: which, where, to what; then the line refused and why.
+    for (at, pointer, value, line, why) in [
+        // The definition.
+        (2, "/project", json!("web"), 2, "missing project web"),
+        (2, "/name", json!("other"), 2, "holds the definition of pr"),
+        (2, "/version", json!(0), 2, "versions count from 1"),
+        (
+            2,
+            "/version",
+            json!(1),
+            3,
+            "uwb-1 follows procedure pr version 2, whose definition is missing",
+        ),
+        (
+            2,
+            "/definition/step/0/kind",
+            json!("later"),
+            2,
+            "unsupported value \"later\"",
+        ),
+        (
+            2,
+            "/definition/step/1/task/exclude",
+            json!("nobody"),
+            2,
+            "unsupported value \"nobody\"",
+        ),
+        (
+            2,
+            "/definition/step/0/evidence/head",
+            json!("later"),
+            2,
+            "unsupported value \"later\"",
+        ),
+        (
+            2,
+            "/definition/step/0/next",
+            json!("gone"),
+            2,
+            "procedure pr: unknown step gone",
+        ),
+        // The run.
+        (
+            3,
+            "/procedure/version",
+            json!(3),
+            3,
+            "version 3, whose definition is missing",
+        ),
+        (3, "/procedure/step", json!("gone"), 3, "no step gone"),
+        (3, "/procedure/round", json!(2), 3, "the round of audit"),
+        (
+            3,
+            "/procedure/start",
+            json!({}),
+            3,
+            "the evidence of [start]",
+        ),
+        (
+            3,
+            "/procedure/awaits",
+            json!("uwb-8"),
+            3,
+            "missing task uwb-8",
+        ),
+        (
+            3,
+            "/procedure/awaits",
+            json!("web-1"),
+            3,
+            "missing task web-1",
+        ),
+        (
+            3,
+            "/procedure/awaits",
+            json!("uwb-5"),
+            3,
+            "awaits uwb-5, which doesn't serve it",
+        ),
+        (
+            3,
+            "/procedure/awaits",
+            json!("uwb-3"),
+            3,
+            "awaits uwb-3, which doesn't serve it",
+        ),
+        (
+            6,
+            "/procedure/ended",
+            json!("later"),
+            6,
+            "unsupported value \"later\"",
+        ),
+        // The task it serves.
+        (5, "/serves/task", json!("uwb-8"), 5, "missing task uwb-8"),
+        (5, "/serves/task", json!("web-1"), 5, "missing task web-1"),
+        (
+            4,
+            "/serves/round",
+            json!(2),
+            3,
+            "awaits uwb-2, which doesn't serve it",
+        ),
+        (
+            4,
+            "/serves/step",
+            json!("build"),
+            3,
+            "awaits uwb-2, which doesn't serve it",
+        ),
+        // The decisions.
+        (
+            7,
+            "/decisions/1/n",
+            json!(1),
+            7,
+            "decision 1 is out of order",
+        ),
+        (7, "/decisions/1/question", json!(""), 7, "needs a question"),
+        (
+            7,
+            "/decisions/0/answered_by",
+            Value::Null,
+            7,
+            "decision 1 is only part answered",
+        ),
+    ] {
+        let mut lines = sound.clone();
+        *lines[at - 1].pointer_mut(pointer).unwrap() = value;
+        refused(&lines, line, why).await;
+    }
+    // A closed task's run has ended.
+    let mut lines = sound.clone();
+    lines[2]["status"] = json!("closed");
+    lines[2]["outcome"] = json!("wontfix");
+    refused(&lines, 3, "it is live, and its task is closed").await;
+    let mut lines = sound.clone();
+    lines[6]["decisions"] = (1..=21)
+        .map(|n| {
+            let mut decision = sound[6]["decisions"][1].clone();
+            decision["n"] = json!(n);
+            decision
+        })
+        .collect();
+    refused(&lines, 7, "at most 20 decisions").await;
+    // The same definition again is skipped; another one of its version refuses the file.
+    let mut lines = sound.clone();
+    lines.push(sound[1].clone());
+    let app = App::new();
+    app.send(request(&app, &jsonl(&lines)))
+        .await
+        .expect(StatusCode::OK);
+    lines[7]["definition"]["description"] = json!("another");
+    refused(&lines, 8, "already exists with another definition").await;
+    lines[7]["definition"]["description"] = json!("x".repeat(super::super::support::MAX_BODY));
+    refused(&lines, 8, "a procedure takes at most").await;
+}
+
+/// A held task whose run is at a round its audit doesn't serve is void however the audit
+/// stands, and a run that a void audit follows is abandoned with it, down to the last.
+#[tokio::test]
+async fn a_void_audits_own_run_is_abandoned_and_its_audit_closed_too() {
+    let app = App::new();
+    let mut lines = with_runs();
+    // Task 3, void, follows a run of its own that awaits task 2.
+    let own = lines[2].as_object_mut().unwrap().remove("procedure");
+    lines[4]["procedure"] = own.unwrap();
+    lines[3]["serves"]["task"] = json!("uwb-3");
+    app.send(request(&app, &jsonl(&lines)))
+        .await
+        .expect(StatusCode::OK);
+    for n in ["uwb-2", "uwb-3"] {
+        let task = app.store.task(&id(n)).await.unwrap();
+        let closure = task.state().closure().unwrap();
+        assert_eq!(closure.outcome, Outcome::Superseded, "{n}");
+    }
+    let run = app.store.task(&id("uwb-3")).await.unwrap();
+    let run = run.procedure.unwrap();
+    assert_eq!((run.ended, run.awaits), (Some(RunEnd::Abandoned), None));
+    let events = app.store.events(&id("uwb-3")).await.unwrap();
+    assert_eq!(events[1].after.as_ref().unwrap()["ended"], "abandoned");
+}
+
+#[tokio::test]
+async fn import_counts_a_run_and_its_decisions_as_history_entries() {
+    let app = App::new();
+    let mut line = with_runs().swap_remove(6);
+    line["procedure"] = with_runs()[5]["procedure"].clone();
+    // Three entries a task: 10,000 tasks take 30,000, and 30,000 notes the rest.
+    let note = EXPORT.lines().nth(4).unwrap();
+    let file = format!("{line}\n").repeat(10_000) + &format!("{note}\n").repeat(30_001);
+    let refused = app.send(request(&app, &file)).await;
+    let problem = refused.expect_problem(ExitCode::BadInput);
+    assert!(
+        problem.detail().contains("line 40001:") && problem.detail().contains("history"),
         "{problem:?}"
     );
 }

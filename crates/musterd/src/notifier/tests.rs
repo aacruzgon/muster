@@ -299,8 +299,13 @@ impl Store for Hooked {
         }
         self.inner.show(id, request).await
     }
-    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages {
-        self.inner.export(page, bytes)
+    fn export_scoped(
+        &self,
+        scope: muster_store::ExportScope,
+        page: NonZeroU32,
+        bytes: NonZeroU64,
+    ) -> ExportPages {
+        self.inner.export_scoped(scope, page, bytes)
     }
     async fn archivable_events(
         &self,

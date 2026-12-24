@@ -1,9 +1,14 @@
 //! `GET /v1/export`: every project, task, edge and note as `application/x-ndjson` lines of
 //! [`ExportLine`] (roadmap **B1**).
 //!
-//! Each line is a compact JSON object followed by `\n`: projects first, then tasks (without
-//! claim tokens, through [`TaskView`]), then edges, then notes, all from one read-only store
-//! snapshot. An empty database answers `200 OK` with an empty body.
+//! Each line is a compact JSON object followed by `\n`: projects first, then the procedure
+//! definitions, then tasks (without claim tokens, through [`TaskView`]), then edges, then
+//! notes, all from one read-only store snapshot. An empty database answers `200 OK` with an
+//! empty body.
+//!
+//! **Definitions are sent only with `?procedures=true`**, since a CLI from before procedures
+//! takes no record it doesn't know (docs/procedures.md, "Export"). `?project=P` narrows the
+//! export to one project, with every edge that has an end among its tasks.
 //!
 //! The answer streams (GitHub #392): the store reads the export a page of [`EXPORT_PAGE`]
 //! records at a time ([`Store::export`]), and each page is written to the answer before the
@@ -24,8 +29,9 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::Response;
 use futures_util::stream::{self, StreamExt as _};
 use muster_api::{ExportLine, LinkView, NoteView, ProjectView, TaskView};
-use muster_store::{ExportPage, ExportPages, Store, StoreError};
+use muster_store::{ExportPage, ExportPages, ExportScope, Store, StoreError};
 
+use super::procedures::view;
 use super::support::{Query, Seen};
 use super::tasks::PAGE_BYTES;
 use crate::AppState;
@@ -62,6 +68,9 @@ pub(crate) fn lines(page: &ExportPage) -> Result<Bytes, serde_json::Error> {
             for project in projects {
                 push(&ExportLine::Project(ProjectView::from(project)))?;
             }
+        }
+        ExportPage::Procedure(procedure) => {
+            push(&ExportLine::Procedure(Box::new(view(procedure))))?;
         }
         ExportPage::Tasks(tasks) => {
             for task in tasks {
@@ -102,10 +111,14 @@ fn rest(pages: ExportPages) -> impl futures_util::Stream<Item = Result<Bytes, Cu
 pub(super) async fn export<S: Store>(
     _: Seen,
     State(state): State<AppState<S>>,
-    query: Query,
+    mut query: Query,
 ) -> ApiResult<Response> {
+    let scope = ExportScope {
+        project: query.one("project")?,
+        procedures: query.flag("procedures")?,
+    };
     query.finish()?;
-    let mut pages = state.store().export(EXPORT_PAGE, PAGE_BYTES);
+    let mut pages = state.store().export_scoped(scope, EXPORT_PAGE, PAGE_BYTES);
     let first = pages
         .next()
         .await

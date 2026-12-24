@@ -748,16 +748,20 @@ async fn spawn_task(tx: &Tx, by: &Commit, of: &Task, spawn: SpawnTask) -> Result
 // Events
 // ---------------------------------------------------------------------------------------------
 
+/// Every decision a task holds, as an event records them: its number, and whether it is
+/// answered.
+pub(crate) fn held(decisions: &[Decision]) -> Json {
+    decisions
+        .iter()
+        .map(|d| json!({"n": d.n, "answered": d.answer.is_some()}))
+        .collect()
+}
+
 impl Decided {
     /// The event's `after`: the decision, and the number of every one the task holds and
     /// whether it is answered.
     fn json(&self) -> Json {
-        let held: Vec<Json> = self
-            .decisions
-            .iter()
-            .map(|d| json!({"n": d.n, "answered": d.answer.is_some()}))
-            .collect();
-        let mut after = json!({"decision": self.decision, "decisions": held});
+        let mut after = json!({"decision": self.decision, "decisions": held(&self.decisions)});
         if self.send_back {
             after["send_back"] = json!(true);
         }
