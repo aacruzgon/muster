@@ -968,9 +968,13 @@ def load_status(d):
     return read_json(os.path.join(d, "status.json"), {"state": "unknown", "turn": 0})
 
 
-def set_status(d, state, message=None, bump_turn=False):
+def set_status(d, state, message=None, bump_turn=False, record=True):
+    """Record a worker's state and return its status. Not `record`: only return what it would
+    be, for a `status` or `wait` that mustn't write the run dir (can_tend)."""
     st = load_status(d)
     prev = st.get("state")
+    if prev == "closed" and state == "exited":
+        return st  # a pane check that was still waiting when `close` finished
     st["state"] = state
     st["updated"] = time.time()
     if bump_turn:
@@ -979,6 +983,8 @@ def set_status(d, state, message=None, bump_turn=False):
         st["message"] = message
     elif state == "working":
         st.pop("message", None)
+    if not record:
+        return st
     write_json(os.path.join(d, "status.json"), st)
     with open(os.path.join(d, "events.log"), "a") as f:
         f.write("%s %s turn=%s %s\n" % (time.strftime("%H:%M:%S"), state,
@@ -3315,6 +3321,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),
             "task": task, "agent": agent, "role": a.role, "model": model, "effort": effort,
+            "pidns": pid_namespace(),
             "muster_kind": (_IDENT.get(name) or {}).get("MUSTER_AGENT_KIND"),
             "account": label}
     if acct_env:
@@ -3538,11 +3545,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
                          stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
     if agent == "codex":
         # Outside Codex's sandbox: follows the worker's thread on the Codex daemon.
-        log = open(os.path.join(d, "watcher.log"), "a")
-        w = subprocess.Popen([sys.executable, SELF, "codex-watch", name], stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=log, start_new_session=True, close_fds=True)
-        meta["watcher_pid"] = w.pid
-        write_json(os.path.join(d, "meta.json"), meta)
+        ensure_codex_watcher(d, name, meta)
     show = {k: meta.get(k) for k in ("name", "agent", "account", "role", "model", "effort", "block",
                                      "window", "cwd", "branch", "share")}
     show["model"] = model or "(your %s default)" % {"claude": "Claude Code", "codex": "Codex",
@@ -5226,6 +5229,29 @@ def pid_alive(pid):
     return True
 
 
+def pid_namespace():
+    """The namespace this process's pids belong to ("pid:[4026531836]"), or None where there
+    are none (macOS). A Codex or Claude Code sandbox on Linux has its own."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def can_tend(d, meta):
+    """Whether this process may look after a worker's run: record its state, give back its
+    claim, start its watcher or lease keeper. Not from a sandbox: where `pidns`, the namespace
+    those helpers run in, isn't ours, their pids can't be judged and one started here would die
+    with the sandbox; and the run dir may be read-only."""
+    if meta.get("pidns") not in (None, pid_namespace()):
+        return False
+    try:
+        with open(os.path.join(d, "events.log"), "a"):
+            return True
+    except OSError:
+        return False
+
+
 def claude_sessions():
     """Live Claude Code sessions that have an inbox, newest first."""
     out = []
@@ -5895,8 +5921,11 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
                         rt.append(entry)
                         write_json(rt_file, rt)
                         note += "; its reply comes back to you"
+                    # A turn may have ended with no watcher to report it (it gave up, or died):
+                    # one that runs now reports it, and the turn this message started.
                     with contextlib.suppress(OSError):  # the message is sent all the same
-                        restart_codex_watcher(run_dir(target), target, meta)
+                        if pane_alive(meta):
+                            ensure_codex_watcher(run_dir(target), target, meta, restart=True)
                     return "codex worker %s: %s" % (target, note)
                 except (CodexError, OSError, EOFError) as e:
                     why = str(e)
@@ -6032,12 +6061,15 @@ def snapshot(name, check_pane=True):
     meta = read_json(os.path.join(d, "meta.json"), {})
     st = load_status(d)
     state = st.get("state", "unknown")
+    # A `status` or `wait` in a sandbox reports what it sees and changes nothing.
+    tend = check_pane and can_tend(d, meta)
     if check_pane and state in ACTIVE and meta.get("block"):
         gone, meta = pane_gone(d, meta)
         if gone:
-            st = set_status(d, "exited", message="the worker's pane or program is gone")
+            st = set_status(d, "exited", message="the worker's pane or program is gone",
+                            record=tend)
             state = "exited"
-    if check_pane and state != "closed" and meta.get("block") and live_claim(d):
+    if tend and state != "closed" and meta.get("block") and live_claim(d):
         if state == "exited" or pane_gone(d, meta)[0]:
             # A worker that holds a task and is gone, idle or not, gives it back.
             if muster_release_dead(name, d, "rex-agent %s" % (sys.argv[1] if len(sys.argv) > 1
@@ -6054,13 +6086,13 @@ def snapshot(name, check_pane=True):
         # until Stop; Rex's program status says when the worker is back at work.
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "working":
-            st = set_status(d, "working")
+            st = set_status(d, "working", record=tend)
             state = "working"
     if read_pane and state == "working":
         ps = rex_program_status(meta)
         if ps and ps.get("state") == "blocked":
             why = ps.get("msg") or ps.get("kind") or "waiting on a prompt"
-            st = set_status(d, "blocked", message="%s (answer in the pane)" % why)
+            st = set_status(d, "blocked", message="%s (answer in the pane)" % why, record=tend)
             state = "blocked"
     if read_pane and meta.get("agent") == "codex":
         restart_codex_watcher(d, name, meta)
@@ -6395,6 +6427,8 @@ def cmd_codex_watch(a):
     """Runs in the background for a Codex worker: records its state and reports, and pushes
     each report to the orchestrator, from the Codex daemon's events (outside Codex's sandbox)."""
     d = need_run(a.name)
+    if not register_codex_watcher(d, a.name):
+        return
     with contextlib.suppress(FileNotFoundError):
         os.unlink(os.path.join(d, CODEX_GAVE_UP))
     meta = read_json(os.path.join(d, "meta.json"))
@@ -6408,24 +6442,40 @@ def cmd_codex_watch(a):
     silent_since = None  # monotonic time of the first of the checks Rex hasn't answered
     unanswered = 0       # how many in a row
 
+    def check_recorded():
+        """Raise WatchOver once another watcher is recorded: two would report every turn twice.
+        One whose starter died before recording it records itself here."""
+        now = read_json(os.path.join(d, "meta.json")) or meta
+        if now.get("watcher_pid") != os.getpid() and not register_codex_watcher(d, a.name):
+            raise WatchOver("not this worker's watcher any more")
+
     def check_pane():
-        """Raise WatchOver once Rex says the pane is gone, or has answered no check for
-        CODEX_SILENT_SECONDS and CODEX_SILENT_CHECKS checks. Only the first is a death."""
-        nonlocal silent_since, unanswered
+        """Raise WatchOver once Rex says the worker's pane is gone, or has answered no check for
+        CODEX_SILENT_SECONDS and CODEX_SILENT_CHECKS checks. Only the first is a death. The
+        pane is the one meta.json names now: `resume` moves it, and this watcher goes with it."""
+        nonlocal meta, silent_since, unanswered
+        check_recorded()
+        meta = read_json(os.path.join(d, "meta.json")) or meta
         alive = pane_alive(meta)
         if alive is None:
             now = time.monotonic()  # not the wall clock: a Mac's sleep isn't silence
             silent_since = now if silent_since is None else silent_since
             unanswered += 1
             if unanswered >= CODEX_SILENT_CHECKS and now - silent_since >= CODEX_SILENT_SECONDS:
-                write_atomic(os.path.join(d, CODEX_GAVE_UP), "")
-                raise WatchOver("Rex hasn't answered for %d min" % (CODEX_SILENT_SECONDS // 60))
+                marker = os.path.join(d, CODEX_GAVE_UP)
+                write_atomic(marker, "")
+                if codex_watcher_leaves(d, meta):
+                    raise WatchOver("Rex hasn't answered for %d min" % (CODEX_SILENT_SECONDS // 60))
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(marker)
+                silent_since, unanswered = None, 0
             return
         silent_since, unanswered = None, 0
         if alive is False:
-            if load_status(d).get("state") != "closed":
-                set_status(d, "exited", message="the worker's pane or program is gone")
-            raise WatchOver("pane gone")
+            # Just after `revive`, meta.json still names the old pane (pane_gone's grace period).
+            gone, meta = pane_gone(d, meta)
+            if gone and codex_watcher_leaves(d, meta, exited=True):
+                raise WatchOver("pane gone")
 
     while True:
         if time.time() - last_pane_check > 15:
@@ -6458,12 +6508,8 @@ def cmd_codex_watch(a):
                 check_pane()
                 time.sleep(2)
             c.result("thread/resume", {"threadId": thread, "excludeTurns": True})
-            # Catch a turn that finished before we subscribed (or while disconnected).
-            turns = c.result("thread/turns/list", {"threadId": thread, "limit": 1,
-                                                   "itemsView": "full"}).get("data") or []
-            if turns and turns[0].get("status") != "inProgress" and \
-                    turns[0].get("id") != state.get("last_turn"):
-                finish_codex_turn(d, meta, state, cx_file, turns[0])
+            check_recorded()
+            codex_catch_up(c, d, meta, state, cx_file)
             while True:
                 m = c.backlog.pop(0) if c.backlog else c.recv(15)
                 if m is None:
@@ -6490,13 +6536,23 @@ def cmd_codex_watch(a):
                                        % ", ".join(flags))
                             push_to_orchestrator(d, meta, "[rex-agent] codex worker %s is blocked "
                                                  "(%s): answer in its pane." % (a.name, ", ".join(flags)))
-                    elif s.get("type") == "active" and load_status(d).get("state") != "working":
+                    elif s.get("type") == "active" and \
+                            load_status(d).get("state") not in ("working", "done"):
+                        # Not from "done": a turn/started follows a new turn's, and one read
+                        # after the catch-up reported its turn would leave the worker working.
                         set_status(d, "working")
                 elif method == "turn/started":
+                    if (p.get("turn") or {}).get("id") in (state.get("reported") or []):
+                        continue  # it ended before the catch-up, which has reported it
                     set_status(d, "working")
                     codex_turn_started(d, a.name, meta, thread)
                 elif method == "turn/completed":
-                    finish_codex_turn(d, meta, state, cx_file, p.get("turn") or {})
+                    check_recorded()
+                    turn = p.get("turn") or {}
+                    # Read late (after a long report), a message may have started the next turn.
+                    last = latest_codex_turn(c, thread)
+                    finish_codex_turn(d, meta, state, cx_file, turn, newest=not (
+                        last.get("status") == "inProgress" and last.get("id") != turn.get("id")))
         except WatchOver as e:
             log("%s; stopping" % e)
             return
@@ -6624,8 +6680,56 @@ def codex_turn_muster(d, status, text):
     return "\n\n[rex-agent] Its final message began with %s: %s." % (marker, msg)
 
 
-def finish_codex_turn(d, meta, state, cx_file, turn):
-    if turn.get("id") and turn["id"] == state.get("last_turn"):
+CODEX_CATCH_UP = 20       # turns a watcher looks back over for ones none has reported
+CODEX_REPORTED_KEPT = 50  # ids of reported turns kept in codex.json, so none is reported twice
+CODEX_CATCH_UP_SPARE = 4  # turns that may start between the catch-up's two list calls
+
+
+def latest_codex_turn(c, thread):
+    """The thread's latest turn, its items left out, or {} when it has none."""
+    return (c.result("thread/turns/list", {"threadId": thread, "limit": 1,
+                                           "itemsView": "notLoaded"}).get("data") or [{}])[0]
+
+
+def codex_catch_up(c, d, meta, state, cx_file):
+    """Report the turns that ended while no watcher followed the thread (before this one
+    subscribed, or while it was disconnected), oldest first: a DONE before the turn a `tell`
+    has started since still reaches the orchestrator and closes its task."""
+    def listed(limit, view):
+        return c.result("thread/turns/list", {"threadId": state["thread"], "limit": limit,
+                                              "itemsView": view}).get("data") or []
+
+    recent = listed(CODEX_CATCH_UP, "notLoaded")  # newest first
+    ids = [t.get("id") for t in recent]
+    last, reported = state.get("last_turn"), state.get("reported") or []
+    if last in ids:
+        missed = recent[:ids.index(last)]
+    elif not last or reported:
+        missed = recent  # none reported yet, or the last one is out of the list
+    else:
+        missed = recent[:1]  # codex.json of an older watcher: which were reported isn't known
+    missed = [t for t in missed
+              if t.get("status") != "inProgress" and t.get("id") not in reported]
+    if missed:
+        if last not in ids and len(recent) >= CODEX_CATCH_UP:
+            with open(os.path.join(d, "events.log"), "a") as f:
+                f.write("%s watcher looks back %d turns only: any older one that ended unreported "
+                        "is dropped\n" % (time.strftime("%H:%M:%S"), CODEX_CATCH_UP))
+        limit = ids.index(missed[-1].get("id")) + 1 + CODEX_CATCH_UP_SPARE
+        full = {t.get("id"): t for t in listed(limit, "full")}
+        for t in reversed(missed):
+            # Asked again: a message sent while the older ones were reported started a turn.
+            newest = t.get("id") == ids[0] == latest_codex_turn(c, state["thread"]).get("id")
+            finish_codex_turn(d, meta, state, cx_file, full.get(t.get("id")) or t, newest=newest)
+    if recent and recent[0].get("status") == "inProgress" and load_status(d).get("state") == "done":
+        set_status(d, "working")  # its turn/started came before this watcher subscribed
+
+
+def finish_codex_turn(d, meta, state, cx_file, turn, newest=True):
+    """Record and report one ended turn, once. Only the thread's `newest` turn answers the
+    agents that `tell`-ed the worker (reply-to.json): an older one ended before their message."""
+    tid = turn.get("id")
+    if tid and (tid == state.get("last_turn") or tid in (state.get("reported") or [])):
         return
     text = final_text(turn.get("items"))
     if not text and turn.get("id"):
@@ -6652,9 +6756,12 @@ def finish_codex_turn(d, meta, state, cx_file, turn):
         if info in ("usageLimitExceeded", "rateLimitExceeded") or quota_error(msg):
             note = record_worker_quota_error(d, meta, "codex", msg)
     state["last_turn"] = turn.get("id")
+    if tid:
+        state["reported"] = ((state.get("reported") or []) + [tid])[-CODEX_REPORTED_KEPT:]
     write_json(cx_file, state)
     write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
-    st = set_status(d, "done", bump_turn=True)
+    # A later turn is running or is reported next: a `wait` mustn't take this one for its answer.
+    st = set_status(d, "done" if newest else "working", bump_turn=True)
     name = os.path.basename(d)
     note += codex_turn_muster(d, turn.get("status"), text)
     if read_json(os.path.join(d, "muster.json")):
@@ -6663,7 +6770,7 @@ def finish_codex_turn(d, meta, state, cx_file, turn):
     # Agents other than the orchestrator that messaged this worker get its reply too.
     rt_file = os.path.join(d, "reply-to.json")
     pending = read_json(rt_file, []) or []
-    if pending:
+    if pending and newest:
         write_json(rt_file, [])
         done = set()
         for r in pending:
@@ -6987,52 +7094,160 @@ def cmd_revive(a):
         print("nothing to revive" if not a.names else "", end="\n" if not a.names else "")
 
 
+# Seconds to wait for a worker's watcher lock. It is held only for small file reads and writes,
+# one `ps` and one process start, so a longer wait means its holder is suspended or hung.
+CODEX_LOCK_WAIT = 10
+
+
+class WatcherLockBusy(Exception):
+    """A worker's watcher lock stayed held for CODEX_LOCK_WAIT seconds."""
+
+
 @contextlib.contextmanager
 def codex_watcher_lock(d):
-    """Held to start or stop a Codex worker's watcher, and to write back a meta.json read a
-    while ago, so `watcher_pid` names the one watcher there is. Not reentrant."""
+    """Held to start or stop a Codex worker's watcher, for a watcher to leave, and to write back
+    a meta.json read a while ago, so `watcher_pid` names the one watcher there is. Raises
+    WatcherLockBusy after CODEX_LOCK_WAIT seconds. Not reentrant."""
     import fcntl
-    with open(os.path.join(d, "watcher.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    path = os.path.join(d, "watcher.lock")
+    with open(path, "a") as lock:
+        deadline = None
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                deadline = deadline or time.monotonic() + CODEX_LOCK_WAIT
+                if time.monotonic() >= deadline:
+                    raise WatcherLockBusy("%s is still locked after %ds (a suspended rex-agent "
+                                          "holds it?)" % (path, CODEX_LOCK_WAIT))
+                time.sleep(0.05)
         yield
+
+
+def watcher_lock_note(d, message):
+    print("rex-agent: %s" % message, file=sys.stderr)
+    with contextlib.suppress(OSError), open(os.path.join(d, "events.log"), "a") as f:
+        f.write("%s watcher %s\n" % (time.strftime("%H:%M:%S"), message))
+
+
+def watcher_running(wpid, name):
+    """Whether `wpid` is this worker's live watcher. A live pid whose command can't be read
+    (`ps` won't run in a macOS sandbox) counts: a second watcher reports every turn twice."""
+    if not wpid or not pid_alive(wpid):
+        return False
+    command = proc_command(wpid)
+    return not command or ("codex-watch %s" % name) in command
 
 
 def ensure_codex_watcher(d, name, meta, restart=False):
     """Start the Codex worker's watcher unless its recorded one is still running. `restart`
-    (for a watcher that gave up) also leaves a worker that is closed or being closed alone."""
+    (for a `status` or `tell`) also leaves a worker that is closed or being closed alone, and
+    does nothing where can_tend says no. When the lock can't be had, none is started and
+    CODEX_GAVE_UP asks the next `status` or `tell`."""
     path = os.path.join(d, "meta.json")
-    with codex_watcher_lock(d):
-        if restart and (load_status(d).get("state") == "closed" or closing_in_progress(d)):
-            return
-        fresh = read_json(path) or meta  # another caller may have started one since
-        wpid = fresh.get("watcher_pid")
-        if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
-            return
-        log = open(os.path.join(d, "watcher.log"), "a")
-        w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                             start_new_session=True, close_fds=True)
-        meta["watcher_pid"] = fresh["watcher_pid"] = w.pid
-        write_json(path, fresh)
+    if restart and not can_tend(d, read_json(path) or meta):
+        return
+    try:
+        with codex_watcher_lock(d):
+            # The closing marker first: `close` records "closed" before it removes the marker,
+            # so the other order misses a `close` that finishes between the two reads.
+            if restart and (closing_in_progress(d) or load_status(d).get("state") == "closed"):
+                return
+            fresh = read_json(path) or meta  # another caller may have started one since
+            if watcher_running(fresh.get("watcher_pid"), name):
+                return
+            log = open(os.path.join(d, "watcher.log"), "a")
+            w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True, close_fds=True)
+            fresh = read_json(path) or fresh  # `resume` may have written it without the lock
+            meta["watcher_pid"] = fresh["watcher_pid"] = w.pid
+            meta["pidns"] = fresh["pidns"] = pid_namespace()
+            write_json(path, fresh)
+    except WatcherLockBusy as e:
+        write_atomic(os.path.join(d, CODEX_GAVE_UP), "")
+        watcher_lock_note(d, "not started: %s; the next `rex-agent status` or `tell` tries "
+                             "again" % e)
+
+
+def register_codex_watcher(d, name):
+    """A watcher records itself, as it starts and whenever it later finds itself not recorded:
+    False when it should leave. Its starter records it too; this covers one that was killed
+    before it could, whose watcher `close` couldn't stop."""
+    path = os.path.join(d, "meta.json")
+    try:
+        with codex_watcher_lock(d):
+            meta = read_json(path)
+            if not meta or meta.get("watcher_pid") == os.getpid():
+                return True
+            if watcher_running(meta.get("watcher_pid"), name) or closing_in_progress(d) \
+                    or load_status(d).get("state") == "closed":
+                return False
+            meta["watcher_pid"] = os.getpid()
+            meta["pidns"] = pid_namespace()
+            write_json(path, meta)
+    except WatcherLockBusy as e:  # most likely its starter, suspended: it records it later
+        watcher_lock_note(d, "not recorded: %s" % e)
+    return True
+
+
+def codex_watcher_leaves(d, meta, exited=False):
+    """A watcher that is about to stop, having checked the pane in `meta`, hands over: False
+    when meta.json names another pane by now (or the lock can't be had), so it stays. Else its
+    pid comes out of meta.json, so a `resume` from here on starts another watcher and doesn't
+    keep one that is exiting; `exited` also records the worker as gone."""
+    path = os.path.join(d, "meta.json")
+    pane = lambda m: (m.get("session"), m.get("block"), m.get("resumed_at"))
+    try:
+        with codex_watcher_lock(d):
+            fresh = read_json(path) or meta
+            if pane(fresh) != pane(meta):
+                return False
+            if fresh.get("watcher_pid") == os.getpid():
+                del fresh["watcher_pid"]
+                write_json(path, fresh)
+            if exited and load_status(d).get("state") != "closed":
+                set_status(d, "exited", message="the worker's pane or program is gone")
+    except WatcherLockBusy as e:
+        watcher_lock_note(d, "stays: %s" % e)
+        return False
+    return True
 
 
 def restart_codex_watcher(d, name, meta):
-    """Start another watcher for one that gave up on a silent Rex (CODEX_GAVE_UP), once Rex
-    says the worker's pane is alive. The marker stays until the new watcher runs, so a call
-    made while the old one is still exiting doesn't lose the restart."""
-    if os.path.exists(os.path.join(d, CODEX_GAVE_UP)) and pane_alive(meta):
+    """Start another watcher for one that gave up on a silent Rex (CODEX_GAVE_UP) or died with
+    its pid still recorded, once Rex says the worker's pane is alive. The marker stays until the
+    new watcher runs."""
+    wpid = meta.get("watcher_pid")
+    if load_status(d).get("state") == "closed":  # `close` leaves the pid it killed
+        return
+    if (os.path.exists(os.path.join(d, CODEX_GAVE_UP))
+            or wpid and not watcher_running(wpid, name)) and pane_alive(meta):
         ensure_codex_watcher(d, name, meta, restart=True)
 
 
 def write_meta_keeping_watcher(d, meta):
-    """Write meta.json from a copy read a while ago (`resume`, `revive`), keeping the watcher a
-    `status` may have started since: losing its pid would get a second one started."""
+    """Write meta.json from a copy read a while ago (`resume`, `revive`), with the watcher it
+    records now: a `status` may have started one since (losing its pid would get a second one
+    started), or the recorded one may have left. Written even when the lock can't be had: the
+    worker's new pane has to be recorded."""
     path = os.path.join(d, "meta.json")
-    with codex_watcher_lock(d):
-        wpid = (read_json(path, {}) or {}).get("watcher_pid")
-        if wpid:
-            meta["watcher_pid"] = wpid
+
+    def write():
+        now = read_json(path)
+        if now is not None:
+            meta.pop("watcher_pid", None)
+            if now.get("watcher_pid"):
+                meta["watcher_pid"] = now["watcher_pid"]
         write_json(path, meta)
+
+    try:
+        with codex_watcher_lock(d):
+            write()
+    except WatcherLockBusy as e:
+        watcher_lock_note(d, "meta.json written without the lock: %s" % e)
+        write()
 
 
 def cmd_run(a):
@@ -7066,6 +7281,7 @@ def cmd_resume(a):
     meta.pop("turn_stopped", None)  # it may run turns again
     # Its hooks' files from before don't say it is past its trust prompts this time (#242).
     meta["resumed_at"] = time.time()
+    meta["pidns"] = pid_namespace()  # where its helpers run from now on
     meta.pop("claude_pid", None)
     write_meta_keeping_watcher(d, meta)
     start_trust_watch(d, a.name, meta)
@@ -7211,8 +7427,16 @@ def cmd_close(a):
         # interrupted leaves a marker `tell` ignores once the pid is gone.
         closing = os.path.join(d, CLOSING_MARK)
         write_atomic(closing, "%d\n%s" % (os.getpid(), proc_start(os.getpid())))
+        lock_note = ""
         try:
-            with codex_watcher_lock(d):  # a restart under way records its watcher first
+            try:
+                with codex_watcher_lock(d):  # a restart under way records its watcher first
+                    stop_codex_watcher(read_json(os.path.join(d, "meta.json")) or meta, a.name)
+            except WatcherLockBusy as e:
+                if not a.force:
+                    os.unlink(closing)  # nothing is stopped yet: the worker stays as it was
+                    die("%s: not closed: %s (close --force closes the pane anyway)" % (a.name, e))
+                lock_note = " (%s: stopped its recorded watcher without the lock)" % e
                 stop_codex_watcher(read_json(os.path.join(d, "meta.json")) or meta, a.name)
             turn_note, stopped = codex_stop_turn(meta, d)
             if stopped:
@@ -7226,10 +7450,12 @@ def cmd_close(a):
                 die("%s: not closed: %s (close --force closes the pane anyway)" % (
                     a.name, turn_note.strip(" ()")))
         except BaseException:
-            ensure_codex_watcher(d, a.name, meta)
-            with contextlib.suppress(OSError):
-                os.unlink(closing)
+            if os.path.exists(closing):  # unless it left before it stopped anything
+                ensure_codex_watcher(d, a.name, meta)
+                with contextlib.suppress(OSError):
+                    os.unlink(closing)
             raise
+        turn_note = lock_note + turn_note
         if stopped:
             meta["turn_stopped"] = time.time()  # no turn runs: the pools needn't ask the daemon
             write_json(os.path.join(d, "meta.json"), meta)
