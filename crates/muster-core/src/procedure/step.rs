@@ -179,6 +179,9 @@ pub enum GateError {
     /// The caller does not meet the step's authorization rule.
     #[error("the caller may not report this step")]
     Reporter,
+    /// The step takes a claim token, and none was sent.
+    #[error("the caller may not report this step: it needs a claim token, and none was sent")]
+    NoToken,
     /// The caller is an author of the work.
     #[error("an author can't give this verdict")]
     Author,
@@ -545,7 +548,7 @@ pub fn decide_step(
 impl Evaluation<'_> {
     fn holding(&self, task: &Task, readiness: Readiness) -> Result<Holding, GateError> {
         let Credential::Token(token) = self.actor.credential else {
-            return Err(GateError::Reporter);
+            return Err(GateError::NoToken);
         };
         let holder = task
             .claim()

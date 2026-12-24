@@ -1331,6 +1331,11 @@ fn a_stale_token_is_lease_lost_before_the_wrong_step() {
             })
         );
     }
+    let world = World::new();
+    assert_eq!(
+        world.decide(WORKER, &Credential::NoToken, None, fail),
+        Err(GateError::NoToken)
+    );
 }
 
 /// The same report of a run's last pass, or of its breach, writes nothing and is no error,
