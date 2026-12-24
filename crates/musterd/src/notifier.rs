@@ -9,8 +9,10 @@
 //! reaches a change set more than [`CATCH_UP_SPAN`] past the newest stamp any read had
 //! returned when it last went back: a commit that a full page passed before it was visible
 //! is read there, with no clock involved ([`crate::feed`], which `GET /v1/stream` shares).
-//! What it holds is one page of change sets and the notices waiting for their push (at most
-//! [`HOLD`] a recipient in each place, below), never
+//! What it holds is one page of change sets, the notices waiting for their push (at most
+//! [`HOLD`] a recipient in each place, below) and what it read of the tasks' histories (its
+//! place in up to 1,000 of them and, until it has caught up, at most about 16 MiB of events read
+//! ahead, or one heavier page), never
 //! the feed from the overlap to the end, which after a burst of writes ran to gigabytes
 //! (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
@@ -664,9 +666,12 @@ impl<S: Store + 'static> Notifier<S> {
                 self.deliver(notices, Some(set.versionstamp)).await?;
                 self.feed.delivered(set.versionstamp);
             }
-            self.histories.drop_pages();
         }
         self.feed.finish(end);
+        // The pages read ahead serve the next page of a backlog; caught up, they are let go.
+        if self.feed.catching_up().is_none() {
+            self.histories.drop_pages();
+        }
         Ok(())
     }
 
@@ -1671,8 +1676,46 @@ const HISTORY_ENTRIES: NonZeroU32 = NonZeroU32::new(1_000).expect("not zero");
 /// How many tasks' histories [`Histories`] remembers the place of, a few hundred bytes each.
 const HISTORIES: usize = 1_000;
 
-/// How many of them have a page in memory at once, each of [`HISTORY_BYTES`] or one event.
-const HISTORY_PAGES: usize = 4;
+/// The most memory [`Histories`] gives to the pages it read ahead, as [`weight`] counts it: as
+/// much as the text of four pages of [`HISTORY_BYTES`], and more than 10,000 notes, so tasks
+/// whose events alternate keep theirs. A page heavier than this by itself is held alone, until
+/// it is read to its end, another page is read or the notifier has caught up with the feed.
+const HISTORY_HELD: usize = 16 << 20;
+
+/// About the heap `entry` takes: itself, its short strings, and its `before` and `after`, each
+/// allocation as the allocator sizes it.
+fn weight(entry: &HistoryEntry) -> usize {
+    use serde_json::Value;
+    /// What glibc takes for an allocation: 8 bytes of its own, rounded up to 16, 32 at least.
+    fn block(bytes: usize) -> usize {
+        if bytes == 0 {
+            0
+        } else {
+            (bytes + 8).next_multiple_of(16).max(32)
+        }
+    }
+    fn of(value: &Value) -> usize {
+        match value {
+            Value::String(text) => block(text.capacity()),
+            Value::Array(items) => {
+                let list = block(items.capacity() * size_of::<Value>());
+                list + items.iter().map(of).sum::<usize>()
+            }
+            // A B-tree node has room for 11 fields, taken or not.
+            Value::Object(fields) => {
+                let nodes = fields.len().div_ceil(11) * block(11 * size_of::<(String, Value)>());
+                let held = fields.iter().map(|(k, v)| block(k.capacity()) + of(v));
+                nodes + held.sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    // Its id, its task's project and its actor's two names.
+    let names = 4 * block(1);
+    let values = [&entry.before, &entry.after];
+    let values = values.into_iter().flatten().map(of).sum::<usize>();
+    size_of::<HistoryEntry>() + names + values
+}
 
 /// A page of `task`'s history after `after`, in commit order, and where the next one starts if
 /// more follow; none if the task is gone.
@@ -1698,7 +1741,8 @@ async fn history_page<S: Store>(
 
 /// What the notifier has read of the tasks' histories: a task's next event is read on from its
 /// last, so a burst of events on one task reads its history once, not once for each. A history
-/// only grows at its end, so what was read stays true.
+/// only grows at its end, so what was read stays true, and what was read ahead serves the
+/// later pages of a backlog, within [`HISTORY_HELD`].
 #[derive(Debug, Default)]
 struct Histories(HashMap<TaskId, Reading>);
 
@@ -1710,6 +1754,8 @@ struct Reading {
     at: Option<HistoryPosition>,
     /// The events after `at` that were read with it.
     ahead: VecDeque<HistoryEntry>,
+    /// The [`weight`] of the page they were read in.
+    weight: usize,
 }
 
 impl Reading {
@@ -1724,6 +1770,8 @@ impl Reading {
             self.past.then(&entry);
             self.at = self.at.max(position);
         }
+        // A page read to its end gives its buffer back.
+        self.ahead = VecDeque::new();
         self.at >= Some(upto)
     }
 }
@@ -1747,17 +1795,25 @@ impl Histories {
             reading = Reading::default();
         }
         while !reading.reach(upto) {
-            if self.0.values().filter(|r| !r.ahead.is_empty()).count() >= HISTORY_PAGES {
+            let page = match history_page(store, task, reading.at).await? {
+                Some((page, _)) if !page.is_empty() => page,
+                _ => break,
+            };
+            reading.weight = page.iter().map(weight).sum();
+            if self.held() + reading.weight > HISTORY_HELD {
                 self.drop_pages();
             }
-            match history_page(store, task, reading.at).await? {
-                Some((page, _)) if !page.is_empty() => reading.ahead = page.into(),
-                _ => break,
-            }
+            reading.ahead = page.into();
         }
         let past = reading.past.clone();
         self.0.insert(task.clone(), reading);
         Ok(past)
+    }
+
+    /// The [`weight`] of the pages in memory.
+    fn held(&self) -> usize {
+        let pages = self.0.values().filter(|r| !r.ahead.is_empty());
+        pages.map(|r| r.weight).sum()
     }
 
     /// Lets the pages in memory go, and keeps each history's place.
