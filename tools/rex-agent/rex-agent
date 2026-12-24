@@ -6411,11 +6411,19 @@ def cmd_codex_watch(a):
     silent_since = None  # monotonic time of the first of the checks Rex hasn't answered
     unanswered = 0       # how many in a row
 
+    def check_recorded():
+        """Raise WatchOver once another watcher is recorded: two would report every turn twice.
+        One whose starter died before recording it records itself here."""
+        now = read_json(os.path.join(d, "meta.json")) or meta
+        if now.get("watcher_pid") != os.getpid() and not register_codex_watcher(d, a.name):
+            raise WatchOver("not this worker's watcher any more")
+
     def check_pane():
         """Raise WatchOver once Rex says the worker's pane is gone, or has answered no check for
         CODEX_SILENT_SECONDS and CODEX_SILENT_CHECKS checks. Only the first is a death. The
         pane is the one meta.json names now: `resume` moves it, and this watcher goes with it."""
         nonlocal meta, silent_since, unanswered
+        check_recorded()
         meta = read_json(os.path.join(d, "meta.json")) or meta
         alive = pane_alive(meta)
         if alive is None:
@@ -6469,6 +6477,7 @@ def cmd_codex_watch(a):
                 check_pane()
                 time.sleep(2)
             c.result("thread/resume", {"threadId": thread, "excludeTurns": True})
+            check_recorded()
             codex_catch_up(c, d, meta, state, cx_file)
             while True:
                 m = c.backlog.pop(0) if c.backlog else c.recv(15)
@@ -6502,6 +6511,7 @@ def cmd_codex_watch(a):
                     set_status(d, "working")
                     codex_turn_started(d, a.name, meta, thread)
                 elif method == "turn/completed":
+                    check_recorded()
                     finish_codex_turn(d, meta, state, cx_file, p.get("turn") or {})
         except WatchOver as e:
             log("%s; stopping" % e)
@@ -6632,6 +6642,7 @@ def codex_turn_muster(d, status, text):
 
 CODEX_CATCH_UP = 20       # turns a watcher looks back over for ones none has reported
 CODEX_REPORTED_KEPT = 50  # ids of reported turns kept in codex.json, so none is reported twice
+CODEX_CATCH_UP_SPARE = 4  # turns that may start between the catch-up's two list calls
 
 
 def codex_catch_up(c, d, meta, state, cx_file):
@@ -6654,7 +6665,12 @@ def codex_catch_up(c, d, meta, state, cx_file):
     missed = [t for t in missed
               if t.get("status") != "inProgress" and t.get("id") not in reported]
     if missed:
-        full = {t.get("id"): t for t in listed(ids.index(missed[-1].get("id")) + 1, "full")}
+        if last not in ids and len(recent) >= CODEX_CATCH_UP:
+            with open(os.path.join(d, "events.log"), "a") as f:
+                f.write("%s watcher looks back %d turns only: any older one that ended unreported "
+                        "is dropped\n" % (time.strftime("%H:%M:%S"), CODEX_CATCH_UP))
+        limit = ids.index(missed[-1].get("id")) + 1 + CODEX_CATCH_UP_SPARE
+        full = {t.get("id"): t for t in listed(limit, "full")}
         for t in reversed(missed):
             finish_codex_turn(d, meta, state, cx_file, full.get(t.get("id")) or t,
                               newest=t.get("id") == ids[0])
@@ -7105,8 +7121,9 @@ def ensure_codex_watcher(d, name, meta, restart=False):
 
 
 def register_codex_watcher(d, name):
-    """A new watcher records itself: False when it should leave. Its starter records it too;
-    this covers one that was killed before it could, whose watcher `close` couldn't stop."""
+    """A watcher records itself, as it starts and whenever it later finds itself not recorded:
+    False when it should leave. Its starter records it too; this covers one that was killed
+    before it could, whose watcher `close` couldn't stop."""
     path = os.path.join(d, "meta.json")
     try:
         with codex_watcher_lock(d):
@@ -7147,9 +7164,14 @@ def codex_watcher_leaves(d, meta, exited=False):
 
 
 def restart_codex_watcher(d, name, meta):
-    """Start another watcher for one that gave up on a silent Rex (CODEX_GAVE_UP), once Rex
-    says the worker's pane is alive. The marker stays until the new watcher runs."""
-    if os.path.exists(os.path.join(d, CODEX_GAVE_UP)) and pane_alive(meta):
+    """Start another watcher for one that gave up on a silent Rex (CODEX_GAVE_UP) or died with
+    its pid still recorded, once Rex says the worker's pane is alive. The marker stays until the
+    new watcher runs."""
+    wpid = meta.get("watcher_pid")
+    if load_status(d).get("state") == "closed":  # `close` leaves the pid it killed
+        return
+    if (os.path.exists(os.path.join(d, CODEX_GAVE_UP))
+            or wpid and not watcher_running(wpid, name)) and pane_alive(meta):
         ensure_codex_watcher(d, name, meta, restart=True)
 
 

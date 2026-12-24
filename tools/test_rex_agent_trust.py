@@ -1320,7 +1320,8 @@ class CodexWatcherRestartTest(DeliverBase):
 
             def result(self, method, params=None):
                 if method == "thread/turns/list":
-                    return {"data": [dict(t) for t in turns[:params["limit"]]]}
+                    bare = {"items": []} if params.get("itemsView") == "notLoaded" else {}
+                    return {"data": [dict(t, **bare) for t in turns[:params["limit"]]]}
                 return {"data": []}
 
             def recv(self, timeout):
@@ -1485,6 +1486,8 @@ class CodexWatcherRestartTest(DeliverBase):
         self.assertEqual((self.killed, self.started), ([], []))
         self.assertEqual(self.ra.load_status(d)["state"], "working")
         self.assertFalse(os.path.exists(os.path.join(d, self.ra.CLOSING_MARK)))
+        # And no restart was tried for a watcher it never stopped.
+        self.assertFalse(os.path.exists(os.path.join(d, self.ra.CODEX_GAVE_UP)))
         with self.held_lock(d):
             self.assertIsNone(self.bounded(lambda: self.close("h3", force=True)))
         self.assertEqual(self.killed, [4242])
@@ -1511,6 +1514,58 @@ class CodexWatcherRestartTest(DeliverBase):
                 lambda: self.watch_codex("h4", events=[hold, None, release])))
         self.assertEqual(states, ["working"])
         self.assertEqual(self.ra.load_status(d)["state"], "exited")
+
+    def test_a_watcher_that_gives_up_but_stays_removes_its_marker(self):
+        import fcntl
+        d = self.running("h5")
+        marker = os.path.join(d, self.ra.CODEX_GAVE_UP)
+        holder = open(os.path.join(d, "watcher.lock"), "a")
+        self.addCleanup(holder.close)
+        left = []
+
+        def silent():  # Rex stops answering while the lock is held, so the watcher can't leave
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.pane = None
+
+        def release():
+            left.append(os.path.exists(marker))
+            holder.close()
+            self.pane = True
+
+        with mock.patch.object(self.ra, "CODEX_LOCK_WAIT", 0.2), \
+                mock.patch.object(self.ra, "CODEX_SILENT_CHECKS", 1), \
+                mock.patch.object(self.ra, "CODEX_SILENT_SECONDS", 0), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.bounded(
+                lambda: self.watch_codex("h5", events=[silent, release])))
+        self.assertEqual(left, [False])
+
+    def test_a_watcher_stays_when_resume_reopens_the_same_pane_as_it_is_about_to_leave(self):
+        d = self.running("p5", block="block:b")  # the id Rex restores a pane under
+        real, moved = self.ra.pane_gone, []
+
+        def gone(dd, meta, grace=None):
+            out = real(dd, meta, grace)
+            if not moved:  # only `resumed_at` tells that meta.json moved on
+                moved.append(1)
+                self.pane = True
+                self.resume("p5")
+            return out
+
+        def end():
+            self.pane = False
+
+        states = []
+        with mock.patch.object(self.ra, "pane_gone", gone):
+            self.watch_codex("p5", events=[
+                end, lambda: states.append(self.ra.load_status(d)["state"])])
+        self.assertEqual((moved, states), ([1], ["done"]))
+
+    def test_a_watcher_leaving_keeps_another_watchers_pid(self):
+        d = self.codex("p6", gave_up=False, watcher_pid=4242)
+        meta = self.ra.read_json(os.path.join(d, "meta.json"))
+        self.assertTrue(self.ra.codex_watcher_leaves(d, meta))
+        self.assertEqual(self.recorded(d), 4242)
 
     # ---- turns that ended while no watcher ran
 
@@ -1583,6 +1638,67 @@ class CodexWatcherRestartTest(DeliverBase):
                                    dict({"thread": "th-1", "last_turn": "u1"}, **extra))
                 self.assertEqual(self.reported(self.watch_codex(name, turns=turns)), want)
 
+    def test_a_turn_running_with_nothing_missed_shows_the_worker_working(self):
+        d = self.running("t14", state="done")
+        cx = os.path.join(d, "codex.json")
+        self.ra.write_json(cx, {"thread": "th-1", "last_turn": "u1", "reported": ["u1"]})
+        states = []
+        pushed = self.watch_codex("t14", turns=[self.turn("u2"), self.turn("u1", "one")],
+                                  events=[lambda: states.append(self.ra.load_status(d)["state"])])
+        self.assertEqual((pushed, states), ([], ["working"]))
+
+    def test_a_turn_started_between_the_two_lists_loses_no_missed_report(self):
+        d = self.running("t9", state="done")
+        newer = self.turn("u5")
+
+        class Growing(list):  # a `tell` starts a turn once the first list has been read
+            def __getitem__(self, key):
+                out = list.__getitem__(self, key)
+                if newer not in self:
+                    self.insert(0, newer)
+                return out
+
+        turns = Growing(self.turn("u%d" % n, "t%d" % n) for n in (4, 3, 2, 1))
+        self.assertEqual(self.reported(self.watch_codex("t9", turns=turns)),
+                         ["t1", "t2", "t3", "t4"])
+
+    def test_turns_past_the_lookback_are_noted_and_the_reported_ids_are_capped(self):
+        d = self.running("t10", state="done")
+        cx = os.path.join(d, "codex.json")
+        old = ["o%d" % n for n in range(self.ra.CODEX_REPORTED_KEPT)]
+        self.ra.write_json(cx, {"thread": "th-1", "last_turn": old[-1], "reported": old})
+        turns = [self.turn("u%d" % n, "t%d" % n) for n in range(self.ra.CODEX_CATCH_UP, 0, -1)]
+        self.assertEqual(len(self.watch_codex("t10", turns=turns)), self.ra.CODEX_CATCH_UP)
+        with open(os.path.join(d, "events.log")) as f:
+            self.assertIn("looks back 20 turns only", f.read())
+        kept = self.ra.read_json(cx)["reported"]
+        self.assertEqual((len(kept), kept[-1]), (self.ra.CODEX_REPORTED_KEPT, "u20"))
+
+    def test_a_tell_that_rex_answers_no_pane_check_for_starts_no_watcher(self):
+        self.codex("t11", state="done", codex_sock=os.path.join(self.tmp.name, "sock"))
+        self.pane = None  # a pane Rex says is gone is refused before the message is sent
+        with mock.patch.object(self.ra, "codex_deliver", lambda *a, **kw: "started a turn"), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None):
+            self.ra.deliver("t11", "go on", sender="orch")
+        self.assertEqual(self.started, [])
+
+    def test_a_status_starts_a_watcher_that_died_and_leaves_a_live_one(self):
+        d = self.codex("t12", gave_up=False, watcher_pid=4242, state="done")
+        self.live[4242] = "rex-agent codex-watch t12"
+        self.ra.snapshot("t12")
+        self.assertEqual(self.started, [])
+        del self.live[4242]
+        self.ra.snapshot("t12")
+        self.assertEqual((self.started, self.recorded(d)), (["t12"], 900000))
+
+    def test_a_status_asks_nothing_about_a_closed_workers_stopped_watcher(self):
+        d = self.codex("t13", gave_up=False, watcher_pid=4242, state="closed")
+        with mock.patch.object(self.ra, "pane_alive", lambda m: self.fail("asked")):
+            self.ra.restart_codex_watcher(
+                d, "t13", self.ra.read_json(os.path.join(d, "meta.json")))
+        self.assertEqual(self.started, [])
+
     def test_a_tell_starts_a_watcher_that_died(self):
         d = self.codex("t7", gave_up=False, watcher_pid=4242, state="done",
                        codex_sock=os.path.join(self.tmp.name, "sock"))
@@ -1617,6 +1733,55 @@ class CodexWatcherRestartTest(DeliverBase):
                 self.live[4242] = "rex-agent codex-watch " + name
                 with mock.patch.object(self.ra, "Codex", lambda **kw: self.fail("watched")):
                     self.ra.cmd_codex_watch(argparse.Namespace(name=name))
+
+    def test_a_running_watcher_records_itself_again_or_leaves_to_the_recorded_one(self):
+        d = self.running("o8")
+        path = os.path.join(d, "meta.json")
+        self.live[4242] = "rex-agent codex-watch o8"
+
+        def record(pid):
+            meta = self.ra.read_json(path)
+            meta.pop("watcher_pid", None)
+            self.ra.write_json(path, dict(meta, watcher_pid=pid) if pid else meta)
+
+        seen = []
+        self.watch_codex("o8", events=[
+            lambda: record(None),  # its starter was killed only after this one gave up on the lock
+            lambda: seen.append(self.recorded(d)),
+            lambda: record(4242),  # a second watcher was started meanwhile
+            lambda: seen.append("still here"),
+        ])
+        self.assertEqual(seen, [os.getpid()])
+        self.assertEqual((self.recorded(d), self.ra.load_status(d)["state"]), (4242, "working"))
+
+    def test_a_watcher_another_has_replaced_reports_no_more_turns(self):
+        d = self.running("o11")
+        path = os.path.join(d, "meta.json")
+        self.live[4242] = "rex-agent codex-watch o11"
+        done = {"method": "turn/completed",
+                "params": {"threadId": "th-1", "turn": self.turn("u1", "one")}}
+
+        def replaced():  # the turn ends before the next pane check
+            self.ra.write_json(path, dict(self.ra.read_json(path), watcher_pid=4242))
+            return done
+
+        self.assertEqual(self.watch_codex("o11", events=[replaced]), [])
+
+    def test_a_new_watcher_does_not_record_itself_while_a_close_runs(self):
+        d = self.codex("o9", gave_up=False)
+        self.ra.write_atomic(os.path.join(d, self.ra.CLOSING_MARK), "%d\nstarted" % os.getpid())
+        self.assertFalse(self.ra.register_codex_watcher(d, "o9"))
+        self.assertIsNone(self.recorded(d))
+
+    def test_a_pane_recorded_while_the_watcher_starts_is_kept(self):
+        d = self.codex("o10")
+        path = os.path.join(d, "meta.json")
+        # `resume` writes without the lock when it can't have it.
+        self.on_popen = lambda: self.ra.write_json(
+            path, dict(self.ra.read_json(path), block="block:new"))
+        self.ra.ensure_codex_watcher(d, "o10", self.ra.read_json(path))
+        got = self.ra.read_json(path)
+        self.assertEqual((got["block"], got["watcher_pid"]), ("block:new", 900000))
 
     def test_a_pane_check_that_outlasts_close_leaves_the_worker_closed(self):
         d = self.codex("o5", state="closed")
