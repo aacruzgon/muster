@@ -241,6 +241,8 @@ struct State {
     notes: Vec<StoredNote>,
     events: Vec<StoredEvent>,
     feed: Vec<ChangeSet>,
+    /// The latest [`Store::purge_feed_copies`]'s cut-off: this feed has no copies to delete.
+    copies_purged_before: Option<Timestamp>,
     requests: BTreeMap<(AgentId, IdempotencyKey), RequestRecord>,
     subscriptions: BTreeMap<(AgentId, Option<ProjectKey>), Subscription>,
     agents: BTreeMap<AgentId, Agent>,
@@ -277,6 +279,7 @@ impl State {
             notes: Vec::new(),
             events: Vec::new(),
             feed: Vec::new(),
+            copies_purged_before: None,
             requests: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             agents: BTreeMap::new(),
@@ -570,6 +573,11 @@ impl MemStore {
     /// How many idempotency records are kept.
     pub fn request_count(&self) -> usize {
         self.lock().requests.len()
+    }
+
+    /// The cut-off the latest [`Store::purge_feed_copies`] was given; `None` before the first.
+    pub fn copies_purged_before(&self) -> Option<Timestamp> {
+        self.lock().copies_purged_before
     }
 
     /// Writes notices as the notifier's write does ([`Store::write_notices`]), for a test
@@ -2612,8 +2620,10 @@ impl Store for MemStore {
         Ok(Some(unread))
     }
 
-    /// Its feed has no copies of events.
-    async fn purge_feed_copies(&self, _: Timestamp) -> StoreResult<u64> {
+    /// Its feed has no copies of events: it only keeps the cut-off
+    /// ([`MemStore::copies_purged_before`]).
+    async fn purge_feed_copies(&self, before: Timestamp) -> StoreResult<u64> {
+        self.lock().copies_purged_before = Some(before);
         Ok(0)
     }
 

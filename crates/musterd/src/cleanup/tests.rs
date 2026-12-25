@@ -181,6 +181,21 @@ async fn a_notice_is_kept_30_days_by_musterds_clock() {
     assert_eq!(inbox().await, 1);
 }
 
+/// The compact feed's copies go at 30 days by `musterd`'s clock (GitHub #620). `MemStore` has
+/// none, so this checks the cut-off the pass gives the store; the store's test, the delete.
+#[tokio::test]
+async fn the_feeds_copies_are_purged_at_30_days_by_musterds_clock() {
+    let fx = Fixture::new();
+    assert_eq!(fx.store.copies_purged_before(), None);
+    let thirty_days = SignedDuration::from_hours(30 * 24);
+    for hours in [0, 1] {
+        let now = t0() + SignedDuration::from_hours(hours);
+        fx.set(now);
+        let _ = fx.cleaned().await;
+        assert_eq!(fx.store.copies_purged_before(), Some(now - thirty_days));
+    }
+}
+
 #[tokio::test]
 async fn an_agent_is_retired_after_30_days_without_a_request() {
     let fx = Fixture::new();
