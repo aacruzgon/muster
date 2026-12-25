@@ -48,6 +48,28 @@ fn text(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
     out
 }
 
+/// The lanes' axis is marked at round times of the reader's clock, 5 h 45 m ahead here.
+#[test]
+fn the_debriefs_axis_is_round_in_the_readers_zone() {
+    let s = fixture("since-you-left");
+    let tz = TimeZone::get("Asia/Kathmandu").unwrap();
+    let model = Model::new(&s, s.taken_at, tz);
+    let mut c = Canvas::new(182, 50, Theme::new(Mode::Light), Pixels::TextOnly);
+    screens::draw(Screen::Debrief, &model, &mut c);
+    let cells = c.finish().cells;
+    let row = |y| (0..182).map(|x| cells[(x, y)].symbol()).collect::<String>();
+    // The one row that is all clock times.
+    let clock = |w: &str| w.len() == 5 && w.as_bytes()[2] == b':';
+    let axis = (0..50).map(row).find(|r| {
+        let words: Vec<&str> = r.split_whitespace().collect();
+        words.len() > 3 && words.iter().all(|w| clock(w))
+    });
+    let axis = axis.expect("the axis");
+    for at in axis.split_whitespace() {
+        assert!(at.ends_with(":00") || at.ends_with(":30"), "{axis}");
+    }
+}
+
 #[test]
 fn the_debrief_starts_at_your_read_position_and_ranks_by_meaning() {
     let s = fixture("since-you-left");

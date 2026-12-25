@@ -969,6 +969,16 @@ mod tests {
                 let ended = thread::spawn(|| panic!("a worker broke late")).join();
                 panic!("lived on: {ended:?}");
             }
+            "late panic under a signal" => {
+                let quit = pane.quit(|| {});
+                quit.ask(super::Asked::Signal(15));
+                drop(pane);
+                assert_eq!(quit.said_at_last(), None);
+                let ended = thread::spawn(|| panic!("a worker broke late")).join();
+                assert!(ended.is_err());
+                // Where the view would end as the signal does.
+                signal_hook::low_level::exit(9);
+            }
             "caught panic" => {
                 let quit = pane.quit(|| {});
                 let worker = thread::spawn(|| {
@@ -1299,6 +1309,15 @@ mod tests {
         assert_eq!(status.code(), Some(1), "{status:?} {out}");
         let said = std::fs::read_to_string(&log).expect("the errors");
         assert!(said.contains("a worker broke late"), "{said}");
+    }
+
+    /// The signal the view is ending by is still what its sender sees.
+    #[test]
+    fn a_late_panic_leaves_the_end_to_the_signal_that_asked() {
+        let mut pane = InAPane::start("late panic under a signal", None, &[]);
+        let (status, out, _) = pane.end();
+        assert_eq!(status.code(), Some(9), "{status:?} {out}");
+        assert!(out.contains("a worker broke late"), "{out}");
     }
 
     /// A thread that caught its first panic and panics again leaves the process running: the

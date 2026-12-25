@@ -4567,6 +4567,45 @@ mod tests {
         }
     }
 
+    /// `--every` reaches the view: what its readers start with follows it.
+    #[test]
+    fn the_readers_of_a_slow_poll_vouch_for_longer() {
+        use muster::client::Client;
+        use muster::config::{Environment, Settings};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let conf = dir.path().join("muster");
+        std::fs::create_dir(&conf).expect("made");
+        let config = "server = \"http://127.0.0.1:1\"\nmachine = \"mac\"\n";
+        std::fs::write(conf.join("config.toml"), config).expect("written");
+        let token = conf.join("token");
+        std::fs::write(&token, "stub-token\n").expect("written");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+        let settings = Settings::load(&Environment {
+            xdg_config_home: Some(dir.path().to_owned()),
+            ..Environment::default()
+        })
+        .expect("settings");
+        let client = || {
+            let agent = "mac:muster-ui".parse().expect("an agent");
+            let (server, token) = (settings.server.clone(), settings.token.clone());
+            Box::new(Client::new(server, token, agent, None))
+        };
+        for (every, after) in [(10, 30), (30, 90)] {
+            let source = super::Source::Server {
+                client: client(),
+                you: client(),
+                every: Duration::from_secs(every),
+                focus: client(),
+                graph: client(),
+                act: client(),
+            };
+            let readers = super::readers(source, jiff::Timestamp::UNIX_EPOCH);
+            assert_eq!(readers.stale_after, jiff::SignedDuration::from_secs(after));
+        }
+    }
+
     /// How old an answer the view vouches for follows how often it polls.
     #[test]
     fn a_view_that_polls_slowly_vouches_for_longer() {

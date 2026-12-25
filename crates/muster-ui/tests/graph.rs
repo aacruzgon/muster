@@ -741,6 +741,29 @@ fn a_ready_task_past_the_servers_list_is_counted_as_not_read() {
     }
 }
 
+/// Every key of the drawn graph is a click away at every width it is drawn at, `c` and `p`
+/// among them, with the panel shown or not.
+#[test]
+fn every_key_of_the_drawn_graph_answers_a_click() {
+    let s = fixture("graph");
+    for cols in (100..=171).chain([240]) {
+        for panel in [false, true] {
+            let options = Options {
+                panel,
+                ..Options::default()
+            };
+            let frame = frame(&s, (cols, 40), &options);
+            let row = lines(&frame).lines().last().unwrap().to_owned();
+            for key in "+-cejkptrq13456".chars() {
+                let there = frame.hot.iter().any(|(_, t)| *t == Target::Key(key));
+                // From 150 columns the panel is always there.
+                let wanted = key != 'p' || cols < 150;
+                assert_eq!(there, wanted, "{key:?} at {cols}: {row}");
+            }
+        }
+    }
+}
+
 /// A ready task past the most graphs read isn't missing when its open epic's graph, read
 /// whole, has all that follows from it, whether or not the server's list has it.
 #[test]
@@ -790,6 +813,23 @@ fn a_task_named_over_a_root_is_still_unread() {
     has(
         &page(&s, 171, &Options::default()),
         "links of 2 of 3 open tasks not read",
+    );
+}
+
+/// An epic's graph follows what its tasks block too, though it isn't the epic's; and what
+/// isn't read is out of the open tasks alone.
+#[test]
+fn a_task_an_epics_task_blocks_is_read_through_the_epic() {
+    let mut w = World::default();
+    w.task(1000, &json!({ "kind": "epic" }))
+        .closed(1, "task", OLD);
+    w.ready(2).ready(3).parent(1000, 1).blocks(1, 2);
+    let mut s = w.snapshot();
+    let roots = &mut answered(&mut s).roots;
+    roots.retain(|r| r.root.to_string() == "mus-1000");
+    has(
+        &page(&s, 171, &Options::default()),
+        "links of 1 of 3 open tasks not read",
     );
 }
 

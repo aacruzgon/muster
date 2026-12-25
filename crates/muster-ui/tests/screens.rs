@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use jiff::tz::TimeZone;
 use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels, Target};
-use muster_ui::graphic::Graphic;
+use muster_ui::graphic::{Graphic, Tone};
 use muster_ui::model::{Attention, Freshness, Model};
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, Snapshot};
@@ -2291,6 +2291,19 @@ fn a_lease_is_ending_when_the_server_warns_its_holder() {
         assert_eq!(is, ending, "{warn}");
         let coming = m.horizon.iter().any(|h| h.what == "mus-88 lease ends");
         assert_eq!(coming, ending, "{warn}");
+        // Its agent's own screen says the same.
+        let mut c = Canvas::new(171, 60, Theme::new(Mode::Light), Pixels::Drawn);
+        let agent = strip.unwrap().agent.clone();
+        screens::agent::draw(&m, &mut c, Screen::Overview, &agent, false, 0);
+        let tone = c.finish().marks.iter().find_map(|m| match m.graphic {
+            Graphic::Lease { tone, .. } => Some(tone),
+            _ => None,
+        });
+        assert_eq!(
+            tone,
+            Some(if ending { Tone::Warn } else { Tone::Calm }),
+            "{warn}"
+        );
     }
 }
 
