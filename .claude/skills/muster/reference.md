@@ -58,6 +58,9 @@ Reads:
 | `muster status` / `muster doctor` | Reachability and versions / health checks |
 | `muster schema NAME` | The JSON Schema of a command's `--json` output (`muster schema problem` for errors) |
 
+| `muster procedure list [--runs [--step S]]` / `show NAME` | The project's procedures, or its live runs / one procedure's steps and the evidence each needs |
+| `muster procedure gate ID STEP` | Exit 0 if the task's run could pass STEP now, every earlier step passed for its current head; exit 1 with the reason |
+
 The holder's writes (token from the environment, `--token`, `--token-fd` or `--token-socket`):
 
 | Command | Does |
@@ -68,6 +71,9 @@ The holder's writes (token from the environment, `--token`, `--token-fd` or `--t
 | `muster release ID [--note - [--note-kind K]]` | Give the task back to ready |
 | `muster close ID [--outcome done\|wontfix\|duplicate\|superseded] [--report -]` | Close it |
 | `muster block ID --on person\|task\|external --reason TEXT` | Block it on something Muster can't see; the claim ends |
+| `muster step pass ID STEP [--evidence K=V]... [--report -]` | Pass the step the run is at: a `work` step with your claim, an audit's verdict with the audit task's (sent by itself while `MUSTER_TASK` names that audit) |
+| `muster step fail ID STEP --reason TEXT` | Fail it: the run goes back to an earlier step |
+| `muster step head ID --head SHA` | Report a new head; sent with a claim, it names you an author of it |
 
 Everyone else's writes:
 
@@ -79,7 +85,11 @@ Everyone else's writes:
 | `muster close ID --force [--outcome O] --report -` | Close a task another agent holds or nobody holds |
 | `muster block ID --force --on person --reason TEXT` | Take a task back from its holder (then `unblock`) |
 | `muster unblock ID` / `reopen ID --why TEXT` / `defer ID --until DATE` (`--clear`) | Back to open / reopen a closed task / hide an open task from ready until a date |
-| `muster watch [--notice K] [--until DATE]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`), remove that subscription, or list yours |
+| `muster create ... --procedure NAME --evidence K=V` / `muster procedure start ID NAME --evidence K=V` | Create a task that follows a procedure / start a run on one that has none |
+| `muster step pass\|fail ID STEP ...` / `step head ID --head SHA` / `step retry ID STEP` | Report an outside fact (CI, a merge, a closed issue) or a push / enter the current step again, as for a lost audit |
+| `muster procedure define FILE` / `detach ID --reason TEXT` | Define a procedure's next version / end a run and leave the task as it is |
+| `muster decision raise ID --question TEXT [--to MACHINE:NAME] [--option T]` / `answer ID N --answer TEXT [--send-back]` | Ask the user (the default) or an agent, on any task / answer, as the addressee or a person |
+| `muster watch [--notice K] [--until DATE]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), remove that subscription, or list yours |
 | `muster inbox [--wait 30s] [--peek]` | Read your unread notices, oldest first; then they count as read (`--peek` leaves them unread) |
 | `muster push rex\|webhook:NAME [--if-unset]` / `--off` / `--show` | Set where your notices are pushed (only if none is set, with `--if-unset`), clear it, or show it |
 

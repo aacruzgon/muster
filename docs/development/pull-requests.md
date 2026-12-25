@@ -149,7 +149,7 @@ The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS
 1. Commits by concern, running the [checks that fit its machine](#what-runs-where).
 2. As soon as a first commit builds, pushes the branch (`git push origin HEAD:agent/<name>`) and opens a **draft** pull request, so CI runs on every push: `gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"` (a contract task passes `--label contract` in place of the `lane:` label), filling in the template (`.github/pull_request_template.md`). The title follows [rule 20](rust-style.md#commits); the labels follow [Labels](#labels).
 3. Reads CI (`gh pr checks <n>`, `gh run view <run> --log-failed`) and fixes what fails.
-4. When the work is done and CI is green, finishes the pull request's body, marks it ready (`gh pr ready <n>`), notes its number on the Muster task, reports it to the orchestrator, and stops. It leaves the task open: the orchestrator closes it after the merge. It never merges, never pushes to `main`, and never pushes to another task's branch.
+4. When the work is done and CI is green, finishes the pull request's body, marks it ready (`gh pr ready <n>`), notes its number on the Muster task, reports it to the orchestrator, and stops. It leaves the task open: the orchestrator closes it after the merge. It never merges, never pushes to `main`, and never pushes to another task's branch. If the task follows [the `pr` procedure](../procedures.md#the-pr-lifecycle), it passes the `build` step with the pull request, the head and the branch instead of noting the number, and needn't wait for CI ([AGENTS.md](../../AGENTS.md#always)).
 5. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs those checks and pushes; no rebase and no force-push.
 
 **Auditor**, a separate Claude worker, usually `deep`, that didn't write the change, and never a Codex or agy worker ([audit procedure](audit.md)):
@@ -157,11 +157,12 @@ The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS
 1. Audits the pull request's head in its own worktree, which starts there ([audit tasks](audit.md#audit-tasks)): `gh pr diff <n>`, the docs that specify the change, and the CI results.
 2. Pushes its fixes, each with a test that fails first, to the same branch (`git push origin HEAD:<the PR's branch>`).
 3. Posts its report as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
-4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)) and swaps `audit: needed` for `audit: passed`. If any remains, it sets `failure` and `audit: changes`, and the orchestrator sends the branch back to its author.
+4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)) and swaps `audit: needed` for `audit: passed`. If any remains, it sets `failure` and `audit: changes`, and the orchestrator sends the branch back to its author. An audit that serves a procedure's run also gives its verdict to Muster, and an auditor that pushed a fix gives none ([Verdicts](audit.md#verdicts)).
 
 **Orchestrator**, the session that spawned them:
 
 - Sequences the lanes, merges one pull request at a time by [the merge rule](#the-merge-rule), watches `main`'s CI after each merge, and then closes the Muster task.
+- For a task that follows the `pr` procedure, reports what GitHub says as evidence: CI's result for the run's head (`muster step pass <id> ci --evidence head=<sha>` once points 1 and 2 of [the merge rule](#the-merge-rule) hold, or `muster step fail <id> ci --reason "<what failed>"`), a push nobody reported (`muster step head <id> --head <sha>`), the merge ([below](#the-merge-rule)) and the closed issue. `muster procedure list --runs` shows where each run is.
 - Reads the [nightly and weekly results](#nightly-and-weekly-results) before the day's first merge.
 - Applies doc-audit findings through a pull request of its own, audited like any other.
 
@@ -192,10 +193,12 @@ The orchestrator merges a pull request only when all of these hold:
 3. `audit` is `success` on the current head, set by the auditor, never by the orchestrator, and the auditor's report is on the pull request ([above](#the-audit-status));
 4. no must-fix finding is open, and no decision waits on the user. If the report or the pull request leaves one, the orchestrator asks the user first.
 
-Then `gh pr merge <n> --merge`.
+Then `gh pr merge <n> --merge`, for a task with no procedure run. **For a task that follows the `pr` procedure, `tools/merge-pr <task>`** ([Tools](../../tools/README.md#merge-pr)): it asks `muster procedure gate <task> merge`, merges the head the run was audited at and no other, and records the merge. The gate checks that every step before the merge passed for the current head, the audit and the user's decisions included. It doesn't replace this rule: Muster knows CI's result only as it was reported, so look at GitHub first. Then close the issue, if the merge didn't, and record it, which closes the task: `muster step pass <task> issue --evidence issue_closed=<n>`.
+
+A merge made any other way while the run is before `merge`, or of another head, is recorded as a breach, and the task then waits for a person ([External checks](../procedures.md#external-checks)).
 
 ## What the guard hook enforces
 
-GitHub can't tell the workers from the orchestrator, since they share an account, so `rex-agent`'s guard hook does, for Claude workers: `rex-agent` gives its hooks only to the Claude workers it spawns. A Codex worker has no hooks, so only its brief keeps it from merging; the ruleset still refuses its push to `main`. In a repository with a `.rex-agent-pr-only` file at its root, a Claude worker's `gh pr merge`, a `git push` naming `main`, and a merge through `gh api` are refused, with a message pointing here. The ruleset refuses the push to `main` anyway; the hook stops the merge, which the ruleset would allow.
+GitHub can't tell the workers from the orchestrator, since they share an account, so `rex-agent`'s guard hook does, for Claude workers: `rex-agent` gives its hooks only to the Claude workers it spawns. A Codex worker has no hooks, so only its brief keeps it from merging; the ruleset still refuses its push to `main`. In a repository with a `.rex-agent-pr-only` file at its root, a Claude worker's `gh pr merge` or `tools/merge-pr`, a `git push` naming `main`, and a merge through `gh api` are refused, with a message pointing here. The ruleset refuses the push to `main` anyway; the hook stops the merge, which the ruleset would allow.
 
 The hook matches the text of the command, in the repository the worker's shell is in, so it guards against mistakes, not against a worker set on merging. A merge it misses, such as `gh pr --repo <repo> merge`, a GraphQL `mergePullRequest`, or a command run from outside the repository, still goes through. It also refuses commands whose text mentions a push to `main` or `gh pr merge`, such as a commit message or a heredoc, so workers write messages and reports to a file with their editor tool and pass `-F` or `--body-file`.
