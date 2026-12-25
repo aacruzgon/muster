@@ -229,13 +229,13 @@ mod tests {
     async fn malformed_task_keys_are_named_to_the_caller() {
         let bad = MalformedTaskKeys {
             count: 50,
-            first: vec![r#"type::record('task', "odd")"#.to_owned()],
+            first: vec!["task:odd".to_owned()],
         };
         let e = StoreError::Unavailable(Box::new(bad.clone()));
         let (status, _, problem) = read(ApiError::from(e).into_response()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(problem.code(), ExitCode::Unreachable);
         assert_eq!(problem.detail(), bad.to_string());
-        assert!(problem.detail().contains(r#"type::record('task', "odd")"#));
+        assert!(problem.detail().contains("task:odd"));
     }
 }

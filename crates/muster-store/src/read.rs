@@ -38,7 +38,7 @@ use muster_core::{
     SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
 };
 use serde::Deserialize;
-use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, ToSql as _, Value};
 
 use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -294,20 +294,30 @@ const KEY_CHARS: usize = 80;
 pub struct MalformedTaskKeys {
     /// How many records the page held.
     pub count: usize,
-    /// The first of them in `ready`'s order, each as the SurrealQL that names it,
-    /// `type::record('task', "odd")`; a very long key is cut short, ending `…`.
+    /// The first of them in `ready`'s order, each by its id as SurrealQL writes it,
+    /// `task:['uwb', 'x']`, with control characters as `\u{1b}`; a very long one is cut short,
+    /// ending `…`.
     pub first: Vec<String>,
 }
 
 impl MalformedTaskKeys {
     fn of(page: &[serde_json::Value]) -> Self {
         let name = |row: &serde_json::Value| {
-            let mut key = row["key"].to_string();
-            if let Some((end, _)) = key.char_indices().nth(KEY_CHARS) {
-                key.truncate(end);
-                key.push('…');
+            // The record's id, not its `key`: JSON has no UUID, decimal, datetime or NONE, so a
+            // name built from it would find nothing.
+            let mut id = String::new();
+            for c in row["id"].as_str().unwrap_or_default().chars() {
+                if c.is_control() {
+                    id.extend(c.escape_unicode());
+                } else {
+                    id.push(c);
+                }
             }
-            format!("type::record('task', {key})")
+            if let Some((end, _)) = id.char_indices().nth(KEY_CHARS) {
+                id.truncate(end);
+                id.push('…');
+            }
+            id
         };
         Self {
             count: page.len(),
@@ -341,10 +351,16 @@ impl LiveCursor {
         let place = Place::deserialize(row).map_err(BadRecord::Fields)?;
         // The key as stored, not as a `TaskId`, which refuses a project key that isn't one.
         let key: Array = vec![Value::String(place.key.0), place.key.1.into_value()].into();
+        let id = RecordId::new("task", key);
+        // JSON writes some keys alike: `[project:uwb, 3]` reads as `['project:uwb', 3]`, which
+        // sorts before it, so a cursor there would read the record again without end.
+        if row["id"].as_str() != Some(id.to_sql().as_str()) {
+            return Err(BadRecord::Key("task").into());
+        }
         Ok(Self {
             priority: place.priority,
             created_at: to_datetime(place.created_at)?,
-            id: Some(RecordId::new("task", key)),
+            id: Some(id),
         })
     }
 
@@ -1495,9 +1511,9 @@ mod tests {
 
     #[test]
     fn a_long_malformed_key_is_cut_short_on_a_character_boundary() {
-        let page = [serde_json::json!({ "key": "é".repeat(1000) })];
+        let page = [serde_json::json!({ "id": format!("task:{}", "é".repeat(1000)) })];
         let bad = MalformedTaskKeys::of(&page);
-        let cut = format!("type::record('task', \"{}…)", "é".repeat(KEY_CHARS - 1));
+        let cut = format!("task:{}…", "é".repeat(KEY_CHARS - "task:".len()));
         assert_eq!((bad.count, bad.first), (1, vec![cut]));
     }
 }
