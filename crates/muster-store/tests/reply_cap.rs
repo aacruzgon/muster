@@ -15,12 +15,13 @@ mod runtime;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, Credential, IdempotencyKey, Lease, Priority, ProjectName, Revision, Status, Task,
-    TaskId, TaskKind, Title, Versionstamp,
+    AgentId, Credential, IdempotencyKey, Lease, NoteKind, Priority, ProjectName, Revision, Status,
+    Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
@@ -41,7 +42,7 @@ const CAP: usize = 1 << 20;
 const TASKS: u32 = 20;
 
 fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -49,7 +50,7 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A migrated server and a store on it whose connection takes replies up to [`CAP`].
@@ -1851,5 +1852,86 @@ fn a_careful_walk_over_a_sparse_table_skips_rereading_rows_ahead() {
                 "sparse={sparse_table} re-queried too often: {sparse_queries} queries (expected <= 20)"
             );
         }
+    });
+}
+
+/// The search index's text reads fetch the notes of a whole batch of tasks, and each task's cap
+/// counts characters, so in four-byte text a batch can pass the reply limit that a task is far
+/// under (GitHub #588): the notes' bodies are read in parts.
+#[test]
+fn texts_whose_notes_together_pass_the_reply_limit_are_read_in_parts() {
+    run(|| async {
+        let Some((_server, store)) = env().await else {
+            return;
+        };
+        let ids = small_tasks(&store).await;
+        let ids = &ids[..16];
+        // 80 KB each, two a task: 2.5 MiB across the batch.
+        let older = "\u{1F600}".repeat(20_000);
+        let newer = "\u{1F680}".repeat(20_000);
+        for id in ids {
+            for note in [&older, &newer] {
+                let _ = fresh(
+                    store
+                        .add_note(
+                            &at("mac:w1", t0()),
+                            id,
+                            NoteKind::Progress,
+                            note.clone(),
+                            &response,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        let want = format!("{newer}\n{older}\n");
+
+        let texts = store.task_texts(ids).await.unwrap();
+        assert_eq!(texts.len(), ids.len());
+        for (text, id) in texts.iter().zip(ids) {
+            assert_eq!(&text.task, id);
+            assert!(text.notes() == want, "{id}: {} bytes", text.notes().len());
+        }
+        let page = store
+            .index_texts(&"uwb".parse().unwrap(), None, NonZeroU64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), usize::try_from(TASKS).unwrap());
+        assert_eq!(page.iter().filter(|t| t.notes() == want).count(), ids.len());
+    });
+}
+
+/// A part of the notes' bodies counts what a row takes beside its body, or many tiny notes
+/// would make a part of one-character bodies whose reply is mostly rows (GitHub #588).
+#[test]
+fn tiny_notes_whose_rows_together_pass_the_reply_limit_are_read_in_parts() {
+    run(|| async {
+        let Some((server, _)) = env().await else {
+            return;
+        };
+        let mut options = as_user(&server, server.musterd().unwrap());
+        // Smaller than the rest of the file's, so that few notes are enough.
+        options.max_reply = 256 << 10;
+        let store = SurrealStore::open(options).await.unwrap();
+        let ids = small_tasks(&store).await;
+        let ids = &ids[..16];
+        // 9,600 rows of note bodies are past the limit; each task's 600 listed are far under.
+        let mut notes = String::new();
+        for task in 1..=16 {
+            write!(
+                notes,
+                "INSERT INTO note array::map(array::range(0, 600), |$n| {{ \
+                 task: task:['uwb', {task}], author: 'mac:w1', kind: 'progress', \
+                 body: 'x', created_at: time::now(), task_rev: $n + 2, task_seq: 0 }}) \
+                 RETURN NONE; "
+            )
+            .unwrap();
+        }
+        server.sql(&notes).await.unwrap();
+
+        let texts = store.task_texts(ids).await.unwrap();
+        assert_eq!(texts.len(), ids.len());
+        assert!(texts.iter().all(|t| t.notes() == "x\n".repeat(600)));
     });
 }
