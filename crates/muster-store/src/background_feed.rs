@@ -299,9 +299,10 @@ const COPIES_PAGE: Param = Param::new("page");
 /// in the order of the events' ids and whatever their age, then the rest, the oldest first. No
 /// other record of the table is in the range.
 ///
-/// SurrealDB reads the keys alone for a bare `id`: anything else here, even `record::id(id)`, has
-/// it read all the page's copies whole. So does a scan of an index on their time, even for a bare
-/// `id`, and past its `LIMIT` (all tested on 4.0.1).
+/// For a bare `id`, SurrealDB reads the range's values from disk one at a time and holds none of
+/// them: its memory doesn't grow with their size, though its time does. Anything else here, even
+/// `record::id(id)`, has it hold all the page's copies whole. So does a scan of an index on their
+/// time, even for a bare `id`, and past its `LIMIT` (all tested on 4.0.1).
 const COPIES_AFTER: &str = "SELECT VALUE id \
     FROM background_change:['event', $after_time, $after_key]>..['event', $until] LIMIT $page";
 /// How far past the cut-off [`COPIES_AFTER`] reads. A time in a record's id sorts by its second,
@@ -492,7 +493,7 @@ mod tests {
     use super::{COPIES_AFTER, ChangeRow, OldCopies, PURGE_BATCH, PURGE_READ, compact, next_batch};
 
     /// The page of the purge names the bare `id`: with anything else, `record::id(id)` too,
-    /// SurrealDB 4.0.1 reads its 500 copies whole, up to 60 MiB each (GitHub #956). Its plan is
+    /// SurrealDB 4.0.1 holds all its copies whole, up to 60 MiB each (GitHub #956). Its plan is
     /// the same either way, so this pins the text (see [`COPIES_AFTER`]).
     #[test]
     fn the_purges_page_reads_only_ids() {
