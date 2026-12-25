@@ -2071,7 +2071,7 @@ fn a_project_graph_is_bounded_in_size_and_time() {
         };
         project(&server, "big").await;
         // 2,100 open tasks and 2,400 closed ones, each blocking the next few; an epic over 60
-        // and one over 2,399. The last 11 open ones are deferred. 80 tasks are blocked for 1 MiB of reason each: 80 MiB, past
+        // and one over 2,399. The last 11 open ones are deferred, and the most urgent. 80 tasks are blocked for 1 MiB of reason each: 80 MiB, past
         // what one reply may hold.
         for (from, to) in [(1, 1500), (1500, 3000), (3000, 4501)] {
             server
@@ -2079,6 +2079,7 @@ fn a_project_graph_is_bounded_in_size_and_time() {
                     "FOR $n IN {from}..{to} {{
                         CREATE type::record('task', ['big', $n]) SET project = project:big,
                             title = string::repeat('t', 200), body = 'b',
+                            priority = IF $n > 2089 AND $n < 2101 {{ 0 }} ELSE {{ 2 }},
                             kind = IF $n IN [2000, 2001] {{ 'epic' }} ELSE {{ 'task' }},
                             status = IF $n > 2100 {{ 'closed' }} ELSE IF $n <= 80 {{ 'blocked' }}
                                 ELSE {{ 'open' }},
@@ -2130,7 +2131,8 @@ fn a_project_graph_is_bounded_in_size_and_time() {
             ..ask(&[D::Deferred])
         };
         let near = store.project_graph(&near, now()).await.unwrap();
-        assert!(!near.truncated && !near.closed_truncated);
+        // The project has more open tasks than are read, so some of a frontier may be missing.
+        assert!(near.truncated && !near.closed_truncated);
         let of = |id: &str| near.tasks.iter().find(|t| t.task.id == tid(id)).unwrap();
         assert_eq!(of("big-2090").downstream_open, 10);
         let closed = near.tasks.iter().filter(|t| t.display == D::Closed);
