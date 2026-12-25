@@ -432,8 +432,8 @@ them; its README says what each needs).
   `resume`, recalled its first reply. Real server restarts (a stop, a kill, an upgrade, a rollback)
   are tested with stand-ins for the agents' programs (#1008).
 - **`rex-agent revive [NAME...] [-n]`:** the fallback when Rex didn't restore a worker (an
-  older worker, a closed tab, a rejected record). It closes a tab that came back as a plain
-  shell and opens a new one running `rex-agent resume NAME` (above). Without names it revives
+  older worker, a closed tab, a rejected record). It opens a new tab running
+  `rex-agent resume NAME` (above), then closes the worker's old pane if only a shell runs in it. Without names it revives
   only what a restart leaves behind: workers that were `working`/`blocked`, or whose tab came
   back as a plain shell; name a worker to revive an older one. `-n` shows what it would do.
 - **Events instead of polling:** `wait` follows `rex events -s SESSION --json` and wakes when
