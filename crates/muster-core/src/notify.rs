@@ -562,6 +562,35 @@ mod tests {
         );
     }
 
+    /// A `ready` with no event of its own goes to each subscriber that names `ready` for the
+    /// task's project or for every one, with the source it was given.
+    #[test]
+    fn a_ready_notice_goes_to_each_subscriber_of_the_project() {
+        let subs = [
+            sub("mac:all", None, &[NoticeKind::Ready]),
+            sub("mac:here", Some("uwb"), &[NoticeKind::Ready]),
+            sub("mac:there", Some("web"), &[NoticeKind::Ready]),
+            sub("mac:other", None, &[NoticeKind::Closed]),
+        ];
+        let task: TaskId = "uwb-17".parse().unwrap();
+        let notices = ready_notices(&task, None, "defer:t", &subs, now());
+        assert_eq!(
+            told(&notices),
+            [
+                ("mac:all".to_owned(), NoticeKind::Ready),
+                ("mac:here".to_owned(), NoticeKind::Ready),
+            ]
+        );
+        for n in &notices {
+            assert_eq!(n.task.as_ref(), Some(&task));
+            assert_eq!((n.event.as_ref(), n.source.as_str()), (None, "defer:t"));
+            assert_eq!(n.created_at, now());
+        }
+        let event: EventId = "ev1".parse().unwrap();
+        let notices = ready_notices(&task, Some(&event), "ev1", &subs[..1], now());
+        assert_eq!(notices[0].event.as_ref(), Some(&event));
+    }
+
     #[test]
     fn a_health_summary_starts_with_health() {
         let n = NewNotice {

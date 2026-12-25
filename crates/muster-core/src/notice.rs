@@ -658,6 +658,13 @@ mod tests {
     }
 
     #[test]
+    fn a_webhooks_name_is_the_text_it_was_read_from() {
+        let name: WebhookName = "a_b-9".parse().unwrap();
+        assert_eq!(name.as_str(), "a_b-9");
+        assert_eq!(name.to_string(), "a_b-9");
+    }
+
+    #[test]
     fn a_push_target_is_rex_or_a_named_webhook() {
         for text in [
             "rex",

@@ -317,6 +317,26 @@ mod tests {
         }
     }
 
+    /// The text of an event is its two sides as compact JSON, in characters and not bytes.
+    #[test]
+    fn an_events_text_is_its_two_sides_in_characters() {
+        let mut entry: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "id": "ev1",
+            "task": null,
+            "actor": {"system": "admin"},
+            "verb": "edited",
+            "before": null,
+            "after": null,
+            "at": "2026-12-10T12:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(entry.text_len(), 0);
+        entry.before = Some(serde_json::json!({"n": 1}));
+        assert_eq!(entry.text_len(), 7);
+        entry.after = Some(serde_json::json!({"n": "\u{e9}t\u{e9}"}));
+        assert_eq!(entry.text_len(), 7 + 11);
+    }
+
     #[test]
     fn a_tasks_events_order_by_revision_then_place_in_the_commit() {
         let r1 = Revision::FIRST;

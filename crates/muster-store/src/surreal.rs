@@ -4854,7 +4854,7 @@ pub(crate) mod tests {
 
         /// Words that make no statement: in strings, comments, escaped names and parameters,
         /// and as names. Each runs through [`Tx::run`], and defines nothing.
-        const WORDS: [&str; 22] = [
+        const WORDS: [&str; 23] = [
             "RETURN 'REMOVE TABLE task'",
             "RETURN \"define field x on y\"",
             "RETURN 'a \\'; REMOVE TABLE task; \\''",
@@ -4877,6 +4877,7 @@ pub(crate) mod tests {
             "UPDATE counter:words SET remove = 1, define = 2, table = 3",
             "RETURN 'defined tables'; RETURN 'removes the index'",
             "RETURN ['DEFINE', 'TABLE', 'remove', 'event']",
+            "RETURN count(['REMOVE TABLE task'])",
         ];
 
         /// A parameter is never a keyword, whatever its name and whatever follows it. No query
