@@ -278,6 +278,28 @@ class SpawnTest(Base):
             return real(d, meta, cargs)
         return roots
 
+    def test_a_spawn_records_the_pid_namespace_its_helpers_start_in(self):
+        _, wt = self.worktree()
+        a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False,
+                               permission_mode=None, codex_arg=None, split=False)
+        d = self.ra.run_dir("s0")
+        opened = lambda *args, **kw: argparse.Namespace(
+            returncode=0, stdout=json.dumps({"block_ids": ["block:x"]}), stderr="")
+        with mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                mock.patch.object(self.ra, "share_root", lambda: self.tmp.name), \
+                mock.patch.object(self.ra.shutil, "which", lambda n, *x: "/bin/" + n), \
+                mock.patch.object(self.ra, "codex_extra_roots", lambda *x: False), \
+                mock.patch.object(self.ra, "start_trust_watch", lambda *x: None), \
+                mock.patch.object(self.ra, "ensure_codex_watcher", lambda *x: None), \
+                mock.patch.object(self.ra, "pid_namespace", lambda: "pid:[4026531836]"), \
+                mock.patch.object(self.ra, "rex", opened), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra._spawn(a, "session:s", "s0", d, "brief", wt, "codex", None, None, [],
+                           None, None, None, [])
+        with open(os.path.join(d, "meta.json")) as f:
+            self.assertEqual(json.load(f)["pidns"], "pid:[4026531836]")
+
     def test_a_worktree_worker_has_no_add_dir_with_remote(self):
         _, wt = self.worktree()
         args = self.spawn("s1", wt, worktree=wt)

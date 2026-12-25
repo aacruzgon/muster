@@ -2973,11 +2973,14 @@ def proc_start(pid):
     job) run in different ones: always the C locale and UTC."""
     if os.path.isdir(PROC):
         try:
-            with open(os.path.join(PROC, str(pid), "stat")) as f:
+            # Binary: comm is cut at 15 bytes, so a non-ASCII name can end mid-character, and text
+            # mode would raise UnicodeDecodeError on it.
+            with open(os.path.join(PROC, str(pid), "stat"), "rb") as f:
                 # "PID (comm) STATE ...": comm may hold spaces and parentheses, so cut after the
-                # last ")"; STATE is field 3, so field 22 is the 20th after it.
-                return f.read().rpartition(")")[2].split()[19]
-        except (OSError, IndexError):
+                # last ")"; STATE is field 3 and the first of what follows, so field 22 is the
+                # one at index 19.
+                return f.read().rpartition(b")")[2].split()[19].decode("ascii")
+        except (OSError, IndexError, UnicodeDecodeError):
             return ""
     try:
         with subprocess.Popen(["ps", "-p", str(pid), "-o", "lstart="], stdout=subprocess.PIPE,
@@ -5238,12 +5241,52 @@ def pid_namespace():
         return None
 
 
+INIT_PIDNS = "pid:[4026531836]"  # the initial pid namespace's inode: the same on every Linux
+
+
+def pid_is_nested(pid):
+    """Whether PID, seen from the initial pid namespace, is in one inside it: `NSpid` in its
+    status (which any process may read) has a pid for each. True when that can't be told."""
+    with open(os.path.join(PROC, str(pid), "status"), "rb") as f:
+        for line in f:
+            if line.startswith(b"NSpid:"):
+                return len(line.split()) != 2
+    return True
+
+
+def pidns_ended(ns):
+    """Whether pid namespace NS, a sandbox's, has no process left. Only the initial namespace
+    can tell: it sees every process of the ones inside it, as a sandbox never sees its parent's.
+    Anywhere else, and where /proc can't be listed, False. A process of ours whose namespace
+    can't be read (it may be in NS) counts as there; another user's can't be a sandbox of ours."""
+    if not ns or pid_namespace() != INIT_PIDNS or ns == INIT_PIDNS:
+        return False
+    try:
+        pids = [n for n in os.listdir(PROC) if n.isdigit()]
+    except OSError:
+        return False
+    for n in pids:
+        try:
+            if os.readlink(os.path.join(PROC, n, "ns", "pid")) == ns:
+                return False
+        except PermissionError:
+            # `systemd --user`, `(sd-pam)` and ssh-agent never let their link be read, on any
+            # Linux desktop: the pid's own namespaces, in `status`, say they are the host's.
+            with contextlib.suppress(OSError):
+                if os.stat(os.path.join(PROC, n)).st_uid == os.getuid() and pid_is_nested(n):
+                    return False
+        except OSError:
+            continue  # it exited meanwhile
+    return True
+
+
 def can_tend(d, meta):
     """Whether this process may look after a worker's run: record its state, give back its
     claim, start its watcher or lease keeper. Not from a sandbox: where `pidns`, the namespace
     those helpers run in, isn't ours, their pids can't be judged and one started here would die
-    with the sandbox; and the run dir may be read-only."""
-    if meta.get("pidns") not in (None, pid_namespace()):
+    with the sandbox; and the run dir may be read-only. Once that namespace has no process left
+    (a sandbox that ended), the host looks after the run again."""
+    if meta.get("pidns") not in (None, pid_namespace()) and not pidns_ended(meta["pidns"]):
         return False
     try:
         with open(os.path.join(d, "events.log"), "a"):
@@ -5864,7 +5907,9 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
                 p = rex("ls", "--json", check=False)
                 if p.returncode != 0 and _looks_sandbox_blocked(p.stderr or p.stdout):
                     return try_outbox("rex blocked in sandbox")
-            set_status(run_dir(target), "exited", message="the worker's pane or program is gone")
+            # Recorded only where this process may (not from a sandbox with a read-only run dir).
+            set_status(run_dir(target), "exited", message="the worker's pane or program is gone",
+                       record=can_tend(run_dir(target), meta))
             fail("worker %r is no longer running" % target)
         if meta.get("agent") == "agy":
             d = run_dir(target)
@@ -5898,9 +5943,15 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
                 os.path.join(run_dir(target), "codex.json"), {}) or {}).get("thread")
             if thread:
                 try:
-                    if closing_in_progress(run_dir(target)):
-                        fail("worker %r is being closed" % target)
-                    note = codex_deliver(thread, body, sock=meta.get("codex_sock"))
+                    # Under the watcher lock, which `close` takes after it writes its marker: a
+                    # message can't start a turn after `close` has looked for one (it would run
+                    # on a closed worker, unwatched).
+                    with tell_lock(run_dir(target)):
+                        if closing_in_progress(run_dir(target)):
+                            fail("worker %r is being closed" % target)
+                        if load_status(run_dir(target)).get("state") == "closed":
+                            fail("worker %r is closed" % target)
+                        note = codex_deliver(thread, body, sock=meta.get("codex_sock"))
                     # Codex can't send, so its watcher brings the reply back to the sender.
                     me = own_claude_session()
                     me_agy = None if me else own_agy_session()
@@ -6179,7 +6230,8 @@ def cmd_send(a):
     meta = read_json(os.path.join(d, "meta.json"))
     gone, meta = pane_gone(d, meta)
     if gone:
-        set_status(d, "exited", message="the worker's pane or program is gone")
+        set_status(d, "exited", message="the worker's pane or program is gone",
+                   record=can_tend(d, meta))
         die("worker %r is no longer running" % a.name)
     text = a.text if a.text != "-" else sys.stdin.read()
     if a.paste:
@@ -6550,9 +6602,11 @@ def cmd_codex_watch(a):
                     check_recorded()
                     turn = p.get("turn") or {}
                     # Read late (after a long report), a message may have started the next turn.
+                    # Not the newest if any other turn is the thread's latest, running or ended
+                    # (two ended while this one reported): theirs is the answer a `wait` wants.
                     last = latest_codex_turn(c, thread)
-                    finish_codex_turn(d, meta, state, cx_file, turn, newest=not (
-                        last.get("status") == "inProgress" and last.get("id") != turn.get("id")))
+                    finish_codex_turn(d, meta, state, cx_file, turn,
+                                      newest=not last or last.get("id") == turn.get("id"))
         except WatchOver as e:
             log("%s; stopping" % e)
             return
@@ -7094,8 +7148,11 @@ def cmd_revive(a):
         print("nothing to revive" if not a.names else "", end="\n" if not a.names else "")
 
 
-# Seconds to wait for a worker's watcher lock. It is held only for small file reads and writes,
-# one `ps` and one process start, so a longer wait means its holder is suspended or hung.
+# Seconds to wait for a worker's watcher lock. It is held for small file reads and writes, one
+# `ps` and one process start, and by a `tell` across its few calls to the Codex daemon (each
+# may take 20 s when the daemon hangs), so a longer wait means its holder is suspended or hung.
+# A `tell` that waits the 10 s goes on without the lock, and the watcher
+# restart after it waits for the lock again: a stuck lock costs a `tell` up to twice the wait.
 CODEX_LOCK_WAIT = 10
 
 
@@ -7122,6 +7179,21 @@ def codex_watcher_lock(d):
                     raise WatcherLockBusy("%s is still locked after %ds (a suspended rex-agent "
                                           "holds it?)" % (path, CODEX_LOCK_WAIT))
                 time.sleep(0.05)
+        yield
+
+
+@contextlib.contextmanager
+def tell_lock(d):
+    """The watcher lock for a `tell` to a Codex worker, whichever way it can have it: the lock
+    held too long is noted and the message goes anyway (it is worth more than the order), and a
+    run dir this process can't write (a sandbox's) has no lock to take."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(codex_watcher_lock(d))
+        except WatcherLockBusy as e:
+            watcher_lock_note(d, "message sent without the lock: %s" % e)
+        except OSError:
+            pass
         yield
 
 
@@ -7320,12 +7392,21 @@ def cmd_resume(a):
 
 def closing_in_progress(d):
     """Whether a `close` is stopping this Codex worker's turn now: the marker names a process
-    that is alive. A marker whose process is gone (a close interrupted midway) is removed."""
+    that is alive (and, from another pid namespace, one that has processes). A marker whose
+    process is gone (a close interrupted midway) is removed."""
     mark = os.path.join(d, CLOSING_MARK)
     try:
         with open(mark) as f:
-            pid, _, started = f.read().strip().partition("\n")
+            pid, started, ns = (f.read().strip().split("\n") + ["", ""])[:3]
     except OSError:
+        return False
+    # Written in another pid namespace (a `tell` from a sandbox, or a `close` run in one): its
+    # pid can't be judged here, so the close holds until that namespace has no process left.
+    if ns and ns != pid_namespace():
+        if not pidns_ended(ns):
+            return True
+        with contextlib.suppress(OSError):
+            os.unlink(mark)
         return False
     # The process must be the one that wrote it, by start time: a reused pid doesn't hold it.
     # A start time that can't be read (`ps` won't run in a macOS sandbox, where a `tell` from a
@@ -7423,10 +7504,12 @@ def cmd_close(a):
         # A Codex turn runs on the daemon, not in the pane: closing the pane alone leaves it
         # editing the worktree (#596). The watcher goes first, so the interrupted turn isn't
         # reported as the worker's last result, and a `tell` meanwhile is refused (it would
-        # start a turn nobody watches). The marker holds this process's pid: a close that is
-        # interrupted leaves a marker `tell` ignores once the pid is gone.
+        # start a turn nobody watches). The marker holds this process's pid, start time and pid
+        # namespace: a close that is interrupted leaves a marker `tell` ignores once the pid is
+        # gone, and one a `tell` in a sandbox can't judge holds until its namespace has ended.
         closing = os.path.join(d, CLOSING_MARK)
-        write_atomic(closing, "%d\n%s" % (os.getpid(), proc_start(os.getpid())))
+        write_atomic(closing, "\n".join(
+            [str(os.getpid()), proc_start(os.getpid())] + ([pid_namespace()] if pid_namespace() else [])))
         lock_note = ""
         try:
             try:
@@ -7877,6 +7960,25 @@ def acct_key(provider, label):
     return "%s/%s" % (provider, label)
 
 
+def quota_key(provider, label, scope=None):
+    """The key of an exhaustion in quota-state.json: the account's, or one of its pools' (an agy
+    account's Gemini and Claude+GPT groups have separate quotas, so one running out says nothing
+    of the other). A label has no `#`."""
+    return acct_key(provider, label) + ("#" + scope if scope else "")
+
+
+def exhaustions_of(provider, label):
+    """(the account-wide entry or None, {pool: entry}) recorded for one account."""
+    whole, pools = None, {}
+    for e in load_quota_state().values():
+        if isinstance(e, dict) and e.get("provider") == provider and e.get("account") == label:
+            if e.get("scope"):  # also an older rex-agent's entry, kept under the account's key
+                pools[e["scope"]] = e
+            else:
+                whole = e
+    return whole, pools
+
+
 def _state_lock():
     import fcntl
     os.makedirs(HOME, exist_ok=True)
@@ -7926,10 +8028,14 @@ def quota_for(acct, refresh=False, now=None):
             except OSError:
                 pass
     rec = dict(rec, provider=acct["provider"], account=acct["label"])
-    ex = load_quota_state().get(key)
+    ex, pools = exhaustions_of(acct["provider"], acct["label"])
     if ex:
         rec["exhausted_until"] = ex.get("exhausted_until")
         rec["exhausted_reason"] = ex.get("reason")
+    if pools:  # only those spawns and workers of that pool care about
+        rec["pools_exhausted"] = {sc: {"exhausted_until": e.get("exhausted_until"),
+                                       "exhausted_reason": e.get("reason")}
+                                  for sc, e in pools.items()}
     return rec
 
 
@@ -8046,7 +8152,8 @@ def _orch_entry(orch):
 def mark_exhausted(provider, label, reason, reset_at=None, worker=None, orchestrator=None,
                    scope=None, start_watch=True, now=None):
     """Record provider/label as exhausted until reset_at (the error's), else its quota's reset,
-    else an hour from now (then re-checked). Starts quota-watch. Returns the state entry."""
+    else an hour from now (then re-checked). With a `scope` (an agy quota group) only that pool
+    of the account is. Starts quota-watch. Returns the state entry."""
     now = now or time.time()
     basis = "error"
     if not reset_at or reset_at <= now:
@@ -8067,28 +8174,40 @@ def mark_exhausted(provider, label, reason, reset_at=None, worker=None, orchestr
         entry["worker"] = worker
 
     def upd(st):
-        old = st.get(acct_key(provider, label)) or {}
-        notify = list(old.get("notify") or [])
+        legacy = st.get(acct_key(provider, label)) or {}
+        if not scope or legacy.get("scope") != scope:
+            legacy = {}  # not an older rex-agent's entry for this pool
+        # Both may exist (an older rex-agent's, and a newer one's written since): all who wait.
+        notify = []
+        for old in (st.get(quota_key(provider, label, scope)) or {}, legacy):
+            for x in old.get("notify") or []:
+                if not any(y.get("name") == x.get("name") and y.get("host") == x.get("host")
+                           for y in notify):
+                    notify.append(x)
         if orchestrator and orchestrator.get("name"):
             o = _orch_entry(orchestrator)
             if not any(x.get("name") == o.get("name") and x.get("host") == o.get("host") for x in notify):
                 notify.append(o)
         if notify:
             entry["notify"] = notify
-        if old.get("scope") and old.get("scope") != scope:
-            entry.pop("scope", None)  # two groups exhausted: wait for both
-        st[acct_key(provider, label)] = entry
+        if legacy:  # replaced
+            del st[acct_key(provider, label)]
+        st[quota_key(provider, label, scope)] = entry
     update_quota_state(upd)
     if start_watch:
         start_quota_watch()
     return entry
 
 
+def pool_suffix(entry):
+    return " (%s pool)" % entry["scope"] if entry.get("scope") else ""
+
+
 def exhaustion_note(entry, now=None):
     now = now or time.time()
     how = {"error": "from the error", "quota": "from its quota", "guess": "a guess; re-checked then"}
-    return ("\n\n[rex-agent] marked %s account %s exhausted until %s (%s); you'll get a message "
-            "when it is available again." % (entry["provider"], entry["account"],
+    return ("\n\n[rex-agent] marked %s account %s%s exhausted until %s (%s); you'll get a message "
+            "when it is available again." % (entry["provider"], entry["account"], pool_suffix(entry),
                                              fmt_when(entry["exhausted_until"], now),
                                              how.get(entry.get("basis"), entry.get("basis"))))
 
@@ -8104,8 +8223,8 @@ def record_worker_quota_error(d, meta, provider, text, scope=None):
                                orchestrator=meta.get("orchestrator") if meta.get("push") is not False
                                else None, scope=scope)
         with open(os.path.join(d, "events.log"), "a") as f:
-            f.write("%s quota %s/%s exhausted until %s\n" % (
-                time.strftime("%H:%M:%S"), provider, entry["account"],
+            f.write("%s quota %s/%s%s exhausted until %s\n" % (
+                time.strftime("%H:%M:%S"), provider, entry["account"], pool_suffix(entry),
                 time.strftime("%H:%M", time.localtime(entry["exhausted_until"]))))
         return exhaustion_note(entry)
     except Exception as e:  # never let quota bookkeeping lose a report
@@ -8139,13 +8258,14 @@ def quota_recheck(entry, now=None):
         ws = [w for w in q["windows"] if _in_scope(w, scope)]
         full = [w for w in ws if effective_used(w, now) >= QUOTA_FULL_PERCENT]
         if not full and not q.get("limited"):
-            return "available", "[rex-agent] %s account %s is available again (%s)" % (
-                provider, label, windows_summary(ws, now))
+            return "available", "[rex-agent] %s account %s%s is available again (%s)" % (
+                provider, label, pool_suffix(entry), windows_summary(ws, now))
         resets = [w["resets_at"] for w in full if w.get("resets_at") and w["resets_at"] > now]
         return "wait", (max(resets) if resets else now + 900)
     if entry.get("basis") in ("error", "quota"):
-        return "available", ("[rex-agent] %s account %s should be available again: its reset time "
-                             "has passed (couldn't read its quota: %s)" % (provider, label, q.get("reason")))
+        return "available", ("[rex-agent] %s account %s%s should be available again: its reset time "
+                             "has passed (couldn't read its quota: %s)" % (
+                                 provider, label, pool_suffix(entry), q.get("reason")))
     if now - entry.get("since", now) > 7 * 86400:
         return "drop", "no readable quota for 7 days"
     return "wait", now + 1800
@@ -8223,6 +8343,12 @@ def quota_guard(agent, acct, model, require):
         problems = []
         if (q.get("exhausted_until") or 0) > now:
             problems.append("marked exhausted until %s" % fmt_when(q["exhausted_until"], now))
+        # A pool's exhaustion is the business of a worker that could be in it: a model of
+        # another pool is not held back, one whose pool is unknown is told.
+        for sc, ex in sorted((q.get("pools_exhausted") or {}).items()):
+            if (ex.get("exhausted_until") or 0) > now and scope in (None, sc):
+                problems.append("its %s pool is marked exhausted until %s"
+                                % (sc, fmt_when(ex["exhausted_until"], now)))
         for w in q.get("windows") or []:
             used = effective_used(w, now)
             if _in_scope(w, scope) and used >= QUOTA_WARN_PERCENT:
@@ -8253,15 +8379,32 @@ def _split_acct(s):
     return p, label
 
 
+AGY_POOLS = ("gemini", "claude+gpt")  # the quota groups agy_scope tells apart
+
+
+def check_pool(a, provider):
+    """`--pool` names one of agy's quota groups, and only agy has any."""
+    if a.pool and (provider != "agy" or a.pool not in AGY_POOLS):
+        die("--pool is one of %s, of an agy account" % ", ".join(AGY_POOLS))
+
+
 def cmd_quota(a):
     now = time.time()
     if a.clear:
         p, label = _split_acct(a.clear)
-        update_quota_state(lambda st: st.pop(acct_key(p, label), None))
-        print("cleared %s/%s" % (p, label))
+        check_pool(a, p)
+
+        def clear(st):  # the account's, and each of its pools' unless one is named
+            for k, e in list(st.items()):
+                if isinstance(e, dict) and e.get("provider") == p and e.get("account") == label \
+                        and (not a.pool or e.get("scope") == a.pool):
+                    del st[k]
+        update_quota_state(clear)
+        print("cleared %s/%s%s" % (p, label, " (%s pool)" % a.pool if a.pool else ""))
         return
     if a.mark:
         p, label = _split_acct(a.mark)
+        check_pool(a, p)
         until = _parse_until(a.until, now) if a.until else None
         if a.until and not until:
             die("--until takes seconds, a duration like 2h30m, or an ISO time")
@@ -8270,9 +8413,9 @@ def cmd_quota(a):
         orch = ({"name": me.get("name"), "pid": me.get("pid"), "agent": "claude"} if me else
                 {"name": me_agy["name"], "agent": "agy"} if me_agy else None)
         entry = mark_exhausted(p, label, "marked by hand", until, orchestrator=orch,
-                               start_watch=not a.no_watch)
-        print("marked %s/%s exhausted until %s (%s)" % (p, label, fmt_when(entry["exhausted_until"], now),
-                                                         entry["basis"]))
+                               scope=a.pool, start_watch=not a.no_watch)
+        print("marked %s/%s%s exhausted until %s (%s)" % (
+            p, label, pool_suffix(entry), fmt_when(entry["exhausted_until"], now), entry["basis"]))
         return
     try:
         accts = load_accounts()
@@ -8280,7 +8423,9 @@ def cmd_quota(a):
         die(str(e))
     keys = {acct_key(x["provider"], x["label"]) for x in accts}
     for key, e in load_quota_state().items():  # exhaustion of an account no longer configured
-        if isinstance(e, dict) and key not in keys and e.get("provider") in PROVIDERS:
+        k = acct_key(e.get("provider"), e.get("account")) if isinstance(e, dict) else None
+        if k and k not in keys and e.get("provider") in PROVIDERS:
+            keys.add(k)  # once, whatever number of pools of it are recorded
             accts.append({"label": e["account"], "provider": e["provider"], "home": "?", "missing": True})
     accts = [x for x in accts if (not a.provider or x["provider"] == a.provider)
              and (not a.account or x["label"] == a.account)]
@@ -8288,10 +8433,16 @@ def cmd_quota(a):
 
     def one(x):
         if x.get("missing"):
-            ex = load_quota_state().get(acct_key(x["provider"], x["label"])) or {}
-            return {"provider": x["provider"], "account": x["label"], "status": "unknown",
-                    "reason": "not in the accounts file", "exhausted_until": ex.get("exhausted_until"),
-                    "exhausted_reason": ex.get("reason")}
+            ex, pools = exhaustions_of(x["provider"], x["label"])
+            ex = ex or {}
+            rec = {"provider": x["provider"], "account": x["label"], "status": "unknown",
+                   "reason": "not in the accounts file", "exhausted_until": ex.get("exhausted_until"),
+                   "exhausted_reason": ex.get("reason")}
+            if pools:
+                rec["pools_exhausted"] = {sc: {"exhausted_until": e.get("exhausted_until"),
+                                               "exhausted_reason": e.get("reason")}
+                                          for sc, e in pools.items()}
+            return rec
         return quota_for(x, refresh=a.refresh, now=now)
     with ThreadPoolExecutor(4) as ex:
         recs = list(ex.map(one, accts))
@@ -8315,6 +8466,8 @@ def cmd_quota(a):
             if r.get("exhausted_until"):
                 o["exhausted_until"] = r["exhausted_until"]
                 o["exhausted_reason"] = r.get("exhausted_reason")
+            if r.get("pools_exhausted"):
+                o["pools_exhausted"] = r["pools_exhausted"]
             out_recs.append(o)
         print(json.dumps(out_recs, indent=2))
         return
@@ -8340,12 +8493,16 @@ def cmd_quota(a):
                     fmt_when(w.get("resets_at"), now), src if not i else ""))
             if r.get("limited"):
                 print("%-19s limited: %s" % ("", r["limited"]))
-        if (r.get("exhausted_until") or 0) > now:
-            print("%-19s exhausted until %s: %s" % ("", fmt_when(r["exhausted_until"], now),
-                                                    (r.get("exhausted_reason") or "")[:100]))
-        elif r.get("exhausted_until"):
-            print("%-19s was exhausted; reset passed %s ago, re-check pending" % (
-                "", fmt_dur(now - r["exhausted_until"])))
+        marks = [("", r.get("exhausted_until"), r.get("exhausted_reason"))] + [
+            (sc + " pool ", e.get("exhausted_until"), e.get("exhausted_reason"))
+            for sc, e in sorted((r.get("pools_exhausted") or {}).items())]
+        for what, until, why in marks:
+            if (until or 0) > now:
+                print("%-19s %sexhausted until %s: %s" % ("", what, fmt_when(until, now),
+                                                          (why or "")[:100]))
+            elif until:
+                print("%-19s %swas exhausted; reset passed %s ago, re-check pending" % (
+                    "", what, fmt_dur(now - until)))
     if any(effective_used(w, now) != (w.get("used") or 0) for r in recs for w in r.get("windows") or []):
         print("* its reset time has passed since the data was read")
 
@@ -8531,7 +8688,10 @@ def main():
                     help="record an account as exhausted (until --until, else its quota's reset); "
                          "you get the 'available again' message")
     qu.add_argument("--until", help="with --mark: seconds, a duration like 2h30m, or an ISO time")
-    qu.add_argument("--clear", metavar="PROVIDER/ACCOUNT", help="forget a recorded exhaustion")
+    qu.add_argument("--pool", metavar="POOL", help="with --mark or --clear: only an agy account's "
+                    "quota group (gemini or claude+gpt, as `quota` shows them), not the account")
+    qu.add_argument("--clear", metavar="PROVIDER/ACCOUNT",
+                    help="forget a recorded exhaustion (of the account and all its pools)")
     qu.add_argument("--no-watch", action="store_true", help=argparse.SUPPRESS)
     qu.set_defaults(fn=cmd_quota)
     qw = sub.add_parser("quota-watch", help=argparse.SUPPRESS)  # started when an account is exhausted
