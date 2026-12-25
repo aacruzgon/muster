@@ -12,16 +12,17 @@ use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
 use super::{
-    Hint, NARROW_BELOW, Screen, chip, fitted_keys, may, more_marker, must, section, tab_row, team,
-    too_narrow, view_keys, wrap,
+    NARROW_BELOW, Screen, chip, more_marker, own_row, section, tab_row, team, too_narrow,
+    view_keys, wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
-use crate::frontier::{Band, Frontier, HOPS, Node, frontier};
+use crate::frontier::{Band, Frontier, HOPS, Node, RECENTLY_CLOSED, frontier};
 use crate::graphic::{Dot, Edge, Graphic, Tone};
-use crate::model::{Attention, Display, LEASE, Model, Strip};
+use crate::keys::{Does, On, may, must, tab};
+use crate::model::{Attention, Display, Model, Strip};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
-use crate::words::counted;
+use crate::words::{counted, span};
 
 /// What the reader has asked of the graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +85,7 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         // The narrow forms' one-row header.
         c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
         let at = c.text(1, 0, "muster", Pen::bold(Ink::Fg));
-        let at = c.text(at + 1, 0, "2 Graph", Pen::bold(Ink::Fg));
+        let at = c.text(at + 1, 0, tab(Screen::Graph).0, Pen::bold(Ink::Fg));
         chip(m, c, at + 2, 0);
         draw_text(m, c, &picture, options)
     } else {
@@ -92,31 +93,19 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         team::overview_line(m, c);
         draw_wide(m, c, picture, options)
     };
-    let own = [
-        must("+", "more hops"),
-        must("-", "fewer"),
-        may("c", "critical path"),
-        may("p", "panel"),
-        must("e", "expand"),
-        may("j", "down"),
-        may("k", "up"),
-        may("t", "text form"),
-        may("r", "read now"),
-        must("q", "quit"),
-    ];
+    let [more, fewer, expand] = [Does::MoreHops, Does::FewerHops, Does::Expand].map(must);
     if text {
         // The text form draws neither the path nor the panel, and what `j` and `k` do is
         // beside how many more rows there are.
-        let [more, fewer, _, _, expand, ..] = own;
         view_keys(c, screen, &[more, fewer, expand], screen.address());
     } else {
-        // `p` only where the panel isn't always there.
-        let toggles = panel_toggles(c.width(), c.pixels());
-        let keys: Vec<Hint> = own
-            .into_iter()
-            .filter(|h| h.key != "p" || toggles)
-            .collect();
-        fitted_keys(c, &keys, screen.address());
+        let mut own = vec![more, fewer, may(Does::Critical)];
+        // Only where the panel isn't always there.
+        if panel_toggles(c.width(), c.pixels()) {
+            own.push(may(Does::Panel));
+        }
+        own.extend([expand, may(Does::Down), may(Does::Up)]);
+        own_row(c, On::Graph, &own, screen.address());
     }
     most
 }
@@ -746,17 +735,13 @@ fn draw_node(
         let mut right = x + across - 1;
         if let Some(s) = ring {
             let left = s.lease_until.duration_since(m.now);
-            let share = (left.as_secs_f64() / LEASE.as_secs_f64()).clamp(0.0, 1.0);
             let tone = match s.attention {
                 Attention::Expired => Tone::Alarm,
                 Attention::LeaseEnding | Attention::Quiet => Tone::Warn,
                 Attention::None | Attention::Waiting => Tone::Calm,
             };
             right = x + across - 3;
-            c.mark(
-                Rect::new(right, y, 2, 1),
-                Graphic::Lease { left: share, tone },
-            );
+            c.mark(Rect::new(right, y, 2, 1), s.lease.ring(left, tone));
             right -= 1;
         }
         if let Some((text, ink)) = &beside {
@@ -967,14 +952,14 @@ fn draw_panel(
         "links not read".to_owned()
     };
     let closed = if options.expand {
-        "within the hops"
+        "within the hops".to_owned()
     } else {
-        "folded, last 6 h"
+        format!("folded, last {}", span(RECENTLY_CLOSED))
     };
     for (name, value) in [
         ("projects", projects.as_str()),
         ("hops", hops.as_str()),
-        ("closed", closed),
+        ("closed", closed.as_str()),
         ("layout", "layered, left→right"),
     ] {
         col.line(&format!("{name:<9}{value}"), Pen::new(Ink::Fg2));

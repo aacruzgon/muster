@@ -15,8 +15,9 @@ use muster_core::{AgentId, BlockedOn, NoticeKind, NoticeNumber, ProjectKey, Stat
 
 use crate::debrief::Debrief;
 use crate::metrics::Scrape;
-use crate::model::{Model, SEEN_WITHIN, STALE_AFTER, Yours, check_name};
+use crate::model::{Model, SEEN_WITHIN, Yours, check_name};
 use crate::snapshot::Answer;
+use crate::words::span;
 
 /// The four tiers (DESIGN.md, section 2), and the UI's own screen state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,13 +104,13 @@ fn rule(
 /// come later. Every rule that reaches the human names a response; a kind with none
 /// never reaches them (ISA-18.2).
 ///
-/// What the live tiering measures is built from the constants it uses, [`EXPIRED_AGAIN`],
-/// [`SEEN_WITHIN`] and [`STALE_AFTER`], never typed again as text, and a test holds each
-/// cell to its constant. What is design, not built, is the `first_to` routing where
+/// What the live tiering measures is built from what it uses, [`EXPIRED_AGAIN`],
+/// [`SEEN_WITHIN`] and `stale_after` ([`Model::stale_after`]), never typed again as text, and
+/// a test holds each cell to it. What is design, not built, is the `first_to` routing where
 /// [`Rule::routed`] is false, the `shelve` column and the delivery by tier: the tiers are
 /// computed here and applied nowhere, and the kinds marked `later` are ones `/v1` doesn't
 /// write yet. The inbox says so beside the table.
-pub fn rules() -> Vec<Rule> {
+pub fn rules(stale_after: SignedDuration) -> Vec<Rule> {
     vec![
         rule(
             "blocked on person",
@@ -144,7 +145,7 @@ pub fn rules() -> Vec<Rule> {
             '✕',
             "orchestrator",
             // The figure first, so a narrow column cuts the words and not the window.
-            format!("twice in {}, same task", words(EXPIRED_AGAIN)),
+            format!("twice in {}, same task", span(EXPIRED_AGAIN)),
             "look at the worker",
             "yes",
             Tier::Queue,
@@ -153,7 +154,7 @@ pub fn rules() -> Vec<Rule> {
             "orchestrator silent",
             '●',
             "UI rule",
-            format!("{} silent with work waiting", words(SEEN_WITHIN)),
+            format!("{} silent with work waiting", span(SEEN_WITHIN)),
             "open its pane",
             "no",
             Tier::Interrupt,
@@ -162,7 +163,7 @@ pub fn rules() -> Vec<Rule> {
             "can't vouch",
             '●',
             "UI rule",
-            format!("{} without an answer", words(STALE_AFTER)),
+            format!("{} without an answer", span(stale_after)),
             "muster doctor",
             "no",
             Tier::Screen,
@@ -240,18 +241,6 @@ fn later() -> [Rule; 3] {
             )
         },
     ]
-}
-
-/// A duration in the table's words, in its largest whole unit: `6 h`, `10 m`, `30 s`.
-pub fn words(d: SignedDuration) -> String {
-    let secs = d.as_secs();
-    if secs != 0 && secs % 3600 == 0 {
-        format!("{} h", secs / 3600)
-    } else if secs != 0 && secs % 60 == 0 {
-        format!("{} m", secs / 60)
-    } else {
-        format!("{secs} s")
-    }
 }
 
 /// How many interrupts an hour the human is willing to take: one per 15 minutes,
@@ -619,7 +608,7 @@ fn tier_of(
             if again {
                 (
                     Tier::Queue,
-                    format!("expired twice in {}", words(EXPIRED_AGAIN)),
+                    format!("expired twice in {}", span(EXPIRED_AGAIN)),
                 )
             } else {
                 (Tier::Ambient, "the orchestrator re-runs it".to_owned())
@@ -917,24 +906,17 @@ fn glyph(n: &NoticeView, tier: Tier) -> char {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER, rules, words};
+    use super::{EXPIRED_AGAIN, SEEN_WITHIN, rules};
+    use crate::model::STALE_AFTER;
+    use crate::words::span;
     use jiff::SignedDuration;
 
     fn when(kind: &str) -> String {
-        rules()
+        rules(STALE_AFTER)
             .into_iter()
             .find(|r| r.kind == kind)
             .unwrap_or_else(|| panic!("a rule for {kind}"))
             .when
-    }
-
-    #[test]
-    fn a_duration_is_in_its_largest_whole_unit() {
-        assert_eq!(words(SignedDuration::from_hours(6)), "6 h");
-        assert_eq!(words(SignedDuration::from_mins(10)), "10 m");
-        assert_eq!(words(SignedDuration::from_secs(30)), "30 s");
-        assert_eq!(words(SignedDuration::from_secs(90)), "90 s");
-        assert_eq!(words(SignedDuration::ZERO), "0 s");
     }
 
     /// The table is built from the constants the live tiering uses, so a changed constant
@@ -943,25 +925,28 @@ mod tests {
     fn the_table_says_the_figures_the_live_rules_use() {
         assert_eq!(
             when("expired"),
-            format!("twice in {}, same task", words(EXPIRED_AGAIN))
+            format!("twice in {}, same task", span(EXPIRED_AGAIN))
         );
         assert_eq!(
             when("orchestrator silent"),
-            format!("{} silent with work waiting", words(SEEN_WITHIN))
+            format!("{} silent with work waiting", span(SEEN_WITHIN))
         );
         assert_eq!(
             when("can't vouch"),
-            format!("{} without an answer", words(STALE_AFTER))
+            format!("{} without an answer", span(STALE_AFTER))
         );
         // And today's values, so a change is a deliberate one.
         assert_eq!(when("expired"), "twice in 6 h, same task");
         assert_eq!(when("orchestrator silent"), "10 m silent with work waiting");
         assert_eq!(when("can't vouch"), "30 s without an answer");
+        // The last follows `--every`.
+        let slow = rules(SignedDuration::from_mins(3));
+        assert!(slow.iter().any(|r| r.when == "3 m without an answer"));
     }
 
     /// The figures of `cell` that aren't, unit and all, one of those constants' words.
     fn strays(cell: &str) -> Vec<&str> {
-        let allowed = [EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER].map(words);
+        let allowed = [EXPIRED_AGAIN, SEEN_WITHIN, STALE_AFTER].map(span);
         cell.char_indices()
             .filter(|&(i, c)| {
                 c.is_ascii_digit() && !cell[..i].ends_with(|p: char| p.is_ascii_digit())
@@ -982,7 +967,7 @@ mod tests {
     fn no_built_row_carries_a_figure_the_code_doesnt_use() {
         assert_eq!(strays("still warn after 10 h"), ["10 h"]);
         assert_eq!(strays("10 m, then 6 hours"), ["6 hours"]);
-        for r in rules().iter().filter(|r| !r.later) {
+        for r in rules(STALE_AFTER).iter().filter(|r| !r.later) {
             for cell in [r.when.as_str(), r.respond] {
                 assert_eq!(strays(cell), Vec::<&str>::new(), "{}: {cell:?}", r.kind);
             }

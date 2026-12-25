@@ -16,37 +16,34 @@ use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
 use super::{
-    Hint, NARROW_BELOW, Screen, fitted_keys, keys_and_address, may, must, not_yet, section,
-    share_cell, tab_row, too_narrow,
+    NARROW_BELOW, Screen, fitted_keys, not_yet, own_row, section, share_cell, tab_row, too_narrow,
 };
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::graphic::Graphic;
+use crate::keys::{self, Does, On, Want, may, must};
 use crate::markdown;
 use crate::model::{Display, Model, short};
 use crate::provenance::{Provenance, RUNGS, Source, Step, Story};
 use crate::theme::Ink;
 use crate::words::counted;
 
-/// The keys of the wide form's key row.
-const KEYS: [(&str, &str); 6] = [
-    ("b", "brief"),
-    ("a", "its agent"),
-    ("t", "text form"),
-    ("esc", "back"),
-    ("r", "read now"),
-    ("q", "quit"),
+/// The keys of the wide form.
+const KEYS: [Want; 6] = [
+    must(Does::Brief),
+    must(Does::ItsAgent),
+    may(Does::TextForm),
+    must(Does::Back),
+    may(Does::ReadNow),
+    must(Does::Quit),
 ];
 
-/// The keys of the narrow form's. The ones that must be there keep their place whatever
-/// the address takes; a narrow pane drops the words, then the others.
-const NARROW_KEYS: [Hint; 7] = [
-    must("esc", "back"),
-    must("j k", "scroll"),
-    must("b", "brief"),
-    must("a", "its agent"),
-    may("t", "text form"),
-    may("r", "read now"),
-    must("q", "quit"),
+/// The narrow form's own, before the common ones. The ones that must be there keep their
+/// place whatever the address takes; a narrow pane drops the words, then the others.
+const NARROW_KEYS: [Want; 4] = [
+    must(Does::Back),
+    must(Does::Move).saying("scroll"),
+    must(Does::Brief),
+    must(Does::ItsAgent),
 ];
 
 /// Draws task `id` over `from`'s tab row: the wide form, or the narrow form below
@@ -82,8 +79,7 @@ pub fn draw(
             room,
             Pen::new(Ink::Fg2),
         );
-        let keys = [("esc", "back"), ("r", "read now"), ("q", "quit")];
-        keys_and_address(c, &keys, &address);
+        own_row(c, On::Task, &[must(Does::Back)], &address);
         return 0;
     };
     if text || c.width() < NARROW_BELOW {
@@ -112,7 +108,7 @@ pub fn draw(
     let y = top + rows + 1;
     let y = lane(m, c, &p, 1, y, w);
     told(m, c, &p, 1, y + 1, w, bottom.saturating_sub(y + 1));
-    keys_and_address(c, &KEYS, &address);
+    fitted_keys(c, &keys::row(On::Task, &KEYS), &address);
     0
 }
 
@@ -143,7 +139,7 @@ fn status_words(p: &Provenance) -> String {
 
 /// The verdict chip: `evidence: 4 of 7 rungs`.
 fn verdict(p: &Provenance) -> String {
-    format!("evidence: {} of 7 rungs", p.evidence())
+    format!("evidence: {} of {} rungs", p.evidence(), RUNGS.len())
 }
 
 /// The status glyph's ink.
@@ -924,8 +920,14 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
         ),
     ]);
     let mut ladder = vec![("evidence ".to_owned(), Pen::new(Ink::Fg2))];
-    ladder.extend(text_runs(&Graphic::Ladder { rungs: p.rungs }, 7));
-    ladder.push((format!(" {} of 7 · ", p.evidence()), Pen::bold(Ink::Fg)));
+    ladder.extend(text_runs(
+        &Graphic::Ladder { rungs: p.rungs },
+        u16::try_from(RUNGS.len()).unwrap_or(u16::MAX),
+    ));
+    ladder.push((
+        format!(" {} of {} · ", p.evidence(), RUNGS.len()),
+        Pen::bold(Ink::Fg),
+    ));
     let (words, ink) = staleness(p);
     ladder.push((words, Pen::new(ink)));
     l.add(&ladder);
@@ -985,7 +987,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     }
     narrow_rest(m, &mut l, p);
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
-    fitted_keys(c, &NARROW_KEYS, &format!("@{}", t.id));
+    own_row(c, On::Task, &NARROW_KEYS, &format!("@{}", t.id));
     most
 }
 

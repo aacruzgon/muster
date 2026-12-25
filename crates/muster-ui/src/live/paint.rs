@@ -252,6 +252,7 @@ mod tests {
             graphic: Graphic::Lease {
                 left: 0.5,
                 tone: Tone::Calm,
+                assumed: false,
             },
             bg: theme.rgb(Ink::Pane),
             theme,

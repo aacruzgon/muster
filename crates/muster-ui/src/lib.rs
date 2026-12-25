@@ -23,6 +23,7 @@ pub mod debrief;
 pub mod focus;
 pub mod frontier;
 pub mod graphic;
+mod keys;
 pub mod live;
 pub mod markdown;
 pub mod metrics;

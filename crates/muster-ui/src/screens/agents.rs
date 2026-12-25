@@ -13,16 +13,18 @@ use muster_core::{Agent, AgentId, ProjectKey};
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, TOO_OLD, chip, fitted_keys, health_words, idle_words, liveness, may,
-    must, scroll_marker, tab_row, team, too_narrow, view_keys,
+    NARROW_BELOW, Screen, TOO_OLD, chip, health_words, idle_words, liveness, own_row,
+    scroll_marker, tab_row, team, too_narrow, view_keys,
 };
 use crate::canvas::{Canvas, Pen, Target, take_width, width};
 use crate::graphic::{Graphic, Tone};
+use crate::keys::{Does, On, may, must};
 use crate::model::{
-    Attention, LEASE, Member, Model, Orchestrator, Past, ProjectTeam, Strip, Work, Yours, short,
+    Attention, FINISHED_WITHIN, Member, Model, Orchestrator, Past, ProjectTeam, SEEN_WITHIN, Strip,
+    Waiting, Work, Yours, short,
 };
 use crate::theme::Ink;
-use crate::words::{counted, counted_as, noun};
+use crate::words::{counted_as, days, noun, span};
 
 /// How the project sections are grouped (`g`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,8 +112,8 @@ struct Seg {
 #[derive(Debug, Clone, Default)]
 struct Line {
     segs: Vec<Seg>,
-    /// A lease ring at the right end: the share left and its tone.
-    ring: Option<(f64, Tone)>,
+    /// A lease ring at the right end.
+    ring: Option<Graphic>,
     /// A bar at the left edge, as a strip that needs a look has.
     edge: Option<(&'static str, Ink)>,
     /// A rule from the end of the text to the column's end.
@@ -285,28 +287,18 @@ fn settle(options: &mut Options, rows: &[AgentId]) {
 /// The tab's key row; `text` for the narrow form, which has no tab row over it.
 fn key_row(c: &mut Canvas, group: Group, text: bool) {
     let own = [
-        may("j k", "move"),
-        must("↵", "open"),
-        must("g", "group"),
-        may("e", "expand folds"),
+        may(Does::Move),
+        must(Does::Open),
+        must(Does::Group),
+        may(Does::Expand).saying("expand folds"),
     ];
     if text {
         // `j` and `k` are for the keyboard: a click goes straight to its row. The folds
         // answer a click themselves.
         view_keys(c, Screen::Agents, &own[1..], group.address());
-        return;
+    } else {
+        own_row(c, On::Agents, &own, group.address());
     }
-    let [move_, open, by, expand] = own;
-    let keys = [
-        move_,
-        open,
-        by,
-        expand,
-        may("t", "text form"),
-        may("r", "read now"),
-        must("q", "quit"),
-    ];
-    fitted_keys(c, &keys, group.address());
 }
 
 /// Why the agents list isn't there, when it isn't.
@@ -820,53 +812,64 @@ fn squares(holding: usize, idle: usize, room: u16) -> String {
     }
 }
 
-/// How each fact on the tab is known.
-const RULES: [(&str, &[&str]); 7] = [
-    (
-        "orchestrator",
-        &[
-            "no launcher, not a person, a view or a",
-            "reporter; subscribed to a task notice",
-        ],
-    ),
-    ("current", &["seen ≤ 10 m, or 1st of active work"]),
-    (
-        "its projects",
-        &[
-            "subscriptions; a worker's: its claim",
-            "or its newest task by updated_at",
-        ],
-    ),
-    (
-        "1st",
-        &[
-            "live first, then by name, then the",
-            "longest running (first seen), then id",
-        ],
-    ),
-    ("idle", &["a worker with no claim, seen ≤ 10 m"]),
-    ("finished", &["no claim, seen 10 m to 7 d ago, folded"]),
-    ("paused", &["no worker's claim, its 1st quiet"]),
-];
+/// How each fact on the tab is known: a term, and its rule, broken into lines.
+fn known_by() -> Vec<(&'static str, Vec<String>)> {
+    let seen = span(SEEN_WITHIN);
+    let rule = |term, lines: &[&str]| (term, lines.iter().map(|l| (*l).to_owned()).collect());
+    vec![
+        rule(
+            "orchestrator",
+            &[
+                "no launcher, not a person, a view or a",
+                "reporter; subscribed to a task notice",
+            ],
+        ),
+        rule(
+            "current",
+            &[&format!("seen ≤ {seen}, or 1st of active work")],
+        ),
+        rule(
+            "its projects",
+            &[
+                "subscriptions; a worker's: its claim",
+                "or its newest task by updated_at",
+            ],
+        ),
+        rule(
+            "1st",
+            &[
+                "live first, then by name, then the",
+                "longest running (first seen), then id",
+            ],
+        ),
+        rule("idle", &[&format!("a worker with no claim, seen ≤ {seen}")]),
+        rule(
+            "finished",
+            &[&format!(
+                "no claim, seen {seen} to {} ago, folded",
+                short(FINISHED_WITHIN)
+            )],
+        ),
+        rule(
+            "retired",
+            &[&format!(
+                "unseen {}: not on this tab",
+                days(Agent::RETIRE_AFTER)
+            )],
+        ),
+        rule("paused", &["no worker's claim, its 1st quiet"]),
+    ]
+}
 
 fn rules(page: &mut Page<'_, '_>) {
     page.blank();
     page.section("HOW MUSTER KNOWS", "");
     let w = page.w;
     let room = w.saturating_sub(17);
-    let days = Agent::RETIRE_AFTER.as_hours() / 24;
-    let retired = format!(
-        "unseen {}: not on this tab",
-        counted(usize::try_from(days).unwrap_or(0), "day")
-    );
-    let retired: [&str; 1] = [&retired];
-    let mut rules = RULES.to_vec();
-    // Before the last, `paused`.
-    rules.insert(rules.len() - 1, ("retired", &retired));
-    for (term, words) in rules {
+    for (term, words) in known_by() {
         // Its own line breaks where they fit; else the whole rule, wrapped.
         let lines = if words.iter().all(|line| cells(line) <= room) {
-            words.iter().map(|line| (*line).to_owned()).collect()
+            words
         } else {
             super::wrap(&words.join(" "), room)
         };
@@ -984,10 +987,14 @@ fn lease_words(m: &Model<'_>, s: &Strip) -> (String, Ink, Option<Tone>) {
     let left = s.lease_until.duration_since(m.now);
     let waits = |long: bool| {
         let pr = s.waiting.and_then(|w| w.pr);
-        let head = if long { "waiting 4h+" } else { "waiting" };
+        let head = if long {
+            format!("waiting {}", Waiting::past_limit())
+        } else {
+            "waiting".to_owned()
+        };
         match pr {
             Some(n) => format!("{head} · PR #{n}"),
-            None => head.to_owned(),
+            None => head,
         }
     };
     match s.attention {
@@ -1048,10 +1055,7 @@ fn holding_row(page: &mut Page<'_, '_>, work: &Work) {
         .put(lease_at, cells(&words), words, Pen::new(ink));
     if let Some(s) = strip {
         let left = s.lease_until.duration_since(m.now);
-        head.ring = ring.map(|tone| {
-            let share = (left.as_secs_f64() / LEASE.as_secs_f64()).clamp(0.0, 1.0);
-            (share, tone)
-        });
+        head.ring = ring.map(|tone| s.lease.ring(left, tone));
         head.edge = edge(s.attention);
         note.edge = head.edge;
         note = newest_note(m, s, note, cols.agent, w);
@@ -1542,11 +1546,8 @@ fn paint_line(c: &mut Canvas, line: &Line, area: Rect, y: u16, selected: bool) {
             c.rule(from, y, x + w - from, Ink::Line);
         }
     }
-    if let Some((share, tone)) = line.ring {
-        c.mark(
-            Rect::new(x + w.saturating_sub(2), y, 2, 1),
-            Graphic::Lease { left: share, tone },
-        );
+    if let Some(ring) = &line.ring {
+        c.mark(Rect::new(x + w.saturating_sub(2), y, 2, 1), ring.clone());
     }
     if let Some((bar, ink)) = line.edge {
         c.text(x.saturating_sub(1), y, bar, Pen::new(ink));

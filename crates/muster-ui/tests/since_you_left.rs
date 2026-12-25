@@ -456,7 +456,8 @@ fn an_expiry_is_queued_only_the_second_time_within_six_hours() {
 /// rule are one constant.
 #[test]
 fn an_expiry_is_queued_up_to_the_windows_last_second() {
-    use muster_ui::attention::{EXPIRED_AGAIN, words};
+    use muster_ui::attention::EXPIRED_AGAIN;
+    use muster_ui::words::span;
 
     let after = |extra: i64| {
         let mut s = fixture("since-you-left");
@@ -491,7 +492,7 @@ fn an_expiry_is_queued_up_to_the_windows_last_second() {
         after(0),
         (
             Tier::Queue,
-            format!("expired twice in {}", words(EXPIRED_AGAIN))
+            format!("expired twice in {}", span(EXPIRED_AGAIN))
         )
     );
     assert_eq!(after(1).0, Tier::Ambient);

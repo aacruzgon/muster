@@ -31,6 +31,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
 use super::out;
+use crate::keys::QUIT;
 
 /// The pane's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,7 +538,7 @@ pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
             // Before any is sent, which may wait for room in the queue.
             if inputs
                 .iter()
-                .any(|i| matches!(i, Input::Key('q') | Input::Interrupt))
+                .any(|i| matches!(i, Input::Key(QUIT) | Input::Interrupt))
             {
                 quit.ask(Asked::Key);
             }

@@ -3,7 +3,7 @@
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster_ui::attention::{Attention, EXPIRED_AGAIN, words};
+use muster_ui::attention::{Attention, EXPIRED_AGAIN};
 use muster_ui::canvas::{Canvas, Frame, Pixels};
 use muster_ui::model::{Model, SEEN_WITHIN, Yours};
 use muster_ui::screens::{Screen, draw};
@@ -146,7 +146,10 @@ fn the_expired_rows_window_is_whole_at_every_width() {
             .iter()
             .find(|l| l.contains("✕ expired"))
             .expect("the expired rule");
-        assert!(row.contains(&words(EXPIRED_AGAIN)), "{cols}: {row}");
+        assert!(
+            row.contains(&muster_ui::words::span(EXPIRED_AGAIN)),
+            "{cols}: {row}"
+        );
     }
 }
 
@@ -236,7 +239,7 @@ fn the_narrow_form_has_a_line_per_quiet_project() {
 #[test]
 fn the_narrow_form_says_which_rules_it_cut() {
     let s = since_you_left();
-    let built = muster_ui::attention::rules()
+    let built = muster_ui::attention::rules(muster_ui::model::STALE_AFTER)
         .into_iter()
         .filter(|r| !r.later)
         .count();

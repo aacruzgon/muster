@@ -32,13 +32,14 @@ use super::{
 };
 use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
+use crate::keys::tab;
 use crate::markdown;
 use crate::model::{
-    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, Orchestrator,
-    ProjectTeam, QUIET_AFTER, SEEN_WITHIN, Strip, Yours, short,
+    self, Attention, ComingKind, Display, EARLIER, Freshness, Model, NeedsYou, Orchestrator,
+    ProjectTeam, QUIET_AFTER, RECENT, SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
-use crate::words::counted;
+use crate::words::{counted, span};
 
 /// The left column's width: the wireframe's 42 cells, more on a wide pane.
 const fn left_width(cols: u16) -> u16 {
@@ -407,7 +408,7 @@ fn calm_column(
             c.text_in(
                 x,
                 after,
-                "$ muster doctor · 5 Health",
+                &format!("$ muster doctor · {}", tab(Screen::Health).0),
                 w,
                 Pen::new(Ink::Fg2),
             );
@@ -451,10 +452,11 @@ fn calm_column(
     let silence = short(SEEN_WITHIN);
     let silent = format!("1st responder silent {silence}, work waiting");
     let either = format!("1st responder silent {silence}, or a project's");
+    let stale = format!("an answer over {} old: it can't vouch", span(m.stale_after));
     let mut rules = vec![
         "a worker blocks on a person",
         "a health check reaches fail",
-        "an answer over 30 s old: it can't vouch",
+        &stale,
     ];
     // The per-project rule needs a second orchestrator, so one alone isn't told of it.
     match (m.team.several().is_some(), squeeze.fold) {
@@ -490,7 +492,7 @@ fn calm_column(
             c.text_in(
                 at,
                 y,
-                "none in 3 h",
+                &format!("none in {}", span(model::HORIZON)),
                 (x + w).saturating_sub(at),
                 Pen::new(Ink::Fg2),
             );
@@ -716,11 +718,12 @@ fn quiet_check(
         .count();
     let claims = if unread == 1 { "claim" } else { "claims" };
     let max = silences.iter().max();
+    let limit = short(QUIET_AFTER);
     let detail = match max {
         _ if unread > 0 && quiet == 0 => format!("quiet: notes not read for {unread} {claims}"),
-        Some(_) if unread > 0 => format!("{quiet} quiet > 30m · {unread} not read"),
-        Some(d) if quiet > 0 => format!("{quiet} quiet > 30m · max {}", short(*d)),
-        Some(d) => format!("none quiet > 30m · max {}", short(*d)),
+        Some(_) if unread > 0 => format!("{quiet} quiet > {limit} · {unread} not read"),
+        Some(d) if quiet > 0 => format!("{quiet} quiet > {limit} · max {}", short(*d)),
+        Some(d) => format!("none quiet > {limit} · max {}", short(*d)),
         None => "no claim to be quiet".to_owned(),
     };
     let level = if quiet == 0 && unread > 0 {
@@ -827,7 +830,7 @@ fn cannot_vouch(
 /// What was recorded lately, from the tasks' own times. Who handled it, and by which
 /// rule, isn't recorded, so this isn't yet the design's "handled for you".
 /// What was recorded lately, at most `most` lines, then `earlier` lines from before
-/// the last 2 hours under a quiet head.
+/// [`RECENT`] under a quiet head.
 fn recorded(
     m: &Model<'_>,
     c: &mut Canvas,
@@ -842,7 +845,7 @@ fn recorded(
         x,
         y,
         w,
-        "RECORDED · LAST 2 H",
+        &format!("RECORDED · LAST {}", span(RECENT).to_uppercase()),
         &[(&m.recorded.len().to_string(), Pen::new(Ink::Fg3))],
     );
     let mut y = y + 1;
@@ -861,11 +864,7 @@ fn recorded(
     for (r, old) in lines.chain(older) {
         if old && first_older {
             first_older = false;
-            let head = format!(
-                "earlier · last {} h · {}",
-                EARLIER.as_hours(),
-                m.earlier.len()
-            );
+            let head = format!("earlier · last {} · {}", span(EARLIER), m.earlier.len());
             c.text_in(x, y, &head, w, Pen::new(Ink::Fg3));
             y += 1;
         }
@@ -1158,11 +1157,15 @@ fn bands(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         y += 1;
     }
     if current.len() > BANDS {
-        let more = format!("+{} more → 3 Agents", current.len() - BANDS);
+        let more = format!(
+            "+{} more → {}",
+            current.len() - BANDS,
+            tab(Screen::Agents).0
+        );
         let end = c.text_in(x + 1, y, &more, w.saturating_sub(1), Pen::new(Ink::Fg3));
         c.hot(
             Rect::new(x + 1, y, end.saturating_sub(x + 1), 1),
-            Target::Key('3'),
+            Target::Key(tab(Screen::Agents).1),
         );
         y += 1;
     }
@@ -1352,10 +1355,7 @@ fn strip_head(
             Pen::new(Ink::Fg2),
         );
     }
-    let ring = Graphic::Lease {
-        left: share(left, LEASE),
-        tone,
-    };
+    let ring = s.lease.ring(left, tone);
     c.mark(Rect::new(ring_x, y, 2, 1), ring);
     let at = c.text(inner + 2, y + 1, &s.task.to_string(), Pen::new(Ink::Fg));
     let room = (x + w).saturating_sub(at + 2);
@@ -1532,11 +1532,6 @@ fn phase(m: &Model<'_>, s: &Strip) -> (String, Ink) {
     }
 }
 
-/// `part` of `whole` as a share, 0 to 1.
-fn share(part: jiff::SignedDuration, whole: jiff::SignedDuration) -> f64 {
-    (part.as_secs_f64() / whole.as_secs_f64()).clamp(0.0, 1.0)
-}
-
 /// A duration in minutes.
 fn minutes(d: jiff::SignedDuration) -> f64 {
     d.as_secs_f64() / 60.0
@@ -1667,8 +1662,9 @@ fn checks(m: &Model<'_>, c: &mut Canvas, columns: &[(u16, u16, u16)]) {
                 &format!("+{} more ", rest.len()),
                 Pen::new(Ink::Fg3),
             );
-            let end = c.text(at, row, "→ 5 Health", Pen::new(Ink::Fg3));
-            c.hot(Rect::new(at, row, end - at, 1), Target::Key('5'));
+            let (health, key) = tab(Screen::Health);
+            let end = c.text(at, row, &format!("→ {health}"), Pen::new(Ink::Fg3));
+            c.hot(Rect::new(at, row, end - at, 1), Target::Key(key));
         }
     }
 }
@@ -1701,10 +1697,12 @@ fn check_line(c: &mut Canvas, x: u16, y: u16, w: u16, name_w: u16, ch: &crate::m
 }
 
 fn horizon(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, most: usize) -> u16 {
-    section(c, x, y, w, "HORIZON", &[("next 3 h", Pen::new(Ink::Fg3))]);
+    let next = format!("next {}", span(model::HORIZON));
+    section(c, x, y, w, "HORIZON", &[(&next, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
     if m.horizon.is_empty() {
-        c.text(x, y, "nothing known in the next 3 h", Pen::new(Ink::Fg3));
+        let none = format!("nothing known in the {next}");
+        c.text(x, y, &none, Pen::new(Ink::Fg3));
         y += 1;
     }
     for h in m.horizon.iter().take(most) {
@@ -1856,10 +1854,11 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16, acro
     if fail > 0 {
         at = c.text(at, y, &format!(" · {fail} fail"), Pen::new(Ink::Alarm));
     }
-    let end = c.text(at, y, " → 5 Health", Pen::new(Ink::Fg3));
+    let (health, key) = tab(Screen::Health);
+    let end = c.text(at, y, &format!(" → {health}"), Pen::new(Ink::Fg3));
     c.hot(
         Rect::new(at + 1, y, end.saturating_sub(at + 1), 1),
-        Target::Key('5'),
+        Target::Key(key),
     );
     y + 1
 }

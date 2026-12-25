@@ -16,14 +16,16 @@ use muster_core::{INBOX_PAGE, NoticeNumber};
 use ratatui_core::layout::Rect;
 
 use super::{
-    Hint, NARROW_BELOW, Screen, TOO_OLD, ask_row, chip, draw_keys, fit_keys, fitted_keys, may,
-    must, not_yet, scroll_marker, section, tab_row, too_narrow, view_keys, wrap,
+    NARROW_BELOW, Screen, TOO_OLD, ask_row, chip, draw_keys, fit_keys, not_yet, own_row,
+    scroll_marker, section, tab_row, too_narrow, view_keys, wrap,
 };
 use crate::attention::{
-    Attention, FLOOD_OVER, INTERRUPT_BUDGET, Item, MIX_TARGET, Rule, Tier, rules,
+    Attention, CHATTER_AT, FLOOD_OVER, FLOOD_WINDOW, INTERRUPT_BUDGET, Item, MIX_TARGET, Rule,
+    Tier, rules,
 };
 use crate::canvas::{Canvas, Pen, Target, fit, width};
 use crate::graphic::{Graphic, Tone};
+use crate::keys::{self, Does, On, Want, may, must, tab};
 use crate::model::{Model, Yours};
 use crate::theme::Ink;
 use crate::words::{counted, counted_rounded, noun};
@@ -93,38 +95,41 @@ fn ask_all(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Option<u16> 
 /// What acts on your inbox, by key; `e` only where a flood is folded or was unfolded. The
 /// `short` form is for a narrow pane: a click or the wheel does without `j` and `k`, and the
 /// words go to what marks notices read.
-fn own_keys(a: &Attention, options: &Options, short: bool) -> Vec<Hint> {
+fn own_keys(a: &Attention, options: &Options, short: bool) -> Vec<Want> {
     if a.items.is_empty() {
         return Vec::new();
     }
     let mut keys = vec![
-        must("↵", "open"),
-        must("n", if short { "next" } else { "next unread" }),
-        must("m", "read to here"),
-        must("M", "all read"),
+        must(Does::Open),
+        if short {
+            must(Does::NextUnread).saying("next")
+        } else {
+            must(Does::NextUnread)
+        },
+        must(Does::ReadToHere),
+        must(Does::ReadAll),
     ];
     if !short {
-        keys.insert(0, may("j k", "move"));
+        keys.insert(0, may(Does::Move));
     }
     if a.items.len() != a.unfolded.len() {
-        keys.push(must("e", if options.expand { "fold" } else { "expand" }));
+        keys.push(if options.expand {
+            must(Does::Expand).saying("fold")
+        } else {
+            must(Does::Expand)
+        });
     }
     keys
 }
 
 fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     tab_row(m, c, Screen::Inbox);
-    let rest = [
-        may("t", "text form"),
-        may("r", "read now"),
-        must("q", "quit"),
-    ];
     let a = match Attention::new(m) {
         Yours::Known(a) => a,
         other => {
             unavailable(m, c, &other, 1, c.width().saturating_sub(2));
             options.asks = None;
-            fitted_keys(c, &rest, Screen::Inbox.address());
+            own_row(c, On::Inbox, &[], Screen::Inbox.address());
             return Drawn::default();
         }
     };
@@ -141,7 +146,14 @@ fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     // An empty inbox needs its heading and a line.
     let inbox_least = if a.items.is_empty() { 2 } else { 8 };
     let rules_room = bottom.saturating_sub(y + inbox_least);
-    let rules_end = rules_table(c, 1, y, left.saturating_sub(2), rules_room);
+    let rules_end = rules_table(
+        c,
+        &rules(m.stale_after),
+        1,
+        y,
+        left.saturating_sub(2),
+        rules_room,
+    );
     let every_end = every_inbox(m, c, &a, right_x, y, right_w, bottom);
     c.vrule(1 + left, y, bottom.saturating_sub(y) + 1, Ink::Line);
     let y2 = rules_end + 1;
@@ -152,9 +164,8 @@ fn wide(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
         drawn.question = above;
         return drawn;
     }
-    let mut keys = own_keys(&a, options, false);
-    keys.extend(rest);
-    fitted_keys(c, &keys, Screen::Inbox.address());
+    let own = own_keys(&a, options, false);
+    own_row(c, On::Inbox, &own, Screen::Inbox.address());
     drawn
 }
 
@@ -164,7 +175,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
     let room = c.width().saturating_sub(2);
     c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
     let at = c.text(1, 0, "muster", Pen::bold(Ink::Fg));
-    let at = c.text(at + 1, 0, "4 Inbox", Pen::bold(Ink::Fg));
+    let at = c.text(at + 1, 0, tab(Screen::Inbox).0, Pen::bold(Ink::Fg));
     chip(m, c, at + 2, 0);
     let a = match Attention::new(m) {
         Yours::Known(a) => a,
@@ -200,7 +211,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, options: &mut Options) -> Drawn {
         left_out.push("the funnel");
     }
     if y + 3 < bottom {
-        y = narrow_rules(c, y, room, bottom) + 1;
+        y = narrow_rules(c, &rules(m.stale_after), y, room, bottom) + 1;
     } else {
         left_out.push("the rules");
     }
@@ -234,7 +245,7 @@ const fn keys_under_heading(area: Rect) -> bool {
 
 /// The narrow form's rules, a row each from `y` and above `bottom`: of the kinds `/v1`
 /// writes. The last row says how many were cut. Returns the row after.
-fn narrow_rules(c: &mut Canvas, y: u16, room: u16, bottom: u16) -> u16 {
+fn narrow_rules(c: &mut Canvas, all: &[Rule], y: u16, room: u16, bottom: u16) -> u16 {
     section(
         c,
         1,
@@ -244,7 +255,6 @@ fn narrow_rules(c: &mut Canvas, y: u16, room: u16, bottom: u16) -> u16 {
         &[("kind → tier (computed, not applied)", Pen::new(Ink::Fg3))],
     );
     let mut y = y + 1;
-    let all = rules();
     let built: Vec<&Rule> = all.iter().filter(|r| !r.later).collect();
     let rows = usize::from(bottom.saturating_sub(y));
     let shown = if built.len() > rows {
@@ -571,14 +581,20 @@ fn budget(c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16) -> u16 {
     );
     c.text_in(x, y + 9, "floods", label, Pen::new(Ink::Fg));
     let floods = match a.floods.as_slice() {
-        [] => format!("none · over {FLOOD_OVER} in 10 min is shown as one item"),
+        [] => format!(
+            "none · over {FLOOD_OVER} in {} min is shown as one item",
+            FLOOD_WINDOW.as_mins()
+        ),
         [f] => format!("1, grouped: {}", f.2),
         many => format!("{}, each grouped as one item", many.len()),
     };
     c.text_in(x + label, y + 9, &floods, bar, Pen::new(Ink::Fg2));
     c.text_in(x, y + 10, "chatter", label, Pen::new(Ink::Fg));
     let chatter = match a.chatter.as_slice() {
-        [] => "none · a check changing 3× in 10 min is held as one".to_owned(),
+        [] => format!(
+            "none · a check changing {CHATTER_AT}× in {} min is held as one",
+            FLOOD_WINDOW.as_mins()
+        ),
         list => list
             .iter()
             .map(|(name, n)| format!("{name} {n}× → held as one"))
@@ -611,7 +627,7 @@ const fn glyph_ink(r: &Rule) -> Ink {
 /// The rules table, in `room` rows from `y`; returns the row after it. Your inbox comes
 /// first, so what doesn't fit is cut here: the note, then the later kinds, then rules from
 /// the end, and the table itself where not one rule fits. Its last line says what was cut.
-fn rules_table(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
+fn rules_table(c: &mut Canvas, all: &[Rule], x: u16, y: u16, w: u16, room: u16) -> u16 {
     // The heading, the column heads, a last line and the gap after the table are not rules.
     let rows = usize::from(room.saturating_sub(4));
     if rows == 0 {
@@ -648,7 +664,6 @@ fn rules_table(c: &mut Canvas, x: u16, y: u16, w: u16, room: u16) -> u16 {
         c.text(x + cx, y + 1, head, Pen::new(Ink::Fg3));
     }
     // Where rows must go, the later kinds go first.
-    let all = rules();
     let shown: Vec<&Rule> = all
         .iter()
         .filter(|r| !r.later || all.len() <= rows)
@@ -771,7 +786,7 @@ fn inbox(
     };
     let narrow = c.width() < NARROW_BELOW;
     if keys_here && keys_under_heading(area) {
-        let (keys, gap) = fit_keys(&own_keys(a, options, narrow), w, w);
+        let (keys, gap) = fit_keys(&keys::row(On::Inbox, &own_keys(a, options, narrow)), w, w);
         draw_keys(c, x, row, &keys, gap.min(2));
         row += 1;
     }
@@ -1191,11 +1206,11 @@ mod tests {
     /// is the kinds that come later; and its legend is whole at any width.
     #[test]
     fn the_rules_table_stays_in_its_room_and_drops_the_later_kinds_first() {
-        let all = rules().len();
+        let all = rules(crate::model::STALE_AFTER);
         for w in [64, 84, 112] {
             for room in 5..=40 {
                 let mut c = canvas(w + 2);
-                let end = rules_table(&mut c, 1, 2, w, room);
+                let end = rules_table(&mut c, &all, 1, 2, w, room);
                 assert!(end < 2 + room, "{w}, {room}: ends at {end}");
                 let page = rows(c);
                 let text = page.join("\n");
@@ -1210,7 +1225,7 @@ mod tests {
                         .count(),
                 );
                 assert!(
-                    later == 0 || n == all,
+                    later == 0 || n == all.len(),
                     "{w}, {room}: {n} rows, {later} later\n{text}"
                 );
                 if text.contains("tiers, not applied") {

@@ -54,4 +54,4 @@
  mus                                                                                  66 → 74 of 140  │
  uwb                                                                                159 → 168 of 210  │
                                                                                                       │
-  1  overview    4  inbox    5  health    t  text form    r  read now    q  quit                                                                   at @debrief?since=13:05
+  1  overview    2  graph    3  agents    4  inbox    5  health    t  text form    r  read now    q  quit                                          at @debrief?since=13:05

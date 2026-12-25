@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::TaskView;
 use muster_core::{AgentId, NoticeNumber, TaskId};
@@ -53,7 +53,8 @@ use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::focus::Focus;
 use crate::frontier::{GraphRead, MOST_HOPS};
 use crate::graphic::CellSize;
-use crate::model::Model;
+use crate::keys::{self, Does, On, QUIT};
+use crate::model::{Model, STALE_AFTER, stale_after};
 use crate::screens::{self, Screen};
 use crate::snapshot::{Answer, Dossiers, ForYou, History, Snapshot};
 use crate::state::Reads;
@@ -290,6 +291,8 @@ struct View {
     follow: Follow,
     tz: TimeZone,
     snapshot: Snapshot,
+    /// How old an answer may be before the view stops vouching for it.
+    stale_after: SignedDuration,
     /// What the poll has read since the loop last took it; none for a snapshot file.
     fresh: Option<Waiting>,
     read_now: Option<mpsc::Sender<()>>,
@@ -566,6 +569,16 @@ fn terminal_identity(get: impl Fn(&str) -> Option<String>) -> String {
         .join(" ")
 }
 
+/// How image bytes reach the terminal, `chosen` or by host, and what decided it.
+fn medium(chosen: Option<Medium>) -> (Medium, &'static str) {
+    let remote = std::env::var_os("SSH_CONNECTION").is_some();
+    match chosen {
+        Some(m) => (m, "--medium"),
+        None if remote => (Medium::Inline, "SSH_CONNECTION"),
+        None => (Medium::TempFile, "default"),
+    }
+}
+
 impl View {
     fn start(
         source: Source,
@@ -611,12 +624,7 @@ impl View {
             thread::sleep(Duration::from_millis(50));
             size = term::size()?;
         }
-        let remote = std::env::var_os("SSH_CONNECTION").is_some();
-        let (medium, why) = match options.medium {
-            Some(m) => (m, "--medium"),
-            None if remote => (Medium::Inline, "SSH_CONNECTION"),
-            None => (Medium::TempFile, "default"),
-        };
+        let (medium, why) = medium(options.medium);
         let now = Timestamp::now();
         let r = readers(source, now);
         let mut view = Self {
@@ -632,6 +640,7 @@ impl View {
             },
             tz: options.tz,
             snapshot: r.snapshot,
+            stale_after: r.stale_after,
             fresh: r.fresh,
             read_now: r.read_now,
             size,
@@ -922,7 +931,7 @@ impl View {
 
     fn input(&mut self, input: Input) -> anyhow::Result<Step> {
         Ok(match input {
-            Input::Key('q') | Input::Interrupt => Step::Quit,
+            Input::Interrupt => Step::Quit,
             Input::Escape => self.back(),
             Input::Signal(signal) => {
                 self.signal = Some(signal);
@@ -1161,9 +1170,8 @@ impl View {
                 // now, or shows one answered since, a click on it was meant for something else.
                 let current = self.inbox.asked == self.inbox.options.asks;
                 let target =
-                    target.filter(|t| current || matches!(t, Target::Key('q') | Target::Wheel(_)));
+                    target.filter(|t| current || matches!(t, Target::Key(QUIT) | Target::Wheel(_)));
                 match target {
-                    Some(Target::Key('q')) => Step::Quit,
                     Some(Target::Key(k)) => self.key(k),
                     Some(Target::Task(id)) => self.open(Focus::Task(id)),
                     Some(Target::Agent(agent)) => self.open(Focus::Agent(agent)),
@@ -1307,53 +1315,49 @@ impl View {
         let _ = (self.write)(&out);
     }
 
-    /// Acts on a key.
+    /// What the keys act on: what is on top.
+    fn on(&self) -> On {
+        if self.inbox.options.asks.is_some() {
+            On::Question
+        } else if self.opened.is_some() {
+            On::Brief
+        } else {
+            match self.details.last() {
+                Some((Focus::Task(_), _)) => On::Task,
+                Some((Focus::Agent(_), _)) => On::Agent,
+                None => On::view(self.screen),
+            }
+        }
+    }
+
+    /// Acts on a key, as the table the key rows are built from says ([`keys::does`]).
     fn key(&mut self, k: char) -> Step {
+        let on = self.on();
+        let Some(does) = keys::does(on, k) else {
+            return Step::Stay;
+        };
         if let Some(through) = self.inbox.options.asks {
-            return self.answer(k, through);
+            return self.answer(does, through);
         }
-        let on_detail = self.opened.is_none();
-        match (k, self.details.last().map(|(f, _)| f.clone())) {
-            ('b', Some(Focus::Task(id))) if on_detail => {
-                self.opened = Some((id, 0));
-                return Step::Redraw;
+        match does {
+            Does::Quit => return Step::Quit,
+            Does::Back => return self.back(),
+            Does::Down => return self.scroll(1),
+            Does::Up => return self.scroll(-1),
+            Does::Brief | Does::ItsAgent | Does::ItsTask => return self.detail_key(does),
+            // Only the task view shows the style, so only there does a key change it.
+            Does::Style => return self.toggle_style(),
+            Does::MoreHops | Does::FewerHops | Does::Critical | Does::Panel => {
+                return self.graph_key(does);
             }
-            ('a', Some(Focus::Task(id))) if on_detail => {
-                let holder = self
-                    .snapshot
-                    .tasks
-                    .iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| crate::focus::holder(t).cloned());
-                return holder.map_or(Step::Stay, |a| self.open(Focus::Agent(a)));
+            Does::Expand if on == On::Graph => return self.graph_key(does),
+            Does::Group => return self.team_key(does),
+            Does::Expand | Does::Open if on == On::Agents => return self.team_key(does),
+            Does::Expand | Does::Open | Does::NextUnread | Does::ReadToHere | Does::ReadAll => {
+                return self.inbox_key(does);
             }
-            ('o', Some(Focus::Agent(agent))) if on_detail => {
-                let task = crate::focus::claims(&self.snapshot, &agent)
-                    .first()
-                    .map(|t| t.id.clone());
-                return task.map_or(Step::Stay, |id| self.open(Focus::Task(id)));
-            }
-            _ => {}
-        }
-        match k {
-            ' ' if self.opened.is_some() || !self.details.is_empty() => return self.scroll(1),
-            'j' => return self.scroll(1),
-            'k' => return self.scroll(-1),
-            // Only the task view shows the style, so only there does `c` change it.
-            'c' if self.opened.is_some() => return self.toggle_style(),
-            '+' | '=' | '-' | 'c' | 'e' | 'p' if self.on_graph() => return self.graph_key(k),
-            'g' | 'e' | '\r' | '↵' if self.on_team() => return self.team_key(k),
-            'n' | 'm' | 'M' | 'e' | '\r' | '↵' if self.on_inbox() => return self.inbox_key(k),
-            '1' => self.screen = Screen::Overview,
-            '2' => {
-                self.screen = Screen::Graph;
-                self.ask_graph();
-            }
-            '3' => self.screen = Screen::Agents,
-            '4' => self.screen = Screen::Inbox,
-            '5' => self.screen = Screen::Health,
-            '6' => self.screen = Screen::Debrief,
-            'r' => {
+            Does::View(screen) => self.screen = screen,
+            Does::ReadNow => {
                 if let Some(tx) = &self.read_now {
                     // The reader is gone only when the loop is ending.
                     let _ = tx.send(());
@@ -1364,17 +1368,39 @@ impl View {
                 // Reading again leaves what is open as it is.
                 return Step::Redraw;
             }
-            't' => {
+            Does::TextForm => {
                 self.text_form = !self.text_form;
                 return Step::Redraw;
             }
-            _ => return Step::Stay,
+            // A label of two keys, and the question's answers, which it takes above.
+            Does::Move | Does::Yes | Does::No => return Step::Stay,
         }
         // A view's key leaves the task and the details a click opened.
         self.opened = None;
         self.details.clear();
         self.inbox.check = None;
+        self.ask_graph();
         Step::Redraw
+    }
+
+    /// A detail's own keys: a task as `muster show` prints it, its agent, or an agent's task.
+    fn detail_key(&mut self, does: Does) -> Step {
+        let next = match self.details.last().map(|(focus, _)| focus.clone()) {
+            Some(Focus::Task(id)) if does == Does::Brief => {
+                self.opened = Some((id, 0));
+                return Step::Redraw;
+            }
+            Some(Focus::Task(id)) => {
+                let task = self.snapshot.tasks.iter().find(|t| t.id == id);
+                let holder = task.and_then(|t| crate::focus::holder(t).cloned());
+                holder.map(Focus::Agent)
+            }
+            Some(Focus::Agent(agent)) => crate::focus::claims(&self.snapshot, &agent)
+                .first()
+                .map(|t| Focus::Task(t.id.clone())),
+            None => None,
+        };
+        next.map_or(Step::Stay, |focus| self.open(focus))
     }
 
     /// Whether the inbox is what the keys act on: nothing is opened over it.
@@ -1384,39 +1410,40 @@ impl View {
 
     /// A key while the inbox asks whether to mark all read, up to `through`: yes, no, or a
     /// scroll through what would be marked. No other key does anything until it is answered.
-    fn answer(&mut self, k: char, through: NoticeNumber) -> Step {
-        match k {
-            'y' | '\r' | '↵' => {
+    fn answer(&mut self, does: Does, through: NoticeNumber) -> Step {
+        match does {
+            Does::Yes | Does::Open => {
                 self.inbox.options.asks = None;
                 self.mark_read(through)
             }
-            'n' => self.back(),
-            'j' => self.scroll(1),
-            'k' => self.scroll(-1),
+            Does::No => self.back(),
+            Does::Down => self.scroll(1),
+            Does::Up => self.scroll(-1),
+            Does::Quit => Step::Quit,
             _ => Step::Stay,
         }
     }
 
     /// The inbox's own keys: the next unread notice, what the selected one opens, how far to
     /// mark it read, and the floods.
-    fn inbox_key(&mut self, k: char) -> Step {
+    fn inbox_key(&mut self, does: Does) -> Step {
         let drawn = &self.inbox.drawn;
-        let on_one = !matches!(k, 'e' | 'M');
+        let on_one = !matches!(does, Does::Expand | Does::ReadAll);
         if on_one && drawn.shown.is_empty() && !drawn.items.is_empty() {
             let why = "no room to list a notice: a taller pane does";
             self.note = Some((why.to_owned(), Instant::now() + NOTE_FOR));
             return Step::Redraw;
         }
-        match k {
-            'n' if self.inbox.next_unread() => Step::Redraw,
-            'n' => Step::Stay,
-            'e' => {
+        match does {
+            Does::NextUnread if self.inbox.next_unread() => Step::Redraw,
+            Does::NextUnread => Step::Stay,
+            Does::Expand => {
                 let options = &mut self.inbox.options;
                 options.expand = !options.expand;
                 options.follow = true;
                 Step::Redraw
             }
-            'M' => match self.inbox.drawn.items.first() {
+            Does::ReadAll => match self.inbox.drawn.items.first() {
                 // The position can't be moved back, so all of it waits for a yes.
                 Some(newest) => {
                     self.inbox.options.asks = Some(newest.through);
@@ -1426,7 +1453,9 @@ impl View {
             },
             _ if self.inbox.drawn.items.is_empty() => Step::Stay,
             _ => match self.inbox.at() {
-                Some(at) if k == 'm' => self.mark_read(self.inbox.drawn.items[at].through),
+                Some(at) if does == Does::ReadToHere => {
+                    self.mark_read(self.inbox.drawn.items[at].through)
+                }
                 Some(_) => self.open_notice(),
                 None => {
                     let how = "select a notice first: n, j or k, or click it";
@@ -1478,11 +1507,11 @@ impl View {
     }
 
     /// The Agents tab's own keys: the grouping, the folds, and the selected row's agent.
-    fn team_key(&mut self, k: char) -> Step {
+    fn team_key(&mut self, does: Does) -> Step {
         let options = &mut self.team.options;
-        match k {
-            'g' => options.group = options.group.next(),
-            'e' => options.expand = !options.expand,
+        match does {
+            Does::Group => options.group = options.group.next(),
+            Does::Expand => options.expand = !options.expand,
             _ => {
                 return match self.team.selected().cloned() {
                     Some(agent) => self.open(Focus::Agent(agent)),
@@ -1497,24 +1526,19 @@ impl View {
         Step::Redraw
     }
 
-    /// Whether the graph is what the keys act on: nothing is opened over it.
-    fn on_graph(&self) -> bool {
-        self.screen.view() == Screen::Graph && self.opened.is_none() && self.details.is_empty()
-    }
-
     /// The graph's own keys: the hops drawn, the critical path, the panel where it isn't
     /// always there, closed work.
-    fn graph_key(&mut self, k: char) -> Step {
-        if k == 'p' && !screens::graph::panel_toggles(self.size.cols, self.pixels()) {
+    fn graph_key(&mut self, does: Does) -> Step {
+        if does == Does::Panel && !screens::graph::panel_toggles(self.size.cols, self.pixels()) {
             return Step::Stay;
         }
         let options = &mut self.graph.options;
         let hops = options.hops;
-        match k {
-            '+' | '=' => options.hops = hops.saturating_add(1).min(MOST_HOPS),
-            '-' => options.hops = hops.saturating_sub(1),
-            'c' => options.critical = !options.critical,
-            'p' => options.panel = !options.panel,
+        match does {
+            Does::MoreHops => options.hops = hops.saturating_add(1).min(MOST_HOPS),
+            Does::FewerHops => options.hops = hops.saturating_sub(1),
+            Does::Critical => options.critical = !options.critical,
+            Does::Panel => options.panel = !options.panel,
             _ => options.expand = !options.expand,
         }
         Step::Redraw
@@ -1689,7 +1713,8 @@ impl View {
                 Focus::Agent(agent) => self.read_agent(&agent, now),
             }
         }
-        let mut model = Model::new(&self.snapshot, now, self.tz.clone());
+        let tz = self.tz.clone();
+        let mut model = Model::stale_past(&self.snapshot, now, tz, self.stale_after);
         model.mark_unread(|agent| self.reads.reads.get(agent));
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
         canvas.scroll_agents(self.agents_from);
@@ -2186,6 +2211,8 @@ type FocusAsk = (Focus, Vec<(TaskId, muster_core::Revision)>);
 /// Where the view's answers come from, once started.
 struct Readers {
     snapshot: Snapshot,
+    /// How old an answer may be before the view stops vouching for it.
+    stale_after: SignedDuration,
     fresh: Option<Waiting>,
     read_now: Option<mpsc::Sender<()>>,
     focus_ask: Option<mpsc::Sender<FocusAsk>>,
@@ -2201,6 +2228,7 @@ fn readers(source: Source, now: Timestamp) -> Readers {
     match source {
         Source::File(s) => Readers {
             snapshot: *s,
+            stale_after: STALE_AFTER,
             fresh: None,
             read_now: None,
             focus_ask: None,
@@ -2220,8 +2248,10 @@ fn readers(source: Source, now: Timestamp) -> Readers {
             let (waiting, ask_tx) = spawn_reads(*client, *you, every);
             let (focus_tx, focus_rx) = spawn_focus(*focus);
             let (graph_tx, graph_rx) = spawn_graph(*graph);
+            let every = SignedDuration::try_from(every).unwrap_or(SignedDuration::MAX);
             Readers {
                 snapshot: Snapshot::empty(now),
+                stale_after: stale_after(every),
                 fresh: Some(waiting),
                 read_now: Some(ask_tx),
                 focus_ask: Some(focus_tx),
@@ -2370,6 +2400,7 @@ mod tests {
     use serde_json::Value;
 
     use super::{Follow, Images, Medium, Step, View, draw_note, warning_note};
+    use crate::keys::{self, On};
     use crate::live::term::PaneSize;
     use crate::theme::Style;
 
@@ -2616,6 +2647,7 @@ mod tests {
             },
             tz: TimeZone::UTC,
             snapshot: Snapshot::empty(jiff::Timestamp::UNIX_EPOCH),
+            stale_after: crate::model::STALE_AFTER,
             fresh: None,
             read_now: None,
             size: PaneSize {
@@ -4455,6 +4487,103 @@ mod tests {
             click(&mut view, &Target::Key('y'));
             answered(&mut view);
             assert_eq!(unread(&view), 0, "{size:?}");
+        }
+    }
+
+    /// Two clicks mean the same whatever is asked, so one on the last frame's regions, before
+    /// the question is drawn, still acts: `q` quits, and a count of hidden rows scrolls.
+    #[test]
+    fn a_click_on_q_or_on_a_count_acts_before_the_question_is_drawn() {
+        for size in [(171, 24), (54, 24)] {
+            let mut view = inbox(size, |n| panic!("marked #{n}"));
+            let at = |view: &View, target: &Target| {
+                let hot = view.hot.iter().rev().find(|(_, t)| t == target);
+                let (area, _) = hot.unwrap_or_else(|| panic!("{size:?}: no {target:?}"));
+                (area.x + 1, area.y + 1)
+            };
+            let count = at(&view, &Target::Wheel(1));
+            let quit = at(&view, &Target::Key('q'));
+            assert_eq!(view.key('M'), Step::Redraw);
+            assert_ne!(view.inbox.asked, view.inbox.options.asks, "drawn already");
+            let from = view.inbox.options.from;
+            assert_eq!(view.mouse(0, count.0, count.1, true), Step::Redraw);
+            assert!(view.inbox.options.from > from, "{size:?}: nothing scrolled");
+            assert!(view.inbox.options.asks.is_some(), "{size:?}: answered");
+            assert_eq!(view.mouse(0, quit.0, quit.1, true), Step::Quit);
+            assert!(!view.inbox.marks.waiting(), "{size:?}: marked");
+        }
+    }
+
+    /// A key, unlike a click, is aimed at nothing on the screen: a yes typed right after `M`,
+    /// before the question is drawn, is a yes.
+    #[test]
+    fn a_yes_typed_right_after_m_counts() {
+        for yes in ['y', '\r'] {
+            let mut view = inbox(SIZES[0], Ok);
+            assert_eq!(view.key('M'), Step::Redraw);
+            assert_eq!(view.key(yes), Step::Redraw);
+            assert!(view.inbox.marks.waiting(), "{yes:?}");
+            answered(&mut view);
+            assert_eq!(unread(&view), 0, "{yes:?}");
+        }
+    }
+
+    /// Whatever is on the screen, each key it shows does something there: the key rows are
+    /// built from the table the keys act by, and so must be every other mention of one.
+    #[test]
+    fn every_key_on_the_screen_does_something_there() {
+        let task = || Focus::Task("mus-88".parse().expect("an id"));
+        let agent = || Focus::Agent("mac:r4-notifier".parse().expect("an agent"));
+        for size in [(171, 57), (171, 24), (120, 40), (54, 57), (54, 20)] {
+            let mut view = inbox(size, Ok);
+            let check = |view: &mut View| {
+                view.compose().expect("a frame");
+                let on = view.on();
+                for (_, target) in &view.hot {
+                    if let Target::Key(k) = target {
+                        assert!(keys::does(on, *k).is_some(), "{on:?} at {size:?}: {k:?}");
+                    }
+                }
+            };
+            for tab in ['1', '2', '3', '4', '5', '6'] {
+                for text in [false, true] {
+                    view.key(tab);
+                    view.text_form = text;
+                    check(&mut view);
+                    for focus in [task(), agent()] {
+                        view.open(focus);
+                        check(&mut view);
+                    }
+                    view.open(task());
+                    view.key('b');
+                    assert_eq!(view.on(), On::Brief);
+                    check(&mut view);
+                }
+            }
+            view.key('4');
+            view.key('M');
+            assert_eq!(view.on(), On::Question);
+            check(&mut view);
+        }
+    }
+
+    /// How old an answer the view vouches for follows how often it polls.
+    #[test]
+    fn a_view_that_polls_slowly_vouches_for_longer() {
+        let mut view = inbox(SIZES[0], Ok);
+        let old = jiff::SignedDuration::from_secs(80);
+        view.snapshot.answered_at = Some(view.snapshot.taken_at - old);
+        for (every, vouches) in [(1, false), (10, false), (27, true), (60, true)] {
+            let every = jiff::SignedDuration::from_secs(every);
+            view.stale_after = crate::model::stale_after(every);
+            for tab in ['1', '4'] {
+                press(&mut view, tab);
+                let cells = view.shown.as_ref().expect("a frame");
+                let top: String = (0..cells.area.width)
+                    .map(|x| cells[(x, 0)].symbol())
+                    .collect();
+                assert_eq!(!top.contains("can't vouch"), vouches, "{every}: {top}");
+            }
         }
     }
 
