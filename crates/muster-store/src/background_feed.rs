@@ -4,11 +4,13 @@
 
 use core::num::NonZeroU32;
 
+use jiff::Timestamp;
 use muster_core::{ProjectKey, Versionstamp};
-use surrealdb::types::{RecordId, SurrealValue, Value};
+use surrealdb::types::{Datetime, RecordId, RecordIdKey, SurrealValue, Value};
 
-use crate::ChangeSet;
-use crate::surreal::{Fail, FeedTable, Param, Stmt, Tx};
+use crate::request::CountOverflow;
+use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, page_budget, to_datetime};
+use crate::{ChangeSet, StoreError, StoreResult};
 
 use super::{
     BadFeed, CallDeadline, ChangeRow, DEFINITIONS, EventRecord, FeedPaging, MAX_CHANGE_SETS,
@@ -78,15 +80,20 @@ fn compact_change(
     if let Some(event) = record.entry {
         set.entries.push(event.entry()?);
     }
-    // A key that doesn't decode costs only itself, as in the migrated prefix.
+    // A key that doesn't decode costs only itself, as in the migrated prefix. Its commit is a
+    // boundary, as for a change that doesn't: with every key bad it would otherwise return no
+    // set, and a follower would read it again at each poll until the next commit.
     for project in record.projects {
         match ProjectKey::new(project) {
             Ok(key) => set.projects.push(key),
-            Err(e) => tracing::error!(
-                versionstamp = stamp,
-                error = %e,
-                "a project in the compact feed doesn't decode; skipped"
-            ),
+            Err(e) => {
+                *boundary = true;
+                tracing::error!(
+                    versionstamp = stamp,
+                    error = %e,
+                    "a project in the compact feed doesn't decode; skipped"
+                );
+            }
         }
     }
     Ok(())
@@ -127,7 +134,7 @@ pub(super) async fn read(
         .await?
         .filter(|start| since.get() < *start)
     {
-        let size = paging.size(budget, limit, since);
+        let [size, _] = paging.sizes(budget, limit, since);
         found = legacy(tx, paging, since, size).await?;
         if found.len() >= usize::try_from(size.get()).unwrap_or(usize::MAX) {
             paging.stopped_short();
@@ -141,13 +148,13 @@ pub(super) async fn read(
             paging.stopped_short();
             return Ok(found);
         }
-        let size = paging.size(
+        let [size, _] = paging.sizes(
             budget,
             limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS),
             from,
         );
         let read = page(tx, FeedTable::Background, from, size);
-        let rows = match paging.page(from, size, read).await {
+        let rows = match paging.page(from, [size; 2], read).await {
             Ok(rows) => rows,
             Err(e) => {
                 if found.is_empty() {
@@ -202,7 +209,7 @@ async fn legacy(
         .bind(Param::new("since"), since.get())
         .bind(Param::new("limit"), limit.get()),
     );
-    let mut result = paging.page(since, limit, read).await?;
+    let mut result = paging.page(since, [limit; 2], read).await?;
     let rows: Vec<Legacy> = result.take(0)?;
     // An empty prefix (all of it expired) isn't the feed's end: the compact feed follows, and
     // the paging must not take this page for it, which would end a failed page's span there.
@@ -232,9 +239,9 @@ async fn legacy(
     };
     let past = paging.lock().careful.map(|careful| careful.from);
     paging.read(
-        largest(0),
-        count(0),
-        past.map(|past| ([count(past), TABLE_ENDED], largest(past))),
+        [largest(0), None],
+        [count(0), 0],
+        past.map(|past| ([count(past), TABLE_ENDED], [largest(past), None])),
     );
     if let Some(last) = rows.last() {
         paging.read_to(last.stamp);
@@ -263,4 +270,287 @@ async fn legacy(
                 .collect(),
         })
         .collect())
+}
+
+/// How many copies' ids [`purge`] reads at a time, and the most it deletes in one transaction.
+const PURGE_PAGE: usize = 500;
+/// The most copies one transaction reads whole for their age.
+const PURGE_READ: usize = 16;
+
+const AFTER: Param = Param::new("after_key");
+const BEFORE: Param = Param::new("before_time");
+const COPIES: Param = Param::new("copies");
+const COPIES_PAGE: Param = Param::new("page");
+
+/// The ids of the next copies of events after `$after_key`'s, in the order of the events' ids,
+/// which says nothing of their age; `NONE` is below every id. No other record of the table is in
+/// the range. SurrealDB reads the keys alone for a bare `id`: anything else here, even
+/// `record::id(id)`, has it read all the page's copies whole (tested on 4.0.1).
+const COPIES_AFTER: &str = "SELECT VALUE id \
+    FROM background_change:['event', $after_key]>..['event', ..] LIMIT $page";
+/// Whether each of `$copies` is old, and its size, in their order; `NONE` for one no longer
+/// there. It reads each whole, and SurrealDB holds them all until the transaction ends.
+const COPIES_AGES: &str = "RETURN array::map($copies, |$id| \
+    (SELECT entry.at < $before_time AS old, \
+     bytes::len(encoding::cbor::encode(entry)) AS bytes FROM ONLY $id))";
+const DELETE_COPIES: &str = "DELETE $copies RETURN VALUE record::id($before.id)[1]";
+
+/// [`crate::Store::purge_feed_copies`]: reads every copy's age and deletes the old ones, up to
+/// [`PURGE_PAGE`] or a feed page's budget ([`page_budget`]) of them in a transaction. No index has their age, and this
+/// needs none: with a pass an hour, there are at most 30 days and an hour of them.
+///
+/// A copy holds its event whole, and SurrealDB reads it whole for its age or its delete. So the
+/// pages hold only ids, and the ages are read a few a transaction: one alone, then twice as many
+/// each time, up to [`PURGE_READ`], and one again after copies past the budget. A page of 500 whole
+/// copies had no bound in bytes, and 40 of 40 MB took SurrealDB near its `MemoryMax=1536M`.
+///
+/// The change feed holds what it recorded apart from the table's records, so a reader still
+/// gets an event whose copy is gone. It gets each batch's delete too, as a commit with no entry.
+pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResult<u64> {
+    let before = to_datetime(before).map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let mut old = OldCopies::new(page_budget(store.max_reply()));
+    let mut deleted = 0_u64;
+    let mut after = Value::None;
+    let mut batch = 1;
+    loop {
+        let page = copies_after(store, &after).await?;
+        let mut rest = page.as_slice();
+        while !rest.is_empty() {
+            let (asked, later) = rest.split_at(batch.min(rest.len()));
+            rest = later;
+            let ages = copies_ages(store, asked, before).await?;
+            batch = next_batch(
+                batch,
+                ages.iter().flatten().map(|age| age.bytes),
+                old.budget,
+            );
+            for (copy, age) in asked.iter().zip(ages) {
+                // One no longer there went with its event, which the archive took meanwhile.
+                let Some(age) = age.filter(|age| age.old) else {
+                    continue;
+                };
+                if let Some(full) = old.push(copy.clone(), age.bytes) {
+                    deleted = deleted.saturating_add(delete_copies(store, &full).await?);
+                }
+            }
+        }
+        match page.last() {
+            Some(last) if page.len() >= PURGE_PAGE => after = copy_key(last),
+            _ => break,
+        }
+    }
+    if !old.ids.is_empty() {
+        deleted = deleted.saturating_add(delete_copies(store, &old.ids).await?);
+    }
+    Ok(deleted)
+}
+
+/// One copy's age and size ([`COPIES_AGES`]).
+#[derive(Debug, SurrealValue)]
+struct CopyAge {
+    old: bool,
+    bytes: u64,
+}
+
+/// How many copies the next transaction reads, after `batch` of them of `sizes` bytes.
+fn next_batch(batch: usize, sizes: impl Iterator<Item = u64>, budget: u64) -> usize {
+    if sizes.fold(0, u64::saturating_add) > budget {
+        1
+    } else {
+        PURGE_READ.min(batch * 2)
+    }
+}
+
+/// The old copies found and not yet deleted: at most [`PURGE_PAGE`], and `budget` bytes unless
+/// it is one.
+#[derive(Debug)]
+struct OldCopies {
+    ids: Vec<RecordId>,
+    bytes: u64,
+    budget: u64,
+}
+
+impl OldCopies {
+    const fn new(budget: u64) -> Self {
+        Self {
+            ids: Vec::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    /// Adds `copy`, of `bytes` bytes. If it doesn't fit beside those held, answers them, to be
+    /// deleted now, and holds it alone.
+    fn push(&mut self, copy: RecordId, bytes: u64) -> Option<Vec<RecordId>> {
+        let full = !self.ids.is_empty()
+            && (self.ids.len() >= PURGE_PAGE || self.bytes.saturating_add(bytes) > self.budget);
+        let out = full.then(|| {
+            self.bytes = 0;
+            core::mem::take(&mut self.ids)
+        });
+        self.ids.push(copy);
+        self.bytes = self.bytes.saturating_add(bytes);
+        out
+    }
+}
+
+/// The event's key in its copy's id.
+fn copy_key(copy: &RecordId) -> Value {
+    match &copy.key {
+        RecordIdKey::Array(key) => key.last().cloned().unwrap_or(Value::None),
+        _ => Value::None,
+    }
+}
+
+/// The next [`PURGE_PAGE`] copies' ids after the event `after`'s.
+async fn copies_after(store: &SurrealStore, after: &Value) -> StoreResult<Vec<RecordId>> {
+    store
+        .read(|tx| async move {
+            let copies = Stmt::new(COPIES_AFTER)
+                .bind(AFTER, after.clone())
+                .bind(COPIES_PAGE, i64::try_from(PURGE_PAGE).unwrap_or(i64::MAX));
+            let result = async { Ok(tx.run(copies).await?.take(0)?) }.await;
+            (tx, result)
+        })
+        .await
+}
+
+/// The age and size of each of `copies`, in their order, in a transaction of their own.
+async fn copies_ages(
+    store: &SurrealStore,
+    copies: &[RecordId],
+    before: Datetime,
+) -> StoreResult<Vec<Option<CopyAge>>> {
+    store
+        .read(|tx| async move {
+            let ages = Stmt::new(COPIES_AGES)
+                .bind(COPIES, copies.to_vec())
+                .bind(BEFORE, before);
+            let result = async { Ok(tx.run(ages).await?.take(0)?) }.await;
+            (tx, result)
+        })
+        .await
+}
+
+/// Deletes `copies` in one transaction, and answers how many were still there.
+async fn delete_copies(store: &SurrealStore, copies: &[RecordId]) -> StoreResult<u64> {
+    let gone = store
+        .write(|tx| async move {
+            let delete = Stmt::new(DELETE_COPIES).bind(COPIES, copies.to_vec());
+            let result = async {
+                let gone: Vec<Value> = tx.run(delete).await?.take(0)?;
+                Ok(gone.len())
+            }
+            .await;
+            (tx, result)
+        })
+        .await?;
+    u64::try_from(gone).map_err(|_| StoreError::Unavailable(Box::new(CountOverflow)))
+}
+
+/// [`compact`]'s rules for each kind of change, on change sets built by hand: SurrealDB 4.0.1
+/// writes no kind but `update`, `delete` and `define_table`.
+#[cfg(test)]
+mod tests {
+    use muster_core::ProjectKey;
+    use surrealdb::types::{RecordId, SurrealValue, Value};
+
+    use super::{ChangeRow, OldCopies, PURGE_PAGE, PURGE_READ, compact, next_batch};
+
+    /// A copy is read and deleted whole, so large ones go one a transaction, and small ones many.
+    #[test]
+    fn the_purge_takes_large_copies_one_at_a_time() {
+        const MB: u64 = 1_000_000;
+        const BUDGET: u64 = 8 << 20;
+        let next = |batch, sizes: &[u64]| next_batch(batch, sizes.iter().copied(), BUDGET);
+        assert_eq!(next(1, &[100]), 2);
+        assert_eq!(next(8, &[100; 8]), PURGE_READ);
+        assert_eq!(next(PURGE_READ, &[100; PURGE_READ]), PURGE_READ);
+        assert_eq!(next(1, &[40 * MB]), 1);
+        assert_eq!(next(PURGE_READ, &[MB; PURGE_READ]), 1);
+
+        let batches = |sizes: &[u64]| {
+            let mut old = OldCopies::new(BUDGET);
+            let mut batches: Vec<usize> = sizes
+                .iter()
+                .filter_map(|bytes| old.push(RecordId::new("background_change", "x"), *bytes))
+                .map(|batch| batch.len())
+                .collect();
+            batches.push(old.ids.len());
+            batches
+        };
+        assert_eq!(batches(&[40 * MB; 3]), [1, 1, 1]);
+        assert_eq!(batches(&[3 * MB; 5]), [2, 2, 1]);
+        assert_eq!(batches(&[100, 40 * MB, 100]), [1, 1, 1]);
+        assert_eq!(batches(&[100; PURGE_PAGE + 1]), [PURGE_PAGE, 1]);
+    }
+
+    fn row(changes: Vec<serde_json::Value>) -> ChangeRow {
+        ChangeRow {
+            versionstamp: 7 << 16,
+            changes: changes.into_iter().map(SurrealValue::into_value).collect(),
+        }
+    }
+
+    fn marker(project: &str) -> serde_json::Value {
+        serde_json::json!({ "update": { "projects": [project] } })
+    }
+
+    fn key(project: &str) -> ProjectKey {
+        ProjectKey::new(project.to_owned()).unwrap()
+    }
+
+    /// A change of a kind the feed doesn't write is skipped, and its commit is a boundary,
+    /// so a follower's cursor moves past it as the public feed's does.
+    #[test]
+    fn an_unknown_change_kind_is_a_boundary() {
+        let set = compact(row(vec![
+            serde_json::json!({ "create": { "projects": [] } }),
+        ]))
+        .expect("the commit's set is returned");
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+        let set = compact(ChangeRow {
+            versionstamp: 7 << 16,
+            changes: vec![Value::String("not a change".to_owned())],
+        })
+        .expect("a change that isn't an object is a boundary too");
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+    }
+
+    /// The commit's other changes stay, before and after the unknown one.
+    #[test]
+    fn an_unknown_change_kind_costs_only_itself() {
+        let set = compact(row(vec![
+            marker("alpha"),
+            serde_json::json!({ "create": {} }),
+            marker("beta"),
+        ]))
+        .unwrap();
+        assert_eq!(set.projects, [key("alpha"), key("beta")]);
+    }
+
+    /// An import's marker with no key that decodes is a boundary too, so a follower doesn't
+    /// read its commit again at every poll (GitHub #620).
+    #[test]
+    fn a_marker_whose_keys_are_all_bad_is_a_boundary() {
+        let set = compact(row(vec![marker("NOT A KEY")])).expect("the commit's set is returned");
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+    }
+
+    /// A table's definition is no change and no boundary: alone it returns no set, and it
+    /// leaves the commit's other changes as they are.
+    #[test]
+    fn a_table_definition_is_not_a_boundary() {
+        let definition = serde_json::json!({ "define_table": { "name": "background_change" } });
+        assert!(compact(row(vec![definition.clone()])).is_none());
+        let set = compact(row(vec![definition, marker("alpha")])).unwrap();
+        assert_eq!(set.projects, [key("alpha")]);
+    }
+
+    /// A delete, an old or archived event's copy, is a boundary with no entry.
+    #[test]
+    fn a_delete_is_a_boundary() {
+        let set = compact(row(vec![serde_json::json!({ "delete": { "id": "x" } })])).unwrap();
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+    }
 }

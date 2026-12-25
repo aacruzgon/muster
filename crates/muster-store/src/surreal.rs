@@ -120,14 +120,21 @@ pub struct ConnectOptions {
     /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
     /// own limit on one WebSocket message. A reply past it fails every call in flight on the
     /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
-    /// with the data are sized to stay far under it (the change feed's and archive's pages come
-    /// to an eighth of it, and a single archived event to fifteen sixteenths). Tests set it low
-    /// to reach it with a few tasks. An embedded engine has no messages and ignores it.
+    /// with the data are sized to stay under it: a page of the change feed or of the archive
+    /// comes to about an eighth of it, and an archived event too large for a page is read
+    /// alone, up to fifteen sixteenths of it. Tests set it low to reach it with a few tasks.
+    /// An embedded engine has no messages and ignores it.
     pub max_reply: usize,
 }
 
 /// The SDK's limit on one WebSocket message, 64 MiB: [`ConnectOptions::max_reply`]'s default.
 pub const MAX_REPLY: usize = 64 << 20;
+
+/// The bytes a page of several records should come to, of a connection whose largest reply is
+/// `max_reply`: an eighth of it.
+pub(crate) const fn page_budget(max_reply: u64) -> u64 {
+    max_reply / 8
+}
 
 impl ConnectOptions {
     /// Options for `endpoint`, namespace and database, signing in with `credentials`, with
@@ -150,9 +157,9 @@ impl ConnectOptions {
         }
     }
 
-    /// The bytes a change-feed page should come to: an eighth of [`Self::max_reply`].
+    /// The bytes a change-feed page should come to ([`page_budget`]).
     pub(crate) fn feed_budget(&self) -> u64 {
-        u64::try_from(self.max_reply / 8).unwrap_or(u64::MAX)
+        page_budget(u64::try_from(self.max_reply).unwrap_or(u64::MAX))
     }
 }
 
@@ -1303,7 +1310,7 @@ async fn newest_stamp_at_or_after(
                 // commit wrote: a page asks for as many as fit the budget (GitHub #459).
                 let sizes = FeedPaging::new();
                 loop {
-                    let size = sizes.size(budget, paging.page, since);
+                    let [size, _] = sizes.sizes(budget, paging.page, since);
                     let mut res = tx.run(Stmt::show_changes(table, since, size)).await?;
                     let rows: Vec<ChangeRow> = res.take(0)?;
                     sizes.read_pages(&[&rows]);
@@ -1732,12 +1739,16 @@ impl SurrealStore {
     /// committed when it returns `Ok` (for a write), cancelled on any error, retried whole on
     /// a conflict. The whole call, retries included, has one deadline; a transaction still
     /// running when it passes is cancelled, and the call ends in [`TransactionTimedOut`].
-    async fn transact<T, F, Fut>(&self, access: Access, mut body: F) -> StoreResult<T>
+    async fn transact<T, F, Fut>(
+        &self,
+        access: Access,
+        deadline: Deadline,
+        mut body: F,
+    ) -> StoreResult<T>
     where
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        let deadline = self.deadline();
         let mut retries = Retries::new(self.shared.options.retry);
         loop {
             let session = self.session(deadline).await?;
@@ -1760,7 +1771,19 @@ impl SurrealStore {
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        self.transact(Access::ReadWrite, body).await
+        self.transact(Access::ReadWrite, self.deadline(), body)
+            .await
+    }
+
+    /// [`Self::write`] with `whole` for its deadline, rather than
+    /// [`ConnectOptions::transaction_timeout`]: the archive's delete.
+    pub(crate) async fn write_within<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        self.transact(Access::ReadWrite, Deadline::starting_now(whole), body)
+            .await
     }
 
     /// Runs `body` as one `BEGIN READ ONLY` transaction under the same policy.
@@ -1769,15 +1792,25 @@ impl SurrealStore {
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        self.transact(Access::ReadOnly, body).await
+        self.transact(Access::ReadOnly, self.deadline(), body).await
+    }
+
+    /// [`Self::read`] with `whole` for its deadline, as [`Self::write_within`].
+    pub(crate) async fn read_within<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        self.transact(Access::ReadOnly, Deadline::starting_now(whole), body)
+            .await
     }
 
     /// Runs `body` on one `BEGIN READ ONLY` transaction held for up to `whole`, for a read
-    /// too large for one call's deadline: the export. Its `begin` is bounded and retried as
+    /// too large for one call's deadline: the export, and the archive's selection. Its `begin` is bounded and retried as
     /// any call's (a refused or expired token opens a new session), but `body` runs once,
     /// never retried, since it may already have handed out what it read. Each statement
-    /// `body` runs must be bounded by [`ConnectOptions::transaction_timeout`] itself, with
-    /// [`Tx::within`] (the `bound` it is given), so that a SurrealDB that stops answering
+    /// `body` runs must be bounded, by [`ConnectOptions::transaction_timeout`] (the `bound` it
+    /// is given) or a bound of its own, with [`Tx::within`], so that a SurrealDB that stops answering
     /// ends the read within that. Past `whole`, the transaction is cancelled and the read
     /// ends in [`StoreError::Unavailable`].
     pub(crate) async fn read_snapshot<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
@@ -2522,6 +2555,10 @@ impl Store for SurrealStore {
         crate::telemetry::observe("unread_inboxes", notice::unread_inboxes(self))
             .await
             .map(Some)
+    }
+
+    async fn purge_feed_copies(&self, before: Timestamp) -> StoreResult<u64> {
+        crate::telemetry::observe("purge_feed_copies", feed::purge_copies(self, before)).await
     }
 
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<muster_core::AgentId>> {

@@ -432,6 +432,9 @@ impl Store for StatusOnly {
     async fn push_backlog(&self, _: Timestamp) -> StoreResult<muster_store::PushBacklog> {
         self.other()
     }
+    async fn purge_feed_copies(&self, _: Timestamp) -> StoreResult<u64> {
+        self.other()
+    }
     async fn retire_agents(&self, _: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.other()
     }

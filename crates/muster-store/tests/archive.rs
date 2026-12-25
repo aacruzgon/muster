@@ -29,7 +29,7 @@ use muster_store::{
     WriteContext, Written, event_archive_cutoff, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
-use muster_testkit::proxy::FaultProxy;
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
 use serde_json::json;
@@ -683,18 +683,11 @@ async fn proxied_store_with_cap(
 /// request cap. `string::repeat` caps one call at 1 MiB, so larger bodies join chunks.
 async fn seed_event_of_bytes(server: &ScratchServer, id: &str, second: u32, bytes: usize) {
     const MAX_REPEAT: usize = 1_000_000;
-    let mut parts = Vec::new();
-    let mut left = bytes;
-    while left > 0 {
-        let n = left.min(MAX_REPEAT);
-        parts.push(format!("string::repeat('x', {n})"));
-        left -= n;
-    }
-    let body = if parts.is_empty() {
-        "''".to_owned()
-    } else {
-        parts.join(" + ")
-    };
+    let body: Vec<String> = (0..bytes)
+        .step_by(MAX_REPEAT)
+        .map(|at| format!("string::repeat('x', {})", MAX_REPEAT.min(bytes - at)))
+        .collect();
+    let body = body.join(" + ");
     let sql = format!(
         "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
          at = d'2020-01-01T00:00:{second:02}Z', after = {{ body: {body} }} \
@@ -740,6 +733,86 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
         let last = all_archivable(&store, now).await;
         assert_eq!(ids(&last.events), [EventId::new("small").unwrap()]);
         assert_eq!(proxy.connections(), connections);
+    });
+}
+
+/// Each of the selection's statements has a deadline of its own, longer than a store call's: a
+/// run of large events makes the candidates' scan and the sizing slow, and together they
+/// passed the call's 2 seconds, which stopped the archive for good (GitHub #530). The sizing is
+/// held here for longer than the store's whole deadline. The run is archived one event a batch.
+#[test]
+fn a_run_of_large_events_is_archived_past_the_stores_deadline() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
+            return;
+        };
+        for n in 0..16 {
+            seed_event_of_bytes(&server, &format!("big{n:02}"), n, 900_000).await;
+        }
+        let (proxy, sizing) =
+            FaultProxy::start_gated(server.addr(), Request::surreal_query("bytes::len"))
+                .await
+                .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.transaction_timeout = DEADLINE;
+        options.max_reply = LARGE_EVENT_CAP;
+        let store = SurrealStore::open(options).await.unwrap();
+
+        let now = Timestamp::now();
+        let slow = async {
+            tokio::time::sleep(DEADLINE + Duration::from_millis(500)).await;
+            sizing.release(1 << 20);
+        };
+        let (first, ()) = tokio::join!(store.archivable_events(now, limit(1000)), slow);
+        let mut page = first.expect("a slow statement isn't the call's deadline");
+        for n in 0..16 {
+            assert_eq!(
+                ids(&page.events),
+                [EventId::new(format!("big{n:02}")).unwrap()]
+            );
+            assert_eq!(page.has_more, n < 15);
+            assert_eq!(delete_now(&store, &ids(&page.events)).await, 1);
+            page = store.archivable_events(now, limit(1000)).await.unwrap();
+        }
+        assert_eq!(page.events, []);
+        assert_eq!(sizing.arrived(), 16, "one event sized for each batch");
+    });
+}
+
+/// Each transaction of the delete has a deadline of its own, longer than a store call's: both
+/// its check and its delete read the events whole, and a stall took the delete of a 58 MB one
+/// past the call's 2 seconds. Each is held here for longer than the store's whole deadline.
+#[test]
+fn a_slow_delete_finishes_past_the_stores_deadline() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store().await else {
+            return;
+        };
+        // The check of every id, then the delete itself.
+        for (second, needle) in (0..).zip(["at >= $cutoff", "CREATE event_archive:run"]) {
+            let id = format!("old{second}");
+            seed_event_of_bytes(&server, &id, second, 1_000).await;
+            let (proxy, held) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(needle))
+                    .await
+                    .unwrap();
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            options.transaction_timeout = DEADLINE;
+            let store = SurrealStore::open(options).await.unwrap();
+            let slow = async {
+                tokio::time::sleep(DEADLINE + Duration::from_millis(500)).await;
+                held.release(1 << 20);
+            };
+            let list = [EventId::new(id).unwrap()];
+            let (deleted, ()) =
+                tokio::join!(store.delete_archived_events(Timestamp::now(), &list), slow);
+            assert_eq!(deleted.expect(needle), 1);
+            assert!(held.arrived() > 0, "{needle}: held");
+        }
     });
 }
 
@@ -875,6 +948,77 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
         assert_eq!(deleted, 1);
         let after = mirrors().await;
         assert!(!after.contains("gone") && after.contains("kept"), "{after}");
+    });
+}
+
+/// The purge of the compact feed's copies reads and deletes a large one in a transaction of its
+/// own: SurrealDB holds whole each copy a transaction ages or deletes, and 500 at once had no
+/// bound in bytes (GitHub #620). Small ones share their transactions.
+#[test]
+fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
+            return;
+        };
+        for n in 0..6 {
+            // Each past the budget of 128 KiB.
+            seed_event_of_bytes(&server, &format!("a{n}"), n, 200_000).await;
+        }
+        for n in 0..31 {
+            seed_event_of_bytes(&server, &format!("b{n:02}"), n, 10).await;
+        }
+        let purge = async |needle: &str, before: Timestamp| {
+            let (proxy, asked) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(needle))
+                    .await
+                    .unwrap();
+            asked.release(1 << 20);
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            options.transaction_timeout = Duration::from_secs(20);
+            options.max_reply = LARGE_EVENT_CAP;
+            let store = SurrealStore::open(options).await.unwrap();
+            let deleted = store.purge_feed_copies(before).await.unwrap();
+            (deleted, asked.arrived())
+        };
+        // None is old: 6 large alone, then 1, 2, 4, 8 and 16 small.
+        assert_eq!(purge("cbor::encode", Timestamp::UNIX_EPOCH).await, (0, 11));
+        // All are: 6 large alone, then the small together.
+        assert_eq!(purge("DELETE $copies", Timestamp::now()).await, (37, 7));
+    });
+}
+
+/// A copy the archive deletes, with its event, between the purge's page of ids and the read of
+/// its age is passed over, and the rest are purged.
+#[test]
+fn the_purge_passes_over_a_copy_that_is_gone() {
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store().await else {
+            return;
+        };
+        for n in 0..3 {
+            seed_event_of_bytes(&server, &format!("old{n}"), n, 10).await;
+        }
+        let (proxy, ages) =
+            FaultProxy::start_gated(server.addr(), Request::surreal_query("cbor::encode"))
+                .await
+                .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.transaction_timeout = Duration::from_secs(20);
+        let store = SurrealStore::open(options).await.unwrap();
+        let archive = async {
+            while ages.arrived() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for gone in ["old0", "old1"] {
+                let sql = format!("DELETE background_change:['event', '{gone}'] RETURN NONE");
+                server.sql(&sql).await.unwrap();
+            }
+            ages.release(1 << 20);
+        };
+        let (purged, ()) = tokio::join!(store.purge_feed_copies(Timestamp::now()), archive);
+        assert_eq!(purged.unwrap(), 1);
     });
 }
 

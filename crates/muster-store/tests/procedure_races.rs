@@ -19,9 +19,10 @@
 //! the rule only by being raced. Where it does in one order or in neither, the hand-written side
 //! leaves out a write the rule needs (the audit a detach closes, the claim's bump of the served
 //! task), so it shows that two writes with nothing in common both commit. Where a store mutant
-//! fails the race, docs/procedures.md, "Concurrency", says which and what it shows; six races
-//! have none, and their control is the evidence that the race could see a skew. The store's
-//! own two writes keep the rule in every order, one after the other too.
+//! fails the race, docs/procedures.md, "Concurrency", says which and what it shows; for six
+//! races no store mutant lets both writes commit, and their control is the evidence that the
+//! race could see a skew. The store's own two writes keep the rule in every order, one after
+//! the other too.
 //!
 //! The reaper's expiry has no `respond` to hold it, so there the other write is held while the
 //! expiry runs to its commit.

@@ -571,8 +571,8 @@ async fn reference(server: &ScratchServer) -> SurrealStore {
     SurrealStore::open(options).await.unwrap()
 }
 
-/// A reader at the head of the feed, its pages grown on small commits, meets a burst of
-/// large ones: its first page passes the limit, and the read fails with nothing read. Its
+/// A reader at the head of the feed, its pages of both tables grown on small commits, meets a
+/// burst of large ones: its first page passes the limit, and the read fails with nothing read. Its
 /// next read, from the same place, reads the failed page's span one change set a page, and
 /// gets every large commit: it never fails the same way again.
 #[test]
@@ -581,9 +581,7 @@ fn a_read_after_a_failed_page_makes_progress() {
         let Some((server, store)) = env().await else {
             return;
         };
-        for _ in 0..60 {
-            server.sql(SMALL).await.unwrap();
-        }
+        tiny_tasks_in(&store, "small", 60).await;
         let thousand = NonZeroU32::new(1000).unwrap();
         let paging = FeedPaging::new();
         let small = store
@@ -616,6 +614,33 @@ fn a_read_after_a_failed_page_makes_progress() {
             .await
             .unwrap();
         assert_eq!(next, want);
+    });
+}
+
+/// Each table's pages are sized by its own commits (GitHub #835): a reader that has read many
+/// small events and no commit of a task meets a burst of large tasks with short pages of
+/// `task`, and none passes the limit. With one size for both tables, its first page did.
+#[test]
+fn small_events_dont_size_the_pages_of_a_burst_of_tasks() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        for _ in 0..60 {
+            server.sql(SMALL).await.unwrap();
+        }
+        let hundred = NonZeroU32::new(100).unwrap();
+        let paging = FeedPaging::new();
+        let small = store
+            .changes_since_paged(Versionstamp::ZERO, hundred, &paging)
+            .await
+            .unwrap();
+        assert_eq!(small.len(), 60);
+        let head = small.last().unwrap().versionstamp.next().unwrap();
+        let ids = large_tasks(&store).await;
+        let burst = store.changes_since_paged(head, hundred, &paging).await;
+        assert_eq!(burst.unwrap().len(), ids.len());
+        assert!(!paging.cut_short());
     });
 }
 
@@ -1007,7 +1032,9 @@ async fn tiny_tasks_in(store: &SurrealStore, project: &str, n: u32) {
 
 /// A short call deadline, so that reads stop at half of it: a reader catching up over many
 /// small commits and a burst of large ones still gets every commit once, in order, and no
-/// cut-short read returns nothing.
+/// cut-short read returns nothing. A proxy delays each message instead of the machine setting
+/// the pace: the burst alone takes ten pages of `task`, one after the other, which is longer than
+/// half the deadline however fast the machine is, and one page is well within it.
 #[test]
 fn audit3_reads_near_their_deadline_keep_what_they_read() {
     run(|| async {
@@ -1021,8 +1048,13 @@ fn audit3_reads_near_their_deadline_keep_what_they_read() {
         for _ in 0..500 {
             server.sql(SMALL).await.unwrap();
         }
-        let deadline = short_deadline(&server, 1, core::time::Duration::from_millis(120)).await;
-        let short = store_with_timeout(&server, deadline).await;
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.max_reply = CAP;
+        options.transaction_timeout = core::time::Duration::from_secs(2);
+        let short = SurrealStore::open(options).await.unwrap();
+        proxy.delay(core::time::Duration::from_millis(30));
         let thousand = NonZeroU32::new(1000).unwrap();
         let all = whole_feed(&server).await;
         let paging = FeedPaging::new();
@@ -1062,9 +1094,7 @@ fn audit3_a_reread_from_before_the_failed_span_gets_past_it() {
 /// short, or `None` with no server to run on.
 async fn reread_from_before_the_span() -> Option<usize> {
     let (server, store) = env().await?;
-    for _ in 0..400 {
-        server.sql(SMALL).await.unwrap();
-    }
+    tiny_tasks_in(&store, "small", 400).await;
     let thousand = NonZeroU32::new(1000).unwrap();
     let paging = FeedPaging::new();
     let small = store
