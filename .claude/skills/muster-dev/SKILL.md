@@ -87,7 +87,7 @@ them; it says how to do the work they govern.
 ## Audit and merge, in one paragraph
 
 The audit is a Muster task (`Audit PR #N: ...`, [audit tasks](../../../docs/development/audit.md#audit-tasks)).
-An auditor (a Claude worker that didn't write the change; never Codex or agy) audits the head,
+An auditor (a worker that didn't write the change) audits the head,
 reading CI's results and running the PC's heavier checks when the audit needs them. It pushes
 fixes with tests, comments its report, and sets the `audit` commit status on the head it
 audited. Any later push leaves the new head unaudited, so it needs a re-audit; the orchestrator
@@ -96,7 +96,7 @@ every CI run on the head is `success` or `skipped`, `gh pr checks` shows `check`
 `links` and `openapi` passing, `audit` is `success` from the account (not `github-actions[bot]`)
 on that head with the report on the PR, no must-fix finding is open, and nothing waits on the
 user. For a task that follows the `pr` procedure, the auditor also gives its verdict to Muster and
-the orchestrator merges with `tools/merge-pr`, which asks the run's gate first. Details and commands: [references/pull-requests.md](references/pull-requests.md#audit-and-merge).
+the orchestrator merges with `tools/merge-pr`, which asks the run's gate first and records the merge and the closed issue. Details and commands: [references/pull-requests.md](references/pull-requests.md#audit-and-merge).
 
 ## Deploys
 

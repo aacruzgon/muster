@@ -1,6 +1,6 @@
 # Audit procedure
 
-Every change of substance is audited by an agent that didn't write it, before it merges. Audits run as `rex-agent` workers, usually the `deep` role (Opus, high effort), each in its own worktree. **Auditors are always Claude workers, never Codex or agy workers.** The procedure is adapted from the crate audits in `uwb-positioning` (2026-10-26 onward), which caught real bugs that the author's own checks had passed.
+Every change of substance is audited by an agent that didn't write it, before it merges. Audits run as `rex-agent` workers, each in its own worktree, on a strong model at high effort (for a Claude worker, the `deep` role). Nothing in Muster, the `pr` procedure or `rex-agent` ties an audit to a model or a vendor; who may audit this repository is in [AGENTS.md](../../AGENTS.md#auditors). The procedure is adapted from the crate audits in `uwb-positioning` (2026-10-26 onward), which caught real bugs that the author's own checks had passed.
 
 ## Code audits
 
@@ -26,7 +26,7 @@ The brief names the scope (`git diff main...<branch>`), the working copy, the do
 
 An audit is a Muster task, so its auditor is started as any worker is (`rex-agent spawn --task`) and reads its whole brief from Muster, with no brief file. Who creates it depends on the audited task:
 
-- **The task follows [the `pr` procedure](../procedures.md#the-pr-lifecycle):** its run creates the audit itself when CI is passed, ready, with the title, the label and the body of [`procedures/pr-audit.md`](../../procedures/pr-audit.md) filled in, and with `serves` in place of a link. A new head voids it, and the next round is a new task, `(round N)` in its title. The orchestrator opens its GitHub issue (below) and starts the auditor with `rex-agent spawn --task <audit task> --name audit-<N> --role deep -w`, or `--next`: with no `--base`, `rex-agent` fetches the pull request's branch and starts the worktree there. The auditor ends the round with a [verdict](#verdicts).
+- **The task follows [the `pr` procedure](../procedures.md#the-pr-lifecycle):** its run creates the audit itself when CI is passed, ready, with the title, the label and the body of [`procedures/pr-audit.md`](../../procedures/pr-audit.md) filled in, and with `serves` in place of a link. A new head voids it, and the next round is a new task, `(round N)` in its title. The orchestrator opens its GitHub issue (below) and starts the auditor with `rex-agent spawn --task <audit task> --name audit-<N> --role deep -w`, or `--next` (`--role` is a Claude worker's preset: give another kind `--agent` and `--model`). With no `--base`, `rex-agent` fetches the pull request's branch and starts the worktree there. The auditor ends the round with a [verdict](#verdicts).
 - **Any other task:** the orchestrator creates the audit, as follows, when the author's pull request is ready for audit.
 
 For an audit the orchestrator creates:
@@ -65,7 +65,7 @@ An audit that serves a procedure's run ends its round with evidence `musterd` ch
 
 - **Whoever pushes is an author.** You can't pass a head you wrote part of, and `musterd` refuses you the next round's audit too. So push only what needs fixing: a note or a taste of yours isn't worth another round.
 - **Fail first, push after.** If you leave a finding to the author and also fixed something, fail the step, then push and report the head. The other way round your push voids the round, and the failure is refused.
-- **Report the head right after the push.** For a Claude auditor, `rex-agent` does it from a hook on a plain `git push origin HEAD:<branch>` and says so; if it says that it couldn't, or says nothing, run the command yourself. Reporting it twice does no harm. Nobody else can say who wrote an unreported push.
+- **Report the head right after the push,** with the command above. For a Claude worker, `rex-agent` does it from a hook on a plain `git push origin HEAD:<branch>` and says so; if it says that it couldn't, or says nothing, run the command yourself. Reporting it twice does no harm. Nobody else can say who wrote an unreported push.
 - **A question for the user** is a decision, raised before your verdict: `muster decision raise <id> --question "<text>"`. The run waits at `decisions` until the user answers. Never answer one yourself.
 - **Your round was voided** (a `sent_back` notice, or "the spawned task's round is void"): somebody pushed. Comment what you have, naming the head it is about, leave the task open and stop.
 

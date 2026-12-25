@@ -209,8 +209,8 @@ kind you want kept, plus `--notice step`), and see every live run with
 | `ci` | read CI on the run's head, then `muster step pass ID ci --evidence head=<sha>` or `muster step fail ID ci --reason "<what failed>"` |
 | `audit` | the run made the audit task, ready: open its GitHub issue ([tracking rule](#tracking-rule)) and spawn the auditor ([below](#audit-tasks)). If the audit task was closed with no verdict, `muster step retry ID audit` makes another |
 | `decisions` | it waits for the user. Show them the question (`muster show ID`); only they answer it |
-| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first and records the merge |
-| `issue` | close the issue if the merge didn't, then `muster step pass ID issue --evidence issue_closed=<n>`: the run ends and the task closes as `done` |
+| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge and the closed issue: the run ends and the task closes as `done` |
+| `issue` | the merge left the issue open: close it (`gh issue close <n>`) and run `tools/merge-pr ID` again |
 
 - **A push nobody reported** makes the run's head stale: `muster step head ID --head <sha>`. It goes
   back to `ci`, and the audit it had is void.
@@ -231,7 +231,8 @@ any worker is and reads its whole brief from Muster.
 
 **The audit of a task that follows `pr`** is created by its run, ready, with its brief. Open its
 GitHub issue and link the two (the `gh` and `note` lines below), then spawn it with no `--base`:
-`rex-agent` starts the worktree at the pull request's head. The auditor passes or fails the
+`rex-agent` starts the worktree at the pull request's head. Any kind of worker can audit (`--role`
+is a Claude worker's preset: give another kind `--agent` and `--model`). The auditor passes or fails the
 `audit` step, or reports the head it pushed, and then the run makes the next round's audit task
 ([Verdicts](https://github.com/aacruzgon/muster/blob/main/docs/development/audit.md#verdicts)):
 

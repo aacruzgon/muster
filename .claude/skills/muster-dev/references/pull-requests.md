@@ -103,9 +103,8 @@ muster step pass <id> ci --evidence head=<sha>
 muster step pass <id> audit --evidence head=<sha>
 muster step fail <id> audit --reason "<the must-fix findings>"
 muster step head <id> --head <sha>
-# the orchestrator: the merge, then the closed issue, which closes the task
+# the orchestrator: the merge and the closed issue, which closes the task
 tools/merge-pr <id>
-muster step pass <id> issue --evidence issue_closed=<n>
 ```
 
 Changing the procedure is a pull request to `procedures/`; after the merge the orchestrator defines
@@ -129,8 +128,8 @@ From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github
 
 ## Audit and merge
 
-**The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate Claude
-worker, usually `deep`, never the author and never a Codex or agy worker. It reads CI's results,
+**The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate
+worker, never the author. It reads CI's results,
 runs the [checks that fit](#checks) the Mac or the PC, reads every changed line against the docs, writes missing tests, pushes fixes (each with a test
 that fails first) to the PR's branch, comments its report (`gh pr comment <n> --body-file`), and
 sets the status on the head it audited:

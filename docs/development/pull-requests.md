@@ -152,7 +152,7 @@ The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS
 4. When the work is done and CI is green, finishes the pull request's body, marks it ready (`gh pr ready <n>`), notes its number on the Muster task, reports it to the orchestrator, and stops. It leaves the task open: the orchestrator closes it after the merge. It never merges, never pushes to `main`, and never pushes to another task's branch. If the task follows [the `pr` procedure](../procedures.md#the-pr-lifecycle), it passes the `build` step with the pull request, the head and the branch instead of noting the number, and needn't wait for CI ([AGENTS.md](../../AGENTS.md#always)).
 5. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs those checks and pushes; no rebase and no force-push.
 
-**Auditor**, a separate Claude worker, usually `deep`, that didn't write the change, and never a Codex or agy worker ([audit procedure](audit.md)):
+**Auditor**, a separate worker that didn't write the change ([audit procedure](audit.md)):
 
 1. Audits the pull request's head in its own worktree, which starts there ([audit tasks](audit.md#audit-tasks)): `gh pr diff <n>`, the docs that specify the change, and the CI results.
 2. Pushes its fixes, each with a test that fails first, to the same branch (`git push origin HEAD:<the PR's branch>`).
@@ -193,7 +193,7 @@ The orchestrator merges a pull request only when all of these hold:
 3. `audit` is `success` on the current head, set by the auditor, never by the orchestrator, and the auditor's report is on the pull request ([above](#the-audit-status));
 4. no must-fix finding is open, and no decision waits on the user. If the report or the pull request leaves one, the orchestrator asks the user first.
 
-Then `gh pr merge <n> --merge`, for a task with no procedure run. **For a task that follows the `pr` procedure, `tools/merge-pr <task>`** ([Tools](../../tools/README.md#merge-pr)): it asks `muster procedure gate <task> merge`, merges the head the run was audited at and no other, and records the merge. The gate checks that every step before the merge passed for the current head, the audit and the user's decisions included. It doesn't replace this rule: Muster knows CI's result only as it was reported, so look at GitHub first. Then close the issue, if the merge didn't, and record it, which closes the task: `muster step pass <task> issue --evidence issue_closed=<n>`.
+Then `gh pr merge <n> --merge`, for a task with no procedure run. **For a task that follows the `pr` procedure, `tools/merge-pr <task>`** ([Tools](../../tools/README.md#merge-pr)): it asks `muster procedure gate <task> merge`, merges the head the run was audited at and no other, and records the merge. The gate checks that every step before the merge passed for the current head, the audit and the user's decisions included. It doesn't replace this rule: Muster knows CI's result only as it was reported, so look at GitHub first. Once GitHub says that the pull request is merged and the issue closed, it records the issue too, which closes the task. If the merge left the issue open, it says so: close the issue and run it again.
 
 A merge made any other way while the run is before `merge`, or of another head, is recorded as a breach, and the task then waits for a person ([External checks](../procedures.md#external-checks)).
 
