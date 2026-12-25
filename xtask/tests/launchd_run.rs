@@ -88,7 +88,7 @@ fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
 }
 
 fn available_shells() -> impl Iterator<Item = &'static str> {
-    ["/bin/sh", "/bin/dash", "/bin/bash"]
+    ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/ksh"]
         .into_iter()
         .filter(|shell| Path::new(shell).exists())
 }
@@ -96,6 +96,7 @@ fn available_shells() -> impl Iterator<Item = &'static str> {
 /// A command that exits the moment it gets `SIGTERM` can be gone, reaped by the shell, before
 /// the interrupted `wait` returns; the shim still passes on its status, not the 143 of the
 /// interrupted `wait`. Under every `sh` at hand: macOS's is bash, the PC's (and CI's) dash.
+/// ksh93, which gives 1 for the interrupted `wait`, is run too, where there is one.
 #[test]
 fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh() {
     for shell in available_shells() {
@@ -108,6 +109,26 @@ fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh(
             );
             let status = stop(&mut shim, &command);
             assert_eq!(status.code(), Some(3), "under {shell}");
+        }
+    }
+}
+
+/// A command that a signal kills ends the shim with exit status `128 + signal`, not with the
+/// signal: ksh93 reports 256 + signal, which its `exit` turns into the signal.
+#[test]
+fn a_command_killed_by_a_signal_is_passed_on_as_128_plus_the_signal() {
+    for shell in available_shells() {
+        for (name, number) in [("TERM", 15), ("KILL", 9)] {
+            let status = Command::new(shell)
+                .arg(deploy("launchd/launchd-run"))
+                .args(["/bin/sh", "-c", &format!("kill -{name} $$")])
+                .status()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(128 + number),
+                "under {shell}, SIG{name}: {status:?}"
+            );
         }
     }
 }
@@ -217,8 +238,9 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
 
 /// `SIGTERM` arriving right after the shim starts must never kill the shim after it has
 /// spawned its command and leave the command running unsupervised (#612), and must stop the
-/// command cleanly well before the 28 s `SIGKILL` even if the first `SIGTERM` lands in the
-/// child's fork-to-exec window.
+/// command cleanly well before the 28 s `SIGKILL`. A sweep over real timings, so it meets the
+/// narrow windows only by chance: the two tests below it that place a stop in one, and
+/// `an_early_swallowed_stop_is_resent_after_about_a_second`, pin what the shim does there.
 #[test]
 fn a_stop_right_after_start_never_leaves_the_command_running() {
     let delays_ms = [0, 0, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
@@ -260,6 +282,84 @@ fn a_stop_right_after_start_never_leaves_the_command_running() {
             started > 0,
             "under {shell}: no iteration started the command"
         );
+    }
+}
+
+/// `text` as an executable `name` in `dir`, and the `PATH` that finds it first.
+fn path_with(dir: &Path, name: &str, text: &str) -> String {
+    let file = dir.join(name);
+    std::fs::write(&file, text).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+}
+
+/// A stop while the shim is still starting, here while its `date` runs, is trapped rather
+/// than left to kill the shim: it exits `128 + SIGTERM` and never starts the command.
+#[test]
+fn a_stop_while_the_shim_is_still_starting_starts_nothing() {
+    for shell in available_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let starting = dir.path().join("starting");
+        let ran = dir.path().join("ran");
+        let path = path_with(
+            dir.path(),
+            "date",
+            "#!/bin/sh\necho $$ > \"$STARTING\"\n/bin/sleep 1\nexec /bin/date \"$@\"\n",
+        );
+        let mut shim = Command::new(shell)
+            .arg(deploy("launchd/launchd-run"))
+            .args(["/bin/sh", "-c", ": > \"$1\"", "_"])
+            .arg(&ran)
+            .env("PATH", path)
+            .env("STARTING", &starting)
+            .spawn()
+            .unwrap();
+        assert!(
+            read_pidfile(&starting, Duration::from_secs(10)).is_some(),
+            "under {shell}: the shim never ran date"
+        );
+        assert!(signal("-TERM", &shim.id().to_string()));
+        let status = wait_for_exit(&mut shim, &ran, Duration::from_secs(8), shell, 0);
+        assert_eq!(status.code(), Some(128 + 15), "under {shell}: {status:?}");
+        assert!(!ran.exists(), "under {shell}: the command was started");
+    }
+}
+
+/// A stop between the shim's last check and its learning the command's pid is delivered once
+/// it has the pid, and re-sent if the command misses it. No signal from outside can be timed
+/// into that gap, so a copy of the shim signals itself there, and waits for the command to set
+/// its trap before going on.
+#[test]
+fn a_stop_before_the_shim_has_the_command_s_pid_is_delivered_and_resent() {
+    let mut text = std::fs::read_to_string(deploy("launchd/launchd-run")).unwrap();
+    for (line, with) in [
+        ("\n\"$@\" &\n", "\nkill -TERM $$\n\"$@\" &\n"),
+        (
+            "\nchild=$!\n",
+            "\nchild=$!\nwhile [ ! -s \"$READY\" ]; do sleep 0.01; done\n",
+        ),
+    ] {
+        assert_eq!(text.matches(line).count(), 1, "launchd-run's {line:?}");
+        text = text.replace(line, with);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("launchd-run");
+    std::fs::write(&copy, text).unwrap();
+    for (i, shell) in available_shells().enumerate() {
+        let ready = dir.path().join(format!("{i}.pid"));
+        let mut shim = Command::new(shell)
+            .arg(&copy)
+            .args([
+                "/bin/sh",
+                "-c",
+                "n=0; trap 'n=$((n+1)); [ \"$n\" -ge 2 ] && exit 7' TERM; echo $$ > \"$READY\"; while :; do sleep 1 & wait; done",
+            ])
+            .env_remove("LAUNCHD_RUN_KILL_AFTER")
+            .env("READY", &ready)
+            .spawn()
+            .unwrap();
+        let status = wait_for_exit(&mut shim, &ready, Duration::from_secs(10), shell, 0);
+        assert_eq!(status.code(), Some(7), "under {shell}: {status:?}");
     }
 }
 
@@ -346,14 +446,7 @@ fn an_early_swallowed_stop_is_resent_after_about_a_second() {
 #[test]
 fn the_deadline_holds_when_each_sleep_runs_long() {
     let dir = tempfile::tempdir().unwrap();
-    let sleep = dir.path().join("sleep");
-    std::fs::write(&sleep, "#!/bin/sh\nexec /bin/sleep 2\n").unwrap();
-    std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        dir.path().display(),
-        std::env::var("PATH").unwrap()
-    );
+    let path = path_with(dir.path(), "sleep", "#!/bin/sh\nexec /bin/sleep 2\n");
     let (mut shim, command) = start(
         "trap '' TERM; echo $$; while :; do sleep 1; done",
         &[("LAUNCHD_RUN_KILL_AFTER", "4"), ("PATH", &path)],

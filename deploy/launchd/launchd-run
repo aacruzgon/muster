@@ -17,14 +17,14 @@
 # ExitTimeOut of 30, this shell sends the command SIGKILL itself.
 # LAUNCHD_RUN_KILL_AFTER changes the 28, in seconds, for the tests (xtask/tests/launchd_run.rs).
 #
-# Signal traps are installed before the command starts. A stop that arrives before the
-# command starts exits 128 + signal (143 TERM, 130 INT, 129 HUP) without starting it. If
-# a stop arrives within ~2 s of the command's start and the command is still running ~1 s
-# later (before the deadline), SIGTERM is re-sent once in case the initial signal was
-# swallowed between fork and exec while the child still held this shell's trap handler.
-# A command stopped later gets only one SIGTERM and the full deadline: musterd ignores a
-# second SIGTERM once shutting down, whereas SurrealDB 4.0.1 aborts graceful shutdown on
-# one.
+# Signal traps are installed before the shim runs any other program. A stop that arrives
+# before the command starts exits 128 + signal (143 TERM, 130 INT, 129 HUP) without
+# starting it. A command stopped less than 2 s after it starts, and still running ~1 s
+# later (before the deadline), is sent SIGTERM once more, in case the first was swallowed
+# between fork and exec while the child still held this shell's trap handler. One stopped
+# 3 s or more after it starts gets only one SIGTERM and the full deadline: musterd ignores
+# a second SIGTERM once shutting down, whereas SurrealDB 4.0.1 aborts graceful shutdown on
+# one. Between 2 and 3 s it depends on where the clock's whole seconds fall.
 #
 # Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
 set -u
@@ -36,7 +36,6 @@ set -u
 
 kill_after=${LAUNCHD_RUN_KILL_AFTER:-28}
 name=$1
-started=$(date +%s)
 child=
 stopping=
 pending_stop=
@@ -59,9 +58,10 @@ pass_stop() {
   # The deadline is the clock's, not a count of sleeps: a job launchd isn't itself stopping
   # can have each second stretched (28 took 31.9 s on macOS 27.2). In whole seconds, so the
   # kill comes between 27 and 29 s after the stop.
-  # Re-send TERM once after ~1 s only when the stop arrived within ~2 s of start (whole
-  # seconds: age 0..2, i.e. 2 to 3 s), the only time a TERM can be swallowed between fork
-  # and exec. A command stopped later gets only one TERM and the full deadline.
+  # Re-send TERM once after ~1 s only when the stop came early, the only time a TERM can be
+  # swallowed between fork and exec: an age of 0 to 2 whole seconds, which is every stop
+  # under 2 s and none from 3 s. A command stopped later gets only one TERM and the full
+  # deadline.
   (
     now=$(date +%s)
     deadline=$((now + kill_after))
@@ -85,6 +85,9 @@ pass_stop() {
 trap 'pass_stop 143' TERM
 trap 'pass_stop 130' INT
 trap 'pass_stop 129' HUP
+# The early stop's age counts from here: after the traps, so that a stop while date runs
+# doesn't meet the signal's default action.
+started=$(date +%s)
 
 # If a stop arrived before the command started, exit without starting it.
 [ -z "$pending_stop" ] || exit "$pending_stop"
@@ -99,14 +102,16 @@ while :; do
   # A signal interrupts the wait while the command is still running: wait again.
   kill -0 "$child" 2>/dev/null || break
 done
-# Or after it has exited and been reaped, but before the wait reported its status (dash,
-# while the trap starts the watchdog): the shell still holds the status, so ask again. A
-# status the wait did report isn't held again (bash: 127), so keep that one.
-if [ "$status" -gt 128 ]; then
-  wait "$child" 2>/dev/null
-  again=$?
-  [ "$again" -eq 127 ] || status=$again
-fi
+# Or after it has exited and been reaped, but before the wait reported its status (while the
+# trap starts the watchdog): the shell still holds the status, so ask again, whatever the
+# interrupted wait gave (dash: 128 + signal; ksh93: 1). Asked again for a status it did
+# report, a shell repeats it or says 127, which keeps the first.
+wait "$child" 2>/dev/null
+again=$?
+[ "$again" -eq 127 ] || status=$again
+# ksh93 says 256 + signal for a command that a signal killed, and `exit` with that kills this
+# shell with the signal: pass on 128 + signal, as the other shells do.
+[ "$status" -le 256 ] || status=$((status - 128))
 
 if [ "$status" -eq 78 ]; then
   echo "launchd-run: $1 exited 78 (EX_CONFIG): left stopped, as the systemd unit's RestartPreventExitStatus=78 does. Fix the cause it logged, then: launchctl kickstart gui/$(id -u)/<label>" >&2
