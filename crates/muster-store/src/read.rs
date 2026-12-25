@@ -287,8 +287,7 @@ const KEY_CHARS: usize = 80;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "{count} task records in a row have keys that aren't a project and a number, too many to \
-     page past; the first {}: {}; docs/operations.md, \"Malformed task keys\", says how to find \
-     and remove them",
+     page past; the first {}: {}; docs/malformed-task-keys.md says how to find and remove them",
     .first.len(),
     .first.join(", ")
 )]

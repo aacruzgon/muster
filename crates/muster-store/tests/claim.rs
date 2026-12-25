@@ -758,14 +758,13 @@ fn bad_keys_last_on_a_full_page_are_passed_over_by_a_claim_of_the_next_ready_tas
     });
 }
 
-/// The SQL of docs/operations.md, "Malformed task keys": its two `sql` blocks, the query that
-/// finds such records and the line that deletes them.
+/// The SQL of docs/malformed-task-keys.md: its two `sql` blocks, the query that finds such
+/// records and the line that deletes them.
 fn documented_sql() -> [String; 2] {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operations.md");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/malformed-task-keys.md");
     let docs = std::fs::read_to_string(path).unwrap();
-    let section = docs.split_once("\n## Malformed task keys\n").unwrap().1;
-    let section = section.split("\n## ").next().unwrap();
-    let blocks: Vec<String> = section
+    let blocks: Vec<String> = docs
         .split("```sql\n")
         .skip(1)
         .map(|b| b.split_once("```").unwrap().0.trim().to_owned())

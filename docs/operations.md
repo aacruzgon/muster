@@ -410,27 +410,7 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 
 ## Malformed task keys
 
-A task's record is `task:[project, number]`, and Muster writes no other: only SQL run by hand can make a record with another key. `ready` and `claim --next` pass such records over, but across every project they read a page at a time (200 and 50) and go on from the last task on it, so a whole page of bad records, one after another in `ready`'s order, ends the call in exit 6. The `detail` says how many the page held and names the first five as `type::record('task', KEY)`, and `musterd` logs the same (`journalctl --user -u musterd`), for the notifier's start scan too, which then retries without end. `ready` and `claim` inside one project still work.
-
-To remove them, start a backup first (`systemctl --user start muster-backup.service`), then open a root SQL shell on the PC, which needs `sudo` for root's password; each statement goes on one line:
-
-```sh
-sudo sh -c 'SURREAL_USER=root SURREAL_PASS="$(cat /etc/muster/root.pass)" /opt/muster/surreal-4.0.1 sql --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main'
-```
-
-Find every one of them, not just those the error named:
-
-```sql
-SELECT id FROM task WHERE !type::is_array(record::id(id)) OR array::len(record::id(id)) != 2 OR !type::is_string(record::id(id)[0]) OR !type::is_int(record::id(id)[1]);
-```
-
-Look at what it lists (`SELECT * FROM <id>;`): a record holding something worth keeping is made again with `muster create`. Then delete them. The schema refuses every delete of a task (the event `no_task_delete`), so the guard comes off and goes back on in the same transaction, and no other session ever sees the table without it:
-
-```sql
-BEGIN; REMOVE EVENT no_task_delete ON task; DELETE task WHERE !type::is_array(record::id(id)) OR array::len(record::id(id)) != 2 OR !type::is_string(record::id(id)[0]) OR !type::is_int(record::id(id)[1]); DEFINE EVENT no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' }; COMMIT;
-```
-
-Deleting a record deletes its links with it. Run the first query again, which must list nothing, and `muster doctor`, whose schema definitions check fails if the guard didn't come back as it was.
+`ready` or `claim --next` across every project ending in exit 6 with a `detail` about task records whose keys aren't a project and a number means SQL run by hand wrote a whole page of bad records. [Malformed task keys](malformed-task-keys.md) says how to find and remove them.
 
 ## Install and update
 
