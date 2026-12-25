@@ -139,7 +139,11 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
     };
     let mut said = Vec::new();
     if f.unread > 0 {
-        said.push(format!("links of {} not read", counted(f.unread, "task")));
+        said.push(format!(
+            "links of {} of {} not read",
+            f.unread,
+            counted(f.open, "open task")
+        ));
     }
     if f.truncated {
         said.push("a large graph was cut short: counts may be low".to_owned());

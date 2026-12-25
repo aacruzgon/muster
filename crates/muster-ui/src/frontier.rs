@@ -59,7 +59,8 @@ pub struct GraphRead {
     /// Each task's graph read.
     pub roots: Vec<RootRead>,
     /// How many open tasks' links are not here: past [`GRAPH_ROOTS`], a read failed, or the
-    /// task waits on what no graph here says.
+    /// task waits on what no graph here says. One that another's graph here follows, its
+    /// epic's say, isn't counted.
     #[serde(default)]
     pub not_read: usize,
     /// Why the last attempt failed, when it did: some of these are then as old as
@@ -460,6 +461,8 @@ pub struct Frontier<'a> {
     pub known: bool,
     /// How many open tasks' links were not read ([`GraphRead::not_read`]).
     pub unread: usize,
+    /// How many open tasks there are, epics too, which [`Frontier::unread`] is out of.
+    pub open: usize,
     /// Whether every epic's graph was read, so that a task with no epic here has none.
     pub epics_known: bool,
     /// Every task's display status.
@@ -881,6 +884,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         truncated: roots_read().any(|r| r.truncated && open.contains(&r.root)),
         known: read.is_some(),
         unread: read.map_or(0, |r| unread_now(snapshot, r)),
+        open: open.len(),
         epics_known: tasks
             .iter()
             .filter(|(_, t)| is_epic(t))
@@ -889,10 +893,32 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     }
 }
 
+/// The tasks at the end of `links` that lead down from `root`, itself among them: what it
+/// blocks or is the parent of, and so on.
+fn under<'a>(root: &'a TaskId, links: &'a [LinkView]) -> BTreeSet<&'a TaskId> {
+    let mut down: BTreeMap<&TaskId, Vec<&TaskId>> = BTreeMap::new();
+    for link in links {
+        if let Some(LinkKind::Blocks | LinkKind::ParentOf) = link.kind.known() {
+            down.entry(&link.from).or_default().push(&link.to);
+        }
+    }
+    let mut out = BTreeSet::from([root]);
+    let mut left = vec![root];
+    while let Some(at) = left.pop() {
+        let next = down.get(at).into_iter().flatten();
+        left.extend(next.filter(|id| out.insert(**id)));
+    }
+    out
+}
+
 /// How many open tasks' links `read` lacks: those of [`roots`] with no graph in it, and
 /// those shown as waiting when nothing in it says what for. Such a task is ready but past
 /// the end of the server's list, or waits on one whose graph wasn't read; from here the two
 /// look the same, and a chain through either may be missing.
+///
+/// Neither is counted when it is under the root of an open task's graph read whole, its
+/// epic's say: that graph holds all that follows from it. A chain that comes to it from
+/// elsewhere starts at a task that is counted, if its links weren't read.
 fn unread(tasks: &[TaskView], ready: &[TaskId], now: Timestamp, read: &[RootRead]) -> usize {
     let held: BTreeSet<&TaskId> = read.iter().map(|r| &r.root).collect();
     let closed: BTreeSet<&TaskId> = tasks
@@ -916,16 +942,23 @@ fn unread(tasks: &[TaskView], ready: &[TaskId], now: Timestamp, read: &[RootRead
         })
         .map(|l| &l.to)
         .collect();
+    // A closed epic's graph is walked, and kept, only so far.
+    let followed: BTreeSet<&TaskId> = read
+        .iter()
+        .filter(|r| !r.truncated && !closed.contains(&r.root))
+        .flat_map(|r| under(&r.root, &r.links))
+        .collect();
     let starts = roots(tasks, ready, now);
     let unread = starts
         .iter()
-        .filter(|t| !is_closed(t) && !held.contains(&t.id))
+        .filter(|t| !is_closed(t) && !held.contains(&t.id) && !followed.contains(&t.id))
         .count();
     let starts: BTreeSet<&TaskId> = starts.iter().map(|t| &t.id).collect();
     let unexplained = tasks
         .iter()
         .map(|t| &t.id)
-        .filter(|id| !closed.contains(id) && !starts.contains(id) && !kept_back.contains(id))
+        .filter(|id| !closed.contains(id) && !starts.contains(id))
+        .filter(|id| !kept_back.contains(id) && !followed.contains(id))
         .count();
     unread + unexplained
 }
@@ -1075,7 +1108,8 @@ mod tests {
         let mut asked = 0;
         // Nothing held: the busy answer is the error.
         assert!(read_with(|_, _| Err(busy()), &all, &[id("mus-1")], now, None).is_err());
-        // The epic's graph held, the ready task's not: one asked, the other counted.
+        // The epic's graph held, the ready task's not: one asked, and nothing missing, since
+        // the epic's has all that follows from its task.
         let mut half = first.clone();
         half.roots.truncate(1);
         half.roots[0].revs.clear();
@@ -1090,10 +1124,42 @@ mod tests {
             Some(&half),
         )
         .expect("what was held");
-        assert_eq!((asked, kept.roots.len(), kept.not_read), (1, 1, 1));
+        assert_eq!((asked, kept.roots.len(), kept.not_read), (1, 1, 0));
         assert_eq!(kept.failure.as_deref(), Some("busy"));
         let roots: BTreeSet<_> = kept.roots.iter().map(|r| r.root.clone()).collect();
         assert_eq!(roots, BTreeSet::from([id("mus-9")]));
+    }
+
+    /// Of a closed epic's graph, the links with one of its own tasks at either end are kept:
+    /// what follows from one, or comes to it, is said nowhere else.
+    #[test]
+    fn a_closed_epics_graph_keeps_the_links_of_its_own_tasks() {
+        let mut all: Vec<TaskView> = [1, 2, 3, 4]
+            .map(|n| task(&format!("mus-{n}"), "open", "task"))
+            .into();
+        all.push(task("mus-5", "closed", "task"));
+        all.push(task("mus-9", "closed", "epic"));
+        let own = [
+            ("parent_of", "mus-9", "mus-5"),
+            ("blocks", "mus-1", "mus-5"),
+            ("blocks", "mus-5", "mus-2"),
+        ];
+        let links = [&own[..], &[("blocks", "mus-3", "mus-4")]].concat();
+        let read = read_with(
+            |root, _| Ok(graph(&root.to_string(), &links)),
+            &all,
+            &[],
+            NOW.parse().expect("a time"),
+            None,
+        )
+        .expect("read");
+        let kept: Vec<_> = read.roots[0]
+            .links
+            .iter()
+            .map(|l| (l.from.to_string(), l.to.to_string()))
+            .collect();
+        let want = own.map(|(_, from, to)| (from.to_owned(), to.to_owned()));
+        assert_eq!(kept, want);
     }
 
     /// Every count on small boards, cycles among them, against a walk of each task.

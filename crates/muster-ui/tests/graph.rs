@@ -355,7 +355,7 @@ fn a_root_the_reads_lack_is_said_not_to_be_read() {
     for cols in WIDTHS {
         has(
             &page(&s, cols, &Options::default()),
-            "links of 2 tasks not read",
+            "links of 2 of 4 open tasks not read",
         );
     }
 }
@@ -459,7 +459,7 @@ fn past_the_most_graphs_read_the_rest_are_counted_and_said() {
     assert_eq!(answered(&mut s).not_read, 100);
     for cols in WIDTHS {
         let page = page(&s, cols, &Options::default());
-        has(&page, "links of 100 tasks not read");
+        has(&page, "links of 100 of 300 open tasks not read");
     }
     let page = page(&s, 171, &Options::default());
     has(&page, "unblocks 1+");
@@ -492,7 +492,7 @@ fn every_problem_with_the_links_is_said_at_once() {
     read.failure = Some("connection refused".to_owned());
     for cols in [80, 120, 171] {
         let page = page(&s, cols, &Options::default());
-        has(&page, "links of 4 tasks not read");
+        has(&page, "links of 4 of 6 open tasks not read");
         has(&page, "links as of 17:42");
     }
 }
@@ -728,13 +728,121 @@ fn a_ready_task_past_the_servers_list_is_counted_as_not_read() {
         assert_eq!(answered(&mut s).not_read, unread);
         for cols in WIDTHS {
             let page = page(&s, cols, &Options::default());
-            has(&page, &format!("links of {unread} tasks not read"));
+            has(
+                &page,
+                &format!("links of {unread} of {} open tasks not read", free + 9),
+            );
             if cols != 100 && cols != 120 {
                 // In the panel, or the text form.
                 has(&page, "mus-1      unblocks 1+");
                 has(&page, "a longer one may be unread");
             }
         }
+    }
+}
+
+/// A ready task past the most graphs read isn't missing when its open epic's graph, read
+/// whole, has all that follows from it, whether or not the server's list has it.
+#[test]
+fn a_task_read_through_its_epic_is_not_counted_as_unread() {
+    // Ten epics, each with 15 ready tasks that block one more: 160 graphs' worth.
+    let mut w = World::default();
+    for epic in 0..10 {
+        w.task(1000 + epic, &json!({ "kind": "epic" }));
+        for k in 1..=15 {
+            let n = epic * 30 + k;
+            w.ready(n).open(n + 15).blocks(n, n + 15);
+            w.parent(1000 + epic, n).parent(1000 + epic, n + 15);
+        }
+    }
+    for listed in [150, 20] {
+        w.ready.truncate(listed);
+        let (mut s, asked) = w.read();
+        assert_eq!(asked.len(), GRAPH_ROOTS.min(10 + listed));
+        assert_eq!(answered(&mut s).not_read, 0, "{listed} listed");
+        for cols in WIDTHS {
+            let page = page(&s, cols, &Options::default());
+            hasnt(&page, "links of");
+            hasnt(&page, "unblocks 1+");
+            hasnt(&page, "a longer one may be unread");
+        }
+        // One of the epics cut for size: what is under it alone may be missing.
+        let mut roots = answered(&mut s).roots.iter_mut();
+        let epic = roots.find(|r| r.root.to_string() == "mus-1009").unwrap();
+        epic.truncated = true;
+        has(
+            &page(&s, 171, &Options::default()),
+            "links of 15 of 310 open tasks not read",
+        );
+    }
+}
+
+/// What a graph names over its root is not read by it: a blocker of an epic blocks others too.
+#[test]
+fn a_task_named_over_a_root_is_still_unread() {
+    let mut w = World::default();
+    w.task(1000, &json!({ "kind": "epic" })).ready(1).open(2);
+    let mut s = w.blocks(1, 1000).blocks(1, 2).snapshot();
+    let read = answered(&mut s);
+    assert_eq!((read.roots.len(), read.not_read), (2, 0));
+    // The epic's graph names mus-1, which it waits on, but not what else mus-1 blocks.
+    read.roots.retain(|r| r.root.to_string() == "mus-1000");
+    has(
+        &page(&s, 171, &Options::default()),
+        "links of 2 of 3 open tasks not read",
+    );
+}
+
+/// Only an open blocker, or a parent's deferral, says why a task the server doesn't list as
+/// ready waits: not its epic, nor a task that has closed.
+#[test]
+fn a_closed_epic_or_blocker_explains_no_waiting_task() {
+    for (blocked_by_closed, unread) in [(false, 31), (true, 32)] {
+        let mut w = World::default();
+        for n in 1..=90 {
+            w.ready(n);
+        }
+        w.ready.truncate(60);
+        w.closed(1000, "epic", OLD).closed(400, "task", OLD);
+        w.open(500).open(501).blocks(500, 501);
+        if blocked_by_closed {
+            // The epic's closed task blocked mus-500, whose own links it doesn't have.
+            w.parent(1000, 400).blocks(400, 500);
+        } else {
+            // mus-500 is the epic's own.
+            w.parent(1000, 500);
+        }
+        let mut s = w.snapshot();
+        assert_eq!(answered(&mut s).not_read, unread, "{blocked_by_closed}");
+    }
+}
+
+#[test]
+fn closed_epics_past_the_most_graphs_read_leave_no_links_unread() {
+    let mut w = World::default();
+    w.ready(1).open(2).blocks(1, 2);
+    phases(&mut w, GRAPH_ROOTS + 50);
+    let (mut s, asked) = w.read();
+    assert_eq!(asked.len(), GRAPH_ROOTS);
+    assert_eq!(answered(&mut s).not_read, 0);
+    hasnt(&page(&s, 171, &Options::default()), "links of");
+}
+
+/// A closed epic's graph that was cut leaves the open work's figures whole, but not what is
+/// said of a task with no epic: it may be one of that epic's.
+#[test]
+fn beside_a_cut_closed_epic_a_task_without_one_says_no_epic_read() {
+    let mut w = World::default();
+    w.ready(1).open(2).blocks(1, 2).closed(1000, "epic", OLD);
+    for n in 1002..=1600 {
+        w.closed(n, "task", OLD).parent(1000, n);
+    }
+    let s = w.snapshot();
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "no epic read");
+        hasnt(&page, "links of");
+        hasnt(&page, "unblocks 1+");
     }
 }
 
