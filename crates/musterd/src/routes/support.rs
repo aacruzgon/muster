@@ -81,6 +81,7 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
             model: caller.model.as_deref(),
             launcher: caller.launcher.as_deref(),
             run: caller.run.as_deref(),
+            orchestrator: caller.orchestrator.as_ref(),
         };
         if let Err(error) = state.store().touch_agent(report, state.now()).await {
             tracing::warn!(%agent, %error, "couldn't record the agent");

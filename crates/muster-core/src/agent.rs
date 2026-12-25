@@ -57,6 +57,8 @@ pub struct Agent {
     pub launcher: Option<String>,
     /// The launcher's id for the run, such as a `rex-agent` run's name.
     pub run: Option<String>,
+    /// The agent that orchestrates it, on any machine, as its launcher reported it.
+    pub orchestrator: Option<AgentId>,
     /// Its first request.
     pub first_seen: Timestamp,
     /// Its latest request, updated at most every [`Agent::LAST_SEEN_EVERY`].

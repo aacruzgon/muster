@@ -1579,21 +1579,21 @@ mod tests {
         run(|| async {
             let conn = conn().await;
             let mut future = schema::MIGRATIONS.to_vec();
-            future.push(Migration::new(SchemaVersion(19), "0019_future", ""));
+            future.push(Migration::new(SchemaVersion(20), "0020_future", ""));
             let _ = migrate_with(&conn, &future, quick()).await.unwrap();
             let e = migrate(&conn).await.unwrap_err();
             assert!(
                 matches!(
                     e,
                     MigrateError::DatabaseNewer {
-                        database: SchemaVersion(19),
-                        binary: SchemaVersion(18),
+                        database: SchemaVersion(20),
+                        binary: SchemaVersion(19),
                     }
                 ),
                 "{e:?}"
             );
             // Nothing was applied or recorded on the way.
-            assert_eq!(applied(&conn).await.unwrap().len(), 19);
+            assert_eq!(applied(&conn).await.unwrap().len(), 20);
         });
     }
 

@@ -76,9 +76,13 @@ pub const HEADER_AGENT_LAUNCHER: &str = "Muster-Agent-Launcher";
 /// Request header carrying the launcher's id for the agent's run, such as a `rex-agent`
 /// run's name. Free text, at most [`MAX_AGENT_RUN_LEN`] bytes.
 pub const HEADER_AGENT_RUN: &str = "Muster-Agent-Run";
+/// Request header naming the agent that orchestrates this one, `machine:name`, on any
+/// machine: the one whose `rex-agent spawn` started it. Only what the launcher reports, so it
+/// grants nothing. Recorded with the agent, whether or not Muster knows the agent it names.
+pub const HEADER_AGENT_ORCHESTRATOR: &str = "Muster-Agent-Orchestrator";
 /// Request header that makes a read passive: `Muster-Agent-Passive: true` on a `GET`
 /// leaves the agent's record as it was (it is neither recorded nor its `last_seen`, kind,
-/// model, launcher or run rewritten, nor its retirement cleared), so a view can read as
+/// model, launcher, run or orchestrator rewritten, nor its retirement cleared), so a view can read as
 /// `<machine>:human` without making the human look present. Only `true` is a value, and
 /// only a `GET` (or `HEAD`) may carry it: any other method with it is refused (exit 1).
 pub const HEADER_AGENT_PASSIVE: &str = "Muster-Agent-Passive";

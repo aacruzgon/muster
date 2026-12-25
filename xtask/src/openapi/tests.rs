@@ -295,6 +295,7 @@ fn every_operation_needs_the_machine_token_and_names_its_agent() {
             "Muster-Agent-Model",
             "Muster-Agent-Launcher",
             "Muster-Agent-Run",
+            "Muster-Agent-Orchestrator",
             "Muster-CLI-Version",
         ] {
             assert_eq!(headers.get(optional), Some(&false), "{id} {optional}");

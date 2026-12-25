@@ -565,6 +565,11 @@ pub struct AgentView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(required = false)]
     pub run: Option<String>,
+    /// The agent that orchestrates it, as its launcher reported it; absent when none was
+    /// reported, as for an agent recorded before the server took it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::orchestrator, required = false)]
+    pub orchestrator: Option<AgentId>,
     /// Its first request.
     #[schema(schema_with = schema::timestamp)]
     pub first_seen: Timestamp,
@@ -606,6 +611,7 @@ impl AgentView {
             model: agent.model.clone(),
             launcher: agent.launcher.clone(),
             run: agent.run.clone(),
+            orchestrator: agent.orchestrator.clone(),
             first_seen: agent.first_seen,
             last_seen: agent.last_seen,
             retired_at: agent.retired_at,

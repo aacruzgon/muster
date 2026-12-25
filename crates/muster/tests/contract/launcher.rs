@@ -303,9 +303,11 @@ fn the_command_gets_the_claim_and_standard_output_is_its_own() {
     let script = r#"env | grep '^MUSTER_' > "$OUT/env"
         ls -ld "$(dirname "$MUSTER_REPORT")" > "$OUT/dir"
         echo halfway | "$MUSTER" note "$MUSTER_TASK" >/dev/null
+        "$MUSTER" agents > "$OUT/agents"
         "$MUSTER" renew "$MUSTER_TASK" >/dev/null && echo "the command's own line""#;
     let mut command = bench.muster_run(&["--task", "uwb-1"], script);
     command.env("MUSTER_AGENT_KIND", "codex");
+    command.env("MUSTER_ORCHESTRATOR", "debian:orch");
     let ran = bench.finish(command);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(ran.stdout, "the command's own line\n");
@@ -321,6 +323,15 @@ fn the_command_gets_the_claim_and_standard_output_is_its_own() {
     assert_eq!(var("MUSTER_PROJECT"), "uwb");
     assert_eq!(var("MUSTER_LAUNCHER"), "muster-run");
     assert_eq!(var("MUSTER_AGENT_KIND"), "codex");
+    // Set for `muster run`, it is passed on, and recorded with the agent from the claim on.
+    assert_eq!(var("MUSTER_ORCHESTRATOR"), "debian:orch");
+    let agents = bench.read("agents");
+    assert!(
+        agents
+            .lines()
+            .any(|l| l.starts_with("mac:w-1 ") && l.contains("  orchestrated by debian:orch  ")),
+        "{agents}"
+    );
     let run_id = var("MUSTER_RUN");
     assert_eq!(run_id.len(), 16, "{run_id}");
     assert!(

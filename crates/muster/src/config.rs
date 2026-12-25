@@ -6,9 +6,9 @@
 //!   directory, as for any XDG program.
 //! - **The agent** is `<machine>:<name>`: the machine from the file, the name from
 //!   `--agent`, then `MUSTER_AGENT`, else `human`.
-//! - **The agent's kind, launcher and run** are `MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER` and
-//!   `MUSTER_RUN`, which a launcher sets for the agent it starts; `<machine>:human` is always
-//!   `human` ([`agent_kind`], [`Launch`]).
+//! - **The agent's kind, launcher, run and orchestrator** are `MUSTER_AGENT_KIND`,
+//!   `MUSTER_LAUNCHER`, `MUSTER_RUN` and `MUSTER_ORCHESTRATOR`, which a launcher sets for the
+//!   agent it starts; `<machine>:human` is always `human` ([`agent_kind`], [`Launch`]).
 //! - **The project** is `--project`, then the current repo's mapping, then
 //!   `MUSTER_PROJECT`.
 //! - **The claim token** is `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only
@@ -53,6 +53,8 @@ pub struct Environment {
     pub launcher: Option<String>,
     /// `MUSTER_RUN`, as given.
     pub run: Option<String>,
+    /// `MUSTER_ORCHESTRATOR`, as given.
+    pub orchestrator: Option<String>,
 }
 
 impl Environment {
@@ -76,6 +78,7 @@ impl Environment {
             agent_kind: text("MUSTER_AGENT_KIND"),
             launcher: text("MUSTER_LAUNCHER"),
             run: text("MUSTER_RUN"),
+            orchestrator: text("MUSTER_ORCHESTRATOR"),
         }
     }
 
@@ -497,6 +500,9 @@ pub enum ConfigError {
     /// character outside printable ASCII, or more than its bound.
     #[error("{0} must be at most {1} printable ASCII characters")]
     BadLaunch(&'static str, usize),
+    /// `MUSTER_ORCHESTRATOR` isn't an agent's id, `machine:name`.
+    #[error("MUSTER_ORCHESTRATOR {0:?} isn't an agent id, such as mac:orch")]
+    BadOrchestrator(String, #[source] IdError),
     /// `MUSTER_PROJECT` isn't a project key.
     #[error("MUSTER_PROJECT isn't a project key")]
     BadProject(#[source] IdError),
@@ -553,24 +559,28 @@ pub fn agent_kind(agent: &AgentId, env: &Environment) -> Result<Option<AgentKind
 
 /// What started the agent, as its launcher set it: `MUSTER_LAUNCHER` (`rex-agent`,
 /// `muster-run` or another launcher's own name) and `MUSTER_RUN` (the launcher's id for the
-/// run), sent as `Muster-Agent-Launcher` and `Muster-Agent-Run`. Both are free text; an empty
-/// one is unset.
+/// run), sent as `Muster-Agent-Launcher` and `Muster-Agent-Run`, both free text; and
+/// `MUSTER_ORCHESTRATOR`, the id of the agent that orchestrates it, sent as
+/// `Muster-Agent-Orchestrator`. An empty one is unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Launch {
     /// `MUSTER_LAUNCHER`.
     pub launcher: Option<String>,
     /// `MUSTER_RUN`.
     pub run: Option<String>,
+    /// `MUSTER_ORCHESTRATOR`: a whole id, `machine:name`, as it may be on another machine.
+    pub orchestrator: Option<AgentId>,
 }
 
 impl Launch {
-    /// The launcher and the run `env` gives.
+    /// The launcher, the run and the orchestrator `env` gives.
     ///
     /// # Errors
     /// [`ConfigError::BadLaunch`] when either holds a character outside printable ASCII,
     /// which a header can't carry as text, or is longer than the server takes
-    /// ([`MAX_AGENT_LAUNCHER_LEN`], [`MAX_AGENT_RUN_LEN`]): sent, the server would refuse
-    /// every request.
+    /// ([`MAX_AGENT_LAUNCHER_LEN`], [`MAX_AGENT_RUN_LEN`]), and
+    /// [`ConfigError::BadOrchestrator`] when `MUSTER_ORCHESTRATOR` isn't an agent's id: sent,
+    /// the server would refuse every request.
     pub fn from_env(env: &Environment) -> Result<Self, ConfigError> {
         let text = |value: Option<&String>, name: &'static str, max: usize| match value
             .map(String::as_str)
@@ -589,6 +599,15 @@ impl Launch {
                 MAX_AGENT_LAUNCHER_LEN,
             )?,
             run: text(env.run.as_ref(), "MUSTER_RUN", MAX_AGENT_RUN_LEN)?,
+            orchestrator: env
+                .orchestrator
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.parse()
+                        .map_err(|e| ConfigError::BadOrchestrator(v.to_owned(), e))
+                })
+                .transpose()?,
         })
     }
 }
@@ -734,6 +753,7 @@ mod tests {
             Launch {
                 launcher: Some("muster-run".into()),
                 run: Some("0123456789abcdef".into()),
+                orchestrator: None,
             }
         );
         assert_eq!(
@@ -763,6 +783,7 @@ mod tests {
             Launch {
                 launcher: Some(launcher.clone()),
                 run: Some(run.clone()),
+                orchestrator: None,
             }
         );
         let e = Launch::from_env(&env(Some(&format!("{launcher}l")), None)).unwrap_err();
@@ -775,6 +796,31 @@ mod tests {
             matches!(e, ConfigError::BadLaunch("MUSTER_RUN", 256)),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn the_orchestrator_is_an_agents_whole_id_or_unset() {
+        let of = |orchestrator: Option<&str>| {
+            Launch::from_env(&Environment {
+                orchestrator: orchestrator.map(str::to_owned),
+                ..Environment::default()
+            })
+        };
+        assert_eq!(of(None).unwrap().orchestrator, None);
+        assert_eq!(of(Some("")).unwrap().orchestrator, None);
+        assert_eq!(
+            of(Some("mac:orch-5e")).unwrap().orchestrator,
+            Some("mac:orch-5e".parse().unwrap())
+        );
+        for bad in ["orch-5e", "mac:", "mac:or ch", "Mac:orch", "mac:orch\n"] {
+            let e = of(Some(bad)).unwrap_err();
+            assert!(
+                matches!(&e, ConfigError::BadOrchestrator(v, _) if v == bad),
+                "{e:?}"
+            );
+            assert!(e.to_string().contains("MUSTER_ORCHESTRATOR"), "{e}");
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+        }
     }
 
     #[test]

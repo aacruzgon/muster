@@ -2982,6 +2982,14 @@ async fn a_model_launcher_or_run_past_its_bound_conforms_to_problem_contract() {
         None,
     )
     .await;
+    // An orchestrator that is no agent's id, as the document's `pattern` says.
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-orchestrator", "orch"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
