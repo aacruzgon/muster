@@ -70,7 +70,7 @@ Change blindness: changes during a disruption go unnoticed unless marked [61]; S
 Fan-out and neglect-tolerance research: how many agents one person can supervise depends on how long each runs well unattended and on the wait times the person causes [18–20]. The agent view shows time since human touch against a tolerance learned from the lane's history; the decision card shows the cost of the human's waiting; the contract's statistics show how often the human was needed. *Wireframes 06, 10.*
 
 **P11. Respect the pane.**
-The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; hover belongs on its own layer; draw only on change. (Its server was slow after idling, too; [Rex 1.0.1's isn't](../spikes/ui-kitty-pane.md#re-measured-on-rex-101).) A calm UI is also an idle UI: nothing animates, lease rings step once a minute, and the screen redraws only what changed. Text lives in terminal cells, which cost no tiles and are readable by agents through `rex capture`. *Section 9.*
+The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; hover belongs on its own layer; draw only on change. (It also saw a slow server after idling, which [did not show again on Rex 1.0.1](../spikes/ui-kitty-pane.md#re-measured-on-rex-101).) A calm UI is also an idle UI: nothing animates, lease rings step once a minute, and the screen redraws only what changed. Text lives in terminal cells, which cost no tiles and are readable by agents through `rex capture`. *Section 9.*
 
 ## 3. Information architecture
 
@@ -311,7 +311,7 @@ The UI can be built on today's `/v1` for a small board, but several views need a
 
 **Tiles and layers.** Images are 256-px tiles over shared memory (zlib inline over `rex -S`). Three layers: the base (static per state), the hover layer (a transparent image above the graph or a strip, so hover re-sends one small image, not every tile its edges cross: the spike's first "if continued" item), and the pointing layer (the teal outline). The scrubber's frame is a fourth, shown only while replaying.
 
-**What changes, and what it costs.** Nearly nothing moves. A new note changes one strip's tile or two; a lease ring steps at most once a minute (one tile); a chart gains a column through the ring-image technique; a stream event that changes a count changes text cells only. A view switch is a full redraw, streamed in budget-sized chunks under the previous frame. The idle state draws zero frames, which also avoids the Rex server's slow-after-idle path except on real changes. Animations are limited to a 150 ms fade of the pointing outline and of a hover card, both on their own layers.
+**What changes, and what it costs.** Nearly nothing moves. A new note changes one strip's tile or two; a lease ring steps at most once a minute (one tile); a chart gains a column through the ring-image technique; a stream event that changes a count changes text cells only. A view switch is a full redraw, streamed in budget-sized chunks under the previous frame. The idle state draws zero frames, so a slowdown after a pause, if it comes back, touches only real changes. Animations are limited to a 150 ms fade of the pointing outline and of a hover card, both on their own layers.
 
 **Pacing.** At most one frame in flight and one per refresh (one that answers an input doesn't wait long for a late reply, with three in flight at most), drawn only on change, with the budget from the display's refresh rate (60 Hz by default and over SSH). Nothing in the design depends on 120 Hz.
 
