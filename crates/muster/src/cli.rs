@@ -13,7 +13,7 @@ use clap::builder::TypedValueParser;
 use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use muster_core::{
     AgentId, ClaimToken, DecisionAddressee, ExitCode, IdError, InboxWait, Lease, Machine,
-    ProjectKey, PushTarget, SearchText, TaskId,
+    PROJECT_GRAPH_MAX_HOPS, ProjectKey, PushTarget, SearchText, TaskId,
 };
 
 use crate::config::EnvClaim;
@@ -882,6 +882,19 @@ pub enum ProjectCommand {
     },
     /// List projects.
     List,
+    /// The project's work that is claimed, ready or waiting on a person, and what is near it:
+    /// what each task holds up, the most first, and how much of each epic is closed.
+    Graph {
+        /// The project's key.
+        key: ProjectKey,
+        /// Start from the tasks of this display status instead; repeat for each.
+        #[arg(long, value_enum)]
+        frontier: Vec<DisplayArg>,
+        /// How many `blocks` links away from those to go, either way.
+        #[arg(long, default_value_t = 2,
+              value_parser = clap::value_parser!(u8).range(0..=i64::from(PROJECT_GRAPH_MAX_HOPS)))]
+        hops: u8,
+    },
     /// Map the current repository to a project: by its `origin` remote, or by its
     /// path on this machine.
     Map {
@@ -959,6 +972,24 @@ pub enum StatusArg {
     Blocked,
     /// Finished.
     Closed,
+}
+
+/// An open task's display status, as `--frontier` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DisplayArg {
+    /// Claimed.
+    Claimed,
+    /// Blocked on a person.
+    #[value(name = "on_person")]
+    OnPerson,
+    /// Ready to be claimed.
+    Ready,
+    /// Open, and not ready.
+    Waiting,
+    /// Deferred to a later time.
+    Deferred,
+    /// Blocked on a task or something external.
+    Blocked,
 }
 
 /// A task kind.
@@ -1531,6 +1562,22 @@ mod tests {
         assert!(!parses(&["claim", "uwb-1", "--lease", "0s"]));
         assert!(parses(&["claim", "uwb-1", "--lease", "15m"]));
         assert!(!parses(&["graph", "uwb-1", "--depth", "0"]));
+        assert!(parses(&["project", "graph", "uwb", "--hops", "0"]));
+        assert!(parses(&[
+            "project",
+            "graph",
+            "uwb",
+            "--frontier",
+            "on_person"
+        ]));
+        assert!(!parses(&["project", "graph", "uwb", "--hops", "7"]));
+        assert!(!parses(&[
+            "project",
+            "graph",
+            "uwb",
+            "--frontier",
+            "closed"
+        ]));
         assert!(!parses(&["create", "t", "-p", "5"]));
         assert!(!parses(&["ready", "--project", "Bad"]));
         assert!(parses(&["project", "add", "uwb", "--name", "UWB"]));

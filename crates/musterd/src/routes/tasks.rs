@@ -112,7 +112,7 @@ impl SearchGate {
     }
 }
 
-/// One pool for `list` and `show` with notes or events. At 32 clients these pages can take
+/// One pool for `list`, `show` with notes or events, and a project's graph. At 32 clients these pages can take
 /// `musterd` to its 368M limit even with the 4 MiB cut (GitHub #464). The store measures a
 /// page inside the snapshot that reads it, so the route treats any such page as potentially
 /// large, even with a limit of one. A plain `show` reads no page and takes no turn.
@@ -132,6 +132,16 @@ impl PageGate {
             &self.0,
             PAGE_WAIT,
             "too many task lists or histories at once: try again",
+        )
+        .await
+    }
+
+    /// The same turn, for a project's graph.
+    pub(super) async fn graph(&self) -> ApiResult<SemaphorePermit<'_>> {
+        turn(
+            &self.0,
+            PAGE_WAIT,
+            "too many project graphs, task lists or histories at once: try again",
         )
         .await
     }

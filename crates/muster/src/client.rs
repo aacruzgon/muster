@@ -43,9 +43,12 @@ use std::time::Instant;
 use muster_api::{
     API_VERSION, CliVersion, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER,
     HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION,
-    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem, TaskDetail, cli_too_old,
+    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem, ProjectGraph, TaskDetail,
+    cli_too_old,
 };
-use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, TaskId};
+use muster_core::{
+    AgentId, AgentKind, DisplayStatus, ExitCode, IdempotencyKey, ProjectKey, TaskId,
+};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ureq::http;
@@ -306,6 +309,29 @@ impl Client {
         query: &[(&str, &str)],
     ) -> Result<T, ClientError> {
         self.send(Method::Get, path, query, None)
+    }
+
+    /// `GET /v1/projects/{key}/graph`: the project's tasks whose display status is in
+    /// `frontier` and those within `hops` `blocks` links of one. The server's own frontier and
+    /// hops for an empty `frontier` and no `hops`. A server older than the route answers
+    /// `no such route`, exit 2.
+    ///
+    /// # Errors
+    /// As [`Client::read`].
+    pub fn project_graph(
+        &self,
+        project: &ProjectKey,
+        frontier: &[DisplayStatus],
+        hops: Option<u8>,
+    ) -> Result<ProjectGraph, ClientError> {
+        let statuses: Vec<String> = frontier.iter().map(ToString::to_string).collect();
+        let hops = hops.map(|n| n.to_string());
+        let query: Vec<(&str, &str)> = statuses
+            .iter()
+            .map(|status| ("frontier", status.as_str()))
+            .chain(hops.as_deref().map(|n| ("hops", n)))
+            .collect();
+        self.read(&format!("/projects/{project}/graph"), &query)
     }
 
     /// `GET /v1/tasks/{id}`: the task and its links, with every one of its notes and events

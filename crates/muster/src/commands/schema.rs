@@ -62,6 +62,7 @@ const NAMES: &[(&str, &str)] = &[
     ("project-add", "ProjectView"),
     ("project-list", "ProjectList"),
     ("project-map", "ProjectView"),
+    ("project-graph", "ProjectGraph"),
     ("procedure-define", "ProcedureView"),
     ("procedure-list", "ProcedureList"),
     ("procedure-list-runs", "RunList"),

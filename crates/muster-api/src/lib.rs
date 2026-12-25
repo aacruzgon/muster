@@ -24,16 +24,20 @@ pub use growing::Growing;
 pub use machine::{
     GpuBody, GpuView, MachineList, MachineReport, MachineSampleView, MachineView, MachinesParams,
 };
-pub use muster_core::{GRAPH_MAX_LINKS, GRAPH_MAX_TASKS};
+pub use muster_core::{
+    GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, PROJECT_GRAPH_MAX_HOPS, PROJECT_GRAPH_MAX_LINKS,
+    PROJECT_GRAPH_MAX_TASKS,
+};
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     AgentList, AgentsParams, CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport,
     EventPage, EventsParams, ExportLine, Graph, GraphParams, GraphTask, ImportParams, ImportReport,
     InboxPage, InboxParams, InboxPosition, ListParams, MAX_HISTORY, MAX_TASKS, NoticeBatch,
-    ProjectList, PushView, ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults,
-    ServerStatus, ShowParams, StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded,
-    TaskList, UnsubscribeParams, check_task_limit,
+    ProjectGraph, ProjectGraphParams, ProjectGraphTask, ProjectList, PushView, ReadyParams,
+    RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams,
+    StreamItem, SubscriptionList, SubtaskCounts, TaskDetail, TaskLimitExceeded, TaskList,
+    UnsubscribeParams, check_task_limit,
 };
 pub use version::{CliVersion, cli_too_old};
 pub use view::{
@@ -165,6 +169,9 @@ pub const INBOX_UNREAD_OTHER_LABEL: &str = "other";
     TaskDetail,
     Graph,
     GraphTask,
+    ProjectGraph,
+    ProjectGraphTask,
+    SubtaskCounts,
     EventPage,
     StreamItem,
     ClaimResponse,

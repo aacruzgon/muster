@@ -11,9 +11,9 @@ use utoipa::openapi::{KnownFormat, RefOr, SchemaFormat};
 use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
-    AgentKind, BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, MemoryLevel, NoteKind,
-    NoticeKind, Outcome, ProjectName, RenewMode, Repeat, SearchField, Status, SystemActor,
-    TaskKind,
+    AgentKind, BlockedOn, ClaimEnd, ClaimMode, DisplayStatus, EventVerb, LinkKind, MemoryLevel,
+    NoteKind, NoticeKind, Outcome, ProjectName, RenewMode, Repeat, SearchField, Status,
+    SystemActor, TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -50,6 +50,8 @@ pub(crate) const STATUSES: [Status; 4] = [
     Status::Blocked,
     Status::Closed,
 ];
+/// Every display status.
+pub(crate) const DISPLAY_STATUSES: [DisplayStatus; 7] = DisplayStatus::ALL;
 /// Every task kind.
 pub(crate) const KINDS: [TaskKind; 5] = [
     TaskKind::Task,
@@ -121,6 +123,20 @@ pub(crate) fn agent_kind() -> Object {
 }
 pub(crate) fn status() -> Object {
     one_of(&STATUSES, "A task's status")
+}
+pub(crate) fn display_status() -> Object {
+    one_of(
+        &DISPLAY_STATUSES,
+        "The state a supervisor reasons with, worked out from the task",
+    )
+}
+/// The display statuses a project graph may start from: every one but closed.
+pub(crate) fn frontier_status() -> Object {
+    let open: Vec<DisplayStatus> = DISPLAY_STATUSES
+        .into_iter()
+        .filter(|status| *status != DisplayStatus::Closed)
+        .collect();
+    one_of(&open, "An open task's display status")
 }
 pub(crate) fn kind() -> Object {
     one_of(&KINDS, "What sort of work a task is")
@@ -418,6 +434,8 @@ param_schemas! {
     AgentIdParam => agent_id;
     /// A status's schema.
     StatusParam => status;
+    /// An open display status's schema.
+    FrontierParam => frontier_status;
     /// A notice number's schema.
     NoticeNumberParam => notice_number;
     /// An inbox wait's schema.
