@@ -2519,6 +2519,10 @@ impl Store for SurrealStore {
             .map(Some)
     }
 
+    async fn purge_feed_copies(&self, before: Timestamp) -> StoreResult<u64> {
+        crate::telemetry::observe("purge_feed_copies", feed::purge_copies(self, before)).await
+    }
+
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<muster_core::AgentId>> {
         crate::telemetry::observe("retire_agents", meta::retire_agents(self, before)).await
     }

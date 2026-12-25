@@ -787,6 +787,9 @@ impl Store for Hooked {
     async fn push_backlog(&self, since: Timestamp) -> StoreResult<muster_store::PushBacklog> {
         self.inner.push_backlog(since).await
     }
+    async fn purge_feed_copies(&self, before: Timestamp) -> StoreResult<u64> {
+        self.inner.purge_feed_copies(before).await
+    }
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.inner.retire_agents(before).await
     }

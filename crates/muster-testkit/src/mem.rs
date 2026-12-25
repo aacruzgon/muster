@@ -2612,6 +2612,11 @@ impl Store for MemStore {
         Ok(Some(unread))
     }
 
+    /// Its feed has no copies of events.
+    async fn purge_feed_copies(&self, _: Timestamp) -> StoreResult<u64> {
+        Ok(0)
+    }
+
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
         let now = self.clock.now();
         let mut st = self.lock();

@@ -563,6 +563,11 @@ pub struct TaskSnapshot {
 /// which the reaper's cleanup deletes it ([`Store::purge_notices`]).
 pub const NOTICE_RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 
+/// How long the compact feed's copy of an event is kept: the 30 days its change feed is read
+/// back (`CHANGEFEED 30d` in `schema/migrations/0011_background_change.surql`), after which the
+/// cleanup deletes it ([`Store::purge_feed_copies`]).
+pub const FEED_COPY_RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
+
 /// How long events stay in the live database: 365 days (docs/backup-and-recovery.md, "Event
 /// retention").
 ///
@@ -2080,6 +2085,13 @@ pub trait Store: Send + Sync {
     /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
     /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
     fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes the compact feed's copies of events recorded before `before` (30 days ago:
+    /// [`FEED_COPY_RETENTION`]), some at a time, each batch in a transaction of its own;
+    /// returns how many. The events stay, and so does the feed: its readers read the change
+    /// feed, never the copies, so they lose nothing (GitHub #620). The cleanup alone calls it.
+    /// A store whose feed has no copies deletes none.
+    fn purge_feed_copies(&self, before: Timestamp)
+    -> impl Future<Output = StoreResult<u64>> + Send;
     /// The agents that owe a push, each once, in id order, with the lowest number and
     /// earliest creation time of their owed notices:
     /// the recipients of the notices whose push is still owed, which the notifier's sweep

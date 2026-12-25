@@ -4,11 +4,13 @@
 
 use core::num::NonZeroU32;
 
+use jiff::Timestamp;
 use muster_core::{ProjectKey, Versionstamp};
-use surrealdb::types::{RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
-use crate::ChangeSet;
-use crate::surreal::{Fail, FeedTable, Param, Stmt, Tx};
+use crate::request::CountOverflow;
+use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, to_datetime};
+use crate::{ChangeSet, StoreError, StoreResult};
 
 use super::{
     BadFeed, CallDeadline, ChangeRow, DEFINITIONS, EventRecord, FeedPaging, MAX_CHANGE_SETS,
@@ -78,15 +80,20 @@ fn compact_change(
     if let Some(event) = record.entry {
         set.entries.push(event.entry()?);
     }
-    // A key that doesn't decode costs only itself, as in the migrated prefix.
+    // A key that doesn't decode costs only itself, as in the migrated prefix. Its commit is a
+    // boundary, as for a change that doesn't: with every key bad it would otherwise return no
+    // set, and a follower would read it again at each poll until the next commit.
     for project in record.projects {
         match ProjectKey::new(project) {
             Ok(key) => set.projects.push(key),
-            Err(e) => tracing::error!(
-                versionstamp = stamp,
-                error = %e,
-                "a project in the compact feed doesn't decode; skipped"
-            ),
+            Err(e) => {
+                *boundary = true;
+                tracing::error!(
+                    versionstamp = stamp,
+                    error = %e,
+                    "a project in the compact feed doesn't decode; skipped"
+                );
+            }
         }
     }
     Ok(())
@@ -263,4 +270,161 @@ async fn legacy(
                 .collect(),
         })
         .collect())
+}
+
+/// How many copies [`purge_copies`] reads at a time, and deletes at most in one transaction.
+const PURGE_PAGE: u32 = 500;
+
+const AFTER: Param = Param::new("after_key");
+const BEFORE: Param = Param::new("before_time");
+const COPIES: Param = Param::new("copies");
+const COPIES_PAGE: Param = Param::new("page");
+
+/// The next copies of events after `$after_key`'s, in the order of the events' ids, which says
+/// nothing of their age; `NONE` is below every id. No other record of the table is in the range.
+const COPIES_AFTER: &str = "SELECT record::id(id)[1] AS key, entry.at < $before_time AS old \
+    FROM background_change:['event', $after_key]>..['event', ..] LIMIT $page";
+const DELETE_COPIES: &str = "DELETE $copies RETURN VALUE record::id($before.id)[1]";
+
+/// [`crate::Store::purge_feed_copies`]: reads every copy's age, [`PURGE_PAGE`] at a time, each
+/// page its own read, and deletes the old ones of each in a transaction of its own. No index
+/// has their age, and this needs none: with a pass an hour, there are at most 30 days and an
+/// hour of them.
+///
+/// The change feed holds what it recorded apart from the table's records, so a reader still
+/// gets an event whose copy is gone. It gets each batch's delete too, as a commit with no entry.
+pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResult<u64> {
+    #[derive(Debug, SurrealValue)]
+    struct Copy {
+        key: Value,
+        old: bool,
+    }
+    let before = to_datetime(before).map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let full = usize::try_from(PURGE_PAGE).unwrap_or(usize::MAX);
+    let mut deleted = 0_u64;
+    let mut after = Value::None;
+    loop {
+        let from = &after;
+        let page: Vec<Copy> = store
+            .read(|tx| async move {
+                let copies = Stmt::new(COPIES_AFTER)
+                    .bind(AFTER, from.clone())
+                    .bind(BEFORE, before)
+                    .bind(COPIES_PAGE, PURGE_PAGE);
+                let result = async { Ok(tx.run(copies).await?.take(0)?) }.await;
+                (tx, result)
+            })
+            .await?;
+        let more = page.len() >= full;
+        let last = page.last().map(|copy| copy.key.clone());
+        let old: Vec<RecordId> = page
+            .into_iter()
+            .filter(|copy| copy.old)
+            .map(|copy| {
+                let id: Array = vec![Value::String("event".to_owned()), copy.key].into();
+                RecordId::new("background_change", id)
+            })
+            .collect();
+        if !old.is_empty() {
+            let old = &old;
+            let gone = store
+                .write(|tx| async move {
+                    let delete = Stmt::new(DELETE_COPIES).bind(COPIES, old.clone());
+                    let result = async {
+                        let gone: Vec<Value> = tx.run(delete).await?.take(0)?;
+                        Ok(gone.len())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await?;
+            deleted = u64::try_from(gone)
+                .ok()
+                .and_then(|gone| deleted.checked_add(gone))
+                .ok_or_else(|| StoreError::Unavailable(Box::new(CountOverflow)))?;
+        }
+        match last {
+            Some(last) if more => after = last,
+            _ => return Ok(deleted),
+        }
+    }
+}
+
+/// [`compact`]'s rules for each kind of change, on change sets built by hand: SurrealDB 4.0.1
+/// writes no kind but `update`, `delete` and `define_table`.
+#[cfg(test)]
+mod tests {
+    use muster_core::ProjectKey;
+    use surrealdb::types::{SurrealValue, Value};
+
+    use super::{ChangeRow, compact};
+
+    fn row(changes: Vec<serde_json::Value>) -> ChangeRow {
+        ChangeRow {
+            versionstamp: 7 << 16,
+            changes: changes.into_iter().map(SurrealValue::into_value).collect(),
+        }
+    }
+
+    fn marker(project: &str) -> serde_json::Value {
+        serde_json::json!({ "update": { "projects": [project] } })
+    }
+
+    fn key(project: &str) -> ProjectKey {
+        ProjectKey::new(project.to_owned()).unwrap()
+    }
+
+    /// A change of a kind the feed doesn't write is skipped, and its commit is a boundary,
+    /// so a follower's cursor moves past it as the public feed's does.
+    #[test]
+    fn an_unknown_change_kind_is_a_boundary() {
+        let set = compact(row(vec![
+            serde_json::json!({ "create": { "projects": [] } }),
+        ]))
+        .expect("the commit's set is returned");
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+        let set = compact(ChangeRow {
+            versionstamp: 7 << 16,
+            changes: vec![Value::String("not a change".to_owned())],
+        })
+        .expect("a change that isn't an object is a boundary too");
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+    }
+
+    /// The commit's other changes stay, before and after the unknown one.
+    #[test]
+    fn an_unknown_change_kind_costs_only_itself() {
+        let set = compact(row(vec![
+            marker("alpha"),
+            serde_json::json!({ "create": {} }),
+            marker("beta"),
+        ]))
+        .unwrap();
+        assert_eq!(set.projects, [key("alpha"), key("beta")]);
+    }
+
+    /// An import's marker with no key that decodes is a boundary too, so a follower doesn't
+    /// read its commit again at every poll (GitHub #620).
+    #[test]
+    fn a_marker_whose_keys_are_all_bad_is_a_boundary() {
+        let set = compact(row(vec![marker("NOT A KEY")])).expect("the commit's set is returned");
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+    }
+
+    /// A table's definition is no change and no boundary: alone it returns no set, and it
+    /// leaves the commit's other changes as they are.
+    #[test]
+    fn a_table_definition_is_not_a_boundary() {
+        let definition = serde_json::json!({ "define_table": { "name": "background_change" } });
+        assert!(compact(row(vec![definition.clone()])).is_none());
+        let set = compact(row(vec![definition, marker("alpha")])).unwrap();
+        assert_eq!(set.projects, [key("alpha")]);
+    }
+
+    /// A delete, an old or archived event's copy, is a boundary with no entry.
+    #[test]
+    fn a_delete_is_a_boundary() {
+        let set = compact(row(vec![serde_json::json!({ "delete": { "id": "x" } })])).unwrap();
+        assert!(set.entries.is_empty() && set.projects.is_empty(), "{set:?}");
+    }
 }

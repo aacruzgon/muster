@@ -1252,6 +1252,11 @@ pub(crate) async fn changes_since(
         .await
 }
 
+/// [`crate::Store::purge_feed_copies`].
+pub(crate) async fn purge_copies(store: &SurrealStore, before: Timestamp) -> StoreResult<u64> {
+    background::purge(store, before).await
+}
+
 /// [`crate::Store::feed_start`]: the first change set of `task`'s feed, its own definition
 /// included, which `change_sets` leaves out. `task` and `event` are defined together, by the
 /// first migration or by the import of a restore.

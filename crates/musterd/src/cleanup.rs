@@ -1,14 +1,15 @@
 //! `request` row cleanup after 24 hours and agent retirement after 30 days: task D3
 //! (docs/roadmap.md; docs/data-model.md); notices deleted after 30 days: R4; machine samples
-//! deleted after six hours (GitHub #227).
+//! deleted after six hours (GitHub #227); the compact feed's copies of events after 30 days
+//! (GitHub #620).
 //!
 //! All go by `musterd`'s clock: a `request` row (an idempotency record) written more than
 //! [`REQUEST_RETENTION`] ago is deleted ([`Store::purge_requests`]), a notice created more than
 //! [`NOTICE_RETENTION`] ago is deleted from its inbox ([`Store::purge_notices`]), a machine sample
 //! taken more than [`MachineSample::RETENTION`] ago is deleted ([`Store::purge_machine_samples`]),
-//! and an agent with no
-//! request for [`Agent::RETIRE_AFTER`] is marked retired, its row kept so the history still
-//! resolves ([`Store::retire_agents`]). A pass runs [`CLEANUP_DELAY`] after the start and
+//! an agent with no request for [`Agent::RETIRE_AFTER`] is marked retired, its row kept so the
+//! history still resolves ([`Store::retire_agents`]), and the compact feed's copy of an event
+//! recorded more than [`FEED_COPY_RETENTION`] ago is deleted ([`Store::purge_feed_copies`]). A pass runs [`CLEANUP_DELAY`] after the start and
 //! then every [`CLEANUP_INTERVAL`]; a pass that fails, or that the clock guard holds, is
 //! tried again after [`CLEANUP_RETRY`].
 
@@ -16,7 +17,7 @@ use core::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{Agent, AgentId, MachineSample};
-use muster_store::{NOTICE_RETENTION, Store, StoreError, StoreResult};
+use muster_store::{FEED_COPY_RETENTION, NOTICE_RETENTION, Store, StoreError, StoreResult};
 
 use crate::{AppState, ClockState};
 
@@ -93,17 +94,20 @@ pub struct Cleaned {
     pub machine_samples: u64,
     /// The agents it marked retired.
     pub retired: Vec<AgentId>,
+    /// How many of the compact feed's copies of events it deleted.
+    pub feed_copies: u64,
 }
 
 /// One pass at `musterd`'s clock now: deletes the `request` rows written before
 /// `now - `[`REQUEST_RETENTION`], the notices created before `now - `[`NOTICE_RETENTION`] and
-/// the machine samples taken before `now - `[`MachineSample::RETENTION`], then marks retired the agents unseen since
-/// `now - `[`Agent::RETIRE_AFTER`]. Held while the clock guard's verdict is
-/// [`ClockState::BehindFeed`], since both write.
+/// the machine samples taken before `now - `[`MachineSample::RETENTION`], marks retired the
+/// agents unseen since `now - `[`Agent::RETIRE_AFTER`], then deletes the compact feed's copies of
+/// the events recorded before `now - `[`FEED_COPY_RETENTION`]: last, since it reads the most.
+/// Held while the clock guard's verdict is [`ClockState::BehindFeed`], since each writes.
 ///
 /// # Errors
-/// The store's, from the first step that fails; the purge may have committed when the
-/// retirement fails, and the next pass does both again.
+/// The store's, from the first step that fails; the steps before it have committed, and the
+/// next pass does every one again.
 pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
     if state.vitals().clock() == ClockState::BehindFeed {
         return Ok(CleanupPass::Held);
@@ -125,12 +129,17 @@ pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
         .store()
         .retire_agents(cutoff(at, Agent::RETIRE_AFTER))
         .await?;
+    let feed_copies = state
+        .store()
+        .purge_feed_copies(cutoff(at, FEED_COPY_RETENTION))
+        .await?;
     Ok(CleanupPass::Cleaned(Cleaned {
         at,
         requests,
         notices,
         machine_samples,
         retired,
+        feed_copies,
     }))
 }
 
@@ -149,6 +158,7 @@ fn log_cleaned(cleaned: &Cleaned) {
         notices = cleaned.notices,
         machine_samples = cleaned.machine_samples,
         retired = cleaned.retired.len(),
+        feed_copies = cleaned.feed_copies,
         "cleanup done"
     );
 }
