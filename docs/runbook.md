@@ -166,7 +166,7 @@ By hand, whenever you like (`copy` and `drill` don't wait to be due). These run 
 /usr/bin/python3 -I ~/.local/libexec/muster/p7-backup status
 ```
 
-After a change to the script, repeat the `install` line of step 6; there is nothing to reload. After a change to `deploy/macos-launcher/`, `deploy/backup/build-launcher.sh` or `deploy/backup/launcher-Info.plist`, run `build-launcher.sh` again (signed ad hoc, then allow it on the P7 again). After a change to the plist, repeat step 6 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 7, which is also how you turn the job off. After a change to `p7-gate`, run `install-pc.sh` on the PC again ([step 5](#5-the-jobs-ssh-key)).
+After a change to the script, repeat the `install` line of step 6; there is nothing to reload. After a change to `deploy/macos-launcher/`, `deploy/backup/build-launcher.sh` or `deploy/backup/launcher-Info.plist`, run `build-launcher.sh` again (signed ad hoc, then allow it on the P7 again). After a change to the plist, repeat step 6 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 7, which is also how you turn the job off. **A job installed before the plist had `ExitTimeOut` needs that once**: until then launchd may kill a stopped drill after its default 5 s, before it has deleted its plaintext. `grep ExitTimeOut ~/Library/LaunchAgents/com.alancruz.muster-backup.plist` prints nothing for such a job. After a change to `p7-gate`, run `install-pc.sh` on the PC again ([step 5](#5-the-jobs-ssh-key)).
 
 ### The disk permission
 

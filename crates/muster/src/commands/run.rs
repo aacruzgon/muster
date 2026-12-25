@@ -15,6 +15,8 @@
 //! hangup does. When the kernel sent it to a process that leads nothing, the whole foreground
 //! group got it, the command included. A caught signal is back at its default after `exec`,
 //! and the signal mask is cleared before anything starts, so the command inherits neither.
+//! The one exception is a `SIGHUP` that was ignored when this process started, as `nohup`
+//! asks: it isn't caught, and stays ignored here and in the command (`hangup_ignored`).
 //!
 //! The signals are caught before the claim, so one that arrives between the claim and the
 //! command's start gives the claim back instead of ending this process with the claim held.
@@ -59,7 +61,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -932,6 +934,25 @@ fn sent_by_a_process(cause: Cause, pid: Option<i32>) -> bool {
     }
 }
 
+/// Whether this process was started ignoring `SIGHUP`, as `nohup` starts it. Reading the
+/// disposition takes `unsafe`, but a child inherits an ignored signal across `exec`, so a
+/// shell sends itself one and either dies of it or doesn't. Ask with no signal blocked, since
+/// a blocked one would look ignored, and before a handler is installed: a caught signal is at
+/// its default in the shell. `musterd admin restore-test` asks the same way.
+fn hangup_ignored() -> io::Result<bool> {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "kill -s HUP $$"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    match (status.signal(), status.success()) {
+        (Some(SIGHUP), _) => Ok(false),
+        (None, true) => Ok(true),
+        _ => Err(io::Error::other(format!("the SIGHUP probe: {status}"))),
+    }
+}
+
 /// The thread that turns the signals into events, from before the claim until it is dropped.
 struct Catcher {
     handle: signal_hook::iterator::Handle,
@@ -940,9 +961,16 @@ struct Catcher {
 
 impl Catcher {
     fn start(events: &Sender<Event>) -> Result<Self, RunError> {
-        let mut signals =
-            SignalsInfo::<WithOrigin>::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGCHLD])
+        // `SIGCHLD` first: started ignoring it, this process couldn't wait for the probe's shell.
+        let mut signals = SignalsInfo::<WithOrigin>::new([SIGCHLD]).map_err(RunError::Signals)?;
+        // Asked before `SIGHUP` is caught: a handler would undo what `nohup` set up.
+        let hangup = (!hangup_ignored().map_err(RunError::Signals)?).then_some(SIGHUP);
+        for signal in [SIGINT, SIGQUIT, SIGTERM].into_iter().chain(hangup) {
+            signals
+                .handle()
+                .add_signal(signal)
                 .map_err(RunError::Signals)?;
+        }
         let handle = signals.handle();
         let events = events.clone();
         // Under `ssh -t host muster run ...` this process is the session's leader.

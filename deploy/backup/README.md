@@ -29,7 +29,7 @@
 
 A run that hangs is stopped after 30 minutes and records the missed hour
 ([a run that doesn't finish](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)). So
-does a manual run stopped with Ctrl-C or by closing its terminal
+does a manual run stopped with Ctrl-C or Ctrl-\\, or by closing its terminal
 ([stopping a run](../../docs/backup-and-recovery.md#stopping-a-run)).
 
 ## age 1.3.0 or later

@@ -639,6 +639,23 @@ class StubSurrealHandler(BaseHTTPRequestHandler):
         pass
 
 
+# The stop signals a test sends. SIGQUIT on Linux only: on a Mac, a process it ends raises a
+# crash dialog, and a test that fails ends one.
+SENT_SIGNALS = tuple(
+    signum
+    for signum in mb.STOP_SIGNALS
+    if signum != signal.SIGQUIT or sys.platform == "linux"
+)
+
+
+# Runs the rest of its arguments with the first as its core file size limits, soft and hard.
+RUN_WITH_CORE_LIMIT = """
+import os, resource, sys
+resource.setrlimit(resource.RLIMIT_CORE, (int(sys.argv[1]),) * 2)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
 @contextlib.contextmanager
 def stop_signals_at_default():
     """Gives the stop signals their default actions, which a shell's background job, say,
@@ -694,7 +711,7 @@ class SignalHandlingTests(unittest.TestCase):
         with installed_stop_signals():
             with self.assertRaises(mb.Terminated):
                 os.kill(os.getpid(), signal.SIGTERM)
-            for signum in mb.STOP_SIGNALS:
+            for signum in SENT_SIGNALS:
                 os.kill(os.getpid(), signum)
                 self.assertEqual(signal.getsignal(signum), signal.SIG_IGN, signum.name)
 
@@ -703,8 +720,8 @@ class SignalHandlingTests(unittest.TestCase):
             for signum in mb.STOP_SIGNALS:
                 signal.signal(signum, signal.SIG_IGN)
             mb._install_signal_handlers()
-            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
-            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+                self.assertEqual(signal.getsignal(signum), signal.SIG_IGN, signum.name)
             with self.assertRaises(mb.Terminated):
                 os.kill(os.getpid(), signal.SIGTERM)
 
@@ -832,6 +849,7 @@ class UnfinishedRunTests(unittest.TestCase):
         busy: bool = False,
         feed_busy: bool = False,
         ignored: tuple[signal.Signals, ...] = (),
+        prefix: tuple[str, ...] = (),
     ) -> subprocess.Popen[str]:
         server = StubSurreal(busy=busy, feed_busy=feed_busy)
         self.server = server
@@ -843,12 +861,15 @@ class UnfinishedRunTests(unittest.TestCase):
             previous = {signum: signal.signal(signum, signal.SIG_IGN) for signum in ignored}
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, "-I", str(SCRIPT_PATH), "--now", "2026-12-09T18:00:00Z"],
+                    [*prefix, sys.executable, "-I", str(SCRIPT_PATH)]
+                    + ["--now", "2026-12-09T18:00:00Z"],
                     env=self.env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    # A process group of its own, as a shell gives a job at a terminal.
+                    start_new_session=True,
                 )
             finally:
                 for signum, handler in previous.items():
@@ -939,47 +960,107 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertEqual(list(self.export_dir.iterdir()), [])
         self.assertEqual(list(self.work.iterdir()), [])
 
-    def _stopped_during_the_export(self, signum: signal.Signals) -> None:
-        # An export that never ends, as the one `TimeoutStartSec=` is there for.
-        self.env["MUSTER_SURREAL_BIN"] = self._tool(
-            "surreal", f'echo $$ >> "{self.exports}"; exec sleep 300'
-        )
-        proc = self._start()
-        child = self._pid_once_written(self.exports)
-        proc.send_signal(signum)
-        _, stderr = proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, 1, stderr)
-        self.assertIn(f"muster-backup: stopped by {signum.name}", stderr)
-        self.assertNotIn("Traceback", stderr)
-        self._assert_no_export(f"stopped by {signum.name}")
-        # The script ended the export it was waiting on.
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child, 0)
+    def test_every_stop_signal_at_every_step_records_the_hour_and_leaves_no_plaintext(self) -> None:
+        """Each signal, during each command that reads or writes the export, sent to the script
+        alone and to its process group, as a terminal sends Ctrl-C, Ctrl-\\ and its hangup."""
+        running = self.tmp / "running.pid"
+        # Each never ends, as the export `TimeoutStartSec=` is there for.
+        hang = f'echo $$ > "{running}"; exec sleep 300'
+        steps = {
+            "MUSTER_SURREAL_BIN": f'for a; do d=$a; done; echo plaintext > "$d"; {hang}',
+            "MUSTER_MUSTERD_BIN": hang,
+            "MUSTER_ZSTD_BIN": hang,
+            # Not the check before the export, which writes to /dev/null.
+            "MUSTER_AGE_BIN": f'[ "$4" = /dev/null ] && exit; {hang}',
+        }
+        working = dict(self.env)
+        for step, body in steps.items():
+            stuck = self._tool("stuck", body)
+            for signum in SENT_SIGNALS:
+                for send in (os.kill, os.killpg):
+                    with self.subTest(step=step, signal=signum.name, by=send.__name__):
+                        running.unlink(missing_ok=True)
+                        shutil.rmtree(self.export_dir, ignore_errors=True)
+                        # What a failed case left mustn't fail the next.
+                        shutil.rmtree(self.work)
+                        self.work.mkdir()
+                        self.env = {**working, step: stuck}
+                        proc = self._start()
+                        child = self._pid_once_written(running)
+                        plaintext = [p.read_text() for p in self.work.glob("*/export.surql")]
+                        self.assertEqual(len(plaintext), 1, "the export is there to be deleted")
+                        send(proc.pid, signum)
+                        _, stderr = proc.communicate(timeout=60)
+                        self.assertEqual(proc.returncode, 1, stderr)
+                        self.assertIn(f"muster-backup: stopped by {signum.name}", stderr)
+                        self.assertNotIn("Traceback", stderr)
+                        self._assert_no_export(f"stopped by {signum.name}")
+                        # The script ended the command it was waiting on.
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(child, 0)
 
-    def test_a_run_stopped_during_the_export_records_the_missed_hour(self) -> None:
-        self._stopped_during_the_export(signal.SIGTERM)
-
-    def test_a_run_interrupted_during_the_export_records_the_missed_hour(self) -> None:
-        self._stopped_during_the_export(signal.SIGINT)
-
-    def test_a_run_hung_up_during_the_export_records_the_missed_hour(self) -> None:
-        self._stopped_during_the_export(signal.SIGHUP)
-
-    def test_a_run_started_with_sighup_and_sigint_ignored_goes_on(self) -> None:
-        # As under `nohup`, or as a shell script's background job.
+    def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
+        """As under `nohup`, or as a shell script's background job: whatever the terminal sends
+        the group while the export and then `restore-test` run, the hour is a passed one."""
+        ignored = tuple(signum for signum in SENT_SIGNALS if signum != signal.SIGTERM)
         finish = self.tmp / "finish"
+        wait = f'while [ ! -e "{finish}" ]; do sleep 0.05; done'
+        started = self.tmp / "restore-test.pid"
         self.env["MUSTER_SURREAL_BIN"] = self._tool(
-            "surreal",
-            f'echo $$ >> "{self.exports}"; for a; do d=$a; done\n'
-            f'while [ ! -e "{finish}" ]; do sleep 0.05; done; echo x > "$d"',
+            "surreal", f'echo $$ >> "{self.exports}"; for a; do d=$a; done\n{wait}; echo x > "$d"'
         )
-        proc = self._start(ignored=(signal.SIGHUP, signal.SIGINT))
-        self._pid_once_written(self.exports)
-        proc.send_signal(signal.SIGHUP)
-        proc.send_signal(signal.SIGINT)
-        finish.touch()
+        # Like musterd's and age, it takes SIGQUIT over even when started ignoring it.
+        self.env["MUSTER_MUSTERD_BIN"] = self._tool(
+            "musterd",
+            f'exec "{sys.executable}" -I -c \'\n'
+            "import os, signal, sys, time\n"
+            "signal.signal(signal.SIGQUIT, lambda *_: sys.exit(1))\n"
+            f'open("{started}", "w").write(f"{{os.getpid()}}\\n")\n'
+            f'while not os.path.exists("{finish}2"): time.sleep(0.05)\n'
+            "'",
+        )
+        proc = self._start(ignored=ignored)
+        for running, done in ((self.exports, finish), (started, Path(f"{finish}2"))):
+            self._pid_once_written(running)
+            for signum in ignored:
+                os.killpg(proc.pid, signum)
+            done.touch()
         _, stderr = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, stderr)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["restore_test"], "passed")
+
+    def test_no_command_can_dump_core(self) -> None:
+        """Ctrl-\\ ends them as well, and a core of one would hold the export."""
+        seen = self.tmp / "core-limit"
+        self.env["MUSTER_MUSTERD_BIN"] = self._tool(
+            "musterd",
+            f'exec "{sys.executable}" -I -c \'import resource; '
+            f'print(*resource.getrlimit(resource.RLIMIT_CORE), file=open("{seen}", "w"))\'',
+        )
+        # On Linux 1 stops a dump to a pipe as well, which 0 doesn't. Elsewhere only 0 is sure.
+        low = "1" if sys.platform == "linux" else "0"
+        for hard, soft in (("4096", low), ("0", "0")):
+            with self.subTest(hard_limit=hard):
+                # In a process of its own: a hard limit can't be raised again.
+                lower = (sys.executable, "-I", "-c", RUN_WITH_CORE_LIMIT, hard)
+                proc = self._start(prefix=lower)
+                _, stderr = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, stderr)
+                self.assertEqual(seen.read_text().split(), [soft, hard])
+
+    def test_a_failed_restore_test_fails_though_sigchld_was_inherited_as_ignored(self) -> None:
+        """The kernel then reaps every child itself, and `subprocess` takes that for exit 0."""
+        self.env["MUSTER_MUSTERD_BIN"] = self._tool("musterd", "echo torn; exit 9")
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            proc = self._start()
+        finally:
+            signal.signal(signal.SIGCHLD, previous)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["restore_test"], "failed")
 
     def test_a_stopped_run_lets_restore_test_stop_its_server(self) -> None:
         # A `restore-test` that, like musterd's, ends its own server when asked to stop.
@@ -1120,7 +1201,7 @@ class UnfinishedRunTests(unittest.TestCase):
 
         cases = [
             (signum, surreal_bin, hook_point)
-            for signum in mb.STOP_SIGNALS
+            for signum in SENT_SIGNALS
             for surreal_bin in (surreal_abs, "surreal")
             for hook_point in ("close_pipe_fds", "after_init")
         ]
