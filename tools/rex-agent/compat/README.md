@@ -9,7 +9,7 @@ python3 -I -B tools/rex-agent/compat/rex_compat.py run --rex /tmp/rex-new/usr/bi
 
 `fetch` (Debian and Ubuntu) downloads the package, checks it against Rex's signed apt index and unpacks it without installing it. `run` takes under a minute and prints `PASS` or `FAIL` for each check; `--only CHECK` runs one, `--rex-agent PATH` checks another copy of `rex-agent`, `--json FILE` saves the results, and `--keep` keeps the scratch folders.
 
-**It can't reach your own Rex.** Each check has its own server in a new folder under `$TMPDIR`, with its own `HOME` and `XDG_RUNTIME_DIR` and nothing inherited from your environment. The run stops before the first check unless the server's socket and a pane's `HOME` are both in that folder. `rex-agent` is the real one; the `claude`, `agy` and `muster` it runs are stubs, so no agent, account or Muster server is used. An `agy` worker's hooks folder is the one thing made outside, under `/var/tmp`, where `rex-agent` puts it; closing the worker removes it.
+**It can't reach your own Rex.** Each check has its own server in a new folder under `$TMPDIR`, with its own `HOME` and `XDG_RUNTIME_DIR` and nothing inherited from your environment. The run stops before the first check unless the server's socket and a pane's `HOME` are both in that folder. `rex-agent` is the real one; the `claude`, `agy` and `muster` it runs are stubs, so no agent, account or Muster server is used. Interrupting the run (Ctrl+C, SIGTERM or a closed terminal) still stops its servers and removes its folders, within about 10 seconds. An `agy` worker's hooks folder is the one thing made outside, under `/var/tmp`, where `rex-agent` puts it; closing the worker removes it.
 
 ## What it checks
 
@@ -18,7 +18,7 @@ python3 -I -B tools/rex-agent/compat/rex_compat.py run --rex /tmp/rex-new/usr/bi
 | `config` | Loads `agents.lua`, `muster.lua` and the resume rule, and has `agents_list` find a worker's pane |
 | `cli` | Runs the `rex` commands `rex-agent` runs, and checks the fields, events and exit statuses it reads, such as exit 3 for a pane that is gone |
 | `children` | Lets `init.lua` commands time out, exit or outlive their action, and looks at what happens to the programs they started |
-| `status-timeout` | Has a palette action run `rex-agent status` with `muster.lua`'s 8 s limit, so that it restarts a lease keeper and is then cut off |
+| `status-timeout` | Has a palette action run `rex-agent status` with `muster.lua`'s 8 s limit, so that it starts the worker's lease keeper and is then cut off |
 | `rex-server` | Runs `rex` and `rex-agent status` with good and unreadable `REX_SERVER` values |
 | `skill-agy` | Runs `rex skill setup --agent agy` beside an `agy` worker's own hooks, runs the hook it adds, and removes it again |
 | `resume-record` | Starts 8 workers and asks Rex whether it trusts each one's resume record |
@@ -29,15 +29,15 @@ python3 -I -B tools/rex-agent/compat/rex_compat.py run --rex /tmp/rex-new/usr/bi
 
 On the Debian PC, with `rex-agent` as of `ddcf2ed6`:
 
-| Check | 1.0.2-snapshot.2940 (installed, API revision 31) | 1.1.0-preview.4 (revision 69) | 1.1.0-snapshot.3828 (revision 74) |
+| Check | 1.0.2-snapshot.2940 (installed, API revision 31) | 1.1.0-preview.4 (revision 69) | 1.1.0-snapshot.3842 (revision 74) |
 | --- | --- | --- | --- |
 | `config`, `cli`, `children`, `status-timeout`, `rex-server` | pass | pass | pass |
 | `skill-agy` | pass (this build doesn't know `agy`) | pass | pass |
-| `resume-record` | **fail**: 3 of 8 trusted | **fail**: 5 of 8 (1 of 8 in another run) | **fail**: 0 of 8 |
+| `resume-record` | **fail**: 2 of 8 trusted | **fail**: 1 of 8 | **fail**: 1 of 8 |
 | `restart` | **fail** | **fail** | **fail** |
 | `upgrade` from the installed build | | **fail** | **fail** |
 
-**Nothing found is new in 1.1.0.** The failures are two faults in `rex-agent` that the installed Rex shows too, [below](#two-faults-in-rex-agent). With both fixed in a trial copy, every check passes on both 1.1.0 builds, `upgrade` included.
+**Nothing found is new in 1.1.0.** The failures are two faults in `rex-agent` that the installed Rex shows too, [below](#two-faults-in-rex-agent). With their fix ([#1014](https://github.com/aacruzgon/muster/pull/1014)), every check passes on all three builds.
 
 The four questions of #1000:
 
@@ -50,9 +50,9 @@ A new CLI also works on a server that still runs the old version, as on the PC a
 
 ### Two faults in `rex-agent`
 
-Both are for a change to `rex-agent` itself; the pull request that added this check has a tested patch.
+Both are [#1008](https://github.com/aacruzgon/muster/issues/1008), fixed by [#1014](https://github.com/aacruzgon/muster/pull/1014).
 
-- **Rex usually doesn't trust a worker's resume record.** `exec_worker` reports the record and at once becomes `env`, then `claude`. Rex checks a moment later that the reporting process is the program the record names, finds another one, and refuses the record for good (`program_differs` or `launch_unreadable`). After a restart such a worker is a plain shell. Waiting until Rex has answered, before the `exec`, made 8 of 8 trusted. To see a live worker's: `rex block call -b "$REX_BLOCK" program_resume_records`, in its pane.
+- **Rex usually doesn't trust a worker's resume record.** `exec_worker` reports the record and at once becomes `env`, then `claude`. Rex checks a moment later that the reporting process is the program the record names, finds another one, and refuses the record for good (`program_differs` or `launch_unreadable`). After a restart such a worker is a plain shell. How many are refused varies from run to run. Waiting until Rex has answered, before the `exec`, made 8 of 8 trusted. To see a live worker's: `rex block call -b "$REX_BLOCK" program_resume_records`, in its pane.
 - **That plain shell passes for the worker.** Rex keeps a pane's ID across a restart, and `rex-agent` expects a new one. So `rex-agent status` still says `working`, the lease keeper goes on renewing a claim that nobody works on, and `rex-agent revive` leaves the old tab open beside the new one.
 
 ### Not covered

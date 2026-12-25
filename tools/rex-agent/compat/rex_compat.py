@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -42,6 +43,7 @@ KEYRING = "/etc/apt/keyrings/rex-archive-keyring.gpg"
 CHANNELS = ("preview", "snapshot", "stable")
 STATUS_TIMEOUT = 8  # what deploy/rex/muster.lua gives `rex-agent status`
 SETTLE = 3          # seconds past a timeout: Rex sends SIGKILL two seconds after SIGTERM
+STOPPING = threading.Event()  # the run was interrupted: checks end at their next command
 
 
 # ---------------------------------------------------------------- fetch
@@ -144,6 +146,7 @@ for event in ("SessionStart", "UserPromptSubmit"):
     for h in hooks[event]:
         for c in h["hooks"]:
             subprocess.run(c["command"], shell=True, input=data, text=True, stdout=subprocess.DEVNULL)
+log(event="hooked", name=argv[argv.index("-n") + 1])
 for line in sys.stdin:
     log(event="input", text=line)
     if "report-done" in line:
@@ -252,6 +255,7 @@ class Scratch:
         self.agent = os.path.join(self.home, ".local", "bin", "rex-agent")
         self.config = os.path.join(self.home, ".config", "rex")
         self.server = None
+        self.closing = False
         self.pids = []  # what the probes started, killed at the end if a check left it
         for d in ("run", "bin", "tmp", "home/.config/rex", "home/.local/bin", "home/.gemini/config",
                   "home/work"):
@@ -289,6 +293,8 @@ class Scratch:
         os.symlink(self.binary, link)
 
     def run(self, *argv, env=None, timeout=60, stdin=None):
+        if STOPPING.is_set() and not self.closing:
+            raise Failed("interrupted")
         return subprocess.run(argv, env=dict(self.env, **(env or {})), cwd=self.home, text=True,
                               capture_output=True, timeout=timeout, input=stdin)
 
@@ -389,7 +395,7 @@ class Scratch:
         claim on a task the stub `muster` knows."""
         self.rex_agent("spawn", "--name", name, "--session", self.session(), "--cwd",
                        os.path.join(self.home, "work"), "--no-push", "a throwaway worker")
-        if not wait_for(lambda: self.meta(name).get("claude_session_id"), 20):
+        if not wait_for(lambda: self.meta(name).get("claude_session_id") and self.log("hooked", name), 20):
             raise Failed("%s's hooks never ran" % name)
         if claim:
             self.write_run(name, "muster.json", {
@@ -431,6 +437,7 @@ class Scratch:
         return out
 
     def close(self, keep=False):
+        self.closing = True
         for name in os.listdir(self.runs) if os.path.isdir(self.runs) else []:
             pid = self.keeper(name)
             if pid:
@@ -586,6 +593,7 @@ def check_status_timeout(s, note):
         s.write_run(name, "meta.json", dict(live, name=name, block=live["block"][:-12] + "%012d" % i))
         s.write_run(name, "status.json", {"state": "working", "turn": 0, "updated": time.time()})
     s.stop_keeper("a-live")
+    expect(not s.keeper("a-live"), "a lease keeper runs already, so this shows nothing")
     got = s.do("compat_status")
     expect(got["timed_out"], "status finished in time, so this shows nothing: %s" % got)
     time.sleep(SETTLE)
@@ -868,6 +876,9 @@ def main(argv=None):
     versions = {"rex": rex_version(a.rex), "from": rex_version(a.old) if a.old else None}
     print("rex %s%s" % (versions["rex"], ", from %s" % versions["from"] if a.old else ""), flush=True)
     results = []
+    # Ended by a signal, the run still stops its servers and removes its folders.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, frame: sys.exit(128 + n))
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         runs = [pool.submit(run_check, name, a.old if name == "upgrade" else a.rex, a.rex, a.rex_agent,
                             a.keep) for name in names]
@@ -885,6 +896,10 @@ def main(argv=None):
             pool.shutdown(cancel_futures=True)
             print("rex_compat: stopped, not confined to the scratch folder: %s" % e, file=sys.stderr)
             return 2
+        except BaseException:  # leaving the `with` waits for the running checks' own cleanup
+            STOPPING.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     if a.json_file:
         with open(a.json_file, "w") as out:
             json.dump(dict(versions, results=results), out, indent=2)

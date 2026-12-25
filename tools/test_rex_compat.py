@@ -82,6 +82,26 @@ class ConfinedTest(unittest.TestCase):
         with mock.patch.object(self.s, "json"):
             self.assertRaises(rc.Unsafe, self.s.confined_pane, "s")
 
+    def test_an_interrupted_run_stops_its_checks_but_not_their_cleanup(self):
+        rc.STOPPING.set()
+        self.addCleanup(rc.STOPPING.clear)
+        self.assertRaises(rc.Failed, self.s.run, "true")
+        self.s.closing = True
+        self.assertEqual(self.s.run("true").returncode, 0)
+
+    def test_a_worker_gets_its_claim_only_after_its_last_hook(self):
+        # A hook that found the claim would start the lease keeper that `status` is to start.
+        hooked = []
+        with mock.patch.object(self.s, "rex_agent"), mock.patch.object(self.s, "session"), \
+                mock.patch.object(self.s, "meta", return_value={"claude_session_id": "id"}), \
+                mock.patch.object(self.s, "log", lambda event, name=None: hooked), \
+                mock.patch.object(rc, "wait_for", lambda test, timeout: test()):
+            self.assertRaises(rc.Failed, self.s.spawn, "w")
+            self.assertFalse(os.path.exists(os.path.join(self.s.runs, "w", "muster.json")))
+            hooked.append({"event": "hooked"})
+            self.s.spawn("w")
+        self.assertTrue(self.s.claim("w")["token"])
+
 
 if __name__ == "__main__":
     unittest.main()
