@@ -1,0 +1,11 @@
+Muster
+Copyright 2026 Alan Cruz
+
+The musterd server, when built, includes Apache DataSketches Rust
+(the datasketches crate), which carries this notice:
+
+Apache DataSketches Rust
+Copyright 2025-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
