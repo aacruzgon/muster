@@ -890,7 +890,8 @@ fn a_full_page_of_malformed_keys_is_named_and_the_documented_sql_removes_them() 
 /// Every kind of key is named by an id that finds its record, those JSON writes as another kind
 /// among them, with no control character left in it. `[project:uwb, 3]` and `[u'…', 3]` read
 /// through JSON as a project and a number; alone among such records on a full page, neither
-/// stops the pages from ending. The documented SQL removes them with their feed pointers.
+/// stops the pages from ending. The documented SQL removes them with their feed pointers, and
+/// nothing else of the feed, reading only the pointers.
 #[test]
 fn every_kind_of_malformed_key_is_named_by_an_id_that_finds_it() {
     const UUID: &str = "u'018f2c1e-7b1a-7c3d-9e2a-1b2c3d4e5f60'";
@@ -959,13 +960,34 @@ fn every_kind_of_malformed_key_is_named_by_an_id_that_finds_it() {
             assert_eq!(titles, want);
         }
 
+        // A good task's pointer, and an event copy under each id it has had: all stay.
+        let good = create(&store, "good").await;
+        server
+            .sql(&format!(
+                "UPDATE {} SET rev = 2; CREATE background_change:['event', 'old'];",
+                record(&good)
+            ))
+            .await
+            .unwrap();
         let pointers = "SELECT VALUE id FROM background_change WHERE record::id(id)[0] = 'task';";
-        assert_eq!(one(&server, pointers).await.as_array().unwrap().len(), 10);
+        let others = "SELECT VALUE id FROM background_change WHERE record::id(id)[0] != 'task';";
+        assert_eq!(one(&server, pointers).await.as_array().unwrap().len(), 11);
+        let kept = one(&server, others).await;
+        assert!(kept.as_array().unwrap().len() >= 2, "{kept}");
         let [find, delete, _] = documented_sql();
+        // By the range of the pointers' ids: a delete over the whole table reads every event
+        // copy whole, up to 30 days of them (GitHub #983).
+        assert_eq!(delete.matches("background_change").count(), 1, "{delete}");
+        assert!(
+            delete.contains("DELETE background_change:['task']..['task', ..] WHERE "),
+            "{delete}"
+        );
         assert_eq!(one(&server, &find).await.as_array().unwrap().len(), 210);
         server.sql(&delete).await.unwrap();
         assert_eq!(one(&server, &find).await, json!([]));
-        assert_eq!(one(&server, pointers).await, json!([]));
+        let left = one(&server, pointers).await;
+        assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+        assert_eq!(one(&server, others).await, kept);
     });
 }
 
