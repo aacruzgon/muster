@@ -213,7 +213,7 @@ Level, within what the load explains. Shared memory's ceiling is ~970–1,130 MB
 - **Memory.** The UI holds 58–65 MB resident at this size and 35 MB at 2394×1596. A Rex server of its own stayed between 100 and 162 MB while the UI ran. Full 24 MB frames sent back to back took that server to ~1.65 GB, and three more runs added under 50 MB; it was down to 154 MB within 8 seconds. So the server keeps a backlog of images for a while, and does not leak them.
 - **It sends more than the design asks.** 30 of its 50 images change every second, because a lease ring and a claim's timeline are drawn from exact times, while [the design](../ui/DESIGN.md#9-mapping-to-the-pane) has a ring step once a minute. It is cheap here, and not Rex's doing ([GitHub #1031](https://github.com/aacruzgon/muster/issues/1031)).
 
-**Not measured in the app:** the switch between tabs in Rex for Mac itself, which would need someone at the screen. The user chose to skip it (2026-12-25): `muster-ui` ignores a resize to the size it has, and a test holds that, so the switch can't make it redraw whichever way the app behaves. That 1.0.2 no longer asks for the size again is the changelog's word. Server 1.1.0, whose output should reach the app about 20% faster, is not installed.
+**Not measured in the app:** the switch between tabs in Rex for Mac itself. It was tried on 2026-12-25 and the app could not be driven from a program: it takes `rex -C CLIENT do` actions only with Remote Control on in its settings, which was off, and `rex window focus` moves the server's active tab, not the app's (the panes it went to stayed at 80×24, with no client as their owner). Ten such switches brought `muster-ui` focus reports, no size report and no whole redraw. That 1.0.2 no longer asks for the size again is the changelog's word; `muster-ui` ignores a resize to the size it has either way, which a test holds. Server 1.1.0, whose output should reach the app about 20% faster, is not installed.
 
 ## The chosen design
 
@@ -269,7 +269,7 @@ The kitty escape writer and the input reader (SGR 1006 and 1016, DECRQM, APC and
 2. **Smaller chunks at 120 Hz:** smaller zoom previews and refinement chunks when the budget is 8.3 ms.
 3. **Presentation:** record Rex with Instruments' Metal System Trace (the display track) to confirm it presents at 120 Hz, since the HUD was unreliable.
 4. **Another host:** run the demo in a pane of a remote server, reached through `rex -S <host>`, with shared memory and with zlib inline, and measure what the Mac shows, not only the server's `CSI 6n` replies: when frames reach the screen, and how much crosses the network during a drag.
-5. **Rex 1.0: done** on 2026-12-25 ([re-measured on 1.0.1](#re-measured-on-rex-101)): the slow server after idle is gone. The switch between tabs in Rex for Mac was not measured in the app, by the user's choice. Left: 1.1.0, once it is installed.
+5. **Rex 1.0: done** on 2026-12-25 ([re-measured on 1.0.1](#re-measured-on-rex-101)): the slow server after idle is gone. The switch between tabs in Rex for Mac was tried and could not be measured in the app. Left: 1.1.0, once it is installed.
 
 ## What it means for the design
 
