@@ -70,7 +70,7 @@ Change blindness: changes during a disruption go unnoticed unless marked [61]; S
 Fan-out and neglect-tolerance research: how many agents one person can supervise depends on how long each runs well unattended and on the wait times the person causes [18–20]. The agent view shows time since human touch against a tolerance learned from the lane's history; the decision card shows the cost of the human's waiting; the contract's statistics show how often the human was needed. *Wireframes 06, 10.*
 
 **P11. Respect the pane.**
-The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; hover belongs on its own layer; draw only on change; the server is slow after idling. A calm UI is also an idle UI: nothing animates, lease rings step once a minute, and the screen redraws only what changed. Text lives in terminal cells, which cost no tiles and are readable by agents through `rex capture`. *Section 9.*
+The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; hover belongs on its own layer; draw only on change. (Its server was slow after idling, too; [Rex 1.0.1's isn't](../spikes/ui-kitty-pane.md#re-measured-on-rex-101).) A calm UI is also an idle UI: nothing animates, lease rings step once a minute, and the screen redraws only what changed. Text lives in terminal cells, which cost no tiles and are readable by agents through `rex capture`. *Section 9.*
 
 ## 3. Information architecture
 
