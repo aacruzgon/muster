@@ -860,7 +860,10 @@ fn steps(
                 "the task's record".to_owned(),
                 Ink::Fg,
             ),
-            String::new(),
+            task.created_by
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
         ));
     }
     for e in events {

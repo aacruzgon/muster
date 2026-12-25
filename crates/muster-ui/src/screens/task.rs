@@ -211,6 +211,10 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
             Pen::bold(Ink::Fg).on(Ink::WarnBg),
         ));
     }
+    // Last, so that a narrow pane drops it before the verdict: the chain shows it too.
+    if let Some(by) = &t.created_by {
+        items.push((format!("created by {by}"), Pen::new(Ink::Fg2)));
+    }
     chips(c, x + 2, y + 1, w.saturating_sub(2), &items);
     if let Some(why) = &p.failure {
         c.text_in(
@@ -920,6 +924,9 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
             Pen::new(Ink::Fg2),
         ),
     ]);
+    if let Some(by) = &t.created_by {
+        l.text(format!("created by {by}"), Pen::new(Ink::Fg2));
+    }
     let mut ladder = vec![("evidence ".to_owned(), Pen::new(Ink::Fg2))];
     ladder.extend(text_runs(
         &Graphic::Ladder { rungs: p.rungs },
