@@ -180,6 +180,11 @@ from `muster-archive.timer`):
 }
 ```
 
+An event too large for the archive job, saved by hand
+([Event retention](../../docs/backup-and-recovery.md#event-retention)), is
+`archive-event-<ID>.json.age` with `archive-event-<ID>.manifest.json`, which gives its `file` and
+`sha256`, all that the copy to the P7 needs.
+
 ## Tests
 
 ```sh

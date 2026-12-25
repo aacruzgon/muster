@@ -72,6 +72,18 @@ def at(text: str) -> datetime:
     return datetime.fromisoformat(text).astimezone()
 
 
+# Runs the script, argv[1], with an error that it doesn't expect where it takes its lock. The
+# arguments after that are the script's.
+RAISES_AT_THE_LOCK = """
+import fcntl, runpy, sys
+def fail(*args):
+    raise RuntimeError("nothing catches this")
+fcntl.flock = fail
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 # Runs its arguments with the stop signals at their default.
 RUN_WITH_DEFAULT_SIGNALS = """
 import os, signal, sys
@@ -93,17 +105,71 @@ def once_written(path: Path) -> int:
 
 # A command that takes SIGQUIT over even when started ignoring it, as `age` and `musterd` do.
 # It writes its core file size limit and its process id to argv[1], waits for argv[1].go, and
-# then becomes the rest of its arguments.
+# then becomes the rest of its arguments. The run starts it in a session of its own, which a
+# test's signals don't reach, so it also gives up by itself: once its parent is gone, or the
+# directory of argv[1], or STAND_IN_SECONDS have passed.
 TAKES_SIGQUIT = """
 import os, resource, signal, sys, time
 signal.signal(signal.SIGQUIT, lambda *_: sys.exit(3))
+parent = os.getppid()
+deadline = time.monotonic() + float(os.environ.get("STAND_IN_SECONDS", "120"))
 with open(sys.argv[1] + ".part", "w") as out:
     out.write(f"{resource.getrlimit(resource.RLIMIT_CORE)[0]} {os.getpid()}")
 os.rename(sys.argv[1] + ".part", sys.argv[1])
 while not os.path.exists(sys.argv[1] + ".go"):
+    orphaned = os.getppid() != parent or not os.path.isdir(os.path.dirname(sys.argv[1]))
+    if orphaned or time.monotonic() > deadline:
+        sys.exit(4)
     time.sleep(0.02)
 os.execv(sys.argv[2], sys.argv[2:])
 """
+
+# Starts its arguments as a command in a session of its own, and stays as its parent.
+PARENT = """
+import subprocess, sys, time
+subprocess.Popen(sys.argv[1:], start_new_session=True)
+time.sleep(60)
+"""
+
+
+def runs_stand_in(pid: int, seen: Path) -> bool:
+    """Whether `pid` still runs the stand-in that wrote `seen` (Linux)."""
+    try:
+        return os.fsencode(seen) in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def stand_in_pid(seen: Path) -> int:
+    """The stand-in's process id, once it has written `seen`."""
+    deadline = time.monotonic() + 30.0
+    while not seen.is_file():
+        if time.monotonic() > deadline:
+            raise AssertionError("the command never started")
+        time.sleep(0.02)
+    return int(seen.read_text().split()[1])
+
+
+def wait_for_stand_in_to_end(pid: int, seen: Path) -> None:
+    deadline = time.monotonic() + 30.0
+    while runs_stand_in(pid, seen):
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            raise AssertionError("the stand-in didn't end")
+        time.sleep(0.02)
+
+
+def end_run(proc: subprocess.Popen, seen: Path) -> None:
+    """Ends the run and its stand-in, however far a test got: ending the run alone doesn't
+    reach the stand-in."""
+    proc.kill()
+    proc.wait()
+    proc.stderr.close()
+    if seen.is_file():
+        pid = stand_in_pid(seen)
+        if runs_stand_in(pid, seen):
+            os.kill(pid, signal.SIGKILL)
+        wait_for_stand_in_to_end(pid, seen)
 
 
 # Runs the script, argv[1], with the signal argv[2] sent to it as the ssh that asks p7-gate for
@@ -310,6 +376,9 @@ class CopyTests(Rig):
         archives = [
             self.other("archive-2025-10", ".jsonl.zst.age"),
             self.other("archive-2025-11", ".jsonl.zst.age"),
+            # An event too large for the archive job, saved by hand
+            # (docs/backup-and-recovery.md, "Event retention").
+            self.other("archive-event-0b2c9x7k", ".json.age"),
         ]
 
         done = self.run_cli("copy")
@@ -597,6 +666,57 @@ class DrillTests(Rig):
                         # So the next run tries again.
                         self.assertEqual(self.receipt(), before)
 
+    def test_a_drill_whose_log_cant_be_written_keeps_its_status(self) -> None:
+        """Its terminal has closed, or the pipe's reader has left: the drill that passes, and
+        the one that SIGHUP then stops."""
+        running = self.root / "running.pid"
+        stuck = script(self.root / "stuck", f'echo $$ > "{running}"\nexec sleep 300')
+        env = dict(os.environ, **self.env)
+        for step, status in ((None, 0), ("MUSTER_MUSTERD_BIN", 128 + signal.SIGHUP)):
+            read, gone = os.pipe()
+            os.close(read)
+            with self.subTest(step=step):
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-c", RUN_WITH_DEFAULT_SIGNALS]
+                    + [sys.executable, "-I", str(SCRIPT), "drill"],
+                    env={**env, step: str(stuck)} if step else env,
+                    stderr=gone,
+                )
+                os.close(gone)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                if step:
+                    once_written(running)
+                    proc.send_signal(signal.SIGHUP)
+                self.assertEqual(proc.wait(timeout=60), status)
+                self.assertFalse((self.cfg.state_dir / "drill-work").exists())
+
+    def test_a_drill_started_with_stderr_closed_keeps_its_status(self) -> None:
+        """`2>&-`, with stdout's reader gone: `sys.stderr` is None, which `print` takes for stdout."""
+        read, gone = os.pipe()
+        os.close(read)
+        self.addCleanup(os.close, gone)
+        proc = subprocess.run(
+            ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-I", str(SCRIPT), "drill"],
+            env=dict(os.environ, **self.env),
+            stdout=gone,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+
+    def test_an_uncaught_error_exits_1_though_stderr_is_gone(self) -> None:
+        argv = [sys.executable, "-I", "-c", RAISES_AT_THE_LOCK, str(SCRIPT), "drill"]
+        env = dict(os.environ, **self.env)
+        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("Traceback", done.stderr)
+        self.assertIn("RuntimeError: nothing catches this", done.stderr)
+        read, gone = os.pipe()
+        os.close(read)
+        self.addCleanup(os.close, gone)
+        self.assertEqual(subprocess.run(argv, env=env, stderr=gone, timeout=60).returncode, 1)
+
     @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
     def test_a_drill_that_ignores_sigquit_passes_and_its_command_cant_dump_core(self) -> None:
         seen = self.root / "seen"
@@ -610,13 +730,73 @@ class DrillTests(Rig):
             [sys.executable, "-I", str(SCRIPT), "drill"],
             {**os.environ, **self.env, "MUSTER_MUSTERD_BIN": str(musterd)},
         )
-        self.addCleanup(proc.communicate)
-        self.addCleanup(proc.kill)
-        # The limit that stops a dump to a pipe as well as to a file.
-        self.assertEqual(quit_the_group_at(proc, seen), "1")
-        _, stderr = proc.communicate(timeout=60)
+        try:
+            # The limit that stops a dump to a pipe as well as to a file.
+            self.assertEqual(quit_the_group_at(proc, seen), "1")
+            _, stderr = proc.communicate(timeout=60)
+        finally:
+            end_run(proc, seen)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(self.receipt()["drill"]["result"], "passed")
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_the_sigquit_stand_in_gives_up_by_itself(self) -> None:
+        """Without argv[1].go: its parent is gone, its directory is, or its time is up."""
+        for way in ("parent", "directory", "time"):
+            with self.subTest(way=way), tempfile.TemporaryDirectory() as tmp:
+                seen = Path(tmp) / "run" / "seen"
+                seen.parent.mkdir()
+                (Path(tmp) / "takes-sigquit").write_text(TAKES_SIGQUIT)
+                argv = [sys.executable, "-I", f"{tmp}/takes-sigquit", str(seen), "/bin/false"]
+                if way == "parent":
+                    argv = [sys.executable, "-I", "-c", PARENT, *argv]
+                env = dict(os.environ)
+                if way == "time":
+                    env["STAND_IN_SECONDS"] = "0.5"
+                proc = subprocess.Popen(argv, env=env)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                pid = stand_in_pid(seen)
+                if way == "parent":
+                    proc.kill()
+                    proc.wait()
+                elif way == "directory":
+                    shutil.rmtree(seen.parent)
+                wait_for_stand_in_to_end(pid, seen)
+                if way != "parent":
+                    self.assertEqual(proc.wait(timeout=30), 4)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_a_failed_or_interrupted_sigquit_test_leaves_no_stand_in(self) -> None:
+        for failure in (AssertionError, KeyboardInterrupt):
+            stand_ins = []
+
+            def fail(proc: subprocess.Popen, seen: Path) -> str:
+                pid = stand_in_pid(seen)
+                stand_ins.append((pid, seen))
+                # Stopped, it can't give up by itself: only the test's clean-up ends it.
+                os.kill(pid, signal.SIGSTOP)
+                raise failure("as the test goes on")
+
+            test = DrillTests(
+                "test_a_drill_that_ignores_sigquit_passes_and_its_command_cant_dump_core"
+            )
+            result = unittest.TestResult()
+            with self.subTest(failure=failure.__name__):
+                with mock.patch.object(sys.modules[__name__], "quit_the_group_at", fail):
+                    if failure is KeyboardInterrupt:
+                        with self.assertRaises(KeyboardInterrupt):
+                            test.run(result)
+                    else:
+                        test.run(result)
+                        self.assertEqual(len(result.failures), 1, result.errors)
+                # An interrupted test never got to its own.
+                test.doCleanups()
+                [(pid, seen)] = stand_ins
+                left = runs_stand_in(pid, seen)
+                if left:
+                    os.kill(pid, signal.SIGKILL)
+                self.assertFalse(left, "the stand-in outlived the test")
 
     def test_a_failed_drill_fails_though_sigchld_was_inherited_as_ignored(self) -> None:
         """The kernel then reaps every child itself, and `subprocess` takes that for exit 0."""

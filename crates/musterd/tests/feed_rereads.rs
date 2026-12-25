@@ -381,20 +381,18 @@ fn task_of(kib: usize) -> String {
 /// Under a limit of 8 MiB, where a renewal's change set is under a thousandth of the budget as
 /// in production: 500 renewals, then commits over the budget or near it (the audit of #814's
 /// cases), then 150 renewals, and no commit after them. No reread passes the limit. The
-/// background reader's, whose one table holds every commit, reads the renewals many to a page,
-/// at most [`REREAD_QUERIES`] queries a reread poll, and the public reader's costs at most a
-/// tenth more than its first pass. (Its pages of `task` are as small as its pages of `event`,
-/// which here keep reaching the event over the budget, so it reads the renewals before the
-/// event one a page, on its first pass as on each reread: both tables' pages are one size,
-/// GitHub #835.) Sizing a reread only by the commits over a thousandth of the budget cost 509
-/// queries a background reread poll in the event case, which its bound catches; the public
-/// bound doesn't (516, against a first pass of about as many).
+/// background reader's, whose one table holds every commit, and the public reader's read the
+/// renewals many to a page, at most [`REREAD_QUERIES`] queries a reread poll. Sizing a reread
+/// only by the commits over a thousandth of the budget cost 509 queries a background reread poll
+/// in the event case; sizing both tables' pages alike cost the public reader 516 to 661 there,
+/// one a page for each renewal before the event (GitHub #835).
 ///
 /// A reread reads only the 5 s of stamps before the last commit, so a case puts the renewals
 /// before its large commit in the reread window only if its writes take under 5 s. The event
-/// cases' do; a `task` commit of 1.5 MiB alone often takes several seconds to write in a debug
-/// build, so that case's window rarely holds the 500 renewals, and sometimes not the large
-/// commit. It checks that no reread passes the limit or loses or repeats a commit, not what
+/// cases' do, except on a heavily loaded machine (9.0 to 9.8 s with four copies at background
+/// priority), where the bounds hold but test less; a `task` commit of 1.5 MiB alone often takes
+/// several seconds to write in a debug build, so that case's window rarely holds the 500
+/// renewals, and mostly not the large commit (8 of 12 runs). It checks that no reread passes the limit or loses or repeats a commit, not what
 /// reading small commits before a large one costs: the event case does that here, and
 /// `muster-store`'s unit test `rereading_a_known_feed_…` with the large commit in either table.
 #[tokio::test]
@@ -416,14 +414,10 @@ async fn at_production_scale_a_reread_reads_small_commits_many_to_a_page() {
         for (feed, costs) in follow(&env, first, &what, false).await {
             // Rereads from the third poll: the first is a first pass, which may pass the limit
             // once (#705), and the second then walks the span that failed one change set a page,
-            // so it may cost as much as a first pass.
+            // which can cost many times a first pass with no reset (918 to 935 queries against
+            // 48 to 75, for a background reader).
             let most = costs[2..].iter().map(|c| c.queries).max().unwrap_or(0);
-            let bound = if feed == "background" {
-                REREAD_QUERIES
-            } else {
-                costs[0].queries + costs[0].queries / 10
-            };
-            if repeats(&costs, false) || most > bound {
+            if repeats(&costs, false) || most > REREAD_QUERIES {
                 wrong.push(line(feed, &what, &costs));
             }
         }
@@ -431,6 +425,6 @@ async fn at_production_scale_a_reread_reads_small_commits_many_to_a_page() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The most `SHOW CHANGES` queries a background reader's reread poll of the second test may send:
+/// The most `SHOW CHANGES` queries a reread poll of the second test may send:
 /// about 650 commits, most of them read many to a page.
 const REREAD_QUERIES: u64 = 100;

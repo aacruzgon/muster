@@ -1225,3 +1225,157 @@ fn an_expired_migrated_prefix_keeps_a_failed_span() {
         assert!(!paging.cut_short());
     });
 }
+
+/// Seeds 2,107 events whose copies are in the compact feed, 1,103 of them before migration 0017,
+/// which this applies, and two records that are no event's copy. Answers the cut-off, half a
+/// second past a whole one: 1,053 copies are older.
+async fn seed_copies_of_both_kinds(server: &ScratchServer, admin: &Connection) -> Timestamp {
+    let by_id = crate::schema::MIGRATIONS
+        .iter()
+        .position(|m| m.name() == "0017_background_by_time")
+        .unwrap();
+    let _ = migrate::migrate_with(
+        admin,
+        &crate::schema::MIGRATIONS[..by_id],
+        migrate::MigrateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let now = Timestamp::now();
+    let half_second = jiff::SignedDuration::from_millis(500);
+    let whole = Timestamp::from_second(
+        now.checked_sub(crate::FEED_COPY_RETENTION)
+            .unwrap()
+            .as_second(),
+    )
+    .unwrap();
+    let before = whole + half_second;
+    let millisecond = jiff::SignedDuration::from_millis(1);
+    let event = |id: &str, at: Timestamp| {
+        format!(
+            "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+             at = d'{at}' RETURN NONE;"
+        )
+    };
+    let many = |from: u32, to: u32| {
+        format!(
+            "FOR $n IN {from}..{to} {{ CREATE type::record('event', string::concat('m', $n)) \
+             SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+             at = d'{now}' - IF $n % 2 = 0 {{ 400d }} ELSE {{ 1d }} RETURN NONE; }};"
+        )
+    };
+    let copies = |n: u32| {
+        let [old, edge, young] = ["old", "edge", "young"].map(|id| format!("{id}{n}"));
+        [
+            event(&old, before - millisecond),
+            event(&edge, before),
+            event(&young, now),
+        ]
+        .concat()
+    };
+    server
+        .sql(&format!(
+            "{} {} CREATE background_change SET projects = ['one'] RETURN NONE; \
+             CREATE background_change:['task', ['one', 1]] SET revision = 1 RETURN NONE;",
+            copies(16),
+            many(0, 1100),
+        ))
+        .await
+        .unwrap();
+    let _ = migrate::migrate(admin).await.unwrap();
+    server
+        .sql(&format!(
+            "{} {} {}",
+            copies(17),
+            many(1100, 2100),
+            event("whole", whole)
+        ))
+        .await
+        .unwrap();
+    before
+}
+
+/// GitHub #620: the compact feed's copy of an event older than 30 days goes, and one at the
+/// cut-off or newer stays, with the event itself and every record that is no event's copy (a
+/// task's pointer, an import's marker, the migration's boundary). A reader loses nothing: it
+/// reads the change feed, which still holds every event it held, the old one too. An event
+/// whose copy is gone is still archived. More copies than two pages, so the purge goes on past
+/// a full page, and each batch it deletes is one commit with no entry to a reader.
+///
+/// Some copies were made before migration 0017, which put the time in a copy's id (GitHub
+/// #983). The purge takes both kinds, and its pages end among each. A time in an id doesn't always sort within its second,
+/// as `whole`'s doesn't against the cut-off, half a second later.
+#[test]
+fn the_compact_feeds_old_copies_are_purged_and_its_readers_lose_nothing() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let before = seed_copies_of_both_kinds(&server, &admin).await;
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let count = |what: &'static str| {
+            let server = &server;
+            async move {
+                let sql = format!("RETURN count((SELECT VALUE id FROM {what}))");
+                server.sql(&sql).await.unwrap()[0].as_u64().unwrap()
+            }
+        };
+        let others = "background_change WHERE entry = NONE";
+        let kept = count(others).await;
+        assert!(kept >= 2, "{kept}");
+        let read = || async {
+            let limit = NonZeroU32::new(1000).unwrap();
+            let paging = crate::FeedPaging::background();
+            let mut all: Vec<ChangeSet> = Vec::new();
+            loop {
+                let since = all
+                    .last()
+                    .map_or(Versionstamp::ZERO, |set| set.versionstamp.next().unwrap());
+                let sets = store.changes_since_paged(since, limit, &paging).await;
+                let sets = sets.unwrap();
+                if sets.is_empty() {
+                    return all;
+                }
+                all.extend(sets);
+            }
+        };
+        let held = read().await;
+        assert_eq!(
+            held.iter().map(|set| set.entries.len()).sum::<usize>(),
+            2107
+        );
+
+        assert_eq!(store.purge_feed_copies(before).await.unwrap(), 1053);
+        assert_eq!(count("background_change WHERE entry != NONE").await, 1054);
+        let left = server
+            .sql(
+                "SELECT VALUE record::id(entry.id) FROM background_change \
+                 WHERE entry != NONE AND !string::starts_with(record::id(entry.id), 'm'); \
+                 RETURN [record::exists(background_change:['event', 'edge16']), \
+                 record::exists(background_change:['event', 'edge17']), \
+                 count((SELECT VALUE id FROM background_change:['event', d'0001-01-01T00:00:00Z']..['event', ..]))]",
+            )
+            .await
+            .unwrap();
+        // By id, then by time: those made before the migration keep their ids.
+        assert_eq!(left[0], json!(["edge16", "young16", "edge17", "young17"]));
+        assert_eq!(left[1], json!([true, false, 502]));
+        assert_eq!(count(others).await, kept, "only events' copies go");
+        assert_eq!(count("event").await, 2107, "every event stays");
+        let after = read().await;
+        assert_eq!(after[..held.len()], held, "no reader loses a commit");
+        let purges = &after[held.len()..];
+        assert_eq!(purges.len(), 3, "500 deleted twice, then 53: {purges:?}");
+        assert!(purges.iter().all(|set| set.entries.is_empty()));
+        assert_eq!(store.purge_feed_copies(before).await.unwrap(), 0);
+
+        let old: muster_core::EventId = "m0".parse().unwrap();
+        let now = Timestamp::now();
+        assert_eq!(store.delete_archived_events(now, &[old]).await.unwrap(), 1);
+    });
+}

@@ -66,7 +66,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, NoReturn
+import traceback
+from typing import Any, NoReturn, TextIO
 import urllib.error
 import urllib.request
 
@@ -328,6 +329,22 @@ def format_stamp(dt: datetime) -> str:
 
 def parse_stamp(stamp: str) -> datetime:
     return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+
+
+def say(line: str, stream: TextIO | None) -> None:
+    """Prints `line`, or drops it if it can't be written, as when the terminal has closed or a
+    pipe's reader has left: how the run ends mustn't depend on that."""
+    if stream is None:  # Closed before Python started. `print` would take None for stdout.
+        return
+    try:
+        print(line, file=stream, flush=True)
+    except OSError:
+        # What is left in the buffer would fail again as Python exits, which would make the exit
+        # status 120. Give it, and any later line, somewhere to go.
+        with contextlib.suppress(OSError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, stream.fileno())
+            os.close(devnull)
 
 
 def redact_tokens(text: str) -> str:
@@ -1230,10 +1247,10 @@ def _back_up(
             if moved is None:
                 break
             if attempt < MAX_EXPORT_ATTEMPTS:
-                print(
+                say(
                     f"muster-backup: the database changed during the export ({moved}); "
                     f"retrying ({attempt}/{MAX_EXPORT_ATTEMPTS})",
-                    file=sys.stderr,
+                    sys.stderr,
                 )
         else:
             # An export taken while the database changed may hold a task from one moment
@@ -1327,24 +1344,30 @@ def main(argv: list[str] | None = None) -> int:
             # printed, or while Python exits, it would only print a traceback.
             signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     except DatabaseBusy as err:
-        print(f"muster-backup: {err}", file=sys.stderr)
+        say(f"muster-backup: {err}", sys.stderr)
         return EXIT_BUSY
     except BackupError as err:
-        print(f"muster-backup: {err}", file=sys.stderr)
+        say(f"muster-backup: {err}", sys.stderr)
         return EXIT_FAILED
     except Terminated as stopped:
-        # After SIGHUP the terminal may be gone.
-        with contextlib.suppress(OSError):
-            print(f"muster-backup: stopped by {stopped.signal_name}", file=sys.stderr)
+        say(f"muster-backup: stopped by {stopped.signal_name}", sys.stderr)
         return EXIT_FAILED
-    print(
+    say(
         f"muster-backup: ok {manifest['file']} "
         f"(schema {manifest['schema_version']}, "
         f"{manifest['tasks']} tasks, {manifest['events']} events, "
-        f"sha256 {manifest['sha256']})"
+        f"sha256 {manifest['sha256']})",
+        sys.stdout,
     )
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        status = main()
+    except Exception:
+        # The traceback Python would print, through `say`: left to Python, one that can't be
+        # written makes the exit status 120.
+        say(traceback.format_exc().rstrip(), sys.stderr)
+        status = 1
+    raise SystemExit(status)
