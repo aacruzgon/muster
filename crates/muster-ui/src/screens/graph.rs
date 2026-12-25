@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::SignedDuration;
+use muster_api::MAX_TASKS;
 use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
@@ -127,6 +128,10 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
         Some(Answer::Answered(read)) => read,
     };
     let mut said = Vec::new();
+    // First, since nothing else on the pane says how many.
+    if !f.unlisted.is_empty() {
+        said.push(format!("{} waiting may be ready", f.unlisted.len()));
+    }
     if f.unread > 0 {
         said.push(format!(
             "links of {} of {} not read",
@@ -143,16 +148,20 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
     (!said.is_empty()).then(|| (format!("▲ {}", said.join(" · ")), Ink::Warn))
 }
 
-/// What the frontier is, and how far from it tasks are drawn when that is known.
-fn definition(f: &Frontier<'_>, options: &Options) -> String {
-    if f.known {
-        format!(
-            "claimed, ready, on you, ±{}",
-            counted(usize::from(options.hops), "hop")
-        )
+/// What the frontier is, as much of the ready as the server lists, and how far from it
+/// tasks are drawn when that is known.
+fn definition(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> String {
+    let ready = if m.snapshot.ready_cut() {
+        format!("ready (the first {MAX_TASKS})")
     } else {
-        "claimed, ready, on you".to_owned()
-    }
+        "ready".to_owned()
+    };
+    let hops = if f.known {
+        format!(", ±{}", counted(usize::from(options.hops), "hop"))
+    } else {
+        String::new()
+    };
+    format!("claimed, {ready}, on you{hops}")
 }
 
 /// `showing 47 of 512 tasks`, what is missing, and what the frontier is.
@@ -169,7 +178,7 @@ fn summary(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> Vec<(String, P
         out.push((format!("{words}   "), Pen::new(ink)));
     }
     out.push((
-        format!("frontier = {}", definition(f, options)),
+        format!("frontier = {}", definition(m, f, options)),
         Pen::new(Ink::Fg3),
     ));
     out
@@ -219,8 +228,12 @@ fn strip<'m>(m: &'m Model<'_>, id: &TaskId) -> Option<&'m Strip> {
     m.strips.iter().find(|s| s.task == *id)
 }
 
-/// What a task says beside its id: a quiet or ending claim, or when a deferral ends.
-fn aside(m: &Model<'_>, node: &Node<'_>) -> Option<(String, Ink)> {
+/// What a task says beside its id: a quiet or ending claim, when a deferral ends, or that it
+/// may be ready past the server's list.
+fn aside(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>) -> Option<(String, Ink)> {
+    if f.unlisted.contains(&node.task.id) {
+        return Some(("ready?".to_owned(), Ink::Fg3));
+    }
     if node.display == Display::Deferred {
         let until = node.task.defer_until?;
         let local = until.to_zoned_datetime(m.tz.clone());
@@ -482,15 +495,11 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: Frontier<'_>, options: &Opt
     }
 
     let foot_y = lines.saturating_sub(3);
-    let elsewhere: usize = picture.elsewhere.iter().map(Band::folded).sum();
-    if elsewhere > 0 {
+    if let Some(words) = elsewhere(picture) {
         c.text_in(
             left,
             foot_y,
-            &format!(
-                "+{elsewhere} open in {} with nothing on the frontier",
-                more_bands(picture.elsewhere.len())
-            ),
+            &format!("{words} with nothing on the frontier"),
             cols.saturating_sub(left + 1),
             Pen::new(Ink::Fg2),
         );
@@ -525,9 +534,17 @@ fn draw_wide(m: &Model<'_>, c: &mut Canvas, picture: Frontier<'_>, options: &Opt
     most
 }
 
-/// `1 more band`, `3 more bands`.
-fn more_bands(n: usize) -> String {
-    format!("{n} more band{}", if n == 1 { "" } else { "s" })
+/// `+18 open in 3 more bands`, with how many of them may be ready; nothing when none is.
+fn elsewhere(f: &Frontier<'_>) -> Option<String> {
+    let open: usize = f.elsewhere.iter().map(Band::folded).sum();
+    let unlisted: usize = f.elsewhere.iter().map(|b| b.unlisted).sum();
+    let ready = match unlisted {
+        0 => String::new(),
+        n => format!(" ({n} ready?)"),
+    };
+    let bands = f.elsewhere.len();
+    let s = if bands == 1 { "" } else { "s" };
+    (open > 0).then(|| format!("+{open} open{ready} in {bands} more band{s}"))
 }
 
 /// The edges of each gap as one mark, and the line of one passing a column.
@@ -692,7 +709,7 @@ fn draw_node(
     };
     let ink = status_ink(node.display);
     let id = &node.task.id;
-    let beside = aside(m, node);
+    let beside = aside(m, picture, node);
     let on_path = options.critical && picture.critical.contains(&id);
     let edge = match &beside {
         Some((_, warn @ (Ink::Warn | Ink::Alarm))) => Some(("▌", *warn)),
@@ -789,6 +806,7 @@ fn stack_lines(band: &Band<'_>, known: bool) -> Vec<String> {
     let what = if band.waiting == n { "waiting" } else { "open" };
     let mut lines = vec![format!("+{n} {what}")];
     for (n, what) in [
+        (band.unlisted, "ready?"),
         (band.deferred, "deferred"),
         (band.blocked, "blocked"),
         (band.closed_cut, "closed"),
@@ -865,7 +883,13 @@ fn pointed_lines(
             .map(|l| (l, Ink::Fg)),
     );
     let state = node.task.claim.as_ref().map_or_else(
-        || node.display.name().to_owned(),
+        || {
+            if f.unlisted.contains(id) {
+                format!("may be ready, past the {MAX_TASKS} the server lists")
+            } else {
+                node.display.name().to_owned()
+            }
+        },
         |claim| {
             format!(
                 "{} · {} · lease {}",
@@ -1128,7 +1152,7 @@ fn text_node(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>, room: u16, out: &
         let ids: Vec<String> = node.blockers.iter().map(ToString::to_string).collect();
         about.push((format!("after {}", ids.join(", ")), Ink::Fg3));
     }
-    if let Some((note, ink)) = aside(m, node) {
+    if let Some((note, ink)) = aside(m, f, node) {
         about.push((note, ink));
     }
     if !about.is_empty() {
@@ -1152,7 +1176,7 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
         format!("showing {} of {}", f.nodes.len(), counted(f.total, "task")),
         Pen::new(Ink::Fg),
     )];
-    out.push(Line::of(definition(f, options), Pen::new(Ink::Fg3)));
+    out.push(Line::of(definition(m, f, options), Pen::new(Ink::Fg3)));
     if let Some((words, ink)) = links_words(m, f) {
         out.extend(
             wrap(&words, room)
@@ -1218,13 +1242,9 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
             out.push(Line::of(format!(" {folded}"), Pen::new(Ink::Fg3)));
         }
     }
-    let elsewhere: usize = f.elsewhere.iter().map(Band::folded).sum();
-    if elsewhere > 0 {
+    if let Some(words) = elsewhere(f) {
         out.push(Line::blank());
-        out.push(Line::of(
-            format!("+{elsewhere} open in {}", more_bands(f.elsewhere.len())),
-            Pen::new(Ink::Fg2),
-        ));
+        out.push(Line::of(words, Pen::new(Ink::Fg2)));
     }
     if !f.closed_folded.is_empty() {
         let folded: Vec<String> = f

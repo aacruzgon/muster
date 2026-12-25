@@ -732,11 +732,125 @@ fn a_ready_task_past_the_servers_list_is_counted_as_not_read() {
                 &page,
                 &format!("links of {unread} of {} open tasks not read", free + 9),
             );
+            // The most that may be: some of them may wait on what wasn't read.
+            let said = format!("{} waiting may be ready", free - listed + 8);
+            assert_eq!(page.contains(&said), listed == 500, "{page}");
             if cols != 100 && cols != 120 {
                 // In the panel, or the text form.
                 has(&page, "mus-1      unblocks 1+");
                 has(&page, "a longer one may be unread");
             }
+        }
+    }
+}
+
+/// Past the 500 ready tasks the server lists, one is shown as waiting. The graph says so,
+/// and where, also when every link was read through the epics (GitHub #952).
+#[test]
+fn ready_tasks_past_the_servers_list_are_said_to_be_missing_from_it() {
+    let mut w = World::default();
+    for epic in 0..4 {
+        w.task(5000 + epic, &json!({ "kind": "epic" }));
+    }
+    // The first epic has 400 ready, 34 of them past the list, with one that waits on another
+    // and one kept back by its parent; the next two have 100 and 34, listed; the last's 66
+    // are all past it. mus-900 is past it too, and blocks what a claim does.
+    let mut past = Vec::new();
+    for (epic, first, tasks, listed) in [
+        (5000, 1, 400, 366),
+        (5001, 1001, 100, 100),
+        (5002, 2001, 34, 34),
+        (5003, 3001, 66, 0),
+    ] {
+        for n in first..first + tasks {
+            w.open(n).parent(epic, n);
+            if n < first + listed {
+                w.ready.push(format!("mus-{n}"));
+            } else {
+                past.push(n);
+            }
+        }
+    }
+    w.open(800).parent(5000, 800).blocks(400, 800);
+    w.task(810, &json!({ "defer_until": LATER }))
+        .parent(5000, 810);
+    w.open(811).parent(810, 811);
+    w.open(900)
+        .claimed(901)
+        .open(902)
+        .parent(5000, 900)
+        .parent(5000, 901)
+        .parent(5000, 902);
+    w.blocks(900, 902).blocks(901, 902);
+    assert_eq!((w.ready.len(), past.len()), (500, 100));
+    let mut s = w.snapshot();
+    assert_eq!(answered(&mut s).not_read, 0);
+    for cols in WIDTHS {
+        let whole = lines(&frame(&s, (cols, 2400), &Options::default()));
+        hasnt(&whole, "links of");
+        has(&whole, "101 waiting may be ready");
+        has(&whole, "ready (the first 500)");
+        // Where: in its band, in those with nothing drawn, and beside a task drawn.
+        has(&whole, "34 ready?");
+        has(&whole, "+66 open (66 ready?) in 1 more band");
+        let row = whole.lines().find(|l| l.contains("◌ mus-900"));
+        let row = row.expect("mus-900 is drawn").to_owned();
+        let after = whole.lines().skip_while(|l| **l != row).take(2);
+        has(&after.collect::<String>(), "ready?");
+    }
+    let pointed = Options {
+        pointed: Some("mus-900".parse().unwrap()),
+        ..Options::default()
+    };
+    let page = page(&s, 171, &pointed);
+    has(&page, "may be ready, past the 500");
+}
+
+/// One that the columns have no room for is counted in its band as it was marked.
+#[test]
+fn a_task_past_the_list_folded_for_room_is_still_said_to_be() {
+    let mut w = World::default();
+    // Its epic's graph has every link.
+    w.task(5000, &json!({ "kind": "epic" }));
+    for n in 1001..=1500 {
+        w.ready(n).parent(5000, n);
+    }
+    for n in 1..=5 {
+        w.closed(n, "task", RECENT).parent(5000, n);
+    }
+    // mus-6 follows five closed ones, so it is in the sixth column.
+    w.open(6).open(7).claimed(8).chain(1, 7).blocks(8, 7);
+    w.parent(5000, 6).parent(5000, 7).parent(5000, 8);
+    let s = w.snapshot();
+    let options = Options {
+        hops: 6,
+        ..Options::default()
+    };
+    for (cols, drawn) in [(400, true), (120, false)] {
+        let whole = lines(&frame(&s, (cols, 1800), &options));
+        has(&whole, "1 waiting may be ready");
+        assert_eq!(whole.contains("◌ mus-6"), drawn, "{cols} columns");
+        assert_eq!(whole.contains("1 ready?"), !drawn, "{cols} columns");
+    }
+}
+
+/// A full list isn't a cut one while every waiting task says what it waits for, and a list
+/// with room left has them all.
+#[test]
+fn a_ready_list_that_misses_nothing_says_nothing_of_it() {
+    for (ready, waits, said) in [(500, true, false), (500, false, true), (499, false, false)] {
+        let mut w = World::default();
+        w.task(5000, &json!({ "kind": "epic" }));
+        for n in 1..=ready {
+            w.ready(n).parent(5000, n);
+        }
+        w.open(700).parent(5000, 700).closed(701, "task", OLD);
+        w.blocks(if waits { 1 } else { 701 }, 700);
+        let s = w.snapshot();
+        for cols in WIDTHS {
+            let page = page(&s, cols, &Options::default());
+            assert_eq!(page.contains("1 waiting may be ready"), said, "{page}");
+            assert_eq!(page.contains("(the first 500)"), ready == 500, "{page}");
         }
     }
 }

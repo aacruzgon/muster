@@ -400,6 +400,8 @@ pub struct Band<'a> {
     pub closed: Option<(usize, usize)>,
     /// Its open tasks waiting on another task and not drawn.
     pub waiting: usize,
+    /// Those of them that may be ready instead ([`Frontier::unlisted`]).
+    pub unlisted: usize,
     /// Its deferred tasks not drawn.
     pub deferred: usize,
     /// Its blocked tasks not drawn.
@@ -414,13 +416,16 @@ impl Band<'_> {
         self.waiting + self.deferred + self.blocked
     }
 
-    /// Counts its task `id`, which isn't drawn, by its status.
+    /// Counts its task `id`, which isn't drawn, by its status, and whether it is
+    /// `unlisted`.
     fn fold(
         &mut self,
         id: &TaskId,
         display: Option<Display>,
+        unlisted: bool,
         closed: &mut BTreeMap<ProjectKey, usize>,
     ) {
+        self.unlisted += usize::from(unlisted);
         match display {
             Some(Display::Closed) => *closed.entry(id.project.clone()).or_default() += 1,
             Some(Display::Deferred) => self.deferred += 1,
@@ -463,6 +468,10 @@ pub struct Frontier<'a> {
     pub unread: usize,
     /// How many open tasks there are, epics too, which [`Frontier::unread`] is out of.
     pub open: usize,
+    /// The tasks shown as waiting that may be ready past the end of a cut list
+    /// ([`Snapshot::ready_cut`]): nothing read says what they wait for. Some may wait on what
+    /// wasn't read.
+    pub unlisted: BTreeSet<&'a TaskId>,
     /// Whether every epic's graph was read, so that a task with no epic here has none.
     pub epics_known: bool,
     /// Every task's display status.
@@ -525,7 +534,8 @@ impl Frontier<'_> {
                 if display == Some(Display::Closed) {
                     band.closed_cut += 1;
                 }
-                band.fold(id, display, &mut self.closed_folded);
+                let unlisted = self.unlisted.contains(id);
+                band.fold(id, display, unlisted, &mut self.closed_folded);
             }
         }
         for (id, _, drawn) in &mut self.all {
@@ -813,6 +823,11 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         _ => None,
     };
     let roots_read = || read.into_iter().flat_map(|r| &r.roots);
+    let unlisted = if read.is_some() && snapshot.ready_cut() {
+        maybe_ready(&tasks, &display, &edges)
+    } else {
+        BTreeSet::new()
+    };
     // The epics whose tasks are all known.
     let counted: BTreeSet<&TaskId> = roots_read()
         .filter(|r| !r.truncated)
@@ -844,6 +859,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                 tasks: Vec::new(),
                 closed: None,
                 waiting: 0,
+                unlisted: 0,
                 deferred: 0,
                 blocked: 0,
                 closed_cut: 0,
@@ -856,7 +872,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         if is_drawn {
             band.tasks.push(id);
         } else {
-            band.fold(id, Some(d), &mut closed_folded);
+            band.fold(id, Some(d), unlisted.contains(id), &mut closed_folded);
         }
     }
     for band in bands.values_mut() {
@@ -885,12 +901,37 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         known: read.is_some(),
         unread: read.map_or(0, |r| unread_now(snapshot, r)),
         open: open.len(),
+        unlisted,
         epics_known: tasks
             .iter()
             .filter(|(_, t)| is_epic(t))
             .all(|(id, _)| counted.contains(id)),
         display,
     }
+}
+
+/// The open tasks shown as waiting that no open blocker, nor their parent's deferral, keeps
+/// from being ready as far as `edges` say. An epic is never ready.
+fn maybe_ready<'a>(
+    tasks: &BTreeMap<&'a TaskId, &'a TaskView>,
+    display: &BTreeMap<&'a TaskId, Display>,
+    edges: &Edges<'a>,
+) -> BTreeSet<&'a TaskId> {
+    let is = |id: &TaskId, wanted: Display| display.get(id) == Some(&wanted);
+    let waits = |id: &TaskId| {
+        let mut blockers = edges.blockers.get(id).into_iter().flatten();
+        blockers.any(|b| !is(b, Display::Closed))
+            || edges
+                .parent
+                .get(id)
+                .is_some_and(|p| is(p, Display::Deferred))
+    };
+    tasks
+        .iter()
+        .filter(|(id, t)| is(id, Display::Waiting) && !is_epic(t) && !waits(id))
+        .filter(|(_, t)| t.status.known() == Some(&Status::Open))
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// The tasks at the end of `links` that lead down from `root`, itself among them: what it

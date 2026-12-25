@@ -438,8 +438,9 @@ impl Snapshot {
     pub fn fetch(client: &Client, now: Timestamp, previous: &Self) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
-        // The most a page holds, so the whole list takes the fewest requests. `ready` is
-        // read as one page: past it the board is cut, and the screens say so.
+        // The most a page holds, so the whole list takes the fewest requests. `/v1/ready` has
+        // no second page: a ready task past the first is shown as waiting, which the graph
+        // says ([`Snapshot::ready_cut`]).
         let limit = MAX_TASKS.to_string();
         let limit = limit.as_str();
         let mut tasks: TaskList = client.read("/tasks", &[("limit", limit)])?;
@@ -510,6 +511,12 @@ impl Snapshot {
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
+    }
+
+    /// Whether the server's ready list may have been cut: it gives [`MAX_TASKS`] at most, and
+    /// says neither that there are more nor how many.
+    pub fn ready_cut(&self) -> bool {
+        u32::try_from(self.ready.len()).is_ok_and(|n| n >= MAX_TASKS.get())
     }
 
     /// This snapshot after a failed attempt at `now`: the last answers, marked stale.
