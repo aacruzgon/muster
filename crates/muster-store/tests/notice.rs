@@ -985,6 +985,49 @@ fn unread_notices_are_counted_up_to_a_limit() {
     });
 }
 
+/// Many live agents with mostly empty inboxes are counted in one query, returning only
+/// non-retired agents with unread notices, ordered by agent id.
+#[test]
+fn unread_inboxes_counts_many_live_agents_in_order() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        for i in 0..80 {
+            seen(&store, &format!("mac:w-{i:03}")).await;
+        }
+        let written = store
+            .write_notices(vec![
+                notice("mac:w-070", NoticeKind::Ready, "uwb-1", "a"),
+                notice("mac:w-070", NoticeKind::Ready, "uwb-2", "b"),
+                notice("mac:w-005", NoticeKind::Ready, "uwb-1", "c"),
+                notice("mac:w-042", NoticeKind::Ready, "uwb-1", "d"),
+                notice("mac:w-042", NoticeKind::Ready, "uwb-2", "e"),
+            ])
+            .await
+            .unwrap();
+        // `w-042` read its first notice, leaving one unread.
+        let _ = store
+            .mark_inbox_read(&ctx("mac:w-042"), written[3].number, &response)
+            .await
+            .unwrap();
+
+        let unread = store.unread_inboxes().await.unwrap().unwrap();
+        let found: Vec<_> = unread
+            .iter()
+            .map(|i| (i.agent.to_string(), i.unread))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("mac:w-005".to_owned(), 1),
+                ("mac:w-042".to_owned(), 1),
+                ("mac:w-070".to_owned(), 2),
+            ]
+        );
+    });
+}
+
 /// The commits `work` reported to a table with a change feed, each by the instant just
 /// before it was sent.
 async fn feed_commits<T>(work: impl Future<Output = T>) -> (Vec<Timestamp>, T) {

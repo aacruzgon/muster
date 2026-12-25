@@ -94,13 +94,18 @@ const BACKLOG: &str = "RETURN { \
     gave_up: (SELECT agent, count() AS count, time::max(push_gave_up) AS latest \
         FROM notice WHERE push_gave_up >= $since GROUP BY agent) }";
 const PURGE: &str = "DELETE notice WHERE created_at < $before_time RETURN VALUE id";
-/// The agents that aren't retired, with what [`unread_inboxes`] says of each.
-const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, push, last_seen, inbox_read \
-    FROM agent WHERE retired_at = NONE ORDER BY id";
-/// How many of one agent's notices are numbered after its read position, up to a limit:
-/// the scan of its key range stops there.
-const UNREAD: &str = "RETURN array::len(\
-    SELECT VALUE id FROM notice:[$agent, $after_number]>..[$agent, ..] LIMIT $limit)";
+/// Each non-retired agent's unread notice count past its read position, up to `$limit`,
+/// in one query instead of one round trip per agent. Each inbox scans only its own key
+/// range and stops at `$limit`; empty inboxes with a valid read position stay out of the
+/// reply.
+const UNREAD_INBOXES: &str = "SELECT key, push, last_seen, inbox_read, unread FROM (\
+    SELECT record::id(id) AS key, push, last_seen, inbox_read, {\
+        LET $a = string::concat(record::id(id)[0], ':', record::id(id)[1]);\
+        LET $r = inbox_read ?? 0;\
+        RETURN array::len(SELECT VALUE id FROM notice:[$a, $r]>..[$a, ..] LIMIT $limit);\
+    } AS unread \
+    FROM agent WHERE retired_at = NONE\
+) WHERE unread > 0 OR (inbox_read != NONE AND inbox_read < 0) ORDER BY key";
 
 /// A stored notice, or a stored push target, that doesn't decode: a bug, reported loudly as
 /// the source of [`StoreError::Unavailable`].
@@ -132,13 +137,14 @@ impl From<BadNotice> for Fail {
     }
 }
 
-/// An agent as [`LIVE_AGENTS`] reads it.
+/// A live agent with unread notices as [`UNREAD_INBOXES`] reads it.
 #[derive(Deserialize)]
-struct AgentRow {
+struct UnreadRow {
     key: (String, String),
     push: Option<String>,
     last_seen: Timestamp,
     inbox_read: Option<i64>,
+    unread: u64,
 }
 
 /// A notice row as [`PAGE`] reads it.
@@ -697,37 +703,30 @@ pub(crate) async fn push_backlog(
         .await
 }
 
-/// [`crate::Store::unread_inboxes`]: the agents that aren't retired, then a count of each
-/// one's key range past its read position, in one snapshot.
+/// [`crate::Store::unread_inboxes`]: the agents that aren't retired, with a count of each
+/// one's key range past its read position, in one query and one snapshot.
 pub(crate) async fn unread_inboxes(store: &SurrealStore) -> StoreResult<Vec<UnreadInbox>> {
     store
         .read(|tx| async move {
             let result = async {
-                let mut res = tx.run(Stmt::new(LIVE_AGENTS)).await?;
+                let mut res = tx
+                    .run(Stmt::new(UNREAD_INBOXES).bind(LIMIT, i64::from(UNREAD_COUNTED)))
+                    .await?;
                 let rows: Vec<serde_json::Value> = res.take(0)?;
-                let mut unread = Vec::new();
+                let mut unread = Vec::with_capacity(rows.len());
                 for row in rows {
-                    let row: AgentRow = serde_json::from_value(row).map_err(BadNotice::Row)?;
+                    let row: UnreadRow = serde_json::from_value(row).map_err(BadNotice::Row)?;
+                    let _ = number(row.inbox_read, NoticeNumber::NONE)?;
+                    if row.unread == 0 {
+                        continue;
+                    }
                     let (machine, name) = row.key;
                     let agent: AgentId = format!("{machine}:{name}")
                         .parse()
                         .map_err(BadNotice::Agent)?;
-                    let read = number(row.inbox_read, NoticeNumber::NONE)?;
-                    let mut res = tx
-                        .run(
-                            Stmt::new(UNREAD)
-                                .bind(AGENT, agent.to_string())
-                                .bind(AFTER, as_int(read)?)
-                                .bind(LIMIT, i64::from(UNREAD_COUNTED)),
-                        )
-                        .await?;
-                    let count: Option<u64> = res.take(0)?;
-                    let Some(count) = count.filter(|n| *n > 0) else {
-                        continue;
-                    };
                     unread.push(UnreadInbox {
                         agent,
-                        unread: count,
+                        unread: row.unread,
                         push: row
                             .push
                             .map(|p| p.parse().map_err(BadNotice::Push))
