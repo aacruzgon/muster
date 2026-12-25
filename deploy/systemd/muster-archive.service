@@ -12,7 +12,7 @@ EnvironmentFile=%h/.config/muster/backup.env
 # still talks to the running musterd over $XDG_RUNTIME_DIR/musterd/admin.sock.
 LoadCredential=musterd.pass:%h/.config/muster/musterd.pass
 ExecStart=%h/.local/bin/archive-events
-TimeoutStartSec=30min
+TimeoutStartSec=2h
 KillMode=mixed
 # Hardening (docs/operations.md, spike P0.7):
 # - Never ProtectHome=yes: in a user unit it hides /run/user/<uid>, breaking LoadCredential=

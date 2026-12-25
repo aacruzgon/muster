@@ -27,9 +27,15 @@ Crash-safety protocol (no loss and no duplicates across a crash at any point):
   4. Compact the full-text-indexed tables (`ALTER TABLE task COMPACT;` and
      `ALTER TABLE note COMPACT;`) on a direct SurrealDB HTTP connection as `musterd`
      (editor), unless disabled (`MUSTER_COMPACT=0` or `--no-compact`), while holding
-     `MUSTER_EXPORT_DIR/.backup.lock` (non-blocking). If the hourly export holds that
-     lock, skip with a warning. Log duration and record `compaction.json` for
-     `muster doctor`. Any compaction failure warns without failing the archive run.
+     `MUSTER_EXPORT_DIR/.backup.lock`. If the hourly export holds that lock, retry
+     non-blocking acquisition for a bounded time (every 5 s for up to 10 minutes by
+     default) before skipping with a warning. Log duration and record `compaction.json`
+     for `muster doctor` (recording `last_attempt` on failure or skip while keeping any
+     prior successful compaction timestamp). Any compaction failure or invalid compaction
+     setting warns without failing the archive run. If compaction exceeds
+     `MUSTER_COMPACT_TIMEOUT` or the job is stopped, SurrealDB finishes its in-flight
+     compaction in the background after the client disconnects and releases `.backup.lock`,
+     so an hourly export started right after could overlap that tail.
 
 A run sent SIGTERM, SIGINT, SIGQUIT or SIGHUP stops the command it is waiting on, deletes the
 plaintext and exits with 128 plus the signal's number. That is a crash to the protocol above:
@@ -73,12 +79,15 @@ COMPACT_USER = "musterd"
 COMPACT_TABLES = ("task", "note")
 PENDING_FILENAME = ".archive-pending.json"
 LOCK_FILENAME = ".archive.lock"
-# Shared with `muster-backup` so compaction never overlaps the hourly export.
+# Shared with `muster-backup` to serialize compaction with the hourly export.
 BACKUP_LOCK_FILENAME = ".backup.lock"
 COMPACT_RECEIPT_FILENAME = "compaction.json"
 DEFAULT_BATCH_SIZE = 1000
 DEFAULT_COMPACT_TIMEOUT = 600.0
 COMPACT_SIGNIN_TIMEOUT = 30.0
+DEFAULT_COMPACT_LOCK_WAIT = 600.0
+COMPACT_LOCK_RETRY_INTERVAL = 5.0
+COMPACT_ERROR_MAX_CHARS = 500
 
 
 class ArchiveError(Exception):
@@ -231,6 +240,8 @@ class Config:
     compact_pass_file: Path | None = None
     compact_user: str = COMPACT_USER
     compact_timeout: float = DEFAULT_COMPACT_TIMEOUT
+    compact_lock_wait: float = DEFAULT_COMPACT_LOCK_WAIT
+    compact_config_error: str | None = None
 
 
 def format_rfc3339(dt: datetime) -> str:
@@ -291,9 +302,19 @@ def parse_positive_float(name: str, raw: str) -> float:
     try:
         value = float(raw.strip())
     except ValueError as err:
-        raise ArchiveError(f"{name} must be a positive number (got {raw!r})") from err
+        raise CompactionError(f"{name} must be a positive number (got {raw!r})") from err
     if not (value > 0.0) or value == float("inf"):
-        raise ArchiveError(f"{name} must be > 0 (got {value})")
+        raise CompactionError(f"{name} must be > 0 (got {value})")
+    return value
+
+
+def parse_non_negative_float(name: str, raw: str) -> float:
+    try:
+        value = float(raw.strip())
+    except ValueError as err:
+        raise CompactionError(f"{name} must be a non-negative number (got {raw!r})") from err
+    if not (value >= 0.0) or value == float("inf"):
+        raise CompactionError(f"{name} must be >= 0 (got {value})")
     return value
 
 
@@ -303,7 +324,7 @@ def parse_bool_env(name: str, raw: str) -> bool:
         return True
     if normalized in ("0", "false", "no"):
         return False
-    raise ArchiveError(f"{name} must be 0 or 1 (got {raw!r})")
+    raise CompactionError(f"{name} must be 0 or 1 (got {raw!r})")
 
 
 def validate_http_endpoint(url: str) -> str:
@@ -417,17 +438,32 @@ def load_config(
         if raw_cfg:
             cfg_path = Path(os.path.expanduser(raw_cfg))
 
-    compact_enabled = (
-        compact
-        if compact is not None
-        else parse_bool_env("MUSTER_COMPACT", source.get("MUSTER_COMPACT", "1"))
-    )
+    compact_config_error: str | None = None
+    compact_timeout = DEFAULT_COMPACT_TIMEOUT
+    compact_lock_wait = DEFAULT_COMPACT_LOCK_WAIT
+    if compact is not None:
+        compact_enabled = compact
+    else:
+        try:
+            compact_enabled = parse_bool_env("MUSTER_COMPACT", source.get("MUSTER_COMPACT", "1"))
+        except CompactionError as err:
+            compact_enabled = True
+            compact_config_error = str(err)
+
     surreal_endpoint = source.get("MUSTER_SURREAL_ENDPOINT", "http://127.0.0.1:8000").strip()
     compact_user = source.get("MUSTER_COMPACT_USER", "").strip() or COMPACT_USER
-    compact_timeout = parse_positive_float(
-        "MUSTER_COMPACT_TIMEOUT",
-        source.get("MUSTER_COMPACT_TIMEOUT", str(DEFAULT_COMPACT_TIMEOUT)),
-    )
+    if compact_enabled and compact_config_error is None:
+        try:
+            compact_timeout = parse_positive_float(
+                "MUSTER_COMPACT_TIMEOUT",
+                source.get("MUSTER_COMPACT_TIMEOUT", str(DEFAULT_COMPACT_TIMEOUT)),
+            )
+            compact_lock_wait = parse_non_negative_float(
+                "MUSTER_COMPACT_LOCK_WAIT",
+                source.get("MUSTER_COMPACT_LOCK_WAIT", str(DEFAULT_COMPACT_LOCK_WAIT)),
+            )
+        except CompactionError as err:
+            compact_config_error = str(err)
     raw_compact_pass = source.get("MUSTER_COMPACT_PASS_FILE", "").strip()
     if raw_compact_pass:
         compact_pass_file = Path(os.path.expanduser(raw_compact_pass))
@@ -450,6 +486,8 @@ def load_config(
         compact_pass_file=compact_pass_file,
         compact_user=compact_user,
         compact_timeout=compact_timeout,
+        compact_lock_wait=compact_lock_wait,
+        compact_config_error=compact_config_error,
     )
 
 
@@ -870,66 +908,157 @@ def _compact_table(endpoint: str, token: str, table: str, timeout: float) -> Non
         raise CompactionError(f"ALTER TABLE {table} COMPACT failed: {detail}")
 
 
+def _acquire_backup_lock(
+    lock_fd: int,
+    *,
+    wait_seconds: float,
+    retry_interval: float = COMPACT_LOCK_RETRY_INTERVAL,
+) -> bool:
+    """Acquires `.backup.lock` non-blocking, retrying up to `wait_seconds` before giving up."""
+    deadline = monotonic() + max(0.0, wait_seconds)
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - monotonic()
+            if remaining <= 0.0:
+                return False
+            sleep(min(retry_interval, remaining))
+
+
+def _record_compaction_attempt(
+    export_dir: Path,
+    *,
+    attempted_at: datetime,
+    status: str,
+    detail: str,
+) -> None:
+    """Writes `last_attempt` into `compaction.json`, preserving any prior successful run."""
+    receipt_path = export_dir / COMPACT_RECEIPT_FILENAME
+    payload: dict[str, object] = {"time": None}
+    try:
+        prior = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        prior = None
+    if isinstance(prior, dict):
+        prior_time = prior.get("time")
+        if isinstance(prior_time, str) and prior_time:
+            payload["time"] = prior_time
+            duration = prior.get("duration_seconds")
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                payload["duration_seconds"] = duration
+            tables = prior.get("tables")
+            if isinstance(tables, list) and all(isinstance(t, str) for t in tables):
+                payload["tables"] = tables
+    clean_detail = redact_tokens(detail).strip()[:COMPACT_ERROR_MAX_CHARS]
+    payload["last_attempt"] = {
+        "time": format_rfc3339(attempted_at),
+        "status": status,
+        "detail": clean_detail,
+    }
+    atomic_write_json(receipt_path, payload)
+
+
 def run_compaction(
     cfg: Config,
     *,
     now: datetime | None = None,
+    lock_retry_interval: float = COMPACT_LOCK_RETRY_INTERVAL,
 ) -> dict[str, object]:
     """Compacts `task` and `note` on a direct SurrealDB HTTP connection (GitHub #159).
 
-    Never overlaps the hourly export: takes a non-blocking exclusive lock on
-    `MUSTER_EXPORT_DIR/.backup.lock`, which `muster-backup` holds while exporting. If the
-    export holds the lock, skips without failing. Any compaction failure is returned as
-    `status="failed"` so the caller warns without failing the archive run.
+    Serializes with the hourly export via `MUSTER_EXPORT_DIR/.backup.lock`, retrying
+    non-blocking acquisition for up to `cfg.compact_lock_wait` seconds (default 600 s) before
+    skipping without failing. Any compaction failure is returned as `status="failed"` so the
+    caller warns without failing the archive run; `compaction.json` records `last_attempt`
+    while keeping any earlier successful timestamp so `muster doctor` surfaces the failure.
+    Note: if compaction exceeds `MUSTER_COMPACT_TIMEOUT` or the job is stopped, SurrealDB
+    finishes its in-flight compaction in the background after the lock is released.
     """
     if not cfg.compact:
         return {"status": "disabled"}
 
-    cfg.export_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(cfg.export_dir, 0o700)
-
+    attempted_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     lock_path = cfg.export_dir / BACKUP_LOCK_FILENAME
     lock_fd: int | None = None
     locked = False
     try:
+        if cfg.compact_config_error is not None:
+            raise CompactionError(cfg.compact_config_error)
+
         with deferred_stop():
             lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
         os.chmod(lock_path, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError:
+        if not _acquire_backup_lock(
+            lock_fd,
+            wait_seconds=cfg.compact_lock_wait,
+            retry_interval=lock_retry_interval,
+        ):
+            reason = (
+                f"hourly export held {lock_path} for {cfg.compact_lock_wait:g}s"
+                if cfg.compact_lock_wait > 0.0
+                else f"hourly export holds {lock_path}"
+            )
+            with contextlib.suppress(Exception):
+                _record_compaction_attempt(
+                    cfg.export_dir,
+                    attempted_at=attempted_at,
+                    status="skipped",
+                    detail=reason,
+                )
             return {
                 "status": "skipped",
-                "reason": f"hourly export holds {lock_path}",
+                "reason": reason,
             }
+        locked = True
 
-        try:
-            endpoint = validate_http_endpoint(cfg.surreal_endpoint)
-            if cfg.compact_pass_file is None:
-                raise CompactionError("no password file configured for table compaction")
-            password = read_password_file(cfg.compact_pass_file)
-            token = _signin_editor(endpoint, cfg.compact_user, password)
-            started = monotonic()
-            for table in COMPACT_TABLES:
-                _compact_table(endpoint, token, table, cfg.compact_timeout)
-            duration = round(max(0.0, monotonic() - started), 3)
-            completed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-            receipt: dict[str, object] = {
-                "time": format_rfc3339(completed_at),
-                "duration_seconds": duration,
-                "tables": list(COMPACT_TABLES),
-            }
-            atomic_write_json(cfg.export_dir / COMPACT_RECEIPT_FILENAME, receipt)
-            return {
-                "status": "ok",
-                **receipt,
-            }
-        except (CompactionError, OSError) as err:
-            return {
-                "status": "failed",
-                "error": redact_tokens(str(err)),
-            }
+        endpoint = validate_http_endpoint(cfg.surreal_endpoint)
+        if cfg.compact_pass_file is None:
+            raise CompactionError("no password file configured for table compaction")
+        password = read_password_file(cfg.compact_pass_file)
+        token = _signin_editor(endpoint, cfg.compact_user, password)
+        started = monotonic()
+        for table in COMPACT_TABLES:
+            _compact_table(endpoint, token, table, cfg.compact_timeout)
+        duration = round(max(0.0, monotonic() - started), 3)
+        completed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        receipt: dict[str, object] = {
+            "time": format_rfc3339(completed_at),
+            "duration_seconds": duration,
+            "tables": list(COMPACT_TABLES),
+        }
+        atomic_write_json(cfg.export_dir / COMPACT_RECEIPT_FILENAME, receipt)
+        return {
+            "status": "ok",
+            **receipt,
+        }
+    except CompactionError as err:
+        msg = redact_tokens(str(err))
+        with contextlib.suppress(Exception):
+            _record_compaction_attempt(
+                cfg.export_dir,
+                attempted_at=attempted_at,
+                status="failed",
+                detail=msg,
+            )
+        return {
+            "status": "failed",
+            "error": msg,
+        }
+    except Exception as err:  # Not `Stopped`, a `SystemExit`: a stop still ends the run.
+        msg = redact_tokens(f"{type(err).__name__}: {err}")
+        with contextlib.suppress(Exception):
+            _record_compaction_attempt(
+                cfg.export_dir,
+                attempted_at=attempted_at,
+                status="failed",
+                detail=msg,
+            )
+        return {
+            "status": "failed",
+            "error": msg,
+        }
     finally:
         if lock_fd is not None:
             try:

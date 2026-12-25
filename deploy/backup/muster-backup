@@ -90,7 +90,7 @@ FEED_PAGE = 1000
 EXIT_FAILED = 1
 # The CLI's and `musterd admin`'s "busy" (docs/cli-and-api.md).
 EXIT_BUSY = 5
-# Shared with `archive-events`'s monthly table compaction so compaction never overlaps an export.
+# Shared with `archive-events`'s monthly table compaction to serialize compaction with exports.
 BACKUP_LOCK_FILENAME = ".backup.lock"
 
 # `.zst.age` encrypted, `.gz` with `MUSTER_ENCRYPT=0`.

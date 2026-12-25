@@ -498,7 +498,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             if line.strip() and not line.strip().startswith("#")
         ]
         self.assertIn("Type=oneshot", service_lines)
-        self.assertIn("TimeoutStartSec=30min", service_lines)
+        self.assertIn("TimeoutStartSec=2h", service_lines)
         self.assertIn("KillMode=mixed", service_lines)
         self.assertIn(
             "LoadCredential=musterd.pass:%h/.config/muster/musterd.pass", service_lines
@@ -1281,6 +1281,43 @@ def _start_fake_surreal_http(
     return f"http://127.0.0.1:{port}", recorded
 
 
+def _start_raw_tcp_server(test: unittest.TestCase, payload: bytes) -> str:
+    """Starts a raw loopback TCP server that sends `payload` and closes on each connection."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(5)
+    port = sock.getsockname()[1]
+    stop_ev = threading.Event()
+
+    def serve() -> None:
+        sock.settimeout(0.1)
+        while not stop_ev.is_set():
+            try:
+                conn, _ = sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(1.0)
+                with contextlib.suppress(OSError):
+                    conn.recv(4096)
+                with contextlib.suppress(OSError):
+                    conn.sendall(payload)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def stop() -> None:
+        stop_ev.set()
+        sock.close()
+        thread.join(timeout=5)
+
+    test.addCleanup(stop)
+    return f"http://127.0.0.1:{port}"
+
+
 def _resolve_surreal_bin() -> str | None:
     explicit = os.environ.get("MUSTER_SURREAL_BIN", "").strip()
     if explicit:
@@ -1365,8 +1402,9 @@ class CompactionTests(unittest.TestCase):
                 self.assertRegex(receipt["time"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
     def test_compaction_skipped_while_hourly_export_holds_lock(self) -> None:
-        """If `muster-backup` holds `.backup.lock`, compaction is skipped with a warning,
-        archiving still succeeds, no SQL is sent, and any prior receipt stays intact."""
+        """If `muster-backup` holds `.backup.lock` past the lock-wait budget, compaction is
+        skipped with a warning, archiving still succeeds, no SQL is sent, and `compaction.json`
+        keeps the prior success timestamp while recording the skipped `last_attempt`."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             export_dir = root / "exports"
@@ -1380,7 +1418,11 @@ class CompactionTests(unittest.TestCase):
             receipt_path.write_text(json.dumps(prior_receipt) + "\n", encoding="utf-8")
 
             endpoint, recorded = _start_fake_surreal_http(self)
-            env = {**self._base_env(root), "MUSTER_SURREAL_ENDPOINT": endpoint}
+            env = {
+                **self._base_env(root),
+                "MUSTER_SURREAL_ENDPOINT": endpoint,
+                "MUSTER_COMPACT_LOCK_WAIT": "0.1",
+            }
 
             lock_path = export_dir / ma.BACKUP_LOCK_FILENAME
             lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -1400,9 +1442,107 @@ class CompactionTests(unittest.TestCase):
 
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
-            self.assertIn("warning: skipped table compaction: hourly export holds", proc.stderr)
+            self.assertIn("warning: skipped table compaction: hourly export held", proc.stderr)
             self.assertEqual(recorded, [])
-            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), prior_receipt)
+            saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["time"], prior_receipt["time"])
+            self.assertEqual(saved["duration_seconds"], prior_receipt["duration_seconds"])
+            self.assertEqual(saved["tables"], prior_receipt["tables"])
+            self.assertEqual(saved["last_attempt"]["status"], "skipped")
+            self.assertIn("hourly export held", saved["last_attempt"]["detail"])
+
+    def test_compaction_retries_lock_and_succeeds_when_export_finishes(self) -> None:
+        """If `muster-backup` releases `.backup.lock` within the wait budget, compaction
+        acquires the lock on retry and runs instead of losing the month."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "exports"
+            export_dir.mkdir(mode=0o700)
+            endpoint, recorded = _start_fake_surreal_http(self)
+            pass_file = root / "musterd.pass"
+            pass_file.write_text("editor-pass-123\n", encoding="utf-8")
+            os.chmod(pass_file, 0o600)
+
+            lock_path = export_dir / ma.BACKUP_LOCK_FILENAME
+            lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+            self.addCleanup(os.close, lock_fd)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+            def release_soon() -> None:
+                time.sleep(0.12)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+            releaser = threading.Thread(target=release_soon, daemon=True)
+            releaser.start()
+
+            cfg = ma.Config(
+                export_dir=export_dir,
+                age_recipient=FAKE_RECIPIENT,
+                musterd_bin="unused",
+                age_bin="unused",
+                zstd_bin="unused",
+                batch_size=100,
+                musterd_config=None,
+                direct=False,
+                compact=True,
+                surreal_endpoint=endpoint,
+                compact_pass_file=pass_file,
+                compact_lock_wait=2.0,
+            )
+            result = ma.run_compaction(cfg, lock_retry_interval=0.05)
+            releaser.join(timeout=5.0)
+            self.assertEqual(result["status"], "ok")
+            sql_queries = [r["query"] for r in recorded if r["path"] == "/sql"]
+            self.assertEqual(
+                sql_queries,
+                ["ALTER TABLE task COMPACT;", "ALTER TABLE note COMPACT;"],
+            )
+            saved = json.loads(
+                (export_dir / ma.COMPACT_RECEIPT_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertIsInstance(saved["time"], str)
+            self.assertNotIn("last_attempt", saved)
+
+    def test_first_compaction_failure_writes_receipt_and_later_success_clears_it(self) -> None:
+        """When the very first compaction attempt fails, `compaction.json` records `time: null`
+        and `last_attempt` so `muster doctor` warns instead of staying silent; a subsequent
+        successful archive run clears `last_attempt`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self._base_env(root, events={"cutoff": "2025-12-09T02:00:00Z", "events": []})
+            env["MUSTER_SURREAL_ENDPOINT"] = "http://127.0.0.1:1"
+            failed = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT_PATH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(failed.returncode, 0, failed.stderr)
+            self.assertIn("archive-events: warning: table compaction failed:", failed.stderr)
+            receipt_path = root / "exports" / ma.COMPACT_RECEIPT_FILENAME
+            first_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertIsNone(first_receipt["time"])
+            self.assertEqual(first_receipt["last_attempt"]["status"], "failed")
+            self.assertIn("cannot reach SurrealDB", first_receipt["last_attempt"]["detail"])
+
+            endpoint, _ = _start_fake_surreal_http(self)
+            env["MUSTER_SURREAL_ENDPOINT"] = endpoint
+            recovered = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT_PATH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(recovered.stderr, "")
+            second_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertIsInstance(second_receipt["time"], str)
+            self.assertEqual(second_receipt["tables"], ["task", "note"])
+            self.assertNotIn("last_attempt", second_receipt)
 
     def test_hourly_backup_waits_while_compaction_holds_lock(self) -> None:
         """Compaction and `muster-backup` share `.backup.lock`: a backup started while
@@ -1489,16 +1629,35 @@ class CompactionTests(unittest.TestCase):
             self.assertEqual(backup_saw_compact_done, [True])
 
     def test_compaction_failure_warns_without_failing_archive_run(self) -> None:
-        """Any compaction failure logs a warning (never leaking the password), preserves any
-        earlier receipt, and still exits 0 once archiving succeeded."""
-        cases = (
+        """Every compaction failure (including unopenable `.backup.lock` and non-OSError
+        `http.client` faults) logs a warning with no traceback and never leaks the password,
+        keeps any earlier successful timestamp in `compaction.json` alongside `last_attempt`,
+        and still exits 0 once archiving succeeded."""
+        cases: list[tuple[str, dict[str, object] | None, object, str]] = [
             ("sql_error", {"fail_table": "note"}, None, "ALTER TABLE note COMPACT failed"),
             ("auth_error", {"signin_status": 403}, None, "failed with HTTP 403"),
             ("unreachable", None, "http://127.0.0.1:1", "cannot reach SurrealDB"),
             ("missing_pass", {}, "missing_pass", "cannot open password file"),
             ("bad_pass_mode", {}, "bad_pass_mode", "has mode 0644"),
             ("ws_endpoint", {}, "ws://127.0.0.1:8000", "must use http://"),
-        )
+            ("lock_is_dir", {}, "lock_is_dir", "IsADirectoryError"),
+            ("host_space", None, "http://127.0.0.1 :8000", "InvalidURL"),
+            (
+                "truncated_reply",
+                None,
+                ("raw_tcp", b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"tok"),
+                "IncompleteRead",
+            ),
+            (
+                "bad_status_line",
+                None,
+                ("raw_tcp", b"NOT-HTTP\r\n\r\n"),
+                "BadStatusLine",
+            ),
+        ]
+        if os.geteuid() != 0:
+            cases.append(("lock_unwritable", {}, "lock_unwritable", "PermissionError"))
+
         for name, server_kw, override, expected_msg in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -1520,23 +1679,91 @@ class CompactionTests(unittest.TestCase):
                     Path(env["MUSTER_COMPACT_PASS_FILE"]).unlink()
                 elif override == "bad_pass_mode":
                     os.chmod(env["MUSTER_COMPACT_PASS_FILE"], 0o644)
+                elif override == "lock_is_dir":
+                    (export_dir / ma.BACKUP_LOCK_FILENAME).mkdir()
+                elif override == "lock_unwritable":
+                    lock_path = export_dir / ma.BACKUP_LOCK_FILENAME
+                    lock_path.write_text("", encoding="utf-8")
+                    os.chmod(lock_path, 0o000)
+                elif isinstance(override, tuple) and override[0] == "raw_tcp":
+                    env["MUSTER_SURREAL_ENDPOINT"] = _start_raw_tcp_server(self, override[1])
                 elif isinstance(override, str):
                     env["MUSTER_SURREAL_ENDPOINT"] = override
 
-                proc = subprocess.run(
-                    [sys.executable, "-I", str(SCRIPT_PATH)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-I", str(SCRIPT_PATH)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                finally:
+                    if override == "lock_unwritable":
+                        os.chmod(export_dir / ma.BACKUP_LOCK_FILENAME, 0o600)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
                 self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
                 self.assertIn("archive-events: warning: table compaction failed:", proc.stderr)
                 self.assertIn(expected_msg, proc.stderr)
                 self.assertNotIn("editor-pass-123", proc.stderr)
-                self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), prior)
+                saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["time"], prior["time"])
+                self.assertEqual(saved["duration_seconds"], prior["duration_seconds"])
+                self.assertEqual(saved["tables"], prior["tables"])
+                self.assertEqual(saved["last_attempt"]["status"], "failed")
+                self.assertIn(expected_msg, saved["last_attempt"]["detail"])
+
+    def test_compaction_timeout_warns_skips_second_table_and_releases_lock(self) -> None:
+        """`MUSTER_COMPACT_TIMEOUT` bounds each table's `/sql` call: a hung server times out
+        promptly, warns without failing the archive run, skips the remaining table, records
+        `last_attempt` in `compaction.json`, and releases `.backup.lock`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            started = threading.Event()
+            release = threading.Event()
+            self.addCleanup(release.set)
+            endpoint, recorded = _start_fake_surreal_http(
+                self, on_sql=started, release_sql=release
+            )
+            env = {
+                **self._base_env(root),
+                "MUSTER_SURREAL_ENDPOINT": endpoint,
+                "MUSTER_COMPACT_TIMEOUT": "0.25",
+            }
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT_PATH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertTrue(started.is_set(), "compaction never reached /sql")
+            self.assertLess(elapsed, 5.0, "MUSTER_COMPACT_TIMEOUT was not enforced")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
+            self.assertIn("did not answer within 0.25s", proc.stderr)
+            sql_queries = [r["query"] for r in recorded if r["path"] == "/sql"]
+            self.assertEqual(sql_queries, ["ALTER TABLE task COMPACT;"])
+
+            receipt = json.loads(
+                (root / "exports" / ma.COMPACT_RECEIPT_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertIsNone(receipt["time"])
+            self.assertEqual(receipt["last_attempt"]["status"], "failed")
+            self.assertIn("did not answer within 0.25s", receipt["last_attempt"]["detail"])
+
+            lock_fd = os.open(root / "exports" / ma.BACKUP_LOCK_FILENAME, os.O_WRONLY)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     def test_credentials_directory_and_config_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1555,17 +1782,75 @@ class CompactionTests(unittest.TestCase):
                 }
             )
             self.assertTrue(cfg.compact)
+            self.assertIsNone(cfg.compact_config_error)
             self.assertEqual(cfg.compact_pass_file, cred_pass)
             self.assertEqual(ma.read_password_file(cred_pass), "cred-secret-456")
 
-            with self.assertRaises(ma.ArchiveError):
-                ma.load_config({"MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT, "MUSTER_COMPACT": "maybe"})
-            with self.assertRaises(ma.ArchiveError):
-                ma.load_config({"MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT, "MUSTER_COMPACT_TIMEOUT": "0"})
+            # Bad compaction settings warn and skip compaction only; they never stop archiving.
+            bad_cases = (
+                ("compact_on", {"MUSTER_COMPACT": "on"}, "MUSTER_COMPACT must be 0 or 1"),
+                ("compact_empty", {"MUSTER_COMPACT": ""}, "MUSTER_COMPACT must be 0 or 1"),
+                (
+                    "timeout_suffix",
+                    {"MUSTER_COMPACT_TIMEOUT": "10m"},
+                    "MUSTER_COMPACT_TIMEOUT must be a positive number",
+                ),
+                (
+                    "timeout_empty",
+                    {"MUSTER_COMPACT_TIMEOUT": ""},
+                    "MUSTER_COMPACT_TIMEOUT must be a positive number",
+                ),
+                (
+                    "timeout_zero",
+                    {"MUSTER_COMPACT_TIMEOUT": "0"},
+                    "MUSTER_COMPACT_TIMEOUT must be > 0",
+                ),
+                (
+                    "lock_wait_negative",
+                    {"MUSTER_COMPACT_LOCK_WAIT": "-1"},
+                    "MUSTER_COMPACT_LOCK_WAIT must be >= 0",
+                ),
+            )
+            for label, bad_env, expected_msg in bad_cases:
+                with self.subTest(case=label), tempfile.TemporaryDirectory() as case_tmp:
+                    case_root = Path(case_tmp)
+                    endpoint, recorded = _start_fake_surreal_http(self)
+                    env = {
+                        **self._base_env(case_root),
+                        "MUSTER_SURREAL_ENDPOINT": endpoint,
+                        **bad_env,
+                    }
+                    proc = subprocess.run(
+                        [sys.executable, "-I", str(SCRIPT_PATH)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
+                    self.assertIn("archive-events: warning: table compaction failed:", proc.stderr)
+                    self.assertIn(expected_msg, proc.stderr)
+                    self.assertEqual(recorded, [])
+                    receipt = json.loads(
+                        (case_root / "exports" / ma.COMPACT_RECEIPT_FILENAME).read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                    self.assertIsNone(receipt["time"])
+                    self.assertEqual(receipt["last_attempt"]["status"], "failed")
+                    self.assertIn(expected_msg, receipt["last_attempt"]["detail"])
 
-            # --no-compact skips compaction without touching SurrealDB or writing a receipt.
+            # --no-compact disables compaction cleanly even with invalid compaction env vars.
             endpoint, recorded = _start_fake_surreal_http(self)
-            env = {**self._base_env(root), "MUSTER_SURREAL_ENDPOINT": endpoint}
+            env = {
+                **self._base_env(root),
+                "MUSTER_SURREAL_ENDPOINT": endpoint,
+                "MUSTER_COMPACT": "on",
+                "MUSTER_COMPACT_TIMEOUT": "10m",
+            }
             proc = subprocess.run(
                 [sys.executable, "-I", str(SCRIPT_PATH), "--no-compact"],
                 env=env,
