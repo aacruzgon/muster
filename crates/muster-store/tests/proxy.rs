@@ -370,7 +370,10 @@ fn the_ready_scan_outlasts_a_calls_deadline() {
             limit: core::num::NonZeroU32::MAX,
         };
         let refused = store.ready(&all, Timestamp::now()).await.unwrap_err();
-        assert!(matches!(refused, StoreError::Unavailable(_)), "{refused:?}");
+        assert!(
+            matches!(&refused, StoreError::Unavailable(e) if e.is::<TransactionTimedOut>()),
+            "{refused:?}"
+        );
         holding.abort();
     });
 }
