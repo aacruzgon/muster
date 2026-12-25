@@ -30,7 +30,7 @@ Crash-safety protocol (no loss and no duplicates across a crash at any point):
      `MUSTER_EXPORT_DIR/.backup.lock`. If the hourly export holds that lock, retry
      non-blocking acquisition for a bounded time (every 5 s for up to 10 minutes by
      default) before skipping with a warning. Log duration and record `compaction.json`
-     for `muster doctor` (recording `last_attempt` on failure or skip while keeping any
+     for `muster doctor` (recording `last_attempt` on failure, skip or stop while keeping any
      prior successful compaction timestamp). Any compaction failure or invalid compaction
      setting warns without failing the archive run. If compaction exceeds
      `MUSTER_COMPACT_TIMEOUT` or the job is stopped, SurrealDB finishes its in-flight
@@ -69,7 +69,8 @@ import urllib.error
 import urllib.request
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
-URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/'\"<>?#]+)@")
+URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>]+)@")
+ENDPOINT_USERINFO_RE = re.compile(r"\A((?:https?|wss?)://)?.*@", re.IGNORECASE | re.DOTALL)
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -270,23 +271,9 @@ def say(line: str, stream: TextIO | None) -> None:
 
 
 def sanitize_endpoint(url: str) -> str:
-    """Strips any userinfo (`user:pass@`) from a URL or authority before logging or saving."""
-    if "://" in url:
-        scheme, rest = url.split("://", 1)
-        prefix = f"{scheme}://"
-    else:
-        prefix = ""
-        rest = url
-    cut = len(rest)
-    for sep in ("/", "?", "#"):
-        idx = rest.find(sep)
-        if idx != -1 and idx < cut:
-            cut = idx
-    authority, suffix = rest[:cut], rest[cut:]
-    if "@" in authority:
-        _, hostport = authority.rsplit("@", 1)
-        return f"{prefix}<redacted>@{hostport}{suffix}"
-    return url
+    """Replaces everything before the last `@` but a known scheme, before logging or saving: an
+    unescaped `/`, `?` or `#` in a password would otherwise end the authority too early."""
+    return ENDPOINT_USERINFO_RE.sub(r"\1<redacted>@", url)
 
 
 def redact_tokens(text: str) -> str:
@@ -995,8 +982,8 @@ def run_compaction(
     non-blocking acquisition for up to `cfg.compact_lock_wait` seconds (default 600 s) before
     skipping without failing. Any compaction failure is returned as `status="failed"` so the
     caller warns without failing the archive run; `compaction.json` records `last_attempt`
-    while keeping any earlier successful timestamp so `muster doctor` surfaces the failure.
-    Note: if compaction exceeds `MUSTER_COMPACT_TIMEOUT` or the job is stopped, SurrealDB
+    on failure, skip or signal stop while keeping any earlier successful timestamp so `muster
+    doctor` surfaces it. Note: if compaction exceeds `MUSTER_COMPACT_TIMEOUT` or the job is stopped, SurrealDB
     finishes its in-flight compaction in the background after the lock is released.
     """
     if not cfg.compact:

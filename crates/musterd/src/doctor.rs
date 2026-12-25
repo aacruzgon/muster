@@ -1068,9 +1068,7 @@ fn redact_url_userinfo(text: &str) -> String {
         out.push_str(&rest[..after_scheme]);
         let tail = &rest[after_scheme..];
         let auth_end = tail
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')')
-            })
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')'))
             .unwrap_or(tail.len());
         let authority = &tail[..auth_end];
         if let Some(at) = authority.rfind('@') {

@@ -104,6 +104,7 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 # its throwaway SurrealDB.
 STOP_GRACE_SECONDS = 5.0
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
+ENDPOINT_USERINFO_RE = re.compile(r"\A((?:https?|wss?)://)?.*@", re.IGNORECASE | re.DOTALL)
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
 
 
@@ -350,6 +351,12 @@ def say(line: str, stream: TextIO | None) -> None:
             os.close(devnull)
 
 
+def sanitize_endpoint(url: str) -> str:
+    """Replaces everything before the last `@` but a known scheme, before logging or saving: an
+    unescaped `/`, `?` or `#` in a password would otherwise end the authority too early."""
+    return ENDPOINT_USERINFO_RE.sub(r"\1<redacted>@", url)
+
+
 def redact_tokens(text: str) -> str:
     """Redacts any run of 64+ hex digits (claim tokens, token hashes)."""
     return HEX_SECRET_RE.sub("<redacted>", text)
@@ -372,21 +379,22 @@ def validate_recipient(recipient: str) -> str:
 
 def validate_http_endpoint(url: str) -> str:
     url = url.strip().rstrip("/")
+    safe_url = sanitize_endpoint(url)
     if not url.startswith("http://"):
         raise BackupError(
-            f"MUSTER_SURREAL_ENDPOINT must use http:// (got {url!r}); "
+            f"MUSTER_SURREAL_ENDPOINT must use http:// (got {safe_url!r}); "
             "SurrealDB 4.0.1 refuses export over ws://"
         )
     authority = url[len("http://") :]
     if not authority or "/" in authority or "@" in authority or ":" not in authority:
-        raise BackupError(f"MUSTER_SURREAL_ENDPOINT must be http://host:port (got {url!r})")
+        raise BackupError(f"MUSTER_SURREAL_ENDPOINT must be http://host:port (got {safe_url!r})")
     host, port_str = authority.rsplit(":", 1)
     try:
         port = int(port_str)
     except ValueError as err:
-        raise BackupError(f"invalid port in MUSTER_SURREAL_ENDPOINT {url!r}") from err
+        raise BackupError(f"invalid port in MUSTER_SURREAL_ENDPOINT {safe_url!r}") from err
     if not host or not (1 <= port <= 65535):
-        raise BackupError(f"invalid host or port in MUSTER_SURREAL_ENDPOINT {url!r}")
+        raise BackupError(f"invalid host or port in MUSTER_SURREAL_ENDPOINT {safe_url!r}")
     return url
 
 

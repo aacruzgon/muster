@@ -1548,11 +1548,12 @@ async fn compaction_check_handles_stopped_attempt_and_redacts_url_userinfo() {
         stopped.detail
     );
 
-    // Even if compaction.json holds a URL with userinfo, doctor redacts it.
+    // Even if compaction.json holds a URL with userinfo (including `/`, `?`, `#`, or `@` in
+    // the password), doctor redacts it.
     std::fs::write(
         &receipt,
         format!(
-            r#"{{"time":null,"last_attempt":{{"time":"{stopped_at}","status":"failed","detail":"got 'http://musterd:secret-in-url@127.0.0.1:8000' and https://u:p@ss-secret@127.0.0.1:8000/sql (ok: http://127.0.0.1:8000)"}}}}"#
+            r#"{{"time":null,"last_attempt":{{"time":"{stopped_at}","status":"failed","detail":"got 'http://musterd:secret-in-url@127.0.0.1:8000', 'http://musterd:p/slash?q#hash-secret@127.0.0.1:8000' and https://u:p@ss-secret@127.0.0.1:8000/sql (ok: http://127.0.0.1:8000)"}}}}"#
         ),
     )
     .unwrap();
@@ -1562,16 +1563,13 @@ async fn compaction_check_handles_stopped_attempt_and_redacts_url_userinfo() {
         .find(|c| c.check == DoctorCheck::Compaction)
         .unwrap();
     assert_eq!(redacted.level, CheckLevel::Warn, "{}", redacted.detail);
-    assert!(
-        !redacted.detail.contains("secret-in-url"),
-        "{}",
-        redacted.detail
-    );
-    assert!(
-        !redacted.detail.contains("p@ss-secret"),
-        "{}",
-        redacted.detail
-    );
+    for secret in ["secret-in-url", "slash?q#hash-secret", "p@ss-secret"] {
+        assert!(
+            !redacted.detail.contains(secret),
+            "{secret} leaked in {}",
+            redacted.detail
+        );
+    }
     assert!(
         redacted.detail.contains("http://<redacted>@127.0.0.1:8000"),
         "{}",

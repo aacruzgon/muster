@@ -232,6 +232,16 @@ class PasswordAndConfigTests(unittest.TestCase):
         with self.assertRaises(mb.BackupError):
             mb.load_config({**base_env, "MUSTER_SURREAL_ENDPOINT": "ws://127.0.0.1:8000"})
 
+        # A password written into the endpoint is refused and never repeated.
+        for scheme in ("http", "ws"):
+            for secret in ("url-secret-789", "p@url-secret-789", "p/url-secret-789", "p?url-secret-789"):
+                with self.subTest(scheme=scheme, secret=secret):
+                    endpoint = f"{scheme}://backup:{secret}@127.0.0.1:8000"
+                    with self.assertRaises(mb.BackupError) as refused:
+                        mb.load_config({**base_env, "MUSTER_SURREAL_ENDPOINT": endpoint})
+                    self.assertNotIn("url-secret-789", str(refused.exception))
+                    self.assertIn(f"{scheme}://<redacted>@127.0.0.1:8000", str(refused.exception))
+
         # Private key in recipient is refused.
         with self.assertRaises(mb.BackupError):
             mb.load_config({**base_env, "MUSTER_AGE_RECIPIENT": "AGE-SECRET-KEY-1QQQQQQQQ"})

@@ -1664,6 +1664,24 @@ class CompactionTests(unittest.TestCase):
                 "http://musterd:url secret 789@127.0.0.1:8000",
                 "http://<redacted>@127.0.0.1:8000",
             ),
+            (
+                "userinfo_slash_in_pass",
+                None,
+                "http://musterd:p/url-secret-789@127.0.0.1:8000",
+                "http://<redacted>@127.0.0.1:8000",
+            ),
+            (
+                "userinfo_question_in_pass",
+                None,
+                "http://musterd:p?url-secret-789@127.0.0.1:8000",
+                "http://<redacted>@127.0.0.1:8000",
+            ),
+            (
+                "userinfo_hash_in_pass",
+                None,
+                "http://musterd:p#url-secret-789@127.0.0.1:8000",
+                "http://<redacted>@127.0.0.1:8000",
+            ),
             ("lock_is_dir", {}, "lock_is_dir", "IsADirectoryError"),
             ("host_space", None, "http://127.0.0.1 :8000", "InvalidURL"),
             (
