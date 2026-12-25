@@ -77,8 +77,8 @@ pub const SERVER_MACHINE: &str = "musterd";
 /// the CLI's 2.5-second attempt, far above a healthy transaction.
 pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long an export may hold its read-only snapshot open, from its `begin` to its last
-/// page (docs/concurrency.md, "Every store call has a deadline"): each of its pages is still
+/// How long an export, or the notifier's ready scan (`Store::ready_revisions`), may hold its
+/// read-only snapshot open, from its `begin` to its last page (docs/concurrency.md, "Every store call has a deadline"): each of its pages is still
 /// one read within [`ConnectOptions::transaction_timeout`]. It is a minute under the 5 minutes
 /// of [`SessionPolicy::renew_before`]'s default: the session an export begins on has that long
 /// left, less the few seconds its sign-in and `begin` may take, so its token outlives the

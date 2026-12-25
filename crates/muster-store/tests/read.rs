@@ -2713,19 +2713,19 @@ fn ready_prunes_tasks_deferred_past_now_and_lists_them_when_the_deferral_ends() 
 }
 
 /// The prune is in the query, not left to `assess`: both of `ready`'s queries say it, the one
-/// across every project in each status page it merges.
+/// across every project once, for `live_page!` to put in each range it merges.
 #[test]
 fn both_ready_queries_prune_the_deferred() {
     const PRUNE: &str = "(defer_until = NONE OR defer_until <= $now)";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
     let source = std::fs::read_to_string(path).unwrap();
-    for (name, pages) in [("READY_IN_PROJECT", 1), ("READY_EVERYWHERE", 2)] {
+    for name in ["READY_IN_PROJECT", "READY_EVERYWHERE"] {
         let found: Vec<&str> = source
             .split("const ")
             .filter(|c| c.starts_with(name))
             .collect();
         assert_eq!(found.len(), 1, "{name}");
         let query = found[0].split_once(';').unwrap().0;
-        assert_eq!(query.matches(PRUNE).count(), pages, "{query}");
+        assert_eq!(query.matches(PRUNE).count(), 1, "{query}");
     }
 }

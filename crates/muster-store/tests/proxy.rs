@@ -306,3 +306,49 @@ fn a_write_cut_short_is_not_applied() {
         assert_eq!(requests(&server).await, 1, "half a request writes nothing");
     });
 }
+
+/// The notifier's ready scan reads every candidate, so its pages have a call's time each and not
+/// together: with 2,000 ready tasks behind a slow connection, the pages take longer than the store's
+/// deadline, and the scan still lists every task (GitHub #353). Control: `ready` of
+/// the same tasks, one call, runs past its deadline.
+#[test]
+fn the_ready_scan_outlasts_a_calls_deadline() {
+    const TASKS: usize = 2000;
+    run(|| async {
+        let Some((server, proxy, store)) = proxied().await else {
+            return;
+        };
+        server
+            .sql(&format!(
+                "CREATE project:scan SET name = 'scan'; \
+                 INSERT INTO task array::map(array::range(1, {}), |$n| {{ \
+                   id: type::record('task', ['scan', $n]), project: project:scan, \
+                   title: 'ready', priority: $n % 5 }}) RETURN NONE;",
+                TASKS + 1
+            ))
+            .await
+            .unwrap();
+        // Each way, and again for each piece of a page's reply: a page takes a fraction of the
+        // deadline, and the 11 together more than it.
+        proxy.delay(Duration::from_millis(35));
+        let started = Instant::now();
+        let scanned = store.ready_revisions(Timestamp::now()).await.unwrap();
+        assert!(started.elapsed() > muster_store::TRANSACTION_TIMEOUT);
+        assert_eq!(scanned.len(), TASKS);
+        assert!(
+            scanned.is_sorted_by(|a, b| a.0 < b.0),
+            "in id order, once each"
+        );
+
+        let all = muster_store::ReadyQuery {
+            project: None,
+            labels: std::collections::BTreeSet::new(),
+            limit: core::num::NonZeroU32::MAX,
+        };
+        let refused = store.ready(&all, Timestamp::now()).await.unwrap_err();
+        assert!(
+            matches!(refused, muster_store::StoreError::Unavailable(_)),
+            "{refused:?}"
+        );
+    });
+}

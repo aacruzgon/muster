@@ -1396,7 +1396,9 @@ pub trait Store: Send + Sync {
     /// SurrealDB store reads them without their large fields (body, report, acceptance,
     /// files), so the reply grows with how many tasks are ready and not with their text:
     /// hundreds of ready tasks with 1 MiB bodies, read whole, were a reply past the SDK's
-    /// 64 MiB limit, which reset the connection every request shared (GitHub #459).
+    /// 64 MiB limit, which reset the connection every request shared (GitHub #459). It also
+    /// gives each page of them a call's time, not the whole list ([`EXPORT_TIMEOUT`] bounds
+    /// that), so a database with many live tasks can still be scanned (GitHub #353).
     fn ready_revisions(
         &self,
         now: Timestamp,
