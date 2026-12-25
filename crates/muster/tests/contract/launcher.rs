@@ -30,10 +30,15 @@ const MUSTER: &str = env!("CARGO_BIN_EXE_muster");
 /// Longer than anything here takes, on a loaded CI machine.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// Waits until `stop` exists, for at most 30 s so that a failed test leaves nothing
-/// running.
-const UNTIL_STOPPED: &str =
-    r#"i=0; while [ ! -e "$OUT/stop" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done"#;
+/// How many times a helper process looks for `$OUT/stop`, 50 ms apart, before it gives up:
+/// `$LOOKS`. Five times [`PATIENCE`], so it outlives every wait of its test, and a stall is
+/// never taken for a signal that didn't come (GitHub #848). It gives up at all only for a test
+/// that was itself killed: any other one, failed or not, stops its helpers (`Bench::drop`).
+const LOOKS: u64 = 5 * PATIENCE.as_secs() * 20;
+
+/// Waits until `stop` exists. Its process id goes to `$OUT/pids`, for `Bench::drop`.
+const UNTIL_STOPPED: &str = r#"echo $$ >> "$OUT/pids"; i=0
+    while [ ! -e "$OUT/stop" ] && [ $i -lt "$LOOKS" ]; do sleep 0.05; i=$((i+1)); done"#;
 
 /// Logs each signal it gets to `$OUT/signals`.
 const LOG_SIGNALS: &str =
@@ -84,6 +89,7 @@ impl Bench {
             .env("XDG_CONFIG_HOME", self.rig.config_home())
             .env("TMPDIR", self.tmp())
             .env("OUT", self.out.path())
+            .env("LOOKS", LOOKS.to_string())
             .env("MUSTER", MUSTER)
             .current_dir(self.rig.work())
             .stdin(Stdio::null())
@@ -92,9 +98,21 @@ impl Bench {
         command
     }
 
+    /// The binary, started with `SIGHUP` at its default: `muster run` leaves an ignored one
+    /// ignored, and a test run under `nohup` inherits it so. `exec` keeps the process id.
+    fn muster(&self) -> Command {
+        let mut command = self.command("perl");
+        command.args([
+            "-e",
+            r#"$SIG{HUP} = "DEFAULT"; exec @ARGV or die $!"#,
+            MUSTER,
+        ]);
+        command
+    }
+
     /// `muster run --agent w-1 OPTIONS -- sh -c SCRIPT`.
     fn muster_run(&self, options: &[&str], script: &str) -> Command {
-        let mut command = self.command(MUSTER);
+        let mut command = self.muster();
         command
             .args(["run", "--agent", "w-1"])
             .args(options)
@@ -163,6 +181,40 @@ impl Bench {
         assert_eq!(notes.len(), 1, "{notes:?}");
         (*notes[0].kind.known().unwrap(), notes[0].body.clone())
     }
+}
+
+/// Stops the helper processes the test started and waits until they are gone, so that none
+/// outlives it, even when it failed. Those that ran under a `muster run` or a terminal that is
+/// gone aren't this process's children: it can only see them end.
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.stop();
+        let pids = self.read("pids");
+        let start = Instant::now();
+        while pids.lines().any(is_alive) {
+            if start.elapsed() >= PATIENCE {
+                // A second panic would abort the test binary and hide the first.
+                assert!(
+                    thread::panicking(),
+                    "a helper process outlived its test: {pids:?}"
+                );
+                return;
+            }
+            // An orphaned `muster run` records its command's exit, for which the clock moves.
+            self.rig.advance(SignedDuration::from_millis(10));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Whether the process `pid` still runs: a zombie doesn't.
+fn is_alive(pid: &str) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&out.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
 struct SetOnDrop<'a>(&'a AtomicBool);
@@ -796,7 +848,7 @@ fn a_command_that_ignores_sigterm_after_a_lost_lease_is_killed_10_s_later() {
         (running.wait(), taken.elapsed())
     });
     assert_eq!(ran.code, 4, "{ran:?}");
-    // The script gives up by itself only after 30 s.
+    // The script gives up by itself only after minutes.
     assert!(took >= Duration::from_secs(10), "{took:?}");
     assert!(took < Duration::from_secs(25), "{took:?}");
 }
@@ -829,7 +881,7 @@ fn sigterm_and_sighup_are_passed_on_once_and_the_exit_is_recorded() {
 fn a_command_that_dies_of_the_sigterm_passed_on_is_recorded() {
     let bench = Bench::with_tasks(1);
     // `exec`, so the process that gets the signal is the one that sleeps.
-    let script = r#"touch "$OUT/ready"; exec sleep 30"#;
+    let script = r#"echo $$ >> "$OUT/pids"; touch "$OUT/ready"; exec sleep 300"#;
     let running = bench.start(bench.muster_run(&["--task", "uwb-1"], script));
     let ran = bench.ticking(|| {
         bench.wait_for("ready");
@@ -913,24 +965,20 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
     let signals = [("HUP", 1), ("INT", 2), ("QUIT", 3), ("TERM", 15)];
     let bench = Bench::with_tasks(signals.len() * 2);
     for (n, (name, number)) in signals.iter().enumerate() {
-        // `muster run` is itself started with all four ignored, as `nohup` or a shell's
-        // background job would.
-        let mut command = bench.command("sh");
-        command.args([
-            "-c",
-            r#"trap '' HUP INT QUIT TERM; exec "$@""#,
-            "sh",
-            MUSTER,
-        ]);
+        // `muster run` is itself started with all four ignored, as a shell script's
+        // background job is with `SIGINT` and `SIGQUIT`.
         let task = format!("uwb-{}", n + 1);
         let die = format!("kill -{name} $$; sleep 1; exit 0");
-        command.args(["run", "--agent", "w-1", "--task", &task]);
-        command.args(["--", "sh", "-c", &die]);
-        let ran = bench.finish(command);
+        let ran = bench.finish(bench.ignoring("HUP INT QUIT TERM", &task, &die));
         // `muster run` dies of all of these but `SIGQUIT`, which would dump its core.
         let died_of = (*number != 3).then_some(*number);
-        assert_eq!(ran.code, 128 + number, "ignored {name}: {ran:?}");
-        assert_eq!(ran.signal, died_of, "ignored {name}: {ran:?}");
+        if *name == "HUP" {
+            // The one that stays ignored, as `nohup` asks.
+            assert_eq!((ran.code, ran.signal), (0, None), "ignored HUP: {ran:?}");
+        } else {
+            assert_eq!(ran.code, 128 + number, "ignored {name}: {ran:?}");
+            assert_eq!(ran.signal, died_of, "ignored {name}: {ran:?}");
+        }
 
         // And started with it blocked, which a child inherits from this thread.
         let task = format!("uwb-{}", signals.len() + n + 1);
@@ -947,6 +995,29 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
     }
 }
 
+/// `nohup muster run ... &` outlives a hangup, its command included (GitHub #848).
+#[test]
+fn a_hangup_ends_neither_a_muster_run_started_ignoring_it_nor_its_command() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(r#"touch "$OUT/ready"; {UNTIL_STOPPED}; exit 7"#);
+    let mut command = bench.ignoring("HUP", "uwb-1", &script);
+    // A group of its own: a terminal's hangup goes to the whole foreground group.
+    command.process_group(0);
+    let mut running = bench.start(command);
+    let ran = bench.ticking(|| {
+        bench.wait_for("ready");
+        running.signal(Signal::SIGHUP);
+        killpg(running.pid(), Signal::SIGHUP).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(running.is_running());
+        bench.stop();
+        running.wait()
+    });
+    // The command ran to its own end, and that is what was recorded.
+    assert_eq!((ran.code, ran.signal), (7, None), "{ran:?}");
+    assert_eq!(bench.note(), (NoteKind::Progress, "sh exited 7".to_owned()));
+}
+
 // ---- who sent the signal ----------------------------------------------------------------
 
 /// A command in a session of its own, which the kernel's hangup of a terminal can't reach:
@@ -957,8 +1028,10 @@ my $out = $ENV{OUT};
 for my $name (qw(HUP TERM)) {
     $SIG{$name} = sub { open my $f, '>>', "$out/signals"; print $f "$name\n"; close $f };
 }
+# `muster run`'s too: under a terminal that is gone, the test has no other way to see it end.
+open my $pids, '>>', "$out/pids"; print $pids "$$\n", getppid(), "\n"; close $pids;
 open my $ready, '>', "$out/ready"; close $ready;
-for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
+for (1..$ENV{LOOKS}) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 "#;
 
 /// A process in `muster run`'s own group, which only the kernel's hangup of the terminal
@@ -966,15 +1039,26 @@ for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 #[cfg(target_os = "linux")]
 const WITNESS: &str = r#"my $out = $ENV{OUT};
 $SIG{HUP} = sub { open my $f, '>>', "$out/witness"; print $f "HUP\n"; close $f };
+open my $pids, '>>', "$out/pids"; print $pids "$$\n"; close $pids;
 open my $ready, '>', "$out/witness-ready"; close $ready;
-for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
+for (1..$ENV{LOOKS}) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
 "#;
 
 impl Bench {
+    /// `muster run --agent w-1 --task TASK -- sh -c SCRIPT`, started with `signals` ignored.
+    fn ignoring(&self, signals: &str, task: &str, script: &str) -> Command {
+        let mut command = self.command("sh");
+        command
+            .args(["-c", &format!(r#"trap '' {signals}; exec "$@""#), "sh"])
+            .args([MUSTER, "run", "--agent", "w-1", "--task", task])
+            .args(["--", "sh", "-c", script]);
+        command
+    }
+
     /// `muster run --task uwb-1 -- perl child.pl`, with the scripts above in place.
     fn detached_command(&self) -> Command {
         std::fs::write(self.file("child.pl"), DETACHED).unwrap();
-        let mut command = self.command(MUSTER);
+        let mut command = self.muster();
         command.args(["run", "--agent", "w-1", "--task", "uwb-1", "--", "perl"]);
         command.arg(self.file("child.pl"));
         command
