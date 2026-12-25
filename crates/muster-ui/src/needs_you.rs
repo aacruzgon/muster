@@ -221,6 +221,26 @@ fn waiting(tasks: &[TaskView]) -> Vec<Record> {
     found.into_iter().map(|(_, record)| record).collect()
 }
 
+/// What `tasks` ask of a person, by task and question or block, and whether it is what the task's
+/// record says: a block isn't while a question is open.
+fn asks(tasks: &[TaskView]) -> BTreeMap<(String, String), bool> {
+    let mut asks = BTreeMap::new();
+    for t in tasks {
+        let mut open = false;
+        for d in &t.decisions {
+            if d.answer.is_none() && d.to == DecisionAddressee::Person {
+                open = true;
+                asks.insert((t.id.to_string(), format!("question {}", d.n)), true);
+            }
+        }
+        if let Some(b) = t.blocked.as_ref().filter(|b| b.on == BlockedOn::Person) {
+            let block = format!("block {} {}", b.since, b.reason);
+            asks.insert((t.id.to_string(), block), !open);
+        }
+    }
+    asks
+}
+
 /// A check's name as a segment of an id. Every check this build knows keeps its own.
 fn segment(name: &str) -> String {
     name.chars()
@@ -266,6 +286,8 @@ impl Check {
 pub struct NeedsYou {
     /// The tasks that wait on you, as last read.
     tasks: Vec<Record>,
+    /// What they ask, as last read ([`asks`]).
+    asked: BTreeMap<(String, String), bool>,
     /// Every check seen, by its name as an id has it: two that an id can't tell apart are one.
     checks: BTreeMap<String, Check>,
     /// When every read last succeeded, or when this began.
@@ -285,6 +307,7 @@ impl NeedsYou {
     pub fn new(now: Instant, patience: Duration) -> Self {
         Self {
             tasks: Vec::new(),
+            asked: BTreeMap::new(),
             checks: BTreeMap::new(),
             answered: now,
             patience,
@@ -315,8 +338,16 @@ impl NeedsYou {
         now: Instant,
     ) -> Vec<Change> {
         let failure = tasks.as_ref().err().or(doctor.as_ref().err()).cloned();
+        let mut news = false;
         if let Ok(tasks) = tasks {
             self.tasks = waiting(&tasks);
+            let asked = asks(&tasks);
+            // Not by the records: answering one question changes a task's, and past the limit a
+            // new task has none.
+            news = asked
+                .iter()
+                .any(|(ask, said)| *said && !self.asked.contains_key(ask));
+            self.asked = asked;
         }
         if let Ok(doctor) = doctor {
             self.read_checks(&doctor.checks);
@@ -334,7 +365,7 @@ impl NeedsYou {
                 }
             }
         }
-        self.changes()
+        self.changes(news)
     }
 
     fn read_checks(&mut self, results: &[CheckResult]) {
@@ -376,17 +407,17 @@ impl NeedsYou {
         (wanted, count)
     }
 
-    fn changes(&mut self) -> Vec<Change> {
+    /// `news` is whether a task asks something new; a new failure is news too.
+    fn changes(&mut self, mut news: bool) -> Vec<Change> {
         let (wanted, count) = self.wanted();
         let overall = Record::overall(&wanted, count);
         let ids: BTreeSet<&str> = wanted.iter().map(|r| r.id.as_str()).collect();
         let over = self.told.extract_if(.., |id, _| !ids.contains(id.as_str()));
         let mut changes: Vec<Change> = over.map(|(_, record)| Change::Clear(record)).collect();
-        let mut news = false;
         for record in wanted {
             let told = self.told.get(&record.id);
             if told != Some(&record) {
-                news |= told.is_none_or(|t| t.msg != record.msg);
+                news |= told.is_none() && record.why == Why::Failed;
                 self.told.insert(record.id.clone(), record.clone());
                 changes.push(Change::Report(record));
             }

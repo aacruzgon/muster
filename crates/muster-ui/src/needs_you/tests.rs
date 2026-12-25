@@ -196,6 +196,80 @@ fn the_programs_own_record_sums_up_the_rest() {
     assert_eq!(read(&[], &[]), None);
 }
 
+/// News is something asked that wasn't before: not the block that a question caused, once the
+/// question is answered, nor what is left of several, nor a new title.
+#[test]
+fn an_answer_is_no_news() {
+    let mut rig = Rig::new();
+    let mut read = |task: TaskView| {
+        let changes = rig
+            .needs_you
+            .read(Ok(vec![task]), Ok(doctor(&[])), rig.start);
+        overall(&changes)
+    };
+    let ask = |all: &[Value]| rig_task(&json!({ "decisions": all }));
+    let stuck = |all: &[Value]| {
+        rig_task(&json!({"status": "blocked", "decisions": all,
+            "blocked": {"reason": "see 1", "on": "person", "since": "2026-12-25T01:00:00Z"}}))
+    };
+    let (first, second) = (
+        question(1, "person", "red?", None),
+        question(2, "person", "blue?", None),
+    );
+    let answered = question(1, "person", "red?", Some("yes"));
+    let is = |text: &str| Some(text.to_owned());
+    assert_eq!(read(ask(slice::from_ref(&first))), is("!waits app-1: red?"));
+    assert_eq!(read(stuck(slice::from_ref(&first))), None);
+    assert_eq!(
+        read(stuck(slice::from_ref(&answered))),
+        is("waits app-1: see 1")
+    );
+    assert_eq!(read(ask(slice::from_ref(&answered))), is("over"));
+    assert_eq!(
+        read(stuck(slice::from_ref(&answered))),
+        is("!waits app-1: see 1"),
+        "blocked again"
+    );
+    let mut later = stuck(slice::from_ref(&answered));
+    let since = later.blocked.as_ref().unwrap().since;
+    later.blocked.as_mut().unwrap().since = since + Duration::from_secs(60);
+    assert_eq!(
+        read(later),
+        is("!waits app-1: see 1"),
+        "and again, between two reads"
+    );
+    let both = [first, second.clone()];
+    assert_eq!(read(ask(&both)), is("!waits app-1: (2 questions) red?"));
+    assert_eq!(
+        read(ask(&[answered.clone(), second.clone()])),
+        is("waits app-1: blue?")
+    );
+    let mut renamed = ask(&[answered, second]);
+    renamed.title = serde_json::from_value(json!("another")).unwrap();
+    assert_eq!(read(renamed), is("waits app-1: blue?"));
+}
+
+/// Past the limit a new task is news though it has no record of its own, and one that gets its
+/// own when another is over is not.
+#[test]
+fn past_the_limit_what_is_new_is_news() {
+    let mut rig = Rig::new();
+    let board: Vec<TaskView> = (1..=MOST + 3).map(|n| blocked(n, "person", "?")).collect();
+    let mut read = |tasks: &[TaskView]| {
+        let changes = rig
+            .needs_you
+            .read(Ok(tasks.to_vec()), Ok(doctor(&[])), rig.start);
+        let said = overall(&changes).expect("it changed");
+        assert!(said.len() < 256, "{said}");
+        said.split(':').next().unwrap().to_owned()
+    };
+    assert_eq!(read(&board[..=MOST]), "!waits 64 need you");
+    assert_eq!(read(&board[..MOST + 2]), "!waits 65 need you");
+    assert_eq!(read(&board), "!waits 66 need you");
+    assert_eq!(read(&board[1..]), "waits 65 need you");
+    assert_eq!(read(&board[3..]), "waits 63 need you");
+}
+
 /// A decision counts while it is open and addressed to a person, whatever the task's status.
 #[test]
 fn an_open_decision_for_a_person_is_a_task_that_waits() {
