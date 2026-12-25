@@ -15,6 +15,7 @@ mod machine;
 mod meta;
 mod notice;
 mod procedure;
+mod project_graph;
 pub use procedure::{
     DecisionAnswer, DecisionQuestion, LiveRun, ProcedureStart, ProcedureVersion, RunFilter,
     RunStanding, StepOutcome, StepRequest,
@@ -37,6 +38,10 @@ pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use import::{
     Existing, ImportError, ImportFile, ImportPlan, Imported, ProcedureKey, standing_events,
+};
+pub use project_graph::{
+    Direction, Neighbours, ProjectGraph, ProjectGraphQuery, ProjectGraphReads, ProjectGraphTask,
+    Subtask, SubtaskCounts, project_graph,
 };
 pub use read::MalformedTaskKeys;
 pub use surreal::{
@@ -1559,6 +1564,28 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         depth: NonZeroU32,
     ) -> impl Future<Output = StoreResult<DependencyGraph>> + Send;
+    /// A project's tasks on the frontier `query` names and what is near them, at `now`, in one
+    /// snapshot ([`project_graph`] has the rules):
+    ///
+    /// - The project's tasks with a display status of [`ProjectGraphQuery::frontier`], those
+    ///   within [`ProjectGraphQuery::hops`] `blocks` links of one, either way and in any
+    ///   project, and the parents of all of those, theirs, and so on.
+    /// - Each with its display status at `now` ([`muster_core::DisplayStatus::of`]); how many
+    ///   open tasks it holds up, wherever they are, in the graph or not; and, of an epic, how
+    ///   many of the tasks whose nearest epic it is are closed.
+    /// - Every `blocks` link between two of them, and each one's `parent_of` link.
+    ///
+    /// It holds at most [`muster_core::PROJECT_GRAPH_MAX_TASKS`] tasks and
+    /// [`muster_core::PROJECT_GRAPH_MAX_LINKS`] links. Open tasks come first, then the parents,
+    /// then the closed tasks, the nearest and then the latest changed first; what is left out
+    /// is said ([`ProjectGraph::truncated`], [`ProjectGraph::closed_truncated`]). An epic whose
+    /// subtasks don't fit in as many reads as there may be links has no counts. An unknown
+    /// project is [`Missing::Project`].
+    fn project_graph(
+        &self,
+        query: &ProjectGraphQuery,
+        now: Timestamp,
+    ) -> impl Future<Output = StoreResult<ProjectGraph>> + Send;
     /// A task's notes, in commit order: each note has its `note_added` event's place in
     /// the task's history (`task_rev`, `task_seq`), and notes are read
     /// `ORDER BY task_rev, task_seq, id`, so the order holds when the clock stands still or

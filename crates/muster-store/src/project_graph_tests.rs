@@ -1,0 +1,471 @@
+//! The walk over a small board in memory: against a plain working-out of each rule on random
+//! boards, and at limits small enough to reach.
+
+use core::convert::Infallible;
+
+use muster_core::{Status, Title};
+
+use super::*;
+
+/// Tasks and links in memory. `p-*` are the project's; `q-*` another's.
+#[derive(Debug, Default)]
+struct Board {
+    tasks: BTreeMap<TaskId, (TaskKind, DisplayStatus)>,
+    blocks: BTreeSet<(TaskId, TaskId)>,
+    /// Each task's parent.
+    parents: BTreeMap<TaskId, TaskId>,
+}
+
+fn id(text: &str) -> TaskId {
+    text.parse().unwrap()
+}
+
+/// Later for a higher number.
+fn changed(task: &TaskId) -> Timestamp {
+    Timestamp::from_second(i64::from(task.number.get())).unwrap()
+}
+
+impl Board {
+    fn task(&mut self, task: &str, display: DisplayStatus) -> &mut Self {
+        self.tasks.insert(id(task), (TaskKind::Task, display));
+        self
+    }
+
+    fn epic(&mut self, task: &str, display: DisplayStatus) -> &mut Self {
+        self.tasks.insert(id(task), (TaskKind::Epic, display));
+        self
+    }
+
+    fn blocks(&mut self, from: &str, to: &str) -> &mut Self {
+        self.blocks.insert((id(from), id(to)));
+        self
+    }
+
+    fn parent(&mut self, parent: &str, child: &str) -> &mut Self {
+        self.parents.insert(id(child), id(parent));
+        self
+    }
+
+    fn is_open(&self, task: &TaskId) -> bool {
+        self.tasks[task].1 != DisplayStatus::Closed
+    }
+
+    fn row(&self, task: &TaskId) -> (DependencyTask, DisplayStatus) {
+        let (kind, display) = self.tasks[task];
+        let of = DependencyTask {
+            id: task.clone(),
+            title: Title::new("a task").unwrap(),
+            kind,
+            status: Status::Open,
+            claimed_by: None,
+            blocked_on: None,
+        };
+        (of, display)
+    }
+
+    fn asked(&self, frontier: &[DisplayStatus], hops: u8, limits: Limits) -> ProjectGraph {
+        let query = ProjectGraphQuery {
+            project: "p".parse().unwrap(),
+            frontier: frontier.iter().copied().collect(),
+            hops,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let Ok(graph) = runtime.block_on(within(self, &query, limits));
+        graph
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "a board in memory has nothing to await"
+)]
+impl ProjectGraphReads for Board {
+    type Error = Infallible;
+
+    async fn open_tasks(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(DependencyTask, DisplayStatus)>, Infallible> {
+        let open = self.tasks.keys().filter(|t| t.project.as_str() == "p");
+        Ok(open
+            .filter(|t| self.is_open(t))
+            .take(limit)
+            .map(|t| self.row(t))
+            .collect())
+    }
+
+    async fn neighbours(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Neighbours, Infallible> {
+        let mut found = Neighbours::default();
+        for (from, to) in &self.blocks {
+            let (here, other) = match direction {
+                Direction::Arriving => (to, from),
+                Direction::Leaving => (from, to),
+            };
+            if !ids.contains(here) {
+                continue;
+            }
+            let link = Link::new(LinkKind::Blocks, from.clone(), to.clone()).unwrap();
+            if self.is_open(other) {
+                found.open.push(link);
+            } else {
+                found.closed.push((link, changed(other)));
+            }
+        }
+        found.open.truncate(limit);
+        found.closed.truncate(limit);
+        Ok(found)
+    }
+
+    async fn parents(&self, ids: &BTreeSet<TaskId>) -> Result<Vec<Link>, Infallible> {
+        let found = self.parents.iter().filter(|(child, _)| ids.contains(child));
+        Ok(found
+            .map(|(c, p)| Link::new(LinkKind::ParentOf, p.clone(), c.clone()).unwrap())
+            .collect())
+    }
+
+    async fn subtask_totals(
+        &self,
+        ids: &BTreeSet<TaskId>,
+    ) -> Result<Vec<(TaskId, usize)>, Infallible> {
+        let mut totals = BTreeMap::new();
+        for parent in self.parents.values().filter(|p| ids.contains(p)) {
+            *totals.entry(parent.clone()).or_default() += 1;
+        }
+        Ok(totals.into_iter().collect())
+    }
+
+    async fn subtasks(&self, ids: &BTreeSet<TaskId>) -> Result<Vec<Subtask>, Infallible> {
+        let found = self.parents.iter().filter(|(_, p)| ids.contains(p));
+        Ok(found
+            .map(|(child, parent)| Subtask {
+                parent: parent.clone(),
+                task: child.clone(),
+                epic: self.tasks[child].0 == TaskKind::Epic,
+                closed: !self.is_open(child),
+            })
+            .collect())
+    }
+
+    async fn tasks(
+        &self,
+        ids: &BTreeSet<TaskId>,
+    ) -> Result<Vec<(DependencyTask, DisplayStatus)>, Infallible> {
+        Ok(ids.iter().map(|t| self.row(t)).collect())
+    }
+}
+
+const WHOLE: Limits = Limits {
+    tasks: PROJECT_GRAPH_MAX_TASKS,
+    links: PROJECT_GRAPH_MAX_LINKS,
+};
+
+fn ids(graph: &ProjectGraph) -> Vec<String> {
+    graph.tasks.iter().map(|t| t.task.id.to_string()).collect()
+}
+
+fn of<'a>(graph: &'a ProjectGraph, task: &str) -> &'a ProjectGraphTask {
+    graph.tasks.iter().find(|t| t.task.id == id(task)).unwrap()
+}
+
+use DisplayStatus::{Closed, Ready, Waiting};
+
+/// What the answer must be, each rule worked out on its own from the whole board.
+fn plainly(board: &Board, frontier: &[DisplayStatus], hops: u8) -> ProjectGraph {
+    let mut nodes: BTreeSet<TaskId> = board
+        .tasks
+        .iter()
+        .filter(|(t, (_, d))| t.project.as_str() == "p" && *d != Closed && frontier.contains(d))
+        .map(|(t, _)| t.clone())
+        .collect();
+    for _ in 0..hops {
+        let near = nodes.clone();
+        for (from, to) in &board.blocks {
+            if near.contains(from) || near.contains(to) {
+                nodes.extend([from.clone(), to.clone()]);
+            }
+        }
+    }
+    for task in nodes.clone() {
+        let mut at = &task;
+        while let Some(parent) = board.parents.get(at) {
+            nodes.insert(parent.clone());
+            at = parent;
+        }
+    }
+    let held_up = |task: &TaskId| {
+        let mut seen = BTreeSet::new();
+        let mut left = vec![task.clone()];
+        while let Some(at) = left.pop() {
+            for (_, to) in board.blocks.iter().filter(|(from, _)| *from == at) {
+                if board.is_open(to) && seen.insert(to.clone()) {
+                    left.push(to.clone());
+                }
+            }
+        }
+        seen.len()
+    };
+    let nearest_epic = |task: &TaskId| {
+        let mut at = board.parents.get(task);
+        while let Some(parent) = at.filter(|p| board.tasks[*p].0 != TaskKind::Epic) {
+            at = board.parents.get(parent);
+        }
+        at.cloned()
+    };
+    let tasks = nodes
+        .iter()
+        .map(|t| {
+            let (task, display) = board.row(t);
+            let under: Vec<&TaskId> = board
+                .tasks
+                .iter()
+                .filter(|(u, (kind, _))| {
+                    *kind != TaskKind::Epic && nearest_epic(u).as_ref() == Some(t)
+                })
+                .map(|(u, _)| u)
+                .collect();
+            ProjectGraphTask {
+                downstream_open: if display == Closed { 0 } else { held_up(t) },
+                subtasks: (task.kind == TaskKind::Epic).then(|| SubtaskCounts {
+                    closed: under.iter().filter(|u| !board.is_open(u)).count(),
+                    total: under.len(),
+                }),
+                task,
+                display,
+            }
+        })
+        .collect();
+    let blocks = board
+        .blocks
+        .iter()
+        .filter(|(from, to)| nodes.contains(from) && nodes.contains(to))
+        .map(|(from, to)| (LinkKind::Blocks, from, to));
+    let parents: BTreeSet<(&TaskId, &TaskId)> = board
+        .parents
+        .iter()
+        .filter(|(child, _)| nodes.contains(child))
+        .map(|(child, parent)| (parent, child))
+        .collect();
+    let links = blocks
+        .chain(parents.into_iter().map(|(p, c)| (LinkKind::ParentOf, p, c)))
+        .map(|(kind, from, to)| Link::new(kind, from.clone(), to.clone()).unwrap())
+        .collect();
+    ProjectGraph {
+        tasks,
+        links,
+        truncated: false,
+        closed_truncated: false,
+    }
+}
+
+#[test]
+fn it_is_what_each_rule_gives_on_its_own_on_random_boards() {
+    let mut state = 0x5eed_u64;
+    let mut below = move |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    let (mut held, mut counted, mut foreign) = (0, 0, 0);
+    for case in 0..1500 {
+        let names: Vec<String> = (1..=14)
+            .map(|n| format!("{}-{n}", if below(4) == 0 { "q" } else { "p" }))
+            .collect();
+        let mut board = Board::default();
+        for name in &names {
+            let display = DisplayStatus::ALL[below(DisplayStatus::ALL.len())];
+            if below(4) == 0 {
+                board.epic(name, display);
+            } else {
+                board.task(name, display);
+            }
+        }
+        for (i, name) in names.iter().enumerate() {
+            for later in &names[i + 1..] {
+                if below(6) == 0 {
+                    board.blocks(name, later);
+                }
+            }
+            if i > 0 && below(2) == 0 {
+                board.parent(&names[below(i)], name);
+            }
+        }
+        let frontier: &[DisplayStatus] = match below(3) {
+            0 => &DisplayStatus::FRONTIER,
+            1 => &DisplayStatus::ALL,
+            _ => &[Ready],
+        };
+        let hops = u8::try_from(below(5)).unwrap();
+        let graph = board.asked(frontier, hops, WHOLE);
+        assert_eq!(
+            graph,
+            plainly(&board, frontier, hops),
+            "board {case}: {board:?}"
+        );
+        held += graph.tasks.iter().filter(|t| t.downstream_open > 1).count();
+        counted += graph
+            .tasks
+            .iter()
+            .filter(|t| t.subtasks.is_some_and(|s| s.total > 1))
+            .count();
+        foreign += graph
+            .tasks
+            .iter()
+            .filter(|t| t.task.id.project.as_str() == "q")
+            .count();
+    }
+    assert!(
+        held > 1000 && counted > 300 && foreign > 1000,
+        "{held} {counted} {foreign}"
+    );
+}
+
+#[test]
+fn a_chain_out_of_the_project_and_back_is_counted_past_the_hops() {
+    let mut board = Board::default();
+    board.task("p-1", Ready).task("p-9", Waiting);
+    board.blocks("p-1", "q-1").blocks("q-20", "p-9");
+    for n in 1..=20 {
+        board.task(&format!("q-{n}"), Waiting);
+        if n > 1 {
+            board.blocks(&format!("q-{}", n - 1), &format!("q-{n}"));
+        }
+    }
+    let graph = board.asked(&[Ready], 1, WHOLE);
+    assert_eq!(ids(&graph), ["p-1", "q-1"]);
+    assert_eq!(of(&graph, "p-1").downstream_open, 21);
+    assert!(!graph.truncated);
+}
+
+#[test]
+fn a_chain_too_long_to_follow_out_of_the_project_says_the_counts_are_low() {
+    let mut board = Board::default();
+    board.task("p-1", Ready).blocks("p-1", "q-1");
+    for n in 1..=60 {
+        board.task(&format!("q-{n}"), Waiting);
+        board.blocks(&format!("q-{n}"), &format!("q-{}", n + 1));
+    }
+    board.task("q-61", Waiting);
+    let graph = board.asked(&[Ready], 0, WHOLE);
+    assert!(graph.truncated);
+    assert_eq!(of(&graph, "p-1").downstream_open, ROUNDS);
+}
+
+#[test]
+fn open_work_is_kept_before_closed_and_the_latest_closed_before_the_rest() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .epic("p-2", Waiting)
+        .parent("p-2", "p-1");
+    for n in 10..20 {
+        board.task(&format!("p-{n}"), Closed);
+        board.blocks(&format!("p-{n}"), "p-1");
+    }
+    let limits = |tasks| Limits { tasks, links: 100 };
+    let graph = board.asked(&[Ready], 1, limits(5));
+    assert_eq!(ids(&graph), ["p-1", "p-2", "p-17", "p-18", "p-19"]);
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
+    // Exactly enough room leaves nothing out.
+    let graph = board.asked(&[Ready], 1, limits(12));
+    assert_eq!(graph.tasks.len(), 12);
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, false));
+    // A closed task whose parent has no room is left out with it.
+    board.epic("p-30", Closed).parent("p-30", "p-19");
+    let graph = board.asked(&[Ready], 1, limits(3));
+    assert_eq!(ids(&graph), ["p-1", "p-2"]);
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
+
+    for n in 40..50 {
+        board.task(&format!("p-{n}"), Ready);
+    }
+    let graph = board.asked(&[Ready], 1, limits(5));
+    assert_eq!(graph.tasks.len(), 5);
+    assert!(graph.truncated && graph.closed_truncated);
+    assert!(graph.tasks.iter().all(|t| t.display != Closed));
+}
+
+#[test]
+fn links_between_open_tasks_are_kept_before_those_of_closed_ones() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .epic("p-2", Waiting)
+        .parent("p-2", "p-1");
+    for n in 3..6 {
+        board.task(&format!("p-{n}"), Waiting);
+        board.blocks("p-1", &format!("p-{n}"));
+        board.task(&format!("p-{}", n + 10), Closed);
+        board.blocks(&format!("p-{}", n + 10), "p-1");
+    }
+    let limits = |links| Limits { tasks: 100, links };
+    let graph = board.asked(&[Ready], 1, limits(7));
+    assert_eq!(graph.links.len(), 7);
+    assert!(!graph.truncated && !graph.closed_truncated);
+    let graph = board.asked(&[Ready], 1, limits(5));
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
+    let kept: Vec<_> = graph
+        .links
+        .iter()
+        .map(|l| (l.kind(), l.to().to_string()))
+        .collect();
+    assert_eq!(kept.len(), 5);
+    assert_eq!(kept.last(), Some(&(LinkKind::ParentOf, "p-1".to_owned())));
+    let graph = board.asked(&[Ready], 1, limits(3));
+    assert!(graph.truncated && graph.closed_truncated);
+}
+
+#[test]
+fn an_epic_too_large_to_count_has_no_counts_and_costs_the_others_none() {
+    let mut board = Board::default();
+    board.epic("p-1", Waiting).epic("p-2", Waiting);
+    for n in 10..30 {
+        board
+            .task(&format!("p-{n}"), Closed)
+            .parent("p-1", &format!("p-{n}"));
+    }
+    for n in 30..33 {
+        board
+            .task(&format!("p-{n}"), Closed)
+            .parent("p-2", &format!("p-{n}"));
+    }
+    let limits = |links| Limits { tasks: 100, links };
+    let graph = board.asked(&[Waiting], 0, limits(22));
+    assert_eq!(of(&graph, "p-1").subtasks, None);
+    let small = SubtaskCounts {
+        closed: 3,
+        total: 3,
+    };
+    assert_eq!(of(&graph, "p-2").subtasks, Some(small));
+    let graph = board.asked(&[Waiting], 0, limits(23));
+    assert_eq!(of(&graph, "p-1").subtasks.map(|s| s.total), Some(20));
+    // Nor has one whose subtasks' own subtasks don't fit.
+    board.task("p-40", Closed).parent("p-10", "p-40");
+    let graph = board.asked(&[Waiting], 0, limits(23));
+    assert_eq!(of(&graph, "p-1").subtasks, None);
+    assert_eq!(of(&graph, "p-2").subtasks, Some(small));
+}
+
+#[test]
+fn links_that_go_round_end_and_count_no_task_as_holding_itself_up() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .task("p-2", Waiting)
+        .task("p-3", Waiting);
+    board
+        .blocks("p-1", "p-2")
+        .blocks("p-2", "p-3")
+        .blocks("p-3", "p-2");
+    board.parent("p-2", "p-3").parent("p-3", "p-2");
+    let graph = board.asked(&[Ready], 6, WHOLE);
+    let held: Vec<usize> = graph.tasks.iter().map(|t| t.downstream_open).collect();
+    assert_eq!(held, [2, 1, 1]);
+}

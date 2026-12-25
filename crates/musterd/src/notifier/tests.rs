@@ -346,6 +346,13 @@ impl Store for Hooked {
     ) -> StoreResult<muster_store::DependencyGraph> {
         self.inner.graph(id, depth).await
     }
+    async fn project_graph(
+        &self,
+        query: &muster_store::ProjectGraphQuery,
+        now: Timestamp,
+    ) -> StoreResult<muster_store::ProjectGraph> {
+        self.inner.project_graph(query, now).await
+    }
 
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         self.inner.notes(id).await

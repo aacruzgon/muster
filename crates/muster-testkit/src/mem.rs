@@ -63,8 +63,8 @@ use muster_core::{
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, MachineReading, MachineSample, NewNotice,
     Note, NoteKind, Notice, NoticeNumber, Outcome, Project, ProjectKey, ProjectName, PushTarget,
     Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField,
-    SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskRecord, TaskState,
-    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
+    SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskParts, TaskRecord,
+    TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
     decide_holder_action, decide_renewal, granted_lease, transition,
 };
 use muster_store::{
@@ -474,6 +474,140 @@ impl State {
             (a.priority, a.created_at, &a.id).cmp(&(b.priority, b.created_at, &b.id))
         });
         found
+    }
+}
+
+/// One end of a link.
+type LinkEnd = fn(&Link) -> &TaskId;
+
+/// The reads of [`muster_store::project_graph`] over one state, with display statuses at `now`.
+struct ProjectReads<'a> {
+    state: &'a State,
+    project: &'a ProjectKey,
+    now: Timestamp,
+}
+
+impl ProjectReads<'_> {
+    /// The task as a graph says it, or the error its planted record reads as.
+    fn judged(
+        &self,
+        id: &TaskId,
+    ) -> StoreResult<(muster_store::DependencyTask, muster_core::DisplayStatus)> {
+        let task = self.state.read_task(id)?;
+        let blocked_on = task.state().blocked().map(|b| b.on);
+        let blockers = self.state.blocker_statuses(id);
+        let facts = self.state.facts(task, &blockers, self.now);
+        let of = muster_store::DependencyTask {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            kind: task.kind,
+            status: task.status(),
+            claimed_by: task.claim().map(|c| c.agent.clone()),
+            blocked_on,
+        };
+        Ok((of, muster_core::DisplayStatus::of(&facts, blocked_on)))
+    }
+
+    /// The links of one kind with the end `at` picks among `ids`, by from and to.
+    fn at(&self, kind: LinkKind, ids: &BTreeSet<TaskId>, at: LinkEnd) -> Vec<Link> {
+        let mut found: Vec<Link> = self
+            .state
+            .links
+            .iter()
+            .filter(|l| l.kind() == kind && ids.contains(at(l)))
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| (a.from(), a.to()).cmp(&(b.from(), b.to())));
+        found
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "a trait whose other implementation awaits its database"
+)]
+impl muster_store::ProjectGraphReads for ProjectReads<'_> {
+    type Error = StoreError;
+
+    async fn open_tasks(
+        &self,
+        limit: usize,
+    ) -> StoreResult<Vec<(muster_store::DependencyTask, muster_core::DisplayStatus)>> {
+        let mut found: Vec<&Task> = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| t.id.project == *self.project && t.status() != Status::Closed)
+            .collect();
+        let place = |status| match status {
+            Status::InProgress => 0,
+            Status::Blocked => 1,
+            _ => 2,
+        };
+        found.sort_by_key(|t| (place(t.status()), t.priority, t.created_at, t.id.clone()));
+        found
+            .into_iter()
+            .take(limit)
+            .map(|t| self.judged(&t.id))
+            .collect()
+    }
+
+    async fn neighbours(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: muster_store::Direction,
+        limit: usize,
+    ) -> StoreResult<muster_store::Neighbours> {
+        let (here, other): (LinkEnd, LinkEnd) = match direction {
+            muster_store::Direction::Arriving => (Link::to, Link::from),
+            muster_store::Direction::Leaving => (Link::from, Link::to),
+        };
+        let mut found = muster_store::Neighbours::default();
+        for link in self.at(LinkKind::Blocks, ids, here) {
+            let end = self.state.read_task(other(&link))?;
+            if end.status() == Status::Closed {
+                found.closed.push((link, end.updated_at));
+            } else {
+                found.open.push(link);
+            }
+        }
+        found.open.truncate(limit);
+        found.closed.truncate(limit);
+        Ok(found)
+    }
+
+    async fn parents(&self, ids: &BTreeSet<TaskId>) -> StoreResult<Vec<Link>> {
+        Ok(self.at(LinkKind::ParentOf, ids, Link::to))
+    }
+
+    async fn subtask_totals(&self, ids: &BTreeSet<TaskId>) -> StoreResult<Vec<(TaskId, usize)>> {
+        let mut totals = BTreeMap::new();
+        for link in self.at(LinkKind::ParentOf, ids, Link::from) {
+            *totals.entry(link.from().clone()).or_default() += 1;
+        }
+        Ok(totals.into_iter().collect())
+    }
+
+    async fn subtasks(&self, ids: &BTreeSet<TaskId>) -> StoreResult<Vec<muster_store::Subtask>> {
+        self.at(LinkKind::ParentOf, ids, Link::from)
+            .iter()
+            .map(|link| {
+                let task = self.state.read_task(link.to())?;
+                Ok(muster_store::Subtask {
+                    parent: link.from().clone(),
+                    task: task.id.clone(),
+                    epic: task.kind == TaskKind::Epic,
+                    closed: task.status() == Status::Closed,
+                })
+            })
+            .collect()
+    }
+
+    async fn tasks(
+        &self,
+        ids: &BTreeSet<TaskId>,
+    ) -> StoreResult<Vec<(muster_store::DependencyTask, muster_core::DisplayStatus)>> {
+        ids.iter().map(|id| self.judged(id)).collect()
     }
 }
 
@@ -1512,6 +1646,25 @@ impl Store for MemStore {
             links: walked.links,
             truncated: walked.truncated,
         })
+    }
+
+    async fn project_graph(
+        &self,
+        query: &muster_store::ProjectGraphQuery,
+        now: Timestamp,
+    ) -> StoreResult<muster_store::ProjectGraph> {
+        // A copy, so that the lock isn't held across the walk.
+        let state = {
+            let st = self.lock();
+            st.known(Some(&query.project))?;
+            st.clone()
+        };
+        let reads = ProjectReads {
+            state: &state,
+            project: &query.project,
+            now,
+        };
+        muster_store::project_graph(&reads, query).await
     }
 
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
