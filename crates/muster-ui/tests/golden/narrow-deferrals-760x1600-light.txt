@@ -28,9 +28,9 @@
  first responder mac:alancruz-ad · quiet 4h18m
 
  HORIZON ────────────────────────────────────────────
- now        2 need you
- 18:00      mus-133 deferral ends
- 2026-12-09 mus-132 deferral ends
+ now    2 need you
+ 18:00  mus-133 deferral ends
+ 19:00  mus-132 deferral ends
 
  VITALS gray = normal ───────────────────────────────
  ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50

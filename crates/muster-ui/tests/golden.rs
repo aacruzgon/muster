@@ -756,7 +756,7 @@ fn graph_deferral_dates() {
     }
 }
 
-/// The horizon's deferral items: a date under a clock time, in one column.
+/// The horizon's deferral items: the clock time each comes at, one set as a date too.
 #[test]
 fn overview_deferral_dates_on_the_horizon() {
     let mut s = deferred(

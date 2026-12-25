@@ -2,12 +2,12 @@
   ◆ 2 need you   ● silent    7 working ready 8 claimed 7 blocked 2 (2 on you) deferred 3 closed today 36 health ok · 2 warn  1st mac:alancruz-ad · quiet 4h18m
 
  NEEDS YOU 2 ────────────────────────────────── │ AGENTS 7 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
- ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · quiet 4h18m     │ now         ◆ 2 need you
- │ ◆ BLOCKED ON YOU  uwb-142            5h21m │ │                                                                │               answer, or they wait
- │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                  -4h15m     │ 18:00       ○ mus-133 deferral ends
- │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │               deferred work 1
- │ debian:uwb-anchor-cal blocked --on person: │ │ ▌                  lease expired 4h15m …                       │ 2026-12-09  ○ mus-132 deferral ends
- │ “Need measured heights of anchors 3 and 4; │ │ ▌   4h19m progress lease_expiring seen; checking the pane      │               deferred work 0
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · quiet 4h18m     │ now    ◆ 2 need you
+ │ ◆ BLOCKED ON YOU  uwb-142            5h21m │ │                                                                │          answer, or they wait
+ │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                  -4h15m     │ 18:00  ○ mus-133 deferral ends
+ │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          deferred work 1
+ │ debian:uwb-anchor-cal blocked --on person: │ │ ▌                  lease expired 4h15m …                       │ 19:00  ○ mus-132 deferral ends
+ │ “Need measured heights of anchors 3 and 4; │ │ ▌   4h19m progress lease_expiring seen; checking the pane      │          deferred work 0
  │ the CAD file and the survey differ by 40   │ │ ▌   5h15m progress signing key loaded from the keychain        │ projections not available yet · ready queue run-out
  │ cm.”                                       │ │ ─────────────────────────────────────────────────────────────  │
  │ why you   blocked on a person              │ │ ▌ ◑ mac:pr71-audit                                  -4h08m     │ VITALS gray = within normal · dashed = limit ──────────

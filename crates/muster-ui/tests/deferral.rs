@@ -75,28 +75,21 @@ fn a_date_reads_as_set_and_a_time_in_the_readers_zone_with_another_years_year() 
     let m = Model::new(&s, s.taken_at, new_york());
     let all = |at: &str| {
         let at: Timestamp = at.parse().expect("a time");
-        [DeferralForm::Full, DeferralForm::Day, DeferralForm::Clock]
-            .map(|form| m.deferral_end(at, form))
+        [DeferralForm::Full, DeferralForm::Day].map(|form| m.deferral_end(at, form))
     };
     // Set as a date: that date, in this year or another, whichever side of UTC.
-    assert_eq!(all("2027-06-30T00:00:00Z"), ["2027-06-30"; 3]);
-    assert_eq!(all("2026-12-09T00:00:00Z"), ["2026-12-09"; 3]);
+    assert_eq!(all("2027-06-30T00:00:00Z"), ["2027-06-30"; 2]);
+    assert_eq!(all("2026-12-09T00:00:00Z"), ["2026-12-09"; 2]);
     let kolkata = TimeZone::get("Asia/Kolkata").expect("a zone");
     let east = Model::new(&s, s.taken_at, kolkata);
     let at = "2027-02-01T00:00:00Z".parse().expect("a time");
     assert_eq!(east.deferral_end(at, DeferralForm::Full), "2027-02-01");
     // A time today, in this year and in another, in New York's own hours.
-    assert_eq!(
-        all("2026-12-08T23:00:00Z"),
-        ["Dec 08 18:00", "18:00", "18:00"]
-    );
-    assert_eq!(
-        all("2026-12-10T23:30:00Z"),
-        ["Dec 10 18:30", "Dec 10", "18:30"]
-    );
+    assert_eq!(all("2026-12-08T23:00:00Z"), ["Dec 08 18:00", "18:00"]);
+    assert_eq!(all("2026-12-10T23:30:00Z"), ["Dec 10 18:30", "Dec 10"]);
     assert_eq!(
         all("2027-01-07T17:42:08Z"),
-        ["2027-01-07 12:42", "2027-01-07", "2027-01-07 12:42"]
+        ["2027-01-07 12:42", "2027-01-07"]
     );
     // The year is the reader's: 19:00 of December 31 in New York is still this one.
     assert_eq!(all("2027-01-01T00:00:01Z")[0], "Dec 31 19:00");
@@ -177,9 +170,9 @@ fn the_graphs_note_keeps_the_date_at_every_width() {
 }
 
 #[test]
-fn the_horizon_says_a_dates_date_and_stays_in_line() {
-    // 17:00 in New York: a deferral to December 9 ends in two hours, and one to a time
-    // in one.
+fn the_horizon_says_the_clock_time_an_end_comes_at() {
+    // 17:00 in New York: a deferral set as December 9 ends at 19:00, and one set to a
+    // time at 18:00.
     let mut s = deferred(&[
         ("mus-132", "2026-12-09T00:00:00Z"),
         ("mus-133", "2026-12-08T23:00:00Z"),
@@ -189,16 +182,12 @@ fn the_horizon_says_a_dates_date_and_stays_in_line() {
     let m = Model::new(&s, now, new_york());
     for (screen, cols) in [(Screen::Overview, 171), (Screen::Narrow, 80)] {
         let drawn = text(&m, screen, cols);
-        assert_says(&drawn, &["2026-12-09", "18:00"]);
-        // What each item is starts in the same column, under a date or a clock time.
-        let column = |id: &str| {
+        assert!(!drawn.contains("2026-12-09"), "{drawn}");
+        for (id, clock) in [("mus-132", "19:00"), ("mus-133", "18:00")] {
             let ends = format!("{id} deferral ends");
-            let mut items = drawn.lines().filter(|l| !l.contains("next known"));
-            let line = items.find(|l| l.contains(&ends));
-            let line = line.unwrap_or_else(|| panic!("no {ends}:\n{drawn}"));
-            line[..line.find(&ends).expect("found")].chars().count()
-        };
-        assert_eq!(column("mus-132"), column("mus-133"), "{drawn}");
+            let line = drawn.lines().find(|l| l.contains(&ends));
+            assert!(line.is_some_and(|l| l.contains(clock)), "{ends}:\n{drawn}");
+        }
     }
     // With nothing on you, the overview also names the next thing known.
     s.tasks
@@ -209,7 +198,7 @@ fn the_horizon_says_a_dates_date_and_stays_in_line() {
     let m = Model::new(&s, now, new_york());
     assert_says(
         &text(&m, Screen::Overview, 171),
-        &["next known  2026-12-09 mus-132 deferral ends"],
+        &["next known  19:00 mus-132 deferral ends"],
     );
 }
 
