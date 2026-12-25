@@ -1031,7 +1031,9 @@ async fn tiny_tasks_in(store: &SurrealStore, project: &str, n: u32) {
 
 /// A short call deadline, so that reads stop at half of it: a reader catching up over many
 /// small commits and a burst of large ones still gets every commit once, in order, and no
-/// cut-short read returns nothing.
+/// cut-short read returns nothing. A proxy delays each message instead of the machine setting
+/// the pace: the burst alone takes ten pages of `task`, one after the other, which is longer than
+/// half the deadline however fast the machine is, and one page is well within it.
 #[test]
 fn audit3_reads_near_their_deadline_keep_what_they_read() {
     run(|| async {
@@ -1045,8 +1047,13 @@ fn audit3_reads_near_their_deadline_keep_what_they_read() {
         for _ in 0..500 {
             server.sql(SMALL).await.unwrap();
         }
-        let deadline = short_deadline(&server, 1, core::time::Duration::from_millis(120)).await;
-        let short = store_with_timeout(&server, deadline).await;
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.max_reply = CAP;
+        options.transaction_timeout = core::time::Duration::from_secs(2);
+        let short = SurrealStore::open(options).await.unwrap();
+        proxy.delay(core::time::Duration::from_millis(30));
         let thousand = NonZeroU32::new(1000).unwrap();
         let all = whole_feed(&server).await;
         let paging = FeedPaging::new();
