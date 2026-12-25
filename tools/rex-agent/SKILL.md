@@ -123,7 +123,7 @@ rex-agent config                                              # the settings in 
   Haiku workers follow stray instructions more readily: one renamed the Rex session from Rex's
   SessionStart note (now blocked by the guard hook), so give them tight, explicit briefs. For
   a Codex worker, `--model` and `--effort` map to `-m` and `model_reasoning_effort` (up to
-  `xhigh`); `--role` is Claude-only.
+  `xhigh`); the presets are Claude models, so another kind ignores `--role` and says so.
 - **`--lean`** skips the user's MCP servers; **`--autocompact 200k`** keeps a worker's context small.
 - **wait** returns when each named worker has finished a turn (`done`) or needs a person
   (`blocked`), or when its pane is gone (`exited`). It prints each worker's state and its
@@ -558,7 +558,9 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   auditor's `git push` to that branch is reported as the run's new head (`muster step head`, by a
   `PostToolUse` hook, logged in `events.log`), and the worker is told. Any kind of worker can take an
   audit; only Claude Code has that hook, so a Codex or agy auditor runs the command itself, as its
-  brief says. Which agent you want for audits is your own choice (`--agent`), not rex-agent's. A
+  brief says. Which agent you want for audits is your own choice (`--agent`), not rex-agent's; it
+  refuses only a worker that couldn't run `muster` (a Codex worker that is read-only, has no network
+  or has no worktree of its own), since the audit would then end with no verdict. A
   Muster without procedures has no `serves`, and nothing changes there. `close NAME --done` is refused by Muster while the task's run is live
   (the message says where it is): close without `--done` once the worker has passed its `work` step.
 - **Who the worker is (K12, R5, #205):** every worker runs with `MUSTER_AGENT_KIND` (`claude`,

@@ -3310,7 +3310,9 @@ def cmd_spawn(a):
     if agent == "agy" and not agy_bin():
         die("agy isn't installed (or not on PATH)")
     if a.role and agent != "claude":
-        die("--role picks a Claude model; for a %s worker pass --model and --effort" % agent)
+        print("rex-agent: --role %s ignored: the presets are Claude models; pick a %s worker's with "
+              "--model and --effort" % (a.role, agent), file=sys.stderr)
+        a.role = None
     role = roles().get(a.role) if a.role else {}
     model = a.model or role.get("model")
     effort = a.effort or role.get("effort") or (default_effort(model) if agent == "claude" else None)
@@ -3410,6 +3412,9 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         if run and not typed:
             a.base = audit_base(run, cwd)
         repo, root, wt, branch, base = worktree_plan(a, cwd, name)
+        if claim and agent == "codex":
+            own = git("ls-tree", "--name-only", base, "--", ".codex", cwd=repo).strip()
+            mute_audit_refusal(claim, meta, a.codex_arg, not own)
         if root:
             os.makedirs(os.path.dirname(wt), exist_ok=True)
         git("worktree", "add", "-b", branch, wt, base, cwd=repo)
@@ -3435,6 +3440,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             # What the `pushed` hook reports the auditor's pushes on (audit_push).
             meta["audit_run"] = dict(run, seen=git("rev-parse", base, cwd=repo))
         prompt += "\n\n" + worktree_prompt(branch, audit)
+    elif claim and agent == "codex":
+        mute_audit_refusal(claim, meta, a.codex_arg, False)
 
     os.makedirs(d, exist_ok=True)
     if claim:
@@ -5831,6 +5838,20 @@ def codex_muster_fallback(args, roots_ok):
                 "(MUSTER_TASK, MUSTER_TOKEN) without the .codex/config.toml rex-agent writes only "
                 "in a worktree of its own")
     return None
+
+
+def mute_audit_refusal(claim, meta, codex_arg, roots_ok):
+    """Dies when CLAIM's task serves a step of a procedure's run and this Codex worker couldn't run
+    `muster` (codex_muster_fallback): only its claim can give the step's verdict, and the `DONE`
+    it would end with instead closes the task without one, which leaves the run waiting. ROOTS_OK:
+    whether its worktree can take rex-agent's .codex/config.toml (codex_extra_roots)."""
+    cargs = list(codex_arg or [])
+    args = codex_remote_args(meta, cargs) + codex_default_args(cargs) + cargs
+    why = codex_muster_fallback(args, roots_ok and not any(x in CODEX_BYPASS for x in cargs))
+    if why and muster_task(claim["task"], claim["agent"]).get("serves"):
+        die("%s waits for a verdict that only its worker can report, with `muster step`, and this "
+            "one couldn't run it: %s. Spawn it with `-w` and a sandbox that has the network"
+            % (claim["task"], why))
 
 
 def codex_config_is_ours(wt):

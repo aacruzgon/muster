@@ -135,12 +135,13 @@ class Repos(Base):
 
 
 class SpawnTest(Repos):
-    def launched(self, name="aud", agent="claude", base=None, gh="agent/x"):
+    def launched(self, name="aud", agent="claude", base=None, gh="agent/x", **given):
         """_spawn of p-2's auditor in a worktree: (its command, its meta)."""
         a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=True,
                                permission_mode=None, codex_arg=None, agy_arg=None, split=False,
                                model=None, effort=None, autocompact=None, lean=False, base=base,
                                branch=None, in_repo=True, no_seed=True, seed_from=None)
+        vars(a).update(given)
         claim = {"agent": name, "task": "p-2", "token": TOKEN, "project": "p",
                  "lease_until": "x", "lease": "15m"}
         opened = subprocess.CompletedProcess([], 0, '{"block_ids": ["b"], "window_id": "w"}', "")
@@ -210,14 +211,43 @@ class SpawnTest(Repos):
         _, _, meta = self.spawn(name="aud-2")
         self.assertEqual(meta["base"], "HEAD")
 
+    def other(self, agent, **args):
+        """launched() for a Codex or agy worker, neither of which need be installed."""
+        with mock.patch.multiple(self.ra, agy_bin=lambda: "/bin/agy",
+                                 write_agy_hooks=lambda *x, **k: self.tmp.name,
+                                 ensure_codex_watcher=mock.DEFAULT), \
+                mock.patch.object(self.ra.shutil, "which", lambda n, *x: "/bin/" + n), \
+                mock.patch.object(self.ra, "SELF", os.devnull):  # agy's peers refresh
+            return self.launched(agent=agent, **args)
+
+    def test_a_worker_that_cant_give_the_verdict_is_refused_before_its_worktree(self):
+        for i, args in enumerate(({"codex_arg": ["-s", "read-only"]}, {"worktree": False},
+                                  {"codex_arg": ["-c", "sandbox_workspace_write."
+                                                       "network_access=false"]})):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    self.other("codex", name="mute%d" % i, **args)
+            self.assertIn("p-2 waits for a verdict", err.getvalue())
+            self.assertFalse(os.path.exists(self.ra.run_dir("mute%d" % i)))
+            self.assertNotIn("mute", self.git(self.repo, "worktree", "list"))
+        # A repository with a .codex/ of its own leaves no place for the worker's claim.
+        os.makedirs(os.path.join(self.author, ".codex"))
+        with open(os.path.join(self.author, ".codex", "config.toml"), "w") as f:
+            f.write("model = 'x'\n")
+        self.git(self.author, "add", ".codex")
+        self.commit(self.author, "a .codex of its own")
+        self.git(self.author, "push", "-q", "origin", "HEAD:agent/x")
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            self.other("codex", name="own")
+        self.assertIn("p-2 waits for a verdict", err.getvalue())
+        # Any other task is still such a worker's: its final message acts on it.
+        del self.tasks["p-2"]["serves"]
+        _, meta = self.other("codex", name="plain", codex_arg=["-s", "read-only"])
+        self.assertIn("read-only", meta["muster_fallback"])
+
     def test_any_kind_of_worker_takes_a_runs_audit(self):
         for agent in ("codex", "agy"):
-            with mock.patch.multiple(self.ra, agy_bin=lambda: "/bin/agy",
-                                     write_agy_hooks=lambda *x, **k: self.tmp.name,
-                                     ensure_codex_watcher=mock.DEFAULT), \
-                    mock.patch.object(self.ra.shutil, "which", lambda n, *x: "/bin/" + n), \
-                    mock.patch.object(self.ra, "SELF", os.devnull):  # agy's peers refresh
-                cmd, meta = self.launched(name=agent, agent=agent)
+            cmd, meta = self.other(agent, name=agent)
             self.assertEqual(self.git(meta["worktree"], "rev-parse", "HEAD").strip(), self.head)
             self.assertEqual(meta["audit_run"], dict(RUN, seen=self.head))
             prompt = cmd[-1]
