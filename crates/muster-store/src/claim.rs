@@ -688,8 +688,8 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<
         let mut res = tx.run(stmt).await?;
         let rows: Vec<Json> = res.take(0)?;
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
-        if let (None, true, Some(last)) = (&query.project, full, rows.last()) {
-            after = LiveCursor::after(last)?;
+        if query.project.is_none() && full {
+            after = LiveCursor::after_page(&rows)?;
         }
         for row in rows {
             let key = row["key"].to_string();

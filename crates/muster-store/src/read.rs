@@ -307,6 +307,20 @@ impl LiveCursor {
         })
     }
 
+    /// After the last candidate of `page` that has a place. A record whose key isn't a project and
+    /// a number, which only SQL run by hand can write, has none: the next page reads it again, and
+    /// passes it over again. Only a whole page of them, one after another, is an error.
+    pub(crate) fn after_page(page: &[serde_json::Value]) -> Result<Self, Fail> {
+        let mut unplaced = None;
+        for row in page.iter().rev() {
+            match Self::after(row) {
+                Ok(after) => return Ok(after),
+                Err(e) => unplaced = Some(e),
+            }
+        }
+        unplaced.map_or_else(Self::start, Err)
+    }
+
     pub(crate) fn bind(&self, stmt: Stmt) -> Stmt {
         stmt.bind(AFTER_PRIORITY, self.priority)
             .bind(AFTER_CREATED_AT, self.created_at)
@@ -729,8 +743,8 @@ async fn ready_listed(
             None => read.await?,
         };
         let full = i64::try_from(page.len()).is_ok_and(|n| n >= READY_PAGE);
-        if let (None, true, Some(last)) = (project, full, page.last()) {
-            after = LiveCursor::after(last)?;
+        if project.is_none() && full {
+            after = LiveCursor::after_page(&page)?;
         }
         for row in page {
             let key = row["key"].to_string();
