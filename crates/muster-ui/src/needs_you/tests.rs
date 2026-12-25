@@ -1,3 +1,4 @@
+use std::slice;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -55,11 +56,35 @@ fn said(changes: &[Change]) -> Vec<String> {
     let id = |r: &Record| r.id.strip_prefix("muster/").expect("under it").to_owned();
     changes
         .iter()
-        .map(|c| match c {
-            Change::Report(r) => format!("+{} {}", id(r), r.msg),
-            Change::Clear(r) => format!("-{}", id(r)),
+        .filter_map(|c| match c {
+            Change::Report(r) => Some(format!("+{} {}", id(r), r.msg)),
+            Change::Clear(r) => Some(format!("-{}", id(r))),
+            Change::Overall { .. } => None,
         })
         .collect()
+}
+
+/// The program's own record as `changes` leave it: `!` for news, its state and its message.
+fn overall(changes: &[Change]) -> Option<String> {
+    let mut all = changes.iter().filter_map(|c| match c {
+        Change::Overall { record, news } => Some((record, news)),
+        _ => None,
+    });
+    let (record, news) = all.next()?;
+    assert!(all.next().is_none(), "one at most: {changes:?}");
+    assert!(matches!(changes.last(), Some(Change::Overall { .. })));
+    let head = if *news { "!" } else { "" };
+    Some(record.as_ref().map_or_else(
+        || format!("{head}over"),
+        |r| {
+            assert_eq!(r.id, "");
+            let state = match r.why {
+                Why::Waits => "waits",
+                Why::Failed => "failed",
+            };
+            format!("{head}{state} {}: {}", r.subject, r.msg)
+        },
+    ))
 }
 
 struct Rig {
@@ -127,6 +152,48 @@ fn a_record_is_reported_once_and_cleared_on_its_own() {
     assert_eq!(rig.tasks(&board), ["-task/app-1"]);
     assert_eq!(rig.tasks(&[]), ["-task/app-2"]);
     assert_eq!(rig.tasks(&[two]), ["+task/app-2 when?"], "it can come back");
+}
+
+/// The program's own record sums up the rest, since Rex notifies for that one alone: news when
+/// something else needs you or asks something else, and not when one of several is over.
+#[test]
+fn the_programs_own_record_sums_up_the_rest() {
+    let mut rig = Rig::new();
+    let mut read = |tasks: &[TaskView], checks: &[(&str, &str, &str)]| {
+        let changes = rig
+            .needs_you
+            .read(Ok(tasks.to_vec()), Ok(doctor(checks)), rig.start);
+        overall(&changes)
+    };
+    let (one, two) = (
+        blocked(1, "person", "which?"),
+        blocked(2, "person", "when?"),
+    );
+    let both = [one.clone(), two.clone()];
+    let export = [("hourly_export", "fail", "7 h old")];
+    let is = |text: &str| Some(text.to_owned());
+    assert_eq!(read(&[], &[]), None);
+    assert_eq!(read(slice::from_ref(&one), &[]), is("!waits app-1: which?"));
+    assert_eq!(read(&both, &[]), is("!waits 2 need you: app-1, app-2"));
+    assert_eq!(read(&both, &export), None);
+    assert_eq!(
+        read(&both, &export),
+        is("!failed 3 need you: hourly_export failed, app-1, app-2")
+    );
+    let other = [blocked(1, "person", "which one?"), two.clone()];
+    assert_eq!(
+        read(&other, &export),
+        is("!failed 3 need you: hourly_export failed, app-1, app-2"),
+        "the same words, but one asks something else"
+    );
+    assert_eq!(
+        read(slice::from_ref(&two), &export),
+        is("failed 2 need you: hourly_export failed, app-2")
+    );
+    assert_eq!(read(slice::from_ref(&two), &[]), None);
+    assert_eq!(read(slice::from_ref(&two), &[]), is("waits app-2: when?"));
+    assert_eq!(read(&[], &[]), is("over"));
+    assert_eq!(read(&[], &[]), None);
 }
 
 /// A decision counts while it is open and addressed to a person, whatever the task's status.
@@ -223,7 +290,7 @@ fn past_the_limit_one_record_counts_the_rest() {
     assert_eq!(
         said,
         [
-            "-task/app-64",
+            "-task/app-63",
             "+more muster list --json has every task's block and decisions"
         ]
     );
@@ -235,7 +302,7 @@ fn past_the_limit_one_record_counts_the_rest() {
     let said = rig.tasks(&board);
     assert_eq!(
         said,
-        ["-more", "-task/app-1", "+task/app-64 ?", "+task/app-65 ?"]
+        ["-more", "-task/app-1", "+task/app-63 ?", "+task/app-64 ?"]
     );
 }
 
@@ -300,6 +367,14 @@ fn a_pipe_gets_the_lines_alone() {
         )),
         Change::Report(Record::new("health/x", Why::Failed, "x failed", "x", "bad")),
         Change::Clear(Record::new("health/x", Why::Failed, "x failed", "x", "bad")),
+        Change::Overall {
+            record: Record::overall(&[Record::new("a", Why::Waits, "b", "b", "c")], 1),
+            news: true,
+        },
+        Change::Overall {
+            record: None,
+            news: false,
+        },
     ];
     let told = |terminal| {
         let mut pane = Pane {
@@ -316,6 +391,11 @@ fn a_pipe_gets_the_lines_alone() {
         "00:00 needs you: app-1 one | which?\n00:00 x failed | bad\n00:00 over: x failed\n"
     );
     let sent = told(true);
-    assert!(sent.starts_with("\u{1b}]7501;app=muster:id=muster:state=clear\u{1b}\\"));
-    assert_eq!(sent.matches("\u{1b}]7501;").count(), 4, "{sent:?}");
+    let clear_all = "\u{1b}]7501;app=muster:state=clear\u{1b}\\";
+    assert!(sent.starts_with(clear_all) && sent.ends_with(clear_all));
+    // The state changes in between, or Rex wouldn't notify of a second thing.
+    let news = "\u{1b}]7501;app=muster:state=idle\u{1b}\\\
+                \u{1b}]7501;app=muster:state=blocked:kind=question:title=";
+    assert!(sent.contains(news), "{sent:?}");
+    assert_eq!(sent.matches("\u{1b}]7501;").count(), 7, "{sent:?}");
 }

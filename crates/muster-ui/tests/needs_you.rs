@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
-/// The report that clears every record of the program's.
-const CLEAR_ALL: &str = "\x1b]7501;app=muster:id=muster:state=clear\x1b\\";
+/// The report that clears every record.
+const CLEAR_ALL: &str = "\x1b]7501;app=muster:state=clear\x1b\\";
 
 /// What the server answers: its tasks and its checks, as a test sets them. With no tasks at all
 /// (`null`) it is away: a 503.
@@ -208,6 +208,10 @@ fn the_records_follow_the_server_and_go_with_the_program() {
         sent.starts_with(CLEAR_ALL),
         "a killed run's go first: {sent:?}"
     );
+
+    // The program's own record, told as news: the one that Rex notifies for.
+    let news = "\x1b]7501;app=muster:state=idle\x1b\\\x1b]7501;app=muster:state=error:title=";
+    run.until(news);
 
     let mut left = tasks();
     left.retain(|t| t["id"] != "mus-61");

@@ -1,11 +1,13 @@
 //! `muster-ui needs-you`: what waits on you, as Program Status (OSC 7501) for the terminal it
-//! runs in, one record per thing (GitHub #1001, docs/ui/README.md, "The status pane").
+//! runs in, one record per thing and one for them all (GitHub #1001, docs/ui/README.md, "The
+//! status pane").
 //!
 //! It is left running in a pane. Every poll reads the tasks and the doctor's checks, and
 //! [`NeedsYou`] works out which records to report or clear: `blocked` with `question` for a task
 //! that waits on a person, `error` for a check that fails or a `musterd` that doesn't answer. A
 //! record is sent when it is new or says something else, never again as a heartbeat, and is
-//! cleared by itself once its reason is gone. The terminal makes of them what it does: Rex for
+//! cleared by itself once its reason is gone. The program's own record, the one with no id, sums
+//! them up: Rex notifies for that one alone. The terminal makes of them what it does: Rex for
 //! Mac, tab indicators, notifications, a Dock badge and sounds. The pane also gets a line per
 //! change, which is all that a terminal without the protocol shows.
 
@@ -31,12 +33,13 @@ use crate::model::stale_after;
 use crate::snapshot::every_task;
 use crate::words::counted;
 
-/// The most records reported at once: what every terminal with the protocol keeps. Past its own
-/// limit a terminal drops the record updated longest ago, which nobody would see go.
-pub const MOST: usize = 64;
+/// The most things reported at once: with the record that sums them up, the 64 records that every
+/// terminal with the protocol keeps. Past its own limit a terminal drops the record updated
+/// longest ago, which nobody would see go.
+pub const MOST: usize = 63;
 
-/// The id every record is under, so that one report clears them all.
-const ROOT: &str = "muster";
+/// Every record in the terminal, by the id that a clear of them all names: none.
+const ALL: &str = "";
 
 /// The most bytes of a title, decoded; a terminal drops the whole report past it.
 const TITLE_BYTES: usize = 192;
@@ -63,6 +66,7 @@ pub enum Why {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     /// Its id in the terminal, such as `muster/task/mus-74`: the same for as long as it stands.
+    /// Empty for the program's own record.
     pub id: String,
     /// Why it needs you.
     pub why: Why,
@@ -90,12 +94,35 @@ impl Record {
                 .to_owned()
         };
         Self {
-            id: format!("{ROOT}/{id}"),
+            id: format!("muster/{id}"),
             why,
             title: clipped(line(title), TITLE_BYTES),
             subject: line(subject),
             msg: line(msg),
         }
+    }
+
+    /// The program's own record, for everything in `things`: the one thing in its own words, or
+    /// how many there are and which.
+    fn overall(things: &[Self], count: usize) -> Option<Self> {
+        let first = things.first()?;
+        let why = if things.iter().any(|r| r.why == Why::Failed) {
+            Why::Failed
+        } else {
+            Why::Waits
+        };
+        let sum = if count == 1 {
+            first.clone()
+        } else {
+            let which: Vec<&str> = things.iter().map(|r| r.subject.as_str()).collect();
+            let head = format!("{count} need you");
+            Self::new("", why, &head, &head, &which.join(", "))
+        };
+        Some(Self {
+            id: String::new(),
+            why,
+            ..sum
+        })
     }
 
     /// The report that sets this record, whole: a report replaces everything its record held.
@@ -108,18 +135,31 @@ impl Record {
             Why::Failed => "error",
         };
         format!(
-            "\x1b]7501;app=muster:id={}:state={state}:title={}:msg={}\x1b\\",
-            self.id,
+            "\x1b]7501;app=muster:{}state={state}:title={}:msg={}\x1b\\",
+            id_key(&self.id),
             B64.encode(&self.title),
             B64.encode(format!("{}: {}", self.subject, self.msg))
         )
     }
 }
 
-/// The report that clears record `id` and all beneath it.
-fn clear(id: &str) -> String {
-    format!("\x1b]7501;app=muster:id={id}:state=clear\x1b\\")
+/// `id` as a report names it: the program's own record by no id at all.
+fn id_key(id: &str) -> String {
+    if id.is_empty() {
+        String::new()
+    } else {
+        format!("id={id}:")
+    }
 }
+
+/// The report that clears record `id` and all beneath it, or with no id every record.
+fn clear(id: &str) -> String {
+    format!("\x1b]7501;app=muster:{}state=clear\x1b\\", id_key(id))
+}
+
+/// The report that nothing is asked for the moment. Rex notifies when the program's own record
+/// changes its state, not its words, so this comes before the news of one more thing.
+const IDLE: &str = "\x1b]7501;app=muster:state=idle\x1b\\";
 
 /// `text` in at most `most` bytes, `…` where it was cut.
 fn clipped(mut text: String, most: usize) -> String {
@@ -142,6 +182,13 @@ pub enum Change {
     Report(Record),
     /// The record is over.
     Clear(Record),
+    /// The program's own record says something else, or is over with the last thing.
+    Overall {
+        /// What it says now.
+        record: Option<Record>,
+        /// Whether something new needs you, or asks something else: worth a notification.
+        news: bool,
+    },
 }
 
 /// The tasks that wait on a person, the longest waiting first: one record each, however many
@@ -229,6 +276,8 @@ pub struct NeedsYou {
     silent: Option<Record>,
     /// The records the terminal holds, by id.
     told: BTreeMap<String, Record>,
+    /// The program's own record, as the terminal holds it.
+    overall: Option<Record>,
 }
 
 impl NeedsYou {
@@ -241,10 +290,11 @@ impl NeedsYou {
             patience,
             silent: None,
             told: BTreeMap::new(),
+            overall: None,
         }
     }
 
-    /// How many records the terminal holds.
+    /// How many things the terminal has a record of.
     pub fn told(&self) -> usize {
         self.told.len()
     }
@@ -252,6 +302,7 @@ impl NeedsYou {
     /// Forgets what the terminal was told, so that the next read tells it all again.
     pub fn forget(&mut self) {
         self.told.clear();
+        self.overall = None;
     }
 
     /// Takes one poll's answers, or why there was none, and says what to tell the terminal, the
@@ -305,8 +356,8 @@ impl NeedsYou {
     }
 
     /// The records wanted now, failures first: at most [`MOST`], the last of them counting the
-    /// tasks that have none of their own.
-    fn wanted(&self) -> Vec<Record> {
+    /// tasks that have none of their own. And how many things need you in all.
+    fn wanted(&self) -> (Vec<Record>, usize) {
         let mut wanted: Vec<Record> = self
             .silent
             .iter()
@@ -314,26 +365,39 @@ impl NeedsYou {
             .chain(&self.tasks)
             .cloned()
             .collect();
-        if wanted.len() > MOST {
+        let count = wanted.len();
+        if count > MOST {
             let more = wanted.split_off(MOST - 1).len();
             let title = format!("{more} more need you");
             // No screen of the UI has the open decisions yet (GitHub #547).
             let msg = "muster list --json has every task's block and decisions";
             wanted.push(Record::new("more", Why::Waits, &title, &title, msg));
         }
-        wanted
+        (wanted, count)
     }
 
     fn changes(&mut self) -> Vec<Change> {
-        let wanted = self.wanted();
+        let (wanted, count) = self.wanted();
+        let overall = Record::overall(&wanted, count);
         let ids: BTreeSet<&str> = wanted.iter().map(|r| r.id.as_str()).collect();
         let over = self.told.extract_if(.., |id, _| !ids.contains(id.as_str()));
         let mut changes: Vec<Change> = over.map(|(_, record)| Change::Clear(record)).collect();
+        let mut news = false;
         for record in wanted {
-            if self.told.get(&record.id) != Some(&record) {
+            let told = self.told.get(&record.id);
+            if told != Some(&record) {
+                news |= told.is_none_or(|t| t.msg != record.msg);
                 self.told.insert(record.id.clone(), record.clone());
                 changes.push(Change::Report(record));
             }
+        }
+        // Last, so that clearing it, and all with it, never takes a record just reported.
+        if news || self.overall != overall {
+            self.overall.clone_from(&overall);
+            changes.push(Change::Overall {
+                record: overall,
+                news,
+            });
         }
         changes
     }
@@ -349,10 +413,10 @@ struct Pane<W> {
 }
 
 impl<W: Write> Pane<W> {
-    /// Clears every record of this program's, one a killed run left behind included.
+    /// Clears every record in this terminal, one a killed run left behind included.
     fn clear_all(&mut self) -> std::io::Result<()> {
         if self.terminal {
-            self.out.write_all(clear(ROOT).as_bytes())?;
+            self.out.write_all(clear(ALL).as_bytes())?;
         }
         self.out.flush()
     }
@@ -367,14 +431,22 @@ impl<W: Write> Pane<W> {
                         Why::Waits => "needs you: ",
                         Why::Failed => "",
                     };
-                    (r.report(), format!("{head}{} | {}", r.title, r.msg))
+                    (r.report(), Some(format!("{head}{} | {}", r.title, r.msg)))
                 }
-                Change::Clear(r) => (clear(&r.id), format!("over: {}", r.title)),
+                Change::Clear(r) => (clear(&r.id), Some(format!("over: {}", r.title))),
+                // Its things have had their lines.
+                Change::Overall { record, news } => {
+                    let idle = if *news { IDLE } else { "" };
+                    let report = record.as_ref().map_or_else(|| clear(ALL), Record::report);
+                    (format!("{idle}{report}"), None)
+                }
             };
             if self.terminal {
                 self.out.write_all(report.as_bytes())?;
             }
-            self.line(now, &line)?;
+            if let Some(line) = line {
+                self.line(now, &line)?;
+            }
         }
         self.out.flush()
     }
