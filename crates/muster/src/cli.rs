@@ -175,7 +175,7 @@ pub enum Command {
     #[command(subcommand)]
     Host(HostCommand),
     /// Create projects from a Muster JSONL export, or one from a Beads file or a Markdown plan
-    /// (up to 16 MiB, a plan 4 MiB, and 10,000 tasks).
+    /// (up to 16 MiB, a plan 1 MiB, and 10,000 tasks).
     #[command(defer(|cmd| cmd.mut_arg("project", |arg| {
         arg.help("The project to create, required with --from beads or markdown. Refused for a Muster export because the file names the projects")
     })))]

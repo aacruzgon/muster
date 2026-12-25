@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::PathBuf;
 
-use muster_api::{ExportLine, ImportFormat, MAX_IMPORT_BYTES};
+use muster_api::{ExportLine, ImportFormat, MAX_IMPORT_BYTES, MAX_PLAN_BYTES};
 use muster_core::{ExitCode, ProjectKey};
 
 use super::Context;
@@ -25,8 +25,8 @@ enum ImportFailure {
     NoProject,
     #[error("couldn't read {0}")]
     Read(PathBuf, #[source] std::io::Error),
-    #[error("the file is over {MAX_IMPORT_BYTES} bytes")]
-    TooLarge,
+    #[error("the file is over {0} bytes")]
+    TooLarge(usize),
     #[error("the import may have committed ({why}). {check}")]
     Uncertain { why: String, check: String },
     #[error(
@@ -71,18 +71,22 @@ pub(super) fn execute(
     if let Some(why) = refused {
         return Err(CliError::command(ExitCode::BadInput, why));
     }
+    let most = match format {
+        ImportFormat::Markdown => MAX_PLAN_BYTES,
+        ImportFormat::Muster | ImportFormat::Beads => MAX_IMPORT_BYTES,
+    };
     let mut bytes = Vec::new();
     let path = host.dir.join(&args.file);
     File::open(&path)
         .and_then(|f| {
-            f.take(u64::try_from(MAX_IMPORT_BYTES).expect("16 MiB fits u64") + 1)
+            f.take(u64::try_from(most).expect("16 MiB fits u64") + 1)
                 .read_to_end(&mut bytes)
         })
         .map_err(|e| CliError::command(ExitCode::Internal, ImportFailure::Read(path, e)))?;
-    if bytes.len() > MAX_IMPORT_BYTES {
+    if bytes.len() > most {
         return Err(CliError::command(
             ExitCode::BadInput,
-            ImportFailure::TooLarge,
+            ImportFailure::TooLarge(most),
         ));
     }
     let check = match &ctx.project {
@@ -305,6 +309,16 @@ mod tests {
         assert_eq!(wrong.code(), ExitCode::BadInput);
         let detail = wrong.problem().detail().to_owned();
         assert!(detail.contains("line 1: expected value"), "{detail}");
+    }
+
+    #[test]
+    fn a_plan_over_its_limit_is_refused_before_contacting_the_server() {
+        let rig = Rig::behind_proxy();
+        std::fs::write(rig.work().join("plan.md"), "x".repeat(MAX_PLAN_BYTES + 1)).unwrap();
+        let run = rig.run(&["import", "plan.md", "--from", "markdown", "--project=p"]);
+        assert_eq!(run.code(), ExitCode::BadInput);
+        assert!(run.problem().detail().contains("the file is over"));
+        assert_eq!(rig.proxy().connections(), 0);
     }
 
     #[test]
