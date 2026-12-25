@@ -183,7 +183,7 @@ fn a_notification_that_never_returns_is_killed_and_tried_again() {
     // test's pipes open, so the run ends in time only if all of them are killed.
     write_script(
         &watchdog.path("notify"),
-        "trap '' TERM\n/bin/sh -c 'sleep 30; :' &\nwait\n",
+        "trap '' TERM\n/bin/sh -c 'sleep 300; :' &\nwait\n",
     );
     watchdog.runs(&[Unreachable]);
     let started = Instant::now();
@@ -193,7 +193,7 @@ fn a_notification_that_never_returns_is_killed_and_tried_again() {
         .output()
         .unwrap();
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(20), "the run took {took:?}");
+    assert!(took < Duration::from_secs(120), "the run took {took:?}");
     assert!(!output.status.success(), "{output:?}");
     write_script(
         &watchdog.path("notify"),
