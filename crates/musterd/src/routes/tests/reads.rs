@@ -129,7 +129,7 @@ async fn a_project_graph_starts_at_the_frontier_and_goes_two_hops() {
     );
     assert_eq!(graph["project"], "uwb");
     assert_eq!(graph["links"].as_array().unwrap().len(), 2);
-    for absent in ["truncated", "closed_truncated"] {
+    for absent in ["truncated", "chains_truncated", "closed_truncated"] {
         assert!(graph.get(absent).is_none(), "{absent}");
     }
     assert!(graph["tasks"][0].get("subtasks").is_none());
@@ -157,6 +157,36 @@ async fn a_project_graph_starts_at_the_frontier_and_goes_two_hops() {
             .await
             .expect_problem(ExitCode::BadInput);
     }
+}
+
+/// A chain through another project past what is followed is told apart from work left out.
+#[tokio::test]
+async fn a_project_graph_says_a_chain_elsewhere_was_too_long_to_follow() {
+    let app = App::new();
+    app.project().await;
+    app.post("/projects", &json!({"key": "web", "name": "Web"}))
+        .await
+        .expect(StatusCode::CREATED);
+    app.task("first").await;
+    let mut last = "uwb-1".to_owned();
+    for n in 1..=40 {
+        app.post("/tasks", &json!({"project": "web", "title": "next"}))
+            .await
+            .expect(StatusCode::CREATED);
+        let next = format!("web-{n}");
+        app.post(
+            &format!("/tasks/{last}/links"),
+            &json!({"kind": "blocks", "to": next}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+        last = next;
+    }
+    let graph = app.get("/projects/uwb/graph").await.json();
+    assert_eq!(graph["chains_truncated"], true);
+    assert!(graph.get("truncated").is_none());
+    let graph = app.get("/projects/web/graph?frontier=waiting").await.json();
+    assert!(graph.get("chains_truncated").is_none());
 }
 
 #[tokio::test]

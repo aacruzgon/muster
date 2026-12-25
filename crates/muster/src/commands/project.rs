@@ -111,7 +111,11 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
         .filter(|t| !is_epic(t) && !is_closed(t))
         .collect();
     open.sort_by_key(|t| Reverse(t.downstream_open));
-    let least = if graph.truncated { "+" } else { "" };
+    let least = if graph.truncated || graph.chains_truncated {
+        "+"
+    } else {
+        ""
+    };
     for t in &open {
         let holds = match t.downstream_open {
             0 => String::new(),
@@ -146,6 +150,12 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
     }
     if graph.truncated {
         writeln!(out, "Open work was left out at the server's size limit.")?;
+    }
+    if graph.chains_truncated {
+        writeln!(
+            out,
+            "A chain through other projects was too long to follow, so a task may hold up more."
+        )?;
     }
     if graph.closed_truncated {
         writeln!(out, "Closed work was left out at the server's size limit.")?;
@@ -232,6 +242,32 @@ mod tests {
         assert_eq!(
             rig.run(&["project", "graph", "nope"]).code(),
             ExitCode::NotFound
+        );
+    }
+
+    #[test]
+    fn a_graph_says_why_a_count_may_be_low() {
+        let said = |cut: &[&str]| {
+            let mut graph = serde_json::json!({ "project": "uwb", "links": [], "tasks": [{
+                "id": "uwb-1", "title": "Relay", "kind": "task", "status": "open",
+                "display": "ready", "downstream_open": 2 }] });
+            for field in cut {
+                graph[*field] = true.into();
+            }
+            let mut out = Vec::new();
+            super::lines(&mut out, &serde_json::from_value(graph).unwrap()).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let size = "Open work was left out at the server's size limit.\n";
+        let chain =
+            "A chain through other projects was too long to follow, so a task may hold up more.\n";
+        assert_eq!(said(&[]), "uwb-1  ready  holds up 2  Relay\n");
+        let low = "uwb-1  ready  holds up 2+  Relay\n";
+        assert_eq!(said(&["truncated"]), format!("{low}{size}"));
+        assert_eq!(said(&["chains_truncated"]), format!("{low}{chain}"));
+        assert_eq!(
+            said(&["truncated", "chains_truncated"]),
+            format!("{low}{size}{chain}")
         );
     }
 

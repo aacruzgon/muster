@@ -99,6 +99,7 @@ pub(super) async fn graph<S: Store + 'static>(
         tasks,
         links: graph.links.iter().map(LinkView::from).collect(),
         truncated: graph.truncated,
+        chains_truncated: graph.chains_truncated,
         closed_truncated: graph.closed_truncated,
     })
 }

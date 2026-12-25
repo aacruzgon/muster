@@ -1578,9 +1578,10 @@ pub trait Store: Send + Sync {
     /// It holds at most [`muster_core::PROJECT_GRAPH_MAX_TASKS`] tasks and
     /// [`muster_core::PROJECT_GRAPH_MAX_LINKS`] links. Open tasks come first, then the parents,
     /// then the closed tasks, the nearest and then the latest changed first; what is left out
-    /// is said ([`ProjectGraph::truncated`], [`ProjectGraph::closed_truncated`]). An epic whose
-    /// subtasks don't fit in as many reads as there may be links has no counts. An unknown
-    /// project is [`Missing::Project`].
+    /// is said ([`ProjectGraph::truncated`], [`ProjectGraph::closed_truncated`]), and so is
+    /// a chain through other projects too long to count
+    /// ([`ProjectGraph::chains_truncated`]). An epic whose subtasks don't fit in as many reads
+    /// as there may be links has no counts. An unknown project is [`Missing::Project`].
     fn project_graph(
         &self,
         query: &ProjectGraphQuery,

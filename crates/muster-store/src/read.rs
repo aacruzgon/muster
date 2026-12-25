@@ -1778,6 +1778,10 @@ mod status_index_tests;
 mod history_page_tests;
 
 #[cfg(test)]
+#[path = "project_graph_read_tests.rs"]
+mod project_graph_read_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

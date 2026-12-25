@@ -807,6 +807,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 }],
                 links: vec![link.clone()],
                 truncated: true,
+                chains_truncated: true,
                 closed_truncated: true,
             }),
             reread::<ProjectGraph>,

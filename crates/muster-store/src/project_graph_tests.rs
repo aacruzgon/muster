@@ -260,6 +260,7 @@ fn plainly(board: &Board, frontier: &[DisplayStatus], hops: u8) -> ProjectGraph 
         tasks,
         links,
         truncated: false,
+        chains_truncated: false,
         closed_truncated: false,
     }
 }
@@ -341,7 +342,7 @@ fn a_chain_out_of_the_project_and_back_is_counted_past_the_hops() {
     let graph = board.asked(&[Ready], 1, WHOLE);
     assert_eq!(ids(&graph), ["p-1", "q-1"]);
     assert_eq!(of(&graph, "p-1").downstream_open, 21);
-    assert!(!graph.truncated);
+    assert!(!graph.truncated && !graph.chains_truncated);
 }
 
 #[test]
@@ -354,8 +355,93 @@ fn a_chain_too_long_to_follow_out_of_the_project_says_the_counts_are_low() {
     }
     board.task("q-61", Waiting);
     let graph = board.asked(&[Ready], 0, WHOLE);
-    assert!(graph.truncated);
-    assert_eq!(of(&graph, "p-1").downstream_open, ROUNDS);
+    assert!(graph.chains_truncated && !graph.truncated);
+    // The last task read leads to one more.
+    assert_eq!(of(&graph, "p-1").downstream_open, ROUNDS + 1);
+}
+
+/// Reading the project's own open work is none of the reads a chain elsewhere may take.
+#[test]
+fn a_chain_elsewhere_of_as_many_tasks_as_are_followed_is_counted_whole() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .task("p-2", Waiting)
+        .blocks("p-1", "p-2")
+        .blocks("p-2", "q-1");
+    for n in 1..=ROUNDS {
+        board.task(&format!("q-{n}"), Waiting);
+        if n > 1 {
+            board.blocks(&format!("q-{}", n - 1), &format!("q-{n}"));
+        }
+    }
+    let graph = board.asked(&[Ready], 0, WHOLE);
+    assert_eq!(of(&graph, "p-1").downstream_open, ROUNDS + 1);
+    assert!(!graph.truncated && !graph.chains_truncated);
+}
+
+#[test]
+fn a_long_chain_in_the_project_is_counted_whole() {
+    let mut board = Board::default();
+    board.task("p-1", Ready);
+    for n in 2..=200 {
+        board.task(&format!("p-{n}"), Waiting);
+        board.blocks(&format!("p-{}", n - 1), &format!("p-{n}"));
+    }
+    let whole = |board: &Board, hops, held| {
+        let graph = board.asked(&DisplayStatus::FRONTIER, hops, WHOLE);
+        assert_eq!(of(&graph, "p-1").downstream_open, held);
+        assert!(!graph.truncated && !graph.chains_truncated);
+    };
+    whole(&board, 2, 199);
+    whole(&board, 0, 199);
+    // Links out of the project and back all along it make no chain through another one.
+    for n in 1..=40 {
+        board.task(&format!("q-{n}"), Waiting);
+        board.blocks(&format!("p-{}", n * 4), &format!("q-{n}"));
+        board.blocks(&format!("q-{n}"), &format!("p-{}", n * 4 + 1));
+    }
+    whole(&board, 2, 239);
+}
+
+#[test]
+fn what_is_held_up_past_the_graph_is_followed_for_as_many_tasks_as_it_may_hold() {
+    let mut board = Board::default();
+    board.task("p-1", Ready);
+    let limits = Limits {
+        tasks: 3,
+        links: 100,
+    };
+    for n in 1..=3 {
+        board.task(&format!("q-{n}"), Waiting);
+        board.blocks("p-1", &format!("q-{n}"));
+    }
+    let graph = board.asked(&[Ready], 0, limits);
+    assert_eq!(of(&graph, "p-1").downstream_open, 3);
+    assert!(!graph.truncated);
+    board.task("q-4", Waiting).blocks("p-1", "q-4");
+    let graph = board.asked(&[Ready], 0, limits);
+    assert_eq!(of(&graph, "p-1").downstream_open, 3);
+    assert!(graph.truncated && !graph.chains_truncated);
+}
+
+#[test]
+fn links_past_the_limit_of_one_read_are_said_to_be_missing() {
+    let mut board = Board::default();
+    board.task("p-1", Ready);
+    for n in 2..8 {
+        board
+            .task(&format!("q-{n}"), Waiting)
+            .blocks("p-1", &format!("q-{n}"));
+        board
+            .task(&format!("q-{}", n + 10), Closed)
+            .blocks(&format!("q-{}", n + 10), "p-1");
+    }
+    let limits = |links| Limits { tasks: 100, links };
+    let graph = board.asked(&[Ready], 0, limits(4));
+    assert_eq!((graph.truncated, graph.closed_truncated), (true, true));
+    let graph = board.asked(&[Ready], 0, limits(6));
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, false));
 }
 
 #[test]
@@ -372,6 +458,10 @@ fn open_work_is_kept_before_closed_and_the_latest_closed_before_the_rest() {
     let limits = |tasks| Limits { tasks, links: 100 };
     let graph = board.asked(&[Ready], 1, limits(5));
     assert_eq!(ids(&graph), ["p-1", "p-2", "p-17", "p-18", "p-19"]);
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
+    // The one closed task there is no room for is said, though each read had room for all.
+    let graph = board.asked(&[Ready], 1, limits(11));
+    assert_eq!(graph.tasks.len(), 11);
     assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
     // Exactly enough room leaves nothing out.
     let graph = board.asked(&[Ready], 1, limits(12));

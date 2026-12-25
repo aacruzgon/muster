@@ -99,7 +99,9 @@ pub struct ProjectRead {
     /// The project's open tasks that the server left out to keep the answer small.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub left_out: BTreeSet<TaskId>,
-    /// The server left open tasks, or edges between them, out.
+    /// The server left open tasks, or edges between them, out. A chain elsewhere too long for
+    /// it to count (`chains_truncated`) leaves none out, and no figure here is the server's
+    /// count, so that isn't kept.
     #[serde(default)]
     pub truncated: bool,
     /// The server left closed tasks or their edges out, so some may not be drawn. No figure

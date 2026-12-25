@@ -33,10 +33,12 @@ pub struct ProjectGraph {
     /// each, once each, by kind, from and to.
     pub links: Vec<Link>,
     /// Open work, or a link between open tasks, may be missing, so a count of what a task holds
-    /// up may be low: it didn't fit, the project has more open tasks than a graph holds, so that
-    /// some of the frontier wasn't read, or a chain through other projects was too long to
-    /// follow.
+    /// up may be low: it didn't fit, or the project has more open tasks than a graph holds, so
+    /// that some of the frontier wasn't read.
     pub truncated: bool,
+    /// A chain through other projects was too long to follow, so a count of what a task holds
+    /// up may be low. No task or link is missing for it.
+    pub chains_truncated: bool,
     /// Closed tasks or their links were left out.
     pub closed_truncated: bool,
 }
@@ -184,11 +186,13 @@ async fn within<R: ProjectGraphReads>(
         open_ends: BTreeSet::new(),
         read: BTreeSet::new(),
         truncated: false,
+        chains_truncated: false,
         closed_truncated: false,
     };
     let mut listed = reads.open_tasks(limits.tasks + 1).await?;
     walk.truncated = listed.len() > limits.tasks;
     listed.truncate(limits.tasks);
+    let work: BTreeSet<TaskId> = listed.iter().map(|(task, _)| task.id.clone()).collect();
     let start = listed
         .iter()
         .filter(|(_, display)| query.frontier.contains(display))
@@ -222,7 +226,7 @@ async fn within<R: ProjectGraphReads>(
         .filter(|(_, (_, display))| *display != DisplayStatus::Closed)
         .map(|(id, _)| id.clone())
         .collect();
-    let held_up = walk.held_up(&open).await?;
+    let held_up = walk.held_up(&open, &work).await?;
     let epics = facts
         .values()
         .filter(|(task, _)| task.kind == TaskKind::Epic)
@@ -242,6 +246,7 @@ async fn within<R: ProjectGraphReads>(
             .collect(),
         links,
         truncated: walk.truncated,
+        chains_truncated: walk.chains_truncated,
         closed_truncated: walk.closed_truncated,
     })
 }
@@ -261,6 +266,7 @@ struct Walk<'r, R> {
     /// The tasks whose `blocks` links have been read in both directions.
     read: BTreeSet<TaskId>,
     truncated: bool,
+    chains_truncated: bool,
     closed_truncated: bool,
 }
 
@@ -429,34 +435,68 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
     }
 
     /// How many open tasks each of `open`, the graph's open tasks, holds up. The links out of
-    /// the open tasks past the graph are read for it, for at most as many tasks again.
+    /// the open tasks past the graph are read for it, for at most as many tasks again: those of
+    /// `work`, the project's own open tasks, all at once when the first is needed, so only a
+    /// chain through other projects takes a read for each link.
     async fn held_up(
         &mut self,
         open: &BTreeSet<TaskId>,
+        work: &BTreeSet<TaskId>,
     ) -> Result<BTreeMap<TaskId, usize>, R::Error> {
         let mut walked = open.clone();
         let most = open.len() + self.limits.tasks;
-        for round in 0.. {
-            let next: BTreeSet<TaskId> = self
-                .blocks
-                .iter()
-                .filter(|(from, to)| walked.contains(from) && !walked.contains(to))
-                .filter(|(_, to)| self.open_ends.contains(to))
-                .map(|(_, to)| to.clone())
-                .collect();
-            if next.is_empty() {
-                break;
-            }
-            if round == ROUNDS || walked.len() + next.len() > most {
+        let mut followed = self.read.clone();
+        // The reads made of other projects' tasks.
+        let mut rounds = 0;
+        loop {
+            if !self.reach(&mut walked, most) {
                 self.truncated = true;
                 break;
             }
-            let unread = next.difference(&self.read).cloned().collect();
-            walked.extend(next);
+            let mut unread: BTreeSet<TaskId> = walked.difference(&followed).cloned().collect();
+            if unread.is_empty() {
+                break;
+            }
+            if !unread.is_subset(work) {
+                if rounds == ROUNDS {
+                    self.chains_truncated = true;
+                    break;
+                }
+                rounds += 1;
+            }
+            if !unread.is_disjoint(work) {
+                unread.extend(work.difference(&followed).cloned());
+            }
             self.look_one_way(&unread, Direction::Leaving, &mut Ends::default())
                 .await?;
+            followed.extend(unread);
         }
         Ok(downstream(&walked, &self.blocks))
+    }
+
+    /// Adds to `walked` every open task that the links read so far lead to from it, up to
+    /// `most` in all; says whether that was every one.
+    fn reach(&self, walked: &mut BTreeSet<TaskId>, most: usize) -> bool {
+        let mut next: BTreeMap<&TaskId, Vec<&TaskId>> = BTreeMap::new();
+        for (from, to) in &self.blocks {
+            if self.open_ends.contains(to) {
+                next.entry(from).or_default().push(to);
+            }
+        }
+        let mut ring: Vec<TaskId> = walked.iter().cloned().collect();
+        while let Some(at) = ring.pop() {
+            for to in next.get(&at).into_iter().flatten() {
+                if walked.contains(*to) {
+                    continue;
+                }
+                if walked.len() == most {
+                    return false;
+                }
+                walked.insert((*to).clone());
+                ring.push((*to).clone());
+            }
+        }
+        true
     }
 
     /// The links between the graph's tasks: between open tasks first, then to parents, then

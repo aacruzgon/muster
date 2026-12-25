@@ -2145,6 +2145,39 @@ fn a_project_graph_is_bounded_in_size_and_time() {
     });
 }
 
+/// From the default frontier, one task, a chain of the project's own is counted to its end.
+#[test]
+fn a_project_graph_counts_a_long_chain_of_its_own_whole() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "chain").await;
+        server
+            .sql(
+                "FOR $n IN 1..101 {
+                    CREATE type::record('task', ['chain', $n]) SET project = project:chain,
+                        title = 'task';
+                };
+                FOR $n IN 1..100 {
+                    RELATE (type::record('task', ['chain', $n]))->blocks
+                        ->(type::record('task', ['chain', $n + 1]));
+                };",
+            )
+            .await
+            .unwrap();
+        let query = ProjectGraphQuery {
+            project: "chain".parse().unwrap(),
+            frontier: muster_core::DisplayStatus::FRONTIER.into(),
+            hops: 2,
+        };
+        let graph = store.project_graph(&query, now()).await.unwrap();
+        let held: Vec<usize> = graph.tasks.iter().map(|t| t.downstream_open).collect();
+        assert_eq!(held, [99, 98, 97]);
+        assert!(!graph.truncated && !graph.chains_truncated);
+    });
+}
+
 /// A hop's statements are limited to 2049 rows, so each must be ordered before it is cut:
 /// otherwise the walk keeps whichever links the database gave first. Each case here is one
 /// task's links, which the database gives in no id order: the blocks that arrive, the blocks
