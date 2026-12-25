@@ -1,0 +1,276 @@
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use muster_api::{DoctorReport, TaskView};
+use serde_json::{Value, json};
+
+use super::{Change, MOST, NeedsYou, Pane, Record, TITLE_BYTES, Why};
+
+const PATIENCE: Duration = Duration::from_secs(90);
+
+fn task(n: usize, more: &Value) -> TaskView {
+    let t0 = "2026-12-25T00:00:00Z";
+    let mut task = json!({
+        "schema": "muster.task/1", "id": format!("app-{n}"), "title": format!("task {n}"),
+        "body": "", "kind": "task", "priority": 2, "status": "open", "labels": [],
+        "acceptance": [], "files": [], "claim_epoch": 0, "rev": 1,
+        "created_at": t0, "updated_at": t0
+    });
+    for (key, value) in more.as_object().expect("fields") {
+        task[key] = value.clone();
+    }
+    serde_json::from_value(task).expect("a task")
+}
+
+fn blocked(n: usize, on: &str, reason: &str) -> TaskView {
+    let since = Timestamp::from_second(1_000_000 + i64::try_from(n).unwrap()).unwrap();
+    task(
+        n,
+        &json!({"status": "blocked", "blocked": {"reason": reason, "on": on, "since": since}}),
+    )
+}
+
+fn question(n: u32, to: &str, text: &str, answer: Option<&str>) -> Value {
+    let mut q = json!({"n": n, "question": text, "options": [], "to": to, "by": "mac:w-1",
+        "at": "2026-12-25T00:00:00Z"});
+    if let Some(answer) = answer {
+        q["answer"] = json!(answer);
+    }
+    q
+}
+
+fn doctor(checks: &[(&str, &str, &str)]) -> DoctorReport {
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|(check, level, detail)| json!({"check": check, "level": level, "detail": detail}))
+        .collect();
+    serde_json::from_value(json!({ "checks": checks })).expect("a report")
+}
+
+/// The changes as `+id msg` and `-id`, the root left out.
+fn said(changes: &[Change]) -> Vec<String> {
+    let id = |r: &Record| r.id.strip_prefix("muster/").expect("under it").to_owned();
+    changes
+        .iter()
+        .map(|c| match c {
+            Change::Report(r) => format!("+{} {}", id(r), r.msg),
+            Change::Clear(r) => format!("-{}", id(r)),
+        })
+        .collect()
+}
+
+struct Rig {
+    needs_you: NeedsYou,
+    start: Instant,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            needs_you: NeedsYou::new(start, PATIENCE),
+            start,
+        }
+    }
+
+    fn tasks(&mut self, tasks: &[TaskView]) -> Vec<String> {
+        let changes = self
+            .needs_you
+            .read(Ok(tasks.to_vec()), Ok(doctor(&[])), self.start);
+        said(&changes)
+    }
+
+    fn checks(&mut self, checks: &[(&str, &str, &str)]) -> Vec<String> {
+        said(
+            &self
+                .needs_you
+                .read(Ok(vec![]), Ok(doctor(checks)), self.start),
+        )
+    }
+
+    fn unanswered(&mut self, after: u64) -> Vec<String> {
+        let at = self.start + Duration::from_secs(after);
+        let gone = || "can't reach it".to_owned();
+        said(&self.needs_you.read(Err(gone()), Err(gone()), at))
+    }
+}
+
+/// Each task that waits on a person has its own record, sent once, sent again only when it asks
+/// something else, and cleared without touching the others.
+#[test]
+fn a_record_is_reported_once_and_cleared_on_its_own() {
+    let mut rig = Rig::new();
+    let (one, two) = (
+        blocked(1, "person", "which?"),
+        blocked(2, "person", "when?"),
+    );
+    let on_others = [blocked(3, "external", "CI"), blocked(4, "task", "an issue")];
+    let mut board = vec![one, two.clone(), task(5, &json!({}))];
+    board.extend(on_others);
+    assert_eq!(
+        rig.tasks(&board),
+        ["+task/app-1 which?", "+task/app-2 when?"]
+    );
+    assert_eq!(rig.tasks(&board), [""; 0], "no heartbeat");
+    board[0] = blocked(1, "person", "which one?");
+    assert_eq!(rig.tasks(&board), ["+task/app-1 which one?"]);
+    board[0] = task(1, &json!({}));
+    assert_eq!(rig.tasks(&board), ["-task/app-1"]);
+    assert_eq!(rig.tasks(&[]), ["-task/app-2"]);
+    assert_eq!(rig.tasks(&[two]), ["+task/app-2 when?"], "it can come back");
+}
+
+/// A decision counts while it is open and addressed to a person, whatever the task's status.
+#[test]
+fn an_open_decision_for_a_person_is_a_task_that_waits() {
+    let mut rig = Rig::new();
+    let with = |more: &Value| rig_task(more);
+    let ask = |all: &[Value]| with(&json!({ "decisions": all }));
+    let (first, second) = (
+        question(1, "person", "red?", None),
+        question(2, "person", "blue?", None),
+    );
+    assert_eq!(
+        rig.tasks(&[ask(&[question(1, "mac:orch", "ok?", None)])]),
+        [""; 0]
+    );
+    assert_eq!(
+        rig.tasks(&[ask(&[first, second.clone()])]),
+        ["+task/app-1 (2 questions) red?"]
+    );
+    let answered = question(1, "person", "red?", Some("yes"));
+    assert_eq!(
+        rig.tasks(&[ask(&[answered.clone(), second.clone()])]),
+        ["+task/app-1 blue?"]
+    );
+    // The worker that waits for the answer blocks its task: still one record, the question's.
+    let both = with(&json!({
+        "status": "blocked", "decisions": [answered.clone(), second.clone()],
+        "blocked": {"reason": "see 2", "on": "person", "since": "2026-12-25T01:00:00Z"}
+    }));
+    assert_eq!(rig.tasks(&[both]), [""; 0]);
+    let closed = with(&json!({"status": "closed", "outcome": "done",
+        "decisions": [answered.clone(), second]}));
+    assert_eq!(rig.tasks(&[closed]), [""; 0], "a closed task still asks");
+    assert_eq!(rig.tasks(&[ask(&[answered])]), ["-task/app-1"]);
+}
+
+fn rig_task(more: &Value) -> TaskView {
+    task(1, more)
+}
+
+/// A check needs you once two of three reads found it failed, and until two in a row didn't. A
+/// warning doesn't, and a detail that changes isn't news.
+#[test]
+fn a_failed_check_is_an_error_until_it_recovers() {
+    let mut rig = Rig::new();
+    let export = |level, detail| [("hourly_export", level, detail)];
+    assert_eq!(rig.checks(&export("fail", "7 h old")), [""; 0], "one read");
+    assert_eq!(rig.checks(&export("ok", "")), [""; 0]);
+    assert_eq!(
+        rig.checks(&export("fail", "7 h old")),
+        ["+health/hourly_export 7 h old"]
+    );
+    assert_eq!(rig.checks(&export("fail", "8 h old")), [""; 0]);
+    assert_eq!(rig.checks(&export("warn", "3 h old")), [""; 0], "one read");
+    assert_eq!(
+        rig.checks(&export("warn", "3 h old")),
+        ["-health/hourly_export"]
+    );
+    // One this build doesn't know, by a name an id can't hold; then the server drops it.
+    let odd = [("new check/é", "fail", "bad")];
+    assert_eq!(rig.checks(&odd), [""; 0]);
+    assert_eq!(rig.checks(&odd), ["+health/new-check-- bad"]);
+    assert_eq!(rig.checks(&[]), [""; 0]);
+    assert_eq!(rig.checks(&[]), ["-health/new-check--"]);
+}
+
+/// A server that stops answering clears nothing, and is an error of its own past the patience.
+#[test]
+fn a_silent_server_keeps_the_records_and_becomes_one() {
+    let mut rig = Rig::new();
+    let board = [blocked(1, "person", "which?")];
+    assert_eq!(rig.tasks(&board).len(), 1);
+    assert_eq!(rig.unanswered(60), [""; 0]);
+    assert_eq!(rig.unanswered(91), ["+server can't reach it"]);
+    assert_eq!(rig.unanswered(900), [""; 0]);
+    assert_eq!(rig.tasks(&board), ["-server"]);
+}
+
+/// No more records than every terminal keeps: the longest waiting, and one that counts the rest.
+#[test]
+fn past_the_limit_one_record_counts_the_rest() {
+    let mut rig = Rig::new();
+    let mut board: Vec<TaskView> = (1..=MOST).map(|n| blocked(n, "person", "?")).collect();
+    assert_eq!(rig.tasks(&board).len(), MOST);
+    assert_eq!(rig.needs_you.told(), MOST);
+    board.push(blocked(MOST + 1, "person", "?"));
+    let said = rig.tasks(&board);
+    assert_eq!(said, ["-task/app-64", "+more muster-ui shows them all"]);
+    assert_eq!(rig.needs_you.told(), MOST);
+    let more = &rig.needs_you.told["muster/more"];
+    assert_eq!(more.title, "2 more need you");
+    // One answered makes room: every task has its own again.
+    board.remove(0);
+    let said = rig.tasks(&board);
+    assert_eq!(
+        said,
+        ["-more", "-task/app-1", "+task/app-64 ?", "+task/app-65 ?"]
+    );
+}
+
+/// The bytes, by the protocol's rules: no control character or `;` from a task gets in, and the
+/// title and the message stay inside their limits.
+#[test]
+fn a_report_is_one_the_protocol_takes() {
+    let record = Record::new(
+        "task/app-1",
+        Why::Waits,
+        "app-1 é",
+        "a;b:\n\u{1b}]0;x\u{7}\u{9b}c",
+    );
+    let title = B64.encode("app-1 é");
+    let msg = B64.encode("a;b: ]0;xc");
+    assert_eq!(
+        record.report(),
+        format!(
+            "\u{1b}]7501;app=muster:id=muster/task/app-1:state=blocked:kind=question:\
+             title={title}:msg={msg}\u{1b}\\"
+        )
+    );
+    let long = "🦀".repeat(3000);
+    let record = Record::new("health/x", Why::Failed, &long, &long);
+    assert!(record.title.len() <= TITLE_BYTES && record.title.ends_with("🦀…"));
+    assert!(record.msg.len() <= 2048);
+    assert!(record.report().contains(":state=error:title="));
+}
+
+/// Only a terminal is sent the reports; a pipe gets the lines.
+#[test]
+fn a_pipe_gets_the_lines_alone() {
+    let changes = [
+        Change::Report(Record::new("task/app-1", Why::Waits, "app-1 one", "which?")),
+        Change::Report(Record::new("health/x", Why::Failed, "x failed", "bad")),
+        Change::Clear(Record::new("health/x", Why::Failed, "x failed", "bad")),
+    ];
+    let told = |terminal| {
+        let mut pane = Pane {
+            out: Vec::new(),
+            terminal,
+            tz: TimeZone::UTC,
+        };
+        pane.clear_all().unwrap();
+        pane.tell(&changes, Timestamp::UNIX_EPOCH).unwrap();
+        String::from_utf8(pane.out).unwrap()
+    };
+    assert_eq!(
+        told(false),
+        "00:00 needs you: app-1 one | which?\n00:00 x failed | bad\n00:00 over: x failed\n"
+    );
+    let sent = told(true);
+    assert!(sent.starts_with("\u{1b}]7501;app=muster:id=muster:state=clear\u{1b}\\"));
+    assert_eq!(sent.matches("\u{1b}]7501;").count(), 4, "{sent:?}");
+}
