@@ -77,6 +77,17 @@ muster ready
 - `created_at` is the time of the load; the format's own times are kept only by `import`.
 - `--muster PATH` (or `MUSTER_BIN`) names the CLI.
 
+## `merge-pr`
+
+The orchestrator's merge of a task that follows [the `pr` procedure](../docs/procedures.md#the-pr-lifecycle), once [the merge rule](../docs/development/pull-requests.md#the-merge-rule) holds. From the repository's checkout:
+
+```sh
+tools/merge-pr muster-9 --dry-run      # asks the gate and GitHub, merges nothing
+tools/merge-pr muster-9                # --agent NAME where MUSTER_AGENT isn't set
+```
+
+It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. It prints the command that records the issue's closing, the run's last step. If the merge went through and the record didn't, run it again: it only records. A task with no run is refused, and is merged with `gh pr merge` as before. A worker can't run it: `rex-agent`'s guard hook refuses it, as it does `gh pr merge`.
+
 ## `rex-agent`
 
 Runs Claude Code, Codex and agy workers in Rex tabs and starts them on Muster tasks (`spawn --task`). Unlike the scripts above, it is for every user of Muster with Rex, not only this repository: [`rex-agent/`](rex-agent/README.md) holds the script, its skill, its settings and an installer.
