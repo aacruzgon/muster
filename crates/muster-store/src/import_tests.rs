@@ -51,13 +51,16 @@ fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
 }
 
-/// Hold commit requests from this store until the test releases them.
+/// Hold commit requests from this store until the test releases them. Its ordinary calls'
+/// deadline is far under an import's 60 seconds, which a test's own equals: an import bounded
+/// by the ordinary one must not pass for one with its own.
 async fn gated_store(server: &ScratchServer) -> (FaultProxy, Arc<RequestGate>, SurrealStore) {
     let (proxy, gate) = FaultProxy::start_gated(server.addr(), Request::surreal_rpc("commit"))
         .await
         .unwrap();
     let mut options = as_user(server, server.musterd().unwrap());
     options.endpoint = format!("ws://{}", proxy.address());
+    options.transaction_timeout = Duration::from_secs(10);
     let store = SurrealStore::open(options).await.unwrap();
     (proxy, gate, store)
 }

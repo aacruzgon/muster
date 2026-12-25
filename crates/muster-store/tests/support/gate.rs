@@ -6,6 +6,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Condvar, Mutex};
 
+use muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT;
+
+/// How long a gate waits for the racers: half a test's store deadline, so that a racer held
+/// here, whose deadline is running, still has the other half to commit, and a starved machine
+/// gets far more than it takes to reach the gate.
+const GATE_PATIENCE: Duration = TEST_TRANSACTION_TIMEOUT.checked_div(2).unwrap();
+
 /// Holds `n` racing writes inside their transactions, each after it has read, decided and
 /// written and before it commits, until all `n` have: every snapshot is taken before anyone
 /// commits (P0.5's barrier after every racer's read).
@@ -39,7 +46,7 @@ impl Gate {
         reason = "only one of the suites that share this file has such a write"
     )]
     pub(crate) async fn others(&self, n: usize) {
-        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+        let waited = tokio::time::timeout(GATE_PATIENCE, async {
             while *self.arrived.lock().unwrap() < n {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -55,7 +62,7 @@ impl Gate {
             self.all_here.notify_all();
             let (here, waited) = self
                 .all_here
-                .wait_timeout_while(here, Duration::from_secs(10), |h| *h < self.n)
+                .wait_timeout_while(here, GATE_PATIENCE, |h| *h < self.n)
                 .unwrap();
             assert!(
                 !waited.timed_out(),

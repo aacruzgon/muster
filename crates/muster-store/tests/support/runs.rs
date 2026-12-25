@@ -33,7 +33,7 @@ pub const SECOND: &str = "mac:auditor-2";
 pub const PERSON: &str = "mac:human";
 
 pub fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -41,7 +41,7 @@ pub fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A store as `musterd`, on a connection of its own.

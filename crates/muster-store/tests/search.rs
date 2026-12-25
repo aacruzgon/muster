@@ -14,7 +14,7 @@ mod runtime;
 #[path = "support/s6.rs"]
 mod s6;
 
-use core::fmt::Write as _;
+use core::fmt::{Debug, Write as _};
 use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
@@ -30,7 +30,8 @@ use muster_store::migrate::{self, MigrateOptions};
 use muster_store::schema::MIGRATIONS;
 use muster_store::{
     ConnectOptions, Connection, EditGuard, Missing, NewTask, SchemaVersion, SearchHit, Store,
-    StoreError, SurrealStore, TaskPatch,
+    StoreError, StoreResult, SurrealStore, TRANSACTION_TIMEOUT, TaskPatch, TransactionTimedOut,
+    Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{ScratchServer, Storage};
@@ -798,7 +799,7 @@ async fn write_long_text<S: Store>(store: &S, key: &ProjectKey) -> [TaskId; 3] {
 
 /// A body or a note over 1 MiB is stored, on SurrealDB 4.0.1 as in `MemStore`, up to the
 /// request limit of 4 MiB (GitHub #429), and found by the words in its first
-/// `INDEXED_CHARS` characters only (GitHub #659), at the store's default deadline.
+/// `INDEXED_CHARS` characters only (GitHub #659).
 #[test]
 fn bodies_and_notes_over_1_mib_are_stored_and_found() {
     run(|| async {
@@ -856,6 +857,31 @@ fn dense(seed: u64, bytes: usize, head: &str, tail: &str) -> String {
     format!("{head} {body} {tail}")
 }
 
+/// The attempts [`inside_the_deadline`] gives a write.
+const ATTEMPTS: u64 = 5;
+
+/// The first attempt at `write` that ends inside its store's deadline, and its number: a starved
+/// runner can hold up one attempt with nothing wrong, and a write too slow for the deadline is
+/// too slow in every one. An attempt past the deadline may have committed, so `write` sends
+/// other text each time, and no attempt finds its own already written.
+async fn inside_the_deadline<T: Debug>(
+    mut write: impl AsyncFnMut(u64) -> StoreResult<Written<T>>,
+) -> u64 {
+    for attempt in 1..=ATTEMPTS {
+        match write(attempt).await {
+            Ok(written) => {
+                let _ = fresh(written);
+                return attempt;
+            }
+            Err(StoreError::Unavailable(e)) if e.is::<TransactionTimedOut>() => {
+                eprintln!("attempt {attempt}: {e}");
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    panic!("no attempt of {ATTEMPTS} ended inside the deadline");
+}
+
 /// A dense body of 3 MiB replaced by a similar one, and a note as long, finish inside the
 /// store's default deadline of 2 s, which the replace passed 4 times of 4 on an idle machine
 /// while all of the text was indexed (GitHub #659). The words at their starts are found, by the
@@ -866,36 +892,37 @@ fn dense(seed: u64, bytes: usize, head: &str, tail: &str) -> String {
 fn a_large_dense_body_is_replaced_inside_the_default_deadline() {
     run(|| async {
         const BYTES: usize = 3 << 20;
-        let Some((_server, store)) = setup_on(Storage::Memory).await else {
+        let Some((server, store)) = setup_on(Storage::Memory).await else {
             return;
         };
+        // The two writes under test, with production's deadline, not a test's.
+        let options = ConnectOptions {
+            transaction_timeout: TRANSACTION_TIMEOUT,
+            ..as_user(&server, server.musterd().unwrap())
+        };
+        let bounded = SurrealStore::open(options).await.unwrap();
         let key = project(&store, "uwb").await;
         let first = dense(1, BYTES, "zebra", "quokka");
         let id = task(&store, &key, "dense", &first).await;
-        let second = dense(2, BYTES, "walrus", "numbat");
-        let patch = TaskPatch {
-            body: Some(second.clone()),
-            ..TaskPatch::default()
-        };
-        let _ = fresh(
-            store
+        let second = |attempt| dense(10 + attempt, BYTES, "walrus", "numbat");
+        let replaced = inside_the_deadline(async |attempt| {
+            let patch = TaskPatch {
+                body: Some(second(attempt)),
+                ..TaskPatch::default()
+            };
+            bounded
                 .edit_task(&ctx(), &id, patch, EditGuard::RespectClaim, &response)
                 .await
-                .unwrap(),
-        );
-        let _ = fresh(
-            store
-                .add_note(
-                    &ctx(),
-                    &id,
-                    NoteKind::Progress,
-                    dense(3, BYTES, "otter", "tapir"),
-                    &response,
-                )
+        })
+        .await;
+        let _ = inside_the_deadline(async |attempt| {
+            let note = dense(20 + attempt, BYTES, "otter", "tapir");
+            bounded
+                .add_note(&ctx(), &id, NoteKind::Progress, note, &response)
                 .await
-                .unwrap(),
-        );
-        assert_eq!(store.task(&id).await.unwrap().body, second);
+        })
+        .await;
+        assert_eq!(store.task(&id).await.unwrap().body, second(replaced));
         let dir = tempfile::tempdir().unwrap();
         let index = index_of(&store, dir.path()).await;
         for (word, matched) in [

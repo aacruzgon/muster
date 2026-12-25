@@ -1,10 +1,11 @@
 //! The two answers a racer may give without having been judged, shared by the race tests
 //! (docs/concurrency.md, "Retries and timeouts"): busy, when its conflicts outlasted the
-//! store's retries, and the store's 2-second deadline, when the machine was too slow. A loaded
+//! store's retries, and the store's deadline, when the machine was too slow. A loaded
 //! machine gives both with nothing wrong, so a race test takes them from a loser, and still
 //! checks its guarantee against what the database holds.
 
-use muster_store::{StoreError, TRANSACTION_TIMEOUT, TransactionTimedOut};
+use muster_store::{StoreError, TransactionTimedOut};
+use muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT;
 
 /// Why a racer has no verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,7 @@ impl GaveUps {
         self.busy += busy;
         self.timed_out += timed_out;
         if timed_out > 0 {
-            tokio::time::sleep(TRANSACTION_TIMEOUT).await;
+            tokio::time::sleep(TEST_TRANSACTION_TIMEOUT).await;
         }
     }
 

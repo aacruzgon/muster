@@ -671,8 +671,12 @@ mod tests {
         let on_disk = format!("surrealkv://{}", dir.path().join("db").display());
         for endpoint in ["mem://".to_owned(), on_disk] {
             run(move || async move {
-                let options =
-                    ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
+                let options = crate::surreal::tests::patient(ConnectOptions::new(
+                    endpoint,
+                    "muster",
+                    "main",
+                    Credentials::Unauthenticated,
+                ));
                 body(migrated(options).await).await;
             });
         }

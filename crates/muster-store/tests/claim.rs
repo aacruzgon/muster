@@ -71,7 +71,7 @@ const B: &str = "debian:w-other-1";
 // ---------------------------------------------------------------------------------------------
 
 fn as_user(address: &str, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{address}"),
         NAMESPACE,
         DATABASE,
@@ -79,7 +79,7 @@ fn as_user(address: &str, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A migrated server on `storage`, with project `uwb`, and a store on it as `musterd`; `None`
@@ -2000,7 +2000,7 @@ fn reopen_without_the_bump(a: &TaskId) -> String {
 ///
 /// The control's reopen goes through a [`root_session`], and the check that it committed
 /// through the store, not [`ScratchServer::sql`]: both run while the claim holds its
-/// transaction, inside its 2-second deadline, and a loaded host spent it on the two sign-ins.
+/// transaction, inside its deadline, and a loaded host spent 2 s on the two sign-ins.
 #[test]
 fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
     run(|| async {
@@ -2694,8 +2694,8 @@ async fn defer_on(db: &Surreal<Any>, id: &TaskId) {
 /// the fifth task; with five lost, the claim gives up, busy.
 ///
 /// Each pick is taken through a [`root_session`], not [`ScratchServer::sql`]: `respond` runs
-/// inside the claim's 2-second deadline, and on a loaded host the four sign-ins over HTTP
-/// took up to 1.8 s of it, so the claim timed out on the test's own writes.
+/// inside the claim's deadline, and on a loaded host the four sign-ins over HTTP took up to
+/// 1.8 s of it, so under a 2-second one the claim timed out on the test's own writes.
 #[test]
 fn a_claim_of_the_next_ready_task_tries_up_to_five() {
     run(|| async {

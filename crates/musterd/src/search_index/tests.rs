@@ -1005,13 +1005,61 @@ mod audit {
         rebuilds: AtomicUsize,
         restarts: AtomicUsize,
         text_faults: AtomicUsize,
+        /// The keepers that have answered a search: 0 the first, `n` the one the `n`th
+        /// restart started.
+        answered: StdMutex<BTreeSet<usize>>,
+    }
+
+    /// One `musterd` process of the stress test: its state, and the keeper on a runtime of its
+    /// own, so that a crash ends all its work, the blocking calls of the index too.
+    struct Process {
+        state: AppState<Hooked>,
+        runtime: Option<tokio::runtime::Runtime>,
+    }
+
+    impl Process {
+        fn start(state: AppState<Hooked>, poll: Duration) -> Self {
+            state.search().set_poll(poll);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            drop(runtime.spawn(run(state.clone())));
+            Self {
+                state,
+                runtime: Some(runtime),
+            }
+        }
+
+        /// Ends the keeper and waits for its blocking calls, which an aborted task leaves
+        /// running: until they end, and every handle of the index is dropped, the index's lock
+        /// is held, and the next keeper can't open it. The caller holds no search or write of
+        /// this process in flight.
+        async fn crash(mut self) {
+            let runtime = self.runtime.take();
+            tokio::task::spawn_blocking(move || drop(runtime))
+                .await
+                .unwrap();
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // A runtime can't be dropped where the test's tasks run.
+            if let Some(runtime) = self.runtime.take() {
+                runtime.shutdown_background();
+            }
+        }
     }
 
     /// Writers commit and hand over, as routes do, and only then count a write acknowledged;
     /// searchers check that every write acknowledged before their `fresh()` is in the index
     /// it answers with; meanwhile the index is built again for imports, the keeper is crashed
-    /// and started again (no write in flight across a crash: a process's routes die with it),
-    /// and text reads fail. Busy answers are fine; a stale `Ok` fails the test.
+    /// and started again (no write or search in flight across a crash: a process's routes die
+    /// with it), and text reads fail. Busy answers are fine; a stale `Ok` fails the test, and so
+    /// does a failed index. A keeper is crashed only once it has answered, so every restarted
+    /// keeper's answers are checked (GitHub #587).
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn stress_rebuilds_and_failed_text_reads() {
         stress(true, false).await;
@@ -1039,22 +1087,23 @@ mod audit {
         let store = Arc::clone(&fx.store);
         let clock = fx.clock.clone();
         let root = fx.root();
-        let start = |poll: Duration| {
-            let state = Fx::state_over(&store, &clock, Some(&root));
-            state.search().set_poll(poll);
-            let running = tokio::spawn(run(state.clone()));
-            (state, running)
-        };
-        let (state, running) = start(Duration::from_millis(200));
-        let _ = tokio::time::timeout(PATIENCE, state.search().wait_ready())
+        let start =
+            |poll: Duration| Process::start(Fx::state_over(&store, &clock, Some(&root)), poll);
+        let first = start(Duration::from_millis(200));
+        let _ = tokio::time::timeout(PATIENCE, first.state.search().wait_ready())
             .await
             .unwrap();
-        let live = Arc::new(RwLock::new((state, running)));
+        // `None` only while a crashed process makes way for the next.
+        let live = Arc::new(RwLock::new(Some(first)));
         let acked: Arc<StdMutex<Vec<(TaskId, String)>>> = Arc::new(StdMutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let counts = Arc::new(Counts::default());
         let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut jobs = Vec::new();
+        // Slower with restarts (GitHub #587): a new keeper reads the last seconds of writes again
+        // before it serves, from a store that copies everything it holds at every write, and
+        // at the faster pace it often doesn't finish before the next crash is due.
+        let pace = Duration::from_millis(if restarts { 200 } else { 10 });
         for w in 0..4 {
             let (mem, clock, live, acked, stop, counts, next) = (
                 Arc::clone(&mem),
@@ -1095,11 +1144,11 @@ mod audit {
                         mine.push(task.id.clone());
                         task.id
                     };
-                    held.0.search().changed(&id);
+                    held.as_ref().unwrap().state.search().changed(&id);
                     acked.lock().unwrap().push((id, w_));
                     drop(held);
                     counts.writes.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(pace).await;
                 }
             }));
         }
@@ -1115,13 +1164,14 @@ mod audit {
                 let mut handle: Option<usize> = None;
                 while !stop.load(Ordering::SeqCst) {
                     let snapshot: Vec<(TaskId, String)> = acked.lock().unwrap().clone();
-                    let (state, handle_id) = {
-                        let held = live.read().await;
-                        (held.0.clone(), counts.restarts.load(Ordering::SeqCst))
-                    };
-                    match state.search().fresh().await {
+                    // Held until the answer is checked: the index it holds goes with its
+                    // process.
+                    let held = live.read().await;
+                    let handle_id = counts.restarts.load(Ordering::SeqCst);
+                    match held.as_ref().unwrap().state.search().fresh().await {
                         Ok(index) => {
                             counts.ok.fetch_add(1, Ordering::SeqCst);
+                            counts.answered.lock().unwrap().insert(handle_id);
                             let dir = index.index_dir().unwrap();
                             if generation.as_ref() != Some(&dir) {
                                 if generation.is_some() {
@@ -1162,39 +1212,81 @@ mod audit {
                             counts.failed.fetch_add(1, Ordering::SeqCst);
                         }
                     }
+                    drop(held);
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }));
         }
-        let until = Instant::now() + Duration::from_secs(40);
+        // 40 s of faults, and then on until the run has seen what it must to prove anything:
+        // how long that takes depends on the machine.
+        let seen = || {
+            counts.ok.load(Ordering::SeqCst) > 20
+                && counts.first_after_new_index.load(Ordering::SeqCst) > 0
+                && (!restarts || counts.first_after_restart.load(Ordering::SeqCst) > 0)
+        };
+        let began = Instant::now();
         let mut round = 0_u32;
-        while Instant::now() < until {
+        let window = Duration::from_secs(40);
+        // A writer or searcher that has ended early has failed, a stale answer above all: the
+        // run stops there, since it would wait for what they can no longer bring.
+        while !jobs.iter().any(JoinHandle::is_finished)
+            && (began.elapsed() < window || (!seen() && began.elapsed() < Duration::from_secs(600)))
+        {
             round += 1;
             tokio::time::sleep(Duration::from_millis(250)).await;
             // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
             // of commits, not every commit since the test began.
             clock.advance(SignedDuration::from_millis(250)).unwrap();
+            // Past the window no fault is added but what the run hasn't seen yet: a starved
+            // machine can't catch up from one crash or build before the next, and would never
+            // serve.
+            let late = began.elapsed() >= window;
+            let unrebuilt = counts.first_after_new_index.load(Ordering::SeqCst) == 0
+                && matches!(
+                    live.read().await.as_ref().unwrap().state.search().state(),
+                    IndexState::Ready(_)
+                );
             match round % 24 {
-                1 | 4 | 13 | 16 if faults => {
+                1 | 4 | 13 | 16 if faults && !late => {
                     *store.failing_texts.lock().unwrap() = 2;
                     counts.text_faults.fetch_add(1, Ordering::SeqCst);
                 }
-                8 => {
-                    live.read().await.0.search().rebuild();
+                8 if !late || unrebuilt => {
+                    live.read().await.as_ref().unwrap().state.search().rebuild();
                     counts.rebuilds.fetch_add(1, Ordering::SeqCst);
                 }
-                20 if restarts => {
+                // Only a keeper that has answered: one that hasn't is left for the next
+                // round's turn.
+                20 if restarts
+                    && (!late || counts.restarts.load(Ordering::SeqCst) == 0)
+                    && counts
+                        .answered
+                        .lock()
+                        .unwrap()
+                        .contains(&counts.restarts.load(Ordering::SeqCst)) =>
+                {
                     let mut held = live.write().await;
-                    held.1.abort();
-                    let _ = (&mut held.1).await;
+                    // A write acknowledged and in no commit of the index, since no search is in
+                    // flight to ask for one: only the next keeper's catch-up brings it back.
+                    let lost = word(next.fetch_add(1, Ordering::SeqCst));
+                    let task = fresh(
+                        mem.create_task(
+                            &ctx(&clock, format!("crash-{round}")),
+                            new_task(&lost),
+                            &rsp,
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    held.as_ref().unwrap().state.search().changed(&task.id);
+                    acked.lock().unwrap().push((task.id, lost));
                     // The old process is gone, its index's files let go, before the next starts.
-                    held.0 = Fx::state_over(&store, &clock, None);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    *held = start(Duration::from_millis(if round % 48 == 20 {
+                    held.take().unwrap().crash().await;
+                    *held = Some(start(Duration::from_millis(if round % 48 == 20 {
                         3_600_000
                     } else {
                         200
-                    }));
+                    })));
                     counts.restarts.fetch_add(1, Ordering::SeqCst);
                 }
                 _ => {}
@@ -1205,18 +1297,25 @@ mod audit {
             job.await.unwrap();
         }
         eprintln!("stress: {counts:?}");
-        assert!(counts.first_after_new_index.load(Ordering::SeqCst) > 0);
-        assert!(!restarts || counts.restarts.load(Ordering::SeqCst) > 0);
-        assert!(counts.ok.load(Ordering::SeqCst) > 20);
+        assert!(
+            seen(),
+            "the run saw too little to prove anything: {counts:?}"
+        );
+        // No process finds the index still held by the one before it, or loses files to it.
+        assert_eq!(counts.failed.load(Ordering::SeqCst), 0, "the index failed");
+        // Every keeper that was crashed had answered; the last one answers below.
+        let crashed = counts.restarts.load(Ordering::SeqCst);
+        assert!(
+            (0..crashed).all(|k| counts.answered.lock().unwrap().contains(&k)),
+            "a keeper was crashed before any of its answers was checked: {counts:?}"
+        );
         // Once the writes stop, the last keeper (a restarted one, if there were restarts)
-        // serves, and every write acknowledged is in its index. Whether an answer came between
-        // restarts depends on the machine: a restart's catch-up of a few hundred tasks takes
-        // seconds in a debug build under load.
-        let state = live.read().await.0.clone();
+        // serves, and every write acknowledged is in its index.
+        let process = live.write().await.take().unwrap();
         *store.failing_texts.lock().unwrap() = 0;
         let index = tokio::time::timeout(PATIENCE, async {
             loop {
-                if let Ok(index) = state.search().fresh().await {
+                if let Ok(index) = process.state.search().fresh().await {
                     return index;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1230,7 +1329,7 @@ mod audit {
                 "STALE: {id} ({w}) acknowledged, not in the last keeper's index"
             );
         }
-        live.write().await.1.abort();
+        process.crash().await;
     }
 }
 
