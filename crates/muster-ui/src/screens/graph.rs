@@ -151,7 +151,7 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
 /// tasks are drawn when that is known.
 fn definition(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> String {
     let ready = if m.snapshot.ready_cut() {
-        format!("ready {}", crate::model::first_listed(m.snapshot))
+        format!("ready {}", m.first_listed())
     } else {
         "ready".to_owned()
     };
@@ -884,7 +884,7 @@ fn pointed_lines(
     let state = node.task.claim.as_ref().map_or_else(
         || {
             if f.unlisted.contains(id) {
-                crate::model::past_the_list(m.snapshot)
+                crate::model::PAST_THE_LIST.to_owned()
             } else {
                 node.display.name().to_owned()
             }

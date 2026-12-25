@@ -1093,9 +1093,49 @@ fn a_ready_list_cut_by_size_is_said_to_be_cut() {
         let id = "app-2000".parse().unwrap();
         muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
         let task = lines(&canvas.finish()).join("\n");
-        let said = "may be ready, past the 9 the server lists";
+        let said = "may be ready, past those the server lists";
         assert_eq!(task.contains(said), cut, "{task}");
     }
+}
+
+/// The server lists a task whose claim has expired as ready, and the screens show it as claimed:
+/// the count, `the first` and the overview's list under them leave it out alike.
+#[test]
+fn an_expired_claim_on_the_ready_list_is_in_no_count_of_it() {
+    let s = two(|v| {
+        not_blocked(v);
+        full_list(v, 7);
+        let claimed = |t: &&mut Value| t["status"] == "in_progress";
+        let task = v["tasks"].as_array_mut().unwrap().iter_mut().find(claimed);
+        let task = task.expect("a claimed task");
+        task["claim"]["lease_until"] = ago(1);
+        let id = task["id"].clone();
+        let ready = v["ready"].as_array_mut().unwrap();
+        ready.pop();
+        ready.insert(0, id);
+    });
+    assert_eq!(s.ready.len(), 500);
+    let expired =
+        |t: &muster_api::TaskView| t.claim.as_ref().is_some_and(|c| c.lease_until < s.taken_at);
+    assert!(s.tasks.iter().any(|t| t.id == s.ready[0] && expired(t)));
+    let on = |screen, size| words(&lines(&frame(&s, screen, size, Mode::Light)).join("\n"));
+    let count = "ready queue 499+ (the first 499)";
+    for (screen, size, said) in [
+        (Screen::Overview, (171, 90), count),
+        (Screen::Agents, (240, 90), count),
+        (Screen::Health, (240, 57), "ready 499+ (the first 499)"),
+        (Screen::Graph, (171, 57), "ready (the first 499)"),
+    ] {
+        says(&on(screen, size), &[said], &["the first 500", "ready 500"]);
+    }
+    // The rows of the list and those it has no room for are as many.
+    let p = on(Screen::Overview, (171, 90));
+    let rows = p.matches("│ ○ ").count();
+    let more = p.split_once(" or more · muster ready").expect("more").0;
+    let more: usize = more.rsplit_once('+').unwrap().1.parse().unwrap();
+    assert!(rows > 9, "{p}");
+    assert_eq!(rows + more, 499, "{p}");
+    says(&p, &["│ ○ app-60 "], &[&format!("│ ○ {} ", s.ready[0])]);
 }
 
 /// Health's FLOW gives up `(the first 500)` where it has no room for it, never the count of
@@ -1174,7 +1214,7 @@ fn a_task_past_the_ready_list_says_so_on_its_own_screen() {
             let id = "app-2000".parse().unwrap();
             muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
             let p = lines(&canvas.finish()).join("\n");
-            let there = p.contains("may be ready, past the 500 the server lists");
+            let there = p.contains("may be ready, past those the server lists");
             assert_eq!(there, said, "{links} {past}:\n{p}");
         }
     }

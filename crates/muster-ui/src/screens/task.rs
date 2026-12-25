@@ -113,7 +113,7 @@ pub fn draw(
 }
 
 /// The task's status in words: `closed · done`, `claimed · mac:r4-notifier`.
-fn status_words(m: &Model<'_>, p: &Provenance) -> String {
+fn status_words(p: &Provenance) -> String {
     let t = &p.task;
     match p.display {
         Display::Closed => {
@@ -133,7 +133,7 @@ fn status_words(m: &Model<'_>, p: &Provenance) -> String {
             Some(on) => format!("blocked on {on}"),
             None => "blocked".to_owned(),
         },
-        Display::Waiting if p.maybe_ready => crate::model::past_the_list(m.snapshot),
+        Display::Waiting if p.maybe_ready => crate::model::PAST_THE_LIST.to_owned(),
         other => other.name().to_owned(),
     }
 }
@@ -170,7 +170,7 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
         Pen::bold(Ink::Fg),
     );
     let mut items: Vec<(String, Pen)> = vec![
-        (status_words(m, p), Pen::new(Ink::Fg)),
+        (status_words(p), Pen::new(Ink::Fg)),
         (format!("p{}", t.priority.get()), Pen::new(Ink::Fg2)),
     ];
     let kind = t.kind.to_string();
@@ -914,7 +914,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
         (format!("  {}", t.title.as_str()), Pen::bold(Ink::Fg)),
     ]);
     l.add(&[
-        (status_words(m, p), Pen::new(Ink::Fg)),
+        (status_words(p), Pen::new(Ink::Fg)),
         (
             format!(" · p{} · {}", t.priority.get(), when(m, t.updated_at)),
             Pen::new(Ink::Fg2),

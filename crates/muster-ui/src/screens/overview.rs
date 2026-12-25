@@ -1281,28 +1281,26 @@ fn band(m: &Model<'_>, c: &mut Canvas, o: &Orchestrator, x: u16, y: u16, w: u16)
 /// as the rows left hold: what the next idle agent would take.
 fn ready_queue(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let rows = usize::from(rows_from(c, y));
-    if m.snapshot.ready.is_empty() || rows < 2 {
+    let ready = m.ready_tasks();
+    if ready.is_empty() || rows < 2 {
         return y;
     }
-    let total = m.snapshot.ready.len();
+    let total = ready.len();
     let fits = if total <= rows { total } else { rows - 1 };
     let mut y = y;
-    for id in m.snapshot.ready.iter().take(fits) {
-        let task = m.snapshot.tasks.iter().find(|t| t.id == *id);
+    for t in ready.into_iter().take(fits) {
         let at = c.text(x, y, "○ ", Pen::new(Ink::Fg3));
         let at = c.text_in(
             at,
             y,
-            &id.to_string(),
+            &t.id.to_string(),
             (x + w).saturating_sub(at),
             Pen::new(Ink::Fg2),
         );
-        if let Some(t) = task {
-            let p = format!("p{}", t.priority.get());
-            let end = c.text_right(x + w, y, &p, Pen::new(Ink::Fg3));
-            let room = end.saturating_sub(at + 4);
-            c.text_in(at + 2, y, t.title.as_str(), room, Pen::new(Ink::Fg3));
-        }
+        let p = format!("p{}", t.priority.get());
+        let end = c.text_right(x + w, y, &p, Pen::new(Ink::Fg3));
+        let room = end.saturating_sub(at + 4);
+        c.text_in(at + 2, y, t.title.as_str(), room, Pen::new(Ink::Fg3));
         y += 1;
     }
     if fits < total {

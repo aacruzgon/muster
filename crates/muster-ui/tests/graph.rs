@@ -803,7 +803,8 @@ fn ready_tasks_past_the_servers_list_are_said_to_be_missing_from_it() {
         ..Options::default()
     };
     let page = page(&s, 171, &pointed);
-    has(&page, "may be ready, past the 500");
+    has(&page, "may be ready, past those the ");
+    has(&page, "server lists ");
 }
 
 /// One that the columns have no room for is counted in its band as it was marked.

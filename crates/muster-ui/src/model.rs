@@ -793,14 +793,34 @@ impl<'a> Model<'a> {
         (n != "0").then_some(n)
     }
 
-    /// ` (the first 500)`, or as many as the server listed, after a count of the ready that may
-    /// be short, where there is room.
+    /// ` (the first 500)`, the number being [`Model::ready`]'s, after a count of the ready that
+    /// may be short, where there is room.
     pub fn ready_listed(&self) -> String {
         if self.ready_short.is_empty() {
             String::new()
         } else {
-            format!(" {}", first_listed(self.snapshot))
+            format!(" {}", self.first_listed())
         }
+    }
+
+    /// What of the ready tasks the server lists: those counted as ready. It lists a task whose
+    /// claim has expired too, which is shown as claimed.
+    pub(crate) fn first_listed(&self) -> String {
+        format!("(the first {})", self.counts.ready)
+    }
+
+    /// The tasks counted as ready, in the server's order.
+    pub fn ready_tasks(&self) -> Vec<&'a TaskView> {
+        let ready: BTreeSet<&TaskId> = self.snapshot.ready.iter().collect();
+        let counted: BTreeMap<&TaskId, &TaskView> = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|t| display(t, &ready, self.now) == Display::Ready)
+            .map(|t| (&t.id, t))
+            .collect();
+        let listed = self.snapshot.ready.iter();
+        listed.filter_map(|id| counted.get(id).copied()).collect()
     }
 
     /// The task's display status.
@@ -1637,17 +1657,9 @@ fn ready_short(
         .collect()
 }
 
-/// What of the ready tasks the server lists.
-pub(crate) fn first_listed(snapshot: &Snapshot) -> String {
-    format!("(the first {})", snapshot.ready.len())
-}
-
 /// The state of a task shown as waiting that nothing read says it waits for, when the list of
 /// the ready was cut.
-pub(crate) fn past_the_list(snapshot: &Snapshot) -> String {
-    let listed = snapshot.ready.len();
-    format!("may be ready, past the {listed} the server lists")
-}
+pub(crate) const PAST_THE_LIST: &str = "may be ready, past those the server lists";
 
 /// A task's display status.
 pub fn display(task: &TaskView, ready: &BTreeSet<&TaskId>, now: Timestamp) -> Display {
