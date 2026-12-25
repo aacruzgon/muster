@@ -57,7 +57,6 @@ Reads:
 | `muster search TEXT [--limit 20]` | Full-text search; every word must appear somewhere in the task or its notes |
 | `muster status` / `muster doctor` | Reachability and versions / health checks |
 | `muster schema NAME` | The JSON Schema of a command's `--json` output (`muster schema problem` for errors) |
-
 | `muster procedure list [--runs [--step S]]` / `show NAME` | The project's procedures, or its live runs / one procedure's steps and the evidence each needs |
 | `muster procedure gate ID STEP` | Exit 0 if the task's run could pass STEP now, every earlier step passed for its current head; exit 1 with the reason |
 

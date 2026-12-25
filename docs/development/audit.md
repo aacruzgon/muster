@@ -84,7 +84,7 @@ Doc auditors don't edit the docs; they report. The orchestrator applies the find
 ## Rules for every audit
 
 - Read-only unless the brief says to fix on a branch.
-- Everything else an auditor must never do (kill by pattern, merge, touch the live database, start Rex workers or workflows, rename the Rex session, write AI attribution) is in [AGENTS.md](../../AGENTS.md#never), with the auditor's one exception in [Auditors](../../AGENTS.md#auditors). The `rex-agent` hooks enforce the Rex rules and the kill rule for Claude workers.
+- Everything else an auditor must never do (kill by pattern, merge, touch the live database, start Rex workers or workflows, rename the Rex session, write AI attribution) is in [AGENTS.md](../../AGENTS.md#never), with the auditor's one exception in [Auditors](../../AGENTS.md#auditors). The `rex-agent` hooks enforce the Rex rules and the kill rule for Claude Code and Antigravity workers; Codex has no hooks.
 
 ## Report
 
