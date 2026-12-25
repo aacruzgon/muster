@@ -235,7 +235,7 @@ class CodexDaemonTest(Base):
 
         keys = {"MUSTER_AGENT": "orch", "MUSTER_TASK": "p-1", "MUSTER_TOKEN": TOKEN,
                 "MUSTER_PROJECT": "p", "MUSTER_AGENT_KIND": "claude", "MUSTER_LAUNCHER": "x",
-                "MUSTER_RUN": "r", "REX_AGENT_RUN": "/run", "REX_AGENT_SHARE_DIR": "/s"}
+                "MUSTER_RUN": "r", "MUSTER_ORCHESTRATOR": "mac:o", "REX_AGENT_RUN": "/run", "REX_AGENT_SHARE_DIR": "/s"}
         home = os.path.join(self.tmp.name, "codex-home")
         with mock.patch.dict(os.environ, dict(keys, KEEP_ME="1")), \
                 mock.patch.object(self.ra.subprocess, "run", run):

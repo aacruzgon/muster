@@ -1106,6 +1106,8 @@ def exec_worker(name, cmd, cwd=None):
     env = dict(os.environ)
     env.pop("OSC7577_TOKEN", None)
     env.update(muster_worker_env(run_dir(name)))
+    for k in MUSTER_IDENT:  # its own, never what this pane's shell happened to have
+        env.pop(k, None)
     meta = read_json(os.path.join(run_dir(name), "meta.json"), {}) or {}
     env.update(run_ident(name, meta))
     try:
@@ -2091,7 +2093,8 @@ def default_session():
 # Notices (R5, docs/notices.md): every worker runs with MUSTER_AGENT_KIND (claude, codex, or
 # agy, once the CLI and the server are seen to take it, else other: #205), MUSTER_LAUNCHER=
 # rex-agent and MUSTER_RUN (its name), and so does every `muster` call rex-agent makes as it
-# (K12). A spawn from Muster sets the worker's push target to `rex`, and for the orchestrator
+# (K12), with MUSTER_ORCHESTRATOR, the Muster id of the agent that spawned it, when it is known
+# (#522). A spawn from Muster sets the worker's push target to `rex`, and for the orchestrator
 # reads its subscriptions (`muster watch --show`) and adds only the default kinds they lack for
 # the task's project, and sets its push target to `rex` only if it has none, in the server's
 # own transaction (`muster push rex --if-unset`: #204). Against an older CLI or server both are
@@ -2104,7 +2107,9 @@ MUSTER_LEASE = "15m"
 MUSTER_RENEW_SECONDS = 300  # the keeper's period: every 5 minutes, or a third of a shorter lease
 MUSTER_CLAIM_TRIES = 3  # the CLI retries under one idempotency key; this repeats it on exit 6
 MUSTER_ENV = ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT")
-MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN")  # K12: who and what ran it
+MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN",  # K12: who and what ran it
+                "MUSTER_ORCHESTRATOR")  # and which agent orchestrates it (#522)
+MUSTER_AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}")
 MUSTER_HISTORY_TRIES = 3  # reads of a task's history that musterd answers busy (#464) ...
 MUSTER_BUSY_PAUSE = 1  # ... this many seconds apart; each read is one `muster show`
 MUSTER_INBOX_TIMEOUT = 15  # seconds for a hook's `muster inbox`: a prompt hook holds the prompt
@@ -2132,17 +2137,40 @@ def agent_kind(agent):
     return agent if agent in ("claude", "codex") else "other"
 
 
-def worker_ident(name, agent, kind=None):
+def worker_ident(name, agent, kind=None, orchestrator=None):
     """The MUSTER_* settings that say what a worker is (K12): its kind (KIND, as the spawn
-    chose it, else the one its agent program always has), rex-agent, its run."""
-    return {"MUSTER_AGENT_KIND": kind or agent_kind(agent or "claude"),
-            "MUSTER_LAUNCHER": "rex-agent", "MUSTER_RUN": name}
+    chose it, else the one its agent program always has), rex-agent, its run, and the
+    ORCHESTRATOR that spawned it (orchestrator_id), left out when there is none to name."""
+    ident = {"MUSTER_AGENT_KIND": kind or agent_kind(agent or "claude"),
+             "MUSTER_LAUNCHER": "rex-agent", "MUSTER_RUN": name}
+    if orchestrator:
+        ident["MUSTER_ORCHESTRATOR"] = orchestrator
+    return ident
+
+
+def orchestrator_id(a=None):
+    """The Muster id (machine:name) of the agent that spawns a worker, or None (#522): what
+    `--host` passed (A's orchestrator_muster), as only the spawning machine knows its own name in
+    Muster; else this machine's and the name orchestrator_agent uses, MUSTER_AGENT or the
+    Claude or Antigravity session's. None for a spawn from a plain shell, one over an older
+    rex-agent's `--host`, or a name Muster wouldn't take: the CLI refuses a bad one, which would
+    fail every call the worker makes."""
+    given = getattr(a, "orchestrator_muster", None)
+    if not given and getattr(a, "orchestrator", None):
+        return None
+    if not given:
+        name = os.environ.get("MUSTER_AGENT") or \
+            (own_claude_session() or own_agy_session() or {}).get("name")
+        given = "%s:%s" % (muster_machine(), name) if name else ""
+    return given if MUSTER_AGENT_ID.fullmatch(given) else None
 
 
 def run_ident(name, meta):
     """A run's identity from its meta.json: the kind its spawn chose (muster_kind), or, for a
-    run spawned before #205, the kind its agent program had then."""
-    return worker_ident(name, meta.get("agent"), meta.get("muster_kind"))
+    run spawned before #205, the kind its agent program had then; and its orchestrator, which
+    a run spawned before #522 doesn't name."""
+    return worker_ident(name, meta.get("agent"), meta.get("muster_kind"),
+                        meta.get("muster_orchestrator"))
 
 
 def agent_ident(name):
@@ -2169,8 +2197,9 @@ def muster_takes_agy(agent, ident, bin=None):
 def muster(args, agent=None, task=None, token=None, stdin=None, timeout=120, bin=None, ident=None):
     """Runs `muster ARGS` as AGENT (MUSTER_AGENT), with no claim from this process's own
     environment unless TASK and TOKEN are given (the CLI sends MUSTER_TOKEN only for the task
-    MUSTER_TASK names, so the token stays off the command line). AGENT's kind, launcher and run
-    are IDENT, else a worker's own, so a call made for a worker never carries the caller's."""
+    MUSTER_TASK names, so the token stays off the command line). AGENT's kind, launcher, run and
+    orchestrator are IDENT, else a worker's own, so a call made for a worker never carries the
+    caller's."""
     env = dict(os.environ)
     for k in ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN"):
         env.pop(k, None)
@@ -3387,10 +3416,12 @@ def cmd_spawn(a):
         worktree_refusal(a, cwd, name)
     reservation = reserve_pool(agent, model, label, name) if agent in ("codex", "agy") else None
     claim = None
-    _IDENT[name] = worker_ident(name, agent)  # the claim and every call as the worker carry it
+    # The claim and every call as the worker carry it: the first request records the agent.
+    orchestrator = orchestrator_id(a)
+    _IDENT[name] = worker_ident(name, agent, orchestrator=orchestrator)
     if from_muster and agent == "agy" and muster_takes_agy(name, _IDENT[name]):
         # Only a spawn from Muster asks it: another spawn makes no Muster call of its own.
-        _IDENT[name] = worker_ident(name, agent, "agy")
+        _IDENT[name] = worker_ident(name, agent, "agy", orchestrator)
     if from_muster:
         # Everything that can refuse the spawn is checked above: from here a failure releases.
         got = muster_claim(name, a.task_id, a.project, a.lease or MUSTER_LEASE)
@@ -3429,6 +3460,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             "task": task, "agent": agent, "role": a.role, "model": model, "effort": effort,
             "pidns": pid_namespace(),
             "muster_kind": (_IDENT.get(name) or {}).get("MUSTER_AGENT_KIND"),
+            "muster_orchestrator": (_IDENT.get(name) or {}).get("MUSTER_ORCHESTRATOR"),
             "account": label}
     if acct_env:
         meta["account_env"] = acct_env
@@ -8835,8 +8867,13 @@ def forward_to_host(host, args):
     worker spawned this way pushes its reports back to this session."""
     if not args:
         die("--host HOST needs a command")
+    if args[0] == "spawn" and not any(x.startswith("--orchestrator-muster") for x in args):
+        # With --no-push too: who orchestrates the worker is no matter of who gets its reports.
+        me_muster = orchestrator_id()
+        if me_muster:
+            args = args + ["--orchestrator-muster", me_muster]
     if args[0] == "spawn" and "--no-push" not in args and \
-            not any(x.startswith("--orchestrator") for x in args):
+            not any(x.split("=")[0] == "--orchestrator" for x in args):
         me = own_claude_session()
         if me:
             args = args + ["--orchestrator", qualified(me.get("name") or "claude-%s" % me["pid"]),
@@ -8928,6 +8965,7 @@ def main():
     s.add_argument("--orchestrator", help=argparse.SUPPRESS)  # HOST:NAME, set by --host spawn
     s.add_argument("--orchestrator-pid", type=int, help=argparse.SUPPRESS)
     s.add_argument("--orchestrator-agent", help=argparse.SUPPRESS)
+    s.add_argument("--orchestrator-muster", help=argparse.SUPPRESS)  # its Muster id, MACHINE:NAME
     s.set_defaults(fn=cmd_spawn)
 
     w = sub.add_parser("wait", help="wait until workers finish a turn or get blocked")
