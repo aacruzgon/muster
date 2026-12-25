@@ -377,11 +377,23 @@ class GuardTest(Base):
 
     def test_the_merge_script_is_a_merge(self):
         for command in ("tools/merge-pr muster-9", "python3 tools/merge-pr muster-9",
-                        "MUSTER_AGENT=orch ./tools/merge-pr muster-9 --dry-run"):
+                        "MUSTER_AGENT=orch ./tools/merge-pr muster-9 --dry-run",
+                        "sh -c 'cd /r && tools/merge-pr muster-9'",
+                        'bash -lc "tools/merge-pr muster-9"', "eval 'tools/merge-pr muster-9'",
+                        "timeout 60 tools/merge-pr muster-9", "nice -n 19 tools/merge-pr muster-9",
+                        "if true; then tools/merge-pr muster-9; fi",
+                        "for t in muster-9; do tools/merge-pr $t; done",
+                        "uv run tools/merge-pr muster-9", "/usr/bin/env tools/merge-pr muster-9",
+                        "env -u MUSTER_TASK -u REX_AGENT_RUN tools/merge-pr muster-9",
+                        "python3 -X utf8 tools/merge-pr muster-9"):
             self.assertEqual(self.ra.merge_rule(command), "merge-pr", command)
         for command in ("cat tools/merge-pr", "python3 -m unittest tools/test_merge_pr.py",
-                        "git push origin HEAD:agent/x"):
+                        "git push origin HEAD:agent/x", "sh -c 'cat tools/merge-pr'",
+                        "git commit -m 'timeout 60 tools/merge-pr'",
+                        "echo then tools/merge-pr", "timeout 60 cargo test"):
             self.assertIsNone(self.ra.merge_rule(command), command)
+        for command in ("timeout 60 gh pr merge 17", "sh -c 'gh pr merge 17 --merge'"):
+            self.assertEqual(self.ra.merge_rule(command), "gh pr merge", command)
         self.assertEqual(self.ra.merge_rule("git push origin HEAD:main"), "git push to main")
 
 
