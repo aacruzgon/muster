@@ -46,7 +46,10 @@ class World:
             out = json.dumps({"task": self.task, "links": []})
         elif "gate" in words:
             code, err = self.gate
-            if code == 0 and words[-1] != self.task["procedure"]["step"]:
+            name = words[2] if words[1] == "--agent" else os.environ.get("MUSTER_AGENT", "human")
+            if code == 0 and "mac:" + name in self.task["procedure"]["authors"]:
+                code, err = 1, "an author can't give this verdict"  # as musterd says it
+            elif code == 0 and words[-1] != self.task["procedure"]["step"]:
                 code, err = 1, "the run is at %s" % self.task["procedure"]["step"]
         elif words[:3] == ["gh", "pr", "view"]:
             merged = {"oid": MERGE} if self.state == "MERGED" else None
@@ -155,13 +158,16 @@ class MergePr(unittest.TestCase):
             self.assertEqual(w.calls, [], var)
 
     def test_an_author_never_merges(self):
-        for args, env in ((["--agent", "builder"], {}), (["--agent", "aud-1"], {}),
-                          ([], {"MUSTER_AGENT": "builder"})):
+        for args, env in ((["--agent", "aud-1"], {}), ([], {"MUSTER_AGENT": "aud-1"})):
             w = World()
             code, _, err = self.merge(w, *args, **env)
             self.assertEqual(code, 1, args)
-            self.assertIn("is an author of this change", err)
+            self.assertIn("not merged: an author can't", err)
             self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"), args)
+
+    def test_an_authors_namesake_on_another_machine_merges(self):
+        w = World()  # run on the Mac; `pc:builder` is the author
+        self.assertEqual(self.merge(w, "--agent", "builder")[0], 0)
         self.assertEqual(self.merge(World(), MUSTER_AGENT="orch")[0], 0)
 
     def test_a_record_taken_whose_answer_was_lost_is_finished_by_running_it_again(self):

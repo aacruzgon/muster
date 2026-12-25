@@ -79,12 +79,9 @@ def merge(task, muster, dry_run=False):
     if procedure.get("ended") == "done":
         print("%s's run is done: its merge and its closed issue are recorded" % task)
         return
-    # The gate says this too, of the whole name; here a merge never rests on the server's answer
-    # alone, since it can't be undone.
-    name = muster[2] if len(muster) > 2 else os.environ.get("MUSTER_AGENT") or "human"
-    if name in [a.partition(":")[2] for a in procedure.get("authors") or []]:
-        raise Refused("not merged: %s is an author of this change" % name)
-    # A run at `issue` has its merge recorded: an earlier merge-pr stopped after that.
+    # The gate refuses an author of the change too, by its whole name, machine and all, which only
+    # `musterd` knows here. A run at `issue` has its merge recorded: an earlier merge-pr stopped
+    # after that.
     step = "issue" if procedure.get("step") == "issue" else "merge"
     gate = run(muster + ["procedure", "gate", task, step])
     if gate.returncode != 0:
