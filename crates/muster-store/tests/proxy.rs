@@ -308,14 +308,20 @@ fn a_write_cut_short_is_not_applied() {
 }
 
 /// The notifier's ready scan reads every candidate, so its pages have a call's time each and not
-/// together: with 2,000 ready tasks behind a slow connection, the pages take longer than the store's
-/// deadline, and the scan still lists every task (GitHub #353). Control: `ready` of
-/// the same tasks, one call, runs past its deadline.
+/// together: with each page's query held on its way, the pages take longer together than the
+/// store's deadline, and the scan still lists every task (GitHub #353). Control: `ready` of the
+/// same tasks, one call, runs past its deadline. The hold is a tenth of the deadline, so a page
+/// on a starved machine still has the rest.
 #[test]
 fn the_ready_scan_outlasts_a_calls_deadline() {
     const TASKS: usize = 2000;
+    const DEADLINE: Duration = Duration::from_secs(8);
+    /// Ten full pages and an empty one.
+    const PAGES: u32 = 11;
+    const HOLD: Duration = Duration::from_millis(800);
+    const { assert!(HOLD.as_millis() * PAGES as u128 > DEADLINE.as_millis()) };
     run(|| async {
-        let Some((server, proxy, store)) = proxied().await else {
+        let Some((server, _, _)) = proxied().await else {
             return;
         };
         server
@@ -328,12 +334,28 @@ fn the_ready_scan_outlasts_a_calls_deadline() {
             ))
             .await
             .unwrap();
-        // Each way, and again for each piece of a page's reply: a page takes a fraction of the
-        // deadline, and the 11 together more than it.
-        proxy.delay(Duration::from_millis(35));
+        let page = Request::surreal_query("AS blocker_statuses");
+        let (proxy, gate) = FaultProxy::start_gated(server.addr(), page).await.unwrap();
+        let mut slow = options(&proxy.address(), server.musterd().unwrap());
+        slow.transaction_timeout = DEADLINE;
+        let store = SurrealStore::open(slow).await.unwrap();
+        let held = std::sync::Arc::clone(&gate);
+        let holding = tokio::spawn(async move {
+            let mut released = 0;
+            loop {
+                while held.arrived() <= released {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(HOLD).await;
+                held.release(1);
+                released += 1;
+            }
+        });
+
         let started = Instant::now();
         let scanned = store.ready_revisions(Timestamp::now()).await.unwrap();
-        assert!(started.elapsed() > muster_store::TRANSACTION_TIMEOUT);
+        assert_eq!(gate.arrived(), u64::from(PAGES), "every page was held");
+        assert!(started.elapsed() > DEADLINE);
         assert_eq!(scanned.len(), TASKS);
         assert!(
             scanned.is_sorted_by(|a, b| a.0 < b.0),
@@ -346,9 +368,7 @@ fn the_ready_scan_outlasts_a_calls_deadline() {
             limit: core::num::NonZeroU32::MAX,
         };
         let refused = store.ready(&all, Timestamp::now()).await.unwrap_err();
-        assert!(
-            matches!(refused, muster_store::StoreError::Unavailable(_)),
-            "{refused:?}"
-        );
+        assert!(matches!(refused, StoreError::Unavailable(_)), "{refused:?}");
+        holding.abort();
     });
 }
