@@ -24,6 +24,12 @@ Crash-safety protocol (no loss and no duplicates across a crash at any point):
      d. Run `musterd admin archive-events delete --ids-file <tmp>` (one cut-off from
         `musterd`'s clock before deleting; guarded by `append_only`).
      e. Remove `.archive-pending.json` (and fsync `MUSTER_EXPORT_DIR`).
+  4. Compact the full-text-indexed tables (`ALTER TABLE task COMPACT;` and
+     `ALTER TABLE note COMPACT;`) on a direct SurrealDB HTTP connection as `musterd`
+     (editor), unless disabled (`MUSTER_COMPACT=0` or `--no-compact`), while holding
+     `MUSTER_EXPORT_DIR/.backup.lock` (non-blocking). If the hourly export holds that
+     lock, skip with a warning. Log duration and record `compaction.json` for
+     `muster doctor`. Any compaction failure warns without failing the archive run.
 
 A run sent SIGTERM, SIGINT, SIGQUIT or SIGHUP stops the command it is waiting on, deletes the
 plaintext and exits with 128 plus the signal's number. That is a crash to the protocol above:
@@ -46,24 +52,41 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 from time import monotonic, sleep
 import traceback
 from typing import Any, Callable, Iterator, NoReturn, TextIO
+import urllib.error
+import urllib.request
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
+NAMESPACE = "muster"
+DATABASE = "main"
+COMPACT_USER = "musterd"
+# Tables with FULLTEXT indexes in Muster's schema (schema/expected.json; GitHub #101, #159).
+COMPACT_TABLES = ("task", "note")
 PENDING_FILENAME = ".archive-pending.json"
 LOCK_FILENAME = ".archive.lock"
+# Shared with `muster-backup` so compaction never overlaps the hourly export.
+BACKUP_LOCK_FILENAME = ".backup.lock"
+COMPACT_RECEIPT_FILENAME = "compaction.json"
 DEFAULT_BATCH_SIZE = 1000
+DEFAULT_COMPACT_TIMEOUT = 600.0
+COMPACT_SIGNIN_TIMEOUT = 30.0
 
 
 class ArchiveError(Exception):
     """Any configuration, selection, encryption, publication or deletion failure."""
+
+
+class CompactionError(Exception):
+    """Any failure while compacting the full-text-indexed tables (warns; never fails the run)."""
 
 
 # ---- Stopping ------------------------------------------------------------------------
@@ -203,6 +226,11 @@ class Config:
     batch_size: int
     musterd_config: Path | None
     direct: bool
+    compact: bool = True
+    surreal_endpoint: str = "http://127.0.0.1:8000"
+    compact_pass_file: Path | None = None
+    compact_user: str = COMPACT_USER
+    compact_timeout: float = DEFAULT_COMPACT_TIMEOUT
 
 
 def format_rfc3339(dt: datetime) -> str:
@@ -259,6 +287,94 @@ def parse_positive_int(name: str, raw: str) -> int:
     return value
 
 
+def parse_positive_float(name: str, raw: str) -> float:
+    try:
+        value = float(raw.strip())
+    except ValueError as err:
+        raise ArchiveError(f"{name} must be a positive number (got {raw!r})") from err
+    if not (value > 0.0) or value == float("inf"):
+        raise ArchiveError(f"{name} must be > 0 (got {value})")
+    return value
+
+
+def parse_bool_env(name: str, raw: str) -> bool:
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes"):
+        return True
+    if normalized in ("0", "false", "no"):
+        return False
+    raise ArchiveError(f"{name} must be 0 or 1 (got {raw!r})")
+
+
+def validate_http_endpoint(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if not url.startswith("http://"):
+        raise CompactionError(
+            f"MUSTER_SURREAL_ENDPOINT must use http:// (got {url!r})"
+        )
+    authority = url[len("http://") :]
+    if not authority or "/" in authority or "@" in authority or ":" not in authority:
+        raise CompactionError(
+            f"MUSTER_SURREAL_ENDPOINT must be http://host:port (got {url!r})"
+        )
+    host, port_str = authority.rsplit(":", 1)
+    try:
+        port = int(port_str)
+    except ValueError as err:
+        raise CompactionError(f"invalid port in MUSTER_SURREAL_ENDPOINT {url!r}") from err
+    if not host or not (1 <= port <= 65535):
+        raise CompactionError(f"invalid host or port in MUSTER_SURREAL_ENDPOINT {url!r}")
+    return url
+
+
+def check_password_file(path: Path, mode: int, owner: int, user: int) -> None:
+    """Refuses a password file others may read or change (docs/security.md)."""
+    mode = stat.S_IMODE(mode)
+    if mode & 0o077:
+        raise CompactionError(
+            f"password file {path} has mode {mode:04o}, so other users may read it: "
+            f"make it yours alone with `chmod 600 {path}`"
+        )
+    if owner not in (user, 0) and user != 0:
+        raise CompactionError(
+            f"password file {path} belongs to uid {owner}, not to this user (uid {user}) "
+            f"or root, so that user may read or change it: give it to this user with "
+            f"`chown {user} {path}`, then `chmod 600 {path}`"
+        )
+
+
+def read_password_file(path: Path) -> str:
+    """Reads a Muster database password file per docs/security.md#surrealdb-credentials."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as err:
+        raise CompactionError(f"cannot open password file {path}: {err}") from err
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise CompactionError(f"password file {path} is not a regular file")
+        check_password_file(path, st.st_mode, st.st_uid, os.geteuid())
+        try:
+            raw = fh.read()
+        except OSError as err:
+            raise CompactionError(f"cannot read password file {path}: {err}") from err
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise CompactionError(f"password file {path} is not valid UTF-8") from err
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if not text:
+        raise CompactionError(f"password file {path} is empty")
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            raise CompactionError(f"password file {path} contains a control character")
+    return text
+
+
 def default_bin(candidates: list[Path], fallback: str) -> str:
     for candidate in candidates:
         if candidate.is_file():
@@ -271,6 +387,7 @@ def load_config(
     *,
     direct: bool = False,
     musterd_config: Path | None = None,
+    compact: bool | None = None,
 ) -> Config:
     source = os.environ if env is None else env
     home = Path(source.get("HOME") or str(Path.home()))
@@ -300,6 +417,25 @@ def load_config(
         if raw_cfg:
             cfg_path = Path(os.path.expanduser(raw_cfg))
 
+    compact_enabled = (
+        compact
+        if compact is not None
+        else parse_bool_env("MUSTER_COMPACT", source.get("MUSTER_COMPACT", "1"))
+    )
+    surreal_endpoint = source.get("MUSTER_SURREAL_ENDPOINT", "http://127.0.0.1:8000").strip()
+    compact_user = source.get("MUSTER_COMPACT_USER", "").strip() or COMPACT_USER
+    compact_timeout = parse_positive_float(
+        "MUSTER_COMPACT_TIMEOUT",
+        source.get("MUSTER_COMPACT_TIMEOUT", str(DEFAULT_COMPACT_TIMEOUT)),
+    )
+    raw_compact_pass = source.get("MUSTER_COMPACT_PASS_FILE", "").strip()
+    if raw_compact_pass:
+        compact_pass_file = Path(os.path.expanduser(raw_compact_pass))
+    elif source.get("CREDENTIALS_DIRECTORY", "").strip():
+        compact_pass_file = Path(source["CREDENTIALS_DIRECTORY"]) / "musterd.pass"
+    else:
+        compact_pass_file = home / ".config" / "muster" / "musterd.pass"
+
     return Config(
         export_dir=export_dir,
         age_recipient=recipient,
@@ -309,6 +445,11 @@ def load_config(
         batch_size=batch_size,
         musterd_config=cfg_path,
         direct=direct,
+        compact=compact_enabled,
+        surreal_endpoint=surreal_endpoint,
+        compact_pass_file=compact_pass_file,
+        compact_user=compact_user,
+        compact_timeout=compact_timeout,
     )
 
 
@@ -658,6 +799,146 @@ def next_archive_names(export_dir: Path, base_time: datetime) -> tuple[str, str,
         dt += timedelta(seconds=1)
 
 
+def _http_request(
+    url: str,
+    *,
+    method: str = "POST",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = COMPACT_SIGNIN_TIMEOUT,
+) -> bytes:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    # Never route loopback SurrealDB credentials through an environment HTTP proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as err:
+        raise CompactionError(f"{method} {url} failed with HTTP {err.code}") from err
+    except urllib.error.URLError as err:
+        raise CompactionError(f"cannot reach SurrealDB at {url}: {err.reason}") from err
+    except TimeoutError as err:
+        raise CompactionError(f"SurrealDB at {url} did not answer within {timeout:g}s") from err
+
+
+def _signin_editor(endpoint: str, user: str, password: str) -> str:
+    payload = json.dumps(
+        {"ns": NAMESPACE, "db": DATABASE, "user": user, "pass": password}
+    ).encode("utf-8")
+    raw = _http_request(
+        f"{endpoint}/signin",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        body=payload,
+        timeout=COMPACT_SIGNIN_TIMEOUT,
+    )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise CompactionError("unexpected JSON from SurrealDB /signin") from err
+    token = data.get("token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token:
+        raise CompactionError("SurrealDB /signin did not return a token")
+    return token
+
+
+def _compact_table(endpoint: str, token: str, table: str, timeout: float) -> None:
+    raw = _http_request(
+        f"{endpoint}/sql",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "text/plain",
+            "Authorization": f"Bearer {token}",
+            "Surreal-NS": NAMESPACE,
+            "Surreal-DB": DATABASE,
+        },
+        body=f"ALTER TABLE {table} COMPACT;".encode("utf-8"),
+        timeout=timeout,
+    )
+    try:
+        results = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise CompactionError(f"unexpected JSON from ALTER TABLE {table} COMPACT") from err
+    if (
+        not isinstance(results, list)
+        or len(results) != 1
+        or not isinstance(results[0], dict)
+    ):
+        raise CompactionError(f"unexpected /sql response for ALTER TABLE {table} COMPACT")
+    stmt = results[0]
+    if stmt.get("status") != "OK":
+        detail = redact_tokens(str(stmt.get("result", "unknown error")))
+        raise CompactionError(f"ALTER TABLE {table} COMPACT failed: {detail}")
+
+
+def run_compaction(
+    cfg: Config,
+    *,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Compacts `task` and `note` on a direct SurrealDB HTTP connection (GitHub #159).
+
+    Never overlaps the hourly export: takes a non-blocking exclusive lock on
+    `MUSTER_EXPORT_DIR/.backup.lock`, which `muster-backup` holds while exporting. If the
+    export holds the lock, skips without failing. Any compaction failure is returned as
+    `status="failed"` so the caller warns without failing the archive run.
+    """
+    if not cfg.compact:
+        return {"status": "disabled"}
+
+    cfg.export_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg.export_dir, 0o700)
+
+    lock_path = cfg.export_dir / BACKUP_LOCK_FILENAME
+    lock_fd: int | None = None
+    locked = False
+    try:
+        with deferred_stop():
+            lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.chmod(lock_path, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            return {
+                "status": "skipped",
+                "reason": f"hourly export holds {lock_path}",
+            }
+
+        try:
+            endpoint = validate_http_endpoint(cfg.surreal_endpoint)
+            if cfg.compact_pass_file is None:
+                raise CompactionError("no password file configured for table compaction")
+            password = read_password_file(cfg.compact_pass_file)
+            token = _signin_editor(endpoint, cfg.compact_user, password)
+            started = monotonic()
+            for table in COMPACT_TABLES:
+                _compact_table(endpoint, token, table, cfg.compact_timeout)
+            duration = round(max(0.0, monotonic() - started), 3)
+            completed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            receipt: dict[str, object] = {
+                "time": format_rfc3339(completed_at),
+                "duration_seconds": duration,
+                "tables": list(COMPACT_TABLES),
+            }
+            atomic_write_json(cfg.export_dir / COMPACT_RECEIPT_FILENAME, receipt)
+            return {
+                "status": "ok",
+                **receipt,
+            }
+        except (CompactionError, OSError) as err:
+            return {
+                "status": "failed",
+                "error": redact_tokens(str(err)),
+            }
+    finally:
+        if lock_fd is not None:
+            try:
+                if locked:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
 def clean_up(work_dir: Path) -> None:
     """Deletes the plaintext, once nothing is left that writes it."""
     end_children()
@@ -773,15 +1054,17 @@ def run_archive(
 
                 if not has_more:
                     break
-
-            return {
-                "recovered_deleted": recovered_deleted,
-                "archived_events": total_archived,
-                "deleted_events": total_deleted,
-                "archives": manifests,
-            }
         finally:
             clean_up(work_dir)
+
+        compaction = run_compaction(cfg, now=now)
+        return {
+            "recovered_deleted": recovered_deleted,
+            "archived_events": total_archived,
+            "deleted_events": total_deleted,
+            "archives": manifests,
+            "compaction": compaction,
+        }
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -791,7 +1074,10 @@ def run_archive(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Archive Muster events older than 365 days and delete them from SurrealDB."
+        description=(
+            "Archive Muster events older than 365 days, delete them from SurrealDB, "
+            "and compact the full-text-indexed tables."
+        )
     )
     parser.add_argument(
         "--direct",
@@ -804,12 +1090,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Path to musterd.toml (forwarded to musterd --config).",
     )
+    parser.add_argument(
+        "--no-compact",
+        action="store_true",
+        help="Skip monthly ALTER TABLE ... COMPACT after archiving.",
+    )
     args = parser.parse_args(argv)
 
     handle_stop_signals()
     try:
         try:
-            cfg = load_config(direct=args.direct, musterd_config=args.config)
+            cfg = load_config(
+                direct=args.direct,
+                musterd_config=args.config,
+                compact=False if args.no_compact else None,
+            )
             result = run_archive(cfg)
         finally:
             # The run is over, so a stop has nothing left to stop: raised while the result is
@@ -829,6 +1124,24 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(archives)} file(s), deleted {result['deleted_events']} event(s)",
         sys.stdout,
     )
+    compaction = result.get("compaction")
+    if isinstance(compaction, dict):
+        status = compaction.get("status")
+        if status == "ok":
+            tables = compaction.get("tables", [])
+            duration = compaction.get("duration_seconds", 0.0)
+            names = ", ".join(str(t) for t in tables) if isinstance(tables, list) else ""
+            say(f"archive-events: compacted {names} in {duration:.2f}s", sys.stdout)
+        elif status == "skipped":
+            say(
+                f"archive-events: warning: skipped table compaction: {compaction.get('reason')}",
+                sys.stderr,
+            )
+        elif status == "failed":
+            say(
+                f"archive-events: warning: table compaction failed: {compaction.get('error')}",
+                sys.stderr,
+            )
     return 0
 
 

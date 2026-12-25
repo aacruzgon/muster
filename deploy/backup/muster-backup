@@ -52,6 +52,7 @@ from collections.abc import Iterator
 import contextlib
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import gzip
 import hashlib
 import json
@@ -89,6 +90,8 @@ FEED_PAGE = 1000
 EXIT_FAILED = 1
 # The CLI's and `musterd admin`'s "busy" (docs/cli-and-api.md).
 EXIT_BUSY = 5
+# Shared with `archive-events`'s monthly table compaction so compaction never overlaps an export.
+BACKUP_LOCK_FILENAME = ".backup.lock"
 
 # `.zst.age` encrypted, `.gz` with `MUSTER_ENCRYPT=0`.
 HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.(?:zst\.age|gz)$")
@@ -1216,6 +1219,34 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
 
 
 def _back_up(
+    cfg: Config,
+    now_utc: datetime,
+    stamp: str,
+    manifest_dest: Path,
+    known: dict[str, object],
+    work_dirs: list[Path],
+) -> dict[str, object]:
+    lock_path = cfg.export_dir / BACKUP_LOCK_FILENAME
+    lock_fd: int | None = None
+    locked = False
+    try:
+        with _defer_stop_signals():
+            _raise_pending()
+            lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        locked = True
+        return _back_up_locked(cfg, now_utc, stamp, manifest_dest, known, work_dirs)
+    finally:
+        if lock_fd is not None:
+            try:
+                if locked:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
+def _back_up_locked(
     cfg: Config,
     now_utc: datetime,
     stamp: str,

@@ -1,16 +1,22 @@
 [Unit]
-Description=Monthly Muster event archive and retention job
+Description=Monthly Muster event archive, retention and table compaction job
 Documentation=file:///home/acruzgon/muster/docs/backup-and-recovery.md
 
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/opt/muster:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/muster/backup.env
+# The editor password reaches the job through systemd's tmpfs credential copy (mode 0400),
+# never on the command line or in the environment, for monthly `ALTER TABLE ... COMPACT` on
+# its own SurrealDB connection (docs/backup-and-recovery.md, GitHub #159). Event archiving
+# still talks to the running musterd over $XDG_RUNTIME_DIR/musterd/admin.sock.
+LoadCredential=musterd.pass:%h/.config/muster/musterd.pass
 ExecStart=%h/.local/bin/archive-events
+TimeoutStartSec=30min
+KillMode=mixed
 # Hardening (docs/operations.md, spike P0.7):
-# - Talks to the running musterd over $XDG_RUNTIME_DIR/musterd/admin.sock, so no database
-#   password credential is needed.
-# - Never ProtectHome=yes: in a user unit it hides /run/user/<uid>.
+# - Never ProtectHome=yes: in a user unit it hides /run/user/<uid>, breaking LoadCredential=
+#   and $XDG_RUNTIME_DIR/musterd/admin.sock.
 # - PrivateTmp=yes isolates temporary plaintext JSONL while zstd and age run.
 # - ReadWritePaths includes -%t/musterd because connecting to a Unix socket under
 #   ProtectSystem=strict requires write access to the socket path, and "-" prevents
