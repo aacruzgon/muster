@@ -303,17 +303,71 @@ def collect_all_archived_events(export_dir: Path, *, zstd_bin: str) -> list[dict
 
 # A command that takes SIGQUIT over even when started ignoring it, as `age` and `musterd` do.
 # It writes its core file size limit and its process id to argv[1], waits for argv[1].go, and
-# then becomes the rest of its arguments.
+# then becomes the rest of its arguments. The run starts it in a session of its own, which a
+# test's signals don't reach, so it also gives up by itself: once its parent is gone, or the
+# directory of argv[1], or STAND_IN_SECONDS have passed.
 TAKES_SIGQUIT = """
 import os, resource, signal, sys, time
 signal.signal(signal.SIGQUIT, lambda *_: sys.exit(3))
+parent = os.getppid()
+deadline = time.monotonic() + float(os.environ.get("STAND_IN_SECONDS", "120"))
 with open(sys.argv[1] + ".part", "w") as out:
     out.write(f"{resource.getrlimit(resource.RLIMIT_CORE)[0]} {os.getpid()}")
 os.rename(sys.argv[1] + ".part", sys.argv[1])
 while not os.path.exists(sys.argv[1] + ".go"):
+    orphaned = os.getppid() != parent or not os.path.isdir(os.path.dirname(sys.argv[1]))
+    if orphaned or time.monotonic() > deadline:
+        sys.exit(4)
     time.sleep(0.02)
 os.execv(sys.argv[2], sys.argv[2:])
 """
+
+# Starts its arguments as a command in a session of its own, and stays as its parent.
+PARENT = """
+import subprocess, sys, time
+subprocess.Popen(sys.argv[1:], start_new_session=True)
+time.sleep(60)
+"""
+
+
+def runs_stand_in(pid: int, seen: Path) -> bool:
+    """Whether `pid` still runs the stand-in that wrote `seen` (Linux)."""
+    try:
+        return os.fsencode(seen) in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def stand_in_pid(seen: Path) -> int:
+    """The stand-in's process id, once it has written `seen`."""
+    deadline = time.monotonic() + 30.0
+    while not seen.is_file():
+        if time.monotonic() > deadline:
+            raise AssertionError("the command never started")
+        time.sleep(0.02)
+    return int(seen.read_text().split()[1])
+
+
+def wait_for_stand_in_to_end(pid: int, seen: Path) -> None:
+    deadline = time.monotonic() + 30.0
+    while runs_stand_in(pid, seen):
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            raise AssertionError("the stand-in didn't end")
+        time.sleep(0.02)
+
+
+def end_run(proc: subprocess.Popen, seen: Path) -> None:
+    """Ends the run and its stand-in, however far a test got: ending the run alone doesn't
+    reach the stand-in."""
+    proc.kill()
+    proc.wait()
+    proc.stderr.close()
+    if seen.is_file():
+        pid = stand_in_pid(seen)
+        if runs_stand_in(pid, seen):
+            os.kill(pid, signal.SIGKILL)
+        wait_for_stand_in_to_end(pid, seen)
 
 
 def start_ignoring_sigquit(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
@@ -740,7 +794,8 @@ class CrashSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             seen = root / "seen"
-            env = self._env(root)
+            # The work directory of a run that is killed goes with the rest.
+            env = {**self._env(root), "TMPDIR": tmp}
             (root / "takes-sigquit").write_text(TAKES_SIGQUIT, encoding="utf-8")
             env["MUSTER_AGE_BIN"] = str(
                 write_executable(
@@ -750,16 +805,76 @@ class CrashSafetyTests(unittest.TestCase):
                 )
             )
             proc = start_ignoring_sigquit([sys.executable, "-I", str(SCRIPT_PATH)], env)
-            self.addCleanup(proc.communicate)
-            self.addCleanup(proc.kill)
-            # The limit that stops a dump to a pipe as well as to a file.
-            self.assertEqual(quit_the_group_at(proc, seen), "1")
-            _, stderr = proc.communicate(timeout=60)
+            try:
+                # The limit that stops a dump to a pipe as well as to a file.
+                self.assertEqual(quit_the_group_at(proc, seen), "1")
+                _, stderr = proc.communicate(timeout=60)
+            finally:
+                end_run(proc, seen)
             self.assertEqual(proc.returncode, 0, stderr)
             archived = collect_all_archived_events(
                 root / "exports", zstd_bin=env["MUSTER_ZSTD_BIN"]
             )
             self.assertEqual(len(archived), 3)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_the_sigquit_stand_in_gives_up_by_itself(self) -> None:
+        """Without argv[1].go: its parent is gone, its directory is, or its time is up."""
+        for way in ("parent", "directory", "time"):
+            with self.subTest(way=way), tempfile.TemporaryDirectory() as tmp:
+                seen = Path(tmp) / "run" / "seen"
+                seen.parent.mkdir()
+                (Path(tmp) / "takes-sigquit").write_text(TAKES_SIGQUIT)
+                argv = [sys.executable, "-I", f"{tmp}/takes-sigquit", str(seen), "/bin/false"]
+                if way == "parent":
+                    argv = [sys.executable, "-I", "-c", PARENT, *argv]
+                env = dict(os.environ)
+                if way == "time":
+                    env["STAND_IN_SECONDS"] = "0.5"
+                proc = subprocess.Popen(argv, env=env)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                pid = stand_in_pid(seen)
+                if way == "parent":
+                    proc.kill()
+                    proc.wait()
+                elif way == "directory":
+                    shutil.rmtree(seen.parent)
+                wait_for_stand_in_to_end(pid, seen)
+                if way != "parent":
+                    self.assertEqual(proc.wait(timeout=30), 4)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_a_failed_or_interrupted_sigquit_test_leaves_no_stand_in(self) -> None:
+        for failure in (AssertionError, KeyboardInterrupt):
+            stand_ins = []
+
+            def fail(proc: subprocess.Popen, seen: Path) -> str:
+                pid = stand_in_pid(seen)
+                stand_ins.append((pid, seen))
+                # Stopped, it can't give up by itself: only the test's clean-up ends it.
+                os.kill(pid, signal.SIGSTOP)
+                raise failure("as the test goes on")
+
+            test = CrashSafetyTests(
+                "test_a_run_that_ignores_sigquit_archives_and_its_command_cant_dump_core"
+            )
+            result = unittest.TestResult()
+            with self.subTest(failure=failure.__name__):
+                with mock.patch.object(sys.modules[__name__], "quit_the_group_at", fail):
+                    if failure is KeyboardInterrupt:
+                        with self.assertRaises(KeyboardInterrupt):
+                            test.run(result)
+                    else:
+                        test.run(result)
+                        self.assertEqual(len(result.failures), 1, result.errors)
+                # An interrupted test never got to its own.
+                test.doCleanups()
+                [(pid, seen)] = stand_ins
+                left = runs_stand_in(pid, seen)
+                if left:
+                    os.kill(pid, signal.SIGKILL)
+                self.assertFalse(left, "the stand-in outlived the test")
 
     def test_a_failed_encryption_deletes_nothing_though_sigchld_was_ignored(self) -> None:
         """Inherited as ignored, SIGCHLD makes the kernel reap every child itself, which

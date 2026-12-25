@@ -1195,7 +1195,13 @@ class UnfinishedRunTests(unittest.TestCase):
         the group while the export and then `restore-test` run, the hour is a passed one."""
         ignored = tuple(signum for signum in SENT_SIGNALS if signum != signal.SIGTERM)
         finish = self.tmp / "finish"
-        wait = f'while [ ! -e "{finish}" ]; do sleep 0.05; done'
+        # The commands are in sessions of their own, which a failed test's clean-up doesn't
+        # reach, so each gives up by itself: once the run is gone, or the test's directory, or
+        # after two minutes (2400 times 50 ms).
+        wait = (
+            f'n=0; while [ ! -e "{finish}" ]; do kill -0 $PPID 2>/dev/null && [ -d "{self.tmp}" ]'
+            ' && [ $n -lt 2400 ] || exit 4; sleep 0.05; n=$((n+1)); done'
+        )
         started = self.tmp / "restore-test.pid"
         self.env["MUSTER_SURREAL_BIN"] = self._tool(
             "surreal", f'echo $$ >> "{self.exports}"; for a; do d=$a; done\n{wait}; echo x > "$d"'
@@ -1206,8 +1212,12 @@ class UnfinishedRunTests(unittest.TestCase):
             f'exec "{sys.executable}" -I -c \'\n'
             "import os, signal, sys, time\n"
             "signal.signal(signal.SIGQUIT, lambda *_: sys.exit(1))\n"
+            "parent, deadline = os.getppid(), time.monotonic() + 120\n"
             f'open("{started}", "w").write(f"{{os.getpid()}}\\n")\n'
-            f'while not os.path.exists("{finish}2"): time.sleep(0.05)\n'
+            f'while not os.path.exists("{finish}2"):\n'
+            f'    orphaned = os.getppid() != parent or not os.path.isdir("{self.tmp}")\n'
+            "    if orphaned or time.monotonic() > deadline: sys.exit(4)\n"
+            "    time.sleep(0.05)\n"
             "'",
         )
         proc = self._start(ignored=ignored)
@@ -1220,6 +1230,35 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, stderr)
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(manifest["restore_test"], "passed")
+
+    def test_a_failed_ignored_signals_test_leaves_no_stand_in(self) -> None:
+        once_written = UnfinishedRunTests._pid_once_written
+        # Failed while the export's command waits, and while `restore-test` does.
+        for stage in (1, 2):
+            pids: list[int] = []
+
+            def fail(case: UnfinishedRunTests, path: Path) -> int:
+                pids.append(once_written(case, path))
+                if len(pids) == stage:
+                    raise AssertionError("as the test goes on")
+                return pids[-1]
+
+            test = UnfinishedRunTests("test_a_run_started_with_its_signals_ignored_goes_on")
+            result = unittest.TestResult()
+            with self.subTest(stage=stage):
+                with mock.patch.object(UnfinishedRunTests, "_pid_once_written", fail):
+                    test.run(result)
+                self.assertEqual(len(result.failures), 1, result.errors)
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        os.kill(pids[-1], 0)
+                    except ProcessLookupError:
+                        break
+                    if time.monotonic() > deadline:
+                        os.kill(pids[-1], signal.SIGKILL)
+                        self.fail("the stand-in outlived the test")
+                    time.sleep(0.02)
 
     def test_no_command_can_dump_core(self) -> None:
         """Ctrl-\\ ends them as well, and a core of one would hold the export."""
