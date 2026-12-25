@@ -1275,7 +1275,13 @@ fn procedures_migrate_existing_rows_and_protect_the_latest_run_and_decision() {
         let Some((server, admin)) = server().await else {
             return;
         };
-        let previous = &MIGRATIONS[..12];
+        // The schema before `0012_procedures`, found by its name: the test passes from the ones
+        // after it too, so it can't tell a slice that drifted (GitHub #783).
+        let procedures = MIGRATIONS
+            .iter()
+            .position(|m| m.name() == "0012_procedures")
+            .unwrap();
+        let previous = &MIGRATIONS[..procedures];
         let _ = migrate::migrate_with(&admin, previous, migrate::MigrateOptions::default())
             .await
             .unwrap();
