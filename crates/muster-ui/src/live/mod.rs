@@ -1368,6 +1368,8 @@ impl View {
                 self.ask_focus();
                 self.ask_graph();
                 self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
+                // A terminal can drop images without a word, and only you see it.
+                self.redraw_all("key");
                 // Reading again leaves what is open as it is.
                 return Step::Redraw;
             }
@@ -3437,6 +3439,20 @@ mod tests {
         view.snapshot.samples.push(flat);
         view.pace.asked = Some(Instant::now());
         assert!(sent(&mut view, minute) > 0, "their places are empty");
+    }
+
+    /// `r` draws everything again, so images the terminal dropped by itself come back at
+    /// once.
+    #[test]
+    fn r_sends_every_image_again() {
+        let (mut view, minute) = idle(include_str!("../../tests/fixtures/needs-you.json"), 200);
+        let all = sent_at(&mut view, minute);
+        assert!(all > 0);
+        assert_eq!(sent_at(&mut view, minute), 0);
+        assert_eq!(view.key('r'), Step::Redraw);
+        view.pace.asked = Some(Instant::now());
+        assert_eq!(sent(&mut view, minute), all);
+        assert_eq!(sent_at(&mut view, minute), 0);
     }
 
     /// A poll that finds the vitals where they were draws the same flat lines, and sends
