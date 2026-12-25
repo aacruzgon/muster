@@ -1322,6 +1322,59 @@ fn named(ids: &[&str]) -> World {
     w
 }
 
+/// The closed `web-1` blocked `app-1`, and is near no open work of its own project, so only
+/// `app`'s graph has both.
+#[test]
+fn a_projects_graph_is_read_again_when_a_task_only_it_shares_changed() {
+    let mut w = named(&["app-1", "web-1", "web-2"]);
+    w.tasks[1]["status"] = json!("closed");
+    w.tasks[1]["outcome"] = json!("done");
+    w.links
+        .push(("blocks", "web-1".to_owned(), "app-1".to_owned()));
+    let mut first = w.read_projects(2, None).0;
+    let first = answered(&mut first).clone();
+    assert!(first.projects[1].others.is_empty());
+    assert_eq!(w.read_projects(2, Some(&first)).1, [""; 0]);
+    w.tasks[1]["rev"] = json!(4);
+    assert_eq!(w.read_projects(2, Some(&first)).1, ["app 2", "web 2"]);
+}
+
+/// With no hops drawn a task still names its closed blockers, so one is asked for.
+#[test]
+fn a_projects_graph_is_asked_for_one_hop_at_least() {
+    let mut w = World::default();
+    let (mut s, asked) = w.ready(1).read_projects(0, None);
+    assert_eq!(asked, ["mus 1"]);
+    let first = answered(&mut s).clone();
+    for hops in [0, 1] {
+        assert_eq!(w.read_projects(hops, Some(&first)).1, [""; 0]);
+    }
+}
+
+#[test]
+fn an_epic_in_two_projects_graphs_is_counted_by_the_latest() {
+    let mut w = named(&["uwb-1"]);
+    w.task(1, &json!({ "kind": "epic" })).ready(2).parent(1, 2);
+    w.links
+        .push(("parent_of", "mus-1".to_owned(), "uwb-1".to_owned()));
+    let mut s = w.read_projects(2, None).0;
+    let epic: TaskId = "mus-1".parse().unwrap();
+    for (latest, closed) in [(0, 1), (1, 0)] {
+        let read = answered(&mut s);
+        for (at, project) in read.projects.iter_mut().enumerate() {
+            project.at = if at == latest { NOW } else { OLD }.parse().unwrap();
+            // `mus` says that one is closed, `uwb` that none is.
+            let count = u32::from(at == 0);
+            assert_eq!(project.epics.insert(epic.clone(), (count, 2)), Some((0, 2)));
+        }
+        let said = format!("{:?} mus {:?}", Some("mus-1"), Some((closed, 2)));
+        assert!(figures(&s).contains(&said), "{said} in {:?}", figures(&s));
+        for project in &mut answered(&mut s).projects {
+            project.epics.insert(epic.clone(), (0, 2));
+        }
+    }
+}
+
 /// A project the server fails for every time hides no other, before or after it, and what was
 /// read of it stays.
 #[test]
