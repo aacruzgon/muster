@@ -100,7 +100,7 @@ Wireframe 07 answers "what reaches me, why, and what was kept from me?" (`4`, `@
 - **The funnel** since your last look: the events the debrief read, the notices to you, those queued and those that interrupt; and the notices written to every inbox since `musterd` started (`muster_notices_total`).
 - **The budget**: interrupts in the last hour against 4 an hour (a default, not yet a setting), the mix of your unread notices by tier against EEMUA 191's 5/15/80, and the floods and chatter.
 - **Every inbox**: each agent's unread count from `/metrics` (`muster_inbox_unread`, the 50 deepest), but for your own, which is the inbox just read. `0 unread: every inbox is read` when the server counted them and found none. The rest, and any rows the pane has no room for, are one line, `+N more inboxes · S unread`, with N from `muster_inbox_unread_other_inboxes` (`+N or more` against a server that doesn't export it). Push targets and the last push per agent stay each agent's own ([DESIGN.md, section 8](DESIGN.md#8-what-the-api-would-need), item 6): "not available yet".
-- **Shelved and scheduled**: deferred tasks, with when they come back ([as a date or a time](DESIGN.md#3-the-model-what-a-supervisor-reasons-about): one set as a date reads as that date). Shelving, which expires and records who did it, isn't built: "not available yet", and the status line says `shelving: not built` where it once drew a count.
+- **Shelved and scheduled**: deferred tasks, with when they come back ([as a date or a time](DESIGN.md#3-information-architecture): one set as a date reads as that date). Shelving, which expires and records who did it, isn't built: "not available yet", and the status line says `shelving: not built` where it once drew a count.
 
 ### Acting on your inbox
 
