@@ -1190,6 +1190,15 @@ class UnfinishedRunTests(unittest.TestCase):
             _, stderr = proc.communicate(timeout=60)
         self.assertEqual((proc.returncode, stderr), (0, ""))
 
+    def test_a_busy_run_started_with_stderr_closed_records_the_hour(self) -> None:
+        """`2>&-`, with stdout's reader gone: `sys.stderr` is None, which `print` takes for stdout."""
+        with gone_reader() as gone:
+            proc = self._start(
+                busy=True, prefix=("/bin/sh", "-c", 'exec "$@" 2>&-', "sh"), stdout=gone
+            )
+            self.assertEqual(proc.wait(timeout=60), 5)
+        self._assert_no_export("database busy, export not taken")
+
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends
         the group while the export and then `restore-test` run, the hour is a passed one."""

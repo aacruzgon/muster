@@ -676,6 +676,20 @@ class DrillTests(Rig):
                 self.assertEqual(proc.wait(timeout=60), status)
                 self.assertFalse((self.cfg.state_dir / "drill-work").exists())
 
+    def test_a_drill_started_with_stderr_closed_keeps_its_status(self) -> None:
+        """`2>&-`, with stdout's reader gone: `sys.stderr` is None, which `print` takes for stdout."""
+        read, gone = os.pipe()
+        os.close(read)
+        self.addCleanup(os.close, gone)
+        proc = subprocess.run(
+            ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-I", str(SCRIPT), "drill"],
+            env=dict(os.environ, **self.env),
+            stdout=gone,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+
     @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
     def test_a_drill_that_ignores_sigquit_passes_and_its_command_cant_dump_core(self) -> None:
         seen = self.root / "seen"

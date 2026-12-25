@@ -759,6 +759,18 @@ class CrashSafetyTests(unittest.TestCase):
             )
             self.assertEqual((proc.returncode, proc.stderr), (0, ""))
 
+    def test_a_failed_run_started_with_stderr_closed_keeps_its_status(self) -> None:
+        """`2>&-`, with stdout's reader gone: `sys.stderr` is None, which `print` takes for stdout."""
+        with tempfile.TemporaryDirectory() as tmp, gone_reader() as gone:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-I", str(SCRIPT_PATH)],
+                env={**self._env(Path(tmp)), "MUSTER_ZSTD_BIN": shutil.which("false")},
+                stdout=gone,
+                timeout=60,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 1)
+
     def _signalled_run(
         self,
         root: Path,

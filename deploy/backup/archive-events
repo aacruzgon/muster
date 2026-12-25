@@ -212,9 +212,11 @@ def format_stamp(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def say(line: str, stream: TextIO) -> None:
+def say(line: str, stream: TextIO | None) -> None:
     """Prints `line`, or drops it if it can't be written, as when the terminal has closed or a
     pipe's reader has left: how the run ends mustn't depend on that."""
+    if stream is None:  # Closed before Python started. `print` would take None for stdout.
+        return
     try:
         print(line, file=stream, flush=True)
     except OSError:
