@@ -511,10 +511,14 @@ class CrashSafetyTests(unittest.TestCase):
             zstd_bin = make_fake_zstd(root)
             age_bin = make_fake_age(root)
             musterd_bin = make_fake_musterd(root, db_path, kill_parent_on_delete_flag=kill_flag)
+            # The killed run can't delete its plaintext: keep it where the test's clean-up does.
+            work = root / "work"
+            work.mkdir()
 
             env = {
                 **os.environ,
                 "HOME": str(root),
+                "TMPDIR": str(work),
                 "MUSTER_EXPORT_DIR": str(export_dir),
                 "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT,
                 "MUSTER_MUSTERD_BIN": musterd_bin,
@@ -531,6 +535,7 @@ class CrashSafetyTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc1.returncode, -signal.SIGKILL, proc1.stderr)
+            self.assertEqual(len(list(work.glob("muster-archive-*"))), 1)
             self.assertTrue((export_dir / ma.PENDING_FILENAME).is_file())
             self.assertEqual(len(list(export_dir.glob("archive-*.manifest.json"))), 1)
             # Nothing was deleted yet from DB.
