@@ -2581,7 +2581,20 @@ pub(crate) mod tests {
     use crate::test_runtime::run;
 
     pub(crate) fn mem_options() -> ConnectOptions {
-        ConnectOptions::new("mem://", "muster", "main", Credentials::Unauthenticated)
+        patient(ConnectOptions::new(
+            "mem://",
+            "muster",
+            "main",
+            Credentials::Unauthenticated,
+        ))
+    }
+
+    /// `options` with a test's deadline, not production's
+    /// ([`muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT`]); a test of the deadline sets
+    /// its own.
+    pub(crate) fn patient(mut options: ConnectOptions) -> ConnectOptions {
+        options.transaction_timeout = muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT;
+        options
     }
 
     /// A store on `options`' database, migrated first.
@@ -2744,8 +2757,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = format!("surrealkv://{}", dir.path().join("db").display());
         run(move || async move {
-            let options =
-                ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
+            let options = patient(ConnectOptions::new(
+                endpoint,
+                "muster",
+                "main",
+                Credentials::Unauthenticated,
+            ));
             conflict_is_retried_whole(migrated(options).await).await;
         });
     }
@@ -2817,7 +2834,7 @@ pub(crate) mod tests {
         server: &ScratchServer,
         login: &muster_testkit::surreal::Login,
     ) -> ConnectOptions {
-        ConnectOptions::new(
+        patient(ConnectOptions::new(
             endpoint(server),
             muster_testkit::surreal::NAMESPACE,
             muster_testkit::surreal::DATABASE,
@@ -2825,7 +2842,7 @@ pub(crate) mod tests {
                 username: login.username.clone(),
                 password: Password::new(login.password.clone()),
             },
-        )
+        ))
     }
 
     /// A store on a throwaway server (T1's `ScratchServer`, provisioned like production),
@@ -3156,7 +3173,7 @@ pub(crate) mod tests {
             let stamp = newest_stamp_at_or_after(
                 &raw(&store),
                 before,
-                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT),
                 CLOCK_PAGING,
             )
             .await
@@ -3200,7 +3217,7 @@ pub(crate) mod tests {
                 newest_stamp_at_or_after(
                     &raw(&store),
                     before,
-                    Deadline::starting_now(TRANSACTION_TIMEOUT),
+                    Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT),
                     CLOCK_PAGING,
                 )
                 .await
@@ -3326,7 +3343,7 @@ pub(crate) mod tests {
             let found = newest_stamp_at_or_after(
                 &raw,
                 before,
-                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT),
                 CLOCK_PAGING,
             )
             .await
@@ -3368,7 +3385,8 @@ pub(crate) mod tests {
             raw.run_text(&create.repeat(2_099)).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
             raw.run_text(create).await.unwrap();
-            let deadline = || Deadline::starting_now(TRANSACTION_TIMEOUT);
+            let deadline =
+                || Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT);
 
             let pages = |max_pages| Paging {
                 page: STAMP_PAGE,
@@ -3428,7 +3446,7 @@ pub(crate) mod tests {
             let found = newest_stamp_at_or_after(
                 &raw,
                 before,
-                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT),
                 CLOCK_PAGING,
             )
             .await
@@ -3458,7 +3476,8 @@ pub(crate) mod tests {
             let raw = raw(&store);
             let past_the_cap = usize::try_from(MAX_STAMP_PAGES + 1).unwrap();
             raw.run_text(&create.repeat(past_the_cap)).await.unwrap();
-            let deadline = || Deadline::starting_now(TRANSACTION_TIMEOUT);
+            let deadline =
+                || Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT);
             let small = |max_pages| Paging {
                 page: NonZeroU32::MIN,
                 max_pages,
@@ -3569,6 +3588,7 @@ pub(crate) mod tests {
             let proxy = FaultProxy::start(server.addr()).await.unwrap();
             let mut options = as_user(&server, server.musterd().unwrap());
             options.endpoint = format!("ws://{}", proxy.address());
+            options.transaction_timeout = TRANSACTION_TIMEOUT;
             let store = SurrealStore::open(options).await.unwrap();
             set_counter(&store, 0).await;
             let sent_before_second = AtomicU64::new(0);
@@ -3676,7 +3696,10 @@ pub(crate) mod tests {
                     "call {calls}: {source:?}"
                 );
             }
-            set_transaction_timeout(&mut store, TRANSACTION_TIMEOUT);
+            set_transaction_timeout(
+                &mut store,
+                muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT,
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
             increment(&store, &AtomicU32::new(0), |_| false)
                 .await
@@ -3831,8 +3854,12 @@ pub(crate) mod tests {
                 token_lifetime: Duration::from_secs(3),
                 renew_before: Duration::from_secs(1),
             };
-            let Some((_server, proxy, store)) =
-                proxied_store("3s", policy, TRANSACTION_TIMEOUT).await
+            let Some((_server, proxy, store)) = proxied_store(
+                "3s",
+                policy,
+                muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT,
+            )
+            .await
             else {
                 return;
             };
@@ -4399,7 +4426,7 @@ pub(crate) mod tests {
             let stamp = newest_stamp_at_or_after(
                 &raw(&store),
                 before,
-                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                Deadline::starting_now(muster_testkit::surreal::TEST_TRANSACTION_TIMEOUT),
                 CLOCK_PAGING,
             )
             .await

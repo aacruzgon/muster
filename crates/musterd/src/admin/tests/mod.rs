@@ -276,8 +276,15 @@ pub(super) async fn migrated() -> Option<(ScratchServer, Rig)> {
 
 /// The store, signed in as `musterd`.
 pub(super) async fn store(rig: &Rig, server: &ScratchServer) -> SurrealStore {
+    SurrealStore::open(muster_testkit::surreal::patient(store_options(rig, server)))
+        .await
+        .unwrap()
+}
+
+/// [`store`]'s options with production's deadline, for a test of what the deadline does.
+pub(super) fn store_options(rig: &Rig, server: &ScratchServer) -> muster_store::ConnectOptions {
     let login = server.musterd().unwrap();
-    SurrealStore::open(muster_store::ConnectOptions::new(
+    muster_store::ConnectOptions::new(
         rig.loaded().database_url,
         NAMESPACE,
         DATABASE,
@@ -285,9 +292,7 @@ pub(super) async fn store(rig: &Rig, server: &ScratchServer) -> SurrealStore {
             username: login.username.clone(),
             password: muster_store::Password::new(login.password.clone()),
         },
-    ))
-    .await
-    .unwrap()
+    )
 }
 
 // ---- Writes through a store ---------------------------------------------------------

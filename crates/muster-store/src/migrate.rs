@@ -691,9 +691,10 @@ async fn settle(
 }
 
 /// Waits until nothing an earlier run left in the background is running: no table is rewriting
-/// rows and no index is building. What it left failed is no reason to wait or to stop: the
-/// migration about to run may be what mends it, and each request is judged after it
-/// ([`settle`]).
+/// rows and no index is building. What it left failed isn't waited for and doesn't stop the run
+/// here, since the first request may be what mends it; each request is judged after it
+/// ([`settle`]), against every table's indexes, so a failed build the first request leaves
+/// stops the run.
 async fn wait_for_earlier_run(
     conn: &Connection,
     version: SchemaVersion,
@@ -2337,7 +2338,7 @@ mod tests {
     }
 
     /// A build an earlier run left failed isn't waited for, and doesn't stop the next run, whose
-    /// request may be what builds it again.
+    /// first request removes it and builds it again.
     #[test]
     fn a_build_an_earlier_run_left_failed_does_not_stop_the_next() {
         const UNIQUE: Migration = Migration::new(

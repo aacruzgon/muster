@@ -15,7 +15,7 @@ use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage
 
 /// Options for `server` as `login`.
 pub(crate) fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -23,7 +23,7 @@ pub(crate) fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A store on `server`, on a connection of its own, signed in as `musterd`.

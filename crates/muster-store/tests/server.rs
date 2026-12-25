@@ -23,7 +23,7 @@ use runtime::run;
 use serde_json::json;
 
 fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -31,7 +31,7 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A server, and `muster_admin`'s connection to it; `None` to skip.
@@ -1324,5 +1324,102 @@ fn procedures_migrate_existing_rows_and_protect_the_latest_run_and_decision() {
                 "{id}"
             );
         }
+    });
+}
+
+/// A real `aborted` index build (GitHub #851): `REBUILD INDEX ... CONCURRENTLY` in a transaction
+/// that is cancelled, which 4.0.1 withdraws and nothing resumes. `migrate` neither waits for it
+/// nor takes it for built: every run of a migration that leaves the index alone stops on it until
+/// the index is rebuilt, and one whose first request removes it, or defines it again with
+/// `OVERWRITE`, goes on (docs/versioning.md).
+#[test]
+fn an_aborted_index_build_stops_every_run_until_the_index_is_mended() {
+    use muster_store::migrate::MigrateOptions;
+    use muster_store::schema::Migration;
+
+    const INDEXED: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_indexed",
+        "DEFINE TABLE IF NOT EXISTS built SCHEMAFULL;\n\
+         DEFINE FIELD IF NOT EXISTS n ON built TYPE int;\n\
+         DEFINE INDEX IF NOT EXISTS built_n ON built FIELDS n;\n\
+         UPSERT built:a SET n = 1; UPSERT built:b SET n = 2;\n",
+    );
+    const ELSEWHERE: Migration = Migration::new(
+        SchemaVersion(3),
+        "0003_elsewhere",
+        "DEFINE TABLE IF NOT EXISTS elsewhere SCHEMAFULL;\n",
+    );
+    const AGAIN: Migration = Migration::new(
+        SchemaVersion(4),
+        "0004_again",
+        "REMOVE INDEX IF EXISTS built_n ON built;\n\
+         -- muster: next request\n\
+         DEFINE INDEX IF NOT EXISTS built_n ON built FIELDS n;\n",
+    );
+    const OVERWRITTEN: Migration = Migration::new(
+        SchemaVersion(5),
+        "0005_overwritten",
+        "DEFINE INDEX OVERWRITE built_n ON built FIELDS n;\n",
+    );
+
+    async fn abort_a_rebuild(server: &ScratchServer) {
+        // `CANCEL` answers every statement with an error.
+        let _ = server
+            .sql("BEGIN; REBUILD INDEX built_n ON built CONCURRENTLY; CANCEL;")
+            .await;
+        let info = &server.sql("INFO FOR INDEX built_n ON built").await.unwrap()[0];
+        assert_eq!(info["building"]["status"], "aborted", "{info}");
+    }
+
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        // A build taken for one still running is waited for this long, and then `Unfinished`.
+        let options = MigrateOptions {
+            settle_timeout: core::time::Duration::from_secs(10),
+            poll_every: core::time::Duration::from_millis(20),
+        };
+        let all = [MIGRATIONS[0], INDEXED, ELSEWHERE, AGAIN, OVERWRITTEN];
+        let _ = migrate::migrate_with(&admin, &all[..2], options)
+            .await
+            .unwrap();
+        abort_a_rebuild(&server).await;
+
+        for run in 1..=2 {
+            let e = migrate::migrate_with(&admin, &all[..3], options)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &e,
+                    MigrateError::IndexBuildFailed { version: SchemaVersion(3), table, index }
+                        if table == "built" && index == "built_n"
+                ),
+                "run {run}: {e:?}"
+            );
+            assert_eq!(migrate::applied(&admin).await.unwrap().len(), 2);
+        }
+
+        server.sql("REBUILD INDEX built_n ON built").await.unwrap();
+        let report = migrate::migrate_with(&admin, &all[..3], options)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(report.applied, [SchemaVersion(3)]);
+
+        abort_a_rebuild(&server).await;
+        let report = migrate::migrate_with(&admin, &all[..4], options)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(report.applied, [SchemaVersion(4)]);
+
+        // So does one whose first request defines it again with `OVERWRITE`, though the
+        // definition is the one it has.
+        abort_a_rebuild(&server).await;
+        let report = migrate::migrate_with(&admin, &all, options)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(report.applied, [SchemaVersion(5)]);
     });
 }

@@ -121,7 +121,7 @@ impl Rig {
         let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
         let server = runtime.block_on(ScratchServer::start_or_skip(Storage::Memory))?;
         let login = |login: &Login| {
-            ConnectOptions::new(
+            muster_testkit::surreal::patient(ConnectOptions::new(
                 format!("ws://{}", server.address()),
                 NAMESPACE,
                 DATABASE,
@@ -129,7 +129,7 @@ impl Rig {
                     username: login.username.clone(),
                     password: Password::new(login.password.clone()),
                 },
-            )
+            ))
         };
         let store = runtime.block_on(async {
             let admin = Connection::open(&login(server.muster_admin().unwrap()))
