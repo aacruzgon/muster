@@ -136,9 +136,21 @@ const CANDIDATES_EVERYWHERE_WITH_IN: &str = concat!(
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-// What each status page of the everywhere queries seeks.
-const OPEN_PREFIX: &[&str] = &["index: task_status_first, access: ['open']"];
-const HELD_PREFIX: &[&str] = &["index: task_status_first, access: ['in_progress']"];
+// What each range of the everywhere queries seeks from [`mid_cursor`], in the queries' order.
+const RANGES: [&[&str]; 4] = [
+    &["index: task_status_first, access: ['open', 2] MoreThanEqual d'1970-01-01T00:00:00Z'"],
+    &["index: task_status_first, access: ['open'] MoreThan 2,"],
+    &["index: task_status_first, access: ['in_progress', 2] MoreThanEqual d'1970-01-01T00:00:00Z'"],
+    &["index: task_status_first, access: ['in_progress'] MoreThan 2,"],
+];
+
+/// Before every candidate of priority 2, after every one above it.
+fn mid_cursor() -> LiveCursor {
+    LiveCursor {
+        priority: 2,
+        ..LiveCursor::start().unwrap()
+    }
+}
 
 /// The `(SELECT ...)` subqueries of `sql`, in order, found by matching parentheses.
 fn subqueries(sql: &'static str) -> Vec<&'static str> {
@@ -162,23 +174,19 @@ fn subqueries(sql: &'static str) -> Vec<&'static str> {
         .collect()
 }
 
-/// The status pages the everywhere queries merge, taken from the store's own queries, each
-/// with the access it must seek.
-fn live_pages() -> Vec<(&'static str, &'static str, &'static [&'static str])> {
-    let mut pages = Vec::new();
+/// The ranges the everywhere queries merge, taken from the store's own queries, each with its
+/// place in [`RANGES`].
+fn live_ranges() -> Vec<(&'static str, &'static str, usize)> {
+    let mut ranges = Vec::new();
     for (name, sql) in [
         ("ready everywhere", READY_EVERYWHERE),
         ("claim everywhere", CANDIDATES_EVERYWHERE),
     ] {
-        let [open, held] = subqueries(sql)[..] else {
-            panic!("{name}: {sql}");
-        };
-        assert!(open.contains("WHERE status = 'open' "), "{open}");
-        assert!(held.contains("WHERE status = 'in_progress' "), "{held}");
-        pages.push((name, open, OPEN_PREFIX));
-        pages.push((name, held, HELD_PREFIX));
+        let found = subqueries(sql);
+        assert_eq!(found.len(), RANGES.len(), "{name}: {sql}");
+        ranges.extend(found.into_iter().enumerate().map(|(n, sql)| (name, sql, n)));
     }
-    pages
+    ranges
 }
 
 struct Case {
@@ -187,7 +195,7 @@ struct Case {
     rows: usize,
     // Empty where this test doesn't check the plan: the queries that read every status (and so
     // the whole table), and the everywhere queries, whose plan shows their merge and not the
-    // status pages inside it (`live_pages` are cases of their own).
+    // ranges inside it (`live_ranges` are cases of their own).
     index_accesses: &'static [&'static str],
 }
 
@@ -204,7 +212,49 @@ fn candidate_page(
         .bind(LABELS, labels.to_vec())
         .bind(PAGE, 3_i64)
         .bind(START, start)
-        .bind(UPTO, start + 3)
+}
+
+/// The page of three after `cursor`, of an everywhere query or of one of its ranges.
+fn everywhere_page(
+    sql: &'static str,
+    cursor: &LiveCursor,
+    now: Datetime,
+    labels: &[String],
+) -> Stmt {
+    cursor
+        .bind(Stmt::new(sql))
+        .bind(NOW, now)
+        .bind(LABELS, labels.to_vec())
+        .bind(PAGE, 3_i64)
+}
+
+/// Every candidate in order, by a sorted read of every live task: what the everywhere queries'
+/// pages must add up to.
+async fn sorted_candidates(
+    conn: &Raw,
+    old_sql: &'static str,
+    now: Datetime,
+    labels: &[String],
+) -> Vec<Json> {
+    let stmt = Stmt::new(old_sql)
+        .bind(NOW, now)
+        .bind(LABELS, labels.to_vec())
+        .bind(PAGE, 100_000_i64)
+        .bind(START, 0_i64);
+    select_rows(conn, stmt).await
+}
+
+/// The cursor of the page that starts at `sorted[start]`.
+fn cursor_at(sorted: &[Json], start: usize) -> LiveCursor {
+    match start.checked_sub(1) {
+        Some(before) => LiveCursor::after(&sorted[before]).unwrap(),
+        None => LiveCursor::start().unwrap(),
+    }
+}
+
+/// The three rows of `sorted` from `start` on, or as many as are left.
+fn three(sorted: &[Json], start: usize) -> &[Json] {
+    &sorted[start..sorted.len().min(start + 3)]
 }
 
 /// What `tasks` reads across projects: every status in one query, then one query per status.
@@ -282,9 +332,7 @@ fn cases() -> Vec<Case> {
     for (labels, all, ready) in [(vec![], 32, 16), (vec!["x".to_owned()], 22, 12)] {
         for (name, sql, index_accesses) in [
             ("ready in project", READY_IN_PROJECT, PROJECT_LIVE),
-            ("ready everywhere", READY_EVERYWHERE, &[]),
             ("claim in project", CANDIDATES_IN_PROJECT, PROJECT_LIVE),
-            ("claim everywhere", CANDIDATES_EVERYWHERE, &[]),
         ] {
             for start in [0_i64, 3, 6, 100] {
                 cases.push(Case {
@@ -295,12 +343,28 @@ fn cases() -> Vec<Case> {
                 });
             }
         }
-        for (name, sql, index_accesses) in live_pages() {
+        for (name, sql) in [
+            ("ready everywhere", READY_EVERYWHERE),
+            ("claim everywhere", CANDIDATES_EVERYWHERE),
+        ] {
+            for cursor in [LiveCursor::start().unwrap(), mid_cursor()] {
+                cases.push(Case {
+                    name,
+                    stmt: everywhere_page(sql, &cursor, now, &labels),
+                    rows: 3,
+                    index_accesses: &[],
+                });
+            }
+        }
+        // Of priority 2, each project has open tasks 12 and 32 and held task 17, and `x` is on
+        // all but 12; each has more than three of each status after it.
+        let in_range = [if labels.is_empty() { 3 } else { 2 }, 3, 2, 3];
+        for (name, sql, range) in live_ranges() {
             cases.push(Case {
                 name,
-                stmt: candidate_page(sql, &project, now, &labels, 0),
-                rows: 3,
-                index_accesses,
+                stmt: everywhere_page(sql, &mid_cursor(), now, &labels),
+                rows: in_range[range],
+                index_accesses: RANGES[range],
             });
         }
         for (statuses, count) in [
@@ -388,9 +452,9 @@ fn project_candidate_pages_match_the_status_in_queries() {
 }
 
 /// Across every project, `ready` and `claim --next` answer the pages the sorted read of every
-/// live task answered, at every offset, with each label filter: the merge of each status's
-/// first `$upto` loses no row and keeps the order (GitHub #102). The sorted read computes each
-/// row's graph fields itself, so this also checks that the outer `SELECT`'s are the same
+/// live task answered, after every candidate, with each label filter: the merge of each range's
+/// first `$page` loses no row and keeps the order (GitHub #102, #353). The sorted read computes
+/// each row's graph fields itself, so this also checks that the outer `SELECT`'s are the same
 /// (GitHub #345).
 #[test]
 fn everywhere_candidate_pages_match_the_sorted_read() {
@@ -410,7 +474,6 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             .unwrap();
         let conn = raw_conn(&editor);
         let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
-        let project = RecordId::new("project", "first");
         for (name, sql, old_sql, live) in [
             ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN, 57),
             (
@@ -422,23 +485,22 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
         ] {
             for labels in [&[][..], &["x"], &["y"], &["x", "y"]] {
                 let labels: Vec<_> = labels.iter().map(ToString::to_string).collect();
-                let mut seen = 0;
-                let mut rows: Vec<Json> = Vec::new();
-                // A page of three at every offset to past the end.
-                for start in 0..=live {
-                    let page = |sql| candidate_page(sql, &project, now, &labels, start);
-                    let actual = select_rows(&conn, page(sql)).await;
-                    let expected = select_rows(&conn, page(old_sql)).await;
-                    assert_eq!(actual, expected, "{name}, labels {labels:?}, START {start}");
-                    if start % 3 == 0 {
-                        seen += expected.len();
-                        rows.extend(expected);
-                    }
+                let rows = sorted_candidates(&conn, old_sql, now, &labels).await;
+                let seen = rows.len();
+                // A page of three from every candidate, to past the end.
+                for start in 0..=seen {
+                    let page = everywhere_page(sql, &cursor_at(&rows, start), now, &labels);
+                    let actual = select_rows(&conn, page).await;
+                    assert_eq!(
+                        actual,
+                        three(&rows, start),
+                        "{name}, labels {labels:?}, from {start}"
+                    );
                 }
                 // Three projects of twenty live tasks, less each one's epic, and for `ready`
                 // less the one deferred past now too.
                 if labels.is_empty() {
-                    assert_eq!(i64::try_from(seen).unwrap(), live - 3, "{name}");
+                    assert_eq!(seen, live - 3, "{name}");
                     // The graph fields compared are not all empty, in either status.
                     for status in ["open", "in_progress"] {
                         for field in ["blocker_statuses", "parent_defer"] {
@@ -450,7 +512,7 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
                         }
                     }
                 } else {
-                    assert!(seen > 0, "{name}, labels {labels:?}");
+                    assert!(seen > 3, "{name}, labels {labels:?}");
                 }
             }
         }
@@ -480,7 +542,6 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
             .unwrap();
         let conn = raw_conn(&editor);
         let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
-        let project = RecordId::new("project", "first");
         let epic_defer = Json::from(["2026-12-10T00:00:00Z"]);
         for (name, sql, old_sql, live) in [
             ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN, 57),
@@ -492,17 +553,12 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
             ),
         ] {
             let mut linked = 0;
-            for start in (0..live).step_by(3) {
-                let page = |sql| candidate_page(sql, &project, now, &[], start);
-                // The order doesn't depend on links, so the keys read here are the page's.
-                let keys: Vec<Json> = select_rows(&conn, page(old_sql))
-                    .await
-                    .into_iter()
-                    .map(|row| row["key"].clone())
-                    .collect();
-                let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
-                    continue;
-                };
+            // The order doesn't depend on links, so the rows read here are the pages'.
+            let rows = sorted_candidates(&conn, old_sql, now, &[]).await;
+            assert_eq!(rows.len(), live - 3, "{name}");
+            for start in (0..rows.len()).step_by(3) {
+                let page = three(&rows, start);
+                let (first, last) = (&page[0]["key"], &page[page.len() - 1]["key"]);
                 server
                     .sql(&format!(
                         "DELETE blocks; DELETE parent_of; \
@@ -511,9 +567,10 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
                     ))
                     .await
                     .unwrap();
-                let actual = select_rows(&conn, page(sql)).await;
-                let expected = select_rows(&conn, page(old_sql)).await;
-                assert_eq!(actual, expected, "{name}, START {start}");
+                let page = everywhere_page(sql, &cursor_at(&rows, start), now, &[]);
+                let actual = select_rows(&conn, page).await;
+                let expected = sorted_candidates(&conn, old_sql, now, &[]).await;
+                assert_eq!(actual, three(&expected, start), "{name}, from {start}");
                 for row in &actual {
                     let blockers = if row["key"] == *first {
                         Json::from(["closed"])
@@ -525,23 +582,24 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
                     } else {
                         Json::from(Vec::<Json>::new())
                     };
-                    assert_eq!(row["blocker_statuses"], blockers, "{name}, START {start}");
-                    assert_eq!(row["parent_defer"], parents, "{name}, START {start}");
+                    assert_eq!(row["blocker_statuses"], blockers, "{name}, from {start}");
+                    assert_eq!(row["parent_defer"], parents, "{name}, from {start}");
                 }
                 linked += 1;
             }
-            assert_eq!(linked, (live - 3 + 2) / 3, "{name}");
+            assert_eq!(linked, rows.len().div_ceil(3), "{name}");
         }
     });
 }
 
-/// Each status page of the everywhere queries reads `task_status_first`'s prefix for its status
-/// in the index's order and stops at `$upto`: a `Limit` over a `Filter` over the `IndexScan`,
-/// with no `Sort`, which would read and sort every live task of the status first (GitHub #102).
-/// The graph fields are projected once, above the merge's `LIMIT $page START $start`, so they are
-/// read for the page's rows and not for each status page's `$upto` (GitHub #345).
+/// Each range of the everywhere queries is sought in `task_status_first` from the cursor, read in
+/// the index's order and stopped at `$page`: a `Limit` over a `Filter` over the `IndexScan`, with
+/// no `Sort`, which would read and sort every live task of the status first (GitHub #102), and
+/// no `START`, which would read every candidate before the page (GitHub #353). The graph fields
+/// are projected once, above the merge's `LIMIT $page`, so they are read for the page's rows and
+/// not for each range's (GitHub #345).
 #[test]
-fn everywhere_status_pages_are_read_in_index_order() {
+fn everywhere_ranges_are_read_in_index_order_from_the_cursor() {
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
@@ -557,10 +615,9 @@ fn everywhere_status_pages_are_read_in_index_order() {
             .unwrap();
         let conn = raw_conn(&editor);
         let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
-        let project = RecordId::new("project", "first");
-        for (name, sql, access) in live_pages() {
+        for (name, sql, range) in live_ranges() {
             let plan = conn
-                .explain(candidate_page(sql, &project, now, &["x".to_owned()], 6))
+                .explain(everywhere_page(sql, &mid_cursor(), now, &["x".to_owned()]))
                 .await;
             let ops: Vec<&str> = plan
                 .lines()
@@ -572,14 +629,14 @@ fn everywhere_status_pages_are_read_in_index_order() {
                 "{name}:\n{plan}"
             );
             let scan = plan.lines().last().unwrap_or_default();
-            assert!(scan.contains(access[0]), "{name}:\n{plan}");
+            assert!(scan.contains(RANGES[range][0]), "{name}:\n{plan}");
         }
         for (name, sql) in [
             ("ready everywhere", READY_EVERYWHERE),
             ("claim everywhere", CANDIDATES_EVERYWHERE),
         ] {
             let plan = conn
-                .explain(candidate_page(sql, &project, now, &["x".to_owned()], 6))
+                .explain(everywhere_page(sql, &mid_cursor(), now, &["x".to_owned()]))
                 .await;
             let mut lines = plan.lines();
             let top = lines.next().unwrap_or_default();
@@ -589,7 +646,7 @@ fn everywhere_status_pages_are_read_in_index_order() {
                 "{name}:\n{plan}"
             );
             assert!(
-                under.starts_with("Limit ") && under.contains("offset: $start"),
+                under.starts_with("Limit ") && !under.contains("offset"),
                 "{name}:\n{plan}"
             );
             assert_eq!(
@@ -631,14 +688,12 @@ const SEED_DEEP: &str = "
     )) RETURN NONE;
 ";
 
-/// Across every project, a page deep enough that its two status pages hold more than about
-/// 18,700 rows between them answers as the sorted read of every live task does. SurrealDB 4.0.1
-/// refuses an array function's output that it counts at over 1 MiB (56 bytes an element), so
-/// the status pages are the query's two `FROM` targets, not `array::concat`'s arguments, whose
-/// merge failed here from `START 18,707`. Ties in priority and `created_at` are broken by the
-/// id, in the index as in the sort, within a project and across projects.
+/// Across every project, a page after a cursor among thousands of tasks created at one instant
+/// answers as the sorted read of every live task does, however deep. Ties in priority and
+/// `created_at` are broken by the id, in the index as in the sort, within a project and across
+/// projects.
 #[test]
-fn everywhere_pages_read_past_the_array_function_cap() {
+fn everywhere_pages_break_ties_by_id_however_deep() {
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
             return;
@@ -670,33 +725,26 @@ fn everywhere_pages_read_past_the_array_function_cap() {
             assert_eq!(found, [Json::from(instants)], "{status}");
         }
         let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
-        let project = RecordId::new("project", "deep");
         // 18,815 live: the first pages, the held tasks among the open at 9,400 to 9,414, and the
-        // last pages, past the cap.
-        let starts = [0_i64, 3]
-            .into_iter()
-            .chain((9_397..=9_418).step_by(3))
-            .chain([18_706, 18_707, 18_780, 18_810, 18_813, 18_816]);
-        for start in starts {
-            for (name, sql, old_sql) in [
-                ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN),
-                (
-                    "claim",
-                    CANDIDATES_EVERYWHERE,
-                    CANDIDATES_EVERYWHERE_WITH_IN,
-                ),
-            ] {
-                let page = |sql| candidate_page(sql, &project, now, &[], start);
-                let expected = select_rows(&conn, page(old_sql)).await;
-                let actual = conn
-                    .run(page(sql))
-                    .await
-                    .unwrap_or_else(|e| panic!("{name}, START {start}: {e}"))
-                    .take::<Vec<Json>>(0)
-                    .unwrap_or_else(|e| panic!("{name}, START {start}: {e}"));
-                assert_eq!(actual, expected, "{name}, START {start}");
-                let rows = usize::try_from((18_815 - start).clamp(0, 3)).unwrap();
-                assert_eq!(expected.len(), rows, "{name}, START {start}");
+        // last pages.
+        for (name, sql, old_sql) in [
+            ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN),
+            (
+                "claim",
+                CANDIDATES_EVERYWHERE,
+                CANDIDATES_EVERYWHERE_WITH_IN,
+            ),
+        ] {
+            let rows = sorted_candidates(&conn, old_sql, now, &[]).await;
+            assert_eq!(rows.len(), 18_815, "{name}");
+            let starts = [0, 3]
+                .into_iter()
+                .chain((9_397..=9_418).step_by(3))
+                .chain([18_706, 18_780, 18_810, 18_813, 18_815]);
+            for start in starts {
+                let page = everywhere_page(sql, &cursor_at(&rows, start), now, &[]);
+                let actual = select_rows(&conn, page).await;
+                assert_eq!(actual, three(&rows, start), "{name}, from {start}");
             }
         }
     });

@@ -723,6 +723,41 @@ fn a_bad_record_in_an_omitted_field_is_passed_over_by_a_claim_of_the_next_ready_
     });
 }
 
+/// Records whose keys are no task ids, last on a full page of candidates (50) with nothing ready
+/// on it, don't stop a claim of the next ready task across every project: it goes on to the page
+/// after them.
+#[test]
+fn bad_keys_last_on_a_full_page_are_passed_over_by_a_claim_of_the_next_ready_task() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let mut epic = new_task("blocker");
+        epic.kind = TaskKind::Epic;
+        let blocker = create_with(&store, epic).await;
+        let good = create(&store, "good").await;
+        server
+            .sql(&format!(
+                "FOR $n IN 1001..=1047 {{ \
+                 LET $t = type::record('task', ['uwb', $n]); \
+                 CREATE $t SET project = project:uwb, title = 'waits', priority = 0, rev = 1; \
+                 RELATE {}->blocks->$t; }}; \
+                 CREATE task:odd, task:5, task:['uwb', 'x'] SET project = project:uwb, \
+                 title = 'bad', priority = 1, rev = 1;",
+                record(&blocker)
+            ))
+            .await
+            .unwrap();
+        let g = fresh(
+            store
+                .claim(&at(A, t0()), next_ready(None, &[]), &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(g.task, good);
+    });
+}
+
 #[test]
 fn a_claim_refuses_what_isnt_ready_and_a_task_that_doesnt_exist() {
     run(|| async {

@@ -387,7 +387,6 @@ async fn create_adds_its_blocks_and_parent_edges_by_the_rules_of_link() {
             (LinkKind::ParentOf, "pj-1".to_owned())
         ]
     );
-    assert_eq!(fx.store.graph_counter(), 2);
     // The same id twice is the same edge twice.
     let mut twice = new_task("twice");
     twice.blocks = vec![id("pj-2"), id("pj-2")];
@@ -709,14 +708,12 @@ async fn purge_forgets_old_keys() {
 // ---------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn link_bumps_both_ends_and_the_graph_counter_and_unlink_does_too() {
+async fn link_bumps_both_ends_and_unlink_does_too() {
     let fx = Fx::new().await;
     fx.tasks(&["a", "b", "c"]).await;
-    assert_eq!(fx.store.graph_counter(), 0);
     fx.link("mac:a", LinkKind::Blocks, "pj-1", "pj-2")
         .await
         .unwrap();
-    assert_eq!(fx.store.graph_counter(), 1);
     assert_eq!(fx.get("pj-1").await.rev.get(), 2);
     assert_eq!(fx.get("pj-2").await.rev.get(), 2);
     assert_eq!(fx.get("pj-3").await.rev.get(), 1);
@@ -735,7 +732,6 @@ async fn link_bumps_both_ends_and_the_graph_counter_and_unlink_does_too() {
     fx.unlink("mac:a", LinkKind::Blocks, "pj-1", "pj-2")
         .await
         .unwrap();
-    assert_eq!(fx.store.graph_counter(), 2);
     assert_eq!(fx.get("pj-1").await.rev.get(), 3);
     assert_eq!(fx.get("pj-2").await.rev.get(), 3);
     for end in ["pj-1", "pj-2"] {
@@ -798,9 +794,7 @@ async fn link_refuses_a_second_edge_a_second_parent_and_a_cycle() {
         matches!(err, StoreError::NotFound(Missing::Task(_))),
         "{err}"
     );
-    // A refused link wrote nothing: the counter and revisions are those of the five
-    // that succeeded.
-    assert_eq!(fx.store.graph_counter(), 4);
+    // A refused link wrote nothing: the revision is that of the link that succeeded.
     assert_eq!(fx.get("pj-4").await.rev.get(), 2);
 }
 
@@ -816,7 +810,6 @@ async fn unlink_of_a_missing_edge_is_not_found() {
         matches!(err, StoreError::NotFound(Missing::Link(_))),
         "{err}"
     );
-    assert_eq!(fx.store.graph_counter(), 0);
 }
 
 #[tokio::test]

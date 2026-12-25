@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -245,6 +246,25 @@ class StreamResumes(unittest.TestCase):
         server.shutdown()
         self.assertEqual(set(reader.events), {"e0", "e1"})
         self.assertEqual(asked[:2], [None, f"{stamp + 1}.0"])
+
+
+class StackMatchesTheUnit(unittest.TestCase):
+    def test_musterd_runs_with_the_deployments_allocator_setting_and_limit(self):
+        """Without the unit's `MALLOC_ARENA_MAX`, a scratch `musterd` at N4 ran out of its 368M
+        reading a feed backlog, and an export of it exited 6 (GitHub #506)."""
+        with open(os.path.join(n.REPO, "deploy", "systemd", "musterd.service")) as f:
+            unit = f.read().splitlines()
+        arenas = [line for line in unit if line.startswith("Environment=MALLOC_")]
+        self.assertEqual(len(arenas), 1)
+        stack = n.Stack.__new__(n.Stack)
+        stack.dir = "/scratch"
+        stack.m = {"unit": "u", "musterd": "musterd", "musterd_max": "368M"}
+        with unittest.mock.patch.object(n.subprocess, "run") as run:
+            stack.start_musterd()
+        command = run.call_args.args[0]
+        self.assertIn("--setenv=" + arenas[0].removeprefix("Environment="), command)
+        self.assertIn("MemoryMax=368M", unit)
+        self.assertIn("MemoryMax=368M", command)
 
 
 if __name__ == "__main__":

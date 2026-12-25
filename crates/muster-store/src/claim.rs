@@ -50,7 +50,7 @@ use crate::commit::{
     Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, load_decoded,
     state_json, task_record, write_task,
 };
-use crate::read::BadTask;
+use crate::read::{BadTask, LiveCursor, live_page};
 use crate::run::{bump_served, void_rounds, with_author};
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -63,7 +63,6 @@ const PROJECT: Param = Param::new("project");
 const LABELS: Param = Param::new("labels");
 const PAGE: Param = Param::new("page");
 const START: Param = Param::new("start");
-const UPTO: Param = Param::new("upto");
 const NOW: Param = Param::new("now");
 const AGENT: Param = Param::new("agent");
 const CLAIM_TOKEN: Param = Param::new("claim_token");
@@ -95,27 +94,9 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = concat!(
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-/// Across every project, each live status is read on its own in `task_status_first`'s order and
-/// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`, which says why
-/// they are two `FROM` targets and not an array function's arguments), so a page reads
-/// `$upto = $start + $page` rows of each status, not every live task (GitHub #102), and reads the
-/// graph fields for the page's rows only (GitHub #345).
-pub(super) const CANDIDATES_EVERYWHERE: &str = concat!(
-    "SELECT *, ",
-    crate::procedure::procedure_fields!(),
-    "\
-    id<-blocks<-task.status AS blocker_statuses, \
-    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
-    OMIT ",
-    crate::procedure::large_fields!(),
-    " FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
-    OMIT ",
-    crate::procedure::large_fields!(),
-    " FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $upto) \
-    ORDER BY priority, created_at, id LIMIT $page START $start"
-);
+/// Across every project, a page is read from a cursor, as `ready` reads it ([`live_page`], which
+/// says how), so it costs the same however far in it is (GitHub #353).
+pub(super) const CANDIDATES_EVERYWHERE: &str = live_page!("", "");
 
 /// How many candidates one page of a claim of the next ready task reads.
 const CANDIDATE_PAGE: i64 = 50;
@@ -694,19 +675,22 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, ctx: &WriteContext) -> Result<
         }
     }
     let mut start = 0_i64;
+    let mut after = LiveCursor::start()?;
     loop {
         let stmt = match &query.project {
-            Some(project) => {
-                Stmt::new(CANDIDATES_IN_PROJECT).bind(PROJECT, project_record(project))
-            }
-            None => Stmt::new(CANDIDATES_EVERYWHERE).bind(UPTO, start + CANDIDATE_PAGE),
+            Some(project) => Stmt::new(CANDIDATES_IN_PROJECT)
+                .bind(PROJECT, project_record(project))
+                .bind(START, start),
+            None => after.bind(Stmt::new(CANDIDATES_EVERYWHERE)),
         }
         .bind(LABELS, labels.clone())
-        .bind(PAGE, CANDIDATE_PAGE)
-        .bind(START, start);
+        .bind(PAGE, CANDIDATE_PAGE);
         let mut res = tx.run(stmt).await?;
         let rows: Vec<Json> = res.take(0)?;
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
+        if query.project.is_none() && full {
+            after = LiveCursor::after_page(&rows)?;
+        }
         for row in rows {
             let key = row["key"].to_string();
             let Some(loaded) = claimable(&key, judged(row)) else {

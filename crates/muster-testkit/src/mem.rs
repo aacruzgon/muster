@@ -259,8 +259,6 @@ struct State {
     /// `machine_sample:[machine, at]`: one machine's samples are one key range, in time
     /// order.
     machine_samples: BTreeMap<(Machine, Timestamp), MachineReading>,
-    /// `counter:graph`.
-    graph: u64,
     next_event: u64,
     last_stamp: Option<Versionstamp>,
     rng: fastrand::Rng,
@@ -287,7 +285,6 @@ impl State {
             push_owed: BTreeMap::new(),
             push_gave_up: BTreeMap::new(),
             machine_samples: BTreeMap::new(),
-            graph: 0,
             next_event: 0,
             last_stamp: None,
             rng: fastrand::Rng::with_seed(seed),
@@ -501,11 +498,6 @@ impl MemStore {
     /// The clock the store was given.
     pub const fn clock(&self) -> &MemClock {
         &self.clock
-    }
-
-    /// `counter:graph`: how many link changes have been made.
-    pub fn graph_counter(&self) -> u64 {
-        self.lock().graph
     }
 
     /// The machine that made an event: the agent's machine, or `musterd` for the
@@ -864,7 +856,6 @@ impl<'a> Tx<'a> {
         if link.kind().is_acyclic() && self.st.reaches(link.kind(), link.to(), link.from()) {
             return Err(StoreError::Cycle);
         }
-        self.bump_graph()?;
         let (from, to) = (link.from().clone(), link.to().clone());
         self.touch(&from)?;
         self.touch(&to)?;
@@ -873,15 +864,6 @@ impl<'a> Tx<'a> {
         // One event about each end: both `rev`s move, and `to`'s readiness changes.
         self.event(&from, EventVerb::Linked, None, Some(described.clone()))?;
         self.event(&to, EventVerb::Linked, None, Some(described))
-    }
-
-    fn bump_graph(&mut self) -> StoreResult<()> {
-        self.st.graph = self
-            .st
-            .graph
-            .checked_add(1)
-            .ok_or(Internal::Exhausted("graph counter"))?;
-        Ok(())
     }
 
     /// Bumps `rev` on each direct dependant (`blocks` edges out of `id`).
@@ -1697,9 +1679,6 @@ impl Store for MemStore {
                     .collect(),
             };
             let mut plan = file.plan(&existing)?;
-            if !plan.result.skipped_links.is_empty() {
-                tx.bump_graph()?;
-            }
             tx.importing = true;
             for (_, p) in &file.projects {
                 tx.st.projects.insert(
@@ -1898,7 +1877,6 @@ impl Store for MemStore {
             {
                 return Err(StoreError::DuplicateEdgeKept);
             }
-            tx.bump_graph()?;
             tx.touch(link.from())?;
             tx.touch(link.to())?;
             tx.st.links.remove(at);

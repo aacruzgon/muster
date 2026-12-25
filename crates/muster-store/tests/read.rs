@@ -2680,6 +2680,42 @@ fn a_malformed_run_is_skipped_by_ready_and_fails_no_page() {
     });
 }
 
+/// Records whose keys are no task ids, which the schema takes from SQL run by hand, are passed
+/// over where they end a full page (200), the place the next page starts from: `ready` across
+/// every project, and the scan the notifier starts with, go on to the task after them.
+#[test]
+fn bad_keys_last_on_a_full_page_are_passed_over_by_ready_and_the_notifiers_scan() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        server
+            .sql(
+                "INSERT INTO task array::map(array::range(1, 198), |$n| { \
+                 id: type::record('task', ['uwb', $n]), project: project:uwb, title: 't', \
+                 priority: 0, rev: 1 }) RETURN NONE; \
+                 CREATE task:odd, task:5, task:['uwb', 'x'] SET project = project:uwb, \
+                 title = 'bad', priority = 1, rev = 1; \
+                 CREATE task:['uwb', 500] SET project = project:uwb, title = 'last', \
+                 priority = 2, rev = 1;",
+            )
+            .await
+            .unwrap();
+        let mut want: Vec<String> = (1..=197).map(|n| format!("uwb-{n}")).collect();
+        want.push("uwb-500".to_owned());
+        let every = ReadyQuery {
+            project: None,
+            ..ready_in("uwb", &[], 1000)
+        };
+        let ready = store.ready(&every, now()).await.unwrap();
+        assert_eq!(ids(&ready), want);
+        let scan = store.ready_revisions(now()).await.unwrap();
+        let scanned: Vec<String> = scan.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(scanned, want);
+    });
+}
+
 /// `ready`'s query prunes a task deferred past `now`, and only that: at the instant its
 /// deferral ends it is listed, as `assess` lists it, so the prune drops nothing `assess`
 /// would hand out.
@@ -2713,19 +2749,19 @@ fn ready_prunes_tasks_deferred_past_now_and_lists_them_when_the_deferral_ends() 
 }
 
 /// The prune is in the query, not left to `assess`: both of `ready`'s queries say it, the one
-/// across every project in each status page it merges.
+/// across every project once, for `live_page!` to put in each range it merges.
 #[test]
 fn both_ready_queries_prune_the_deferred() {
     const PRUNE: &str = "(defer_until = NONE OR defer_until <= $now)";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
     let source = std::fs::read_to_string(path).unwrap();
-    for (name, pages) in [("READY_IN_PROJECT", 1), ("READY_EVERYWHERE", 2)] {
+    for name in ["READY_IN_PROJECT", "READY_EVERYWHERE"] {
         let found: Vec<&str> = source
             .split("const ")
             .filter(|c| c.starts_with(name))
             .collect();
         assert_eq!(found.len(), 1, "{name}");
         let query = found[0].split_once(';').unwrap().0;
-        assert_eq!(query.matches(PRUNE).count(), pages, "{query}");
+        assert_eq!(query.matches(PRUNE).count(), 1, "{query}");
     }
 }

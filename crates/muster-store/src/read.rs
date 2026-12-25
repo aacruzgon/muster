@@ -28,6 +28,7 @@
 //! past `now`).
 
 use core::num::{NonZeroU32, NonZeroU64};
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
@@ -37,9 +38,9 @@ use muster_core::{
     SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
 };
 use serde::Deserialize;
-use surrealdb::types::{Array, RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
 
-use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
+use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     DatabaseStatus, HistoryRequest, Missing, ReadyQuery, SchemaVersion, ShowRequest, StoreError,
     StoreResult, TaskFilter, TaskPage, TaskSnapshot, history_cut,
@@ -59,8 +60,9 @@ const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
 const AFTER: Param = Param::new("cursor");
 const START: Param = Param::new("start");
-/// How far into each live status an everywhere page reads: `$start + $page`.
-const UPTO: Param = Param::new("upto");
+/// The priority and the creation of a [`LiveCursor`]'s task; its id is [`AFTER`].
+const AFTER_PRIORITY: Param = Param::new("after_priority");
+const AFTER_CREATED_AT: Param = Param::new("after_created_at");
 const NOW: Param = Param::new("now");
 /// A history page's cursor, and the place of its last entry.
 const REV: Param = Param::new("rev");
@@ -191,44 +193,149 @@ const READY_IN_PROJECT: &str = concat!(
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start"
 );
-// Across every project, each live status is read on its own, the first `$upto` of it in
-// `ready`'s order, and the two are merged and cut to the page. `task_status_first` holds a
-// status's tasks by priority, then `created_at`, then id (migration 0008), so SurrealDB 4.0.1
-// reads each status's prefix in that order and stops after `$upto` rows that pass the filter, with
-// no `Sort` (docs/spikes/ready-everywhere.md). The page is rows `$start` to `$upto` of the merged
-// order, and a row there has fewer than `$upto` rows of its own status before it, so it is among
-// its status's first `$upto`. One query over `status IN ['open', 'in_progress']` read and sorted
-// every live task of every project for each page: 137 ms at N4's scale (GitHub #102).
-// The two status pages are the query's two `FROM` targets, which 4.0.1 plans as a `Union`, and
-// not the arguments of an array function such as `array::concat`: 4.0.1 refuses an array
-// function's output that it counts at over 1 MiB, 56 bytes an element whatever the element
-// holds, so a merge of more than about 18,700 rows failed
-// (`everywhere_pages_read_past_the_array_function_cap`). `status_index_tests.rs` checks each
-// status page's plan.
+// Across every project, a page is read from a cursor ([`LiveCursor`]), the last candidate of the
+// page before, so it costs the same however far in it is (GitHub #353): with `START`, a page read
+// every row before it again. `task_status_first` holds a status's tasks by priority, then
+// `created_at`, then id (migration 0008), so what follows the cursor in a status is two ranges of
+// it: the rest of the cursor's priority, and the priorities after it. Each is read on its own, as
+// a `FROM` target, for both live statuses: SurrealDB 4.0.1 seeks the range in the index's order
+// and stops after `$page` rows that pass the filter, with no `Sort`. The four are merged and cut
+// to the page, which loses nothing: a row of the page has fewer than `$page` rows of its own range
+// before it. The index can't seek the id, so a page reads again the tasks created at the cursor's
+// very instant with its priority and status: at most the 256 an import writes in one statement.
+// One query over `status IN ['open', 'in_progress']` read and sorted every live task of every
+// project for each page: 137 ms at N4's scale (GitHub #102).
+// The ranges are the query's `FROM` targets, which 4.0.1 plans as a `Union`, and not the
+// arguments of an array function such as `array::concat`, whose output 4.0.1 refuses past 1 MiB.
+// `status_index_tests.rs` checks each range's plan.
 // The graph fields are the outer `SELECT`'s, which 4.0.1 projects above its `LIMIT`, so they are
-// read for the page's rows only. Inside the status pages they were read for every one of the
-// `$upto` rows of each status, so a page further in cost more (GitHub #345).
-const READY_EVERYWHERE: &str = concat!(
-    "SELECT *, ",
-    crate::procedure::procedure_fields!(),
-    "id<-blocks<-task.status AS blocker_statuses, \
-    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key, ",
-    text_len!(),
-    " AS size \
-    OMIT ",
-    crate::procedure::large_fields!(),
-    " FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, ",
-    text_len!(),
-    " AS size \
-    OMIT ",
-    crate::procedure::large_fields!(),
-    " FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $upto) \
-    ORDER BY priority, created_at, id LIMIT $page START $start"
+// read for the page's rows only (GitHub #345).
+/// One range of one live status, up to a page of it: `$range` is what follows the cursor,
+/// `$fields` and `$filter` what the caller reads and asks besides.
+macro_rules! live_range {
+    ($status:literal, $range:literal, $fields:expr, $filter:expr) => {
+        concat!(
+            "(SELECT *, record::id(id) AS key",
+            $fields,
+            " OMIT ",
+            crate::procedure::large_fields!(),
+            " FROM task WHERE status = '",
+            $status,
+            "' AND ",
+            $range,
+            " AND kind != 'epic' AND labels CONTAINSALL $labels",
+            $filter,
+            " ORDER BY priority, created_at, id LIMIT $page)"
+        )
+    };
+}
+pub(crate) use live_range;
+/// The rest of the cursor's own priority.
+macro_rules! same_priority {
+    ($status:literal, $fields:expr, $filter:expr) => {
+        crate::read::live_range!(
+            $status,
+            "priority = $after_priority AND created_at >= $after_created_at \
+             AND (created_at > $after_created_at OR id > $cursor)",
+            $fields,
+            $filter
+        )
+    };
+}
+pub(crate) use same_priority;
+/// The priorities after the cursor's.
+macro_rules! later_priorities {
+    ($status:literal, $fields:expr, $filter:expr) => {
+        crate::read::live_range!($status, "priority > $after_priority", $fields, $filter)
+    };
+}
+pub(crate) use later_priorities;
+/// A page of the candidates across every project, after a [`LiveCursor`].
+macro_rules! live_page {
+    ($fields:expr, $filter:expr) => {
+        concat!(
+            "SELECT *, ",
+            crate::procedure::procedure_fields!(),
+            "id<-blocks<-task.status AS blocker_statuses, \
+             id<-parent_of<-task.defer_until AS parent_defer FROM ",
+            crate::read::same_priority!("open", $fields, $filter),
+            ", ",
+            crate::read::later_priorities!("open", $fields, $filter),
+            ", ",
+            crate::read::same_priority!("in_progress", $fields, $filter),
+            ", ",
+            crate::read::later_priorities!("in_progress", $fields, $filter),
+            " ORDER BY priority, created_at, id LIMIT $page"
+        )
+    };
+}
+pub(crate) use live_page;
+const READY_EVERYWHERE: &str = live_page!(
+    concat!(", ", text_len!(), " AS size"),
+    " AND (defer_until = NONE OR defer_until <= $now)"
 );
+
+/// Where a page of the candidates across every project starts: after the last one of the page
+/// before, by its place in `ready`'s order.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveCursor {
+    priority: i64,
+    created_at: Datetime,
+    id: Option<RecordId>,
+}
+
+impl LiveCursor {
+    /// Before every candidate: no task has a priority below 0.
+    pub(crate) fn start() -> Result<Self, Fail> {
+        Ok(Self {
+            priority: -1,
+            created_at: to_datetime(Timestamp::UNIX_EPOCH)?,
+            id: None,
+        })
+    }
+
+    /// After the candidate of `row`, which needn't decode as a task: a bad record is passed
+    /// over, and the pages go on after it.
+    pub(crate) fn after(row: &serde_json::Value) -> Result<Self, Fail> {
+        let place = Place::deserialize(row).map_err(BadRecord::Fields)?;
+        // The key as stored, not as a `TaskId`, which refuses a project key that isn't one.
+        let key: Array = vec![Value::String(place.key.0), place.key.1.into_value()].into();
+        Ok(Self {
+            priority: place.priority,
+            created_at: to_datetime(place.created_at)?,
+            id: Some(RecordId::new("task", key)),
+        })
+    }
+
+    /// After the last candidate of `page` that has a place. A record whose key isn't a project and
+    /// a number, which only SQL run by hand can write, has none: the next page reads it again, and
+    /// passes it over again. Only a whole page of them, one after another, is an error.
+    pub(crate) fn after_page(page: &[serde_json::Value]) -> Result<Self, Fail> {
+        let mut unplaced = None;
+        for row in page.iter().rev() {
+            match Self::after(row) {
+                Ok(after) => return Ok(after),
+                Err(e) => unplaced = Some(e),
+            }
+        }
+        unplaced.map_or_else(Self::start, Err)
+    }
+
+    pub(crate) fn bind(&self, stmt: Stmt) -> Stmt {
+        stmt.bind(AFTER_PRIORITY, self.priority)
+            .bind(AFTER_CREATED_AT, self.created_at)
+            .bind(AFTER, self.id.clone())
+    }
+}
+
+/// The columns of a candidate's row that place it in `ready`'s order.
+#[derive(Deserialize)]
+struct Place {
+    priority: i64,
+    created_at: Timestamp,
+    key: (String, i64),
+}
+
 // A note's place is its `note_added` event's, so notes come back in commit order.
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
 const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $id \
@@ -530,8 +637,12 @@ pub(crate) async fn ready(
                 // here, when it is read whole: the list is made again without it.
                 let mut broken = BTreeSet::new();
                 loop {
-                    let found =
-                        ready_listed(&tx, project, labels, now, limit, bytes, &broken).await?;
+                    let until = Until {
+                        limit,
+                        bytes,
+                        page_time: None,
+                    };
+                    let found = ready_listed(&tx, project, labels, now, until, &broken).await?;
                     let ids: Vec<TaskId> = found.into_iter().map(|t| t.id).collect();
                     let known = broken.len();
                     let mut tasks = Vec::new();
@@ -558,16 +669,23 @@ pub(crate) async fn ready(
 /// [`crate::Store::ready_revisions`]: the open tasks `ready` lists at `now` in every project,
 /// with their revisions, in id order. Only the candidates are read, without their large
 /// fields, never the tasks whole, so the reply is small whatever their text (GitHub #459).
+/// It reads every candidate there is, so like the export it holds one snapshot and gives each
+/// page a call's time, not all of them together: at N4's scale 137 pages never came through in
+/// one call's 2 seconds on a loaded PC, and the notifier, which waits for this scan, never
+/// started (GitHub #353).
 pub(crate) async fn ready_revisions(
     store: &SurrealStore,
     now: Timestamp,
 ) -> StoreResult<Vec<(TaskId, Revision)>> {
     store
-        .read(|tx| async move {
+        .read_snapshot(EXPORT_TIMEOUT, |tx, bound| async move {
             let result = async {
-                let found =
-                    ready_listed(&tx, None, &[], now, usize::MAX, u64::MAX, &BTreeSet::new())
-                        .await?;
+                let every = Until {
+                    limit: usize::MAX,
+                    bytes: u64::MAX,
+                    page_time: Some(bound),
+                };
+                let found = ready_listed(&tx, None, &[], now, every, &BTreeSet::new()).await?;
                 let mut ready: Vec<(TaskId, Revision)> = found
                     .into_iter()
                     .filter(|t| t.status() == Status::Open)
@@ -582,34 +700,52 @@ pub(crate) async fn ready_revisions(
         .await
 }
 
+/// How far [`ready_listed`] reads.
+#[derive(Debug, Clone, Copy)]
+struct Until {
+    /// Until this many tasks are ready,
+    limit: usize,
+    /// or their sizes reach this.
+    bytes: u64,
+    /// How long one page may take, where the call as a whole has no deadline that short.
+    page_time: Option<Duration>,
+}
+
 /// The tasks `ready` lists, in its order, without their large fields
-/// ([`crate::procedure::large_fields`] read as empty: never to be handed out): candidates are judged until `limit` are
-/// ready or their sizes reach `bytes`. The tasks of `broken` are passed over.
+/// ([`crate::procedure::large_fields`] read as empty: never to be handed out): candidates are
+/// judged as far as `until` says. The tasks of `broken` are passed over.
 async fn ready_listed(
     tx: &Tx,
     project: Option<&ProjectKey>,
     labels: &[String],
     now: Timestamp,
-    limit: usize,
-    bytes: u64,
+    until: Until,
     broken: &BTreeSet<TaskId>,
 ) -> Result<Vec<Task>, Fail> {
     let at = to_datetime(now)?;
     let mut found = Vec::new();
     let mut total = 0_u64;
     let mut start = 0_i64;
+    let mut after = LiveCursor::start()?;
     loop {
         let stmt = match project {
-            Some(project) => Stmt::new(READY_IN_PROJECT).bind(PROJECT, project_record(project)),
-            None => Stmt::new(READY_EVERYWHERE).bind(UPTO, start + READY_PAGE),
+            Some(project) => Stmt::new(READY_IN_PROJECT)
+                .bind(PROJECT, project_record(project))
+                .bind(START, start),
+            None => after.bind(Stmt::new(READY_EVERYWHERE)),
         }
         .bind(LABELS, labels.to_vec())
         .bind(NOW, at)
-        .bind(PAGE, READY_PAGE)
-        .bind(START, start);
-        let mut res = tx.run(stmt).await?;
-        let page = rows(&mut res, 0)?;
+        .bind(PAGE, READY_PAGE);
+        let read = async { rows(&mut tx.run(stmt).await?, 0) };
+        let page = match until.page_time {
+            Some(bound) => tx.within(bound, read).await?,
+            None => read.await?,
+        };
         let full = i64::try_from(page.len()).is_ok_and(|n| n >= READY_PAGE);
+        if project.is_none() && full {
+            after = LiveCursor::after_page(&page)?;
+        }
         for row in page {
             let key = row["key"].to_string();
             // A record that breaks an invariant, or doesn't decode, is never
@@ -628,7 +764,7 @@ async fn ready_listed(
             if matches!(assess(&c.loaded.facts(now)), Readiness::Ready(_)) {
                 found.push(c.loaded.task);
                 total = total.saturating_add(c.size);
-                if found.len() >= limit || total >= bytes {
+                if found.len() >= until.limit || total >= until.bytes {
                     return Ok(found);
                 }
             }

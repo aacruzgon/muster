@@ -103,8 +103,42 @@ Old and new answered the same rows on 335 pages compared across labels and offse
 
 The same server settled `0008`'s rerun: changing the definition rebuilt the index over 500,000 tasks in 1.7 s, and the same `DEFINE INDEX OVERWRITE` sent again answered `ready` at once, with no rebuild. The migration's comment now says so.
 
+## A page from a cursor (#353)
+
+Measured on 2026-12-24 on the PC for [#353](https://github.com/aacruzgon/muster/issues/353), on a scratch SurrealDB 4.0.1 in a transient user unit with the deployment unit's flags and `MemoryMax=1536M`. The data is N4's: 50 projects of 10,000 tasks, 27,500 of them live, with bodies of 10 to 80 words. **The PC was at load 30 to 69 from CI and other agents,** so the times are several times an idle server's; old and new ran one after the other, so the load fell on both alike.
+
+**Real use does reach the deepest pages.** The notifier's scan at a start with no cursor reads every live task: 137 pages at N4. With `START`, that was one call of 137 pages, each reading every row before it again, under the store's 2 seconds. It ran out of time on every try, a try every 3 seconds, for as long as it was watched (45 s), and the notifier never started.
+
+**The fix.** Each page starts from the last candidate of the page before. What follows it in a status is two ranges of `task_status_first`, the rest of its priority and the priorities after it, and 4.0.1 seeks both. The scan now also gives each page 2 seconds, not all of them together, as the export does: at this load even cheap pages came to more than 2 s in all. The same first start then finished its scan in under 8 s, with the search index being built.
+
+SurrealDB's own time, median (max) of 11 runs:
+
+| Query | `START` | From a cursor |
+| --- | --- | --- |
+| `READY_EVERYWHERE`, first page | 35 ms (44) | 46 ms (52) |
+| after 2,000 candidates | 104 ms (111) | 54 ms (72) |
+| after 10,000 | 371 ms (401) | 51 ms (62) |
+| after 24,400 | 775 ms (870) | 38 ms (52) |
+| `CANDIDATES_EVERYWHERE`, first page | 4.1 ms (4.8) | 4.3 ms (5.8) |
+| after 2,000 candidates | 41 ms (45) | 5.8 ms (10) |
+| after 10,000 | 155 ms (168) | 7.4 ms (11) |
+| after 24,400 | 377 ms (437) | 3.8 ms (4.5) |
+
+The first page of `ready` measured 10 ms slower. It has four ranges to plan where it had two, though the two of the cursor's own priority are empty; the claim's first page didn't move.
+
+SurrealDB's anonymous memory (its cgroup's `anon`), from a restart, over calls of the page after 24,400:
+
+| | Before | After | Grew by |
+| --- | --- | --- | --- |
+| `START`, 40 calls (two runs) | 175, 166 MiB | 580, 635 MiB | 405, 469 MiB |
+| From a cursor, 40 calls (two runs) | 186, 55 MiB | 229, 105 MiB | 43, 50 MiB |
+| From a cursor, 600 calls | 48 MiB | 107 MiB | 59 MiB |
+| The first page, 600 calls | 30 MiB | 97 MiB | 67 MiB |
+
+**What still isn't flat.** The index can't seek the id, so a page reads again the tasks of the cursor's priority and status created at its very instant: at most the 256 an import writes in one statement. A rare label still reads many rows for each it keeps. Within one project, `READY_IN_PROJECT` and `CANDIDATES_IN_PROJECT` still page with `START` over a sort of the project's live tasks, about 550 at N4: `task_status` doesn't hold `created_at`, so a cursor there needs another index.
+
 ## In the code
 
 - `schema/migrations/0008_task_status_order.surql`, and `schema/expected.json` regenerated.
-- `READY_EVERYWHERE` in `crates/muster-store/src/read.rs` and `CANDIDATES_EVERYWHERE` in `crates/muster-store/src/claim.rs`, each binding `$upto`, with the graph fields in the outer `SELECT`.
-- `status_index_tests.rs` checks that each status page plans with no `Sort` and seeks its prefix, that both queries answer the old queries' pages at every offset, with and without labels, and (#345) that the graph fields are projected once, above the merge's `Limit`. The `ORDER BY id` source check in `tests/read.rs` now checks a query's subqueries as statements of their own.
+- `READY_EVERYWHERE` in `crates/muster-store/src/read.rs` and `CANDIDATES_EVERYWHERE` in `crates/muster-store/src/claim.rs`, both made by `live_page!`, with the graph fields in the outer `SELECT`, and `LiveCursor` in `read.rs`.
+- `status_index_tests.rs` checks that each range plans with no `Sort` or `START` and is sought from the cursor, that both queries' pages after every candidate are the old queries', with and without labels, and (#345) that the graph fields are projected once, above the merge's `Limit`. The `ORDER BY id` source check in `tests/read.rs` now checks a query's subqueries as statements of their own.
