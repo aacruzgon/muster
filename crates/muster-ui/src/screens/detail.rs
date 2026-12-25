@@ -19,7 +19,7 @@ use super::{NARROW_BELOW, Screen, fitted_keys, section, tab_row, team, too_narro
 use crate::canvas::{Canvas, Pen, width};
 use crate::keys::{self, Does, On, may, must};
 use crate::markdown::{self, Line};
-use crate::model::Model;
+use crate::model::{DeferralForm, Model};
 use crate::theme::{Ink, Style, Theme};
 
 /// The widest the task's text is set, in cells: a reading measure. On a wider pane
@@ -27,8 +27,15 @@ use crate::theme::{Ink, Style, Theme};
 pub const MEASURE: u16 = 120;
 
 /// What an opened task's lines are laid out from: its id, the task as read, what says its
-/// notes are from an earlier poll, the measure and the theme.
-type Key = (TaskId, Option<TaskDetail>, Option<String>, u16, Theme);
+/// notes are from an earlier poll, when it is deferred to, the measure and the theme.
+type Key = (
+    TaskId,
+    Option<TaskDetail>,
+    Option<String>,
+    Option<String>,
+    u16,
+    Theme,
+);
 
 /// An opened task's lines as last laid out, and what they were laid out from: the
 /// task as read, the measure and the theme. Setting Markdown is the costly part of a
@@ -51,17 +58,27 @@ impl Layout {
     fn lines(&mut self, m: &Model<'_>, id: &TaskId, measure: u16, theme: Theme) -> &[Line] {
         let detail = m.snapshot.details.iter().find(|d| d.task.id == *id);
         let busy = m.busy_notes(id, false);
-        let fresh = self.key.as_ref().is_some_and(|(kid, kd, kb, km, kt)| {
-            kid == id && kd.as_ref() == detail && *kb == busy && *km == measure && *kt == theme
+        // When it is deferred to, as this screen says it: what it says changes with the
+        // year, so it is part of the key.
+        let until = detail
+            .and_then(|d| d.task.defer_until)
+            .map(|at| m.deferral_end(at, DeferralForm::Full));
+        let fresh = self.key.as_ref().is_some_and(|(kid, kd, kb, ku, km, kt)| {
+            kid == id
+                && kd.as_ref() == detail
+                && *kb == busy
+                && *ku == until
+                && *km == measure
+                && *kt == theme
         });
         if !fresh {
-            self.lines = lines(detail, id, measure, theme.style());
+            self.lines = lines(detail, until.as_deref(), id, measure, theme.style());
             // Above the task, so it is read before the notes it is about.
             if let Some(said) = busy.as_ref().filter(|_| detail.is_some()) {
                 let said = Line::text(said.clone(), Pen::new(Ink::Warn));
                 self.lines.splice(0..0, [said, Line::blank()]);
             }
-            self.key = Some((id.clone(), detail.cloned(), busy, measure, theme));
+            self.key = Some((id.clone(), detail.cloned(), busy, until, measure, theme));
             self.builds += 1;
         }
         &self.lines
@@ -197,8 +214,15 @@ impl Pens {
 
 /// The task as `muster show <id> --notes` prints it, with its Markdown set: the
 /// body, the acceptance criteria, the report and each note's body. The head comes from
-/// the CLI's own printer; the sections after it are laid out as it lays them out.
-fn lines(detail: Option<&TaskDetail>, id: &TaskId, room: u16, style: Style) -> Vec<Line> {
+/// the CLI's own printer; the sections after it are laid out as it lays them out. `until`
+/// is when the task is deferred to, as the screens say it.
+fn lines(
+    detail: Option<&TaskDetail>,
+    until: Option<&str>,
+    id: &TaskId,
+    room: u16,
+    style: Style,
+) -> Vec<Line> {
     let Some(detail) = detail else {
         return vec![
             Line::text(
@@ -210,7 +234,7 @@ fn lines(detail: Option<&TaskDetail>, id: &TaskId, room: u16, style: Style) -> V
     };
     let p = Pens::of(style);
     let t = &detail.task;
-    let mut out = head(detail, room, style);
+    let mut out = head(detail, until, room, style);
     let title = |out: &mut Vec<Line>, name: &str| {
         out.push(Line::blank());
         out.push(Line::text(name, p.title));
@@ -289,11 +313,12 @@ fn lines(detail: Option<&TaskDetail>, id: &TaskId, room: u16, style: Style) -> V
     out
 }
 
-/// The head `muster show` prints: the task's line, then its fields, each wrapped with
+/// The head `muster show` prints, but for when the task is deferred to, which `until`
+/// says: the task's line, then its fields, each wrapped with
 /// its indent kept. Every section that may hold Markdown is left out here. In the vivid
 /// style a field's label takes the key ink, its times are dimmed and the agent holding
 /// or last holding the claim is bold.
-fn head(detail: &TaskDetail, room: u16, style: Style) -> Vec<Line> {
+fn head(detail: &TaskDetail, until: Option<&str>, room: u16, style: Style) -> Vec<Line> {
     let mut head = detail.clone();
     head.task.body.clear();
     head.task.acceptance.clear();
@@ -305,7 +330,15 @@ fn head(detail: &TaskDetail, room: u16, style: Style) -> Vec<Line> {
     let mut bytes = Vec::new();
     // Writing to memory doesn't fail.
     let _ = muster::commands::shared::format::detail(&mut bytes, &head);
-    let text = String::from_utf8_lossy(&bytes);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    // The CLI prints the instant in UTC; the screens say when a deferral ends one way.
+    if let (Some(at), Some(until)) = (detail.task.defer_until, until) {
+        text = text.replacen(
+            &format!("\n  deferred  until {at}\n"),
+            &format!("\n  deferred  until {until}\n"),
+            1,
+        );
+    }
     let p = Pens::of(style);
     let agents: Vec<String> = [
         detail.task.claim.as_ref().map(|c| c.agent.to_string()),
@@ -407,7 +440,7 @@ fn field(line: &str, agents: &[String], p: &Pens) -> (Runs, Runs) {
         let word = piece.trim_end_matches([' ', ',', ':', ')']);
         let pen = if status {
             p.status
-        } else if word.parse::<Timestamp>().is_ok() {
+        } else if word.parse::<Timestamp>().is_ok() || (label == "deferred" && word != "until") {
             p.time
         } else if agents.iter().any(|a| a == word) {
             p.who
