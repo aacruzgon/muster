@@ -29,7 +29,7 @@ muster/
 | `muster-store` | `muster-core` | `surrealdb` (exact version), `tokio` |
 | `muster-api` | `muster-core` | `serde`, `serde_json`, `utoipa` 6 (writes `openapi.yaml`, OpenAPI 3.2.0) |
 | `muster-search` | `muster-core` | `tantivy` 0.27 (no default features), `regex` and `rust-stemmers` (SurrealDB's analyzer, step for step: [Search index](search-index.md)) |
-| `musterd` | `core`, `store`, `api` | `clap`, `tokio`, `axum`, `tower`, `tracing` with JSON logs, `metrics` and its Prometheus exporter |
+| `musterd` | `core`, `store`, `api` | `clap`, `tokio`, `axum`, `tower`, `tracing` with JSON logs, `metrics` and its Prometheus exporter, `pulldown-cmark` (the Markdown plans `import` reads) |
 | `muster` (CLI) | `core`, `api` | `clap`, `ureq` (blocking HTTP, no async runtime, so it starts in under 20 ms: N9) |
 | `muster-ui` | `core`, `api`, and `muster` as a library for its client and config | `ratatui-core` (the cell grid), `vello_cpu` (pixels), `skrifa` and `png` (headless PNGs), `rustix` (raw mode, the pane's size), `signal-hook` (SIGTERM, SIGHUP, SIGINT and SIGWINCH without `unsafe`), `pulldown-cmark` (the Markdown in tasks, notes and reports), `unicode-segmentation` (text measured by grapheme, as the cell grid writes it), `toml` (its own `ui.toml`) |
 | `muster-testkit` | all | `proptest`, `insta` for snapshots, a small TCP fault proxy |
