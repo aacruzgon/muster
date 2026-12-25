@@ -9,7 +9,7 @@ use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::model::{DeferralForm, Model};
 use muster_ui::screens::{Screen, detail, draw};
 use muster_ui::snapshot::Snapshot;
-use muster_ui::theme::{Mode, Theme};
+use muster_ui::theme::{Ink, Mode, Theme};
 use serde_json::json;
 
 #[expect(dead_code, reason = "tests/golden.rs uses the rest")]
@@ -131,6 +131,20 @@ fn shelved_and_scheduled_says_each_end_and_cuts_the_title_before_it() {
 }
 
 #[test]
+fn shelved_and_scheduled_cuts_a_long_id_before_the_date() {
+    let long = "fieldinstrument-15000000";
+    let mut s = deferred(&ENDS);
+    let task = s.tasks.iter_mut().find(|t| t.id.to_string() == "uwb-150");
+    task.expect("the fixture's task").id = long.parse().expect("an id");
+    let m = Model::new(&s, s.taken_at, new_york());
+    let narrowest = text(&m, Screen::Inbox, 100);
+    let row = narrowest.lines().find(|l| l.contains("◷ field"));
+    let row = row.unwrap_or_else(|| panic!("no row of {long}:\n{narrowest}"));
+    // What the date leaves of the id, then a space and the date.
+    assert!(row.ends_with("… 2027-02-01"), "{row}");
+}
+
+#[test]
 fn the_graphs_note_keeps_the_date_at_every_width() {
     let s = deferred(&ENDS);
     let m = Model::new(&s, s.taken_at, new_york());
@@ -170,6 +184,25 @@ fn the_graphs_note_keeps_the_date_at_every_width() {
 }
 
 #[test]
+fn the_graphs_text_form_cuts_a_long_after_list_before_the_date() {
+    let mut s = deferred(&ENDS);
+    let links: Vec<_> = [76, 77, 78, 79, 81, 82, 83, 84, 85, 86, 87, 89]
+        .iter()
+        .map(|n| json!({"kind": "blocks", "from": format!("mus-{n}"), "to": "mus-97"}))
+        .collect();
+    open(&mut s, "mus-97", &json!(links));
+    let m = Model::new(&s, s.taken_at, new_york());
+    for cols in [80, 40] {
+        let screen = text(&m, Screen::Graph, cols);
+        let line = screen.lines().find(|l| l.contains("after mus-76"));
+        assert!(
+            line.is_some_and(|l| l.ends_with("… · until 2027-06-30")),
+            "{cols}:\n{screen}"
+        );
+    }
+}
+
+#[test]
 fn the_horizon_says_the_clock_time_an_end_comes_at() {
     // 17:00 in New York: a deferral set as December 9 ends at 19:00, and one set to a
     // time at 18:00.
@@ -202,18 +235,82 @@ fn the_horizon_says_the_clock_time_an_end_comes_at() {
     );
 }
 
+/// Adds task `id`'s full read to `s`, with `links`.
+fn open(s: &mut Snapshot, id: &str, links: &serde_json::Value) {
+    let task = s.tasks.iter().find(|t| t.id.to_string() == id);
+    let task = task.expect("the task");
+    let full: TaskDetail =
+        serde_json::from_value(json!({"task": task, "links": links, "notes": []}))
+            .expect("a detail");
+    s.details.retain(|d| d.task.id != full.task.id);
+    s.details.push(full);
+}
+
+/// Task `id` in full, as `m` has it, its lines kept in `layout`.
+fn in_full(m: &Model<'_>, id: &str, layout: &mut detail::Layout) -> Canvas {
+    let mut canvas = Canvas::new(120, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+    let id = id.parse().expect("an id");
+    detail::draw_with(m, &mut canvas, Screen::Overview, &id, 0, layout);
+    canvas
+}
+
 #[test]
 fn a_task_in_full_says_the_date_set() {
     let mut s = deferred(&ENDS);
-    let id = "mus-97".parse().expect("an id");
-    let task = s.tasks.iter().find(|t| t.id == id).expect("the task");
-    let full: TaskDetail =
-        serde_json::from_value(json!({"task": task, "links": [], "notes": []})).expect("a detail");
-    s.details.retain(|d| d.task.id != id);
-    s.details.push(full);
+    open(&mut s, "mus-97", &json!([]));
     let m = Model::new(&s, s.taken_at, new_york());
-    let mut canvas = Canvas::new(120, 57, Theme::new(Mode::Light), Pixels::TextOnly);
-    detail::draw(&m, &mut canvas, Screen::Overview, &id, 0);
-    let drawn = read(canvas);
+    let drawn = read(in_full(&m, "mus-97", &mut detail::Layout::default()));
     assert_says(&drawn, &["deferred  until 2027-06-30\n"]);
+}
+
+#[test]
+fn a_task_in_full_dims_the_end_as_a_time() {
+    let mut s = deferred(&ENDS);
+    let theme = Theme::new(Mode::Light);
+    for (id, end) in [
+        ("mus-97", ["2027-06-30"].as_slice()),
+        ("mus-133", &["Dec", "10", "18:30"]),
+    ] {
+        open(&mut s, id, &json!([]));
+        let m = Model::new(&s, s.taken_at, new_york());
+        let cells = in_full(&m, id, &mut detail::Layout::default())
+            .finish()
+            .cells;
+        let (y, line) = (0..cells.area.height)
+            .map(|y| {
+                let line: String = (0..cells.area.width)
+                    .map(|x| cells[(x, y)].symbol())
+                    .collect();
+                (y, line)
+            })
+            .find(|(_, line)| line.contains("deferred  until"))
+            .expect("the deferred row");
+        let ink = |word: &str| {
+            let at = line.find(word).unwrap_or_else(|| panic!("{word}: {line}"));
+            let x = u16::try_from(line[..at].chars().count()).expect("a column");
+            cells[(x, y)].fg
+        };
+        assert_eq!(ink("until"), theme.cell(Ink::Fg), "{line}");
+        for word in end {
+            assert_eq!(ink(word), theme.cell(Ink::Fg3), "{word}: {line}");
+        }
+    }
+}
+
+#[test]
+fn a_task_in_full_is_laid_out_again_when_only_the_ends_wording_changes() {
+    let mut s = deferred(&ENDS);
+    open(&mut s, "mus-132", &json!([]));
+    let mut layout = detail::Layout::default();
+    let now = Model::new(&s, s.taken_at, new_york());
+    let before = read(in_full(&now, "mus-132", &mut layout));
+    assert_says(&before, &["deferred  until 2027-01-07 12:42\n"]);
+    in_full(&now, "mus-132", &mut layout);
+    assert_eq!(layout.builds(), 1);
+    // The same task, read in the year its deferral ends.
+    let later = "2027-01-02T12:00:00Z".parse().expect("a time");
+    let next_year = Model::new(&s, later, new_york());
+    let after = read(in_full(&next_year, "mus-132", &mut layout));
+    assert!(after.contains("deferred  until Jan 07 12:42\n"), "{after}");
+    assert_eq!(layout.builds(), 2);
 }
