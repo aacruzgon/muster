@@ -80,8 +80,9 @@ gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-fil
 
 The body follows [`.github/pull_request_template.md`](../../../../.github/pull_request_template.md)
 (**Task:**, What and why, Checks, Notes for the auditor). The title becomes the merge commit's
-subject on `main`. Write long text to a file and pass `--body-file`: `rex-agent`'s guard hook
-refuses a command whose text mentions a push to `main` or `gh pr merge`, a heredoc included.
+subject on `main`. Write long text to a file and pass `--body-file`: in double quotes the shell
+runs any backticks or `$(...)` in it, and `rex-agent`'s guard hook refuses a merge or a kill by
+pattern found there.
 
 When the work is done and CI is green: finish the body, then `gh pr ready <n>`.
 
