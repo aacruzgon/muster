@@ -1029,6 +1029,10 @@ pub enum NoticeArg {
     /// A server check of `muster doctor` changed level, whatever the subscription's
     /// project. Only when named.
     Health,
+    /// A task's procedure run moved or ended. Only when named.
+    Step,
+    /// A decision addressed to `person` waits for its answer. Only when named.
+    Decision,
 }
 
 /// An edge's kind.
