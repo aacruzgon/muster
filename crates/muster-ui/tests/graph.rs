@@ -1350,7 +1350,7 @@ fn a_projects_graph_kept_after_a_failure_is_asked_for_again() {
     let (whole, asked) = pass(&w, 2, Some(&half));
     assert!(asked.contains(&"web".to_owned()), "{asked:?}");
     assert_eq!(whole.failure, None);
-    assert!(pass(&w, 2, Some(&whole)).1.is_empty());
+    assert_eq!(pass(&w, 2, Some(&whole)).1, [""; 0]);
 }
 
 #[test]
