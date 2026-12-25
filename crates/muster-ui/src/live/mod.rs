@@ -415,6 +415,8 @@ struct InboxPane {
     options: screens::inbox::Options,
     /// What the frame on screen holds: its items and how far it scrolls.
     drawn: screens::inbox::Drawn,
+    /// What the frame on screen asks: up to where to mark all read, if it does.
+    asked: Option<NoticeNumber>,
     /// Marks it read.
     marks: Marks,
     /// The check health points at, which a notice led to, and the screen Escape goes back to
@@ -1050,7 +1052,8 @@ impl View {
 
     /// Escape: a no to a question, else back one level. An opened task closes; health opened
     /// from a notice returns to the inbox, and another screen to the overview; on the
-    /// overview, in either form, nothing happens. It never quits, so a stray Escape (after `t`, say) can't end the view: only `q` and Ctrl-C do.
+    /// overview, in either form, nothing happens. It never quits, so a stray Escape (after
+    /// `t`, say) can't end the view: only `q` and Ctrl-C do.
     fn back(&mut self) -> Step {
         if self.inbox.options.asks.take().is_some() || self.opened.take().is_some() {
             Step::Redraw
@@ -1154,11 +1157,11 @@ impl View {
                     .rev()
                     .find(|(area, _)| area.contains((col, row).into()))
                     .map(|(_, t)| t.clone());
-                // The regions are the last frame's, which may not show the question yet.
-                let target = target.filter(|t| {
-                    let answers = matches!(t, Target::Key(_) | Target::Back | Target::Wheel(_));
-                    answers || self.inbox.options.asks.is_none()
-                });
+                // The regions are the last frame's. Where that doesn't show the question asked
+                // now, or shows one answered since, a click on it was meant for something else.
+                let current = self.inbox.asked == self.inbox.options.asks;
+                let target =
+                    target.filter(|t| current || matches!(t, Target::Key('q') | Target::Wheel(_)));
                 match target {
                     Some(Target::Key('q')) => Step::Quit,
                     Some(Target::Key(k)) => self.key(k),
@@ -1790,6 +1793,8 @@ impl View {
         self.resizing = None;
         let marks = frame.marks.len();
         self.hot = frame.hot;
+        // Drawing the inbox drops a question it has no room for.
+        self.inbox.asked = self.inbox.options.asks;
         self.agents = frame.agents;
         if let Some(list) = frame.agents {
             // A shorter list, or a taller pane, ends the scroll sooner.
@@ -4396,10 +4401,7 @@ mod tests {
             view.key('M');
             // Before the question is drawn, the regions are still the last frame's.
             for (area, target) in &stale {
-                if !matches!(
-                    target,
-                    Target::Wheel(_) | Target::Key('n' | 'q' | 'j' | 'k' | '↵')
-                ) {
+                if !matches!(target, Target::Wheel(_) | Target::Key('q')) {
                     let step = view.mouse(0, area.x + 1, area.y + 1, true);
                     assert_eq!(step, Step::Stay, "{size:?}: {target:?}");
                 }
@@ -4418,6 +4420,41 @@ mod tests {
             let quit = view.input(super::Input::Key('q')).expect("handled");
             assert_eq!(quit, Step::Quit);
             assert!(!view.inbox.marks.waiting());
+        }
+    }
+
+    /// A click answers only the question in the frame it hit: of inputs that arrive together,
+    /// one on the key row's old `↵ open` after `M` is no yes, and a second one on an answer
+    /// does nothing.
+    #[test]
+    fn a_click_answers_only_a_question_it_could_see() {
+        for size in SIZES {
+            let at = |view: &View, target: &Target| {
+                let hot = view.hot.iter().rev().find(|(_, t)| t == target);
+                let (area, _) = hot.unwrap_or_else(|| panic!("{size:?}: no {target:?}"));
+                (area.x + 1, area.y + 1)
+            };
+            let mut view = inbox(size, Ok);
+            for old in ['↵', 'n'] {
+                let (x, y) = at(&view, &Target::Key(old));
+                assert_eq!(view.key('M'), Step::Redraw);
+                assert_eq!(view.mouse(0, x, y, true), Step::Stay, "{size:?}: {old:?}");
+                assert!(!view.inbox.marks.waiting(), "{size:?}: {old:?} was a yes");
+                view.compose().expect("a frame");
+                assert!(foot(&view).contains(QUESTION), "{size:?}: {old:?} was a no");
+                // Its answers, now drawn, count once.
+                let (x, y) = at(&view, &Target::Key('n'));
+                let options = view.inbox.options.clone();
+                assert_eq!(view.mouse(0, x, y, true), Step::Redraw, "{size:?}");
+                assert_eq!(view.mouse(0, x, y, true), Step::Stay, "{size:?}");
+                assert_eq!(view.inbox.options.selected, options.selected, "{size:?}");
+                assert_eq!(view.inbox.options.asks, None, "{size:?}");
+                view.compose().expect("a frame");
+            }
+            press(&mut view, 'M');
+            click(&mut view, &Target::Key('y'));
+            answered(&mut view);
+            assert_eq!(unread(&view), 0, "{size:?}");
         }
     }
 
