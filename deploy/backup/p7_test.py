@@ -188,6 +188,9 @@ class CopyTests(Rig):
         archives = [
             self.other("archive-2025-10", ".jsonl.zst.age"),
             self.other("archive-2025-11", ".jsonl.zst.age"),
+            # An event too large for the archive job, saved by hand
+            # (docs/backup-and-recovery.md, "Event retention").
+            self.other("archive-event-0b2c9x7k", ".json.age"),
         ]
 
         done = self.run_cli("copy")

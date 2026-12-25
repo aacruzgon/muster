@@ -140,7 +140,17 @@ Each drill runs where the key it needs is. The PC can't decrypt its own exports,
        --data-binary 'SELECT * FROM event:⟨ID⟩;' http://127.0.0.1:8000/sql -o event-ID.json
      ```
 
-  2. Check that the file holds the event, with `"status":"OK"` and its `before` and `after`. Encrypt it to the archives' key, the `MUSTER_AGE_RECIPIENT` of `~/.config/muster/backup.env` (`age -r age1... -o event-ID.json.age event-ID.json`), keep it with them in `MUSTER_EXPORT_DIR`, and remove the plain file.
+  2. Check that the file holds the event, with `"status":"OK"` and its `before` and `after`. Encrypt it to the archives' key, the `MUSTER_AGE_RECIPIENT` of `~/.config/muster/backup.env`, into `MUSTER_EXPORT_DIR` (by default `~/.local/share/muster/exports`), as an archive with a manifest. The nightly job copies to the P7 only an `archive-*.age` that has one, and once the exports that hold the event have aged out, that file is its only copy:
+
+     ```sh
+     cd ~/.local/share/muster/exports
+     age -r age1... -o archive-event-ID.json.age "$OLDPWD/event-ID.json"
+     printf '{"file": "%s", "kind": "event", "sha256": "%s"}\n' archive-event-ID.json.age \
+       "$(sha256sum archive-event-ID.json.age | cut -d' ' -f1)" > archive-event-ID.manifest.json
+     cd -
+     ```
+
+     It holds the reply of step 1, not the archives' JSON Lines. Remove the plain `event-ID.json`. After the next nightly copy, check that both files are in `/Volumes/P7/backups/muster/` on the Mac.
   3. Delete the event: write `["ID"]` to a file and run `musterd admin archive-events delete --ids-file FILE`. The same rules apply as to any archive delete, and it prints `{"deleted":1}`.
   4. Run the job again (`systemctl --user start muster-archive.service`).
 - **Archived events are written out before they are deleted, and a crash loses nothing and duplicates nothing.** The job asks `musterd admin archive-events select` for a batch (read-only, at most 1000 events, fewer if they don't fit the reply budget), compresses and encrypts it, records a `.archive-pending.json` checkpoint with the batch's ids, installs the archive and then its manifest (each synced), asks `musterd admin archive-events delete` to delete those ids, and removes the checkpoint; then the next batch. A run that finds a checkpoint recovers first: with no manifest, the crash came before anything was deleted, so it removes the partial archive and the checkpoint and selects again; with a manifest that matches the checkpoint, it repeats the delete for the recorded ids, which deletes those still there and skips the rest, and writes no second archive. A manifest that doesn't match, or a delete `musterd` refuses, stops the run with the checkpoint kept, deleting nothing, until it is looked at.
