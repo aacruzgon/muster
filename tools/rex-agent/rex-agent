@@ -3370,10 +3370,6 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         labels, title = muster_labels_title(claim["task"], name)
         if "audit" in labels:
             run = audited_run(claim["task"], name)
-        if run and agent != "claude":
-            # A run makes its audit task by itself, ready, so `--next` can come upon one.
-            die("%s is the audit of %s, and an auditor is always a Claude worker: spawn it with "
-                "--agent claude" % (claim["task"], run["task"]))
         brief = muster_brief(claim["task"], name)
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),

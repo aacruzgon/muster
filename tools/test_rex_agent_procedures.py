@@ -135,8 +135,8 @@ class Repos(Base):
 
 
 class SpawnTest(Repos):
-    def spawn(self, name="aud", agent="claude", base=None, gh="agent/x"):
-        """_spawn of p-2's auditor in a worktree: (its settings' hooks, its prompt, its meta)."""
+    def launched(self, name="aud", agent="claude", base=None, gh="agent/x"):
+        """_spawn of p-2's auditor in a worktree: (its command, its meta)."""
         a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=True,
                                permission_mode=None, codex_arg=None, agy_arg=None, split=False,
                                model=None, effort=None, autocompact=None, lean=False, base=base,
@@ -159,6 +159,11 @@ class SpawnTest(Repos):
             cmd = json.load(f)["cmd"]
         with open(os.path.join(d, "meta.json")) as f:
             meta = json.load(f)
+        return cmd, meta
+
+    def spawn(self, **args):
+        """A Claude auditor's (settings' hooks, prompt, meta)."""
+        cmd, meta = self.launched(**args)
         return (json.loads(cmd[cmd.index("--settings") + 1])["hooks"],
                 cmd[cmd.index("--append-system-prompt") + 1], meta)
 
@@ -205,13 +210,21 @@ class SpawnTest(Repos):
         _, _, meta = self.spawn(name="aud-2")
         self.assertEqual(meta["base"], "HEAD")
 
-    def test_only_a_claude_worker_takes_a_runs_audit(self):
-        err = io.StringIO()
+    def test_any_kind_of_worker_takes_a_runs_audit(self):
         for agent in ("codex", "agy"):
-            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-                self.spawn(agent=agent)
-        self.assertIn("always a Claude worker", err.getvalue())
-        self.assertFalse(os.path.exists(os.path.join(self.repo, ".claude")))
+            with mock.patch.multiple(self.ra, agy_bin=lambda: "/bin/agy",
+                                     write_agy_hooks=lambda *x, **k: self.tmp.name,
+                                     ensure_codex_watcher=mock.DEFAULT), \
+                    mock.patch.object(self.ra.shutil, "which", lambda n, *x: "/bin/" + n), \
+                    mock.patch.object(self.ra, "SELF", os.devnull):  # agy's peers refresh
+                cmd, meta = self.launched(name=agent, agent=agent)
+            self.assertEqual(self.git(meta["worktree"], "rev-parse", "HEAD").strip(), self.head)
+            self.assertEqual(meta["audit_run"], dict(RUN, seen=self.head))
+            prompt = cmd[-1]
+            if agent == "agy":
+                with open(os.path.join(self.ra.run_dir(agent), "system-prompt.md")) as f:
+                    prompt = f.read()
+            self.assertIn("git push origin HEAD:agent/x", prompt, agent)
 
 
 class PushedTest(Repos):

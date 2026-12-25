@@ -556,9 +556,10 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   fetches it, for `--task` and `--next` alike. The auditor's push grant is read from the run when
   you typed the `--base`; with the base taken from the run, `gh pr view` must confirm it. Such an
   auditor's `git push` to that branch is reported as the run's new head (`muster step head`, by a
-  `PostToolUse` hook, logged in `events.log`), and the worker is told. Only a Claude worker takes
-  one: `--agent codex` or `agy` gives the claim back. A Muster without procedures has no `serves`,
-  and nothing changes there. `close NAME --done` is refused by Muster while the task's run is live
+  `PostToolUse` hook, logged in `events.log`), and the worker is told. Any kind of worker can take an
+  audit; only Claude Code has that hook, so a Codex or agy auditor runs the command itself, as its
+  brief says. Which agent you want for audits is your own choice (`--agent`), not rex-agent's. A
+  Muster without procedures has no `serves`, and nothing changes there. `close NAME --done` is refused by Muster while the task's run is live
   (the message says where it is): close without `--done` once the worker has passed its `work` step.
 - **Who the worker is (K12, R5, #205):** every worker runs with `MUSTER_AGENT_KIND` (`claude`,
   `codex` or `agy`), `MUSTER_LAUNCHER=rex-agent` and `MUSTER_RUN=<name>`, and so does every
