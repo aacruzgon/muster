@@ -991,8 +991,15 @@ fn board(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, words: bool) -> 
                 Display::Deferred,
             ]
             .iter()
-            .filter(|d| row.count(**d) > 0)
-            .map(|d| format!("{} {}", row.count(*d), d.name()))
+            .filter_map(|d| {
+                let n = row.count(*d);
+                let n = if *d == Display::Ready {
+                    m.ready_in(&row.project, n)?
+                } else {
+                    (n > 0).then(|| n.to_string())?
+                };
+                Some(format!("{n} {}", d.name()))
+            })
             .collect();
             let at = x + key_w + 2;
             let text = if counts.is_empty() {
@@ -1153,7 +1160,8 @@ fn agents(
         y,
         &[
             ("ready queue ", Pen::new(Ink::Fg3)),
-            (&m.counts.ready.to_string(), Pen::new(Ink::Fg2)),
+            (&m.ready(), Pen::new(Ink::Fg2)),
+            (&m.ready_listed(), Pen::new(Ink::Fg3)),
             (" · idle workers ", Pen::new(Ink::Fg3)),
         ],
     );
@@ -1298,7 +1306,8 @@ fn ready_queue(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         y += 1;
     }
     if fits < total {
-        let more = format!("+{} more · muster ready", total - fits);
+        let or_more = if m.ready_short.is_empty() { "" } else { "or " };
+        let more = format!("+{} {or_more}more · muster ready", total - fits);
         c.text_in(x, y, &more, w, Pen::new(Ink::Fg3));
         y += 1;
     }

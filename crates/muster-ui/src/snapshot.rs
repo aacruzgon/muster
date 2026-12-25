@@ -439,8 +439,8 @@ impl Snapshot {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
         // The most a page holds, so the whole list takes the fewest requests. `/v1/ready` has
-        // no second page: a ready task past the first is shown as waiting, which the graph
-        // says ([`Snapshot::ready_cut`]).
+        // no second page: a ready task past the first is shown as waiting, and the screens
+        // say that there may be some ([`Snapshot::ready_cut`]).
         let limit = MAX_TASKS.to_string();
         let limit = limit.as_str();
         let mut tasks: TaskList = client.read("/tasks", &[("limit", limit)])?;

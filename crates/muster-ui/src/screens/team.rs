@@ -102,7 +102,9 @@ pub(super) fn paused_words(m: &Model<'_>, paused: &[&ProjectTeam], quiet: &str) 
                 || "1st none".to_owned(),
                 |(_, at)| format!("{quiet} since {}", when(m, at)),
             );
-            format!("{} · {} ready · {first}", p.key, p.ready)
+            let ready = m.ready_in(&p.key, p.ready);
+            let ready = ready.as_deref().unwrap_or("0");
+            format!("{} · {ready} ready · {first}", p.key)
         })
         .collect::<Vec<_>>()
         .join("   ")
@@ -162,7 +164,7 @@ fn tab_counts(m: &Model<'_>, form: &Form) -> Vec<(String, Pen)> {
         (format!("{gap}idle "), Pen::new(Ink::Fg2)),
         (idle, idle_pen),
         (format!("{gap}ready "), Pen::new(Ink::Fg2)),
-        (k.ready.to_string(), Pen::new(Ink::Fg)),
+        (m.ready(), Pen::new(Ink::Fg)),
         (format!("{gap}blocked "), Pen::new(Ink::Fg2)),
         (k.blocked.to_string(), Pen::new(Ink::Fg)),
         (on_you(m, form), Pen::new(Ink::You)),
@@ -175,14 +177,15 @@ fn tab_counts(m: &Model<'_>, form: &Form) -> Vec<(String, Pen)> {
 fn overview_counts(m: &Model<'_>, form: &Form) -> Vec<(String, Pen)> {
     let k = m.counts;
     let gap = form.gap;
-    let count = |label: &str, n: usize| {
+    let said = |label: &str, n: String| {
         [
             (format!("{gap}{label} "), Pen::new(Ink::Fg2)),
-            (n.to_string(), Pen::new(Ink::Fg)),
+            (n, Pen::new(Ink::Fg)),
         ]
     };
+    let count = |label: &str, n: usize| said(label, n.to_string());
     let mut spans = vec![(format!("{} working", k.working), Pen::new(Ink::Fg))];
-    spans.extend(count("ready", k.ready));
+    spans.extend(said("ready", m.ready()));
     if form.history {
         spans.extend(count("claimed", k.claimed));
     }

@@ -1194,7 +1194,7 @@ fn finished(page: &mut Page<'_, '_>, all: &[&Past], expand: bool) {
 }
 
 /// `3 holding · 1 idle · 2 finished · ready 4`.
-fn counts(p: &ProjectTeam) -> String {
+fn counts(m: &Model<'_>, p: &ProjectTeam) -> String {
     let mut parts = vec![format!("{} holding", p.holders())];
     if !p.idle.is_empty() {
         parts.push(format!("{} idle", p.idle.len()));
@@ -1202,8 +1202,8 @@ fn counts(p: &ProjectTeam) -> String {
     if !p.finished.is_empty() {
         parts.push(format!("{} finished", p.finished.len()));
     }
-    if p.ready > 0 {
-        parts.push(format!("ready {}", p.ready));
+    if let Some(ready) = m.ready_in(&p.key, p.ready) {
+        parts.push(format!("ready {ready}"));
     }
     parts.join(" · ")
 }
@@ -1251,7 +1251,7 @@ fn project_head(page: &mut Page<'_, '_>, p: &ProjectTeam) {
             under = under.then(w, format!("  {text}"), pen);
         }
     }
-    let counts = counts(p);
+    let counts = counts(m, p);
     if under.segs.is_empty() && line.fits(w, &counts) {
         page.push(line.right(w, counts, Pen::new(Ink::Fg3)));
     } else {
@@ -1456,10 +1456,9 @@ fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
             || "1st none".to_owned(),
             |(agent, at)| format!("its 1st {agent} quiet since {}", team::when(m, at)),
         );
-        format!(
-            "{} · {} ready · no worker's claim · {first}",
-            p.key, p.ready
-        )
+        let ready = m.ready_in(&p.key, p.ready);
+        let ready = ready.as_deref().unwrap_or("0");
+        format!("{} · {ready} ready · no worker's claim · {first}", p.key)
     } else {
         team::paused_words(m, &paused, "1st quiet")
     };
@@ -1483,7 +1482,8 @@ fn paused(page: &mut Page<'_, '_>, expand: bool, short: bool) {
 fn footer(page: &mut Page<'_, '_>) {
     let m = page.m;
     let (idle, _) = idle_words(m, false);
-    let mut words = format!("idle workers {idle} · ready queue {}", m.counts.ready);
+    let (ready, listed) = (m.ready(), m.ready_listed());
+    let mut words = format!("idle workers {idle} · ready queue {ready}{listed}");
     // Every worker holding or idle, whether or not it has a row; without the agents
     // list the idle aren't known, so no count of them.
     let workers: BTreeSet<&AgentId> = m
@@ -1744,7 +1744,7 @@ fn narrow_chrome(m: &Model<'_>, c: &mut Canvas) {
             (" · ", Pen::new(Ink::Fg3)),
             (&format!("idle {idle}"), idle_pen),
             (" · ", Pen::new(Ink::Fg3)),
-            (&format!("ready {}", k.ready), Pen::new(Ink::Fg)),
+            (&format!("ready {}", m.ready()), Pen::new(Ink::Fg)),
             (" · health ", Pen::new(Ink::Fg3)),
         ],
     );
@@ -1958,8 +1958,8 @@ fn narrow_head(page: &mut Page<'_, '_>, p: &ProjectTeam) {
     if p.watching > 0 {
         rest.push((format!(" +{} watching", p.watching), Pen::new(Ink::Fg3)));
     }
-    if p.ready > 0 {
-        rest.push((format!(" · ready {}", p.ready), Pen::new(Ink::Fg3)));
+    if let Some(ready) = page.m.ready_in(&p.key, p.ready) {
+        rest.push((format!(" · ready {ready}"), Pen::new(Ink::Fg3)));
     }
     // A part that doesn't fit goes to the next line, never cut.
     for (text, pen) in rest {

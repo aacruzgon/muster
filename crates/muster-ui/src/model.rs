@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{
-    AgentView, CheckLevel, ClaimView, DoctorCheck, Growing, LinkView, MachineSampleView, NoteView,
-    TaskDetail, TaskView,
+    AgentView, CheckLevel, ClaimView, DoctorCheck, Growing, LinkView, MAX_TASKS, MachineSampleView,
+    NoteView, TaskDetail, TaskView,
 };
 use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, LeasePolicy, LinkKind, Machine, MachineSample,
-    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, assess_machine,
+    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, TaskKind, assess_machine,
 };
 
 use crate::graphic::{Axis, Graphic, Tone};
@@ -497,6 +497,9 @@ pub struct Model<'a> {
     pub lease_warn: SignedDuration,
     /// The counts.
     pub counts: Counts,
+    /// The projects that may have more ready tasks than are counted: the server's list was
+    /// cut ([`Snapshot::ready_cut`]), and they have open work that isn't on it.
+    pub ready_short: BTreeSet<ProjectKey>,
     /// What waits on the human, most holding first.
     pub needs_you: Vec<NeedsYou>,
     /// The agents' strips, the ones needing a look first.
@@ -625,6 +628,7 @@ impl<'a> Model<'a> {
             stale_after,
             lease_warn,
             counts,
+            ready_short: ready_short(snapshot, display),
             needs_you,
             strips,
             horizon,
@@ -770,6 +774,31 @@ impl<'a> Model<'a> {
             Some(Answer::Answered(page)) => Yours::Known((page.notices.len(), page.more)),
             Some(Answer::TooOld) => Yours::TooOld,
             Some(Answer::Failed(why)) => Yours::Failed(why.clone()),
+        }
+    }
+
+    /// How many tasks are ready, `500+` where there may be more ([`Model::ready_short`]).
+    pub fn ready(&self) -> String {
+        let more = if self.ready_short.is_empty() { "" } else { "+" };
+        format!("{}{more}", self.counts.ready)
+    }
+
+    /// `n`, the ready tasks counted in `project`, as [`Model::ready`] says it; none where
+    /// there are none.
+    pub fn ready_in(&self, project: &ProjectKey, n: impl std::fmt::Display) -> Option<String> {
+        let n = n.to_string();
+        if self.ready_short.contains(project) {
+            return Some(format!("{n}+"));
+        }
+        (n != "0").then_some(n)
+    }
+
+    /// ` (the first 500)` after a count of the ready that may be short, where there is room.
+    pub fn ready_listed(&self) -> String {
+        if self.ready_short.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", first_listed())
         }
     }
 
@@ -1586,6 +1615,36 @@ pub fn prs_named(text: &str) -> Vec<u64> {
     }
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, n)| n).collect()
+}
+
+/// [`Model::ready_short`], each task's status being what `display` says.
+fn ready_short(
+    snapshot: &Snapshot,
+    display: impl Fn(&TaskView) -> Display,
+) -> BTreeSet<ProjectKey> {
+    if !snapshot.ready_cut() {
+        return BTreeSet::new();
+    }
+    let open =
+        |t: &&TaskView| t.status.known() == Some(&Status::Open) && display(t) == Display::Waiting;
+    snapshot
+        .tasks
+        .iter()
+        .filter(open)
+        .filter(|t| t.kind.known() != Some(&TaskKind::Epic))
+        .map(|t| t.id.project.clone())
+        .collect()
+}
+
+/// What of the ready tasks the server lists.
+pub(crate) fn first_listed() -> String {
+    format!("(the first {MAX_TASKS})")
+}
+
+/// The state of a task shown as waiting that nothing read says it waits for, when the list of
+/// the ready was cut.
+pub(crate) fn past_the_list() -> String {
+    format!("may be ready, past the {MAX_TASKS} the server lists")
 }
 
 /// A task's display status.

@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::SignedDuration;
-use muster_api::MAX_TASKS;
 use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
@@ -152,7 +151,7 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
 /// tasks are drawn when that is known.
 fn definition(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> String {
     let ready = if m.snapshot.ready_cut() {
-        format!("ready (the first {MAX_TASKS})")
+        format!("ready {}", crate::model::first_listed())
     } else {
         "ready".to_owned()
     };
@@ -885,7 +884,7 @@ fn pointed_lines(
     let state = node.task.claim.as_ref().map_or_else(
         || {
             if f.unlisted.contains(id) {
-                format!("may be ready, past the {MAX_TASKS} the server lists")
+                crate::model::past_the_list()
             } else {
                 node.display.name().to_owned()
             }

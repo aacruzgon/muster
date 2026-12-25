@@ -133,6 +133,7 @@ fn status_words(p: &Provenance) -> String {
             Some(on) => format!("blocked on {on}"),
             None => "blocked".to_owned(),
         },
+        Display::Waiting if p.maybe_ready => crate::model::past_the_list(),
         other => other.name().to_owned(),
     }
 }

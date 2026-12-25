@@ -926,6 +926,166 @@ fn a_failure_with_no_room_for_its_line_is_still_a_failure() {
     }
 }
 
+/// A world whose ready list is full: 495 of `app`'s, and as many of the others' as it was. Of
+/// `past` more in `app` and `uwb` each, the server says nothing.
+fn full_list(v: &mut Value, past: usize) {
+    let ready = worlds::task(v, "app-60").clone();
+    let mut add = |id: String, listed: bool| {
+        let mut task = ready.clone();
+        task["id"] = json!(id);
+        v["tasks"].as_array_mut().unwrap().push(task);
+        if listed {
+            v["ready"].as_array_mut().unwrap().push(json!(id));
+        }
+    };
+    for n in 0..491 {
+        add(format!("app-{}", 1000 + n), true);
+    }
+    for n in 0..past {
+        add(format!("app-{}", 2000 + n), false);
+        add(format!("uwb-{}", 2000 + n), false);
+    }
+    assert_eq!(v["ready"].as_array().unwrap().len(), 500);
+}
+
+/// Where the server's ready list was cut, no screen gives the ready it counts as all there are
+/// (GitHub #952): `500+`, as the graph's counts that may be low, and `(the first 500)` as its
+/// frontier where there is room. A project all of whose open work is listed has its number.
+#[test]
+fn a_cut_ready_list_is_said_wherever_the_ready_are_counted() {
+    let s = two(|v| full_list(v, 7));
+    let screens = [
+        Screen::Overview,
+        Screen::Narrow,
+        Screen::Graph,
+        Screen::Agents,
+        Screen::AgentsText,
+        Screen::Inbox,
+        Screen::Health,
+        Screen::Debrief,
+    ];
+    for screen in screens {
+        for cols in [54, 100, 130, 171, 240] {
+            let p = lines(&frame(&s, screen, (cols, 90), Mode::Light)).join("\n");
+            for bare in ["ready 500", "ready queue 500", "ready 495", "ready 2"] {
+                for (at, _) in p.match_indices(bare) {
+                    let after = &p[at + bare.len()..];
+                    let ops = bare == "ready 2" && p[..at].contains("OPS");
+                    assert!(after.starts_with('+') || ops, "{screen:?} {cols}:\n{p}");
+                }
+            }
+        }
+    }
+    let on = |screen, size| words(&lines(&frame(&s, screen, size, Mode::Light)).join("\n"));
+    // Every form that counts them; the graph's text form says what its frontier is.
+    for (screen, said) in [
+        (Screen::Overview, "ready 500+"),
+        (Screen::Narrow, "ready 500+"),
+        (Screen::Agents, "ready 500+"),
+        (Screen::AgentsText, "ready 500+"),
+        (Screen::Health, "ready 500+"),
+        (Screen::Graph, "ready (the first 500)"),
+    ] {
+        says(&on(screen, (171, 57)), &[said], &[]);
+    }
+    let queue = "ready queue 500+ (the first 500)";
+    says(&on(Screen::Overview, (171, 57)), &[queue], &[]);
+    let tall = on(Screen::Overview, (171, 90));
+    says(
+        &tall,
+        &[queue, "495+ ready · 7 waiting", "3 claimed · 2 ready"],
+        &[],
+    );
+    let agents = on(Screen::Agents, (171, 90));
+    says(&agents, &["ready 495+", "uwb · 2+ ready"], &[]);
+    let ops = |l: &str| l.contains("OPS ") && l.ends_with("· ready 2");
+    assert!(agents.lines().any(ops), "{agents}");
+    says(&on(Screen::Agents, (240, 90)), &[queue], &[]);
+    let health = on(Screen::Health, (240, 57));
+    says(&health, &["ready 500+ (the first 500)"], &[]);
+    // With nothing on you: the paused projects, and the strips short enough for the queue.
+    let calm = two(|v| {
+        full_list(v, 7);
+        not_blocked(v);
+    });
+    let calm = words(&page(&calm, (171, 90)));
+    says(
+        &calm,
+        &["paused: uwb · 2+ ready", " or more · muster ready"],
+        &[],
+    );
+}
+
+/// A full list that leaves no open task waiting has them all, as one with room left does, and
+/// says so by its number.
+#[test]
+fn a_ready_list_that_leaves_nothing_out_is_a_number() {
+    let full = two(|v| {
+        full_list(v, 0);
+        let ready = v["ready"].clone();
+        let listed = |t: &Value| ready.as_array().unwrap().contains(&t["id"]);
+        for task in v["tasks"].as_array_mut().unwrap() {
+            if task["status"] == "open" && !listed(task) {
+                task["status"] = json!("closed");
+                task["outcome"] = json!("done");
+            }
+        }
+    });
+    let room = two(|v| {
+        full_list(v, 7);
+        v["ready"].as_array_mut().unwrap().pop();
+    });
+    for (s, said) in [(full, "ready 500 "), (room, "ready 499 ")] {
+        for screen in [Screen::Overview, Screen::Agents, Screen::Health] {
+            let p = lines(&frame(&s, screen, (171, 90), Mode::Light)).join("\n");
+            says(
+                &words(&p),
+                &[said],
+                &["0+", "9+", "the first 500", "or more"],
+            );
+        }
+    }
+}
+
+/// A task shown as waiting past the end of a cut list says that it may be ready on its own
+/// screen too, unless its links say what it waits for.
+#[test]
+fn a_task_past_the_ready_list_says_so_on_its_own_screen() {
+    let link = |kind: &str, from: &str| json!([{"kind": kind, "from": from, "to": "app-2000"}]);
+    let cases = [
+        (json!([]), 7, true),
+        (link("blocks", "app-60"), 7, false),
+        (link("blocks", "app-2001"), 7, true),
+        (link("parent_of", "app-61"), 7, false),
+        (link("parent_of", "app-60"), 7, true),
+        (json!([]), 0, false),
+    ];
+    for (links, past, said) in cases {
+        let s = two(|v| {
+            full_list(v, 7);
+            if past == 0 {
+                v["ready"].as_array_mut().unwrap().pop();
+            }
+            let closed = worlds::task(v, "app-2001");
+            closed["status"] = json!("closed");
+            closed["outcome"] = json!("done");
+            worlds::task(v, "app-61")["defer_until"] = json!("2027-12-14T17:30:00Z");
+            let task = worlds::task(v, "app-2000").clone();
+            let detail = json!({"task": task, "links": links, "notes": []});
+            v["details"].as_array_mut().unwrap().push(detail);
+        });
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        for cols in [171, 80] {
+            let mut canvas = Canvas::new(cols, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+            let id = "app-2000".parse().unwrap();
+            muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
+            let p = lines(&canvas.finish()).join("\n");
+            let there = p.contains("may be ready, past the 500 the server lists");
+            assert_eq!(there, said, "{links} {past}:\n{p}");
+        }
+    }
+}
+
 /// What a short pane gives up, a row at a time as it gets shorter: first the two silence
 /// rules fold, then the blank row over the rules goes, then the one over the receipt, and
 /// only then are receipt lines left out, the checks not made first.

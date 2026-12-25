@@ -126,7 +126,7 @@ fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
         &[
             (&format!("{} working", k.working), Pen::new(Ink::Fg)),
             (" · ", Pen::new(Ink::Fg3)),
-            (&format!("ready {}", k.ready), Pen::new(Ink::Fg)),
+            (&format!("ready {}", m.ready()), Pen::new(Ink::Fg)),
             (" · ", Pen::new(Ink::Fg3)),
             (&format!("blocked {}", k.blocked), Pen::new(Ink::Fg)),
             (" · health ", Pen::new(Ink::Fg3)),
