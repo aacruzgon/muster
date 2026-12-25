@@ -86,7 +86,7 @@ tools/merge-pr muster-9 --dry-run      # asks the gate and GitHub, merges nothin
 tools/merge-pr muster-9                # --agent NAME where MUSTER_AGENT isn't set
 ```
 
-It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. It prints the command that records the issue's closing, the run's last step. If the merge went through and the record didn't, run it again: it only records. A task with no run is refused, and is merged with `gh pr merge` as before. A worker can't run it: `rex-agent`'s guard hook refuses it, as it does `gh pr merge`.
+It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. Once GitHub says that the pull request is merged and the task's issue closed, it records that too, the run's last step, which closes the task. It closes no issue: if the merge left the issue open, close it and run the script again. Run it again too if the merge went through and a record didn't: it only does what is left. A task with no run is refused, and is merged with `gh pr merge` as before. A worker can't run it: `rex-agent`'s guard hook refuses it, as it does `gh pr merge`.
 
 ## `rex-agent`
 

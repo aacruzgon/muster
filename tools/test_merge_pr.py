@@ -26,20 +26,21 @@ class World:
     """One task, its run and its pull request, answering the calls merge-pr makes."""
 
     def __init__(self, gate=(0, ""), state="OPEN", pr_head=HEAD, procedure=True, merge=(0, True),
-                 record=(0, "")):
+                 record=(0, ""), issue=("CLOSED",), step="merge"):
         self.gate, self.state, self.pr_head = gate, state, pr_head
         self.merge, self.record, self.calls = merge, record, []
+        self.issue = list(issue)  # what GitHub says of it, look after look; the last one stays
         self.task = {"id": "muster-9"}
         if procedure:
             self.task["procedure"] = {
-                "step": "merge", "head": HEAD, "start": {"issue": 303},
+                "step": step, "head": HEAD, "start": {"issue": 303},
                 "evidence": {"build": {"fields": {"pr": 17, "head": HEAD, "branch": "agent/x"}}}}
 
     def __call__(self, argv, **kw):
         self.calls.append(argv)
         words = [w for w in argv if w != "--json"]
         code, out, err = 0, "", ""
-        if "show" in words:
+        if words[0] != "gh" and "show" in words:
             out = json.dumps({"task": self.task, "links": []})
         elif "gate" in words:
             code, err = self.gate
@@ -53,6 +54,10 @@ class World:
             self.state = "MERGED" if landed else self.state
         elif "step" in words:
             code, err = self.record
+            if code == 0:  # the run moves on, as musterd moves it
+                self.task["procedure"]["step"] = "issue"
+        elif words[:3] == ["gh", "issue", "view"]:
+            out = json.dumps({"state": self.issue.pop(0) if self.issue[1:] else self.issue[0]})
         else:
             raise AssertionError(argv)
         return subprocess.CompletedProcess(argv, code, out, err)
@@ -65,11 +70,15 @@ class World:
 
 
 class MergePr(unittest.TestCase):
+    def setUp(self):
+        self.slept = []
+
     def merge(self, world, *args):
         """(exit code, stdout, stderr) of merge-pr on muster-9."""
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(mp.subprocess, "run", world), \
                 mock.patch.object(mp.sys, "argv", ["merge-pr", "muster-9", *args]), \
+                mock.patch.object(mp.time, "sleep", self.slept.append), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = mp.main()
         return code, out.getvalue(), err.getvalue()
@@ -85,10 +94,42 @@ class MergePr(unittest.TestCase):
         self.assertEqual(merged, [["gh", "pr", "merge", "17", "--merge", "--match-head-commit",
                                    HEAD]])
         self.assertEqual(step, [["muster", "--agent", "orch", "step", "pass", "muster-9", "merge",
-                                 "--evidence", "merge=" + MERGE, "--evidence", "head=" + HEAD]])
-        order = [w.calls.index(c[0]) for c in (gate, merged, step)]
+                                 "--evidence", "merge=" + MERGE, "--evidence", "head=" + HEAD],
+                                ["muster", "--agent", "orch", "step", "pass", "muster-9", "issue",
+                                 "--evidence", "issue_closed=303"]])
+        looked = w.made("gh", "issue", "view")
+        self.assertEqual(looked, [["gh", "issue", "view", "303", "--json", "state"]])
+        order = [w.calls.index(c) for c in (gate[0], merged[0], step[0], looked[0], step[1])]
         self.assertEqual(order, sorted(order))
-        self.assertIn("step pass muster-9 issue --evidence issue_closed=303", out)
+        self.assertIn("muster-9 is done", out)
+        self.assertFalse(w.made("gh", "issue", "close"))
+
+    def test_an_issue_github_closes_a_moment_later_is_recorded(self):
+        w = World(issue=("OPEN", "OPEN", "CLOSED"))
+        self.assertEqual(self.merge(w)[0], 0)
+        self.assertEqual(self.slept, [mp.ISSUE_PAUSE] * 2)
+        self.assertTrue(w.made("issue", "--evidence", "issue_closed=303"))
+
+    def test_an_issue_left_open_is_never_recorded_closed_until_it_is(self):
+        w = World(issue=("OPEN",))
+        code, _, err = self.merge(w)
+        self.assertEqual(code, 1)
+        self.assertIn("gh issue close 303", err)
+        self.assertEqual(len(w.made("step", "pass")), 1)  # the merge alone
+        # Closed since, and run again: the run is at `issue`, so nothing is merged again.
+        w.issue, w.calls = ["CLOSED"], []
+        self.assertEqual(self.merge(w)[0], 0)
+        self.assertTrue(w.made("procedure", "gate", "muster-9", "issue"))
+        self.assertFalse(w.made("gh", "pr", "merge"))
+        self.assertEqual([c[-1] for c in w.made("step", "pass")], ["issue_closed=303"])
+
+    def test_a_run_at_issue_whose_pull_request_isnt_merged_records_nothing(self):
+        for state in ("OPEN", "CLOSED"):
+            w = World(step="issue", state=state)
+            code, _, err = self.merge(w)
+            self.assertEqual(code, 1)
+            self.assertIn("a person should look", err)
+            self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"), state)
 
     def test_a_gate_that_refuses_merges_nothing_and_says_why(self):
         for gate in ((1, "muster-9 can't pass `merge` now: the run is at audit, not merge"),
@@ -129,7 +170,7 @@ class MergePr(unittest.TestCase):
     def test_a_merge_that_landed_though_gh_failed_is_recorded(self):
         w = World(merge=(1, True))
         self.assertEqual(self.merge(w)[0], 0)
-        self.assertEqual(len(w.made("step", "pass")), 1)
+        self.assertEqual(len(w.made("step", "pass")), 2)
 
     def test_run_again_after_a_lost_record_only_records(self):
         w = World(record=(6, "no answer"))
@@ -139,11 +180,11 @@ class MergePr(unittest.TestCase):
         w.record, w.calls = (0, ""), []
         self.assertEqual(self.merge(w)[0], 0)
         self.assertFalse(w.made("gh", "pr", "merge"))
-        self.assertEqual(len(w.made("step", "pass")), 1)
+        self.assertEqual(len(w.made("step", "pass")), 2)
 
     def test_a_dry_run_merges_and_records_nothing(self):
-        for state in ("OPEN", "MERGED"):
-            w = World(state=state)
+        for state, step in (("OPEN", "merge"), ("MERGED", "merge"), ("MERGED", "issue")):
+            w = World(state=state, step=step)
             code, out, _ = self.merge(w, "--dry-run")
             self.assertEqual(code, 0)
             self.assertIn("would", out)

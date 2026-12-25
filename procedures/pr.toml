@@ -56,7 +56,8 @@ evidence = { merge = "sha", head = "sha" }
 breach = true                     # an out-of-order merge is recorded as a breach, not refused
 next = "issue"
 
-# The orchestrator's: the GitHub issue is closed. Passing it closes the task.
+# The orchestrator's, through tools/merge-pr too: the GitHub issue is closed. Passing it closes
+# the task.
 [[step]]
 name = "issue"
 kind = "record"
