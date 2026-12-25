@@ -330,7 +330,7 @@ The UI can be built on today's `/v1` for a small board, but several views need a
 
 ## 11. Open questions for the user
 
-1. **The interruption channel when the UI is closed.** Today the orchestrator relays to you. Should Interrupt-tier items also go to `webhook:phone` (Muster's own push to `mac:human`), and with what quiet hours?
+1. **The interruption channel when the UI is closed.** Today the orchestrator relays to you. Should Interrupt-tier items also go to `webhook:phone` (Muster's own push to `mac:human`), and with what quiet hours? *Answered in part ([GitHub #1001](https://github.com/aacruzgon/muster/issues/1001)):* at the Mac, `muster-ui needs-you` turns them into the terminal's own notifications ([The status pane](README.md#the-status-pane)). The phone and its quiet hours are still open.
 2. **Who decides "on you".** Is `blocked --on person` always you, or should Muster record which person or agent (section 8, item 7) before v1?
 3. **Pointing scope.** Is a local socket on the Mac enough for v1, or should an orchestrator on the Debian PC be able to point at the UI on the Mac (through `rex-agent tell`)?
 4. **Peek.** Is showing the last lines of a worker's pane in the UI wanted, or should the UI stay strictly on Muster's data?
