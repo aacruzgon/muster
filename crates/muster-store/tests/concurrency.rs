@@ -19,7 +19,9 @@
 //!   the same two transactions by hand without the walk's locks, closes the cycle
 //!   every run, and the same check rejects every one of its histories. Three links that close a
 //!   ring of six together leave it open too, and links that share no task, and reach none of
-//!   each other's, both commit their first attempt.
+//!   each other's, both commit their first attempt. `link_race` adds rings of 2 to 8 racing
+//!   links, bursts of random links, unlinks, creates and imports, and what the walk's lock
+//!   conflicts with.
 //! - **A claim against a new blocker**, `link a blocks b` and `reopen a`, each racing a claim
 //!   of `b` with both held after their write until both have: they always conflict, and the
 //!   answers are those of one commit order ([`judge`]), or the loser gives up, busy or past
@@ -87,6 +89,10 @@ struct Scale {
     races: u32,
     /// How many runs of the racing links.
     links: u32,
+    /// How many runs of each size of ring that racing links would close.
+    rings: u32,
+    /// How many bursts of random writes to the graph.
+    bursts: u32,
     /// How many runs of each claim against a new blocker.
     blockers: u32,
     /// How many runs of each control.
@@ -99,6 +105,8 @@ fn scale() -> Scale {
             race_for: Duration::from_secs(600),
             races: 2000,
             links: 10_000,
+            rings: 100,
+            bursts: 600,
             blockers: 1000,
             controls: 500,
         }
@@ -107,6 +115,8 @@ fn scale() -> Scale {
             race_for: Duration::from_secs(60),
             races: 200,
             links: 200,
+            rings: 20,
+            bursts: 60,
             blockers: 200,
             controls: 100,
         }
@@ -1094,7 +1104,7 @@ async fn six(server: &ScratchServer, run: u32, edges: &[(usize, usize)]) -> [Tas
 /// decided to link.
 async fn race_blocks(
     clients: &[SurrealStore],
-    ids: &[TaskId; 6],
+    ids: &[TaskId],
     racers: &[(usize, usize)],
 ) -> Vec<(Option<Linked>, u32)> {
     let gate = Gate::new(racers.len());
@@ -1773,3 +1783,5 @@ fn a_racer_that_gave_up_is_settled_by_what_the_database_holds() {
 
 #[path = "concurrency/lease_race.rs"]
 mod lease_race;
+#[path = "concurrency/link_race.rs"]
+mod link_race;

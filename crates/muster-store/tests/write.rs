@@ -913,7 +913,7 @@ fn an_edit_with_the_same_key_is_replayed_not_applied_again() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn a_link_relates_bumps_both_ends_and_the_counter_and_records_both() {
+fn a_link_relates_bumps_both_ends_and_records_both() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
@@ -1087,7 +1087,7 @@ fn a_link_that_would_close_a_cycle_is_refused() {
 }
 
 #[test]
-fn an_unlink_removes_the_edge_bumps_both_ends_and_the_counter_and_records_both() {
+fn an_unlink_removes_the_edge_bumps_both_ends_and_records_both() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
