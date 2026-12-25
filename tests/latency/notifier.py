@@ -128,7 +128,8 @@ class Stack:
                "-p", f"MemoryMax={m['musterd_max']}",
                "-p", f"LoadCredential=musterd.pass:{self.path('cfg', 'musterd.pass')}",
                f"--setenv=HOME={self.path('home')}", f"--setenv=XDG_RUNTIME_DIR={self.path('run')}",
-               "--setenv=RUST_LOG=info", *self.faketime_env(), "--",
+               "--setenv=RUST_LOG=info", "--setenv=MALLOC_ARENA_MAX=2",  # as deploy/systemd/musterd.service
+               *self.faketime_env(), "--",
                m["musterd"], "--config", self.path("cfg", "musterd.toml"), "serve"]
         subprocess.run(cmd, check=True)
 
