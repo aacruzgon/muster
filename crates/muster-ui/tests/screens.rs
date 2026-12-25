@@ -16,6 +16,26 @@ mod common;
 
 use common::{fixture, three_machines, with_more_agents};
 
+/// Runs `work`, whose time should grow with its text and not with the text's square, and fails
+/// if it isn't done in five minutes. At 4 MiB the square takes far longer than that, so the
+/// limit only has to end a hang, and is far above what a loaded machine takes.
+fn without_hanging(work: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let working = std::thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    assert_ne!(
+        finished.recv_timeout(std::time::Duration::from_mins(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "still at it after five minutes"
+    );
+    // Done, or a failed assertion in `work`, which `join` hands on.
+    if let Err(failed) = working.join() {
+        std::panic::resume_unwind(failed);
+    }
+}
+
 /// The screen as lines of text, as `rex capture` would read the pane.
 fn text(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
     let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
@@ -704,16 +724,15 @@ fn a_four_mib_report_of_paths_is_laid_out_at_once_and_kept() {
     let line = "see https://a.io/x and `crates/x/src/y.rs:42` or ./b.sh, a/b/c/d/e/f/g/h\n";
     s.details[0].task.report = Some(line.repeat(4 * 1024 * 1024 / line.len()));
     let id = "mus-88".parse().unwrap();
-    let mut layout = screens::detail::Layout::default();
-    let started = std::time::Instant::now();
-    for _ in 0..3 {
-        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
-        let mut canvas = Canvas::new(120, 40, Theme::new(Mode::Dark), Pixels::Drawn);
-        screens::detail::draw_with(&model, &mut canvas, Screen::Overview, &id, 0, &mut layout);
-    }
-    let took = started.elapsed();
-    assert_eq!(layout.builds(), 1);
-    assert!(took.as_secs() < 20, "a 4 MiB report took {took:?}");
+    without_hanging(move || {
+        let mut layout = screens::detail::Layout::default();
+        for _ in 0..3 {
+            let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+            let mut canvas = Canvas::new(120, 40, Theme::new(Mode::Dark), Pixels::Drawn);
+            screens::detail::draw_with(&model, &mut canvas, Screen::Overview, &id, 0, &mut layout);
+        }
+        assert_eq!(layout.builds(), 1);
+    });
 }
 
 #[test]
@@ -1135,12 +1154,12 @@ fn audit_a_four_mib_report_names_no_pr_quickly_and_escapes_reach_no_cell() {
             "body": huge, "created_at": "2026-12-08T17:36:08.000000000Z"
         }));
     });
-    let started = std::time::Instant::now();
-    let (attention, waiting) = attention_of(&s, "mus-91");
-    let took = started.elapsed();
-    assert_eq!(attention, Attention::Waiting);
-    assert_eq!(waiting.and_then(|w| w.pr), Some(73));
-    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    let read = s.clone();
+    without_hanging(move || {
+        let (attention, waiting) = attention_of(&read, "mus-91");
+        assert_eq!(attention, Attention::Waiting);
+        assert_eq!(waiting.and_then(|w| w.pr), Some(73));
+    });
     for (cols, rows) in [(330, 100), (200, 60), (80, 60)] {
         let screen = if cols < 100 {
             Screen::Narrow

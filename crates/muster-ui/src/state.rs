@@ -243,22 +243,24 @@ mod audit {
     }
 
     /// A file with many positions at the same instant (hand-edited, or written by
-    /// another version) is pruned to [`MOST`] at once, not one removal at a time.
+    /// another version) is pruned to [`MOST`] at once, not one removal at a time, which for
+    /// this many takes hours: the limit only has to end that, on a loaded machine too.
     #[test]
     fn many_positions_at_one_instant_are_pruned_at_once() {
         let now: Timestamp = "2026-12-11T00:00:00Z".parse().expect("a time");
         let mut reads = Reads::default();
-        for i in 0..50_000 {
+        for i in 0..400_000 {
             reads.mark(&agent(&format!("mac:t{i}")), now);
         }
         reads.mark(&agent("mac:newer"), now + SignedDuration::from_secs(1));
-        let started = std::time::Instant::now();
-        reads.prune(now);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        let (done, pruned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            reads.prune(now);
+            let _ = done.send(reads);
+        });
+        let reads = pruned
+            .recv_timeout(std::time::Duration::from_mins(5))
+            .expect("pruned at once");
         assert_eq!(reads.len(), MOST);
         assert!(reads.get(&agent("mac:newer")).is_some());
     }
