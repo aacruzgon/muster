@@ -523,14 +523,16 @@ impl DrawnAt {
         }
     }
 
-    /// The start of a window that slides along with the clock, `since` as of the last
-    /// poll, as the graphics draw it: when its minute began, in a live view.
-    pub fn start(self, since: Timestamp) -> Timestamp {
+    /// The start of a window that slides along with the clock, `since` when it was read at
+    /// `read_at`, as the graphics draw it. In a live view it moves on with [`DrawnAt::from`],
+    /// not with the poll that reads it next, which would step it a second time.
+    pub fn start(self, since: Timestamp, read_at: Timestamp) -> Timestamp {
         if self.from == self.to {
-            since
-        } else {
-            Self::minute_of(since).from
+            return since;
         }
+        self.from
+            .checked_sub(read_at.duration_since(since))
+            .map_or(since, |start| Self::minute_of(start).from)
     }
 }
 

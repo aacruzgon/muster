@@ -232,7 +232,14 @@ fn share(m: &Model<'_>, d: &Debrief, at: Timestamp) -> f64 {
     // Your last look stands still; the last day slides with every poll.
     let start = match d.anchor {
         Anchor::LastRead { .. } => d.since,
-        Anchor::NoReadPosition => m.drawn_at.start(d.since),
+        Anchor::NoReadPosition => {
+            let read_at = match &m.snapshot.history {
+                Some(Answer::Answered(history)) => history.read_at,
+                _ => None,
+            };
+            let read_at = read_at.unwrap_or(m.snapshot.taken_at);
+            m.drawn_at.start(d.since, read_at)
+        }
     };
     let span = m.drawn_at.to.duration_since(start).as_secs_f64();
     if span <= 0.0 {

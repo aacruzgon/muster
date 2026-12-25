@@ -338,6 +338,8 @@ struct View {
     pace: Pace,
     /// Writes to the pane.
     write: fn(&str) -> std::io::Result<()>,
+    /// Says what time it is, for a live view.
+    clock: fn() -> Timestamp,
     /// A note in the key row, and until when it shows.
     note: Option<(String, Instant)>,
     drawn_second: i64,
@@ -665,6 +667,7 @@ impl View {
             painter: Painter::new(files),
             pace: Pace::default(),
             write: out::write,
+            clock: Timestamp::now,
             note: options.warning.as_deref().map(warning_note),
             drawn_second: 0,
             signal: None,
@@ -1682,25 +1685,11 @@ impl View {
 
     /// The escapes of the next frame, and what the trace says of it; the frame is
     /// then the one shown.
-    fn compose(&mut self) -> anyhow::Result<Composed> {
-        // A snapshot file is a still view, shown at its own time; the server's answers
-        // are shown against the clock, so their ages keep counting: the words' each
-        // second, the graphics' each minute.
-        if self.fresh.is_some() {
-            let now = Timestamp::now();
-            self.compose_at(now, DrawnAt::minute_of(now))
-        } else {
-            let now = self.snapshot.taken_at;
-            self.compose_at(now, DrawnAt::exactly(now))
-        }
-    }
-
-    /// [`View::compose`] with the words as of `now` and the graphics as of `drawn_at`.
     #[expect(
         clippy::too_many_lines,
         reason = "one frame, from what is on top to the escapes, in the order it is drawn"
     )]
-    fn compose_at(&mut self, now: Timestamp, drawn_at: DrawnAt) -> anyhow::Result<Composed> {
+    fn compose(&mut self) -> anyhow::Result<Composed> {
         let started = Instant::now();
         let mut took = Took::default();
         let size = self.size;
@@ -1710,6 +1699,16 @@ impl View {
             self.screen.text_form()
         } else {
             self.screen
+        };
+        // A snapshot file is a still view, shown at its own time; the server's answers
+        // are shown against the clock, so their ages keep counting: the words' each
+        // second, the graphics' each minute.
+        let (now, drawn_at) = if self.fresh.is_some() {
+            let now = (self.clock)();
+            (now, DrawnAt::minute_of(now))
+        } else {
+            let now = self.snapshot.taken_at;
+            (now, DrawnAt::exactly(now))
         };
         if let Some((id, _)) = &self.opened {
             let id = id.clone();
@@ -2643,6 +2642,9 @@ mod tests {
     thread_local! {
         /// What this test's view has written.
         static WRITTEN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        /// What time it is for this test's view, when it is live.
+        static CLOCK: std::cell::Cell<jiff::Timestamp> =
+            const { std::cell::Cell::new(jiff::Timestamp::UNIX_EPOCH) };
     }
 
     /// What this test's view has written since the last call.
@@ -2698,6 +2700,7 @@ mod tests {
                 WRITTEN.with_borrow_mut(|written| written.push_str(text));
                 Ok(())
             },
+            clock: || CLOCK.get(),
             note: warning.map(warning_note),
             drawn_second: 0,
             signal: None,
@@ -3310,10 +3313,13 @@ mod tests {
     /// How many images the clock's frame at `now` sends, late ones included.
     fn sent_at(view: &mut View, now: jiff::Timestamp) -> usize {
         view.pace.asked = None;
-        let mut out = view
-            .compose_at(now, DrawnAt::minute_of(now))
-            .expect("a frame")
-            .out;
+        sent(view, now)
+    }
+
+    /// How many images the next frame, at `now`, sends, late ones included.
+    fn sent(view: &mut View, now: jiff::Timestamp) -> usize {
+        CLOCK.set(now);
+        let mut out = view.compose().expect("a frame").out;
         made(view);
         view.place(&mut out, &mut super::Took::default());
         out.matches("a=T,").count()
@@ -3324,6 +3330,7 @@ mod tests {
     fn idle(text: &str, cols: u16) -> (View, jiff::Timestamp) {
         let mut view = drawn(&super::Files::default());
         view.snapshot = serde_json::from_str(text).expect("the fixture");
+        view.fresh = Some(std::sync::Arc::default());
         view.size.cols = cols;
         view.size.width_px = cols * 14;
         // Nothing polls here, and an answer past its time is another screen.
@@ -3379,32 +3386,57 @@ mod tests {
     }
 
     /// With nothing read yet the debrief's window is the last day, which slides with every
-    /// poll: its lanes still step once a minute.
+    /// poll: its lanes step with the clock's minute, and not again at the first poll after
+    /// it.
     #[test]
-    fn a_debrief_of_the_last_day_sends_no_image_at_each_poll() {
+    fn a_debrief_of_the_last_day_steps_with_the_clock_and_not_with_the_polls() {
+        use crate::snapshot::{Answer, HISTORY_DEFAULT};
         use jiff::SignedDuration;
 
         let left = include_str!("../../tests/fixtures/since-you-left.json");
         let (mut view, minute) = idle(left, 200);
         view.key('6');
-        let mut poll = |second| {
+        view.snapshot.you.as_mut().expect("you").last_read = None;
+        // One claim is held from before the window, with nothing in it.
+        let tasks = &mut view.snapshot.tasks;
+        let (held, claim) = tasks
+            .iter_mut()
+            .find_map(|t| Some((t.id.clone(), t.claim.as_mut()?)))
+            .expect("a claim");
+        claim.claimed_at -= SignedDuration::from_hours(48);
+        let mut at = |second, polled: bool| {
             let now = minute + SignedDuration::from_secs(second);
-            if let Some(you) = &mut view.snapshot.you {
-                you.last_read = None;
-            }
-            match &mut view.snapshot.history {
-                Some(crate::snapshot::Answer::Answered(h)) => {
-                    h.since = now - crate::snapshot::HISTORY_DEFAULT;
-                }
-                other => panic!("no history: {other:?}"),
+            if polled {
+                let Some(Answer::Answered(h)) = &mut view.snapshot.history else {
+                    panic!("no history");
+                };
+                h.tasks.retain(|t| t.task != held);
+                h.since = now - HISTORY_DEFAULT;
+                h.read_at = Some(now);
             }
             sent_at(&mut view, now)
         };
-        assert!(poll(8) > 0);
+        assert!(at(8, true) > 0);
         for second in [18, 28, 58] {
-            assert_eq!(poll(second), 0, "second {second}");
+            assert_eq!(at(second, true), 0, "the poll at second {second}");
         }
-        assert!(poll(68) > 0);
+        assert!(at(60, false) > 0, "the minute's end");
+        for second in [68, 78, 118] {
+            assert_eq!(at(second, true), 0, "the poll at second {second}");
+        }
+    }
+
+    /// A key's frame drops the image it replaces, so one of the same pixels is sent again
+    /// rather than left out: its place would be empty.
+    #[test]
+    fn a_keys_frame_sends_an_image_again_though_its_pixels_were_there() {
+        let (mut view, minute) = idle(include_str!("../../tests/fixtures/needs-you.json"), 200);
+        let flat = *view.snapshot.samples.last().expect("a sample");
+        view.snapshot.samples = vec![flat; 12];
+        assert!(sent_at(&mut view, minute) > 0);
+        view.snapshot.samples.push(flat);
+        view.pace.asked = Some(Instant::now());
+        assert!(sent(&mut view, minute) > 0, "their places are empty");
     }
 
     /// A poll that finds the vitals where they were draws the same flat lines, and sends
@@ -3417,6 +3449,9 @@ mod tests {
         assert!(sent_at(&mut view, minute) > 0);
         view.snapshot.samples.push(flat);
         assert_eq!(sent_at(&mut view, minute), 0);
+        // Nor is it drawn once more to see that.
+        let again = view.compose().expect("a frame");
+        assert_eq!(again.took.render, std::time::Duration::ZERO);
         let mut slower = flat;
         slower.read_p95_ms = slower.read_p95_ms.map(|ms| ms * 2.0);
         view.snapshot.samples.push(slower);
