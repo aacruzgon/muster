@@ -995,11 +995,54 @@ fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
         seed("a").await;
         // None is old, and none is read.
         assert_eq!(purge("cbor::encode", Timestamp::UNIX_EPOCH).await, (0, 0));
-        // All are: 6 large read alone, then 1, 2, 4, 8 and 16 small.
-        assert_eq!(purge("cbor::encode", Timestamp::now()).await, (37, 11));
+        // All are: 6 large read alone, then 1, 2, 4, 8 and 11 small, which end the first page
+        // of 32 ids, and the 5 of the second.
+        assert_eq!(purge("cbor::encode", Timestamp::now()).await, (37, 12));
         // 6 large deleted alone, then the small together.
         seed("b").await;
         assert_eq!(purge("DELETE $copies", Timestamp::now()).await, (37, 7));
+        // No page of ids is larger than 32: SurrealDB reads each of its copies from disk,
+        // whole, so a page of 500 large ones passed any deadline (GitHub #987).
+        seed("c").await;
+        let pages = "SELECT VALUE id FROM background_change";
+        assert_eq!(purge(pages, Timestamp::now()).await, (37, 2));
+    });
+}
+
+/// Each transaction of the purge has a deadline of its own, longer than a store call's: its page
+/// of ids, its read of their ages and its delete all read copies whole, and 100 of 40 MB took one
+/// past the call's 2 seconds, at every pass (GitHub #987). Each is held here for longer than the
+/// store's whole deadline.
+#[test]
+fn a_slow_purge_finishes_past_the_stores_deadline() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store().await else {
+            return;
+        };
+        let needles = [
+            "SELECT VALUE id FROM background_change",
+            "cbor::encode",
+            "DELETE $copies",
+        ];
+        for (second, needle) in (0..).zip(needles) {
+            seed_event_of_bytes(&server, &format!("old{second}"), second, 1_000).await;
+            let (proxy, held) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(needle))
+                    .await
+                    .unwrap();
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            options.transaction_timeout = DEADLINE;
+            let store = SurrealStore::open(options).await.unwrap();
+            let slow = async {
+                tokio::time::sleep(DEADLINE + Duration::from_millis(500)).await;
+                held.release(1 << 20);
+            };
+            let (purged, ()) = tokio::join!(store.purge_feed_copies(Timestamp::now()), slow);
+            assert_eq!(purged.expect(needle), 1);
+            assert!(held.arrived() > 0, "{needle}: held");
+        }
     });
 }
 

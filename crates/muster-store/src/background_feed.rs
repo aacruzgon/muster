@@ -3,6 +3,7 @@
 //! to read the original tables. All paging and the follower's overlap rules still apply.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{ProjectKey, Versionstamp};
@@ -272,10 +273,18 @@ async fn legacy(
         .collect())
 }
 
-/// How many copies' ids [`purge`] reads at a time, and the most it deletes in one transaction.
-const PURGE_PAGE: usize = 500;
+/// How many copies' ids [`purge`] reads at a time. SurrealDB reads each of them from disk whole
+/// ([`COPIES_AFTER`]), so a page takes as long as its copies are large: 32 of 40 MB took 1.7 s,
+/// and 100 passed the store's 2 seconds (GitHub #987).
+const PURGE_PAGE: usize = 32;
+/// The most copies one transaction deletes.
+const PURGE_BATCH: usize = 500;
 /// The most copies one transaction reads whole for their age.
 const PURGE_READ: usize = 16;
+/// How long each of the purge's transactions may take, its retries included. More than a store
+/// call's [`crate::ConnectOptions::transaction_timeout`], since each reads copies whole: a page
+/// of 32 copies of 40 MB took 1.7 s, and the ages of 16 up to 2.7 s (GitHub #987).
+const PURGE_TIMEOUT: Duration = Duration::from_secs(8);
 
 const AFTER_TIME: Param = Param::new("after_time");
 const AFTER_KEY: Param = Param::new("after_key");
@@ -307,12 +316,13 @@ const COPIES_AGES: &str = "RETURN array::map($copies, |$id| \
 const DELETE_COPIES: &str = "DELETE $copies RETURN VALUE record::id($before.id)[1]";
 
 /// [`crate::Store::purge_feed_copies`]: finds the old copies by the time in their ids
-/// ([`COPIES_AFTER`]) and deletes them, up to [`PURGE_PAGE`] or a feed page's budget
+/// ([`COPIES_AFTER`]) and deletes them, up to [`PURGE_BATCH`] or a feed page's budget
 /// ([`page_budget`]) of them in a transaction. The young ones aren't read, but for those made
 /// before migration 0017, whose ids have no time: the last of them goes 30 days after it.
+/// Each transaction has [`PURGE_TIMEOUT`].
 ///
 /// A copy holds its event whole, and SurrealDB reads it whole for its age, its size or its
-/// delete. So the pages hold only ids, and the ages are read a few a transaction: one alone, then
+/// delete. So the pages are small and hold only ids, and the ages are read a few a transaction: one alone, then
 /// twice as many each time, up to [`PURGE_READ`], and one again after copies past the budget. A
 /// page of 500 whole copies had no bound in bytes, and 40 of 40 MB took SurrealDB near its
 /// `MemoryMax=1536M`.
@@ -377,7 +387,7 @@ fn next_batch(batch: usize, sizes: impl Iterator<Item = u64>, budget: u64) -> us
     }
 }
 
-/// The old copies found and not yet deleted: at most [`PURGE_PAGE`], and `budget` bytes unless
+/// The old copies found and not yet deleted: at most [`PURGE_BATCH`], and `budget` bytes unless
 /// it is one.
 #[derive(Debug)]
 struct OldCopies {
@@ -399,7 +409,7 @@ impl OldCopies {
     /// deleted now, and holds it alone.
     fn push(&mut self, copy: RecordId, bytes: u64) -> Option<Vec<RecordId>> {
         let full = !self.ids.is_empty()
-            && (self.ids.len() >= PURGE_PAGE || self.bytes.saturating_add(bytes) > self.budget);
+            && (self.ids.len() >= PURGE_BATCH || self.bytes.saturating_add(bytes) > self.budget);
         let out = full.then(|| {
             self.bytes = 0;
             core::mem::take(&mut self.ids)
@@ -427,7 +437,7 @@ async fn copies_after(
 ) -> StoreResult<Vec<RecordId>> {
     let [at, key] = after;
     store
-        .read(|tx| async move {
+        .read_within(PURGE_TIMEOUT, |tx| async move {
             let copies = Stmt::new(COPIES_AFTER)
                 .bind(AFTER_TIME, at.clone())
                 .bind(AFTER_KEY, key.clone())
@@ -446,7 +456,7 @@ async fn copies_ages(
     before: Datetime,
 ) -> StoreResult<Vec<Option<CopyAge>>> {
     store
-        .read(|tx| async move {
+        .read_within(PURGE_TIMEOUT, |tx| async move {
             let ages = Stmt::new(COPIES_AGES)
                 .bind(COPIES, copies.to_vec())
                 .bind(BEFORE, before);
@@ -459,7 +469,7 @@ async fn copies_ages(
 /// Deletes `copies` in one transaction, and answers how many were still there.
 async fn delete_copies(store: &SurrealStore, copies: &[RecordId]) -> StoreResult<u64> {
     let gone = store
-        .write(|tx| async move {
+        .write_within(PURGE_TIMEOUT, |tx| async move {
             let delete = Stmt::new(DELETE_COPIES).bind(COPIES, copies.to_vec());
             let result = async {
                 let gone: Vec<Value> = tx.run(delete).await?.take(0)?;
@@ -479,7 +489,7 @@ mod tests {
     use muster_core::ProjectKey;
     use surrealdb::types::{RecordId, SurrealValue, Value};
 
-    use super::{COPIES_AFTER, ChangeRow, OldCopies, PURGE_PAGE, PURGE_READ, compact, next_batch};
+    use super::{COPIES_AFTER, ChangeRow, OldCopies, PURGE_BATCH, PURGE_READ, compact, next_batch};
 
     /// The page of the purge names the bare `id`: with anything else, `record::id(id)` too,
     /// SurrealDB 4.0.1 reads its 500 copies whole, up to 60 MiB each (GitHub #956). Its plan is
@@ -517,7 +527,7 @@ mod tests {
         assert_eq!(batches(&[40 * MB; 3]), [1, 1, 1]);
         assert_eq!(batches(&[3 * MB; 5]), [2, 2, 1]);
         assert_eq!(batches(&[100, 40 * MB, 100]), [1, 1, 1]);
-        assert_eq!(batches(&[100; PURGE_PAGE + 1]), [PURGE_PAGE, 1]);
+        assert_eq!(batches(&[100; PURGE_BATCH + 1]), [PURGE_BATCH, 1]);
     }
 
     fn row(changes: Vec<serde_json::Value>) -> ChangeRow {
