@@ -88,7 +88,7 @@ fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
 }
 
 fn available_shells() -> impl Iterator<Item = &'static str> {
-    ["/bin/sh", "/bin/dash", "/bin/bash"]
+    ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/ksh"]
         .into_iter()
         .filter(|shell| Path::new(shell).exists())
 }
@@ -96,6 +96,7 @@ fn available_shells() -> impl Iterator<Item = &'static str> {
 /// A command that exits the moment it gets `SIGTERM` can be gone, reaped by the shell, before
 /// the interrupted `wait` returns; the shim still passes on its status, not the 143 of the
 /// interrupted `wait`. Under every `sh` at hand: macOS's is bash, the PC's (and CI's) dash.
+/// ksh93, which gives 1 for the interrupted `wait`, is run too, where there is one.
 #[test]
 fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh() {
     for shell in available_shells() {
@@ -108,6 +109,26 @@ fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh(
             );
             let status = stop(&mut shim, &command);
             assert_eq!(status.code(), Some(3), "under {shell}");
+        }
+    }
+}
+
+/// A command that a signal kills ends the shim with exit status `128 + signal`, not with the
+/// signal: ksh93 reports 256 + signal, which its `exit` turns into the signal.
+#[test]
+fn a_command_killed_by_a_signal_is_passed_on_as_128_plus_the_signal() {
+    for shell in available_shells() {
+        for (name, number) in [("TERM", 15), ("KILL", 9)] {
+            let status = Command::new(shell)
+                .arg(deploy("launchd/launchd-run"))
+                .args(["/bin/sh", "-c", &format!("kill -{name} $$")])
+                .status()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(128 + number),
+                "under {shell}, SIG{name}: {status:?}"
+            );
         }
     }
 }
