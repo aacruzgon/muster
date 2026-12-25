@@ -408,29 +408,55 @@ pub fn read(
         .into_iter()
         .filter(|status| *status != DisplayStatus::Closed)
         .collect();
-    let projects = read_projects_with(
+    Answer::of(read_either_with(
         |project, hops| client.project_graph(project, &open, Some(hops)),
-        &snapshot.tasks,
-        snapshot.taken_at,
-        hops,
-        previous,
-    );
-    match projects {
-        Err(e) if no_route(&e) => {}
-        read => return Answer::of(read),
-    }
-    Answer::of(read_with(
         |id, depth| {
             client.read(
                 &format!("/tasks/{id}/graph"),
                 &[("depth", &depth.to_string())],
             )
         },
-        &snapshot.tasks,
-        &snapshot.ready,
-        snapshot.taken_at,
+        snapshot,
+        hops,
         previous,
     ))
+}
+
+/// [`read_projects_with`] `project`, or from a server that has no such route [`read_with`]
+/// `task`. While the tasks' graphs of `previous` all stand, the server isn't asked for a
+/// project's again, so a still board costs an older server no request; the next change on it
+/// finds out whether the server has been updated.
+///
+/// # Errors
+/// As the one of the two whose answer it is.
+pub fn read_either_with(
+    project: impl FnMut(&ProjectKey, u8) -> Result<ProjectGraph, ClientError>,
+    task: impl FnMut(&TaskId, u32) -> Result<Graph, ClientError>,
+    snapshot: &Snapshot,
+    hops: u8,
+    previous: Option<&GraphRead>,
+) -> Result<GraphRead, ClientError> {
+    let (tasks, ready, now) = (&snapshot.tasks, &snapshot.ready, snapshot.taken_at);
+    if !previous.is_some_and(|p| all_stand(p, tasks, ready, now)) {
+        match read_projects_with(project, tasks, now, hops, previous) {
+            Err(e) if no_route(&e) => {}
+            read => return read,
+        }
+    }
+    read_with(task, tasks, ready, now, previous)
+}
+
+/// Whether `previous` is of tasks' graphs, and has each that [`read_with`] would read, still
+/// as it was.
+fn all_stand(previous: &GraphRead, tasks: &[TaskView], ready: &[TaskId], now: Timestamp) -> bool {
+    let revs: BTreeMap<&TaskId, Revision> = tasks.iter().map(|t| (&t.id, t.rev)).collect();
+    let held: BTreeMap<&TaskId, &RootRead> = previous.roots.iter().map(|r| (&r.root, r)).collect();
+    let mut wanted = roots(tasks, ready, now).into_iter().take(GRAPH_ROOTS);
+    !held.is_empty()
+        && wanted.all(|t| {
+            held.get(&t.id)
+                .is_some_and(|kept| unchanged(kept, &revs, is_closed(t)))
+        })
 }
 
 /// What the view shows after `read`: a failed one leaves the graphs of `kept`, with why,

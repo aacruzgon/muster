@@ -1401,6 +1401,48 @@ fn with_no_answer_from_the_server_no_more_projects_are_asked_for() {
     assert_eq!(asked, 1);
 }
 
+/// An older server has no project's graph: it is asked for one again only when a task's graph
+/// has to be read anyway, and once it has the route the projects' are read.
+#[test]
+fn an_older_servers_still_board_costs_no_request() {
+    let mut w = pairs(2);
+    let pass = |w: &World, older: bool, previous: Option<&GraphRead>| {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut s = w.snapshot();
+        s.graph = None;
+        let read = frontier::read_either_with(
+            |project, hops| {
+                asked.borrow_mut().push(project.to_string());
+                if older {
+                    let none = Problem::new(ExitCode::NotFound, "no such route").unwrap();
+                    return Err(ClientError::Server(none));
+                }
+                Ok(w.project_graph(project, hops, 2048))
+            },
+            |id, depth| {
+                asked.borrow_mut().push(id.to_string());
+                Ok(w.graph(id, depth))
+            },
+            &s,
+            2,
+            previous,
+        );
+        (read.unwrap(), asked.into_inner())
+    };
+    let (first, asked) = pass(&w, true, None);
+    assert_eq!(asked, ["mus", "mus-1", "mus-2"]);
+    let (still, asked) = pass(&w, true, Some(&first));
+    assert_eq!(asked, [""; 0]);
+    assert_eq!(still, first);
+    w.tasks[0]["rev"] = json!(4);
+    let (moved, asked) = pass(&w, true, Some(&still));
+    assert_eq!((asked.len(), asked[0].as_str()), (2, "mus"));
+    w.tasks[0]["rev"] = json!(5);
+    let (updated, asked) = pass(&w, false, Some(&moved));
+    assert_eq!(asked, ["mus"]);
+    assert_eq!((updated.projects.len(), updated.roots.len()), (1, 0));
+}
+
 /// `app-1` blocks `web-1`. A change of `app-1` has both read again: when only the first read
 /// succeeds, the next pass asks for the other, though nothing has moved since.
 #[test]
