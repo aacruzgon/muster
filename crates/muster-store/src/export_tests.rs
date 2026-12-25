@@ -302,7 +302,7 @@ fn uwb(n: u32) -> TaskId {
 ///
 /// No clock times the writes, which on a loaded machine are slow for their own reasons
 /// (GitHub #481). Nothing reads the export while they are made, so it can't end before its
-/// minute's bound. A write that waited for it would miss its own 2-second deadline and
+/// minute's bound. A write that waited for it would miss its own deadline and
 /// fail, or, waiting outside that deadline, get through only once the bound had ended the
 /// export, whose remaining pages would then be an error.
 async fn writes_between_pages_are_invisible(store: &SurrealStore) {
