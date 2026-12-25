@@ -3,8 +3,9 @@
 //! rule, 5 busy, 6 something that must be running can't be reached, 9 records that don't add
 //! up.
 
+use std::fmt::Write as _;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use muster_core::ExitCode;
 use muster_store::StoreError;
@@ -12,6 +13,7 @@ use muster_store::migrate::MigrateError;
 
 use crate::PasswordFileError;
 use crate::admin::archive::ArchiveIdsError;
+use crate::admin::migrate::Earlier;
 use crate::admin::socket::SocketError;
 use crate::admin::sql::SqlError;
 use crate::admin::surreal_cli::SurrealCliError;
@@ -90,12 +92,16 @@ pub(crate) enum AdminError {
         #[source]
         source: io::Error,
     },
-    /// A migration run stopped. The export taken before it, or before its first attempt if it is
-    /// a rerun, holds the database as it was.
-    #[error("the migration failed; the export taken before it is at {}", .export.display())]
+    /// The schema version can't be read. No export was taken and nothing was changed.
+    #[error("can't read the database's schema version; nothing was exported or changed")]
+    SchemaVersion(#[source] MigrateError),
+    /// A migration run stopped.
+    #[error("the migration failed; {}", to_restore(.export, .earlier))]
     Migrate {
-        /// The export.
+        /// The export this run took.
         export: PathBuf,
+        /// The earlier exports to go back to, if this run was a rerun.
+        earlier: Box<Earlier>,
         /// Why the runner stopped.
         #[source]
         source: MigrateError,
@@ -127,7 +133,7 @@ impl AdminError {
             Self::Sql(e) => e.exit_code(),
             Self::Store(e) => e.exit_code(),
             Self::ClockBehind => ExitCode::Busy,
-            Self::Migrate { source, .. } => match source {
+            Self::Migrate { source, .. } | Self::SchemaVersion(source) => match source {
                 MigrateError::Unavailable(_) => ExitCode::Unreachable,
                 _ => ExitCode::BadInput,
             },
@@ -145,6 +151,31 @@ impl AdminError {
             | Self::ArchiveIds(_) => ExitCode::BadInput,
         }
     }
+}
+
+/// Which export undoes a failed migration.
+fn to_restore(export: &Path, earlier: &Earlier) -> String {
+    let export = export.display();
+    let mut text = match &earlier.first {
+        None => format!("the export taken before it is at {export}"),
+        Some(first) => format!(
+            "this run's own export is at {export}, and the one from before the first attempt is at \
+             {}: restore that one, unless `musterd` ran after it was taken; then restore the \
+             first export taken since",
+            first.display()
+        ),
+    };
+    if let Some(before) = &earlier.before_restore {
+        // Writing into a `String` doesn't fail.
+        write!(
+            text,
+            " (an attempt from before the database was restored left {}, which holds nothing \
+             written since)",
+            before.display()
+        )
+        .ok();
+    }
+    text
 }
 
 #[cfg(test)]
@@ -190,6 +221,7 @@ mod tests {
             (
                 AdminError::Migrate {
                     export: socket.clone(),
+                    earlier: Box::default(),
                     source: MigrateError::BadRecord,
                 },
                 ExitCode::BadInput,
@@ -197,6 +229,7 @@ mod tests {
             (
                 AdminError::Migrate {
                     export: socket,
+                    earlier: Box::default(),
                     source: MigrateError::Unavailable("down".into()),
                 },
                 ExitCode::Unreachable,
