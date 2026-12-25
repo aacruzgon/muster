@@ -117,6 +117,22 @@ pub(crate) struct Hooked {
     pub(crate) failing_text_every: std::sync::atomic::AtomicUsize,
     /// How many reads of tasks' text it was asked for.
     pub(crate) text_reads: std::sync::atomic::AtomicUsize,
+    /// The reads of tasks and of their links, which say whether a task is ready.
+    readiness: Mutex<ReadinessReads>,
+}
+
+/// What [`Hooked`] counts of the reads of tasks and links, and what they do.
+#[derive(Debug, Default)]
+struct ReadinessReads {
+    /// How many there were.
+    made: usize,
+    /// How many are being answered, and the most there were at once.
+    running: usize,
+    most_at_once: usize,
+    /// How long each takes at least.
+    delay: Duration,
+    /// The task whose reads fail.
+    failing: Option<TaskId>,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -173,6 +189,7 @@ impl Hooked {
             failing_feed_starts: std::sync::atomic::AtomicUsize::new(0),
             failing_text_every: std::sync::atomic::AtomicUsize::new(0),
             text_reads: std::sync::atomic::AtomicUsize::new(0),
+            readiness: Mutex::new(ReadinessReads::default()),
         }
     }
 
@@ -184,6 +201,31 @@ impl Hooked {
             |n| n.checked_sub(1),
         )
         .is_ok()
+    }
+
+    fn readiness(&self) -> std::sync::MutexGuard<'_, ReadinessReads> {
+        self.readiness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a read of `id` or its links, for as long as it takes.
+    async fn readiness_read(&self, id: &TaskId) -> StoreResult<()> {
+        let (delay, failing) = {
+            let mut reads = self.readiness();
+            reads.made += 1;
+            reads.running += 1;
+            reads.most_at_once = reads.most_at_once.max(reads.running);
+            (reads.delay, reads.failing.as_ref() == Some(id))
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.readiness().running -= 1;
+        if failing {
+            return Err(muster_store::StoreError::Unavailable("no task".into()));
+        }
+        Ok(())
     }
 
     /// How many reads of the feed it answered.
@@ -264,6 +306,7 @@ impl Store for Hooked {
         read
     }
     async fn task(&self, id: &TaskId) -> StoreResult<Task> {
+        self.readiness_read(id).await?;
         self.inner.task(id).await
     }
     async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
@@ -278,6 +321,7 @@ impl Store for Hooked {
         self.inner.search(project, text, limit).await
     }
     async fn links(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<Vec<Link>> {
+        self.readiness_read(id).await?;
         self.inner.links(id, depth).await
     }
     async fn graph(
@@ -4014,6 +4058,18 @@ async fn the_lag_is_measured_from_the_commits_versionstamp() {
     assert_eq!(waiting, Duration::ZERO);
 }
 
+/// The notices of one change set, with what it left ready read first, as a page's are.
+async fn set_notices<'a>(
+    fx: &Fx,
+    histories: &mut super::Histories,
+    set: &'a ChangeSet,
+    subscriptions: &[Subscription],
+    now: Timestamp,
+) -> StoreResult<Vec<(NewNotice, Option<&'a HistoryEntry>)>> {
+    let ready = super::ready_after(&*fx.mem, set, subscriptions, now).await?;
+    super::changeset_notices(&*fx.mem, histories, set, &ready, subscriptions, now).await
+}
+
 #[tokio::test]
 async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
     let mut fx = Fx::new().await;
@@ -4029,12 +4085,12 @@ async fn imported_creations_stay_on_the_feed_but_send_no_ready_notice() {
     let set = sets.first_mut().unwrap();
     assert_eq!(set.entries[0].task.as_ref().unwrap().id, task);
     let mut read = super::Histories::default();
-    let normal = super::changeset_notices(&*fx.mem, &mut read, set, &subscriptions, now)
+    let normal = set_notices(&fx, &mut read, set, &subscriptions, now)
         .await
         .unwrap();
     assert_eq!(normal.len(), 1);
     set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
-    let quiet = super::changeset_notices(&*fx.mem, &mut read, set, &subscriptions, now)
+    let quiet = set_notices(&fx, &mut read, set, &subscriptions, now)
         .await
         .unwrap();
     assert_eq!(quiet.len(), 0);
@@ -4085,7 +4141,7 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
             EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened
         );
         entry.task = Some(if becomes_ready { &of_ready } else { &of_task }.clone());
-        let normal = super::changeset_notices(&*fx.mem, &mut read, &set, &subscriptions, now)
+        let normal = set_notices(&fx, &mut read, &set, &subscriptions, now)
             .await
             .unwrap();
         kinds.extend(normal.iter().map(|(n, _)| n.kind));
@@ -4101,7 +4157,7 @@ async fn no_event_an_import_wrote_makes_a_notice_of_any_kind() {
         );
         assert_eq!(normal.is_empty(), silent, "{verb:?}");
         set.entries[0].after.as_mut().unwrap()["imported"] = true.into();
-        let quiet = super::changeset_notices(&*fx.mem, &mut read, &set, &subscriptions, now)
+        let quiet = set_notices(&fx, &mut read, &set, &subscriptions, now)
             .await
             .unwrap();
         assert!(quiet.is_empty(), "{verb:?}: {quiet:?}");
@@ -4498,4 +4554,251 @@ async fn the_notifier_goes_on_past_a_read_cut_short() {
         notifier.read_page(fx.clock.now()).await.unwrap();
     }
     assert_eq!(notifier.feed.newest(), Some(newest));
+}
+
+// ---- What a change set costs (GitHub #260) --------------------------------------------
+
+/// A notifier that starts at the fixture's clock and reads a page when a test says.
+fn by_the_page(fx: &Fx) -> super::Notifier<Hooked> {
+    let start = Versionstamp::at(fx.clock.now()).unwrap();
+    let push = fx.state.config().push.webhook.clone();
+    let pusher = crate::push::Pusher::new(push, "rex-agent".into(), crate::push::PUSH_TIMEOUT);
+    super::Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher.unwrap()),
+        fx.cursor_path(),
+        super::Start::NoCursor {
+            from: start,
+            at: fx.clock.now(),
+        },
+        Arc::new(schedule(1_000, &[1_000])),
+    )
+}
+
+/// Closes `task` with a report, which the commit keeps as a note too.
+async fn close_with_report(fx: &mut Fx, who: &str, task: &TaskId, credential: Credential) {
+    let ctx = fx.ctx(who);
+    let request = CloseRequest {
+        report: Some("merged".into()),
+        ..Fx::close_request(task, credential)
+    };
+    let _ = fx.mem.close(&ctx, request, &rsp).await.unwrap();
+}
+
+/// A burst of creates and closes costs the store no read a change set when nobody would hear
+/// what it says: not whether a task is ready, with no subscription to `ready` in its project,
+/// nor who held a task closed with a report, which the close itself says. Read for each, a
+/// seed of 185,000 writes left the last notice 25 minutes late.
+#[tokio::test]
+async fn a_burst_nobody_subscribes_to_reads_nothing_for_each_change_set() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:closed", None, &[NoticeKind::Closed]).await;
+    fx.watch("mac:web", Some("web"), &[NoticeKind::Ready]).await;
+    let mut notifier = by_the_page(&fx);
+    for _ in 0..20 {
+        let _ = fx.task().await;
+    }
+    notifier.read_page(fx.state.now()).await.unwrap();
+    assert_eq!(fx.store.readiness().made, 0, "nobody hears `ready` in uwb");
+
+    let mut fx = Fx::new().await;
+    let mut notifier = by_the_page(&fx);
+    for _ in 0..20 {
+        let task = fx.task().await;
+        close_with_report(&mut fx, "mac:orch", &task, Credential::Force).await;
+    }
+    notifier.read_page(fx.state.now()).await.unwrap();
+    assert_eq!(fx.store.readiness().made, 0, "nobody hears `ready` at all");
+    let shows = fx.store.shows.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(shows, 0, "the close says who held the task");
+}
+
+/// With a subscription to `ready`, a page's reads run [`super::READS`] change sets at once, and
+/// its notices are still written in the feed's order, once each.
+#[tokio::test]
+async fn a_pages_readiness_is_read_together_and_told_in_order() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:orch", None, &[NoticeKind::Ready]).await;
+    let mut notifier = by_the_page(&fx);
+    let mut tasks = Vec::new();
+    for _ in 0..30 {
+        tasks.push(fx.task().await);
+    }
+    fx.store.readiness().delay = Duration::from_millis(20);
+    notifier.read_page(fx.state.now()).await.unwrap();
+    assert_eq!(fx.store.readiness().most_at_once, super::READS);
+    let told = fx.inbox("mac:orch").await;
+    let of: Vec<TaskId> = told.iter().filter_map(|n| n.task.clone()).collect();
+    assert_eq!(of, tasks);
+}
+
+/// A read that fails stops the page at its change set, though others read with it answered:
+/// those before it are told, those after it wait, and the next read tells them once, in order.
+#[tokio::test]
+async fn a_failed_read_of_readiness_stops_the_page_at_its_change_set() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:orch", None, &[NoticeKind::Ready]).await;
+    let mut notifier = by_the_page(&fx);
+    let mut tasks = Vec::new();
+    for _ in 0..super::READS * 2 {
+        tasks.push(fx.task().await);
+    }
+    let failing = super::READS + 3;
+    fx.store.readiness().failing = Some(tasks[failing].clone());
+    assert!(notifier.read_page(fx.state.now()).await.is_err());
+    let of = async || -> Vec<TaskId> {
+        let told = fx.inbox("mac:orch").await;
+        told.into_iter().filter_map(|n| n.task).collect()
+    };
+    assert_eq!(of().await, tasks[..failing]);
+    fx.store.readiness().failing = None;
+    notifier.read_page(fx.state.now()).await.unwrap();
+    assert_eq!(of().await, tasks);
+}
+
+/// The holder a commit's own events give a note is the one the task's whole history gives it,
+/// whoever held the task and however it was closed.
+#[tokio::test]
+async fn a_notes_holder_from_its_commit_is_its_historys() {
+    let mut fx = Fx::new().await;
+    let start = Versionstamp::at(fx.clock.now()).unwrap();
+    let unheld = fx.task().await;
+    close_with_report(&mut fx, "mac:orch", &unheld, Credential::Force).await;
+    let released = fx.task().await;
+    let granted = fx.claim("mac:w1", &released).await;
+    fx.note("mac:orch", &released).await;
+    let ctx = fx.ctx("mac:w1");
+    let _ = fx
+        .mem
+        .release(&ctx, &released, &granted.token, None, &rsp)
+        .await
+        .unwrap();
+    fx.note("mac:orch", &released).await;
+    close_with_report(&mut fx, "mac:orch", &released, Credential::Force).await;
+    let forced = fx.task().await;
+    let _ = fx.claim("mac:w2", &forced).await;
+    close_with_report(&mut fx, "mac:orch", &forced, Credential::Force).await;
+    let own = fx.task().await;
+    let granted = fx.claim("mac:w3", &own).await;
+    close_with_report(&mut fx, "mac:w3", &own, Credential::Token(granted.token)).await;
+
+    let mut holders = Vec::new();
+    for set in fx.mem.changes_since(start, super::PAGE).await.unwrap() {
+        for entry in set
+            .entries
+            .iter()
+            .filter(|e| e.verb == EventVerb::NoteAdded)
+        {
+            let about = entry.task.as_ref().unwrap();
+            let mut read = super::Histories::default();
+            let found = super::commit_holder(&*fx.mem, &mut read, &set, about)
+                .await
+                .unwrap();
+            // The commit's own first event names the holder it found, else the history before.
+            let mut before = muster_core::Past::default();
+            for event in fx.mem.events(&about.id).await.unwrap() {
+                if event.task.as_ref().unwrap().position.task_rev < about.position.task_rev {
+                    before.then(&event);
+                }
+            }
+            assert_eq!(found, before.holder, "{about:?}");
+            holders.push(found.map(|agent| agent.to_string()));
+        }
+    }
+    let of = |who: &str| Some(who.to_owned());
+    assert_eq!(
+        holders,
+        [None, of("mac:w1"), None, None, of("mac:w2"), of("mac:w3")]
+    );
+}
+
+/// Of a commit's events that set or end the claim, the last one before the note decides its
+/// holder. One after the note says nothing of it, so the history is read. No commit writes
+/// either order today: the change sets are made up.
+#[tokio::test]
+async fn a_notes_holder_is_from_the_last_event_before_it() {
+    let mut fx = Fx::new().await;
+    let start = Versionstamp::at(fx.clock.now()).unwrap();
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.note("mac:orch", &task).await;
+    let mut sets = fx.mem.changes_since(start, super::PAGE).await.unwrap();
+    let noted = sets.pop().unwrap();
+    let note = noted.entries[0].clone();
+    assert_eq!(note.verb, EventVerb::NoteAdded);
+    let at = |verb: EventVerb, seq: u16, after: serde_json::Value| {
+        let mut entry = note.clone();
+        entry.verb = verb;
+        entry.before = None;
+        entry.after = Some(after);
+        entry.task.as_mut().unwrap().position.seq = seq;
+        entry
+    };
+    let holder = async |entries: Vec<HistoryEntry>, seq: u16| {
+        let set = ChangeSet {
+            entries,
+            ..noted.clone()
+        };
+        let mut about = note.task.clone().unwrap();
+        about.position.seq = seq;
+        let mut read = super::Histories::default();
+        super::commit_holder(&*fx.mem, &mut read, &set, &about)
+            .await
+            .unwrap()
+    };
+    let by = |who: &str| serde_json::json!({"claim": {"agent": who}});
+    let open = serde_json::json!({"status": "open"});
+    let blocked = at(EventVerb::Blocked, 0, open.clone());
+    let claimed = at(EventVerb::Claimed, 1, by("mac:w2"));
+    let last = holder(
+        vec![blocked, claimed, at(EventVerb::NoteAdded, 2, open.clone())],
+        2,
+    );
+    assert_eq!(last.await, Some(agent("mac:w2")));
+    let closed = at(EventVerb::Closed, 1, open);
+    let history = holder(vec![note.clone(), closed], 0).await;
+    assert_eq!(history, Some(agent("mac:w1")), "the history's");
+}
+
+/// A close in one project leaves a task of another project ready, and only a subscription
+/// to that other project hears it, so the readiness is read for it.
+#[tokio::test]
+async fn a_close_tells_another_projects_subscriber() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:web", Some("web"), &[NoticeKind::Ready]).await;
+    let mut notifier = by_the_page(&fx);
+    let waiting = fx.task_in("web", TaskKind::Task, &[], None).await;
+    let blocker = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    notifier.read_page(fx.state.now()).await.unwrap();
+    assert!(fx.inbox("mac:web").await.is_empty(), "blocked when read");
+    fx.close("mac:orch", &blocker, Credential::Force).await;
+    notifier.read_page(fx.state.now()).await.unwrap();
+    let told = fx.inbox("mac:web").await;
+    assert_eq!(kinds(&told), [(NoticeKind::Ready, waiting.to_string())]);
+}
+
+/// Whether a run's move left its task ready is read only for a subscription to `ready` in the
+/// task's project: without one, the task itself is the only read of a task or its links.
+#[tokio::test]
+async fn a_runs_move_reads_readiness_only_for_who_hears_it() {
+    for (project, reads) in [("web", 1), ("uwb", 3)] {
+        let mut fx = Fx::new().await;
+        fx.watch("mac:reader", Some(project), &[NoticeKind::Ready])
+            .await;
+        let _ = fx.task().await;
+        let now = fx.clock.now();
+        let subscriptions = fx.mem.subscriptions(now).await.unwrap();
+        let sets = fx.mem.changes_since(Versionstamp::ZERO, super::PAGE).await;
+        let mut set = sets.unwrap().pop().unwrap();
+        let entry = &mut set.entries[0];
+        entry.verb = EventVerb::StepPassed;
+        entry.before = Some(serde_json::json!({"step": "build", "round": 1}));
+        entry.after = Some(serde_json::json!({"step": "ci", "round": 1, "ended": null}));
+        let mut read = super::Histories::default();
+        let entry = &set.entries[0];
+        let of_run =
+            super::run_event_notices(&*fx.store, &mut read, &set, entry, &subscriptions, now);
+        let _ = of_run.await.unwrap();
+        assert_eq!(fx.store.readiness().made, reads, "subscribed in {project}");
+    }
 }

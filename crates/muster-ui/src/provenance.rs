@@ -209,9 +209,9 @@ pub struct Reading {
     pub notes: bool,
     /// Its links: without them, whether it has an audit isn't known.
     pub links: bool,
-    /// When the notes shown are a busy poll's, or there are none for that: what to say
-    /// ([`Model::busy_notes`]).
-    pub notes_busy: Option<String>,
+    /// When the notes shown aren't as of now, or there are none as the server was busy:
+    /// what to say ([`Model::old_notes`]).
+    pub notes_as_of: Option<String>,
 }
 
 impl Reading {
@@ -224,7 +224,7 @@ impl Reading {
                     .iter()
                     .any(|d| d.task.id == *id && d.notes.is_some()),
             links: full.is_some() || focus::links_of(s, id).is_some(),
-            notes_busy: full.is_none().then(|| m.busy_notes(id, false)).flatten(),
+            notes_as_of: m.old_notes(id, full.is_some()),
         }
     }
 

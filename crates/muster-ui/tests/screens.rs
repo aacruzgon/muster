@@ -2301,3 +2301,157 @@ fn the_export_bullet_runs_to_the_age_that_fails() {
         );
     }
 }
+
+/// Draws one screen on a canvas.
+type Draw<'a> = &'a dyn Fn(&mut Canvas);
+
+/// Every key a key row shows answers a click as the key does, on every view and detail, at
+/// every width (GitHub #920): `j k` by halves, Escape as going back.
+#[test]
+fn every_key_shown_answers_a_click() {
+    use muster_ui::canvas::Target;
+    let s = fixture("agent-detail");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let draws: [(&str, Draw<'_>); 13] = [
+        ("overview", &|c| screens::draw(Screen::Overview, &model, c)),
+        ("overview as text", &|c| {
+            screens::draw(Screen::Narrow, &model, c);
+        }),
+        ("graph", &|c| screens::draw(Screen::Graph, &model, c)),
+        ("graph as text", &|c| {
+            screens::draw(Screen::GraphText, &model, c);
+        }),
+        ("agents", &|c| screens::draw(Screen::Agents, &model, c)),
+        ("agents as text", &|c| {
+            screens::draw(Screen::AgentsText, &model, c);
+        }),
+        ("inbox", &|c| screens::draw(Screen::Inbox, &model, c)),
+        ("inbox as text", &|c| {
+            screens::draw(Screen::InboxText, &model, c);
+        }),
+        ("health", &|c| screens::draw(Screen::Health, &model, c)),
+        ("debrief", &|c| screens::draw(Screen::Debrief, &model, c)),
+        ("task", &|c| {
+            let id = "mus-74".parse().unwrap();
+            screens::task::draw(&model, c, Screen::Inbox, &id, false, 0);
+        }),
+        ("agent", &|c| {
+            let id = "mac:r4-notifier".parse().unwrap();
+            screens::agent::draw(&model, c, Screen::Inbox, &id, false, 0);
+        }),
+        ("whole task", &|c| {
+            let id = "mus-74".parse().unwrap();
+            screens::detail::draw(&model, c, Screen::Inbox, &id, 0);
+        }),
+    ];
+    for (name, draw) in draws {
+        let widths = [20, 40, 54, 80, 100, 120, 150, 171, 240];
+        for (cols, rows) in widths.iter().flat_map(|c| [12, 13, 50].map(|r| (*c, r))) {
+            let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
+            draw(&mut canvas);
+            let f = canvas.finish();
+            let cap = f.theme.cell(Ink::Panel2);
+            let last = rows - 1;
+            let row = row_text(&f, last);
+            let mut keys = Vec::new();
+            for x in 0..cols {
+                let cell = &f.cells[(x, last)];
+                let key = cell.symbol().chars().next().unwrap();
+                if cell.bg != cap || key == ' ' {
+                    continue;
+                }
+                let target = f.target_at(x, last).map(|(_, t)| t.clone());
+                let wanted = match target {
+                    Some(Target::Back) => "esc".contains(key),
+                    ref t => *t == Some(Target::Key(key)),
+                };
+                assert!(
+                    wanted,
+                    "{name} at {cols}x{rows}: {key:?} does {target:?}\n{row}"
+                );
+                keys.push(key);
+            }
+            assert!(
+                keys.contains(&'q'),
+                "{name} at {cols}x{rows}: no way to quit\n{row}"
+            );
+            if !["overview", "overview as text"].contains(&name) && cols >= 40 {
+                // Back, or the overview: by the key row, or by the tab row.
+                let back = |t: &Target| matches!(t, Target::Back | Target::Key('1'));
+                assert!(
+                    f.hot.iter().any(|(_, t)| back(t)),
+                    "{name} at {cols}x{rows}\n{row}"
+                );
+            }
+        }
+    }
+}
+
+/// From every view, every other one is a click away, and so are the text form and reading
+/// now: in the tab row, or in the key row of a form that has none.
+#[test]
+fn every_view_is_a_click_from_every_other() {
+    use muster_ui::canvas::Target;
+    let s = fixture("since-you-left");
+    let views = [
+        (Screen::Overview, '1'),
+        (Screen::Narrow, '1'),
+        (Screen::Graph, '2'),
+        (Screen::GraphText, '2'),
+        (Screen::Agents, '3'),
+        (Screen::AgentsText, '3'),
+        (Screen::Inbox, '4'),
+        (Screen::InboxText, '4'),
+        (Screen::Health, '5'),
+        (Screen::Debrief, '6'),
+        (Screen::DebriefText, '6'),
+    ];
+    for (screen, here) in views {
+        for cols in [54, 60, 80, 99, 100, 105, 120, 171] {
+            let f = frame(&s, screen, cols, 50);
+            for key in ['1', '2', '3', '4', '5', '6', 't', 'r', 'q'] {
+                assert!(
+                    key == here || f.hot.iter().any(|(_, t)| *t == Target::Key(key)),
+                    "{screen:?} at {cols}: no click for {key}\n{}",
+                    row_text(&f, 49)
+                );
+            }
+        }
+    }
+}
+
+/// Health opened from a notice points at its check, says what it found, and names the way
+/// back, on a pane tall enough for every check and on one that lists only what isn't ok.
+#[test]
+fn health_points_at_the_check_a_notice_led_to() {
+    use muster_ui::canvas::Target;
+    let s = fixture("since-you-left");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let ok = model
+        .checks
+        .iter()
+        .find(|c| c.level == muster_api::CheckLevel::Ok && !c.detail.is_empty())
+        .expect("a check that is ok");
+    let start: String = ok.detail.chars().take(12).collect();
+    for (cols, rows) in [(171, 57), (171, 24), (80, 40)] {
+        let shown = |pointed: Option<&str>| {
+            let mut c = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
+            screens::health::draw_with(&model, &mut c, pointed);
+            let f = c.finish();
+            let page: Vec<String> = (0..rows).map(|y| row_text(&f, y)).collect();
+            (page.join("\n"), f)
+        };
+        let (page, f) = shown(Some(&ok.name));
+        let line = format!("› ✓ {}: {start}", ok.name);
+        assert!(page.contains(&line), "{cols}x{rows}: no {line:?}\n{page}");
+        assert!(f.hot.iter().any(|(_, t)| *t == Target::Back), "{page}");
+        let (page, f) = shown(None);
+        assert!(!page.contains('›'), "{page}");
+        assert!(!f.hot.iter().any(|(_, t)| *t == Target::Back), "{page}");
+        let (page, _) = shown(Some("no such check"));
+        assert!(
+            page.contains("no such check: not among the checks"),
+            "{page}"
+        );
+    }
+}

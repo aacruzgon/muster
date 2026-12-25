@@ -12,8 +12,8 @@ use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, chip, keys_and_address, more_marker, section, tab_row, team, too_narrow,
-    wrap,
+    Hint, NARROW_BELOW, Screen, chip, fitted_keys, may, more_marker, must, section, tab_row, team,
+    too_narrow, view_keys, wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
 use crate::frontier::{Band, Frontier, HOPS, Node, frontier};
@@ -92,48 +92,32 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         team::overview_line(m, c);
         draw_wide(m, c, picture, options)
     };
-    let keys: &[(&str, &str)] = if c.width() < NARROW_BELOW {
-        &[("1", "overview"), ("j", "down"), ("k", "up"), ("q", "quit")]
-    } else if text {
-        &[
-            ("1", "overview"),
-            ("+", "hops"),
-            ("-", "fewer"),
-            ("e", "expand"),
-            ("j", "down"),
-            ("k", "up"),
-            ("t", "text"),
-            ("q", "quit"),
-        ]
-    } else if c.width() < PANEL_AT {
-        &[
-            ("1", "overview"),
-            ("+", "hops"),
-            ("-", "fewer"),
-            ("c", "path"),
-            ("p", "panel"),
-            ("e", "expand"),
-            // `j` and `k` are where more rows are: beside how many.
-            ("t", "text"),
-            ("q", "quit"),
-        ]
+    let own = [
+        must("+", "more hops"),
+        must("-", "fewer"),
+        may("c", "critical path"),
+        may("p", "panel"),
+        must("e", "expand"),
+        may("j", "down"),
+        may("k", "up"),
+        may("t", "text form"),
+        may("r", "read now"),
+        must("q", "quit"),
+    ];
+    if text {
+        // The text form draws neither the path nor the panel, and what `j` and `k` do is
+        // beside how many more rows there are.
+        let [more, fewer, _, _, expand, ..] = own;
+        view_keys(c, screen, &[more, fewer, expand], screen.address());
     } else {
-        &[
-            ("1", "overview"),
-            ("4", "inbox"),
-            ("5", "health"),
-            ("6", "debrief"),
-            ("+", "more hops"),
-            ("-", "fewer"),
-            ("c", "critical path"),
-            ("e", "expand"),
-            ("j", "down"),
-            ("k", "up"),
-            ("t", "text form"),
-            ("q", "quit"),
-        ]
-    };
-    keys_and_address(c, keys, Screen::Graph.address());
+        // `p` only where the panel isn't always there.
+        let toggles = panel_toggles(c.width(), c.pixels());
+        let keys: Vec<Hint> = own
+            .into_iter()
+            .filter(|h| h.key != "p" || toggles)
+            .collect();
+        fitted_keys(c, &keys, screen.address());
+    }
     most
 }
 

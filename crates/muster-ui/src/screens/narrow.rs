@@ -51,7 +51,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     y = watching(m, c, col, y);
     let rows = since_you_left(m, c, col, y);
     board(m, c, col, y + 2 + rows);
-    key_row(c, Screen::Narrow);
+    key_row(c, Screen::Narrow, false);
 }
 
 /// The machines, the horizon and the vitals, which keep their place under the agents;

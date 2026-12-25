@@ -1,4 +1,4 @@
-//! The screens of the first read-only view (docs/ui/DESIGN.md, section 4): the
+//! The screens of the first view (docs/ui/DESIGN.md, section 4): the
 //! overview (wireframes 01 and 02, one view in two states), its narrow text form (11),
 //! and health (08). Each draws a [`Model`] on a [`Canvas`]; the persistent chrome (the
 //! tab row, the attention line and the key row) is shared.
@@ -8,8 +8,8 @@ pub mod agents;
 mod debrief;
 pub mod detail;
 pub mod graph;
-mod health;
-mod inbox;
+pub mod health;
+pub mod inbox;
 mod machines;
 mod narrow;
 mod overview;
@@ -120,7 +120,8 @@ fn too_narrow(c: &mut Canvas) -> bool {
     let narrow = c.width() < LEAST_COLS;
     if narrow {
         c.text(0, 0, "too narrow", Pen::new(Ink::Fg2));
-        c.text(0, 1, "q quits", Pen::new(Ink::Fg3));
+        let end = c.text(0, 1, "q quits", Pen::new(Ink::Fg3));
+        c.hot(Rect::new(0, 1, end, 1), Target::Key('q'));
     }
     narrow
 }
@@ -140,10 +141,10 @@ pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
         Screen::Agents | Screen::AgentsText => {
             agents::draw_with(model, canvas, screen, &mut agents::Options::default());
         }
-        Screen::Health => health::draw(model, canvas),
-        Screen::Inbox if canvas.width() < NARROW_BELOW => inbox::draw_narrow(model, canvas),
-        Screen::Inbox => inbox::draw(model, canvas),
-        Screen::InboxText => inbox::draw_narrow(model, canvas),
+        Screen::Health => health::draw_with(model, canvas, None),
+        Screen::Inbox | Screen::InboxText => {
+            inbox::draw_with(model, canvas, screen, &mut inbox::Options::default());
+        }
         Screen::Debrief if canvas.width() < NARROW_BELOW => debrief::draw_narrow(model, canvas),
         Screen::Debrief => debrief::draw(model, canvas),
         Screen::DebriefText => debrief::draw_narrow(model, canvas),
@@ -183,13 +184,32 @@ fn window(
 /// `↑ +2 more` over a scrolled list, `↓ +3 more` under it, with the key that shows
 /// them; a click does what the key does. Nothing when none is hidden that way.
 fn more_marker(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize, up: bool) {
+    let (arrow, key) = if up { ('↑', 'k') } else { ('↓', 'j') };
+    let text = format!("{arrow} +{hidden} more · {key}");
+    marker(c, Rect::new(x, y, w, 1), hidden, &text, Target::Key(key));
+}
+
+/// [`more_marker`] where `j` and `k` move a selection: a click scrolls instead, as the
+/// wheel does there, since the rows it counts are what a click on it asks for.
+fn scroll_marker(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize, up: bool) {
+    let (arrow, key, way) = if up {
+        ('↑', 'k', -1)
+    } else {
+        ('↓', 'j', 1)
+    };
+    let text = format!("{arrow} +{hidden} more · {key}");
+    marker(c, Rect::new(x, y, w, 1), hidden, &text, Target::Wheel(way));
+}
+
+/// `text`, which counts the `hidden` rows, and what a click on it does; nothing when none
+/// is hidden.
+fn marker(c: &mut Canvas, area: Rect, hidden: usize, text: &str, target: Target) {
     if hidden == 0 {
         return;
     }
-    let (arrow, key) = if up { ('↑', 'k') } else { ('↓', 'j') };
-    let text = format!("{arrow} +{hidden} more · {key}");
-    let end = c.text_in(x, y, &text, w, Pen::new(Ink::Fg2));
-    c.hot(Rect::new(x, y, end.saturating_sub(x), 1), Target::Key(key));
+    let end = c.text_in(area.x, area.y, text, area.width, Pen::new(Ink::Fg2));
+    let drawn = end.saturating_sub(area.x);
+    c.hot(Rect::new(area.x, area.y, drawn, 1), target);
 }
 
 /// The six views of the design, by key.
@@ -214,13 +234,17 @@ fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
     let x = c.text_right(x.saturating_sub(2), 0, &state, Pen::new(ink));
     let limit = c.text_right(x, 0, dot, Pen::new(ink)).saturating_sub(2);
     let mut x = c.text_in(1, 0, "muster", limit.saturating_sub(1), Pen::bold(Ink::Fg));
-    x = c.text_in(
-        x,
-        0,
-        "  all projects ",
-        limit.saturating_sub(x),
-        Pen::new(Ink::Fg2),
-    );
+    // Each tab stays where a click finds it: what names the projects goes first, then the
+    // tabs' names.
+    let scope = "  all projects ";
+    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
+    let named: u16 = TABS.iter().map(|(label, _)| cells(label) + 3).sum::<u16>() - 2;
+    if x + cells(scope) + named <= limit {
+        x = c.text(x, 0, scope, Pen::new(Ink::Fg2));
+    } else if x + named > limit {
+        tab_digits(c, current, x + 2, limit);
+        return;
+    }
     for (label, screen) in TABS {
         let pen = if screen == current.view() {
             Pen::bold(Ink::Fg)
@@ -239,6 +263,25 @@ fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
         if pen.is_bold() {
             c.modify(Rect::new(start, 0, label_w, 1), Modifier::UNDERLINED);
         }
+    }
+}
+
+/// The tabs by their keys alone, from `x` to `limit`: where their names don't fit.
+fn tab_digits(c: &mut Canvas, current: Screen, x: u16, limit: u16) {
+    let mut x = x;
+    for (label, screen) in TABS {
+        let Some(key) = label.chars().next().filter(|_| x < limit) else {
+            break;
+        };
+        let here = screen == current.view();
+        let ink = if here { Ink::Fg } else { Ink::Fg2 };
+        let pen = if here { Pen::bold(ink) } else { Pen::new(ink) };
+        c.text(x, 0, &key.to_string(), pen);
+        c.hot(Rect::new(x, 0, 1, 1), Target::Key(key));
+        if here {
+            c.modify(Rect::new(x, 0, 1, 1), Modifier::UNDERLINED);
+        }
+        x += 2;
     }
 }
 
@@ -452,25 +495,171 @@ fn health_spans(model: &Model<'_>) -> Vec<(String, Pen)> {
     spans
 }
 
-/// The key row, the last row of every screen, with the view's address.
-fn key_row(c: &mut Canvas, screen: Screen) {
-    let keys: &[(&str, &str)] = if c.width() < NARROW_BELOW {
-        &[("1", "overview"), ("5", "health"), ("q", "quit")]
+/// The key row, the last row of every screen, with the view's address; with `back` where
+/// Escape goes back to what opened the screen.
+fn key_row(c: &mut Canvas, screen: Screen, back: bool) {
+    if back || c.width() < NARROW_BELOW {
+        let own: &[Hint] = if back { &[must("esc", "back")] } else { &[] };
+        view_keys(c, screen, own, screen.address());
+        return;
+    }
+    let keys = [
+        ("1", "overview"),
+        ("2", "graph"),
+        ("3", "agents"),
+        ("4", "inbox"),
+        ("5", "health"),
+        ("6", "debrief"),
+        ("t", "text form"),
+        ("r", "read now"),
+        ("q", "quit"),
+    ];
+    let gap = key_gap(&keys, screen.address(), c.width());
+    keys_spaced(c, &keys, screen.address(), gap);
+}
+
+/// A key of a row that fits its pane ([`fit_keys`]), and what it does.
+#[derive(Debug, Clone, Copy)]
+struct Hint {
+    key: &'static str,
+    word: &'static str,
+    /// Drawn whatever the room; the others where there is some.
+    must: bool,
+}
+
+const fn must(key: &'static str, word: &'static str) -> Hint {
+    Hint {
+        key,
+        word,
+        must: true,
+    }
+}
+
+const fn may(key: &'static str, word: &'static str) -> Hint {
+    Hint {
+        key,
+        word,
+        must: false,
+    }
+}
+
+impl Hint {
+    /// Whether it is a view's own key, `1` to `6`.
+    fn is_tab(self) -> bool {
+        self.key.starts_with(|c: char| c.is_ascii_digit())
+    }
+}
+
+/// The key row of a view with no tab row over it: its `own` keys, then the other views',
+/// so that a click reaches each of them from here too.
+fn view_keys(c: &mut Canvas, screen: Screen, own: &[Hint], address: &str) {
+    let others = TABS.iter().filter(|(_, tab)| *tab != screen.view());
+    let hints: Vec<Hint> = own
+        .iter()
+        .copied()
+        .chain(others.filter_map(|(label, tab)| {
+            let (key, _) = label.split_once(' ')?;
+            let word = tab.address().trim_start_matches('@');
+            Some(if *tab == Screen::Overview {
+                must(key, word)
+            } else {
+                may(key, word)
+            })
+        }))
+        .chain([
+            may("t", "text form"),
+            may("r", "read now"),
+            must("q", "quit"),
+        ])
+        .collect();
+    fitted_keys(c, &hints, address);
+}
+
+/// A key row of what of `hints` the pane has room for beside `address`.
+fn fitted_keys(c: &mut Canvas, hints: &[Hint], address: &str) {
+    let address_w = u16::try_from(width(address)).unwrap_or(u16::MAX);
+    let room = c.width().saturating_sub(address_w.saturating_add(3));
+    // Where not even the keys that must be there fit beside it, the address is cut.
+    let least = c.width().saturating_sub(2);
+    let (keys, gap) = fit_keys(hints, room, least);
+    // Words give way to the "at" before the address; keys don't.
+    let beside_at = fit_keys(hints, room.saturating_sub(4), least);
+    if beside_at.0.len() == keys.len() {
+        keys_spaced(c, &beside_at.0, address, beside_at.1);
     } else {
-        &[
-            ("1", "overview"),
-            ("2", "graph"),
-            ("3", "agents"),
-            ("4", "inbox"),
-            ("5", "health"),
-            ("6", "debrief"),
-            ("t", "text form"),
-            ("r", "read now"),
-            ("q", "quit"),
-        ]
+        keys_spaced(c, &keys, address, gap);
+    }
+}
+
+/// What of `hints` fits in `room` cells, and the gap between two: every key that must be
+/// there, then the others, the views' last; then what each does, in the same order, the
+/// views' names all or none. In a room too small for the ones that must be, `least` is what
+/// they get: with no gap between two, and where that isn't enough the views' go first, then
+/// the others from the end, but for the first and the last.
+fn fit_keys(hints: &[Hint], room: u16, least: u16) -> (Vec<(&'static str, &'static str)>, u16) {
+    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
+    // A key is its own cells and a space around; one cell at least between two.
+    let bare = |h: &Hint| cells(h.key) + 3;
+    let word = |h: &Hint| cells(h.word) + 1;
+    let mut shown: Vec<bool> = hints.iter().map(|h| h.must).collect();
+    let mut used: u16 = hints.iter().filter(|h| h.must).map(bare).sum();
+    // What the gaps between those shown take.
+    let together = |shown: &[bool]| {
+        let count = shown.iter().filter(|shown| **shown).count();
+        u16::try_from(count).unwrap_or(u16::MAX)
     };
-    let gap = key_gap(keys, screen.address(), c.width());
-    keys_spaced(c, keys, screen.address(), gap);
+    let end = hints.len().saturating_sub(1);
+    for tabs in [true, false] {
+        for (i, h) in hints.iter().enumerate().rev() {
+            // The first, `esc` on a detail, and the last, `q`, stay whatever the room.
+            let gives_way = h.must && h.is_tab() == tabs && (tabs || (i > 0 && i < end));
+            if gives_way && used - together(&shown) > least {
+                shown[i] = false;
+                used -= bare(h);
+            }
+        }
+    }
+    if used > least + 1 {
+        let keys = hints.iter().zip(&shown).filter(|(_, shown)| **shown);
+        return (keys.map(|(h, _)| (h.key, "")).collect(), 0);
+    }
+    let room = room + 1;
+    for tabs in [false, true] {
+        for (i, h) in hints.iter().enumerate() {
+            if !h.must && h.is_tab() == tabs && used + bare(h) <= room {
+                shown[i] = true;
+                used += bare(h);
+            }
+        }
+    }
+    let mut worded = vec![false; hints.len()];
+    for first in [true, false] {
+        for (i, h) in hints.iter().enumerate() {
+            let its_turn = shown[i] && !h.is_tab() && h.must == first;
+            if its_turn && !h.word.is_empty() && used + word(h) <= room {
+                worded[i] = true;
+                used += word(h);
+            }
+        }
+    }
+    let tabs = |i: &usize| shown[*i] && hints[*i].is_tab();
+    let names: u16 = (0..hints.len()).filter(tabs).map(|i| word(&hints[i])).sum();
+    if used + names <= room {
+        (0..hints.len()).filter(tabs).for_each(|i| worded[i] = true);
+        used += names;
+    }
+    let keys: Vec<(&str, &str)> = hints
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| shown[*i])
+        .map(|(i, h)| (h.key, if worded[i] { h.word } else { "" }))
+        .collect();
+    let between = u16::try_from(keys.len().saturating_sub(1)).unwrap_or(0);
+    let gap = [3, 2]
+        .into_iter()
+        .find(|gap| used + (gap - 1) * between <= room)
+        .unwrap_or(1);
+    (keys, gap)
 }
 
 /// A key row of `keys`, each a key and what it does, and a click on one acts as the
@@ -481,9 +670,12 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
 
 /// [`keys_and_address`] with `gap` cells between two keys.
 fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
-    let row = c.height().saturating_sub(1);
+    keys_from(c, 1, keys, address, gap);
+}
+
+/// Row `row` as an empty panel, over whatever was drawn there.
+fn bare_row(c: &mut Canvas, row: u16) {
     let width = c.width();
-    // Drawn last, over anything that ran into the last row.
     c.unmark(Rect::new(0, row, width, 1));
     c.text_in(
         0,
@@ -493,29 +685,17 @@ fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
         Pen::new(Ink::Fg),
     );
     c.panel(Rect::new(0, row, width, 1), Ink::Panel);
-    let mut at = 1;
-    for (key, what) in keys {
-        let start = at;
-        at = c.text(
-            at,
-            row,
-            &format!(" {key} "),
-            Pen::new(Ink::Fg).on(Ink::Panel2),
-        );
-        at = c.text(at + 1, row, what, Pen::new(Ink::Fg2));
-        let target = match *key {
-            "esc" => Some(Target::Back),
-            k if k.chars().count() == 1 => k.chars().next().map(Target::Key),
-            _ => None,
-        };
-        if let Some(target) = target {
-            c.hot(Rect::new(start, row, at - start, 1), target);
-        }
-        at += gap;
-    }
+}
+
+/// [`keys_spaced`] with the first key at column `x`.
+fn keys_from(c: &mut Canvas, x: u16, keys: &[(&str, &str)], address: &str, gap: u16) {
+    let row = c.height().saturating_sub(1);
+    let width = c.width();
+    // Drawn last, over anything that ran into the last row.
+    bare_row(c, row);
     // The address never writes over a key: "at" goes first when there is no room, then
     // the keys' last cells.
-    let keys_end = at.saturating_sub(gap - 1);
+    let keys_end = draw_keys(c, x, row, keys, gap) + 1;
     let room = width.saturating_sub(1);
     let address_w = u16::try_from(crate::canvas::width(address)).unwrap_or(u16::MAX);
     let start = room.saturating_sub(address_w);
@@ -530,6 +710,90 @@ fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
         room.saturating_sub(from),
         Pen::new(Ink::Agent),
     );
+}
+
+/// What answers a question, and the cells between two: the longest first. Enter is a yes and
+/// Escape a no whether or not there is room to say so.
+const ANSWERS: [(&[(&str, &str)], u16); 3] = [
+    (&[("y", "yes"), ("n", "no"), ("↵", "yes"), ("esc", "no")], 3),
+    (&[("y", "yes"), ("n", "no")], 2),
+    (&[("y", ""), ("n", "")], 1),
+];
+
+/// Asks `question` in place of the key row, its answers beside it; nothing else but what
+/// scrolls answers a click while it is asked. A pane too narrow for both on one row has the
+/// question on the rows above. Returns how many those are; none where the pane is too short
+/// for them, and nothing is asked.
+fn ask_row(c: &mut Canvas, question: &str, address: &str) -> Option<u16> {
+    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
+    let room = c.width().saturating_sub(2);
+    // Words give way to the address, and the address to the bare keys.
+    let beside_address = room.saturating_sub(cells(address) + 2);
+    let fitting = |before: u16| {
+        let taken = |keys: &[(&str, &str)], gap: u16| {
+            let worded = |word: &str| if word.is_empty() { 0 } else { cells(word) + 1 };
+            let each = keys.iter().map(|(key, word)| cells(key) + 2 + worded(word));
+            let between = u16::try_from(keys.len().saturating_sub(1)).unwrap_or(0);
+            before + each.sum::<u16>() + gap * between
+        };
+        [beside_address, room]
+            .into_iter()
+            .find_map(|room| ANSWERS.iter().find(|(keys, gap)| taken(keys, *gap) <= room))
+    };
+    let pen = Pen::bold(Ink::You);
+    let row = c.height().saturating_sub(1);
+    let after = cells(question).saturating_add(2);
+    if let Some((keys, gap)) = fitting(after) {
+        c.only_scrolls();
+        keys_from(c, 1 + after, keys, address, *gap);
+        c.text(1, row, question, pen);
+        return Some(0);
+    }
+    let lines = wrap(question, room);
+    let above = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let (keys, gap) = fitting(0).filter(|_| above <= row)?;
+    c.only_scrolls();
+    for (y, line) in (row - above..row).zip(&lines) {
+        bare_row(c, y);
+        c.text_in(1, y, line, room, pen);
+    }
+    keys_from(c, 1, keys, address, *gap);
+    Some(above)
+}
+
+/// Draws `keys` from `x` on row `y`, `gap` cells between two, and what a click on each
+/// does; returns the column after the last.
+fn draw_keys(c: &mut Canvas, x: u16, y: u16, keys: &[(&str, &str)], gap: u16) -> u16 {
+    let mut at = x;
+    let mut end = x;
+    for (key, what) in keys {
+        let start = at;
+        at = c.text(
+            at,
+            y,
+            &format!(" {key} "),
+            Pen::new(Ink::Fg).on(Ink::Panel2),
+        );
+        if !what.is_empty() {
+            at = c.text(at + 1, y, what, Pen::new(Ink::Fg2));
+        }
+        let mut each = key.chars();
+        match (*key, each.next(), each.next(), each.next()) {
+            ("esc", ..) => c.hot(Rect::new(start, y, at - start, 1), Target::Back),
+            (_, Some(k), None, None) => {
+                c.hot(Rect::new(start, y, at - start, 1), Target::Key(k));
+            }
+            // Two keys on one label, `j k`: each has its half.
+            (_, Some(first), Some(' '), Some(second)) => {
+                c.hot(Rect::new(start, y, 2, 1), Target::Key(first));
+                c.hot(Rect::new(start + 2, y, 3, 1), Target::Key(second));
+            }
+            _ => {}
+        }
+        end = at;
+        at += gap;
+    }
+    end
 }
 
 /// The cells between two keys of a key row: three, fewer where the address wouldn't fit
