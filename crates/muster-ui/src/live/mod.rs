@@ -54,7 +54,7 @@ use crate::focus::Focus;
 use crate::frontier::{GraphRead, MOST_HOPS};
 use crate::graphic::CellSize;
 use crate::keys::{self, Does, On, QUIT};
-use crate::model::{Model, STALE_AFTER, stale_after};
+use crate::model::{DrawnAt, Model, STALE_AFTER, stale_after};
 use crate::screens::{self, Screen};
 use crate::snapshot::{Answer, Dossiers, ForYou, History, Snapshot};
 use crate::state::Reads;
@@ -1682,11 +1682,25 @@ impl View {
 
     /// The escapes of the next frame, and what the trace says of it; the frame is
     /// then the one shown.
+    fn compose(&mut self) -> anyhow::Result<Composed> {
+        // A snapshot file is a still view, shown at its own time; the server's answers
+        // are shown against the clock, so their ages keep counting: the words' each
+        // second, the graphics' each minute.
+        if self.fresh.is_some() {
+            let now = Timestamp::now();
+            self.compose_at(now, DrawnAt::minute_of(now))
+        } else {
+            let now = self.snapshot.taken_at;
+            self.compose_at(now, DrawnAt::exactly(now))
+        }
+    }
+
+    /// [`View::compose`] with the words as of `now` and the graphics as of `drawn_at`.
     #[expect(
         clippy::too_many_lines,
         reason = "one frame, from what is on top to the escapes, in the order it is drawn"
     )]
-    fn compose(&mut self) -> anyhow::Result<Composed> {
+    fn compose_at(&mut self, now: Timestamp, drawn_at: DrawnAt) -> anyhow::Result<Composed> {
         let started = Instant::now();
         let mut took = Took::default();
         let size = self.size;
@@ -1696,13 +1710,6 @@ impl View {
             self.screen.text_form()
         } else {
             self.screen
-        };
-        // A snapshot file is a still view, shown at its own time; the server's answers
-        // are shown against the clock, so their ages keep counting.
-        let now = if self.fresh.is_some() {
-            Timestamp::now()
-        } else {
-            self.snapshot.taken_at
         };
         if let Some((id, _)) = &self.opened {
             let id = id.clone();
@@ -1714,7 +1721,7 @@ impl View {
             }
         }
         let tz = self.tz.clone();
-        let mut model = Model::stale_past(&self.snapshot, now, tz, self.stale_after);
+        let mut model = Model::drawn(&self.snapshot, now, drawn_at, tz, self.stale_after);
         model.mark_unread(|agent| self.reads.reads.get(agent));
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
         canvas.scroll_agents(self.agents_from);
@@ -1873,7 +1880,7 @@ impl View {
         self.reads.mark(agent, newest.unwrap_or(now), now);
     }
 
-    /// The marks as images: each sent only when its content or place changed, and those
+    /// The marks as images: each sent only when its pixels or place changed, and those
     /// not made within [`IMAGES_WAIT`] later ([`View::late_images`]). Until then what an
     /// input replaced is gone, while an image the clock or a poll changes stays as it was.
     /// Returns how many were sent.
@@ -1898,9 +1905,13 @@ impl View {
                 keep.push(slot);
                 continue;
             }
-            if self.pace.asked.is_none() {
+            // What the slot keeps until this one is made, and needn't be sent again.
+            let shown = if self.pace.asked.is_none() {
                 keep.push(slot);
-            }
+                self.images.pixels(slot)
+            } else {
+                None
+            };
             jobs.push(Job {
                 key: (slot, hash),
                 graphic: mark.graphic.clone(),
@@ -1909,6 +1920,7 @@ impl View {
                 size: (w, h),
                 cell,
                 medium: self.images.medium(),
+                shown,
             });
         }
         let began = Instant::now();
@@ -1921,15 +1933,21 @@ impl View {
         Ok(placed.len())
     }
 
-    /// Places the images made and not placed yet; returns where.
+    /// Places the images made and not placed yet, but for those whose pixels are there
+    /// already; returns where.
     fn place(&mut self, out: &mut String, took: &mut Took) -> Vec<Slot> {
         let made = self.painter.take();
         let mut placed = Vec::with_capacity(made.len());
         for ((slot, hash), image) in made {
-            self.images.show(out, slot, hash, &image.packed, image.size);
             took.render += image.render;
             took.pack += image.pack;
-            placed.push(slot);
+            if let Some(packed) = &image.packed {
+                let hashes = (hash, image.pixels);
+                self.images.show(out, slot, hashes, packed, image.size);
+                placed.push(slot);
+            } else {
+                self.images.same(slot, hash);
+            }
         }
         placed
     }
@@ -2405,7 +2423,7 @@ mod tests {
     use crate::theme::Style;
 
     use crate::canvas::{Canvas, Pixels, Target};
-    use crate::model::Model;
+    use crate::model::{DrawnAt, Model};
     use crate::screens::{self, Screen};
     use crate::snapshot::Snapshot;
     use crate::theme::{Mode, Theme};
@@ -3165,7 +3183,8 @@ mod tests {
         let mut out = String::new();
         let files = super::Files::default();
         let packed = files.pack(view.images.medium(), &[0; 16]).expect("packed");
-        view.images.show(&mut out, (0, 0, 1, 1), 1, &packed, (2, 2));
+        view.images
+            .show(&mut out, (0, 0, 1, 1), (1, 1), &packed, (2, 2));
         files.remove_all();
         let at = out.find(",i=").expect("an id") + 3;
         let end = out[at..].find(',').expect("more keys") + at;
@@ -3288,6 +3307,122 @@ mod tests {
             .expect("made");
     }
 
+    /// How many images the clock's frame at `now` sends, late ones included.
+    fn sent_at(view: &mut View, now: jiff::Timestamp) -> usize {
+        view.pace.asked = None;
+        let mut out = view
+            .compose_at(now, DrawnAt::minute_of(now))
+            .expect("a frame")
+            .out;
+        made(view);
+        view.place(&mut out, &mut super::Took::default());
+        out.matches("a=T,").count()
+    }
+
+    /// A live view of the fixture `text` on a pane of `cols` columns, and when the minute
+    /// it was taken in began.
+    fn idle(text: &str, cols: u16) -> (View, jiff::Timestamp) {
+        let mut view = drawn(&super::Files::default());
+        view.snapshot = serde_json::from_str(text).expect("the fixture");
+        view.size.cols = cols;
+        view.size.width_px = cols * 14;
+        // Nothing polls here, and an answer past its time is another screen.
+        view.stale_after = jiff::SignedDuration::from_hours(1);
+        let minute = DrawnAt::minute_of(view.snapshot.taken_at).from;
+        (view, minute)
+    }
+
+    /// An idle minute sends no image, on every screen that has some; its end sends those
+    /// that step (GitHub #1031).
+    #[test]
+    fn an_idle_minute_sends_no_image_and_its_end_only_those_that_step() {
+        use crate::focus::Focus;
+        use jiff::SignedDuration;
+
+        let needs_you = include_str!("../../tests/fixtures/needs-you.json");
+        let left = include_str!("../../tests/fixtures/since-you-left.json");
+        let agents = include_str!("../../tests/fixtures/agents.json");
+        let graph = include_str!("../../tests/fixtures/graph.json");
+        let task = Focus::Task("mus-88".parse().expect("an id"));
+        let agent = Focus::Agent("mac:r4-notifier".parse().expect("an agent"));
+        let task_text = include_str!("../../tests/fixtures/task-detail.json");
+        let agent_text = include_str!("../../tests/fixtures/agent-detail.json");
+        // Each with whether something on it steps with the clock.
+        let cases = [
+            ("overview", needs_you, '1', None, 200, true),
+            ("narrow", needs_you, '1', None, 80, true),
+            ("graph", graph, '2', None, 200, true),
+            ("agents", agents, '3', None, 200, true),
+            ("inbox", left, '4', None, 200, false),
+            ("health", needs_you, '5', None, 200, true),
+            ("debrief", left, '6', None, 200, true),
+            ("task", task_text, '1', Some(task), 200, true),
+            ("agent", agent_text, '1', Some(agent), 200, true),
+        ];
+        for (name, text, key, focus, cols, steps) in cases {
+            let (mut view, minute) = idle(text, cols);
+            view.key(key);
+            view.details.extend(focus.map(|focus| (focus, 0)));
+            let at = |s| minute + SignedDuration::from_secs(s);
+            // From when the fixture was taken: a lease that nears its end, or a silence
+            // that grows long, changes its image when it does.
+            let all = sent_at(&mut view, at(8));
+            assert!(all > 0, "{name} has no image");
+            for s in [9, 10, 23, 38, 59] {
+                assert_eq!(sent_at(&mut view, at(s)), 0, "{name}, second {s}");
+            }
+            let stepped = sent_at(&mut view, at(60));
+            assert!(stepped <= all, "{name}: {stepped} of {all}");
+            assert_eq!(stepped > 0, steps, "{name}: {stepped} of {all}");
+            assert_eq!(sent_at(&mut view, at(61)), 0, "{name}, after the step");
+        }
+    }
+
+    /// With nothing read yet the debrief's window is the last day, which slides with every
+    /// poll: its lanes still step once a minute.
+    #[test]
+    fn a_debrief_of_the_last_day_sends_no_image_at_each_poll() {
+        use jiff::SignedDuration;
+
+        let left = include_str!("../../tests/fixtures/since-you-left.json");
+        let (mut view, minute) = idle(left, 200);
+        view.key('6');
+        let mut poll = |second| {
+            let now = minute + SignedDuration::from_secs(second);
+            if let Some(you) = &mut view.snapshot.you {
+                you.last_read = None;
+            }
+            match &mut view.snapshot.history {
+                Some(crate::snapshot::Answer::Answered(h)) => {
+                    h.since = now - crate::snapshot::HISTORY_DEFAULT;
+                }
+                other => panic!("no history: {other:?}"),
+            }
+            sent_at(&mut view, now)
+        };
+        assert!(poll(8) > 0);
+        for second in [18, 28, 58] {
+            assert_eq!(poll(second), 0, "second {second}");
+        }
+        assert!(poll(68) > 0);
+    }
+
+    /// A poll that finds the vitals where they were draws the same flat lines, and sends
+    /// none of them; one that finds another value does.
+    #[test]
+    fn a_poll_that_changes_no_pixel_sends_no_image() {
+        let (mut view, minute) = idle(include_str!("../../tests/fixtures/needs-you.json"), 200);
+        let flat = *view.snapshot.samples.last().expect("a sample");
+        view.snapshot.samples = vec![flat; 12];
+        assert!(sent_at(&mut view, minute) > 0);
+        view.snapshot.samples.push(flat);
+        assert_eq!(sent_at(&mut view, minute), 0);
+        let mut slower = flat;
+        slower.read_p95_ms = slower.read_p95_ms.map(|ms| ms * 2.0);
+        view.snapshot.samples.push(slower);
+        assert_eq!(sent_at(&mut view, minute), 1);
+    }
+
     /// The pane's reply to the last frame in `out`.
     fn reply(out: &str) -> super::Input {
         let (before, _) = out.rsplit_once("H\x1b[?2026l\x1b[6n").expect("a frame");
@@ -3373,8 +3508,10 @@ mod tests {
             made(&mut view);
             let mut before = std::collections::HashMap::new();
             for ((slot, hash), image) in view.painter.take() {
+                let packed = image.packed.as_ref().expect("nothing is shown yet");
+                let hashes = (hash, image.pixels);
                 view.images
-                    .show(&mut String::new(), slot, hash, &image.packed, image.size);
+                    .show(&mut String::new(), slot, hashes, packed, image.size);
                 before.insert(slot, hash);
             }
             // The leases have run on: their images change where they are.

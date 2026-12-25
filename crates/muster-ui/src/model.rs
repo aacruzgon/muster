@@ -489,6 +489,51 @@ pub enum Yours<T> {
     NotRead,
 }
 
+/// The moment the graphics are drawn at: their "now", where the words' is [`Model::now`].
+///
+/// A live view draws once a second, for its clock and its ages, and an image is sent again
+/// when it changes. So there the graphics step together, once a minute (docs/ui/DESIGN.md,
+/// section 9), rather than each creep by less than a pixel every second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawnAt {
+    /// When the minute began: ages and leases are drawn as of then.
+    pub from: Timestamp,
+    /// When it ends: a window that runs up to now is drawn to here, so everything in it
+    /// is at its own time, and it is never empty.
+    pub to: Timestamp,
+}
+
+impl DrawnAt {
+    /// `now` itself: a still view, which never draws again.
+    pub const fn exactly(now: Timestamp) -> Self {
+        Self { from: now, to: now }
+    }
+
+    /// The clock's minute that `now` is in: a live view.
+    pub fn minute_of(now: Timestamp) -> Self {
+        const MINUTE: i128 = 60_000_000_000;
+        let began = now.as_nanosecond().div_euclid(MINUTE) * MINUTE;
+        // Only the last minute there is has no end.
+        match (
+            Timestamp::from_nanosecond(began),
+            Timestamp::from_nanosecond(began + MINUTE),
+        ) {
+            (Ok(from), Ok(to)) => Self { from, to },
+            _ => Self::exactly(now),
+        }
+    }
+
+    /// The start of a window that slides along with the clock, `since` as of the last
+    /// poll, as the graphics draw it: when its minute began, in a live view.
+    pub fn start(self, since: Timestamp) -> Timestamp {
+        if self.from == self.to {
+            since
+        } else {
+            Self::minute_of(since).from
+        }
+    }
+}
+
 /// Everything the screens show, worked out once per snapshot.
 #[derive(Debug)]
 pub struct Model<'a> {
@@ -496,6 +541,8 @@ pub struct Model<'a> {
     pub snapshot: &'a Snapshot,
     /// The screens' "now".
     pub now: Timestamp,
+    /// The graphics'.
+    pub drawn_at: DrawnAt,
     /// The time zone clock times are shown in.
     pub tz: TimeZone,
     /// Whether the UI can vouch.
@@ -551,6 +598,17 @@ impl<'a> Model<'a> {
     pub fn stale_past(
         snapshot: &'a Snapshot,
         now: Timestamp,
+        tz: TimeZone,
+        stale_after: SignedDuration,
+    ) -> Self {
+        Self::drawn(snapshot, now, DrawnAt::exactly(now), tz, stale_after)
+    }
+
+    /// [`Model::stale_past`] with the graphics drawn at `drawn_at`.
+    pub fn drawn(
+        snapshot: &'a Snapshot,
+        now: Timestamp,
+        drawn_at: DrawnAt,
         tz: TimeZone,
         stale_after: SignedDuration,
     ) -> Self {
@@ -629,10 +687,11 @@ impl<'a> Model<'a> {
         let freshness = freshness(snapshot, now, stale_after);
         let crew = crew(snapshot, now);
         let team = team(snapshot, now);
-        let machines = machines(snapshot, now);
+        let machines = machines(snapshot, now, drawn_at);
         Self {
             snapshot,
             now,
+            drawn_at,
             tz,
             freshness,
             stale_after,
@@ -665,6 +724,22 @@ impl<'a> Model<'a> {
                 .last()
                 .is_some_and(|n| read(&s.agent).is_none_or(|at| n.created_at > at));
         }
+    }
+
+    /// `age` as the graphics draw it: what it was at [`DrawnAt::from`].
+    pub fn drawn_age(&self, age: SignedDuration) -> SignedDuration {
+        (age - self.now.duration_since(self.drawn_at.from)).max(SignedDuration::ZERO)
+    }
+
+    /// The ring of a lease of `length` with `left` of it left, as it was at
+    /// [`DrawnAt::from`]; empty as soon as it has run out.
+    pub fn ring(&self, length: LeaseLength, left: SignedDuration, tone: Tone) -> Graphic {
+        let drawn = if left.is_positive() {
+            left + self.now.duration_since(self.drawn_at.from)
+        } else {
+            left
+        };
+        length.ring(drawn, tone)
     }
 
     /// The server's check `check`, when the doctor's report lists it.
@@ -930,8 +1005,9 @@ fn share_of_window(d: SignedDuration) -> f64 {
     d.as_secs_f64() / MACHINES_SINCE.as_secs_f64()
 }
 
-/// A row per machine in the machines list, in machine order, as of `now`.
-fn machines(snapshot: &Snapshot, now: Timestamp) -> Yours<Vec<MachineRow>> {
+/// A row per machine in the machines list, in machine order, as of `now`, its chart's as of
+/// `drawn_at`.
+fn machines(snapshot: &Snapshot, now: Timestamp, drawn_at: DrawnAt) -> Yours<Vec<MachineRow>> {
     let list = match &snapshot.machines {
         None => return Yours::NotRead,
         Some(Answer::TooOld) => return Yours::TooOld,
@@ -950,7 +1026,7 @@ fn machines(snapshot: &Snapshot, now: Timestamp) -> Yours<Vec<MachineRow>> {
                     .samples
                     .iter()
                     .filter_map(|s| {
-                        let ago = share_of_window(now.duration_since(s.at));
+                        let ago = share_of_window(drawn_at.from.duration_since(s.at));
                         (ago <= 1.0).then(|| (1.0 - ago.max(0.0), load_per_cpu(s)))
                     })
                     .unzip();
@@ -2181,5 +2257,82 @@ mod crew {
         assert_eq!(crew(&snapshot, now()), Yours::TooOld);
         snapshot.agents = Some(Answer::Failed("refused".to_owned()));
         assert_eq!(crew(&snapshot, now()), Yours::Failed("refused".to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod drawn_at {
+    use jiff::tz::TimeZone;
+    use jiff::{SignedDuration, Timestamp};
+
+    use super::{DrawnAt, LeaseLength, Model, STALE_AFTER};
+    use crate::graphic::{Graphic, Tone};
+    use crate::snapshot::Snapshot;
+
+    /// The graphics step on the clock's minute, before the epoch too.
+    #[test]
+    fn a_live_views_graphics_are_drawn_at_the_clocks_minute() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        for (now, from, to) in [
+            (
+                "2026-12-08T17:42:08.5Z",
+                "2026-12-08T17:42:00Z",
+                "2026-12-08T17:43:00Z",
+            ),
+            (
+                "2026-12-08T17:42:00Z",
+                "2026-12-08T17:42:00Z",
+                "2026-12-08T17:43:00Z",
+            ),
+            (
+                "1969-12-31T23:59:59.5Z",
+                "1969-12-31T23:59:00Z",
+                "1970-01-01T00:00:00Z",
+            ),
+        ] {
+            let drawn_at = DrawnAt::minute_of(at(now));
+            assert_eq!((drawn_at.from, drawn_at.to), (at(from), at(to)), "{now}");
+        }
+        let last = DrawnAt::minute_of(Timestamp::MAX);
+        assert_eq!(last, DrawnAt::exactly(Timestamp::MAX));
+    }
+
+    /// A ring steps when the clock's minute does, never shows less than is left, and is
+    /// empty as soon as the lease has run out, not at the next minute.
+    #[test]
+    fn a_ring_steps_once_a_minute_and_empties_when_the_lease_ends() {
+        let taken_at: Timestamp = "2026-12-08T17:42:08Z".parse().unwrap();
+        let snapshot = Snapshot::empty(taken_at);
+        let minute = DrawnAt::minute_of(taken_at).from;
+        let until = minute + SignedDuration::from_secs(5 * 60 + 30);
+        let length = LeaseLength {
+            length: SignedDuration::from_mins(10),
+            assumed: false,
+        };
+        let left = |second: i64| {
+            let now = minute + SignedDuration::from_secs(second);
+            let drawn_at = DrawnAt::minute_of(now);
+            let m = Model::drawn(&snapshot, now, drawn_at, TimeZone::UTC, STALE_AFTER);
+            let left = until.duration_since(now);
+            match m.ring(length, left, Tone::Calm) {
+                Graphic::Lease { left, .. } => left,
+                other => panic!("not a ring: {other:?}"),
+            }
+        };
+        let share = |seconds: f64| seconds / 600.0;
+        for (second, seconds) in [
+            (0, 330.0),
+            (1, 330.0),
+            (59, 330.0),
+            (60, 270.0),
+            (119, 270.0),
+            (300, 30.0),
+            (329, 30.0),
+            (330, 0.0),
+            (400, 0.0),
+        ] {
+            let got = left(second);
+            assert!((got - share(seconds)).abs() < 1e-9, "{second}: {got}");
+        }
     }
 }

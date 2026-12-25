@@ -6,7 +6,8 @@ use jiff::{SignedDuration, Timestamp};
 use muster_ui::attention::{Attention, Tier};
 use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::debrief::{Debrief, Rank};
-use muster_ui::model::{Model, Yours};
+use muster_ui::graphic::Graphic;
+use muster_ui::model::{DrawnAt, Model, STALE_AFTER, Yours};
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, ForYou, History, Snapshot};
 use muster_ui::theme::{Mode, Theme};
@@ -46,6 +47,42 @@ fn text(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A live debrief's lanes step once a minute, and still place an event of the current minute
+/// at its own time, before the right edge.
+#[test]
+fn a_live_debrief_places_the_newest_event_before_its_right_edge() {
+    let s = fixture("since-you-left");
+    let d = debrief(&s);
+    let newest = d.lanes.iter().flat_map(|l| &l.marks).map(|m| m.0).max();
+    let newest = newest.expect("a mark on a lane");
+    let shares = |now: Timestamp| -> Vec<f64> {
+        let drawn_at = DrawnAt::minute_of(now);
+        let model = Model::drawn(&s, now, drawn_at, TimeZone::UTC, STALE_AFTER);
+        let mut c = Canvas::new(182, 50, Theme::new(Mode::Light), Pixels::Drawn);
+        screens::draw(Screen::Debrief, &model, &mut c);
+        let marks = c.finish().marks.into_iter();
+        marks
+            .filter_map(|m| match m.graphic {
+                Graphic::Lane { marks, .. } => Some(marks),
+                _ => None,
+            })
+            .flatten()
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let minute = DrawnAt::minute_of(newest);
+    let first = shares(newest);
+    let want = newest.duration_since(d.since).as_secs_f64()
+        / minute.to.duration_since(d.since).as_secs_f64();
+    let last = first.iter().copied().fold(0.0, f64::max);
+    assert!(
+        last < 1.0 && (last - want).abs() < 1e-9,
+        "{last}, not {want}"
+    );
+    let end = minute.to - SignedDuration::from_nanos(1);
+    assert_eq!(shares(end), first, "it moved within the minute");
 }
 
 /// The lanes' axis is marked at round times of the reader's clock, 5 h 45 m ahead here.

@@ -175,6 +175,16 @@ fn remove(paths: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
+/// An image on screen.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    id: u32,
+    /// The hash of what it was drawn from.
+    hash: u64,
+    /// The hash of its pixels.
+    pixels: u64,
+}
+
 /// The images on screen, by slot, and the files handed to the terminal.
 #[derive(Debug)]
 pub(crate) struct Images {
@@ -183,7 +193,7 @@ pub(crate) struct Images {
     /// by the medium before.
     since: u32,
     next_id: u32,
-    shown: BTreeMap<Slot, (u32, u64)>,
+    shown: BTreeMap<Slot, Shown>,
     files: Files,
 }
 
@@ -218,21 +228,34 @@ impl Images {
 
     /// Whether `slot` shows the image whose content hashes to `hash`.
     pub(crate) fn shows(&self, slot: Slot, hash: u64) -> bool {
-        self.shown.get(&slot).is_some_and(|(_, h)| *h == hash)
+        self.shown.get(&slot).is_some_and(|s| s.hash == hash)
     }
 
-    /// Writes the escapes that show `image` (`w` × `h` px) at `slot`, replacing what was
-    /// there.
+    /// The hash of the pixels `slot` shows, if it shows an image.
+    pub(crate) fn pixels(&self, slot: Slot) -> Option<u64> {
+        self.shown.get(&slot).map(|s| s.pixels)
+    }
+
+    /// Notes that the pixels `slot` shows are also those of the content that hashes to
+    /// `hash`.
+    pub(crate) fn same(&mut self, slot: Slot, hash: u64) {
+        if let Some(shown) = self.shown.get_mut(&slot) {
+            shown.hash = hash;
+        }
+    }
+
+    /// Writes the escapes that show `image` (`w` × `h` px, its pixels hashing to `pixels`)
+    /// at `slot`, replacing what was there.
     pub(crate) fn show(
         &mut self,
         out: &mut String,
         slot: Slot,
-        hash: u64,
+        (hash, pixels): (u64, u64),
         image: &Packed,
         (w, h): (u16, u16),
     ) {
-        let id = if let Some((id, _)) = self.shown.get(&slot) {
-            *id
+        let id = if let Some(shown) = self.shown.get(&slot) {
+            shown.id
         } else {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(FIRST_ID);
@@ -263,7 +286,7 @@ impl Images {
                 }
             }
         }
-        self.shown.insert(slot, (id, hash));
+        self.shown.insert(slot, Shown { id, hash, pixels });
     }
 
     /// Writes the escapes that delete every image not in `keep`.
@@ -275,7 +298,7 @@ impl Images {
             .copied()
             .collect();
         for slot in gone {
-            if let Some((id, _)) = self.shown.remove(&slot) {
+            if let Some(Shown { id, .. }) = self.shown.remove(&slot) {
                 let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
             }
         }
@@ -320,7 +343,7 @@ mod tests {
     /// Shows a small image, by the medium in use.
     fn show(images: &mut Images, out: &mut String) {
         let packed = images.files.pack(images.medium, &[0; 16]).unwrap();
-        images.show(out, (0, 0, 1, 1), 1, &packed, (2, 2));
+        images.show(out, (0, 0, 1, 1), (1, 1), &packed, (2, 2));
     }
 
     #[test]
@@ -415,7 +438,7 @@ mod tests {
             .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0))
             .collect();
         let packed = images.files.pack(Medium::Inline, &rgba).unwrap();
-        images.show(&mut out, (3, 4, 10, 1), 7, &packed, (100, 100));
+        images.show(&mut out, (3, 4, 10, 1), (7, 7), &packed, (100, 100));
         assert!(out.starts_with("\x1b[5;4H\x1b_Ga=T,f=32,s=100,v=100,i="));
         assert!(out.contains(",t=d,o=z,m=1;"));
         assert!(out.ends_with("\x1b_Gm=0;") || out.contains("\x1b_Gm=0;"));

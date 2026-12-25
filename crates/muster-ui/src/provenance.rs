@@ -360,7 +360,7 @@ impl Provenance {
             .sum();
         let lapsed = gaps.iter().map(|(a, b)| b.duration_since(*a)).sum();
         let steps = steps(m, &task, &events, &notes, pr, &audits, &links);
-        let lane = lane(&task, &events, &claims, &gaps, closed_at, m.now);
+        let lane = lane(&task, &events, &claims, &gaps, closed_at, m.drawn_at.to);
         let criteria = task
             .acceptance
             .iter()
@@ -996,8 +996,9 @@ fn audit_steps(m: &Model<'_>, a: &Audit, newest: bool) -> Vec<Step> {
     out
 }
 
-/// The task's lane: its events between its creation and its close (or now), its claims
-/// as bars, its lapses as dashes, and a mark for each event that changes its course.
+/// The task's lane: its events between its creation and its close (or `now`, as the
+/// graphics draw it), its claims as bars, its lapses as dashes, and a mark for each event
+/// that changes its course.
 fn lane(
     task: &TaskView,
     events: &[HistoryView],
