@@ -112,9 +112,9 @@ fn fastest(m: &Muster, args: &[&str], limit: Duration) -> Duration {
 #[test]
 fn the_cli_starts_in_under_20_ms() {
     // N9. The fastest of many runs, as many as a loaded machine needs to leave one of them
-    // alone, since load only ever adds time: what it measures is the work the CLI itself does before it
-    // has an answer: process start, the command line, `config.toml`, the token file,
-    // the client, and, once `ready` is built, one request to a local server that
+    // alone, since load only ever adds time: what it measures is the work the CLI itself does
+    // before it has an answer: process start, the command line, `config.toml`, the token
+    // file, the client, and, once `ready` is built, one request to a local server that
     // answers at once. `--project` keeps the repo-mapping lookup out of it.
     let m = Muster::configured();
     let ready = ["--project", "uwb", "ready"];
