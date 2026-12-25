@@ -54,8 +54,9 @@ pub struct EventFacts<'a> {
     /// The holder of the task's claim when the event's commit began: from the `before` of
     /// an event of the same commit that ended the claim, or else the task's live claim.
     pub holder: Option<&'a AgentId>,
-    /// Whether the task the event concerns is ready now. Read for the verbs that can make
-    /// a task ready on their own (`created`, `unblocked`, `reopened`).
+    /// Whether the task the event concerns is ready now, for the verbs that can make a task
+    /// ready on their own (`created`, `unblocked`, `reopened`). Read only when a live
+    /// subscription would hear a `ready` for the task's project; `false` when it wasn't read.
     pub ready: bool,
 }
 

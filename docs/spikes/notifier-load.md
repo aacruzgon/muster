@@ -175,7 +175,7 @@ Measured on 2026-12-24 on the PC, for [#260](https://github.com/aacruzgon/muster
 | | after | 412 | 3 | 30.6 s | **26.6 s** |
 
 - **With nobody subscribed the notifier keeps pace** with the fastest writes seen, 534 a second over the large seed's first 49 s. The backlog peaked at 1,925 change sets, not 134,000, and `musterd` at 222 MiB.
-- **With 8 agents subscribed to everything, a burst at 80 times N4's peak still outruns it.** Each change set is then up to 8 notices in a transaction of its own, with its own synced commit: the write is most of the time that is left. It handled 127 change sets a second once the writers had stopped, against 53 to 60 before. Writing several change sets' notices in one transaction would halve what each takes (9 ms, 8 at a time), but changes what a failed write leaves behind, so it is left as a choice.
+- **With 8 agents subscribed to the five task kinds everywhere, a burst at 80 times N4's peak still outruns it.** Each change set is then up to 8 notices in a transaction of its own, with its own synced commit: the write is most of the time that is left. It handled 127 change sets a second once the writers had stopped, against 53 to 60 before. Writing several change sets' notices in one transaction would halve what each takes (9 ms, 8 at a time), but a failed write would then hold back up to 8 change sets' notices instead of one. The user decided on 2026-12-24 to leave it: 127 a second is 25 times N4's peak.
 - **Exactly once holds.** `notifier.py run` with 12 writers and 8 subscribers for 60 s passed its audit at 20 writes/s and at 60: 6,429 and 16,852 notices, none missing, invented or repeated, in their inboxes at p99 0.95 and 0.96 s after the stamp, and pushed at p99 6.0 and 6.1 s.
 
 ### The reaper at N4's scale
