@@ -2,6 +2,7 @@
 //! while the server is gone, and that `q` and the signals end it whatever it is busy with
 //! (GitHub #707).
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -30,6 +31,13 @@ const PANE: (u16, u16) = (120, 40);
 
 /// The end of each frame: the synchronized update closed, and where the cursor is, asked.
 const FRAME_END: &[u8] = b"\x1b[?2026l\x1b[6n";
+
+/// The start of each frame: a synchronized update opened.
+const FRAME_START: &[u8] = b"\x1b[?2026h";
+
+/// The most bytes a pane may have to take before the view sees any room. Linux makes it about
+/// 4 kB at a time, not at each read; this is twice that, for a busy machine's delays.
+const A_ROOMFUL: usize = 8192;
 
 /// Where the cursor is, asked.
 const ASKED: &[u8] = b"\x1b[6n";
@@ -285,6 +293,9 @@ struct Taking {
     most_unparsed: AtomicUsize,
     /// Bytes read a second, or 0 for as fast as they come.
     rate: AtomicUsize,
+    /// The longest the pane took over [`A_ROOMFUL`] while there was more to take, in
+    /// milliseconds.
+    slowest: AtomicU64,
     /// The view is done with, and so is its reader.
     over: AtomicBool,
 }
@@ -388,12 +399,20 @@ impl View {
                 tv_sec: 0,
                 tv_nsec: 10_000_000,
             };
+            // When it took what, as far back as the last [`A_ROOMFUL`], or since there was
+            // nothing to take.
+            let mut took = VecDeque::from([(Instant::now(), 0)]);
             while !taking.over.load(Ordering::SeqCst) {
                 if taking.stalled.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                if poll(&mut [PollFd::new(&from, PollFlags::IN)], Some(&wait)) == Ok(0) {
+                let quiet = poll(&mut [PollFd::new(&from, PollFlags::IN)], Some(&wait)) == Ok(0);
+                let over = took[0].0.elapsed().as_millis();
+                let over = u64::try_from(over).unwrap_or(u64::MAX);
+                taking.slowest.fetch_max(over, Ordering::SeqCst);
+                if quiet {
+                    took = VecDeque::from([(Instant::now(), 0)]);
                     continue;
                 }
                 let rate = taking.rate.load(Ordering::SeqCst);
@@ -402,6 +421,10 @@ impl View {
                     Ok(0) | Err(_) => return,
                     Ok(n) => n,
                 };
+                took.push_back((Instant::now(), n));
+                while took.iter().skip(2).map(|(_, n)| n).sum::<usize>() >= A_ROOMFUL {
+                    took.pop_front();
+                }
                 let chunk = &buf[..n];
                 out.lock().expect("not poisoned").extend_from_slice(chunk);
                 frame.extend_from_slice(chunk);
@@ -914,9 +937,9 @@ fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
 /// A slow pane, a thin link say, is still taking a large frame when `q` or SIGTERM comes.
 /// The view waits for it and gives the pane back, rather than leaving it half written.
 ///
-/// The pane here is a thread of this test, and on a busy machine it may itself take nothing
-/// for a second, which the view rightly gives up on, and says so in its trace: such a run
-/// shows nothing, and is done again.
+/// The pane here is a thread of this test, and on a busy machine it may itself be so slow
+/// that the view sees it take nothing for a second and rightly gives it up, which its trace
+/// says: such a run shows nothing, and is done again.
 #[test]
 fn a_slow_pane_is_waited_for_and_given_back() {
     const RUNS: usize = 8;
@@ -926,8 +949,8 @@ fn a_slow_pane_is_waited_for_and_given_back() {
     }
 }
 
-/// One run of [`a_slow_pane_is_waited_for_and_given_back`]; false when the pane took nothing
-/// for so long that the view gave it up.
+/// One run of [`a_slow_pane_is_waited_for_and_given_back`]; false when the pane was so slow
+/// that the view gave it up.
 fn a_slow_pane_takes_its_frame(by_key: bool) -> bool {
     let server = Server::busy();
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -940,18 +963,29 @@ fn a_slow_pane_takes_its_frame(by_key: bool) -> bool {
     )
     .offers_images()
     .read();
-    // The board first, not a frame drawn before the server answered.
-    until("no image was drawn", || view.written(INLINE_IMAGE));
-    // From here the pane takes 10 kB a second, and a resize asks for a whole frame.
-    view.taking.rate.store(10_000, Ordering::SeqCst);
+    // The whole board first, not a frame drawn before the server answered: it is as large as
+    // the one asked for next, and the rest of it would pass for that one's start.
+    until("no image was drawn", || {
+        let out = view.out();
+        find(&out, INLINE_IMAGE).is_some_and(|at| contains(&out[at..], FRAME_END))
+    });
+    // From here the pane takes 25 kB a second, and a resize asks for a whole frame.
+    view.taking.rate.store(25_000, Ordering::SeqCst);
+    view.taking.slowest.store(0, Ordering::SeqCst);
     let mark = view.out().len();
     view.resize((401, 100));
     // Into that frame, past what a frame of changes holds, with most of it to come:
     // more than the 3 s after which a view that took nothing would be ended.
+    let mut asked = mark;
     until("no whole frame was started", || {
-        view.out().len() > mark + 8192
+        let out = view.out();
+        asked = out.len();
+        let since = &out[mark..];
+        let last = since
+            .windows(FRAME_START.len())
+            .rposition(|w| w == FRAME_START);
+        last.is_some_and(|at| since.len() > at + 8192 && !contains(&since[at..], FRAME_END))
     });
-    let asked = view.out().len();
     if by_key {
         view.key(b'q');
     } else {
@@ -967,7 +1001,12 @@ fn a_slow_pane_takes_its_frame(by_key: bool) -> bool {
     view.gave_the_pane_back();
     let said = std::fs::read_to_string(&trace).expect("the trace");
     if said.contains("the pane takes nothing") {
-        eprintln!("this run's pane took nothing for a second: another");
+        let slowest = view.taking.slowest.load(Ordering::SeqCst);
+        assert!(
+            slowest >= 900,
+            "given up on, but the pane took {A_ROOMFUL} bytes in {slowest} ms at most:\n{said}"
+        );
+        eprintln!("this run's pane took {slowest} ms over {A_ROOMFUL} bytes: another");
         return false;
     }
     // The frame on its way arrived whole, rather than cut short for the reset.
