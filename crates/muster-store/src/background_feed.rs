@@ -4,7 +4,7 @@
 
 use core::num::NonZeroU32;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use muster_core::{ProjectKey, Versionstamp};
 use surrealdb::types::{Datetime, RecordId, RecordIdKey, SurrealValue, Value};
 
@@ -277,17 +277,28 @@ const PURGE_PAGE: usize = 500;
 /// The most copies one transaction reads whole for their age.
 const PURGE_READ: usize = 16;
 
-const AFTER: Param = Param::new("after_key");
+const AFTER_TIME: Param = Param::new("after_time");
+const AFTER_KEY: Param = Param::new("after_key");
+const UNTIL: Param = Param::new("until");
 const BEFORE: Param = Param::new("before_time");
 const COPIES: Param = Param::new("copies");
 const COPIES_PAGE: Param = Param::new("page");
 
-/// The ids of the next copies of events after `$after_key`'s, in the order of the events' ids,
-/// which says nothing of their age; `NONE` is below every id. No other record of the table is in
-/// the range. SurrealDB reads the keys alone for a bare `id`: anything else here, even
-/// `record::id(id)`, has it read all the page's copies whole (tested on 4.0.1).
+/// The ids of the next copies of events after `['event', $after_time, $after_key]`, and before
+/// those of `$until`: `NONE` is below every id. A copy's id is `['event', at, id]`, or `['event', id]`
+/// if it was made before migration 0017. A string sorts below every time, so those come first,
+/// in the order of the events' ids and whatever their age, then the rest, the oldest first. No
+/// other record of the table is in the range.
+///
+/// SurrealDB reads the keys alone for a bare `id`: anything else here, even `record::id(id)`, has
+/// it read all the page's copies whole. So does a scan of an index on their time, even for a bare
+/// `id`, and past its `LIMIT` (all tested on 4.0.1).
 const COPIES_AFTER: &str = "SELECT VALUE id \
-    FROM background_change:['event', $after_key]>..['event', ..] LIMIT $page";
+    FROM background_change:['event', $after_time, $after_key]>..['event', $until] LIMIT $page";
+/// How far past the cut-off [`COPIES_AFTER`] reads. A time in a record's id sorts by its second,
+/// but not always within it (4.0.1 writes it as text), so the range ends a second later, and
+/// [`COPIES_AGES`] tells what is old.
+const SORTED_WITHIN: SignedDuration = SignedDuration::from_secs(1);
 /// Whether each of `$copies` is old, and its size, in their order; `NONE` for one no longer
 /// there. It reads each whole, and SurrealDB holds them all until the transaction ends.
 const COPIES_AGES: &str = "RETURN array::map($copies, |$id| \
@@ -295,25 +306,30 @@ const COPIES_AGES: &str = "RETURN array::map($copies, |$id| \
      bytes::len(encoding::cbor::encode(entry)) AS bytes FROM ONLY $id))";
 const DELETE_COPIES: &str = "DELETE $copies RETURN VALUE record::id($before.id)[1]";
 
-/// [`crate::Store::purge_feed_copies`]: reads every copy's age and deletes the old ones, up to
-/// [`PURGE_PAGE`] or a feed page's budget ([`page_budget`]) of them in a transaction. No index has their age, and this
-/// needs none: with a pass an hour, there are at most 30 days and an hour of them.
+/// [`crate::Store::purge_feed_copies`]: finds the old copies by the time in their ids
+/// ([`COPIES_AFTER`]) and deletes them, up to [`PURGE_PAGE`] or a feed page's budget
+/// ([`page_budget`]) of them in a transaction. The young ones aren't read, but for those made
+/// before migration 0017, whose ids have no time: the last of them goes 30 days after it.
 ///
-/// A copy holds its event whole, and SurrealDB reads it whole for its age or its delete. So the
-/// pages hold only ids, and the ages are read a few a transaction: one alone, then twice as many
-/// each time, up to [`PURGE_READ`], and one again after copies past the budget. A page of 500 whole
-/// copies had no bound in bytes, and 40 of 40 MB took SurrealDB near its `MemoryMax=1536M`.
+/// A copy holds its event whole, and SurrealDB reads it whole for its age, its size or its
+/// delete. So the pages hold only ids, and the ages are read a few a transaction: one alone, then
+/// twice as many each time, up to [`PURGE_READ`], and one again after copies past the budget. A
+/// page of 500 whole copies had no bound in bytes, and 40 of 40 MB took SurrealDB near its
+/// `MemoryMax=1536M`.
 ///
 /// The change feed holds what it recorded apart from the table's records, so a reader still
 /// gets an event whose copy is gone. It gets each batch's delete too, as a commit with no entry.
 pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResult<u64> {
-    let before = to_datetime(before).map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let until = before.checked_add(SORTED_WITHIN).unwrap_or(Timestamp::MAX);
+    let [before, until] = [before, until].map(to_datetime);
+    let before = before.map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let until = until.map_err(|e| StoreError::Unavailable(Box::new(e)))?;
     let mut old = OldCopies::new(page_budget(store.max_reply()));
     let mut deleted = 0_u64;
-    let mut after = Value::None;
+    let mut after = [Value::None, Value::None];
     let mut batch = 1;
     loop {
-        let page = copies_after(store, &after).await?;
+        let page = copies_after(store, &after, until).await?;
         let mut rest = page.as_slice();
         while !rest.is_empty() {
             let (asked, later) = rest.split_at(batch.min(rest.len()));
@@ -335,7 +351,7 @@ pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResul
             }
         }
         match page.last() {
-            Some(last) if page.len() >= PURGE_PAGE => after = copy_key(last),
+            Some(last) if page.len() >= PURGE_PAGE => after = copy_place(last),
             _ => break,
         }
     }
@@ -394,20 +410,28 @@ impl OldCopies {
     }
 }
 
-/// The event's key in its copy's id.
-fn copy_key(copy: &RecordId) -> Value {
-    match &copy.key {
-        RecordIdKey::Array(key) => key.last().cloned().unwrap_or(Value::None),
-        _ => Value::None,
-    }
+/// What follows `'event'` in a copy's id: the event's time and key, or, in one made before
+/// migration 0017, its key and `NONE`, which sorts just after it.
+fn copy_place(copy: &RecordId) -> [Value; 2] {
+    let RecordIdKey::Array(key) = &copy.key else {
+        return [Value::None, Value::None];
+    };
+    [1, 2].map(|at| key.get(at).cloned().unwrap_or(Value::None))
 }
 
-/// The next [`PURGE_PAGE`] copies' ids after the event `after`'s.
-async fn copies_after(store: &SurrealStore, after: &Value) -> StoreResult<Vec<RecordId>> {
+/// The next [`PURGE_PAGE`] copies' ids from `after` ([`copy_place`]) to `until`.
+async fn copies_after(
+    store: &SurrealStore,
+    after: &[Value; 2],
+    until: Datetime,
+) -> StoreResult<Vec<RecordId>> {
+    let [at, key] = after;
     store
         .read(|tx| async move {
             let copies = Stmt::new(COPIES_AFTER)
-                .bind(AFTER, after.clone())
+                .bind(AFTER_TIME, at.clone())
+                .bind(AFTER_KEY, key.clone())
+                .bind(UNTIL, until)
                 .bind(COPIES_PAGE, i64::try_from(PURGE_PAGE).unwrap_or(i64::MAX));
             let result = async { Ok(tx.run(copies).await?.take(0)?) }.await;
             (tx, result)
@@ -455,7 +479,18 @@ mod tests {
     use muster_core::ProjectKey;
     use surrealdb::types::{RecordId, SurrealValue, Value};
 
-    use super::{ChangeRow, OldCopies, PURGE_PAGE, PURGE_READ, compact, next_batch};
+    use super::{COPIES_AFTER, ChangeRow, OldCopies, PURGE_PAGE, PURGE_READ, compact, next_batch};
+
+    /// The page of the purge names the bare `id`: with anything else, `record::id(id)` too,
+    /// SurrealDB 4.0.1 reads its 500 copies whole, up to 60 MiB each (GitHub #956). Its plan is
+    /// the same either way, so this pins the text (see [`COPIES_AFTER`]).
+    #[test]
+    fn the_purges_page_reads_only_ids() {
+        assert!(
+            COPIES_AFTER.starts_with("SELECT VALUE id FROM background_change:["),
+            "{COPIES_AFTER}"
+        );
+    }
 
     /// A copy is read and deleted whole, so large ones go one a transaction, and small ones many.
     #[test]
