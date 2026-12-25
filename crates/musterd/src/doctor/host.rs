@@ -123,11 +123,24 @@ fn parse_cgroup(process: &'static str, current: &str, stat: &str, max: &str) -> 
     })
 }
 
+/// Receipt written by `archive-events` after monthly `ALTER TABLE task/note COMPACT`
+/// (docs/backup-and-recovery.md, "Event retention").
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct CompactionReceipt {
+    pub(crate) time: Timestamp,
+    #[serde(default)]
+    pub(crate) duration_seconds: Option<f64>,
+    #[serde(default)]
+    pub(crate) tables: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Backups {
     pub(crate) latest_test: Option<Restore>,
     pub(crate) last_export: Option<Timestamp>,
     pub(crate) last_pass: Option<Timestamp>,
+    /// `None` when `compaction.json` is absent; `Some(Err(_))` when it exists but can't be read.
+    pub(crate) compaction: Option<std::io::Result<CompactionReceipt>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -262,7 +275,16 @@ async fn read_manifests(directory: &Path) -> std::io::Result<Backups> {
             backups.last_pass = backups.last_pass.max(at);
         }
     }
+    backups.compaction = read_compaction(&directory.join("compaction.json")).await;
     Ok(backups)
+}
+
+async fn read_compaction(path: &Path) -> Option<std::io::Result<CompactionReceipt>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(std::io::Error::from)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(Err(error)),
+    }
 }
 
 /// `program` with `args`, its output in English and UTC, killed if it is dropped.

@@ -312,6 +312,7 @@ fn backup_ages_warn_after_two_hours_and_fail_after_six() {
             last_export: at,
             last_pass: at,
             latest_test: Some(host::Restore::Passed),
+            compaction: None,
         };
         for result in backup_checks(&backups, now) {
             assert_eq!(result.level, level);
@@ -321,6 +322,7 @@ fn backup_ages_warn_after_two_hours_and_fail_after_six() {
         last_export: Some(now),
         last_pass: Some(now),
         latest_test: Some(host::Restore::Failed),
+        compaction: None,
     };
     assert_eq!(backup_checks(&failed, now)[1].level, CheckLevel::Fail);
     assert_eq!(
@@ -1344,4 +1346,77 @@ async fn machine_pressure_reads_samples_within_one_hour() {
         pressure.detail
     );
     assert!(!pressure.detail.contains("stale"), "{}", pressure.detail);
+}
+
+#[tokio::test]
+async fn compaction_check_is_unlisted_until_receipt_exists_and_warns_when_stale_or_broken() {
+    let dir = tempfile::tempdir().unwrap();
+    let exports = dir.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    std::fs::write(
+        dir.path().join("backup.env"),
+        format!("MUSTER_EXPORT_DIR={}\n", exports.display()),
+    )
+    .unwrap();
+    let config = config_in(dir.path(), "");
+
+    // Without compaction.json, only hourly_export and restore_test are reported.
+    let without = backup_report(&config).await;
+    assert_eq!(without.len(), 2);
+    assert!(without.iter().all(|c| c.check != DoctorCheck::Compaction));
+
+    // Fresh compaction receipt (at the 45-day boundary) is ok and names time, tables, duration.
+    let receipt = exports.join("compaction.json");
+    let at_edge = time() - COMPACTION_WARN_AGE;
+    std::fs::write(
+        &receipt,
+        format!(r#"{{"time":"{at_edge}","duration_seconds":62.14,"tables":["task","note"]}}"#),
+    )
+    .unwrap();
+    let checks = backup_report(&config).await;
+    let fresh = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(fresh.level, CheckLevel::Ok, "{}", fresh.detail);
+    assert!(
+        fresh.detail.contains(&at_edge.to_string()),
+        "{}",
+        fresh.detail
+    );
+    assert!(fresh.detail.contains("task, note"), "{}", fresh.detail);
+    assert!(fresh.detail.contains("took 62.1 s"), "{}", fresh.detail);
+
+    // One second past 45 days warns (never fails).
+    let stale_at = at_edge - SignedDuration::from_secs(1);
+    std::fs::write(
+        &receipt,
+        format!(r#"{{"time":"{stale_at}","duration_seconds":12.0,"tables":["task","note"]}}"#),
+    )
+    .unwrap();
+    let checks = backup_report(&config).await;
+    let stale = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(stale.level, CheckLevel::Warn, "{}", stale.detail);
+    assert!(
+        stale.detail.contains("over 45 days old"),
+        "{}",
+        stale.detail
+    );
+
+    // Corrupt receipt warns (never fails).
+    std::fs::write(&receipt, "{not json").unwrap();
+    let checks = backup_report(&config).await;
+    let broken = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(broken.level, CheckLevel::Warn, "{}", broken.detail);
+    assert!(
+        broken.detail.contains("can't read compaction receipt"),
+        "{}",
+        broken.detail
+    );
 }

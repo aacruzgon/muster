@@ -1530,7 +1530,7 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
 
 #[test]
 fn doctor_check_wire_names_and_schema_match_operations() {
-    let expected: [(DoctorCheck, &str); 30] = [
+    let expected: [(DoctorCheck, &str); 31] = [
         (DoctorCheck::Database, "database"),
         (DoctorCheck::Schema, "schema"),
         (DoctorCheck::SchemaDefinitions, "schema_definitions"),
@@ -1561,6 +1561,7 @@ fn doctor_check_wire_names_and_schema_match_operations() {
         (DoctorCheck::PendingPushes, "pending_pushes"),
         (DoctorCheck::HealthWatch, "health_watch"),
         (DoctorCheck::MachinePressure, "machine_pressure"),
+        (DoctorCheck::Compaction, "compaction"),
     ];
 
     for (variant, wire) in expected {

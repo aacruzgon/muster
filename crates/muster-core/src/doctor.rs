@@ -45,6 +45,9 @@ pub const P7_COPY_WARN_AGE: SignedDuration = SignedDuration::from_hours(26);
 /// Age of the newest passing weekly decrypt drill above which `drill` fails (8 d).
 pub const DRILL_FAIL_AGE: SignedDuration = SignedDuration::from_hours(8 * 24);
 
+/// Age of the last monthly table compaction above which `compaction` warns (45 d).
+pub const COMPACTION_WARN_AGE: SignedDuration = SignedDuration::from_hours(45 * 24);
+
 /// Window of machine samples that `machine_pressure` and the UI's machines row inspect (1 h).
 /// A machine silent for longer has stopped reporting, or sleeps, and drops out.
 pub const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);

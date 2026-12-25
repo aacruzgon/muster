@@ -12,9 +12,10 @@ use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
 use muster_core::doctor::{
-    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, DRILL_FAIL_AGE, MACHINES_HEARD_WITHIN, MEMORY_FAIL_PERCENT,
-    MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN, NOTIFIER_LAG_P99_WARN,
-    P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99, WRITE_LATENCY_P95, WRITE_LATENCY_P99,
+    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, COMPACTION_WARN_AGE, DRILL_FAIL_AGE, MACHINES_HEARD_WITHIN,
+    MEMORY_FAIL_PERCENT, MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN,
+    NOTIFIER_LAG_P99_WARN, P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99, WRITE_LATENCY_P95,
+    WRITE_LATENCY_P99,
 };
 use muster_core::{
     ClockCheck, INBOX_PAGE, LeasePolicy, MachineSample, MachineState, NoticeKind, Subscription,
@@ -1028,15 +1029,23 @@ fn restart_check(
     (!detail.is_empty()).then(|| check(DoctorCheck::Restarts, level, detail.join("; ")))
 }
 
-/// The two backup checks. A host whose backups can't be read has none to report, unless
-/// `[health] backups_expected` says it should, and then both fail.
+/// The backup checks, plus `compaction` when `compaction.json` exists in the export
+/// directory. A host whose backups can't be read has none to report, unless
+/// `[health] backups_expected` says it should, and then `hourly_export` and `restore_test`
+/// fail.
 fn backup_section(
     backups: Result<host::Backups, host::BackupsError>,
     health: &HealthConfig,
     now: Timestamp,
 ) -> Vec<CheckResult> {
     match backups {
-        Ok(backups) => backup_checks(&backups, now).into(),
+        Ok(backups) => {
+            let mut results: Vec<CheckResult> = backup_checks(&backups, now).into();
+            if let Some(compaction) = backups.compaction.as_ref() {
+                results.push(compaction_check(compaction, now));
+            }
+            results
+        }
         Err(error) if health.backups_expected => {
             let cause = core::error::Error::source(&error)
                 .map(|source| format!(": {source}"))
@@ -1047,6 +1056,56 @@ fn backup_section(
                 .into()
         }
         Err(_) => Vec::new(),
+    }
+}
+
+/// `compaction`: the last monthly `ALTER TABLE task/note COMPACT` run from `compaction.json`
+/// in the export directory. Warns (never fails) when older than [`COMPACTION_WARN_AGE`] or
+/// unreadable, and is unlisted until a compaction receipt exists.
+fn compaction_check(receipt: &io::Result<host::CompactionReceipt>, now: Timestamp) -> CheckResult {
+    match receipt {
+        Ok(receipt) => {
+            let age = now.duration_since(receipt.time);
+            let stale = age > COMPACTION_WARN_AGE;
+            let level = if stale {
+                CheckLevel::Warn
+            } else {
+                CheckLevel::Ok
+            };
+            let mut extras = Vec::new();
+            if !receipt.tables.is_empty() {
+                extras.push(receipt.tables.join(", "));
+            }
+            if let Some(secs) = receipt
+                .duration_seconds
+                .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            {
+                extras.push(format!("took {secs:.1} s"));
+            }
+            let suffix = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", extras.join("; "))
+            };
+            let stale_note = if stale {
+                format!("; over {} days old", COMPACTION_WARN_AGE.as_hours() / 24)
+            } else {
+                String::new()
+            };
+            check(
+                DoctorCheck::Compaction,
+                level,
+                format!(
+                    "last table compaction was at {}{suffix}{stale_note}",
+                    receipt.time
+                ),
+            )
+        }
+        Err(error) => check(
+            DoctorCheck::Compaction,
+            CheckLevel::Warn,
+            format!("can't read compaction receipt: {error}"),
+        ),
     }
 }
 
