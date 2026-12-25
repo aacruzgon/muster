@@ -1615,7 +1615,7 @@ mod tests {
         let (tx, read) = mpsc::channel();
         let reader = Arc::clone(&hold);
         let from = mine.try_clone().unwrap();
-        thread::spawn(move || {
+        let reads = thread::spawn(move || {
             let mut buf = [0_u8; 16];
             while let Some(n) = reader.read(&from, &mut buf) {
                 let _ = tx.send(buf[..n].to_vec());
@@ -1624,9 +1624,13 @@ mod tests {
         terminal.write_all(b"a").unwrap();
         let wait = Duration::from_secs(20);
         assert_eq!(read.recv_timeout(wait), Ok(b"a".to_vec()));
+        // The reader is back in the input, waiting for more.
+        while hold.reading.try_lock().is_ok() {
+            assert!(!reads.is_finished());
+            thread::yield_now();
+        }
         hold.let_go();
-        // Out of the input already, not merely told to leave it.
-        assert!(hold.reading.try_lock().is_ok(), "still reading");
+        // Out of the input already, not merely told to leave it: a reader still in it takes this.
         terminal.write_all(b"b").unwrap();
         // The reader ends, having taken nothing more.
         assert_eq!(
