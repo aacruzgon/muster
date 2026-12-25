@@ -13,6 +13,7 @@ mod runtime;
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 use std::slice;
 use std::time::Duration;
@@ -959,23 +960,22 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
     });
 }
 
-/// The purge of the compact feed's copies reads and deletes a large one in a transaction of its
-/// own: SurrealDB holds whole each copy a transaction ages or deletes, and 500 at once had no
-/// bound in bytes (GitHub #620). Small ones share their transactions. It reads no young one: it
-/// seeks the old by the time in their ids (GitHub #983).
+/// The purge of the compact feed's copies deletes a large one in a transaction of its own, and
+/// a transaction that reads their ages ends with the first large one: SurrealDB holds whole each
+/// copy a transaction ages or deletes, and 500 at once had no bound in bytes (GitHub #620). Small
+/// ones share their transactions. It reads no young one: it seeks the old by the time in their
+/// ids (GitHub #983).
 #[test]
 fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
     run(|| async {
         let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
             return;
         };
-        let seed = async |run: &str| {
-            for n in 0..6 {
-                // Each past the budget of 128 KiB.
-                seed_event_of_bytes(&server, &format!("{run}{n}"), n, 200_000).await;
-            }
-            for n in 6..37 {
-                seed_event_of_bytes(&server, &format!("{run}{n}"), n, 10).await;
+        let seed = async |run: &str, large: Range<u32>| {
+            for n in 0..37 {
+                // A large one is past the budget of 128 KiB.
+                let bytes = if large.contains(&n) { 200_000 } else { 10 };
+                seed_event_of_bytes(&server, &format!("{run}{n}"), n, bytes).await;
             }
         };
         let purge = async |needle: &str, before: Timestamp| {
@@ -992,18 +992,23 @@ fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
             let deleted = store.purge_feed_copies(before).await.unwrap();
             (deleted, asked.arrived())
         };
-        seed("a").await;
+        seed("a", 0..6).await;
         // None is old, and none is read.
         assert_eq!(purge("cbor::encode", Timestamp::UNIX_EPOCH).await, (0, 0));
-        // All are: 6 large read alone, then 1, 2, 4, 8 and 11 small, which end the first page
-        // of 32 ids, and the 5 of the second.
-        assert_eq!(purge("cbor::encode", Timestamp::now()).await, (37, 12));
+        // All are: 6 large read alone, then the 26 small that end the first page of 32 ids, and
+        // the 5 of the second.
+        assert_eq!(purge("cbor::encode", Timestamp::now()).await, (37, 8));
+        // Nothing tells that a copy is large before it is read, so small ones before it don't
+        // let the next read take several: 26 small and a large, 5 large alone, then 5 small
+        // (GitHub #992).
+        seed("d", 26..32).await;
+        assert_eq!(purge("cbor::encode", Timestamp::now()).await, (37, 7));
         // 6 large deleted alone, then the small together.
-        seed("b").await;
+        seed("b", 0..6).await;
         assert_eq!(purge("DELETE $copies", Timestamp::now()).await, (37, 7));
         // No page of ids is larger than 32: SurrealDB reads each of its copies from disk,
         // whole, so a page of 500 large ones passed any deadline (GitHub #987).
-        seed("c").await;
+        seed("c", 0..6).await;
         let pages = "SELECT VALUE id FROM background_change";
         assert_eq!(purge(pages, Timestamp::now()).await, (37, 2));
     });
