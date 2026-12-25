@@ -90,7 +90,8 @@ pub(crate) enum AdminError {
         #[source]
         source: io::Error,
     },
-    /// A migration run stopped. The export taken before it holds the database as it was.
+    /// A migration run stopped. The export taken before it, or before its first attempt if it is
+    /// a rerun, holds the database as it was.
     #[error("the migration failed; the export taken before it is at {}", .export.display())]
     Migrate {
         /// The export.

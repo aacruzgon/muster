@@ -84,7 +84,11 @@ So `verify` alone, on an export taken without the guard (a manual export, or one
 
 ## Pre-migration exports
 
-Each `musterd admin migrate` takes a separate plaintext export, mode `0600`, in `~/.local/share/muster/exports/` (directory created mode `0700`), even if the schema is already current. Before writing it, `migrate` keeps only the newest two existing regular `pre-migrate-*.surql` files, ordered by the UTC timestamps in their names, so a successful export leaves three. Other names, partial exports, symlinks and directories are untouched. A failure to list or delete an old export is reported with exit 1 and stops migration before a new export or schema change. If the new export fails, the two retained exports remain. These files can contain claim tokens and are not encrypted or managed by the hourly backup retention.
+Each `musterd admin migrate` takes a separate plaintext export, mode `0600`, in `~/.local/share/muster/exports/` (directory created mode `0700`), even if the schema is already current. Before writing it, `migrate` keeps only the newest two existing regular `pre-migrate-*.surql` files, ordered by the UTC timestamps in their names, so a successful export leaves three.
+
+**A rerun never pushes out the export to restore.** A migration that didn't finish leaves the database part migrated, and running it again exports that. So `migrate` also keeps the export from before the first attempt for as long as one of its reruns' exports is kept, which makes four, and names it in a rerun's output and in its failure. It tells a rerun by the names, `pre-migrate-<time>-<from>-to-<to>.surql`: the schema the export was taken at, and the one its run was to reach. A run that finds the database short of the schema the run before it was to reach is a rerun of it. If you restore an export by hand and then migrate again, `migrate` takes that for a rerun too and names the older export. Then the one to go back to is the first it took after the restore, whose path that run printed.
+
+Other names, partial exports, symlinks and directories are untouched. A failure to list or delete an old export is reported with exit 1 and stops migration before a new export or schema change. If the new export fails, the retained exports remain. These files can contain claim tokens and are not encrypted or managed by the hourly backup retention.
 
 ## The copy to the P7
 

@@ -5,10 +5,13 @@
 //! export, taken just before, is what undoes one.
 //!
 //! The export is plaintext, mode 600, in `~/.local/share/muster/exports/`
-//! (docs/operations.md), as `pre-migrate-<time>.surql`. It is taken even when nothing is
-//! missing, so every run leaves one. Before it is written, only the newest two existing
-//! `pre-migrate-*.surql` files are kept, leaving three after a successful export.
+//! (docs/operations.md), as `pre-migrate-<time>-<from>-to-<to>.surql`, with the schema version
+//! it was taken at and the one the run is to reach. It is taken even when nothing is missing,
+//! so every run leaves one. Before it is written, only the newest two existing
+//! `pre-migrate-*.surql` files are kept, leaving three after a successful export, or four with
+//! the one from before the first attempt of a migration that was run again ([`prune_exports`]).
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -37,11 +40,29 @@ pub(crate) async fn run(setup: &Setup, env: &Env, out: &mut impl Write) -> Resul
     // 6 as for the other commands that connect to it, and no export is begun.
     let options = setup.connect_options(MUSTER_ADMIN, &password);
     let connection = Connection::open(&options).await?;
-    let export = take_export(setup, env, &password).await?;
+    // A read that fails here fails the run's own, which reports it, so no version is taken as
+    // the empty database's: that can only keep an export too many.
+    let from = migrate::applied(&connection)
+        .await
+        .ok()
+        .and_then(|applied| applied.last().map(|m| m.version.0))
+        .unwrap_or(0);
+    let (export, first) = take_export(setup, env, &password, from).await?;
     write_line(
         out,
         format_args!("exported the database to {}", export.display()),
     )?;
+    if let Some(first) = &first {
+        write_line(
+            out,
+            format_args!(
+                "an earlier run didn't finish; the export from before it is {}",
+                first.display()
+            ),
+        )?;
+    }
+    // The one to restore is from before the first attempt.
+    let export = first.unwrap_or(export);
     let report = migrate::migrate(&connection)
         .await
         .map_err(|source| AdminError::Migrate { export, source })?;
@@ -66,8 +87,14 @@ fn describe(report: &MigrationReport) -> String {
 }
 
 /// `surreal export` as `muster_admin` into a new file under [`EXPORT_DIRECTORY`]. A file
-/// appears under its name only when the export succeeded.
-async fn take_export(setup: &Setup, env: &Env, password: &Secret) -> Result<PathBuf, AdminError> {
+/// appears under its name only when the export succeeded. Returns it, and, if the run is a
+/// rerun, the export from before the first attempt ([`prune_exports`]).
+async fn take_export(
+    setup: &Setup,
+    env: &Env,
+    password: &Secret,
+    from: u32,
+) -> Result<(PathBuf, Option<PathBuf>), AdminError> {
     let home = env.home.as_deref().ok_or(AdminError::NoHome)?;
     let directory = home.join(EXPORT_DIRECTORY);
     let at = |path: &Path| {
@@ -79,10 +106,11 @@ async fn take_export(setup: &Setup, env: &Env, password: &Secret) -> Result<Path
         .mode(0o700)
         .create(&directory)
         .map_err(at(&directory))?;
-    prune_exports(&directory)?;
+    let first = prune_exports(&directory, from)?;
     let name = format!(
-        "pre-migrate-{}.surql",
-        Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ")
+        "pre-migrate-{}-{from}-to-{}.surql",
+        Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ"),
+        schema::latest().0
     );
     let export = directory.join(&name);
     let partial = directory.join(format!("{name}.partial"));
@@ -116,13 +144,59 @@ async fn take_export(setup: &Setup, env: &Env, password: &Secret) -> Result<Path
         fs::remove_file(&partial).ok();
         return Err(error);
     }
-    Ok(export)
+    Ok((export, first))
 }
 
-/// Keeps the newest two completed pre-migration exports. Their UTC timestamp names sort
-/// chronologically; modification times can change when files are copied or restored.
-/// Directories, symlinks, partial exports and every other name are left alone.
-fn prune_exports(directory: &Path) -> Result<(), AdminError> {
+/// A completed pre-migration export, as its name tells it.
+struct Kept {
+    path: PathBuf,
+    /// The schema version it was taken at and the one its run was to reach; `None` for a name
+    /// without them, as `migrate` gave before it kept the first attempt's export.
+    versions: Option<(u32, u32)>,
+}
+
+impl Kept {
+    /// The export at `path`, if its name is one `migrate` gives a completed export.
+    fn of(path: PathBuf) -> Option<Self> {
+        let name = path
+            .file_name()?
+            .to_str()?
+            .strip_prefix("pre-migrate-")?
+            .strip_suffix(".surql")?;
+        if name.is_empty() {
+            return None;
+        }
+        let versions = name.split_once("Z-").and_then(|(_, versions)| {
+            let (from, to) = versions.split_once("-to-")?;
+            Some((from.parse().ok()?, to.parse().ok()?))
+        });
+        Some(Self { path, versions })
+    }
+}
+
+/// The first attempt of the run that followed `earlier` (oldest first) at schema `from`: how
+/// many of `earlier` came before it. A run finds the database short of the schema the run
+/// before it was to reach only if that one didn't finish, so then it is a rerun of it.
+fn first_attempt(earlier: &[Kept], mut from: u32) -> usize {
+    let mut first = earlier.len();
+    while let Some((before, to)) = first.checked_sub(1).and_then(|i| earlier[i].versions)
+        && to > from
+    {
+        first -= 1;
+        from = before;
+    }
+    first
+}
+
+/// Makes room for the export of a run at schema `from`: keeps the newest two completed
+/// pre-migration exports, and, where one of them or the coming run is a rerun of a migration
+/// that didn't finish, the export from before its first attempt, since a rerun's own export is
+/// of what the failed attempts left. Returns that first export, if the coming run is a rerun.
+///
+/// The names' UTC timestamps sort chronologically; modification times can change when files are
+/// copied or restored. Directories, symlinks, partial exports and every other name are left
+/// alone.
+fn prune_exports(directory: &Path, from: u32) -> Result<Option<PathBuf>, AdminError> {
     let at = |path: &Path| {
         let path = path.to_owned();
         move |source| AdminError::PruneExports { path, source }
@@ -130,25 +204,29 @@ fn prune_exports(directory: &Path) -> Result<(), AdminError> {
     let mut exports = Vec::new();
     for entry in fs::read_dir(directory).map_err(at(directory))? {
         let entry = entry.map_err(at(directory))?;
-        let name = entry.file_name();
-        let Some(suffix) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("pre-migrate-"))
-        else {
+        let Some(export) = Kept::of(entry.path()) else {
             continue;
         };
-        if suffix.strip_suffix(".surql").is_none_or(str::is_empty) {
-            continue;
-        }
-        if entry.file_type().map_err(at(&entry.path()))?.is_file() {
-            exports.push(entry.path());
+        if entry.file_type().map_err(at(&export.path))?.is_file() {
+            exports.push(export);
         }
     }
-    exports.sort_unstable_by(|a, b| b.cmp(a));
-    for export in exports.into_iter().skip(2) {
-        fs::remove_file(&export).map_err(at(&export))?;
+    exports.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let rerun_of = first_attempt(&exports, from);
+    let newest = exports.len().saturating_sub(2);
+    let mut keep = BTreeSet::from([rerun_of]);
+    for (i, export) in exports.iter().enumerate().skip(newest) {
+        keep.insert(i);
+        if let Some((from, _)) = export.versions {
+            keep.insert(first_attempt(&exports[..i], from));
+        }
     }
-    Ok(())
+    for (i, export) in exports.iter().enumerate().rev() {
+        if !keep.contains(&i) {
+            fs::remove_file(&export.path).map_err(at(&export.path))?;
+        }
+    }
+    Ok(exports.into_iter().nth(rerun_of).map(|export| export.path))
 }
 
 #[cfg(test)]
@@ -185,7 +263,7 @@ mod tests {
         let link = dir.path().join("pre-migrate-link.surql");
         std::os::unix::fs::symlink(dir.path().join(others[0]), &link).unwrap();
 
-        prune_exports(dir.path()).unwrap();
+        assert_eq!(prune_exports(dir.path(), 0).unwrap(), None);
         for (index, name) in names.iter().enumerate() {
             assert_eq!(dir.path().join(name).exists(), index >= 2, "{name}");
         }
@@ -210,8 +288,95 @@ mod tests {
                 )
                 .unwrap();
             }
-            prune_exports(dir.path()).unwrap();
+            assert_eq!(prune_exports(dir.path(), 0).unwrap(), None);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), count);
+        }
+    }
+
+    /// The exports there, by day, schema and target; the schema the run finds; the ones left;
+    /// and the first attempt it reruns.
+    type PruneCase = (
+        &'static [&'static str],
+        u32,
+        &'static [&'static str],
+        Option<&'static str>,
+    );
+
+    #[test]
+    fn the_export_from_before_a_first_attempt_outlives_its_reruns() {
+        let cases: [PruneCase; 9] = [
+            // Every run finished: the newest two.
+            (
+                &["1Z-14-to-15", "2Z-15-to-16", "3Z-16-to-16"],
+                16,
+                &["2Z-15-to-16", "3Z-16-to-16"],
+                None,
+            ),
+            // The fourth attempt, with the second's and third's exports as the newest two.
+            (
+                &["1Z-15-to-16", "2Z-16-to-17", "3Z-16-to-17", "4Z-16-to-17"],
+                16,
+                &["2Z-16-to-17", "3Z-16-to-17", "4Z-16-to-17"],
+                Some("2Z-16-to-17"),
+            ),
+            // The fifth, once the second's was pruned.
+            (
+                &["2Z-16-to-17", "3Z-16-to-17", "4Z-16-to-17", "5Z-16-to-17"],
+                16,
+                &["2Z-16-to-17", "4Z-16-to-17", "5Z-16-to-17"],
+                Some("2Z-16-to-17"),
+            ),
+            // An attempt that recorded some of its migrations, then one of a newer binary's.
+            (
+                &["1Z-10-to-16", "2Z-12-to-16", "3Z-12-to-17"],
+                13,
+                &["1Z-10-to-16", "2Z-12-to-16", "3Z-12-to-17"],
+                Some("1Z-10-to-16"),
+            ),
+            // It went through at last: the reruns' first attempt stays while one of them does.
+            (
+                &["2Z-16-to-17", "4Z-16-to-17", "5Z-16-to-17"],
+                17,
+                &["2Z-16-to-17", "4Z-16-to-17", "5Z-16-to-17"],
+                None,
+            ),
+            (
+                &["2Z-16-to-17", "5Z-16-to-17", "6Z-17-to-17", "7Z-17-to-17"],
+                17,
+                &["6Z-17-to-17", "7Z-17-to-17"],
+                None,
+            ),
+            // A migration after one that finished is no rerun of it.
+            (
+                &["1Z-15-to-16", "2Z-16-to-16", "3Z-16-to-16"],
+                16,
+                &["2Z-16-to-16", "3Z-16-to-16"],
+                None,
+            ),
+            // The older names say no schema, so the first attempt is the first that does.
+            (
+                &["1Z", "2Z", "3Z-16-to-17"],
+                16,
+                &["2Z", "3Z-16-to-17"],
+                Some("3Z-16-to-17"),
+            ),
+            (&["1Z", "2Z", "3Z"], 16, &["2Z", "3Z"], None),
+        ];
+        for (there, from, left, rerun_of) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(format!("pre-migrate-{name}.surql"));
+            for name in there {
+                fs::write(path(name), "export").unwrap();
+            }
+            let first = prune_exports(dir.path(), from).unwrap();
+            assert_eq!(first, rerun_of.map(path), "{there:?} at {from}");
+            let mut found: Vec<PathBuf> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            found.sort();
+            let left: Vec<PathBuf> = left.iter().map(|name| path(name)).collect();
+            assert_eq!(found, left, "{there:?} at {from}");
         }
     }
 

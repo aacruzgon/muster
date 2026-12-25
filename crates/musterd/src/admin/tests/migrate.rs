@@ -287,6 +287,66 @@ async fn a_failed_unique_index_build_is_a_failed_migration() {
     assert_eq!(recorded(&server).await, json!([]));
 }
 
+/// The export to restore is the one from before the first attempt: a rerun exports what the
+/// failed attempts left, so however often a stuck migration is run again, its reruns' exports
+/// don't push that one out, nor does the next run after one that succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn reruns_of_a_stuck_migration_keep_the_export_from_before_the_first() {
+    let Some((server, rig)) = empty().await else {
+        return;
+    };
+    server
+        .sql(
+            "DEFINE TABLE blocks TYPE RELATION SCHEMALESS; \
+             INSERT RELATION INTO blocks [\
+             { id: blocks:a, in: task:a, out: task:b }, \
+             { id: blocks:b, in: task:a, out: task:b }]",
+        )
+        .await
+        .unwrap();
+    old_exports(&rig);
+    let mut first = None;
+    for attempt in 1..=5 {
+        let error = rig.run(Admin::Migrate).await.err();
+        let AdminError::Migrate { export, .. } = &error else {
+            panic!("{error}");
+        };
+        let exports = rig.exports();
+        let first = first.get_or_insert_with(|| exports.last().unwrap().clone());
+        assert!(
+            exports.contains(first),
+            "attempt {attempt}: {first:?} isn't in {exports:?}"
+        );
+        assert!(exports.len() <= 4, "attempt {attempt}: {exports:?}");
+        assert_eq!(export, first, "attempt {attempt} names the one to restore");
+    }
+    let first = first.unwrap();
+    let half_migrated = |path: &PathBuf| {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("DEFINE TABLE task")
+    };
+    assert!(!half_migrated(&first));
+    assert!(half_migrated(rig.exports().last().unwrap()));
+
+    // The rows are fixed, the migration goes through, and the next run keeps it still.
+    server
+        .sql("REMOVE INDEX IF EXISTS blocks_pair ON blocks; DELETE blocks:b")
+        .await
+        .unwrap();
+    let out = rig.run(Admin::Migrate).await.ok();
+    assert!(
+        out.contains(&format!(
+            "an earlier run didn't finish; the export from before it is {}",
+            first.display()
+        )),
+        "{out}"
+    );
+    let out = rig.run(Admin::Migrate).await.ok();
+    assert!(!out.contains("an earlier run"), "{out}");
+    assert!(rig.exports().contains(&first), "{:?}", rig.exports());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_export_migrates_nothing_and_leaves_no_file() {
     let Some((server, mut rig)) = empty().await else {
