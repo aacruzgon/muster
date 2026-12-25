@@ -913,44 +913,69 @@ fn a_pane_that_stops_reading_keeps_neither_sigterm_nor_q_from_ending_it() {
 
 /// A slow pane, a thin link say, is still taking a large frame when `q` or SIGTERM comes.
 /// The view waits for it and gives the pane back, rather than leaving it half written.
+///
+/// The pane here is a thread of this test, and on a busy machine it may itself take nothing
+/// for a second, which the view rightly gives up on, and says so in its trace: such a run
+/// shows nothing, and is done again.
 #[test]
 fn a_slow_pane_is_waited_for_and_given_back() {
-    let server = Server::busy();
+    const RUNS: usize = 8;
     for by_key in [false, true] {
-        let mut view = View::start_with(&server, pty((400, 100)), &["--medium", "inline"])
-            .offers_images()
-            .read();
-        // The board first, not a frame drawn before the server answered.
-        until("no image was drawn", || view.written(INLINE_IMAGE));
-        // From here the pane takes 10 kB a second, and a resize asks for a whole frame.
-        view.taking.rate.store(10_000, Ordering::SeqCst);
-        let mark = view.out().len();
-        view.resize((401, 100));
-        // Into that frame, past what a frame of changes holds, with most of it to come:
-        // more than the 3 s after which a view that took nothing would be ended.
-        until("no whole frame was started", || {
-            view.out().len() > mark + 8192
-        });
-        let asked = view.out().len();
-        if by_key {
-            view.key(b'q');
-        } else {
-            view.signal(Signal::TERM);
-        }
-        let status = view.ended(Duration::from_secs(60), "a slow pane");
-        if by_key {
-            assert!(status.success(), "{status:?}");
-        } else {
-            assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
-        }
-        view.taking.rate.store(0, Ordering::SeqCst);
-        view.gave_the_pane_back();
-        // The frame on its way arrived whole, rather than cut short for the reset.
-        assert!(
-            contains(&view.out()[asked..], FRAME_END),
-            "the frame was cut"
-        );
+        let whole = (0..RUNS).any(|_| a_slow_pane_takes_its_frame(by_key));
+        assert!(whole, "by key {by_key}: given up on in each of {RUNS} runs");
     }
+}
+
+/// One run of [`a_slow_pane_is_waited_for_and_given_back`]; false when the pane took nothing
+/// for so long that the view gave it up.
+fn a_slow_pane_takes_its_frame(by_key: bool) -> bool {
+    let server = Server::busy();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let trace = dir.path().join("trace");
+    let mut view = View::start_env(
+        &server,
+        pty((400, 100)),
+        &["--medium", "inline"],
+        &[("MUSTER_UI_TRACE", &trace)],
+    )
+    .offers_images()
+    .read();
+    // The board first, not a frame drawn before the server answered.
+    until("no image was drawn", || view.written(INLINE_IMAGE));
+    // From here the pane takes 10 kB a second, and a resize asks for a whole frame.
+    view.taking.rate.store(10_000, Ordering::SeqCst);
+    let mark = view.out().len();
+    view.resize((401, 100));
+    // Into that frame, past what a frame of changes holds, with most of it to come:
+    // more than the 3 s after which a view that took nothing would be ended.
+    until("no whole frame was started", || {
+        view.out().len() > mark + 8192
+    });
+    let asked = view.out().len();
+    if by_key {
+        view.key(b'q');
+    } else {
+        view.signal(Signal::TERM);
+    }
+    let status = view.ended(Duration::from_secs(60), "a slow pane");
+    if by_key {
+        assert!(status.success(), "{status:?}");
+    } else {
+        assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+    }
+    view.taking.rate.store(0, Ordering::SeqCst);
+    view.gave_the_pane_back();
+    let said = std::fs::read_to_string(&trace).expect("the trace");
+    if said.contains("the pane takes nothing") {
+        eprintln!("this run's pane took nothing for a second: another");
+        return false;
+    }
+    // The frame on its way arrived whole, rather than cut short for the reset.
+    assert!(
+        contains(&view.out()[asked..], FRAME_END),
+        "the frame was cut:\n{said}"
+    );
+    true
 }
 
 /// Where the view can't open its terminal again (another user's, say), a stalled pane
