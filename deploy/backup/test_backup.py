@@ -698,9 +698,12 @@ def stop_signals_at_default():
     """Gives the stop signals their default actions, which a shell's background job, say,
     inherits as ignored: the script leaves an ignored one alone, and so do its children."""
     previous = {signum: signal.signal(signum, signal.SIG_DFL) for signum in mb.STOP_SIGNALS}
+    # `main` leaves them blocked, for the process is about to exit.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
     try:
         yield
     finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
 
@@ -852,6 +855,26 @@ class SignalHandlingTests(unittest.TestCase):
             mb._stop_procs(proc)
         self.assertEqual(proc.returncode, -signal.SIGKILL)
 
+
+# Runs the script, and sends it the second argument's signal as it prints the line that starts
+# with the third, or, with none, as Python exits.
+SIGNAL_AFTER_THE_RUN = """
+import atexit, builtins, runpy, signal, sys
+script, signum, line = sys.argv[1:4]
+sys.argv = [script, *sys.argv[4:]]
+real_print = builtins.print
+def stop():
+    signal.raise_signal(int(signum))
+def printing(*args, **kwargs):
+    if str(args[0]).startswith(line):
+        stop()
+    real_print(*args, **kwargs)
+if line:
+    builtins.print = printing
+else:
+    atexit.register(stop)
+runpy.run_path(script, run_name="__main__")
+"""
 
 # Runs the script, and sends it the second argument's signal once `os.open` or `os.mkdir`, the
 # third, has made something in TMPDIR: Python's probe of the directory, or the work directory.
@@ -1106,6 +1129,23 @@ class UnfinishedRunTests(unittest.TestCase):
                     self.assertNotIn("Traceback", stderr)
                     # That TMPDIR is empty included.
                     self._assert_no_export(f"stopped by {signum.name}")
+
+    def test_a_stop_once_the_run_is_over_changes_nothing(self) -> None:
+        for busy, line, status in (
+            (False, "muster-backup: ok ", 0),
+            (False, "", 0),
+            (True, "muster-backup: database busy", 5),
+        ):
+            for signum in SENT_SIGNALS:
+                with self.subTest(line=line, signal=signum.name):
+                    shutil.rmtree(self.export_dir, ignore_errors=True)
+                    wrapper = ("-c", SIGNAL_AFTER_THE_RUN, str(SCRIPT_PATH))
+                    proc = self._start(busy=busy, script=(*wrapper, str(int(signum)), line))
+                    stdout, stderr = proc.communicate(timeout=60)
+                    self.assertEqual(proc.returncode, status, stderr)
+                    self.assertNotIn("Traceback", stderr)
+                    self.assertNotIn("stopped by", stderr)
+                    self.assertIn(line, stdout + stderr)
 
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends

@@ -333,6 +333,26 @@ def quit_the_group_at(proc: subprocess.Popen, seen: Path) -> str:
     return seen.read_text().split()[0]
 
 
+# Runs the script, and sends it the second argument's signal as it prints the line that starts
+# with the third, or, with none, as Python exits.
+SIGNAL_AFTER_THE_RUN = """
+import atexit, builtins, runpy, signal, sys
+script, signum, line = sys.argv[1:4]
+sys.argv = [script]
+real_print = builtins.print
+def stop():
+    signal.raise_signal(int(signum))
+def printing(*args, **kwargs):
+    if str(args[0]).startswith(line):
+        stop()
+    real_print(*args, **kwargs)
+if line:
+    builtins.print = printing
+else:
+    atexit.register(stop)
+runpy.run_path(script, run_name="__main__")
+"""
+
 # Runs the script, and sends it the second argument's signal once `os.open` or `os.mkdir`, the
 # third, has made something in TMPDIR: Python's probe of the directory, or the work directory.
 SIGNAL_IN_MKDTEMP = """
@@ -626,6 +646,19 @@ class CrashSafetyTests(unittest.TestCase):
                     self.assertIn(f"archive-events: stopped by {signum.name}", proc.stderr)
                     self.assertNotIn("Traceback", proc.stderr)
                     self.assertEqual(list((Path(tmp) / "work").iterdir()), [])
+
+    def test_a_stop_once_the_run_is_over_changes_nothing(self) -> None:
+        for line in ("archive-events: archived ", ""):
+            for signum in ma.STOP_SIGNALS:
+                if signum == signal.SIGQUIT and sys.platform != "linux":
+                    continue
+                with self.subTest(
+                    line=line, signal=signum.name
+                ), tempfile.TemporaryDirectory() as tmp:
+                    proc = self._signalled_run(Path(tmp), SIGNAL_AFTER_THE_RUN, signum, line)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, "")
+                    self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
 
     def _signalled_run(
         self, root: Path, wrapper: str, signum: signal.Signals, at: str

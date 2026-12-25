@@ -1318,9 +1318,14 @@ def main(argv: list[str] | None = None) -> int:
     _prevent_core_dumps()
     _install_signal_handlers(hold=True)
     try:
-        cfg = load_config()
-        now = parse_utc_timestamp(args.now) if args.now else None
-        manifest = run_backup(cfg, now=now)
+        try:
+            cfg = load_config()
+            now = parse_utc_timestamp(args.now) if args.now else None
+            manifest = run_backup(cfg, now=now)
+        finally:
+            # The run is over, so a stop has nothing left to stop: raised while the result is
+            # printed, or while Python exits, it would only print a traceback.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     except DatabaseBusy as err:
         print(f"muster-backup: {err}", file=sys.stderr)
         return EXIT_BUSY

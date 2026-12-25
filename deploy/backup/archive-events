@@ -791,8 +791,13 @@ def main(argv: list[str] | None = None) -> int:
 
     handle_stop_signals()
     try:
-        cfg = load_config(direct=args.direct, musterd_config=args.config)
-        result = run_archive(cfg)
+        try:
+            cfg = load_config(direct=args.direct, musterd_config=args.config)
+            result = run_archive(cfg)
+        finally:
+            # The run is over, so a stop has nothing left to stop: raised while the result is
+            # printed, or while Python exits, it would only print a traceback.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     except ArchiveError as err:
         print(f"archive-events: {err}", file=sys.stderr)
         return 1
