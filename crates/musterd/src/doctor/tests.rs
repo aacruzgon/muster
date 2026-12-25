@@ -1504,3 +1504,89 @@ async fn compaction_check_warns_on_failed_or_skipped_attempt() {
         later_skipped.detail
     );
 }
+
+#[tokio::test]
+async fn compaction_check_handles_stopped_attempt_and_redacts_url_userinfo() {
+    let dir = tempfile::tempdir().unwrap();
+    let exports = dir.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    std::fs::write(
+        dir.path().join("backup.env"),
+        format!("MUSTER_EXPORT_DIR={}\n", exports.display()),
+    )
+    .unwrap();
+    let config = config_in(dir.path(), "");
+    let receipt = exports.join("compaction.json");
+
+    // First compaction run stopped by signal still shows up and warns.
+    let stopped_at = time() - SignedDuration::from_mins(10);
+    std::fs::write(
+        &receipt,
+        format!(
+            r#"{{"time":null,"last_attempt":{{"time":"{stopped_at}","status":"stopped","detail":"signal SIGTERM"}}}}"#
+        ),
+    )
+    .unwrap();
+    let checks = backup_report(&config).await;
+    let stopped = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(stopped.level, CheckLevel::Warn, "{}", stopped.detail);
+    assert!(
+        stopped
+            .detail
+            .contains("no table compaction has succeeded yet"),
+        "{}",
+        stopped.detail
+    );
+    assert!(
+        stopped.detail.contains(&format!(
+            "the attempt at {stopped_at} was stopped: signal SIGTERM"
+        )),
+        "{}",
+        stopped.detail
+    );
+
+    // Even if compaction.json holds a URL with userinfo, doctor redacts it.
+    std::fs::write(
+        &receipt,
+        format!(
+            r#"{{"time":null,"last_attempt":{{"time":"{stopped_at}","status":"failed","detail":"got 'http://musterd:secret-in-url@127.0.0.1:8000' and https://u:p@ss-secret@127.0.0.1:8000/sql (ok: http://127.0.0.1:8000)"}}}}"#
+        ),
+    )
+    .unwrap();
+    let checks = backup_report(&config).await;
+    let redacted = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(redacted.level, CheckLevel::Warn, "{}", redacted.detail);
+    assert!(
+        !redacted.detail.contains("secret-in-url"),
+        "{}",
+        redacted.detail
+    );
+    assert!(
+        !redacted.detail.contains("p@ss-secret"),
+        "{}",
+        redacted.detail
+    );
+    assert!(
+        redacted.detail.contains("http://<redacted>@127.0.0.1:8000"),
+        "{}",
+        redacted.detail
+    );
+    assert!(
+        redacted
+            .detail
+            .contains("https://<redacted>@127.0.0.1:8000/sql"),
+        "{}",
+        redacted.detail
+    );
+    assert!(
+        redacted.detail.contains("(ok: http://127.0.0.1:8000)"),
+        "{}",
+        redacted.detail
+    );
+}

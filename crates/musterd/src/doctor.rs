@@ -1059,9 +1059,35 @@ fn backup_section(
     }
 }
 
+/// Strips any `user:pass@` userinfo from URLs inside a text string before reporting it.
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let after_scheme = scheme_end + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | ')')
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `compaction`: the last monthly `ALTER TABLE task/note COMPACT` run from `compaction.json`
 /// in the export directory. Warns (never fails) when no compaction has succeeded yet, when the
-/// latest attempt failed or was skipped, when the last success is older than
+/// latest attempt failed, was skipped, or was stopped, when the last success is older than
 /// [`COMPACTION_WARN_AGE`], or when the receipt is unreadable; unlisted until a receipt exists.
 fn compaction_check(receipt: &io::Result<host::CompactionReceipt>, now: Timestamp) -> CheckResult {
     match receipt {
@@ -1102,12 +1128,14 @@ fn compaction_check(receipt: &io::Result<host::CompactionReceipt>, now: Timestam
                 let outcome = match attempt.status {
                     host::CompactionAttemptStatus::Failed => "failed",
                     host::CompactionAttemptStatus::Skipped => "was skipped",
+                    host::CompactionAttemptStatus::Stopped => "was stopped",
                 };
                 let reason = attempt
                     .detail
                     .as_deref()
                     .map(str::trim)
-                    .filter(|text| !text.is_empty());
+                    .filter(|text| !text.is_empty())
+                    .map(redact_url_userinfo);
                 if let Some(reason) = reason {
                     detail = format!(
                         "{detail}; the attempt at {} {outcome}: {reason}",

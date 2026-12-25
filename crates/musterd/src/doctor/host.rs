@@ -128,6 +128,7 @@ fn parse_cgroup(process: &'static str, current: &str, stat: &str, max: &str) -> 
 pub(crate) enum CompactionAttemptStatus {
     Failed,
     Skipped,
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
