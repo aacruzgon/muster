@@ -1305,6 +1305,43 @@ fn a_heads_author_can_be_named_late() {
     assert_eq!(named.events[0].verb, EventVerb::StepReset);
 }
 
+/// A lost claim on a `work` step is said before where the run is, for a failure as for a pass.
+/// A caller with no token, or with the claim's own, is told the wrong step.
+#[test]
+fn a_stale_token_is_lease_lost_before_the_wrong_step() {
+    let head = sha(1);
+    let world = World::at("ci", &head);
+    let fields = evidence("build", &head);
+    let fail = StepAction::Fail {
+        step: "build",
+        head: None,
+        reason: "bugs",
+    };
+    for action in [passing("build", &fields), fail] {
+        for (who, credential) in [(WORKER, holding(5)), (REPORTER, holding(0))] {
+            let lost = world.decide(who, &credential, None, action);
+            assert!(
+                matches!(lost, Err(GateError::LeaseLost(_))),
+                "{action:?}: {lost:?}"
+            );
+        }
+    }
+    for credential in [holding(0), Credential::NoToken] {
+        assert_eq!(
+            world.decide(WORKER, &credential, None, fail),
+            Err(GateError::WrongStep {
+                current: "ci".into(),
+                requested: "build".into(),
+            })
+        );
+    }
+    let world = World::new();
+    assert_eq!(
+        world.decide(WORKER, &Credential::NoToken, None, fail),
+        Err(GateError::NoToken)
+    );
+}
+
 /// The same report of a run's last pass, or of its breach, writes nothing and is no error,
 /// though the run has ended and its end released the claim that gave it. Any other is refused.
 #[test]
@@ -1320,6 +1357,10 @@ fn a_repeat_of_a_runs_last_report_is_no_error() {
     assert_eq!(report(&world, "issue", &issue).unwrap().events, []);
     let other: Evidence = serde_json::from_value(json!({"closed": 542})).unwrap();
     assert_eq!(report(&world, "issue", &other), Err(GateError::Ended));
+    // An earlier audit's verdict repeated without its token leads to no spawned task, and an
+    // ended run has no round to call void.
+    let audit = evidence("audit", &head);
+    assert_eq!(report(&world, "audit", &audit), Err(GateError::Ended));
 
     for merged in [sha(1), sha(2)] {
         let mut world = World::at("audit", &head);

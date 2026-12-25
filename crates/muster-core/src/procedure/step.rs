@@ -179,6 +179,9 @@ pub enum GateError {
     /// The caller does not meet the step's authorization rule.
     #[error("the caller may not report this step")]
     Reporter,
+    /// The step takes a claim token, and none was sent.
+    #[error("the caller may not report this step: it needs a claim token, and none was sent")]
+    NoToken,
     /// The caller is an author of the work.
     #[error("an author can't give this verdict")]
     Author,
@@ -545,7 +548,7 @@ pub fn decide_step(
 impl Evaluation<'_> {
     fn holding(&self, task: &Task, readiness: Readiness) -> Result<Holding, GateError> {
         let Credential::Token(token) = self.actor.credential else {
-            return Err(GateError::Reporter);
+            return Err(GateError::NoToken);
         };
         let holder = task
             .claim()
@@ -888,6 +891,19 @@ impl Evaluation<'_> {
         self.auto_pass(change)
     }
 
+    /// A lost claim is said before where the run is, as a pass of a `work` step says it (exit
+    /// 4). A caller refused for anything else is told the wrong step first.
+    fn lost_work_claim(&self, facts: &StepFacts<'_>, name: &str) -> Result<(), GateError> {
+        let work = self
+            .path
+            .iter()
+            .find(|step| step.name == name && step.kind == StepKind::Work);
+        match work.map(|step| self.authorize(facts, step, false, None)) {
+            Some(Err(lost @ GateError::LeaseLost(_))) => Err(lost),
+            _ => Ok(()),
+        }
+    }
+
     fn other_action(
         &self,
         change: &mut StepChange,
@@ -899,6 +915,7 @@ impl Evaluation<'_> {
         }
         match action {
             StepAction::Fail { step, head, reason } => {
+                self.lost_work_claim(facts, step)?;
                 let index = step_position(&self.path, &change.run, step)?;
                 change.revive = self.authorize(facts, self.path[index], false, None)?;
                 if head.is_some() && head != change.run.head.as_deref() {
