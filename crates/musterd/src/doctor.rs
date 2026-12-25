@@ -12,9 +12,10 @@ use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
 use muster_core::doctor::{
-    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, DRILL_FAIL_AGE, MACHINES_HEARD_WITHIN, MEMORY_FAIL_PERCENT,
-    MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN, NOTIFIER_LAG_P99_WARN,
-    P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99, WRITE_LATENCY_P95, WRITE_LATENCY_P99,
+    BACKUP_FAIL_AGE, BACKUP_WARN_AGE, COMPACTION_WARN_AGE, DRILL_FAIL_AGE, MACHINES_HEARD_WITHIN,
+    MEMORY_FAIL_PERCENT, MEMORY_WARN_PERCENT, NOTIFIER_LAG_P95_FAIL, NOTIFIER_LAG_P95_WARN,
+    NOTIFIER_LAG_P99_WARN, P7_COPY_WARN_AGE, READ_LATENCY_P95, READ_LATENCY_P99, WRITE_LATENCY_P95,
+    WRITE_LATENCY_P99,
 };
 use muster_core::{
     ClockCheck, INBOX_PAGE, LeasePolicy, MachineSample, MachineState, NoticeKind, Subscription,
@@ -1028,15 +1029,23 @@ fn restart_check(
     (!detail.is_empty()).then(|| check(DoctorCheck::Restarts, level, detail.join("; ")))
 }
 
-/// The two backup checks. A host whose backups can't be read has none to report, unless
-/// `[health] backups_expected` says it should, and then both fail.
+/// The backup checks, plus `compaction` when `compaction.json` exists in the export
+/// directory. A host whose backups can't be read has none to report, unless
+/// `[health] backups_expected` says it should, and then `hourly_export` and `restore_test`
+/// fail.
 fn backup_section(
     backups: Result<host::Backups, host::BackupsError>,
     health: &HealthConfig,
     now: Timestamp,
 ) -> Vec<CheckResult> {
     match backups {
-        Ok(backups) => backup_checks(&backups, now).into(),
+        Ok(backups) => {
+            let mut results: Vec<CheckResult> = backup_checks(&backups, now).into();
+            if let Some(compaction) = backups.compaction.as_ref() {
+                results.push(compaction_check(compaction, now));
+            }
+            results
+        }
         Err(error) if health.backups_expected => {
             let cause = core::error::Error::source(&error)
                 .map(|source| format!(": {source}"))
@@ -1047,6 +1056,100 @@ fn backup_section(
                 .into()
         }
         Err(_) => Vec::new(),
+    }
+}
+
+/// Strips any `user:pass@` userinfo from URLs inside a text string before reporting it.
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let after_scheme = scheme_end + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')'))
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `compaction`: the last monthly `ALTER TABLE task/note COMPACT` run from `compaction.json`
+/// in the export directory. Warns (never fails) when no compaction has succeeded yet, when the
+/// latest attempt failed, was skipped, or was stopped, when the last success is older than
+/// [`COMPACTION_WARN_AGE`], or when the receipt is unreadable; unlisted until a receipt exists.
+fn compaction_check(receipt: &io::Result<host::CompactionReceipt>, now: Timestamp) -> CheckResult {
+    match receipt {
+        Ok(receipt) => {
+            let mut level = CheckLevel::Ok;
+            let mut detail = if let Some(at) = receipt.time {
+                let stale = now.duration_since(at) > COMPACTION_WARN_AGE;
+                if stale {
+                    level = CheckLevel::Warn;
+                }
+                let mut extras = Vec::new();
+                if !receipt.tables.is_empty() {
+                    extras.push(receipt.tables.join(", "));
+                }
+                if let Some(secs) = receipt
+                    .duration_seconds
+                    .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                {
+                    extras.push(format!("took {secs:.1} s"));
+                }
+                let suffix = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", extras.join("; "))
+                };
+                let stale_note = if stale {
+                    format!("; over {} days old", COMPACTION_WARN_AGE.as_hours() / 24)
+                } else {
+                    String::new()
+                };
+                format!("last table compaction was at {at}{suffix}{stale_note}")
+            } else {
+                level = CheckLevel::Warn;
+                "no table compaction has succeeded yet".to_owned()
+            };
+            if let Some(attempt) = receipt.last_attempt.as_ref() {
+                level = CheckLevel::Warn;
+                let outcome = match attempt.status {
+                    host::CompactionAttemptStatus::Failed => "failed",
+                    host::CompactionAttemptStatus::Skipped => "was skipped",
+                    host::CompactionAttemptStatus::Stopped => "was stopped",
+                };
+                let reason = attempt
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(redact_url_userinfo);
+                if let Some(reason) = reason {
+                    detail = format!(
+                        "{detail}; the attempt at {} {outcome}: {reason}",
+                        attempt.time
+                    );
+                } else {
+                    detail = format!("{detail}; the attempt at {} {outcome}", attempt.time);
+                }
+            }
+            check(DoctorCheck::Compaction, level, detail)
+        }
+        Err(error) => check(
+            DoctorCheck::Compaction,
+            CheckLevel::Warn,
+            format!("can't read compaction receipt: {error}"),
+        ),
     }
 }
 

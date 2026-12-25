@@ -627,6 +627,10 @@ pub enum DoctorCheck {
     /// Machines whose samples show CPU, memory, disk or GPU memory strained for the last
     /// 10 minutes (`muster_core::assess_machine`; docs/operations.md, "Machines").
     MachinePressure,
+    /// Age of the last monthly full-text table compaction (`ALTER TABLE task/note COMPACT`),
+    /// from `compaction.json` in the export directory (docs/operations.md, "Health and
+    /// observability").
+    Compaction,
 }
 
 impl DoctorCheck {
@@ -663,6 +667,7 @@ impl DoctorCheck {
             Self::PendingPushes => "pending_pushes",
             Self::HealthWatch => "health_watch",
             Self::MachinePressure => "machine_pressure",
+            Self::Compaction => "compaction",
         }
     }
 }
