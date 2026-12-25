@@ -327,7 +327,7 @@ The rows the migration meets keep `claim.lease` unset, an `option<>` field needi
 
 ## The task creator migration
 
-Migration `0018_task_created_by.surql` adds `created_by`, `option<string>` and `READONLY`: the agent that created the task ([#745](https://github.com/aacruzgon/muster/issues/745)), the same agent its `created` event names. It is the caller's identity, as a note's `author` is, never a field of the request; for a task a procedure step spawned, it is the agent whose report made the step spawn it. An import keeps the creator its file gives, and leaves it unset when the file gives none.
+Migration `0018_task_created_by.surql` adds `created_by`, `option<string>` and `READONLY`: the agent that created the task ([#745](https://github.com/aacruzgon/muster/issues/745)), the same agent its `created` event names, except for an imported task: that event names the importer, and the import file may name the creator. It is the caller's identity, as a note's `author` is, never a field of the request; for a task a procedure step spawned, it is the agent whose report made the step spawn it. An import keeps the creator its file gives, and leaves it unset when the file gives none.
 
 The rows the migration meets keep `created_by` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and every task view leaves it out of such a task. Muster doesn't fill it in from the task's `created` event: an imported task's names the importer, and an old one may have been archived. Nothing searches by it, so it has no index.
 
