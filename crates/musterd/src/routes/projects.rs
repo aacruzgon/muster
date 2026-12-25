@@ -30,7 +30,22 @@ pub(super) async fn list<S: Store + 'static>(
 const GRAPH_HOPS: u8 = 2;
 
 fn graph_params(mut q: Query) -> ApiResult<ProjectGraphParams> {
-    let frontier = q.all("frontier")?.into_iter().collect();
+    // By name, not through serde, whose message would offer `closed` too.
+    let frontier = q
+        .all::<String>("frontier")?
+        .iter()
+        .map(|name| {
+            if *name == DisplayStatus::Closed.to_string() {
+                return Err(bad_input("frontier: closed work is on no frontier"));
+            }
+            on_a_frontier()
+                .find(|status| status.to_string() == *name)
+                .ok_or_else(|| {
+                    let known: Vec<String> = on_a_frontier().map(|s| s.to_string()).collect();
+                    bad_input(format!("frontier is one of {}", known.join(", ")))
+                })
+        })
+        .collect::<ApiResult<_>>()?;
     let hops = q
         .number("hops")?
         .map(|hops| {
@@ -41,11 +56,13 @@ fn graph_params(mut q: Query) -> ApiResult<ProjectGraphParams> {
         })
         .transpose()?;
     q.finish()?;
-    let params = ProjectGraphParams { frontier, hops };
-    if params.frontier.contains(&DisplayStatus::Closed) {
-        return Err(bad_input("frontier: closed work is on no frontier"));
-    }
-    Ok(params)
+    Ok(ProjectGraphParams { frontier, hops })
+}
+
+/// The display statuses a frontier can be asked for.
+fn on_a_frontier() -> impl Iterator<Item = DisplayStatus> {
+    let all = DisplayStatus::ALL.into_iter();
+    all.filter(|status| *status != DisplayStatus::Closed)
 }
 
 /// `GET /v1/projects/{key}/graph`: the project's frontier and what is near it, bounded. It takes

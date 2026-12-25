@@ -157,6 +157,12 @@ async fn a_project_graph_starts_at_the_frontier_and_goes_two_hops() {
             .await
             .expect_problem(ExitCode::BadInput);
     }
+    // The statuses offered instead are those it takes.
+    let unknown = app.get("/projects/uwb/graph?frontier=on_you").await.json();
+    assert_eq!(
+        unknown["detail"],
+        "frontier is one of claimed, on_person, ready, waiting, deferred, blocked"
+    );
 }
 
 /// A chain through another project past what is followed is told apart from work left out.
