@@ -22,6 +22,10 @@
   runs the installed p7-backup, as `p7-backup run`, with macOS's own /usr/bin/python3. The app
   can be allowed on the P7 by itself; python3 can't, short of Full Disk Access.
 
+  A stop (launchctl bootout, a logout) sends SIGTERM. p7-backup then gives the command it waits
+  on 5 s to end and deletes the drill's plaintext, inside ExitTimeOut's 30 s. launchd's own
+  default, 5 s on macOS 27, could kill it before the deletion.
+
   To change a default (the PC's SSH name, the P7's directory), add the variable under
   EnvironmentVariables; deploy/backup/p7.env.example lists them.
 -->
@@ -51,6 +55,8 @@
   <integer>3600</integer>
   <key>RunAtLoad</key>
   <true/>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>

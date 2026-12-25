@@ -9,14 +9,17 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 BACKUP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BACKUP_DIR.parent.parent
@@ -285,6 +288,81 @@ def collect_all_archived_events(export_dir: Path, *, zstd_bin: str) -> list[dict
     return all_events
 
 
+# A command that takes SIGQUIT over even when started ignoring it, as `age` and `musterd` do.
+# It writes its core file size limit and its process id to argv[1], waits for argv[1].go, and
+# then becomes the rest of its arguments.
+TAKES_SIGQUIT = """
+import os, resource, signal, sys, time
+signal.signal(signal.SIGQUIT, lambda *_: sys.exit(3))
+with open(sys.argv[1] + ".part", "w") as out:
+    out.write(f"{resource.getrlimit(resource.RLIMIT_CORE)[0]} {os.getpid()}")
+os.rename(sys.argv[1] + ".part", sys.argv[1])
+while not os.path.exists(sys.argv[1] + ".go"):
+    time.sleep(0.02)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+def start_ignoring_sigquit(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
+    """`argv` in a process group of its own, as a shell script's background job starts it, and
+    with core dumps allowed as far as they can be."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    previous = signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+    try:
+        return subprocess.Popen(
+            argv, env=env, stderr=subprocess.PIPE, text=True, start_new_session=True
+        )
+    finally:
+        resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+        signal.signal(signal.SIGQUIT, previous)
+
+
+def quit_the_group_at(proc: subprocess.Popen, seen: Path) -> str:
+    """Sends `proc`'s group SIGQUIT, as Ctrl-\\ does, once its command has written `seen`, lets
+    the command go on, and returns the command's core file size limit."""
+    deadline = time.monotonic() + 30.0
+    while not seen.is_file():
+        if time.monotonic() > deadline:
+            raise AssertionError("the command never started")
+        time.sleep(0.02)
+    os.killpg(proc.pid, signal.SIGQUIT)
+    # Long enough for a command that got it to have ended.
+    time.sleep(0.3)
+    Path(f"{seen}.go").touch()
+    return seen.read_text().split()[0]
+
+
+class EndChildrenTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.addCleanup(ma._children.clear)
+
+    def _end(self) -> bool:
+        """Whether `end_children` returns."""
+        ending = threading.Thread(target=ma.end_children, daemon=True)
+        ending.start()
+        ending.join(timeout=20)
+        return not ending.is_alive()
+
+    def test_a_lock_a_signal_left_held_doesnt_hang_it(self) -> None:
+        """A handler that raises inside `Popen.wait(timeout=...)` can leave its lock held for
+        good, and any later `wait` on it never returns."""
+        proc = ma.start(["sleep", "300"])
+        proc._waitpid_lock.acquire()
+        self.assertTrue(self._end(), "end_children hangs")
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
+
+    def test_a_command_that_ignores_sigterm_is_killed_after_the_grace(self) -> None:
+        proc = ma.start(
+            ["sh", "-c", "trap '' TERM; echo ready; exec sleep 300"], stdout=subprocess.PIPE
+        )
+        self.addCleanup(proc.stdout.close)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
+        with mock.patch.object(ma, "STOP_GRACE_SECONDS", 0.2):
+            self.assertTrue(self._end())
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+
 class ConfigAndUnitTests(unittest.TestCase):
     def test_rejects_secret_key_and_bad_batch_size(self) -> None:
         base = {"MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT}
@@ -512,27 +590,81 @@ class CrashSafetyTests(unittest.TestCase):
                 ), tempfile.TemporaryDirectory() as tmp:
                     self._stopped_run(Path(tmp), signum, send)
 
+    @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
+    def test_a_run_that_ignores_sigquit_archives_and_its_command_cant_dump_core(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seen = root / "seen"
+            env = self._env(root)
+            (root / "takes-sigquit").write_text(TAKES_SIGQUIT, encoding="utf-8")
+            env["MUSTER_AGE_BIN"] = str(
+                write_executable(
+                    root / "slow-age",
+                    f'#!/bin/sh\nexec "{sys.executable}" -I "{root}/takes-sigquit" '
+                    f'"{seen}" "{env["MUSTER_AGE_BIN"]}" "$@"\n',
+                )
+            )
+            proc = start_ignoring_sigquit([sys.executable, "-I", str(SCRIPT_PATH)], env)
+            self.addCleanup(proc.communicate)
+            self.addCleanup(proc.kill)
+            self.assertEqual(quit_the_group_at(proc, seen), "0")
+            _, stderr = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, stderr)
+            archived = collect_all_archived_events(
+                root / "exports", zstd_bin=env["MUSTER_ZSTD_BIN"]
+            )
+            self.assertEqual(len(archived), 3)
+
+    def test_a_failed_encryption_deletes_nothing_though_sigchld_was_ignored(self) -> None:
+        """Inherited as ignored, SIGCHLD makes the kernel reap every child itself, which
+        `subprocess` takes for exit 0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = self._env(root)
+            env["MUSTER_AGE_BIN"] = str(
+                write_executable(root / "no-age", "#!/bin/sh\ncat > /dev/null\nexit 1\n")
+            )
+            previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", str(SCRIPT_PATH)],
+                    env=env,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            finally:
+                signal.signal(signal.SIGCHLD, previous)
+            _, stderr = proc.communicate(timeout=60)
+            events = json.loads((root / "db.json").read_text(encoding="utf-8"))["events"]
+            self.assertEqual(len(events), 5, "events deleted with no archive of them")
+            self.assertEqual(proc.returncode, 1, stderr)
+
+    def _env(self, root: Path) -> dict[str, str]:
+        """The script's environment, with stand-in tools and `sample_events` as the database."""
+        db_path = root / "db.json"
+        db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+        return {
+            **os.environ,
+            "HOME": str(root),
+            "MUSTER_EXPORT_DIR": str(root / "exports"),
+            "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT,
+            "MUSTER_MUSTERD_BIN": make_fake_musterd(root, db_path),
+            "MUSTER_AGE_BIN": make_fake_age(root),
+            "MUSTER_ZSTD_BIN": make_fake_zstd(root),
+        }
+
     def _stopped_run(self, root: Path, signum: signal.Signals, send) -> None:
         export_dir = root / "exports"
         work = root / "work"
         work.mkdir()
         db_path = root / "db.json"
-        db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
-        zstd_bin = make_fake_zstd(root)
         running = root / "running.pid"
         stuck = write_executable(
             root / "stuck", f'#!/bin/sh\necho $$ > "{running}"\nexec sleep 300\n'
         )
-        env = {
-            **os.environ,
-            "HOME": str(root),
-            "TMPDIR": str(work),
-            "MUSTER_EXPORT_DIR": str(export_dir),
-            "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT,
-            "MUSTER_MUSTERD_BIN": make_fake_musterd(root, db_path),
-            "MUSTER_AGE_BIN": make_fake_age(root),
-            "MUSTER_ZSTD_BIN": str(stuck),
-        }
+        env = {**self._env(root), "TMPDIR": str(work)}
+        zstd_bin = env["MUSTER_ZSTD_BIN"]
+        env["MUSTER_ZSTD_BIN"] = str(stuck)
         # A shell's background job, say, starts with some of the signals ignored.
         previous = {each: signal.signal(each, signal.SIG_DFL) for each in ma.STOP_SIGNALS}
         try:

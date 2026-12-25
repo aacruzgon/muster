@@ -1031,6 +1031,19 @@ class UnfinishedRunTests(unittest.TestCase):
         _, stderr = self._start().communicate(timeout=60)
         self.assertEqual(limit.read_text(), "0\n", stderr)
 
+    def test_a_failed_restore_test_fails_though_sigchld_was_inherited_as_ignored(self) -> None:
+        """The kernel then reaps every child itself, and `subprocess` takes that for exit 0."""
+        self.env["MUSTER_MUSTERD_BIN"] = self._tool("musterd", "echo torn; exit 9")
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            proc = self._start()
+        finally:
+            signal.signal(signal.SIGCHLD, previous)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["restore_test"], "failed")
+
     def test_a_stopped_run_lets_restore_test_stop_its_server(self) -> None:
         # A `restore-test` that, like musterd's, ends its own server when asked to stop.
         started = self.tmp / "server.pid"

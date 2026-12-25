@@ -21,14 +21,17 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import resource
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "p7-backup"
@@ -86,6 +89,81 @@ def once_written(path: Path) -> int:
             return int(path.read_text())
         time.sleep(0.02)
     raise AssertionError(f"{path.name} was never written")
+
+
+# A command that takes SIGQUIT over even when started ignoring it, as `age` and `musterd` do.
+# It writes its core file size limit and its process id to argv[1], waits for argv[1].go, and
+# then becomes the rest of its arguments.
+TAKES_SIGQUIT = """
+import os, resource, signal, sys, time
+signal.signal(signal.SIGQUIT, lambda *_: sys.exit(3))
+with open(sys.argv[1] + ".part", "w") as out:
+    out.write(f"{resource.getrlimit(resource.RLIMIT_CORE)[0]} {os.getpid()}")
+os.rename(sys.argv[1] + ".part", sys.argv[1])
+while not os.path.exists(sys.argv[1] + ".go"):
+    time.sleep(0.02)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+def start_ignoring_sigquit(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
+    """`argv` in a process group of its own, as a shell script's background job starts it, and
+    with core dumps allowed as far as they can be."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    previous = signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+    try:
+        return subprocess.Popen(
+            argv, env=env, stderr=subprocess.PIPE, text=True, start_new_session=True
+        )
+    finally:
+        resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
+        signal.signal(signal.SIGQUIT, previous)
+
+
+def quit_the_group_at(proc: subprocess.Popen, seen: Path) -> str:
+    """Sends `proc`'s group SIGQUIT, as Ctrl-\\ does, once its command has written `seen`, lets
+    the command go on, and returns the command's core file size limit."""
+    deadline = time.monotonic() + 30.0
+    while not seen.is_file():
+        if time.monotonic() > deadline:
+            raise AssertionError("the command never started")
+        time.sleep(0.02)
+    os.killpg(proc.pid, signal.SIGQUIT)
+    # Long enough for a command that got it to have ended.
+    time.sleep(0.3)
+    Path(f"{seen}.go").touch()
+    return seen.read_text().split()[0]
+
+
+class EndChildrenTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.addCleanup(p7._children.clear)
+
+    def _end(self) -> bool:
+        """Whether `end_children` returns."""
+        ending = threading.Thread(target=p7.end_children, daemon=True)
+        ending.start()
+        ending.join(timeout=20)
+        return not ending.is_alive()
+
+    def test_a_lock_a_signal_left_held_doesnt_hang_it(self) -> None:
+        """A handler that raises inside `Popen.wait(timeout=...)` can leave its lock held for
+        good, and any later `wait` on it never returns."""
+        proc = p7.start(["sleep", "300"])
+        proc._waitpid_lock.acquire()
+        self.assertTrue(self._end(), "end_children hangs")
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
+
+    def test_a_command_that_ignores_sigterm_is_killed_after_the_grace(self) -> None:
+        proc = p7.start(
+            ["sh", "-c", "trap '' TERM; echo ready; exec sleep 300"], stdout=subprocess.PIPE
+        )
+        self.addCleanup(proc.stdout.close)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
+        with mock.patch.object(p7, "STOP_GRACE_SECONDS", 0.2):
+            self.assertTrue(self._end())
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
 
 
 class Rig(unittest.TestCase):
@@ -496,6 +574,43 @@ class DrillTests(Rig):
                         # So the next run tries again.
                         self.assertEqual(self.receipt(), before)
 
+    @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
+    def test_a_drill_that_ignores_sigquit_passes_and_its_command_cant_dump_core(self) -> None:
+        seen = self.root / "seen"
+        python = f'exec "{sys.executable}" -I "{self.root}/takes-sigquit"'
+        (self.root / "takes-sigquit").write_text(TAKES_SIGQUIT)
+        musterd = script(
+            self.root / "slow-musterd",
+            f'{python} "{seen}" "{self.env["MUSTER_MUSTERD_BIN"]}" "$@"',
+        )
+        proc = start_ignoring_sigquit(
+            [sys.executable, "-I", str(SCRIPT), "drill"],
+            {**os.environ, **self.env, "MUSTER_MUSTERD_BIN": str(musterd)},
+        )
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        self.assertEqual(quit_the_group_at(proc, seen), "0")
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(self.receipt()["drill"]["result"], "passed")
+
+    def test_a_failed_drill_fails_though_sigchld_was_inherited_as_ignored(self) -> None:
+        """The kernel then reaps every child itself, and `subprocess` takes that for exit 0."""
+        (self.root / "musterd-exit").write_text("9")
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(SCRIPT), "drill"],
+                env={**os.environ, **self.env},
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        finally:
+            signal.signal(signal.SIGCHLD, previous)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        self.assertEqual(self.receipt()["drill"]["result"], "failed")
+
     def test_a_missing_keychain_item_fails_the_drill(self) -> None:
         (self.root / "keychain").unlink()
 
@@ -727,6 +842,11 @@ class PlistTests(unittest.TestCase):
             ["__HOME__/.local/libexec/muster/Muster Backup.app/Contents/MacOS/muster-p7-backup"],
         )
         self.assertNotIn("KeepAlive", plist)
+
+    def test_a_stop_leaves_time_to_delete_the_plaintext(self) -> None:
+        plist = plistlib.loads(PLIST.read_bytes())
+        # The command's grace, and as much again and more for the rest.
+        self.assertGreaterEqual(plist["ExitTimeOut"], 4 * p7.STOP_GRACE_SECONDS)
 
     @unittest.skipUnless(shutil.which("plutil"), "plutil is macOS's")
     def test_plutil_accepts_it(self) -> None:

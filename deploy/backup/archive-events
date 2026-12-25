@@ -49,7 +49,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Callable, NoReturn
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
@@ -89,8 +89,12 @@ _children: list[subprocess.Popen] = []
 
 def handle_stop_signals() -> None:
     """Takes over `STOP_SIGNALS`, except any but SIGTERM inherited as ignored (`nohup`)."""
+    # Inherited as ignored, it makes every command look as if it had exited 0: a failed
+    # restore test or encryption too.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     # Ctrl-\ reaches the commands this runs as well, and its default action dumps core: the
-    # plaintext they hold in memory, in a file nothing deletes.
+    # plaintext they hold in memory, in a file nothing deletes. (A pipe in Linux's
+    # `core_pattern` ignores the limit.)
     resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
     for signum in STOP_SIGNALS:
         if signum == signal.SIGTERM or signal.getsignal(signum) != signal.SIG_IGN:
@@ -146,19 +150,31 @@ def run(
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
+def _ended(proc: subprocess.Popen) -> bool:
+    """Whether `proc` is gone, reaping it. Not `Popen.poll` or `wait`: a stop signal that lands
+    in one of them can leave its lock held for good, and `wait` then never returns."""
+    if proc.returncode is None:
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except ChildProcessError:
+            pid, status = proc.pid, 0
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+    return proc.returncode is not None
+
+
 def end_children() -> None:
     """Ends and reaps the commands still running: SIGTERM first, on which `restore-test` stops
     its throwaway SurrealDB, then SIGKILL."""
-    running = [proc for proc in _children if proc.poll() is None]
+    running = [proc for proc in _children if not _ended(proc)]
     for proc in running:
-        proc.terminate()
+        os.kill(proc.pid, signal.SIGTERM)
     deadline = monotonic() + STOP_GRACE_SECONDS
     for proc in running:
-        try:
-            proc.wait(timeout=max(0.0, deadline - monotonic()))
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        while not _ended(proc):
+            if monotonic() >= deadline:
+                os.kill(proc.pid, signal.SIGKILL)
+            sleep(0.01)
 
 
 @dataclass(frozen=True)
