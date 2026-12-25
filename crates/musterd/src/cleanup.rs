@@ -102,7 +102,7 @@ pub struct Cleaned {
 /// `now - `[`REQUEST_RETENTION`], the notices created before `now - `[`NOTICE_RETENTION`] and
 /// the machine samples taken before `now - `[`MachineSample::RETENTION`], marks retired the
 /// agents unseen since `now - `[`Agent::RETIRE_AFTER`], then deletes the compact feed's copies of
-/// the events recorded before `now - `[`FEED_COPY_RETENTION`]: last, since it reads the most.
+/// the events recorded before `now - `[`FEED_COPY_RETENTION`]: last, since it can read the most.
 /// Held while the clock guard's verdict is [`ClockState::BehindFeed`], since each writes.
 ///
 /// # Errors

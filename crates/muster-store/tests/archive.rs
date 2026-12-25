@@ -914,7 +914,8 @@ fn the_archives_delete_answers_no_whole_events() {
 }
 
 /// The compact feed's copy of an event goes with it: archiving an event deletes its mirror in
-/// `background_change`, in the same transaction, and leaves the others' (migration 0011).
+/// `background_change`, in the same transaction, and leaves the others' (migration 0011). So
+/// does one made before migration 0017, whose id has no time.
 #[test]
 fn archiving_an_event_deletes_its_compact_feed_copy() {
     run(|| async {
@@ -923,6 +924,14 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
         };
         seed_event_of_bytes(&server, "gone", 0, 1_000_000).await;
         seed_event_of_bytes(&server, "kept", 1, 1_000_000).await;
+        server
+            .sql(
+                "FOR $id IN ['gone', 'kept'] { \
+                 CREATE type::record('background_change', ['event', $id]) \
+                 SET entry = type::record('event', $id).* RETURN NONE; };",
+            )
+            .await
+            .unwrap();
         let mirrors = || async {
             let rows = server
                 .sql(
@@ -934,10 +943,8 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
             serde_json::to_string(&rows[0]).unwrap()
         };
         let before = mirrors().await;
-        assert!(
-            before.contains("gone") && before.contains("kept"),
-            "{before}"
-        );
+        assert_eq!(before.matches("gone").count(), 2, "{before}");
+        assert_eq!(before.matches("kept").count(), 2, "{before}");
 
         let now = Timestamp::now();
         let gone = EventId::new("gone").unwrap();
@@ -947,26 +954,30 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
             .unwrap();
         assert_eq!(deleted, 1);
         let after = mirrors().await;
-        assert!(!after.contains("gone") && after.contains("kept"), "{after}");
+        assert!(!after.contains("gone"), "{after}");
+        assert_eq!(after.matches("kept").count(), 2, "{after}");
     });
 }
 
 /// The purge of the compact feed's copies reads and deletes a large one in a transaction of its
 /// own: SurrealDB holds whole each copy a transaction ages or deletes, and 500 at once had no
-/// bound in bytes (GitHub #620). Small ones share their transactions.
+/// bound in bytes (GitHub #620). Small ones share their transactions. It reads no young one: it
+/// seeks the old by the time in their ids (GitHub #983).
 #[test]
 fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
     run(|| async {
         let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
             return;
         };
-        for n in 0..6 {
-            // Each past the budget of 128 KiB.
-            seed_event_of_bytes(&server, &format!("a{n}"), n, 200_000).await;
-        }
-        for n in 0..31 {
-            seed_event_of_bytes(&server, &format!("b{n:02}"), n, 10).await;
-        }
+        let seed = async |run: &str| {
+            for n in 0..6 {
+                // Each past the budget of 128 KiB.
+                seed_event_of_bytes(&server, &format!("{run}{n}"), n, 200_000).await;
+            }
+            for n in 6..37 {
+                seed_event_of_bytes(&server, &format!("{run}{n}"), n, 10).await;
+            }
+        };
         let purge = async |needle: &str, before: Timestamp| {
             let (proxy, asked) =
                 FaultProxy::start_gated(server.addr(), Request::surreal_query(needle))
@@ -981,9 +992,13 @@ fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
             let deleted = store.purge_feed_copies(before).await.unwrap();
             (deleted, asked.arrived())
         };
-        // None is old: 6 large alone, then 1, 2, 4, 8 and 16 small.
-        assert_eq!(purge("cbor::encode", Timestamp::UNIX_EPOCH).await, (0, 11));
-        // All are: 6 large alone, then the small together.
+        seed("a").await;
+        // None is old, and none is read.
+        assert_eq!(purge("cbor::encode", Timestamp::UNIX_EPOCH).await, (0, 0));
+        // All are: 6 large read alone, then 1, 2, 4, 8 and 16 small.
+        assert_eq!(purge("cbor::encode", Timestamp::now()).await, (37, 11));
+        // 6 large deleted alone, then the small together.
+        seed("b").await;
         assert_eq!(purge("DELETE $copies", Timestamp::now()).await, (37, 7));
     });
 }
@@ -1011,8 +1026,11 @@ fn the_purge_passes_over_a_copy_that_is_gone() {
             while ages.arrived() == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            for gone in ["old0", "old1"] {
-                let sql = format!("DELETE background_change:['event', '{gone}'] RETURN NONE");
+            for gone in 0..2 {
+                let sql = format!(
+                    "DELETE background_change:['event', d'2020-01-01T00:00:0{gone}Z', 'old{gone}'] \
+                     RETURN NONE"
+                );
                 server.sql(&sql).await.unwrap();
             }
             ages.release(1 << 20);
