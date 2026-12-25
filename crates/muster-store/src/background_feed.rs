@@ -6,10 +6,10 @@ use core::num::NonZeroU32;
 
 use jiff::Timestamp;
 use muster_core::{ProjectKey, Versionstamp};
-use surrealdb::types::{Array, RecordId, SurrealValue, Value};
+use surrealdb::types::{Datetime, RecordId, RecordIdKey, SurrealValue, Value};
 
 use crate::request::CountOverflow;
-use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, to_datetime};
+use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, page_budget, to_datetime};
 use crate::{ChangeSet, StoreError, StoreResult};
 
 use super::{
@@ -272,82 +272,180 @@ async fn legacy(
         .collect())
 }
 
-/// How many copies [`purge_copies`] reads at a time, and deletes at most in one transaction.
-const PURGE_PAGE: u32 = 500;
+/// How many copies' ids [`purge`] reads at a time, and the most it deletes in one transaction.
+const PURGE_PAGE: usize = 500;
+/// The most copies one transaction reads whole for their age.
+const PURGE_READ: usize = 16;
 
 const AFTER: Param = Param::new("after_key");
 const BEFORE: Param = Param::new("before_time");
 const COPIES: Param = Param::new("copies");
 const COPIES_PAGE: Param = Param::new("page");
 
-/// The next copies of events after `$after_key`'s, in the order of the events' ids, which says
-/// nothing of their age; `NONE` is below every id. No other record of the table is in the range.
-const COPIES_AFTER: &str = "SELECT record::id(id)[1] AS key, entry.at < $before_time AS old \
+/// The ids of the next copies of events after `$after_key`'s, in the order of the events' ids,
+/// which says nothing of their age; `NONE` is below every id. No other record of the table is in
+/// the range. SurrealDB reads the keys alone for a bare `id`: anything else here, even
+/// `record::id(id)`, has it read all the page's copies whole (tested on 4.0.1).
+const COPIES_AFTER: &str = "SELECT VALUE id \
     FROM background_change:['event', $after_key]>..['event', ..] LIMIT $page";
+/// Whether each of `$copies` is old, and its size, in their order; `NONE` for one no longer
+/// there. It reads each whole, and SurrealDB holds them all until the transaction ends.
+const COPIES_AGES: &str = "RETURN array::map($copies, |$id| \
+    (SELECT entry.at < $before_time AS old, \
+     bytes::len(encoding::cbor::encode(entry)) AS bytes FROM ONLY $id))";
 const DELETE_COPIES: &str = "DELETE $copies RETURN VALUE record::id($before.id)[1]";
 
-/// [`crate::Store::purge_feed_copies`]: reads every copy's age, [`PURGE_PAGE`] at a time, each
-/// page its own read, and deletes the old ones of each in a transaction of its own. No index
-/// has their age, and this needs none: with a pass an hour, there are at most 30 days and an
-/// hour of them.
+/// [`crate::Store::purge_feed_copies`]: reads every copy's age and deletes the old ones, up to
+/// [`PURGE_PAGE`] or a feed page's budget ([`page_budget`]) of them in a transaction. No index has their age, and this
+/// needs none: with a pass an hour, there are at most 30 days and an hour of them.
+///
+/// A copy holds its event whole, and SurrealDB reads it whole for its age or its delete. So the
+/// pages hold only ids, and the ages are read a few a transaction: one alone, then twice as many
+/// each time, up to [`PURGE_READ`], and one again after copies past the budget. A page of 500 whole
+/// copies had no bound in bytes, and 40 of 40 MB took SurrealDB near its `MemoryMax=1536M`.
 ///
 /// The change feed holds what it recorded apart from the table's records, so a reader still
 /// gets an event whose copy is gone. It gets each batch's delete too, as a commit with no entry.
 pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResult<u64> {
-    #[derive(Debug, SurrealValue)]
-    struct Copy {
-        key: Value,
-        old: bool,
-    }
     let before = to_datetime(before).map_err(|e| StoreError::Unavailable(Box::new(e)))?;
-    let full = usize::try_from(PURGE_PAGE).unwrap_or(usize::MAX);
+    let mut old = OldCopies::new(page_budget(store.max_reply()));
     let mut deleted = 0_u64;
     let mut after = Value::None;
+    let mut batch = 1;
     loop {
-        let from = &after;
-        let page: Vec<Copy> = store
-            .read(|tx| async move {
-                let copies = Stmt::new(COPIES_AFTER)
-                    .bind(AFTER, from.clone())
-                    .bind(BEFORE, before)
-                    .bind(COPIES_PAGE, PURGE_PAGE);
-                let result = async { Ok(tx.run(copies).await?.take(0)?) }.await;
-                (tx, result)
-            })
-            .await?;
-        let more = page.len() >= full;
-        let last = page.last().map(|copy| copy.key.clone());
-        let old: Vec<RecordId> = page
-            .into_iter()
-            .filter(|copy| copy.old)
-            .map(|copy| {
-                let id: Array = vec![Value::String("event".to_owned()), copy.key].into();
-                RecordId::new("background_change", id)
-            })
-            .collect();
-        if !old.is_empty() {
-            let old = &old;
-            let gone = store
-                .write(|tx| async move {
-                    let delete = Stmt::new(DELETE_COPIES).bind(COPIES, old.clone());
-                    let result = async {
-                        let gone: Vec<Value> = tx.run(delete).await?.take(0)?;
-                        Ok(gone.len())
-                    }
-                    .await;
-                    (tx, result)
-                })
-                .await?;
-            deleted = u64::try_from(gone)
-                .ok()
-                .and_then(|gone| deleted.checked_add(gone))
-                .ok_or_else(|| StoreError::Unavailable(Box::new(CountOverflow)))?;
+        let page = copies_after(store, &after).await?;
+        let mut rest = page.as_slice();
+        while !rest.is_empty() {
+            let (asked, later) = rest.split_at(batch.min(rest.len()));
+            rest = later;
+            let ages = copies_ages(store, asked, before).await?;
+            batch = next_batch(
+                batch,
+                ages.iter().flatten().map(|age| age.bytes),
+                old.budget,
+            );
+            for (copy, age) in asked.iter().zip(ages) {
+                // One no longer there went with its event, which the archive took meanwhile.
+                let Some(age) = age.filter(|age| age.old) else {
+                    continue;
+                };
+                if let Some(full) = old.push(copy.clone(), age.bytes) {
+                    deleted = deleted.saturating_add(delete_copies(store, &full).await?);
+                }
+            }
         }
-        match last {
-            Some(last) if more => after = last,
-            _ => return Ok(deleted),
+        match page.last() {
+            Some(last) if page.len() >= PURGE_PAGE => after = copy_key(last),
+            _ => break,
         }
     }
+    if !old.ids.is_empty() {
+        deleted = deleted.saturating_add(delete_copies(store, &old.ids).await?);
+    }
+    Ok(deleted)
+}
+
+/// One copy's age and size ([`COPIES_AGES`]).
+#[derive(Debug, SurrealValue)]
+struct CopyAge {
+    old: bool,
+    bytes: u64,
+}
+
+/// How many copies the next transaction reads, after `batch` of them of `sizes` bytes.
+fn next_batch(batch: usize, sizes: impl Iterator<Item = u64>, budget: u64) -> usize {
+    if sizes.fold(0, u64::saturating_add) > budget {
+        1
+    } else {
+        PURGE_READ.min(batch * 2)
+    }
+}
+
+/// The old copies found and not yet deleted: at most [`PURGE_PAGE`], and `budget` bytes unless
+/// it is one.
+#[derive(Debug)]
+struct OldCopies {
+    ids: Vec<RecordId>,
+    bytes: u64,
+    budget: u64,
+}
+
+impl OldCopies {
+    const fn new(budget: u64) -> Self {
+        Self {
+            ids: Vec::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    /// Adds `copy`, of `bytes` bytes. If it doesn't fit beside those held, answers them, to be
+    /// deleted now, and holds it alone.
+    fn push(&mut self, copy: RecordId, bytes: u64) -> Option<Vec<RecordId>> {
+        let full = !self.ids.is_empty()
+            && (self.ids.len() >= PURGE_PAGE || self.bytes.saturating_add(bytes) > self.budget);
+        let out = full.then(|| {
+            self.bytes = 0;
+            core::mem::take(&mut self.ids)
+        });
+        self.ids.push(copy);
+        self.bytes = self.bytes.saturating_add(bytes);
+        out
+    }
+}
+
+/// The event's key in its copy's id.
+fn copy_key(copy: &RecordId) -> Value {
+    match &copy.key {
+        RecordIdKey::Array(key) => key.last().cloned().unwrap_or(Value::None),
+        _ => Value::None,
+    }
+}
+
+/// The next [`PURGE_PAGE`] copies' ids after the event `after`'s.
+async fn copies_after(store: &SurrealStore, after: &Value) -> StoreResult<Vec<RecordId>> {
+    store
+        .read(|tx| async move {
+            let copies = Stmt::new(COPIES_AFTER)
+                .bind(AFTER, after.clone())
+                .bind(COPIES_PAGE, i64::try_from(PURGE_PAGE).unwrap_or(i64::MAX));
+            let result = async { Ok(tx.run(copies).await?.take(0)?) }.await;
+            (tx, result)
+        })
+        .await
+}
+
+/// The age and size of each of `copies`, in their order, in a transaction of their own.
+async fn copies_ages(
+    store: &SurrealStore,
+    copies: &[RecordId],
+    before: Datetime,
+) -> StoreResult<Vec<Option<CopyAge>>> {
+    store
+        .read(|tx| async move {
+            let ages = Stmt::new(COPIES_AGES)
+                .bind(COPIES, copies.to_vec())
+                .bind(BEFORE, before);
+            let result = async { Ok(tx.run(ages).await?.take(0)?) }.await;
+            (tx, result)
+        })
+        .await
+}
+
+/// Deletes `copies` in one transaction, and answers how many were still there.
+async fn delete_copies(store: &SurrealStore, copies: &[RecordId]) -> StoreResult<u64> {
+    let gone = store
+        .write(|tx| async move {
+            let delete = Stmt::new(DELETE_COPIES).bind(COPIES, copies.to_vec());
+            let result = async {
+                let gone: Vec<Value> = tx.run(delete).await?.take(0)?;
+                Ok(gone.len())
+            }
+            .await;
+            (tx, result)
+        })
+        .await?;
+    u64::try_from(gone).map_err(|_| StoreError::Unavailable(Box::new(CountOverflow)))
 }
 
 /// [`compact`]'s rules for each kind of change, on change sets built by hand: SurrealDB 4.0.1
@@ -355,9 +453,37 @@ pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResul
 #[cfg(test)]
 mod tests {
     use muster_core::ProjectKey;
-    use surrealdb::types::{SurrealValue, Value};
+    use surrealdb::types::{RecordId, SurrealValue, Value};
 
-    use super::{ChangeRow, compact};
+    use super::{ChangeRow, OldCopies, PURGE_PAGE, PURGE_READ, compact, next_batch};
+
+    /// A copy is read and deleted whole, so large ones go one a transaction, and small ones many.
+    #[test]
+    fn the_purge_takes_large_copies_one_at_a_time() {
+        const MB: u64 = 1_000_000;
+        const BUDGET: u64 = 8 << 20;
+        let next = |batch, sizes: &[u64]| next_batch(batch, sizes.iter().copied(), BUDGET);
+        assert_eq!(next(1, &[100]), 2);
+        assert_eq!(next(8, &[100; 8]), PURGE_READ);
+        assert_eq!(next(PURGE_READ, &[100; PURGE_READ]), PURGE_READ);
+        assert_eq!(next(1, &[40 * MB]), 1);
+        assert_eq!(next(PURGE_READ, &[MB; PURGE_READ]), 1);
+
+        let batches = |sizes: &[u64]| {
+            let mut old = OldCopies::new(BUDGET);
+            let mut batches: Vec<usize> = sizes
+                .iter()
+                .filter_map(|bytes| old.push(RecordId::new("background_change", "x"), *bytes))
+                .map(|batch| batch.len())
+                .collect();
+            batches.push(old.ids.len());
+            batches
+        };
+        assert_eq!(batches(&[40 * MB; 3]), [1, 1, 1]);
+        assert_eq!(batches(&[3 * MB; 5]), [2, 2, 1]);
+        assert_eq!(batches(&[100, 40 * MB, 100]), [1, 1, 1]);
+        assert_eq!(batches(&[100; PURGE_PAGE + 1]), [PURGE_PAGE, 1]);
+    }
 
     fn row(changes: Vec<serde_json::Value>) -> ChangeRow {
         ChangeRow {

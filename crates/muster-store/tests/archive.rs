@@ -911,6 +911,77 @@ fn archiving_an_event_deletes_its_compact_feed_copy() {
     });
 }
 
+/// The purge of the compact feed's copies reads and deletes a large one in a transaction of its
+/// own: SurrealDB holds whole each copy a transaction ages or deletes, and 500 at once had no
+/// bound in bytes (GitHub #620). Small ones share their transactions.
+#[test]
+fn the_purge_of_feed_copies_takes_large_ones_one_at_a_time() {
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
+            return;
+        };
+        for n in 0..6 {
+            // Each past the budget of 128 KiB.
+            seed_event_of_bytes(&server, &format!("a{n}"), n, 200_000).await;
+        }
+        for n in 0..31 {
+            seed_event_of_bytes(&server, &format!("b{n:02}"), n, 10).await;
+        }
+        let purge = async |needle: &str, before: Timestamp| {
+            let (proxy, asked) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(needle))
+                    .await
+                    .unwrap();
+            asked.release(1 << 20);
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            options.transaction_timeout = Duration::from_secs(20);
+            options.max_reply = LARGE_EVENT_CAP;
+            let store = SurrealStore::open(options).await.unwrap();
+            let deleted = store.purge_feed_copies(before).await.unwrap();
+            (deleted, asked.arrived())
+        };
+        // None is old: 6 large alone, then 1, 2, 4, 8 and 16 small.
+        assert_eq!(purge("cbor::encode", Timestamp::UNIX_EPOCH).await, (0, 11));
+        // All are: 6 large alone, then the small together.
+        assert_eq!(purge("DELETE $copies", Timestamp::now()).await, (37, 7));
+    });
+}
+
+/// A copy the archive deletes, with its event, between the purge's page of ids and the read of
+/// its age is passed over, and the rest are purged.
+#[test]
+fn the_purge_passes_over_a_copy_that_is_gone() {
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store().await else {
+            return;
+        };
+        for n in 0..3 {
+            seed_event_of_bytes(&server, &format!("old{n}"), n, 10).await;
+        }
+        let (proxy, ages) =
+            FaultProxy::start_gated(server.addr(), Request::surreal_query("cbor::encode"))
+                .await
+                .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.transaction_timeout = Duration::from_secs(20);
+        let store = SurrealStore::open(options).await.unwrap();
+        let archive = async {
+            while ages.arrived() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for gone in ["old0", "old1"] {
+                let sql = format!("DELETE background_change:['event', '{gone}'] RETURN NONE");
+                server.sql(&sql).await.unwrap();
+            }
+            ages.release(1 << 20);
+        };
+        let (purged, ()) = tokio::join!(store.purge_feed_copies(Timestamp::now()), archive);
+        assert_eq!(purged.unwrap(), 1);
+    });
+}
+
 /// Use a 12 MiB cap on the observed WebSocket traffic, well below the SDK's 64 MiB cap.
 /// Ten events with two 900 kB snapshots each would exceed it in one reply.
 #[test]

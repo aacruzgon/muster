@@ -1254,7 +1254,7 @@ fn the_compact_feeds_old_copies_are_purged_and_its_readers_lose_nothing() {
         let after = read().await;
         assert_eq!(after[..held.len()], held, "no reader loses a commit");
         let purges = &after[held.len()..];
-        assert!((2..=3).contains(&purges.len()), "{purges:?}");
+        assert_eq!(purges.len(), 2, "500 deleted, then 51: {purges:?}");
         assert!(purges.iter().all(|set| set.entries.is_empty()));
         assert_eq!(store.purge_feed_copies(before).await.unwrap(), 0);
 
