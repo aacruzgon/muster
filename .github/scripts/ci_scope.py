@@ -36,6 +36,7 @@ READ_BY_RUST = (
     "deploy/launchd/",  # xtask/tests/launchd_run.rs
     "deploy/watchdog/",  # xtask/tests/watchdog.rs
     "docs/data-model.md",  # crates/muster-store/src/schema.rs
+    "docs/malformed-task-keys.md",  # crates/muster-store/tests/claim.rs
     "docs/versioning.md",  # crates/muster-api/src/tests.rs
 )
 

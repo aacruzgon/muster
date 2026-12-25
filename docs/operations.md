@@ -408,6 +408,10 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 - **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the CI runners' shared budget and the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
 - **No OpenTelemetry or distributed tracing.** There is one server and one database, so a request never crosses services; its `X-Request-Id`, echoed in the answer and written in `musterd`'s one log line for it, answers what a trace would.
 
+## Malformed task keys
+
+`ready` or `claim --next` across every project ending in exit 6 with a `detail` about task records whose keys aren't a project and a number means SQL run by hand wrote a whole page of bad records. [Malformed task keys](malformed-task-keys.md) says how to find and remove them.
+
 ## Install and update
 
 - One Rust workspace builds `muster` for `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`, and `musterd` for both, since the fallback host runs it on the Mac under launchd. Binaries go to `~/.local/bin` on each machine, as `rex-agent` does today.

@@ -38,7 +38,7 @@ use muster_core::{
     SystemActor, Task, TaskId, TaskKind, TaskNumber, TaskRecord, Title, assess,
 };
 use serde::Deserialize;
-use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, ToSql as _, Value};
 
 use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -275,6 +275,57 @@ const READY_EVERYWHERE: &str = live_page!(
     " AND (defer_until = NONE OR defer_until <= $now)"
 );
 
+/// How many records [`MalformedTaskKeys`] names.
+const NAMED_KEYS: usize = 5;
+/// The most characters of a key it writes: a key written by hand can be any length.
+const KEY_CHARS: usize = 80;
+
+/// A whole page of the candidates across every project (200 for `ready`, 50 for a claim of the
+/// next ready task) on which no record's key is a project and a number, so there is nowhere to
+/// start the next page. Only SQL run by hand can write such a record. The source of
+/// [`StoreError::Unavailable`], which `musterd` answers as 503, exit 6, with this as its detail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{count} task records in a row have keys that aren't a project and a number, too many to \
+     page past; the first {}: {}; docs/malformed-task-keys.md says how to find and remove them",
+    .first.len(),
+    .first.join(", ")
+)]
+pub struct MalformedTaskKeys {
+    /// How many records the page held.
+    pub count: usize,
+    /// The first of them in `ready`'s order, each by its id as SurrealQL writes it,
+    /// `task:['uwb', 'x']`, with control characters as `\u{1b}`; a very long one is cut short,
+    /// ending `…`.
+    pub first: Vec<String>,
+}
+
+impl MalformedTaskKeys {
+    fn of(page: &[serde_json::Value]) -> Self {
+        let name = |row: &serde_json::Value| {
+            // The record's id, not its `key`: JSON has no UUID, decimal, datetime or NONE, so a
+            // name built from it would find nothing.
+            let mut id = String::new();
+            for c in row["id"].as_str().unwrap_or_default().chars() {
+                if c.is_control() {
+                    id.extend(c.escape_unicode());
+                } else {
+                    id.push(c);
+                }
+            }
+            if let Some((end, _)) = id.char_indices().nth(KEY_CHARS) {
+                id.truncate(end);
+                id.push('…');
+            }
+            id
+        };
+        Self {
+            count: page.len(),
+            first: page.iter().take(NAMED_KEYS).map(name).collect(),
+        }
+    }
+}
+
 /// Where a page of the candidates across every project starts: after the last one of the page
 /// before, by its place in `ready`'s order.
 #[derive(Debug, Clone)]
@@ -300,25 +351,34 @@ impl LiveCursor {
         let place = Place::deserialize(row).map_err(BadRecord::Fields)?;
         // The key as stored, not as a `TaskId`, which refuses a project key that isn't one.
         let key: Array = vec![Value::String(place.key.0), place.key.1.into_value()].into();
+        let id = RecordId::new("task", key);
+        // JSON writes some keys alike: `[project:uwb, 3]` reads as `['project:uwb', 3]`, which
+        // sorts before it, so a cursor there would read the record again without end.
+        if row["id"].as_str() != Some(id.to_sql().as_str()) {
+            return Err(BadRecord::Key("task").into());
+        }
         Ok(Self {
             priority: place.priority,
             created_at: to_datetime(place.created_at)?,
-            id: Some(RecordId::new("task", key)),
+            id: Some(id),
         })
     }
 
     /// After the last candidate of `page` that has a place. A record whose key isn't a project and
     /// a number, which only SQL run by hand can write, has none: the next page reads it again, and
-    /// passes it over again. Only a whole page of them, one after another, is an error.
+    /// passes it over again. Only a whole page of them, one after another, is an error,
+    /// [`MalformedTaskKeys`], which names them.
     pub(crate) fn after_page(page: &[serde_json::Value]) -> Result<Self, Fail> {
-        let mut unplaced = None;
-        for row in page.iter().rev() {
-            match Self::after(row) {
-                Ok(after) => return Ok(after),
-                Err(e) => unplaced = Some(e),
-            }
+        if let Some(after) = page.iter().rev().find_map(|row| Self::after(row).ok()) {
+            return Ok(after);
         }
-        unplaced.map_or_else(Self::start, Err)
+        if page.is_empty() {
+            return Self::start();
+        }
+        let bad = MalformedTaskKeys::of(page);
+        // Here, since the notifier logs no more of its scan's error than "database unavailable".
+        tracing::error!(error = %bad, "a page of task candidates has nowhere to go on from");
+        Err(Fail::Store(StoreError::Unavailable(Box::new(bad))))
     }
 
     pub(crate) fn bind(&self, stmt: Stmt) -> Stmt {
@@ -1444,3 +1504,16 @@ mod status_index_tests;
 #[cfg(test)]
 #[path = "history_page_tests.rs"]
 mod history_page_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_malformed_key_is_cut_short_on_a_character_boundary() {
+        let page = [serde_json::json!({ "id": format!("task:{}", "é".repeat(1000)) })];
+        let bad = MalformedTaskKeys::of(&page);
+        let cut = format!("task:{}…", "é".repeat(KEY_CHARS - "task:".len()));
+        assert_eq!((bad.count, bad.first), (1, vec![cut]));
+    }
+}
