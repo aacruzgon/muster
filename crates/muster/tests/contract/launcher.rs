@@ -33,12 +33,13 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// How many times a helper process looks for `$OUT/stop`, 50 ms apart, before it gives up:
 /// `$LOOKS`. Five times [`PATIENCE`], so it outlives every wait of its test, and a stall is
 /// never taken for a signal that didn't come (GitHub #848). It gives up at all only for a test
-/// that was itself killed: any other one, failed or not, stops its helpers (`Bench::drop`).
+/// that was itself killed: any other one, failed or not, stops its helpers (`Bench::drop`),
+/// and one that starts too late for that sees that `$OUT` is gone.
 const LOOKS: u64 = 5 * PATIENCE.as_secs() * 20;
 
 /// Waits until `stop` exists. Its process id goes to `$OUT/pids`, for `Bench::drop`.
 const UNTIL_STOPPED: &str = r#"echo $$ >> "$OUT/pids"; i=0
-    while [ ! -e "$OUT/stop" ] && [ $i -lt "$LOOKS" ]; do sleep 0.05; i=$((i+1)); done"#;
+    while [ -d "$OUT" ] && [ ! -e "$OUT/stop" ] && [ $i -lt "$LOOKS" ]; do sleep 0.05; i=$((i+1)); done"#;
 
 /// Logs each signal it gets to `$OUT/signals`.
 const LOG_SIGNALS: &str =
@@ -995,6 +996,22 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
     }
 }
 
+/// Whether `SIGHUP` is ignored is asked of a child process, which a `muster run` that ignored
+/// `SIGCHLD` couldn't wait for (the audit of #947).
+#[test]
+fn a_muster_run_started_ignoring_sigchld_runs_its_command() {
+    let bench = Bench::with_tasks(1);
+    // `perl`, since some shells don't pass on an ignored `SIGCHLD`.
+    let mut command = bench.command("perl");
+    command
+        .args(["-e", r#"$SIG{CHLD} = "IGNORE"; exec @ARGV or die $!"#])
+        .args([MUSTER, "run", "--agent", "w-1", "--task", "uwb-1"])
+        .args(["--", "sh", "-c", "exit 7"]);
+    let ran = bench.finish(command);
+    assert_eq!(ran.code, 7, "{ran:?}");
+    assert_eq!(bench.note(), (NoteKind::Progress, "sh exited 7".to_owned()));
+}
+
 /// `nohup muster run ... &` outlives a hangup, its command included (GitHub #848).
 #[test]
 fn a_hangup_ends_neither_a_muster_run_started_ignoring_it_nor_its_command() {
@@ -1031,7 +1048,7 @@ for my $name (qw(HUP TERM)) {
 # `muster run`'s too: under a terminal that is gone, the test has no other way to see it end.
 open my $pids, '>>', "$out/pids"; print $pids "$$\n", getppid(), "\n"; close $pids;
 open my $ready, '>', "$out/ready"; close $ready;
-for (1..$ENV{LOOKS}) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
+for (1..$ENV{LOOKS}) { select(undef, undef, undef, 0.05); last if -e "$out/stop" || !-d $out }
 "#;
 
 /// A process in `muster run`'s own group, which only the kernel's hangup of the terminal
@@ -1041,7 +1058,7 @@ const WITNESS: &str = r#"my $out = $ENV{OUT};
 $SIG{HUP} = sub { open my $f, '>>', "$out/witness"; print $f "HUP\n"; close $f };
 open my $pids, '>>', "$out/pids"; print $pids "$$\n"; close $pids;
 open my $ready, '>', "$out/witness-ready"; close $ready;
-for (1..$ENV{LOOKS}) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
+for (1..$ENV{LOOKS}) { select(undef, undef, undef, 0.05); last if -e "$out/stop" || !-d $out }
 "#;
 
 impl Bench {

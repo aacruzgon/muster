@@ -961,12 +961,16 @@ struct Catcher {
 
 impl Catcher {
     fn start(events: &Sender<Event>) -> Result<Self, RunError> {
-        // Asked first: a handler for `SIGHUP` would undo what `nohup` set up.
+        // `SIGCHLD` first: started ignoring it, this process couldn't wait for the probe's shell.
+        let mut signals = SignalsInfo::<WithOrigin>::new([SIGCHLD]).map_err(RunError::Signals)?;
+        // Asked before `SIGHUP` is caught: a handler would undo what `nohup` set up.
         let hangup = (!hangup_ignored().map_err(RunError::Signals)?).then_some(SIGHUP);
-        let caught = [SIGINT, SIGQUIT, SIGTERM, SIGCHLD]
-            .into_iter()
-            .chain(hangup);
-        let mut signals = SignalsInfo::<WithOrigin>::new(caught).map_err(RunError::Signals)?;
+        for signal in [SIGINT, SIGQUIT, SIGTERM].into_iter().chain(hangup) {
+            signals
+                .handle()
+                .add_signal(signal)
+                .map_err(RunError::Signals)?;
+        }
         let handle = signals.handle();
         let events = events.clone();
         // Under `ssh -t host muster run ...` this process is the session's leader.
