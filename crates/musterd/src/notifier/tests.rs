@@ -4756,3 +4756,46 @@ async fn a_notes_holder_is_from_the_last_event_before_it() {
     let history = holder(vec![note.clone(), closed], 0).await;
     assert_eq!(history, Some(agent("mac:w1")), "the history's");
 }
+
+/// A close in one project leaves a task of another project ready, and only a subscription
+/// to that other project hears it, so the readiness is read for it.
+#[tokio::test]
+async fn a_close_tells_another_projects_subscriber() {
+    let mut fx = Fx::new().await;
+    fx.watch("mac:web", Some("web"), &[NoticeKind::Ready]).await;
+    let mut notifier = by_the_page(&fx);
+    let waiting = fx.task_in("web", TaskKind::Task, &[], None).await;
+    let blocker = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    notifier.read_page(fx.state.now()).await.unwrap();
+    assert!(fx.inbox("mac:web").await.is_empty(), "blocked when read");
+    fx.close("mac:orch", &blocker, Credential::Force).await;
+    notifier.read_page(fx.state.now()).await.unwrap();
+    let told = fx.inbox("mac:web").await;
+    assert_eq!(kinds(&told), [(NoticeKind::Ready, waiting.to_string())]);
+}
+
+/// Whether a run's move left its task ready is read only for a subscription to `ready` in the
+/// task's project: without one, the task itself is the only read of a task or its links.
+#[tokio::test]
+async fn a_runs_move_reads_readiness_only_for_who_hears_it() {
+    for (project, reads) in [("web", 1), ("uwb", 3)] {
+        let mut fx = Fx::new().await;
+        fx.watch("mac:reader", Some(project), &[NoticeKind::Ready])
+            .await;
+        let _ = fx.task().await;
+        let now = fx.clock.now();
+        let subscriptions = fx.mem.subscriptions(now).await.unwrap();
+        let sets = fx.mem.changes_since(Versionstamp::ZERO, super::PAGE).await;
+        let mut set = sets.unwrap().pop().unwrap();
+        let entry = &mut set.entries[0];
+        entry.verb = EventVerb::StepPassed;
+        entry.before = Some(serde_json::json!({"step": "build", "round": 1}));
+        entry.after = Some(serde_json::json!({"step": "ci", "round": 1, "ended": null}));
+        let mut read = super::Histories::default();
+        let entry = &set.entries[0];
+        let of_run =
+            super::run_event_notices(&*fx.store, &mut read, &set, entry, &subscriptions, now);
+        let _ = of_run.await.unwrap();
+        assert_eq!(fx.store.readiness().made, reads, "subscribed in {project}");
+    }
+}
