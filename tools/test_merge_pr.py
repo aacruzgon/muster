@@ -29,11 +29,13 @@ class World:
                  record=(0, ""), issue=("CLOSED",), step="merge"):
         self.gate, self.state, self.pr_head = gate, state, pr_head
         self.merge, self.record, self.calls = merge, record, []
+        self.lost = False  # a record that failed was taken all the same, and its answer lost
         self.issue = list(issue)  # what GitHub says of it, look after look; the last one stays
         self.task = {"id": "muster-9"}
         if procedure:
             self.task["procedure"] = {
                 "step": step, "head": HEAD, "start": {"issue": 303},
+                "authors": ["pc:builder", "mac:aud-1"],
                 "evidence": {"build": {"fields": {"pr": 17, "head": HEAD, "branch": "agent/x"}}}}
 
     def __call__(self, argv, **kw):
@@ -44,6 +46,8 @@ class World:
             out = json.dumps({"task": self.task, "links": []})
         elif "gate" in words:
             code, err = self.gate
+            if code == 0 and words[-1] != self.task["procedure"]["step"]:
+                code, err = 1, "the run is at %s" % self.task["procedure"]["step"]
         elif words[:3] == ["gh", "pr", "view"]:
             merged = {"oid": MERGE} if self.state == "MERGED" else None
             out = json.dumps({"state": self.state, "headRefOid": self.pr_head,
@@ -54,8 +58,9 @@ class World:
             self.state = "MERGED" if landed else self.state
         elif "step" in words:
             code, err = self.record
-            if code == 0:  # the run moves on, as musterd moves it
-                self.task["procedure"]["step"] = "issue"
+            if code == 0 or self.lost:  # the run moves on, as musterd moves it
+                run = self.task["procedure"]
+                run.update({"ended": "done"} if run["step"] == "issue" else {"step": "issue"})
         elif words[:3] == ["gh", "issue", "view"]:
             out = json.dumps({"state": self.issue.pop(0) if self.issue[1:] else self.issue[0]})
         else:
@@ -73,10 +78,11 @@ class MergePr(unittest.TestCase):
     def setUp(self):
         self.slept = []
 
-    def merge(self, world, *args):
-        """(exit code, stdout, stderr) of merge-pr on muster-9."""
+    def merge(self, world, *args, **env):
+        """(exit code, stdout, stderr) of merge-pr on muster-9, with ENV beside a bare one."""
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(mp.subprocess, "run", world), \
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(mp.subprocess, "run", world), \
                 mock.patch.object(mp.sys, "argv", ["merge-pr", "muster-9", *args]), \
                 mock.patch.object(mp.time, "sleep", self.slept.append), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -139,6 +145,46 @@ class MergePr(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(gate[1], err)
             self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"), gate)
+
+    def test_a_worker_never_merges(self):
+        for var in ("MUSTER_LAUNCHER", "REX_AGENT_RUN", "MUSTER_TASK"):
+            w = World()
+            code, _, err = self.merge(w, "--agent", "orch", **{var: "x"})
+            self.assertEqual(code, 1, var)
+            self.assertIn("a worker never merges", err)
+            self.assertEqual(w.calls, [], var)
+
+    def test_an_author_never_merges(self):
+        for args, env in ((["--agent", "builder"], {}), (["--agent", "aud-1"], {}),
+                          ([], {"MUSTER_AGENT": "builder"})):
+            w = World()
+            code, _, err = self.merge(w, *args, **env)
+            self.assertEqual(code, 1, args)
+            self.assertIn("is an author of this change", err)
+            self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"), args)
+        self.assertEqual(self.merge(World(), MUSTER_AGENT="orch")[0], 0)
+
+    def test_a_record_taken_whose_answer_was_lost_is_finished_by_running_it_again(self):
+        w = World(record=(6, "no answer"))
+        w.lost = True
+        # The merge's record, then the issue's: each stops the script, and each was taken.
+        for step, left in (("merge", "issue"), ("issue", None)):
+            code, _, err = self.merge(w)
+            self.assertEqual(code, 1)
+            self.assertNotIn("not merged", err)
+            self.assertEqual([c[c.index("muster-9") + 1] for c in w.made("step", "pass")], [step])
+            self.assertEqual(w.task["procedure"].get("ended"), None if left else "done")
+            w.calls = []
+        code, out, _ = self.merge(w)
+        self.assertEqual(code, 0)
+        self.assertIn("run is done", out)
+        self.assertEqual(len(w.calls), 1)
+
+    def test_a_run_that_ended_any_other_way_is_refused(self):
+        w = World(gate=(1, "the run has ended"))
+        w.task["procedure"]["ended"] = "breached"
+        self.assertEqual(self.merge(w)[0], 1)
+        self.assertFalse(w.made("gh", "pr", "merge") or w.made("step", "pass"))
 
     def test_a_task_with_no_run_is_left_to_the_merge_rule(self):
         w = World(procedure=False)

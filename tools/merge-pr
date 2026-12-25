@@ -4,10 +4,11 @@
   tools/merge-pr TASK [--agent NAME] [--dry-run]
 
 For the orchestrator, from this repository's checkout, once the merge rule holds
-(docs/development/pull-requests.md, "The merge rule"):
+(docs/development/pull-requests.md, "The merge rule"). A worker, or an author of the change, is
+refused before anything is merged. It then does this:
 
 1. `muster procedure gate TASK merge` must exit 0: the run is at `merge`, with every earlier
-   gate passed for its current head. If it doesn't, nothing is merged.
+   gate passed for its current head, and you may record it. If it doesn't, nothing is merged.
 2. The pull request the run records must be open at the run's head. It is merged with
    `gh pr merge N --merge --match-head-commit HEAD`, so a push in between stops the merge.
 3. Once GitHub says it is merged, the merge is recorded: `muster step pass TASK merge --evidence
@@ -16,7 +17,8 @@ For the orchestrator, from this repository's checkout, once the merge rule holds
    --evidence issue_closed=N`, which ends the run and closes the task.
 
 It closes no issue: one the merge left open is yours to close. Run it again after that, or if a
-record didn't go through: it does only what is left. Exit 0 when the issue is recorded, 1 otherwise.
+record didn't go through, wherever it stopped: it does only what is left, and nothing for a run
+that is done. Exit 0 when the issue is recorded, 1 otherwise.
 
 --agent is the orchestrator's Muster name where MUSTER_AGENT isn't set. A task with no run is
 merged with `gh pr merge N --merge`, by the merge rule alone.
@@ -24,12 +26,15 @@ merged with `gh pr merge N --merge`, by the merge rule alone.
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 
 ISSUE_LOOKS = 5  # GitHub closes a merged pull request's issues a moment after the merge
 ISSUE_PAUSE = 2  # seconds between two looks
+# What `rex-agent` and `muster run` set for the workers they start.
+WORKER_ENV = ("MUSTER_LAUNCHER", "REX_AGENT_RUN", "MUSTER_TASK")
 
 
 class Refused(Exception):
@@ -65,11 +70,21 @@ def pull_request(number):
 def merge(task, muster, dry_run=False):
     """Merges TASK's pull request, and records it and its closed issue. MUSTER is the command's
     first words."""
+    if any(os.environ.get(k) for k in WORKER_ENV):
+        raise Refused("not merged: a worker never merges, the orchestrator does")
     procedure = read(muster + ["--json", "show", task], task)["task"].get("procedure")
     if not procedure:
         raise Refused("%s follows no procedure: merge its pull request by the merge rule, with "
                       "`gh pr merge N --merge`" % task)
-    # A run at `issue` has its merge recorded: an earlier merge-pr found the issue open.
+    if procedure.get("ended") == "done":
+        print("%s's run is done: its merge and its closed issue are recorded" % task)
+        return
+    # The gate says this too, of the whole name; here a merge never rests on the server's answer
+    # alone, since it can't be undone.
+    name = muster[2] if len(muster) > 2 else os.environ.get("MUSTER_AGENT") or "human"
+    if name in [a.partition(":")[2] for a in procedure.get("authors") or []]:
+        raise Refused("not merged: %s is an author of this change" % name)
+    # A run at `issue` has its merge recorded: an earlier merge-pr stopped after that.
     step = "issue" if procedure.get("step") == "issue" else "merge"
     gate = run(muster + ["procedure", "gate", task, step])
     if gate.returncode != 0:
