@@ -79,6 +79,7 @@ fn held(id: &str, holder: &str, token: ClaimToken) -> Task {
         files: vec![],
         defer_until: None,
         rev: Revision::FIRST,
+        created_by: None,
         created_at: now,
         updated_at: now,
     })

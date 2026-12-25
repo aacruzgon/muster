@@ -724,7 +724,7 @@ fn revived_claim(task: &Task, now: Timestamp, lease: Lease) -> Result<Claim, Fai
 }
 
 /// Creates the task a `task` step spawns, in the run's project and with the priority of the
-/// task it serves, which waits for it.
+/// task it serves, which waits for it. Its creator is the agent whose report made it.
 async fn spawn_task(tx: &Tx, by: &Commit, of: &Task, spawn: SpawnTask) -> Result<TaskId, Fail> {
     let new = NewTask {
         project: of.id.project.clone(),
@@ -738,7 +738,7 @@ async fn spawn_task(tx: &Tx, by: &Commit, of: &Task, spawn: SpawnTask) -> Result
         blocks: Vec::new(),
         parent: None,
     };
-    let id = crate::write::insert(tx, &new, Some(&spawn.serves)).await?;
+    let id = crate::write::insert(tx, &new, Some(&spawn.serves), by.agent.as_ref()).await?;
     let mut created = crate::write::created_json(&new);
     created["serves"] = json!(spawn.serves);
     let mut place = Place::created(&id);

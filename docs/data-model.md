@@ -325,6 +325,12 @@ Migration `0016_claim_lease.surql` adds `claim.lease`, `option<string>`: how lon
 
 The rows the migration meets keep `claim.lease` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and `GET /v1/tasks/{id}` leaves `lease` out of such a claim, until its holder renews. Only live claims carry one (an ended claim moves to `last_claim`, which keeps no length), so such a claim lasts at most as long as its lease ran at the migration, 24 hours at the most, unless its holder renews.
 
+## The task creator migration
+
+Migration `0018_task_created_by.surql` adds `created_by`, `option<string>` and `READONLY`: the agent that created the task ([#745](https://github.com/aacruzgon/muster/issues/745)), the same agent its `created` event names, except for an imported task: that event names the importer, and the import file may name the creator. It is the caller's identity, as a note's `author` is, never a field of the request; for a task a procedure step spawned, it is the agent whose report made the step spawn it. An import keeps the creator its file gives, and leaves it unset when the file gives none.
+
+The rows the migration meets keep `created_by` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and every task view leaves it out of such a task. Muster doesn't fill it in from the task's `created` event: an imported task's names the importer, and an old one may have been archived. Nothing searches by it, so it has no index.
+
 ## The mirrors by time migration
 
 Migration `0017_background_by_time.surql` puts the event's time in its mirror's id: `background_change:['event', at, id]`, where it was `['event', id]` ([#983](https://github.com/aacruzgon/muster/issues/983)). The hourly cleanup then seeks the mirrors past 30 days as a range of ids. It holds only the range's keys: it reads each mirror's value from disk in turn and lets it go, so a range costs time in proportion to its mirrors' size, and no more memory. Before, the ids said nothing of a mirror's age, so each pass held every mirror whole.

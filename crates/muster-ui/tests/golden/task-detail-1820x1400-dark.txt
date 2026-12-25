@@ -26,7 +26,7 @@
   follows them; 4 /v1 ops with views;             │   15:41 · debian:pr66-audit        agent says │○ looked up live, not stored
   openapi.yaml regenerated; muster schema inbox…  │ ◌ finding: Re-audit: no must-fix lef…  a note │musterd never calls GitHub;
                                                   │   15:58 · debian:pr66-audit        agent says │the UI makes no live lookup…
- NOTES 5· newest first ────────────────────────── │ ● audit mus-80: closed dona linked audit task │
+ NOTES 5· newest first ────────────────────────── │ ● audit mus-80: closed done a linked audit t… │
  15:58  finding   Re-audit: no must-fix left.     │   16:05 · debian:pr66-audit     Muster saw it │
  15:41  finding   F1 must-fix: Subscription key.  │ ● closed done                                 │
  15:20  report    PR #66 opened: 4 commits on ag… │   16:12 · mac:alancruz-ad       Muster saw it │

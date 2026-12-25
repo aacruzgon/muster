@@ -327,6 +327,7 @@ async fn tasks_are_numbered_per_project_from_one_and_start_at_revision_one() {
     assert_eq!(a.status(), Status::Open);
     assert_eq!(a.claim_epoch(), ClaimEpoch::NEVER);
     assert_eq!(a.created_at, t0());
+    assert_eq!(a.created_by, Some(agent("mac:a")));
     let project = fx.store.project(&key("pj")).await.unwrap();
     assert_eq!(project.next_number.get(), 3);
     let events = fx.store.events(&a.id).await.unwrap();

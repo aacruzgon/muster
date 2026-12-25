@@ -123,6 +123,66 @@ fn a_close_with_its_audit_climbs_four_rungs_and_the_worker_vouches_for_the_pr() 
     assert!(p.criteria.iter().all(|c| c.claimed));
 }
 
+/// The task detail names the creator, in both forms, also when its `created` event wasn't read,
+/// and names none for a task that has none recorded.
+#[test]
+fn the_task_detail_names_who_created_it() {
+    let mut s = fixture("task-detail");
+    let said = "created by mac:alancruz-ad";
+    for cols in [48, 200] {
+        let shown = text(&s, Focus::Task(id("mus-74")), cols);
+        assert!(shown.contains(said), "{cols}: {shown}");
+    }
+    read_mut(&mut s, "mus-74").events = Some(Vec::new());
+    let first = provenance(&s, "mus-74").steps[0].clone();
+    assert_eq!((&*first.what, &*first.who), ("created", "mac:alancruz-ad"));
+
+    let mut old = task_json(&s, "mus-74");
+    old.as_object_mut().unwrap().remove("created_by");
+    put_task(&mut s, old.clone());
+    read_mut(&mut s, "mus-74").task = serde_json::from_value(old).unwrap();
+    assert_eq!(provenance(&s, "mus-74").steps[0].who, "");
+    for cols in [48, 200] {
+        let shown = text(&s, Focus::Task(id("mus-74")), cols);
+        assert!(!shown.contains("created by"), "{cols}: {shown}");
+    }
+}
+
+/// An import's `created` event names the importer, who isn't the creator: the chain names the
+/// creator the import kept, or nobody, and who imported it beside it. At 130 columns the
+/// header has no room for the creator's chip, so the chain is all that says it.
+#[test]
+fn an_imported_task_is_not_created_by_its_importer() {
+    let mut s = fixture("task-detail");
+    let mut task = task_json(&s, "mus-74");
+    task["created_by"] = "debian:opener".into();
+    let events = read_mut(&mut s, "mus-74").events.as_mut().unwrap();
+    let after = events[0].after.as_mut().unwrap();
+    after["imported"] = true.into();
+    for creator in ["debian:opener", ""] {
+        if creator.is_empty() {
+            task.as_object_mut().unwrap().remove("created_by");
+        }
+        put_task(&mut s, task.clone());
+        read_mut(&mut s, "mus-74").task = serde_json::from_value(task.clone()).unwrap();
+        let first = provenance(&s, "mus-74").steps[0].clone();
+        assert_eq!(
+            (&*first.what, &*first.who, &*first.detail),
+            ("created", creator, "imported by mac:alancruz-ad")
+        );
+        let shown = text(&s, Focus::Task(id("mus-74")), 130);
+        assert!(!shown.contains("created by"), "{shown}");
+        assert_eq!(shown.contains("debian:opener"), !creator.is_empty());
+        assert!(shown.contains("imported by mac:alancruz-ad"), "{shown}");
+    }
+    // The longest importer is cut, and never drawn over the step's name.
+    let longest = format!("{}:{}", "m".repeat(32), "n".repeat(48));
+    let events = read_mut(&mut s, "mus-74").events.as_mut().unwrap();
+    events[0].actor = muster_api::ActorView::Agent(longest.parse().unwrap());
+    let shown = text(&s, Focus::Task(id("mus-74")), 130);
+    assert!(shown.contains("● created imported by mmm"), "{shown}");
+}
+
 #[test]
 fn the_claims_show_the_lapse_and_the_revival() {
     let s = fixture("task-detail");

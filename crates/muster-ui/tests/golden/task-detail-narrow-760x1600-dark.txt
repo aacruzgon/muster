@@ -1,7 +1,8 @@
  muster Task   ◆ 2 need you
-                                    1–54 of 92 · j k
+                                    1–54 of 93 · j k
  ✓ mus-74  K11: the notices contract
  closed · done · p1 · 16:12 today
+ created by mac:alancruz-ad
  evidence ■■◌╌■╌■ 4 of 7 · audit mus-80 closed done
    claim · work · PR · CI · audit · merge · close
    ■ Muster saw it · ◌ an agent says so · □ not yet
@@ -53,5 +54,4 @@
  regenerated; muster schema inbox and push. 212 tests
  pass. PR #66.”
 
- NOTES  newest first
   esc  back  j k   b   a   t   r   q       at @mus-74

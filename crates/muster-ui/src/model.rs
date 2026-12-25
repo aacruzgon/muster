@@ -311,6 +311,16 @@ pub enum Attention {
     Waiting,
 }
 
+/// How much a screen says of when a deferral ends, past what [`Model::deferral_end`]
+/// always says: the date of one set as a date, and the year of one in another year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferralForm {
+    /// The clock today, else the day: for the graph's note beside an id.
+    Day,
+    /// The day and the clock: for a list of deferrals, and a task in full.
+    Full,
+}
+
 /// Something the horizon knows will happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coming {
@@ -680,6 +690,27 @@ impl<'a> Model<'a> {
         at.to_zoned_datetime(self.tz.clone())
             .strftime("%H:%M:%S")
             .to_string()
+    }
+
+    /// When a deferral ends, as every screen says it. One ending at midnight UTC was set
+    /// as a date (`muster defer --until 2027-06-30`, which is stored so) and reads as that
+    /// date, `2027-06-30`, in every time zone; west of UTC it ends the evening before.
+    /// Any other reads in the screen's time zone, with the year when that isn't this one.
+    /// The horizon, which looks only [`HORIZON`] ahead, says the clock time instead.
+    pub fn deferral_end(&self, at: Timestamp, form: DeferralForm) -> String {
+        if at.as_second().rem_euclid(86_400) == 0 && at.subsec_nanosecond() == 0 {
+            return at.to_zoned_datetime(TimeZone::UTC).date().to_string();
+        }
+        let local = at.to_zoned_datetime(self.tz.clone());
+        let now = self.now.to_zoned_datetime(self.tz.clone());
+        let pattern = match form {
+            DeferralForm::Day if local.year() != now.year() => "%Y-%m-%d",
+            _ if local.year() != now.year() => "%Y-%m-%d %H:%M",
+            DeferralForm::Full => "%b %d %H:%M",
+            DeferralForm::Day if local.date() != now.date() => "%b %-d",
+            DeferralForm::Day => "%H:%M",
+        };
+        local.strftime(pattern).to_string()
     }
 
     /// What a screen says of task `id`'s notes when this poll didn't read them, as they

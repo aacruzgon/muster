@@ -335,6 +335,7 @@ def task_view(needs):
     d = next(d for d in snap["details"] if d["task"]["id"] == "mus-88")
     t = d["task"]
     t["body"] = TASK_BODY
+    t["created_by"] = "mac:alancruz-ad"
     t["report"] = TASK_REPORT
     t["labels"] = ["lane:ui", "phase:3"]
     t["acceptance"] = ["`cargo test -p muster-ui` passes", "a code span never looks like a **warning**"]
@@ -644,7 +645,7 @@ def detail_world(base, focus):
                acceptance=["NoticeKind: holder kinds", "Subscription keyed by agent",
                            "inbox Store methods, MemStore", "listInbox, markInboxRead, push",
                            "openapi.yaml regenerated"],
-               created_at=ts(at_clock(11, 2)), claim_epoch=1)
+               created_at=ts(at_clock(11, 2)), created_by="mac:alancruz-ad", claim_epoch=1)
     close("mus-74", "mac:k11-contract", at_clock(16, 12),
           "K11 done. NoticeKind, Notice, PushTarget in core; Store notice methods declared, MemStore follows "
           "them; 4 /v1 ops with views; openapi.yaml regenerated; muster schema inbox and push. 212 tests pass. "

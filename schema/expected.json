@@ -325,6 +325,7 @@
         "claim.token": "DEFINE FIELD claim.token ON task TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
         "claim_epoch": "DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0 PERMISSIONS FULL",
         "created_at": "DEFINE FIELD created_at ON task TYPE datetime READONLY VALUE time::now() PERMISSIONS FULL",
+        "created_by": "DEFINE FIELD created_by ON task TYPE none | string READONLY PERMISSIONS FULL",
         "decisions": "DEFINE FIELD decisions ON task TYPE none | array<{ answer: none | string, answered_at: none | datetime, answered_by: none | string, at: datetime, by: string, n: int, options: array<string>, question: string, to: string }> ASSERT $value = NONE OR array::len($value) <= 20 PERMISSIONS FULL",
         "decisions.*": "DEFINE FIELD decisions.* ON task TYPE { answer: none | string, answered_at: none | datetime, answered_by: none | string, at: datetime, by: string, n: int, options: array<string>, question: string, to: string } PERMISSIONS FULL",
         "defer_until": "DEFINE FIELD defer_until ON task TYPE none | datetime PERMISSIONS FULL",

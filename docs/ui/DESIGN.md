@@ -91,6 +91,8 @@ The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; ho
 
 "On you" is derived in v1 from `blocked.on = person`, which today also covers "waits on the orchestrator". Section 8 proposes how to tell the two apart.
 
+**When a deferral ends.** A deferral set as a date (`muster defer --until 2027-06-30`) is stored as midnight UTC, so one ending then reads as that date, year included (`2027-06-30`), in every time zone; in one west of UTC it ends the evening before. Any other end reads in the reader's zone, with its year when that isn't this one. Where the date is longer than the room, a title or an id is cut, never the date. The horizon, which looks three hours ahead, is about when: it says the clock time an end comes at in the reader's zone (`19:00`), one set as a date too.
+
 **Views and navigation.** Six top-level views on number keys (Overview, Graph, Agents, Inbox, Health, Debrief), plus detail views for a task and an agent, reached from any mention. Shneiderman's levels map to HP-HMI's display hierarchy: Overview is level 1 (the whole span of control), Graph, Agents (every orchestrator and each project's agents: [12](#12-agents-orchestrators-and-each-projects-agents)), Inbox and Health are level 2, task and agent details are level 3, and the raw `/metrics`, doctor output and event log are level 4.
 
 **Persistent chrome.** Three rows never move (visual momentum [59]): the tab row with the stream's liveness and the clock; the **attention line** (how many things need you, the board's counts, the first responder: with several orchestrators, the one that answers for what needs you and how many others there are, [12](#12-agents-orchestrators-and-each-projects-agents)); and the key row, which ends with the current view's address.
