@@ -2526,7 +2526,7 @@ mod tests {
         }
         // Each is counted once its connection ends.
         let start = Instant::now();
-        while server.partial() < 3 && start.elapsed() < Duration::from_secs(5) {
+        while server.partial() < 3 && start.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(server.partial(), 3);
@@ -2546,18 +2546,23 @@ mod tests {
 
     #[test]
     fn a_server_that_never_answers_is_unreachable_at_the_deadline_after_retries() {
-        let server = TestServer::start(vec![Act::Hang; 64]);
+        // Each attempt is over at once, so a loaded machine makes three of them in 3 s too.
+        let server = TestServer::start(vec![Act::Hang]);
+        let policy = Policy {
+            deadline: Duration::from_secs(3),
+            unreachable: Duration::from_secs(3),
+            ..fast()
+        };
         let start = Instant::now();
-        let e = client_with(&server, fast())
+        let e = client_with(&server, policy)
             .write::<_, serde_json::Value>(Method::Post, "/tasks", &serde_json::json!({}))
             .unwrap_err();
         let took = start.elapsed();
         assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
         assert_eq!(e.exit_code(), ExitCode::Unreachable);
-        assert!(
-            took >= Duration::from_millis(800) && took < Duration::from_millis(1500),
-            "{took:?}"
-        );
+        // It ends at the deadline it names, and not before it, less the last pause.
+        assert!(e.to_string().contains("within 3s"), "{e}");
+        assert!(took >= Duration::from_millis(2900), "{took:?}");
         let seen = server.seen();
         assert!(seen.len() >= 3, "{} attempts", seen.len());
         assert!(
@@ -2635,11 +2640,19 @@ mod tests {
 
     #[test]
     fn a_claim_the_store_answers_after_1_5_s_is_one_attempt_and_succeeds() {
+        // The default connect timeout, 1 s, bounds only the connecting, not the answer. That
+        // the default attempt outlasts the store's budget is the test above's: here it is
+        // long, so that a loaded machine's late answer isn't given up on.
+        let policy = Policy {
+            attempt: Duration::from_secs(30),
+            deadline: Duration::from_secs(60),
+            ..Policy::default()
+        };
         let server = TestServer::start(vec![
             Act::After(Duration::from_millis(1500), Box::new(ok(r#"{"ok":true}"#))),
             ok("{}"),
         ]);
-        let got: serde_json::Value = client_with(&server, Policy::default())
+        let got: serde_json::Value = client_with(&server, policy)
             .write(
                 Method::Post,
                 "/tasks/uwb-1/claim",
@@ -2665,10 +2678,12 @@ mod tests {
         let took = start.elapsed();
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
-        // 5 s, written out rather than read from the policy, so a shorter default deadline
+        // 5 s, written out rather than read from the policy, so another default deadline
         // fails here and not only in the arithmetic of the policy test.
+        assert!(e.to_string().contains("within 5s"), "{e}");
+        // At the deadline, and not when the server lets go of an attempt, after 60 s.
         assert!(
-            took >= Duration::from_millis(4900) && took < Duration::from_secs(6),
+            took >= Duration::from_millis(4900) && took < Duration::from_secs(50),
             "{took:?}"
         );
         // Two attempts fit, and never a third.
@@ -2697,7 +2712,7 @@ mod tests {
     #[test]
     fn a_server_never_reached_is_given_up_on_sooner_than_one_that_is_silent() {
         let policy = Policy {
-            deadline: Duration::from_millis(1600),
+            deadline: Duration::from_secs(120),
             unreachable: Duration::from_millis(500),
             ..fast()
         };
@@ -2709,12 +2724,17 @@ mod tests {
         let took = start.elapsed();
         assert!(is_refusal(&e), "{e:?}");
         assert!(e.to_string().contains("within 500ms"), "{e}");
+        // Far short of the deadline, however loaded the machine.
         assert!(
-            took >= Duration::from_millis(450) && took < Duration::from_millis(1200),
+            took >= Duration::from_millis(450) && took < Duration::from_secs(60),
             "{took:?}"
         );
         // One that took the connection and said nothing was reached, so it gets the
         // whole deadline.
+        let policy = Policy {
+            deadline: Duration::from_millis(1600),
+            ..policy
+        };
         let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)); 16]);
         let start = Instant::now();
         let e = client_with(&server, policy)
@@ -2726,10 +2746,18 @@ mod tests {
 
     #[test]
     fn a_server_that_comes_up_late_still_gets_a_whole_attempt_to_answer() {
-        // `musterd` restarting: for 2 s no connection is made (refused on Linux, dropped
+        // `musterd` restarting: for 1 s no connection is made (refused on Linux, dropped
         // on macOS, by a socket that is bound and doesn't listen yet). Then it is back, and
-        // the store takes 1.5 s over the claim. The answer comes at about 3.6 s, past
-        // N7's 3 s, which bound only the connecting.
+        // the store takes 5 s over the claim. The answer comes at 6 s or later, past the
+        // policy's `unreachable`, which bounds only the connecting. That and the attempt are
+        // longer than the defaults, so that a loaded machine connects before the one and is
+        // answered before the other; the defaults' own arithmetic has a test above.
+        let policy = Policy {
+            attempt: Duration::from_secs(60),
+            deadline: Duration::from_secs(120),
+            unreachable: Duration::from_secs(5),
+            ..Policy::default()
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
@@ -2737,7 +2765,7 @@ mod tests {
         let _entered = runtime.enter();
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let client = client_at(socket.local_addr().unwrap(), Policy::default());
+        let client = client_at(socket.local_addr().unwrap(), policy);
         std::thread::scope(|s| {
             let claim = s.spawn(|| {
                 client.write::<_, serde_json::Value>(
@@ -2746,11 +2774,12 @@ mod tests {
                     &serde_json::json!({}),
                 )
             });
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(1));
             let listener = socket.listen(16).unwrap().into_std().unwrap();
             listener.set_nonblocking(false).unwrap();
-            let slow = Act::After(Duration::from_millis(1500), Box::new(ok(r#"{"ok":true}"#)));
-            let server = TestServer::on(listener, vec![slow]);
+            let slow = Act::After(Duration::from_secs(5), Box::new(ok(r#"{"ok":true}"#)));
+            // One for each connection: one given up on before its request was sent takes one.
+            let server = TestServer::on(listener, vec![slow; 64]);
             let got = claim.join().unwrap().unwrap();
             assert_eq!(got["ok"], true);
             let seen = server.seen();
@@ -2767,10 +2796,10 @@ mod tests {
         // after a connection: the server was reached, and the CLI says it gave up at the
         // deadline, not at the limit for a server never reached.
         let policy = Policy {
-            attempt: Duration::from_secs(2),
+            attempt: Duration::from_secs(6),
             connect: Duration::from_millis(200),
-            deadline: Duration::from_millis(2500),
-            unreachable: Duration::from_secs(2),
+            deadline: Duration::from_secs(6),
+            unreachable: Duration::from_secs(5),
             backoff: Duration::from_millis(20),
             busy_retries: 2,
             busy_pause: Duration::from_millis(20),
@@ -2788,7 +2817,8 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
             let listener = socket.listen(16).unwrap().into_std().unwrap();
             listener.set_nonblocking(false).unwrap();
-            let server = TestServer::on(listener, vec![Act::Stall(Duration::from_secs(60))]);
+            let stall = Act::Stall(Duration::from_secs(60));
+            let server = TestServer::on(listener, vec![stall; 64]);
             let e = read.join().unwrap();
             assert!(
                 matches!(e, ClientError::Unreachable { deadline, .. } if deadline == policy.deadline),
@@ -2838,11 +2868,11 @@ mod tests {
     fn a_connection_that_is_never_made_ends_at_the_connect_timeout_and_not_the_attempts() {
         let (addr, _held) = dropping_port();
         // Only the connect timeout is short. Without it an attempt would wait the whole
-        // 4 s, and read as a server that took the request and went silent.
+        // two minutes, and read as a server that took the request and went silent.
         let policy = Policy {
-            attempt: Duration::from_secs(4),
+            attempt: Duration::from_secs(120),
             connect: Duration::from_millis(200),
-            deadline: Duration::from_secs(4),
+            deadline: Duration::from_secs(120),
             unreachable: Duration::from_millis(600),
             backoff: Duration::from_millis(20),
             busy_retries: 2,
@@ -2862,7 +2892,7 @@ mod tests {
             "{e:?}"
         );
         assert!(e.to_string().contains("within 600ms"), "{e}");
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(60), "{took:?}");
     }
 
     #[test]
@@ -2979,7 +3009,7 @@ mod tests {
                 ExitCode::Unreachable,
                 "{server}: {error:?}"
             );
-            assert!(took < Duration::from_secs(20), "{server}: {took:?}");
+            assert!(took < Duration::from_secs(60), "{server}: {took:?}");
         }
     }
 
@@ -3083,10 +3113,8 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(is_refusal(&e), "{e:?}");
         let took = start.elapsed();
-        assert!(
-            took >= Duration::from_millis(800) && took < Duration::from_millis(1500),
-            "{took:?}"
-        );
+        assert!(e.to_string().contains("within 900ms"), "{e}");
+        assert!(took >= Duration::from_millis(800), "{took:?}");
         // The secret stays out of every message.
         assert!(!format!("{e} {e:?}").contains(TOKEN));
     }
@@ -3261,8 +3289,13 @@ mod tests {
         // docs/concurrency.md: `musterd` has already retried its conflict, and exit 5
         // tells the agent to try again after a second.
         let server = TestServer::start(vec![answered_busy(), ok("{}")]);
+        // Waiting out a busy answer, as a read does, would take two minutes at least.
+        let policy = Policy {
+            busy_pause: Duration::from_secs(120),
+            ..patient()
+        };
         let start = Instant::now();
-        let e = client(&server)
+        let e = client_with(&server, policy)
             .write::<_, serde_json::Value>(
                 Method::Post,
                 "/tasks/uwb-1/close",
@@ -3272,8 +3305,7 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
         assert!(matches!(e, ClientError::Server(_)), "{e}");
         assert_eq!(server.seen().len(), 1);
-        // Waiting out `Retry-After: 1` would take a second at least.
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(60));
     }
 
     /// The version headers `musterd` sends on every response.

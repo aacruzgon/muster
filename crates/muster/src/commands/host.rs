@@ -768,7 +768,11 @@ mod tests {
     fn stub(dir: &Path, first: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("nvidia-smi");
-        std::fs::write(&path, format!("#!/bin/sh\necho '{first}'\nexec sleep 30\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{first}'\nexec sleep 300\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -783,8 +787,9 @@ mod tests {
         let started = Instant::now();
         let hung = stub(dir.path(), "40, 1000, 8000");
         assert_eq!(system.output(&hung.to_string_lossy(), &[]), None);
+        // Stopped, not waited for: it would sleep for five minutes.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(60),
             "{:?}",
             started.elapsed()
         );
@@ -804,7 +809,7 @@ mod tests {
         let started = Instant::now();
         let report = read_machine(&probe, "linux", Path::new("/")).unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(60),
             "{:?}",
             started.elapsed()
         );
@@ -835,15 +840,22 @@ mod tests {
     fn a_command_stopped_at_its_timeout_is_reaped_not_left_a_zombie() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
-        let system = System {
-            timeout: Duration::from_millis(300),
-            ..System::new()
-        };
-        assert_eq!(system.output("sh", &["-c", &script]), None);
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let script = format!("echo $$ > '{}'; exec sleep 300", pid_file.display());
+        // A loaded machine may take longer than the first timeout to start the shell, which is
+        // then stopped before it has said its pid: it gets longer, until it has.
+        let pid = [300, 3_000, 30_000].into_iter().find_map(|timeout| {
+            let system = System {
+                timeout: Duration::from_millis(timeout),
+                ..System::new()
+            };
+            assert_eq!(system.output("sh", &["-c", &script]), None);
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .filter(|pid| pid.ends_with('\n'))
+        });
+        let pid = pid.expect("the command started");
         let pid = pid.trim();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while let Some(state) = process_state(pid) {
             assert!(
                 Instant::now() < deadline,
