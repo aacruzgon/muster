@@ -459,16 +459,40 @@ class GuardTest(Base):
                         "for t in muster-9; do tools/merge-pr $t; done",
                         "uv run tools/merge-pr muster-9", "/usr/bin/env tools/merge-pr muster-9",
                         "env -u MUSTER_TASK -u REX_AGENT_RUN tools/merge-pr muster-9",
-                        "python3 -X utf8 tools/merge-pr muster-9"):
+                        "python3 -X utf8 tools/merge-pr muster-9",
+                        "A=$B tools/merge-pr muster-9", "A=${B}/x tools/merge-pr muster-9",
+                        "env -i PATH=$PATH:/x tools/merge-pr muster-9",
+                        "env -S 'tools/merge-pr muster-9'",
+                        "timeout -s KILL 60 tools/merge-pr muster-9",
+                        "timeout -k 5 60s tools/merge-pr muster-9",
+                        "echo muster-9 | xargs -I {} tools/merge-pr {}",
+                        "uv run --with x tools/merge-pr muster-9",
+                        "function f { tools/merge-pr muster-9; }; f",
+                        "f() { tools/merge-pr muster-9; }; f",
+                        "alias m='tools/merge-pr muster-9'",
+                        "bash <<'EOF'\ncd /r\ntools/merge-pr muster-9\nEOF",
+                        "cat <<EOF | sh -s\ntools/merge-pr muster-9\nEOF\necho done",
+                        "cat <<EOF && tools/merge-pr muster-9\ntext\nEOF"):
             self.assertEqual(self.ra.merge_rule(command), "merge-pr", command)
         for command in ("cat tools/merge-pr", "python3 -m unittest tools/test_merge_pr.py",
                         "git push origin HEAD:agent/x", "sh -c 'cat tools/merge-pr'",
                         "git commit -m 'timeout 60 tools/merge-pr'",
-                        "echo then tools/merge-pr", "timeout 60 cargo test"):
+                        "echo then tools/merge-pr", "timeout 60 cargo test",
+                        "cat > notes.md <<'EOF'\ntools/merge-pr muster-9\nEOF",
+                        "cat <<EOF\nxEOF\ntools/merge-pr muster-9\nEOF",
+                        "bash build.sh <<EOF\ntools/merge-pr muster-9\nEOF",
+                        "alias m='cat tools/merge-pr'", "A=$B git push origin HEAD:agent/x"):
             self.assertIsNone(self.ra.merge_rule(command), command)
         for command in ("timeout 60 gh pr merge 17", "sh -c 'gh pr merge 17 --merge'"):
             self.assertEqual(self.ra.merge_rule(command), "gh pr merge", command)
         self.assertEqual(self.ra.merge_rule("git push origin HEAD:main"), "git push to main")
+        for command in ("git push origin +HEAD:refs/heads/main", "git push origin main 2>&1 | tail",
+                        "git push origin HEAD:main > log", "git push 2>/dev/null origin main",
+                        "timeout -s KILL 60 git push origin $X:main"):
+            self.assertEqual(self.ra.merge_rule(command), "git push to main", command)
+        for command in ("gh pr --repo a/b merge 17", "gh --repo a/b pr merge 17",
+                        "gh api graphql -f query='mutation { mergePullRequest(input: {}) }'"):
+            self.assertTrue(self.ra.merge_rule(command), command)
 
 
 if __name__ == "__main__":

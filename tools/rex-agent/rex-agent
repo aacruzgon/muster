@@ -3733,10 +3733,19 @@ RENAME_RULE = re.compile(r"\brex\b[^;&|\n]*\bsession\s+rename\b")
 # A repository with this file at its root takes changes by pull request only, merged by the
 # orchestrator: its workers may push their own branch and open a PR, never merge or push main.
 PR_ONLY_FILE = ".rex-agent-pr-only"
-_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+_HEREDOC = re.compile(r"(?m:^)([^\n]*?)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\2([^\n]*)\n((?:.*?\n)??)[ \t]*\3"
+                      r"[ \t]*(?=\n|$)", re.S)
 _WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "xargs", "builtin",
              "timeout", "setsid", "stdbuf", "ionice",
              "!", "{", "if", "then", "elif", "else", "while", "until", "do"}  # shell words before one
+_WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "sudo": {"-u", "--user", "-g", "--group"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s"},
+    "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
+           "--directory"},
+}
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh"}
 _MAIN = {"main", "master"}
 
@@ -3745,11 +3754,22 @@ def _segments(command):
     """The simple commands in a shell command line, as token lists: backslash continuations joined,
     heredoc bodies dropped (they are data), split on ; & | ( ) ` and newlines. Quoted text stays
     one token, so a commit message or --body that mentions a merge is never a command, unless a
-    shell runs it (`sh -c TEXT`, `eval TEXT`): then its own commands take its place."""
-    text = _HEREDOC.sub("", (command or "").replace("\\\n", " "))
+    shell runs it (`sh -c TEXT`, `eval TEXT`, `alias X=TEXT`, a heredoc into `bash`): then its own
+    commands take its place."""
+    scripts = []
+
+    def heredoc(m):
+        line = m.group(1) + " " + m.group(4)
+        if any(os.path.basename(seg[0]) in _SHELL_PROGRAMS and not _positionals(seg[1:])
+               for seg in _segments(line)):
+            scripts.append(m.group(5))
+        return line
+
+    text = _HEREDOC.sub(heredoc, (command or "").replace("\\\n", " "))
     lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()`\n")
     lex.whitespace = " \t\r"
     lex.commenters = "#"
+    lex.wordchars += "${}:+@%,"  # `A=$B`, `HEAD:main` and `{}` are one word each
     segs, cur = [], []
     try:
         for tok in lex:
@@ -3763,16 +3783,23 @@ def _segments(command):
         return [text.split()]
     if cur:
         segs.append(cur)
-    out = []
+    out = [seg for script in scripts for seg in _segments(script)]
     for seg in segs:
         # Drop what runs the command rather than being it: wrappers (sudo, env, ...) with their
-        # flags and numbers (`timeout 60`, `nice -n 19`), `uv run`, VAR=value assignments, and
-        # the $ of a $( substitution.
-        wrapped = False
+        # flags and numbers (`timeout 60`, `nice -n 19`), `uv run`, `function NAME`, VAR=value
+        # assignments, and the $ of a $( substitution.
+        wrapped = None
         while seg:
-            if os.path.basename(seg[0]) in _WRAPPERS or seg[:2] == ["uv", "run"]:
-                wrapped, seg = True, seg[2 if seg[0] == "uv" else 1:]
-            elif wrapped and seg[0] == "-u":  # env's and sudo's, whose value is a name
+            if os.path.basename(seg[0]) in _WRAPPERS:
+                wrapped, seg = os.path.basename(seg[0]), seg[1:]
+            elif seg[:2] == ["uv", "run"]:
+                wrapped, seg = "uv", seg[2:]
+            elif seg[0] == "function":
+                seg = seg[2:]
+            elif wrapped == "env" and seg[0] in ("-S", "--split-string"):
+                out += _segments(" ".join(seg[1:]))
+                seg = []
+            elif seg[0] in _WRAPPER_VALUES.get(wrapped, ()):
                 seg = seg[2:]
             elif (seg[0] == "$" or re.match(r"^[A-Za-z_]\w*=", seg[0])
                   or (seg[0].startswith("-") and seg[0] != "-")
@@ -3788,6 +3815,8 @@ def _segments(command):
             out += _segments(seg[i + 1])
         elif prog == "eval":
             out += _segments(" ".join(seg[1:]))
+        elif prog == "alias":
+            out += [s for x in seg[1:] for s in _segments(x.partition("=")[2])]
         else:
             out.append(seg)
     return out
