@@ -123,15 +123,33 @@ fn parse_cgroup(process: &'static str, current: &str, stat: &str, max: &str) -> 
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompactionAttemptStatus {
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct CompactionAttempt {
+    pub(crate) time: Timestamp,
+    pub(crate) status: CompactionAttemptStatus,
+    #[serde(default)]
+    pub(crate) detail: Option<String>,
+}
+
 /// Receipt written by `archive-events` after monthly `ALTER TABLE task/note COMPACT`
 /// (docs/backup-and-recovery.md, "Event retention").
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct CompactionReceipt {
-    pub(crate) time: Timestamp,
+    #[serde(default)]
+    pub(crate) time: Option<Timestamp>,
     #[serde(default)]
     pub(crate) duration_seconds: Option<f64>,
     #[serde(default)]
     pub(crate) tables: Vec<String>,
+    #[serde(default)]
+    pub(crate) last_attempt: Option<CompactionAttempt>,
 }
 
 #[derive(Debug, Default)]

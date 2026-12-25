@@ -1420,3 +1420,87 @@ async fn compaction_check_is_unlisted_until_receipt_exists_and_warns_when_stale_
         broken.detail
     );
 }
+
+#[tokio::test]
+async fn compaction_check_warns_on_failed_or_skipped_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let exports = dir.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    std::fs::write(
+        dir.path().join("backup.env"),
+        format!("MUSTER_EXPORT_DIR={}\n", exports.display()),
+    )
+    .unwrap();
+    let config = config_in(dir.path(), "");
+    let receipt = exports.join("compaction.json");
+    let at_edge = time() - COMPACTION_WARN_AGE;
+
+    // First compaction run failed (no prior success) warns and names the failure.
+    let failed_at = time() - SignedDuration::from_hours(1);
+    std::fs::write(
+        &receipt,
+        format!(
+            r#"{{"time":null,"last_attempt":{{"time":"{failed_at}","status":"failed","detail":"cannot reach SurrealDB"}}}}"#
+        ),
+    )
+    .unwrap();
+    let checks = backup_report(&config).await;
+    let first_failed = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(
+        first_failed.level,
+        CheckLevel::Warn,
+        "{}",
+        first_failed.detail
+    );
+    assert!(
+        first_failed
+            .detail
+            .contains("no table compaction has succeeded yet"),
+        "{}",
+        first_failed.detail
+    );
+    assert!(
+        first_failed.detail.contains(&format!(
+            "the attempt at {failed_at} failed: cannot reach SurrealDB"
+        )),
+        "{}",
+        first_failed.detail
+    );
+
+    // Prior successful compaction followed by a skipped attempt warns while preserving
+    // the last successful timestamp.
+    let skipped_at = time() - SignedDuration::from_mins(5);
+    std::fs::write(
+        &receipt,
+        format!(
+            r#"{{"time":"{at_edge}","duration_seconds":62.14,"tables":["task","note"],"last_attempt":{{"time":"{skipped_at}","status":"skipped","detail":"hourly export held .backup.lock for 600s"}}}}"#
+        ),
+    )
+    .unwrap();
+    let checks = backup_report(&config).await;
+    let later_skipped = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::Compaction)
+        .unwrap();
+    assert_eq!(
+        later_skipped.level,
+        CheckLevel::Warn,
+        "{}",
+        later_skipped.detail
+    );
+    assert!(
+        later_skipped.detail.contains(&at_edge.to_string()),
+        "{}",
+        later_skipped.detail
+    );
+    assert!(
+        later_skipped.detail.contains(&format!(
+            "the attempt at {skipped_at} was skipped: hourly export held .backup.lock for 600s"
+        )),
+        "{}",
+        later_skipped.detail
+    );
+}

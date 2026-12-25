@@ -1060,46 +1060,64 @@ fn backup_section(
 }
 
 /// `compaction`: the last monthly `ALTER TABLE task/note COMPACT` run from `compaction.json`
-/// in the export directory. Warns (never fails) when older than [`COMPACTION_WARN_AGE`] or
-/// unreadable, and is unlisted until a compaction receipt exists.
+/// in the export directory. Warns (never fails) when no compaction has succeeded yet, when the
+/// latest attempt failed or was skipped, when the last success is older than
+/// [`COMPACTION_WARN_AGE`], or when the receipt is unreadable; unlisted until a receipt exists.
 fn compaction_check(receipt: &io::Result<host::CompactionReceipt>, now: Timestamp) -> CheckResult {
     match receipt {
         Ok(receipt) => {
-            let age = now.duration_since(receipt.time);
-            let stale = age > COMPACTION_WARN_AGE;
-            let level = if stale {
-                CheckLevel::Warn
+            let mut level = CheckLevel::Ok;
+            let mut detail = if let Some(at) = receipt.time {
+                let stale = now.duration_since(at) > COMPACTION_WARN_AGE;
+                if stale {
+                    level = CheckLevel::Warn;
+                }
+                let mut extras = Vec::new();
+                if !receipt.tables.is_empty() {
+                    extras.push(receipt.tables.join(", "));
+                }
+                if let Some(secs) = receipt
+                    .duration_seconds
+                    .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                {
+                    extras.push(format!("took {secs:.1} s"));
+                }
+                let suffix = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", extras.join("; "))
+                };
+                let stale_note = if stale {
+                    format!("; over {} days old", COMPACTION_WARN_AGE.as_hours() / 24)
+                } else {
+                    String::new()
+                };
+                format!("last table compaction was at {at}{suffix}{stale_note}")
             } else {
-                CheckLevel::Ok
+                level = CheckLevel::Warn;
+                "no table compaction has succeeded yet".to_owned()
             };
-            let mut extras = Vec::new();
-            if !receipt.tables.is_empty() {
-                extras.push(receipt.tables.join(", "));
+            if let Some(attempt) = receipt.last_attempt.as_ref() {
+                level = CheckLevel::Warn;
+                let outcome = match attempt.status {
+                    host::CompactionAttemptStatus::Failed => "failed",
+                    host::CompactionAttemptStatus::Skipped => "was skipped",
+                };
+                let reason = attempt
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                if let Some(reason) = reason {
+                    detail = format!(
+                        "{detail}; the attempt at {} {outcome}: {reason}",
+                        attempt.time
+                    );
+                } else {
+                    detail = format!("{detail}; the attempt at {} {outcome}", attempt.time);
+                }
             }
-            if let Some(secs) = receipt
-                .duration_seconds
-                .filter(|secs| secs.is_finite() && *secs >= 0.0)
-            {
-                extras.push(format!("took {secs:.1} s"));
-            }
-            let suffix = if extras.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", extras.join("; "))
-            };
-            let stale_note = if stale {
-                format!("; over {} days old", COMPACTION_WARN_AGE.as_hours() / 24)
-            } else {
-                String::new()
-            };
-            check(
-                DoctorCheck::Compaction,
-                level,
-                format!(
-                    "last table compaction was at {}{suffix}{stale_note}",
-                    receipt.time
-                ),
-            )
+            check(DoctorCheck::Compaction, level, detail)
         }
         Err(error) => check(
             DoctorCheck::Compaction,
