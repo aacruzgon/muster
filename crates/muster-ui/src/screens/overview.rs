@@ -468,11 +468,18 @@ fn calm_column(
     }
     let left_out = receipt.len() - shown.len();
     if left_out > 0 {
-        let warned = receipt.iter().filter(|line| warns(line)).count();
-        let more = match warned.saturating_sub(squeeze.warned) {
-            0 => format!("+{left_out} more, no warning"),
-            hidden => format!("+{left_out} more, {}", counted(hidden, "warning")),
+        // A failure left out is still called one.
+        let of = |level: CheckLevel| {
+            let all = receipt.iter().filter(|l| l.0 == Some(level)).count();
+            all - shown.iter().filter(|l| l.0 == Some(level)).count()
         };
+        let what = match (of(CheckLevel::Fail), of(CheckLevel::Warn)) {
+            (0, 0) => "no warning".to_owned(),
+            (0, warn) => counted(warn, "warning"),
+            (fail, 0) => counted(fail, "failure"),
+            (fail, warn) => format!("{}, {}", counted(fail, "failure"), counted(warn, "warning")),
+        };
+        let more = format!("+{left_out} more, {what}");
         c.text_in(x + 2, y, &more, w.saturating_sub(2), Pen::new(Ink::Fg3));
         y += 1;
     }

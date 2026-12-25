@@ -871,6 +871,61 @@ fn a_24_row_pane_keeps_the_escalation_line_under_an_alarm() {
     );
 }
 
+/// The failures and the warnings of the receipt on `page`: those with a line, and those
+/// counted in the line for what was left out. None when its end isn't on the page.
+fn in_the_receipt(page: &str) -> Option<([usize; 2], bool)> {
+    let column: Vec<&str> = page
+        .lines()
+        .map(|l| l.split('│').next().unwrap_or(l).trim())
+        .collect();
+    let from = column.iter().position(|l| l.starts_with("RECEIPT"))?;
+    let to = column.iter().position(|l| l.starts_with("WHAT WOULD"))?;
+    let lines = &column[from..to];
+    let marked = |mark| lines.iter().filter(|l| l.starts_with(mark)).count();
+    let counted = |what: &str| {
+        let more = lines.iter().find(|l| l.contains(" more, "));
+        let n = more.and_then(|l| l.split(", ").find(|part| part.contains(what)));
+        n.map_or(0, |n| n.split(' ').next().unwrap().parse().unwrap_or(0))
+    };
+    let failures = counted("failure");
+    let found = [marked('✕') + failures, marked('▲') + counted("warning")];
+    Some((found, failures > 0))
+}
+
+/// However few rows there are, what the receipt found is what it says: a failure whose line
+/// has no room is counted as a failure, not among the warnings.
+#[test]
+fn a_failure_with_no_room_for_its_line_is_still_a_failure() {
+    let fails = |v: &mut Value| {
+        v["doctor"]["checks"][0]["level"] = json!("fail");
+        v["doctor"]["checks"][1]["level"] = json!("fail");
+    };
+    for old in [false, true] {
+        let s = two(|v| {
+            not_blocked(v);
+            all_quiet(v);
+            fails(v);
+            if old {
+                v["answered_at"] = ago(5);
+            }
+        });
+        let mut hidden = 0;
+        for cols in [171, 100] {
+            let (whole, _) = in_the_receipt(&page(&s, (cols, 90))).expect("the receipt");
+            assert_eq!(whole[0], 1 + usize::from(old));
+            for rows in 12..57 {
+                let p = page(&s, (cols, rows));
+                let Some((found, counted)) = in_the_receipt(&p) else {
+                    continue;
+                };
+                assert_eq!(found, whole, "{cols}x{rows}:\n{p}");
+                hidden += usize::from(counted);
+            }
+        }
+        assert!(hidden > 0, "no pane hid a failure");
+    }
+}
+
 /// What a short pane gives up, a row at a time as it gets shorter: first the two silence
 /// rules fold, then the blank row over the rules goes, then the one over the receipt, and
 /// only then are receipt lines left out, the checks not made first.
