@@ -221,7 +221,7 @@ paths:
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
       requestBody:
-        description: 'The file, in the format `from` names: `ExportLine`s for `muster`, `BeadsIssue`s for `beads` (a line whose `_type` is `memory` is passed over), and the text of a plan for `markdown`. `from` alone decides how it is read, and not its media type. At most 16 MiB, and 4 MiB for `markdown`.'
+        description: 'The file, in the format `from` names: `ExportLine`s for `muster`, `BeadsIssue`s for `beads` (a line whose `_type` is `memory` is passed over), and the text of a plan for `markdown`. `from` alone decides how it is read, and not its media type. At most 16 MiB, and 1 MiB for `markdown`.'
         content:
           application/x-beads-ndjson:
             itemSchema:
@@ -2273,17 +2273,29 @@ components:
           - string
           - 'null'
           description: Why it was closed.
+        closed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When it was closed.
         comments:
           type: array
           items:
             $ref: '#/components/schemas/BeadsComment'
           description: Its comments.
+          maxItems: 10000
         created_at:
           type:
           - string
           - 'null'
           format: date-time
           description: When it was created. Tasks are numbered in this order.
+        created_by:
+          type:
+          - string
+          - 'null'
+          description: Who created it, in Beads' own words.
         defer_until:
           type:
           - string
@@ -2295,6 +2307,7 @@ components:
           items:
             $ref: '#/components/schemas/BeadsDependency'
           description: What it depends on.
+          maxItems: 10000
         description:
           type:
           - string
@@ -2337,6 +2350,7 @@ components:
           items:
             type: string
           description: Its labels.
+          maxItems: 10000
         notes:
           type:
           - string

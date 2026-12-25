@@ -11,37 +11,76 @@ use std::collections::BTreeSet;
 use muster_core::{Closure, LinkKind, Outcome, Priority, ProjectName, TaskId, TaskKind, TaskState};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::draft::{Converted, Draft, Drafted, Fitted, fit, one_line};
+use super::draft::{Converted, Draft, Drafted, Fitted, fit, named, one_line};
 use super::{bad_input, refused};
 use crate::error::ApiResult;
 
 /// The most bytes of spaces and of quote and list markers a line may begin with. The parser's
-/// work on a line grows with the lists and quotes open at it, so a small file that nests
-/// thousands of them would hold a thread for hours; this keeps it to a few dozen.
+/// work on a line of text grows with the lists and quotes open at it: half a megabyte of markers
+/// on one line and as much text in short lines after it takes minutes. This keeps it to 128.
 const MAX_LEAD: usize = 128;
 
 /// The plan's text.
 ///
 /// # Errors
 /// When it isn't UTF-8, or a line nests deeper than any plan does.
-pub(super) fn read(bytes: &[u8]) -> ApiResult<String> {
+pub(super) fn read(bytes: &[u8]) -> ApiResult<&str> {
     let text = core::str::from_utf8(bytes).map_err(|e| {
         let line = bytes[..e.valid_up_to()].split(|b| *b == b'\n').count();
         refused(line, "the plan isn't UTF-8 text")
     })?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (i, line) in text.lines().enumerate() {
-        let lead = line
-            .bytes()
-            .take_while(|b| matches!(b, b' ' | b'\t' | b'>' | b'-' | b'*' | b'+'))
-            .count();
-        // A rule across the page (`-----`) opens nothing.
-        if lead > MAX_LEAD && line[..lead].contains([' ', '\t', '>']) {
+        if lead(line) > MAX_LEAD {
             let why = format!("begins with more than {MAX_LEAD} spaces and list or quote markers");
             return Err(refused(i + 1, why));
         }
     }
-    Ok(text.to_owned())
+    Ok(text)
+}
+
+/// How many bytes of spaces, quote marks and list markers, numbered ones included, `line`
+/// begins with. A rule across the page (`-----`) opens nothing.
+fn lead(line: &str) -> usize {
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '>']);
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let after = if digits > 0 {
+            rest[digits..].strip_prefix(['.', ')'])
+        } else {
+            rest.strip_prefix(['-', '*', '+'])
+        };
+        match after {
+            Some(after) if after.starts_with([' ', '\t']) => rest = after,
+            _ => return line.len() - rest.len(),
+        }
+    }
+}
+
+/// The bytes of the YAML front matter `text` begins with, or 0: a rule, a `key:` right after it,
+/// and a closing rule with no blank line before it. The parser's own option for it takes any two rules of a plan for one, and
+/// the section between them with it.
+fn front_matter(text: &str) -> usize {
+    let mut lines = text.split_inclusive('\n');
+    let mut end = match lines.next() {
+        Some(first) if first.trim_end() == "---" => first.len(),
+        _ => return 0,
+    };
+    for (i, line) in lines.enumerate() {
+        end += line.len();
+        let key = line.split_once(':').map_or("", |(key, _)| key);
+        let is_key = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+        let starts = !key.is_empty() && key.chars().all(is_key);
+        // A blank line is a plan's, whose section after a rule may well begin `Note:`.
+        if (i == 0 && !starts) || line.trim().is_empty() {
+            return 0;
+        }
+        if line.trim_end() == "---" {
+            return end;
+        }
+    }
+    0
 }
 
 /// A checkbox.
@@ -208,12 +247,12 @@ impl Reader {
         }
     }
 
-    fn start(&mut self, tag: &Tag<'_>, at: Range<usize>, source: &str) {
+    fn start(&mut self, tag: &Tag<'_>, at: Range<usize>, source: &Source<'_>) {
         match tag {
             // The first paragraph of an item is its label, and a second one finds it over.
             Tag::Paragraph => {}
+            // One that starts an item is its label too.
             Tag::Heading { level, .. } => {
-                self.block();
                 if self.quotes == 0 && self.open.is_empty() {
                     self.in_heading = true;
                     self.outline.headings.push(Heading {
@@ -256,7 +295,7 @@ impl Reader {
         }
     }
 
-    fn item(&mut self, at: Range<usize>, source: &str) {
+    fn item(&mut self, at: Range<usize>, source: &Source<'_>) {
         let Some((list, next)) = self.lists.last_mut() else {
             return;
         };
@@ -268,8 +307,8 @@ impl Reader {
         let around = self.open.last().map(|(item, _)| &self.outline.items[*item]);
         let within = around.is_some_and(|item| item.within || item.mark.is_some());
         // The marker (`-`, `12.`) and the space after it, from the start of the line.
-        let line = source[..at.start].rfind('\n').map_or(0, |end| end + 1);
-        let marker = source[at.start..]
+        let line = source.lines[source.line(at.start) - 1];
+        let marker = source.text[at.start..]
             .find([' ', '\t', '\n'])
             .map_or(0, |end| end + 1);
         self.outline.items.push(Item {
@@ -288,7 +327,10 @@ impl Reader {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Paragraph => self.block(),
-            TagEnd::Heading(_) => self.in_heading = false,
+            TagEnd::Heading(_) => {
+                self.in_heading = false;
+                self.block();
+            }
             TagEnd::BlockQuote(_) => self.quotes = self.quotes.saturating_sub(1),
             TagEnd::List(_) => {
                 self.lists.pop();
@@ -307,12 +349,13 @@ impl Reader {
         }
     }
 
-    fn read(mut self, source: &str) -> Outline {
-        let options = Options::ENABLE_TASKLISTS
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-        for (event, at) in Parser::new_ext(source, options).into_offset_iter() {
+    fn read(mut self, source: &Source<'_>) -> Outline {
+        let options =
+            Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+        let front = front_matter(source.text);
+        let plan = Parser::new_ext(&source.text[front..], options).into_offset_iter();
+        for (event, at) in plan {
+            let at = at.start + front..at.end + front;
             match event {
                 Event::Start(tag) => self.start(&tag, at, source),
                 Event::End(tag) => self.end(tag),
@@ -332,7 +375,7 @@ impl Reader {
             }
         }
         for heading in &mut self.outline.headings {
-            heading.unmark(source);
+            heading.unmark(source.text);
         }
         self.outline
     }
@@ -451,7 +494,7 @@ enum What {
 /// A plan with no tasks, a task with no title, or one over an import's limits.
 pub(super) fn convert(text: &str, mut draft: Draft) -> ApiResult<Converted> {
     let source = Source::new(text);
-    let outline = Reader::default().read(text);
+    let outline = Reader::default().read(&source);
     let plan = Plan::new(&source, &outline);
     if plan.entries.is_empty() {
         return Err(bad_input(
@@ -655,19 +698,24 @@ impl<'a> Plan<'a> {
 
     fn task(&self, entry: &Entry) -> Result<Drafted, String> {
         let headings = &self.outline.headings;
-        let (label, state, kind) = match entry.what {
+        let (label, named, state, kind) = match entry.what {
             What::Epic => {
                 let heading = &headings[entry.heading.ok_or("an epic with no heading")?];
                 let state = self.epic_state(entry);
-                (&heading.label, state, TaskKind::Epic)
+                (&heading.label, heading.at.end, state, TaskKind::Epic)
             }
             What::Section(mark) => {
                 let h = headings.partition_point(|h| h.at.start < entry.at.start);
-                (&headings[h].label, mark.state(), TaskKind::Task)
+                (
+                    &headings[h].label,
+                    headings[h].at.end,
+                    mark.state(),
+                    TaskKind::Task,
+                )
             }
             What::Item { item, mark } => {
                 let label = &self.outline.items[item].label;
-                (label, mark.state(), TaskKind::Task)
+                (label, 0, mark.state(), TaskKind::Task)
             }
         };
         let (title, cut) = match fit(label.name())? {
@@ -685,7 +733,9 @@ impl<'a> Plan<'a> {
             }
         };
         let first = &self.source.text[label.source.clone()];
-        let rest = self.source.end_of_line(label.source.end)..entry.at.end;
+        // A heading may have a line under it that makes it one.
+        let line = self.source.end_of_line(label.source.end);
+        let rest = line.max(named)..entry.at.end;
         let rest = self.source.text(rest, &cuts, indent);
         // The title already says the first line, unless it left some of it out.
         let body = if !cut && one_line(first) == title.as_str() {
@@ -786,7 +836,10 @@ impl<'a> Plan<'a> {
         for (h, heading) in headings.iter().enumerate() {
             let above = self.parents[h].is_none_or(|parent| kept.contains(&parent));
             if above && !kept.contains(&h) && self.owners[h] == h && heading.mark.is_none() {
-                let what = format!("{:?}, which has no tasks", one_line(&heading.label.text));
+                let what = format!(
+                    "{:?}, which has no tasks",
+                    named(&one_line(&heading.label.text))
+                );
                 draft.leave_out(self.source.line(heading.at.start), &what);
             }
         }

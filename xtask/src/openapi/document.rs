@@ -75,7 +75,7 @@ const IMPORT: &str = "importTasks";
 const IMPORT_BODY: &str = "The file, in the format `from` names: `ExportLine`s for `muster`, \
      `BeadsIssue`s for `beads` (a line whose `_type` is `memory` is passed over), and the text \
      of a plan for `markdown`. `from` alone decides how it is read, and not its media type. At \
-     most 16 MiB, and 4 MiB for `markdown`.";
+     most 16 MiB, and 1 MiB for `markdown`.";
 
 /// The webhook `musterd` calls for a `muster` webhook: one recipient's notices
 /// (docs/notices.md, "Webhook formats").

@@ -10,9 +10,14 @@ use muster_core::{
 };
 use serde::Deserialize;
 
-use super::draft::{Converted, Draft, Drafted, Fitted, fit, one_line};
-use super::{parse, refused};
+use super::draft::{Converted, Draft, Drafted, Fitted, fit, named, one_line};
+use super::{MAX_TASKS, bad_input, parse, refused};
 use crate::error::ApiResult;
+
+/// The most labels, dependencies, comments and lines of acceptance criteria in one file, all
+/// together. Each takes many times its size in memory, and the limits on what an import writes
+/// apply only once the whole file is read.
+const MAX_ENTRIES: usize = 200_000;
 
 /// One line of the file, as far as it matters here.
 #[derive(Debug)]
@@ -32,14 +37,40 @@ struct Tag {
 /// Every line of the file, with its number. Blank ones are passed over.
 ///
 /// # Errors
-/// At the first line that isn't a Beads record.
+/// At the first line that isn't a Beads record, or that takes the file over a limit.
 pub(super) fn read(bytes: &[u8]) -> ApiResult<Vec<(usize, Line)>> {
+    let bytes = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
     let mut lines = Vec::new();
+    let mut issues = 0;
+    let mut entries = 0;
     for (i, raw) in bytes.split(|b| *b == b'\n').enumerate() {
         if raw.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let line = one(raw).map_err(|why| refused(i + 1, why))?;
+        // Counted here, before the rest of the file is in memory: a parsed issue is many times
+        // the size of a short line.
+        if let Line::Issue(issue) = &line {
+            issues += 1;
+            entries += issue.labels.len()
+                + issue.dependencies.len()
+                + issue.comments.len()
+                + issue
+                    .acceptance_criteria
+                    .as_deref()
+                    .map_or(0, |text| text.lines().count());
+        }
+        if issues > MAX_TASKS {
+            let why = format!("an import takes at most {MAX_TASKS} tasks");
+            return Err(refused(i + 1, why));
+        }
+        if entries > MAX_ENTRIES {
+            let why = format!(
+                "a Beads file holds at most {MAX_ENTRIES} labels, dependencies, comments and \
+                 lines of acceptance criteria"
+            );
+            return Err(refused(i + 1, why));
+        }
         lines.push((i + 1, line));
     }
     Ok(lines)
@@ -49,7 +80,7 @@ fn one(raw: &[u8]) -> Result<Line, String> {
     match parse::<Tag>(raw)?.record.as_deref() {
         None | Some("issue") => {}
         Some("memory") => return Ok(Line::Skipped("memories")),
-        Some(other) => return Err(format!("unknown Beads record {other:?}")),
+        Some(other) => return Err(format!("unknown Beads record {:?}", named(other))),
     }
     let issue: BeadsIssue = parse(raw)?;
     let skipped = if issue.status.as_deref() == Some("tombstone") {
@@ -85,10 +116,16 @@ pub(super) fn convert(
             Line::Skipped(sort) => draft.skip(sort),
         }
     }
+    if issues.is_empty() {
+        return Err(bad_input("the file has no issues to import"));
+    }
     let mut known = BTreeSet::new();
     for (line, issue) in &issues {
         if !known.insert(issue.id.as_str()) {
-            return Err(refused(*line, format!("duplicate issue {}", issue.id)));
+            return Err(refused(
+                *line,
+                format!("duplicate issue {}", named(&issue.id)),
+            ));
         }
     }
     // Beads' ids are random, so the numbers follow the order the issues were made in, and
@@ -149,12 +186,14 @@ fn link(
         return Ok(());
     };
     let mut parent: Option<&TaskId> = None;
+    let name = named(&issue.id);
     for dependency in &issue.dependencies {
         let (kind, other) = (&dependency.kind, &dependency.depends_on_id);
         let Some(that) = ids.get(other.as_str()) else {
             let what = format!(
-                "{}'s {kind} dependency on {other}, which isn't among the imported issues",
-                issue.id
+                "{name}'s {} dependency on {}, which isn't among the imported issues",
+                named(kind),
+                named(other)
             );
             draft.leave_out(line, &what);
             continue;
@@ -166,8 +205,8 @@ fn link(
             // Beads allows several parents, and a task has one.
             Edge::ChildOf if parent.is_some_and(|first| first != that) => {
                 let what = format!(
-                    "{other} as another parent of {}: the tasks are linked as related",
-                    issue.id
+                    "{} as another parent of {name}: the tasks are linked as related",
+                    named(other)
                 );
                 draft.leave_out(line, &what);
                 draft.link(line, LinkKind::RelatesTo, this, that)?;
@@ -288,6 +327,8 @@ fn body(issue: &BeadsIssue, title: Option<String>) -> String {
     let mut origin = format!("Beads issue {}", issue.id);
     let facts = [
         ("created", issue.created_at.map(|at| at.to_string())),
+        ("created by", issue.created_by.clone()),
+        ("closed", issue.closed_at.map(|at| at.to_string())),
         ("assignee", issue.assignee.clone()),
         ("external ref", issue.external_ref.clone()),
         ("due", issue.due_at.map(|at| at.to_string())),

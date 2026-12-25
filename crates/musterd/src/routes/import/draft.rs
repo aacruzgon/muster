@@ -17,6 +17,29 @@ use crate::error::{ApiError, ApiResult};
 /// rest: the answer is stored for a retry and read by a person.
 const MAX_LEFT_OUT: usize = 100;
 
+/// The most characters the report gives of one name out of the file, which may be megabytes.
+const MAX_NAME: usize = 100;
+
+/// `text` as the report names it.
+pub(super) fn named(text: &str) -> String {
+    shown(text, MAX_NAME)
+}
+
+/// `text` out of a file, to be shown in a terminal: on one line, cut to `most` characters, and
+/// with nothing a terminal would act on.
+pub(super) fn shown(text: &str, most: usize) -> String {
+    let mut chars = text.chars();
+    let mut shown: String = chars
+        .by_ref()
+        .take(most)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// A converted file, and what it left out.
 #[derive(Debug, Default)]
 pub(super) struct Converted {
@@ -70,7 +93,14 @@ pub(super) fn fit(text: &str) -> Result<Fitted, String> {
 
 /// `text` with every run of whitespace, line breaks included, as one space.
 pub(super) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 /// The project as it is built. Its tasks are numbered from 1 in the order they are added.

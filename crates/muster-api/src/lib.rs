@@ -16,6 +16,10 @@ mod view;
 /// Maximum size of one uncompressed Muster import file, in bytes.
 pub const MAX_IMPORT_BYTES: usize = 16 << 20;
 
+/// Maximum size of one uncompressed Markdown plan to import, in bytes. An outline of small
+/// items takes `musterd` about 80 times the plan's size.
+pub const MAX_PLAN_BYTES: usize = 1 << 20;
+
 pub use beads::{BeadsComment, BeadsDependency, BeadsIssue};
 pub use body::{
     BlockBody, ClaimBody, CloseBody, CreateProjectBody, CreateTaskBody, DeferBody, EditTaskBody,

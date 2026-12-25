@@ -7,12 +7,14 @@ mod beads;
 mod draft;
 mod markdown;
 
+use core::time::Duration;
+
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
     DecisionView, ExportLine, Growing, ImportFormat, ImportReport, LinkView, MAX_IMPORT_BYTES,
-    ProcedureBody, ProcedureView, RunView, ServesView, TaskView,
+    MAX_PLAN_BYTES, ProcedureBody, ProcedureView, RunView, ServesView, TaskView,
 };
 use muster_core::{
     Blocked, ClaimEpoch, Decision, Link, Note, Project, ProjectKey, Run, Serves, Status,
@@ -23,9 +25,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use self::draft::Draft;
 use super::support::{MAX_BODY, Query, Seen, Write, bad_input, extract_write, reply, stored};
+use super::tasks::turn;
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
@@ -67,16 +71,18 @@ pub(super) async fn import<S: Store + 'static>(
             ));
         }
         (ImportFormat::Beads, Some(project)) => {
-            let read = |bytes: &[u8]| Ok((beads::read(bytes)?, digest(bytes)));
             let Write { ctx, body } =
-                extract_write(request, &state, MAX_IMPORT_BYTES, read).await?;
-            let made = beads::convert(body, &ctx.agent, Draft::new(project, ctx.now))?;
+                extract_write(request, &state, MAX_IMPORT_BYTES, whole).await?;
+            let _turn = state.conversions().turn().await?;
+            let lines = beads::read(&body)?;
+            let made = beads::convert(lines, &ctx.agent, Draft::new(project, ctx.now))?;
             (ctx, made.file, made.left_out)
         }
         (ImportFormat::Markdown, Some(project)) => {
-            let read = |bytes: &[u8]| Ok((markdown::read(bytes)?, digest(bytes)));
-            let Write { ctx, body } = extract_write(request, &state, MAX_BODY, read).await?;
-            let made = markdown::convert(&body, Draft::new(project, ctx.now))?;
+            let Write { ctx, body } = extract_write(request, &state, MAX_PLAN_BYTES, whole).await?;
+            let _turn = state.conversions().turn().await?;
+            let plan = markdown::read(&body)?;
+            let made = markdown::convert(plan, Draft::new(project, ctx.now))?;
             (ctx, made.file, made.left_out)
         }
     };
@@ -97,9 +103,38 @@ pub(super) async fn import<S: Store + 'static>(
     Ok(reply(written, &respond))
 }
 
-/// A file as a request hash covers it, when no typed form of it is kept.
-fn digest(bytes: &[u8]) -> Value {
-    Value::String(hex::encode(Sha256::digest(bytes)))
+/// A file to convert, as it was sent, and what a request hash covers of it.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a decoder, which may refuse the body"
+)]
+fn whole(bytes: &[u8]) -> ApiResult<(Vec<u8>, Value)> {
+    let digest = Value::String(hex::encode(Sha256::digest(bytes)));
+    Ok((bytes.to_vec(), digest))
+}
+
+/// How long a file waits for its turn to be converted. One takes under a second.
+const CONVERSION_WAIT: Duration = Duration::from_secs(5);
+
+/// One Beads file or Markdown plan is converted at a time. Reading one takes up to 100 MiB for a
+/// moment, whatever its limits: four at once took `musterd` past its 368M limit, and it was
+/// killed. A Muster export is only decoded, and takes no turn.
+#[derive(Debug)]
+pub(crate) struct ConversionGate(Semaphore);
+
+impl Default for ConversionGate {
+    fn default() -> Self {
+        Self(Semaphore::new(1))
+    }
+}
+
+impl ConversionGate {
+    /// A turn, held until the file is converted and what it took is freed. The import's
+    /// transaction runs without it.
+    pub(super) async fn turn(&self) -> ApiResult<SemaphorePermit<'_>> {
+        let busy = "too many files to import at once: try again";
+        turn(&self.0, CONVERSION_WAIT, busy).await
+    }
 }
 
 /// A refusal of the file, at the line that caused it.
@@ -176,7 +211,8 @@ fn parse<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
         // Serde counts lines within the one line it was given.
         let why = e.to_string();
         let why = why.rsplit_once(" at line ").map_or(&*why, |(why, _)| why);
-        format!("{why} (column {})", e.column())
+        // It may quote a value of the file, whatever that holds.
+        format!("{} (column {})", draft::shown(why, 300), e.column())
     })
 }
 
@@ -356,12 +392,4 @@ fn task(t: TaskView) -> Result<Task, String> {
         updated_at: t.updated_at,
     })
     .map_err(|e| e.to_string())
-}
-
-/// How many tasks a plan makes, for the tests that time it.
-#[cfg(test)]
-pub(super) fn converted_plan(text: &str) -> usize {
-    let draft = Draft::new("p".parse().unwrap(), jiff::Timestamp::UNIX_EPOCH);
-    let text = markdown::read(text.as_bytes()).unwrap();
-    markdown::convert(&text, draft).unwrap().file.tasks.len()
 }

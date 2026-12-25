@@ -3,10 +3,41 @@
 
 use jiff::Timestamp;
 use muster_core::Priority;
-use serde::Deserialize;
+use serde::de::{DeserializeOwned, Error, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use utoipa::ToSchema;
 
 use crate::schema;
+
+/// The most entries one list of an issue may have: a line of a few megabytes could otherwise
+/// hold millions of labels, each many times its size in memory.
+const MAX_LIST: usize = 10_000;
+
+/// A list, read no further than [`MAX_LIST`] entries.
+fn bounded<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+    struct Bounded<T>(core::marker::PhantomData<T>);
+
+    impl<'de, T: DeserializeOwned> Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "a list of at most {MAX_LIST} entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = list.next_element()? {
+                if entries.len() >= MAX_LIST {
+                    return Err(A::Error::invalid_length(entries.len() + 1, &self));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    from.deserialize_seq(Bounded(core::marker::PhantomData))
+}
 
 /// One line of a Beads `issues.jsonl`: an issue with its labels, dependencies and comments.
 /// Beads owns the format and adds to it, so a field that isn't here is passed over, and a
@@ -50,6 +81,9 @@ pub struct BeadsIssue {
     #[serde(default)]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub created_at: Option<Timestamp>,
+    /// Who created it, in Beads' own words.
+    #[serde(default)]
+    pub created_by: Option<String>,
     /// When it last changed.
     #[serde(default)]
     #[schema(value_type = Option<String>, format = DateTime)]
@@ -62,17 +96,24 @@ pub struct BeadsIssue {
     #[serde(default)]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub defer_until: Option<Timestamp>,
+    /// When it was closed.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub closed_at: Option<Timestamp>,
     /// Why it was closed.
     #[serde(default)]
     pub close_reason: Option<String>,
     /// Its labels.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded")]
+    #[schema(max_items = 10_000)]
     pub labels: Vec<String>,
     /// What it depends on.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded")]
+    #[schema(max_items = 10_000)]
     pub dependencies: Vec<BeadsDependency>,
     /// Its comments.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded")]
+    #[schema(max_items = 10_000)]
     pub comments: Vec<BeadsComment>,
     /// A transient issue (a wisp), which `bd export` leaves out by default, and so does an
     /// import.

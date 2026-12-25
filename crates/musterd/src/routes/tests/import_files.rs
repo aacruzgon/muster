@@ -147,7 +147,7 @@ async fn a_beads_file_becomes_one_project_in_the_order_its_issues_were_made() {
     assert_eq!(
         bug["body"],
         "Seen at 40 tags.\n\n## Notes\n\nTry a larger ring.\n\nBeads issue rl-9x2; created \
-         2026-10-02T09:00:00Z; assignee relay/polecats/ace; external ref gh-9"
+         2026-10-02T09:00:00Z; created by ace; assignee relay/polecats/ace; external ref gh-9"
     );
     assert_eq!(bug.get("claim"), None);
     assert_eq!(task(2)["outcome"], "done");
@@ -513,27 +513,94 @@ async fn the_limits_hold_for_a_plan() {
     let detail = refusal(query, &"- [ ] t\n".repeat(10_001)).await;
     assert!(detail.contains("line 10001: an import takes"), "{detail}");
     let app = App::new();
-    let big = "x".repeat((4 << 20) + 1);
+    let big = "x".repeat(muster_api::MAX_PLAN_BYTES + 1);
     let refused = import(&app, query, &big).await;
     assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-/// The parser's work on a line grows with what is open at it. As deep as a line may nest, with
-/// the rest of the largest plan as blank lines, which keep the lists open: this took hours
-/// without the limit on a line's beginning.
-#[test]
-fn the_deepest_plan_allowed_is_read_in_bounded_time() {
-    use super::super::import::converted_plan;
-    let mut text = String::new();
-    for depth in 0..63 {
-        text.push_str(&"  ".repeat(depth));
-        text.push_str("- [ ] a\n");
+#[tokio::test]
+async fn a_section_between_two_rules_keeps_its_tasks() {
+    let text = "# P\n## A\n- [ ] a\n\n---\n## B\n- [ ] b\n\n---\n## C\n- [ ] c\n";
+    let (found, _) = plan(text).await;
+    let names = [
+        "epic open P",
+        "epic open A",
+        "task open a",
+        "epic open B",
+        "task open b",
+    ];
+    assert_eq!(
+        found[1..5].iter().map(|t| &t[2..]).collect::<Vec<_>>(),
+        names[1..].to_vec(),
+        "{found:?}"
+    );
+    // The same at the top of the file.
+    for text in [
+        "---\n## B\n- [ ] b\n\n---\n",
+        "---\nNote: soon\n\n- [ ] b\n\n---\n",
+    ] {
+        let (found, _) = plan(text).await;
+        assert!(found.last().unwrap().ends_with("task open b"), "{found:?}");
     }
-    text.push_str(&"\n".repeat((4 << 20) - text.len()));
-    let started = std::time::Instant::now();
-    assert_eq!(converted_plan(&text), 1);
-    let took = started.elapsed();
-    assert!(took.as_secs() < 60, "{took:?}");
+    // Front matter there is only reported.
+    let text = "---\ntags:\n- [ ] x\n---\n# P\n1. a\n";
+    let (_, report, lines) = imported("?from=markdown&project=p", text).await;
+    assert_eq!(tasks(&lines), ["1 epic open P", "2 task open a"]);
+    assert_eq!(
+        report["left_out"],
+        json!(["line 1: the text under no heading"])
+    );
+}
+
+#[tokio::test]
+async fn a_line_that_nests_too_deeply_is_refused_whatever_its_markers() {
+    for marker in ["1. ", "- 1) ", "> 1. ", "- ", "* ", "+\t", ">>", "  "] {
+        let text = format!("- [ ] a\n{}b\n", marker.repeat(100));
+        let detail = refusal("?from=markdown&project=p", &text).await;
+        assert!(
+            detail.contains("line 2: begins with more than 128"),
+            "{detail}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_beads_file_over_the_task_limit_is_read_no_further() {
+    let mut text: String = (0..10_001)
+        .map(|i| format!("{{\"id\":\"b-{i}\",\"title\":\"t\"}}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    text.push_str("not json\n");
+    let detail = refusal("?from=beads&project=b", &text).await;
+    assert!(
+        detail.contains("line 10001: an import takes at most 10000 tasks"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn a_beads_file_with_no_issues_creates_nothing() {
+    for text in ["", "\n", "{\"_type\":\"memory\"}\n"] {
+        let detail = refusal("?from=beads&project=b", text).await;
+        assert!(detail.contains("no issues to import"), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn the_report_cuts_a_long_name_and_holds_no_control_character() {
+    let id = format!("\u{1b}[31m{}", "i".repeat(100_000));
+    let absent: Vec<_> = (0..100)
+        .map(|i| json!({"depends_on_id": format!("x-{i}"), "type": "blocks"}))
+        .collect();
+    let line = json!({"id": id, "title": "t", "dependencies": absent}).to_string();
+    let (_, report, _) = imported("?from=beads&project=b", &line).await;
+    for what in report["left_out"].as_array().unwrap() {
+        let what = what.as_str().unwrap();
+        assert!(
+            what.chars().count() < 400 && !what.contains(char::is_control),
+            "{what:?}"
+        );
+    }
 }
 
 // ---- The parameters -------------------------------------------------------------------------
@@ -575,4 +642,198 @@ impl App {
         let task = self.store.task(&id(task)).await.unwrap();
         task.title.as_str().to_owned()
     }
+}
+
+// ---- What #1013's audit found untested ------------------------------------------------------
+
+/// Issues given as JSON, a line each.
+fn issues(lines: &[Value]) -> String {
+    lines
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+fn on(kind: &str, other: &str) -> Value {
+    json!({"type": kind, "depends_on_id": other})
+}
+
+#[tokio::test]
+async fn beads_dependencies_that_wait_block_and_a_relation_is_linked_once() {
+    let text = issues(&[
+        json!({"id": "a", "title": "A", "dependencies": [on("relates-to", "b")]}),
+        json!({"id": "b", "title": "B", "dependencies": [on("relates-to", "a")]}),
+        json!({"id": "c", "title": "C", "dependencies": [on("waits-for", "a")]}),
+        json!({"id": "d", "title": "D", "dependencies": [on("conditional-blocks", "a")]}),
+    ]);
+    let (_, report, lines) = imported("?from=beads&project=b", &text).await;
+    assert_eq!(
+        links(&lines),
+        ["1 blocks 3", "1 blocks 4", "1 relates_to 2"]
+    );
+    assert_eq!(report["links"], 3);
+}
+
+#[tokio::test]
+async fn a_beads_link_counts_two_history_entries() {
+    // 10,000 tasks and 3 links each but for the first few: under the limit at one entry a link.
+    let text: Vec<_> = (0..10_000)
+        .map(|i: usize| {
+            let on: Vec<_> = (1..=3)
+                .filter_map(|back| Some(on("blocks", &format!("b-{}", i.checked_sub(back)?))))
+                .collect();
+            json!({"id": format!("b-{i}"), "title": "t", "dependencies": on})
+        })
+        .collect();
+    let detail = refusal("?from=beads&project=b", &issues(&text)).await;
+    assert!(detail.contains("at most 60000 history entries"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_beads_duplicate_of_an_absent_issue_is_superseded() {
+    let text = issues(&[
+        json!({"id": "a", "title": "A", "status": "closed", "dependencies": [on("duplicates", "x")]}),
+        json!({"id": "t", "title": "T", "is_template": true}),
+    ]);
+    let (_, report, lines) = imported("?from=beads&project=b", &text).await;
+    assert_eq!(tasks(&lines), ["1 task closed A"]);
+    assert_eq!(lines[1]["outcome"], "superseded");
+    assert_eq!(
+        report["left_out"],
+        json!([
+            "1 templates",
+            "line 1: a's duplicates dependency on x, which isn't among the imported issues"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn beads_criteria_are_a_lists_items_or_else_one_text() {
+    for (text, expected) in [
+        (
+            "1. a\n   goes on\n\n2) b\n* [x] c",
+            json!(["a goes on", "b", "c"]),
+        ),
+        ("- a\ngoes on", json!(["- a\ngoes on"])),
+        ("It works.\n- really", json!(["It works.\n- really"])),
+        (" \n", json!([])),
+    ] {
+        let line = json!({"id": "a", "title": "A", "acceptance_criteria": text}).to_string();
+        let (_, _, lines) = imported("?from=beads&project=b", &line).await;
+        assert_eq!(lines[1]["acceptance"], expected, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_beads_body_ends_with_what_has_no_field_of_its_own() {
+    let issue = json!({
+        "id": "b-1", "title": "T", "status": "closed", "created_at": "2026-10-01T09:00:00Z",
+        "created_by": "matt wilkie", "closed_at": "2026-10-02T09:00:00Z",
+        "due_at": "2026-10-03T09:00:00Z",
+    });
+    // A byte order mark before the first line is no part of it.
+    let text = format!("\u{feff}{issue}");
+    let (_, _, lines) = imported("?from=beads&project=b", &text).await;
+    assert_eq!(
+        lines[1]["body"],
+        "Beads issue b-1; created 2026-10-01T09:00:00Z; created by matt wilkie; closed \
+         2026-10-02T09:00:00Z; due 2026-10-03T09:00:00Z"
+    );
+}
+
+/// Reading a file takes many times its size, so files are read one after another.
+#[tokio::test(start_paused = true)]
+async fn one_file_is_converted_at_a_time() {
+    let app = App::new();
+    let turn = app.state.conversions().turn().await.unwrap();
+    for (query, body) in [
+        ("?from=beads&project=b", BEADS),
+        ("?from=markdown&project=p", PLAN),
+    ] {
+        let refused = import(&app, query, body).await;
+        let detail = refused.expect_problem(ExitCode::Busy).detail().to_owned();
+        assert!(detail.contains("too many files to import"), "{detail}");
+    }
+    assert_eq!(exported(&app).await, Vec::<Value>::new());
+    // An export is only decoded.
+    let export = include_str!("../../../../../tests/golden/export.jsonl");
+    import(&app, "", export).await.expect(StatusCode::OK);
+    // One that waits goes on when the turn comes free, and its own is free after it.
+    let waiting = import(&app, "?from=beads&project=b", BEADS);
+    let (reply, ()) = tokio::join!(waiting, async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        drop(turn);
+    });
+    reply.expect(StatusCode::OK);
+    import(&app, "?from=markdown&project=p", PLAN)
+        .await
+        .expect(StatusCode::OK);
+}
+
+/// Each of these takes many times its size in memory, so it is refused as it is read: the line
+/// after it is never reached.
+#[tokio::test]
+async fn a_beads_files_lists_are_bounded_as_they_are_read() {
+    let labels = |id: usize, n: usize| json!({"id": format!("b-{id}"), "title": "t", "labels": vec!["l"; n]});
+    let long = issues(&[labels(1, 10_001)]);
+    let many: Vec<_> = (0..21).map(|id| labels(id, 10_000)).collect();
+    let criteria = json!({"id": "b", "title": "t", "acceptance_criteria": "- a\n".repeat(200_001)});
+    for (text, says) in [
+        (
+            long,
+            "line 1: invalid length 10001, expected a list of at most 10000",
+        ),
+        (
+            issues(&many),
+            "line 21: a Beads file holds at most 200000 labels",
+        ),
+        (
+            issues(&[criteria]),
+            "line 1: a Beads file holds at most 200000 labels",
+        ),
+    ] {
+        let detail = refusal("?from=beads&project=b", &(text + "not json\n")).await;
+        assert!(detail.contains(says), "{detail}");
+    }
+    let (_, _, lines) = imported("?from=beads&project=b", &labels(1, 10_000).to_string()).await;
+    assert_eq!(lines[1]["labels"], json!(["l"]));
+}
+
+/// A refusal quotes the file, which may hold anything.
+#[tokio::test]
+async fn a_refusal_is_cut_and_holds_no_control_character() {
+    let long = format!("\u{1b}[31m{}", "x".repeat(100_000));
+    let twice = json!({"id": long, "title": "t"});
+    for text in [
+        issues(&[json!({"id": "a", "title": "t", "created_at": long})]),
+        issues(&[json!({"id": "a", "title": "t", "priority": long})]),
+        issues(&[json!({"_type": long})]),
+        issues(&[twice.clone(), twice]),
+    ] {
+        let detail = refusal("?from=beads&project=b", &text).await;
+        assert!(
+            detail.chars().count() < 500 && !detail.contains(char::is_control),
+            "{detail:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_heading_reads_the_same_underlined_or_in_an_item() {
+    let text = "Plan\n====\n\nWhy.\n\nPart one\n--------\n\n1. ## Step\n\n   How.\n2. b\n";
+    let (_, _, lines) = imported("?from=markdown&project=p", text).await;
+    assert_eq!(
+        tasks(&lines),
+        [
+            "1 epic open Plan",
+            "2 epic open Part one",
+            "3 task open Step",
+            "4 task open b"
+        ]
+    );
+    assert_eq!(lines[0]["name"], "Plan");
+    assert_eq!(lines[1]["body"], "Why.");
+    assert_eq!(lines[2]["body"], "");
+    assert_eq!(lines[3]["body"], "How.");
 }
