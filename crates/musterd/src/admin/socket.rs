@@ -52,10 +52,16 @@ pub(crate) const MAX_REQUEST: u64 = 4096;
 /// The longest batch of events `archive-events select` answers; one event longer than that
 /// goes alone.
 const REPLY_BATCH: u64 = 16 * 1024 * 1024;
+/// The most JSON one event may be for `archive-events select` to answer it, whatever the store's
+/// own limit: a longer one is refused by name ([`StoreError::EventTooLarge`]). The store reads
+/// an event of up to about 60 MiB, and JSON writes a quote or a newline as two bytes but a
+/// control character as six: 58 MB of those, 348 MB of JSON beside the event itself, got
+/// `musterd` killed at its unit's `MemoryMax=368M` (GitHub #530).
+const MAX_EVENT: u64 = 128 * 1024 * 1024;
 /// The longest reply `musterd admin` reads: `expire-all` names every claim it ended, and one
-/// archivable event can be longer than [`REPLY_BATCH`]. The store answers no event over about
-/// 60 MiB, and JSON writes a byte of text as at most six.
-const MAX_REPLY: u64 = 384 * 1024 * 1024;
+/// archivable event can be longer than [`REPLY_BATCH`], up to [`MAX_EVENT`] and the reply's
+/// envelope.
+const MAX_REPLY: u64 = MAX_EVENT + 1024 * 1024;
 /// How long the server waits for a request, and then for its reply to be taken, so a client
 /// that stops talking can't hold the socket.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -785,7 +791,10 @@ async fn archivable_events<S: Store + 'static>(state: &AppState<S>, limit: NonZe
     }
     match state.store().archivable_events(state.now(), limit).await {
         Ok(batch) => {
-            let (events, has_more) = fit_reply(batch.events, batch.has_more);
+            let (events, has_more) = match fit_reply(batch.events, batch.has_more) {
+                Ok(fitted) => fitted,
+                Err(error) => return failed(error.exit_code(), &error),
+            };
             tracing::info!(
                 events = events.len(),
                 cutoff = %batch.cutoff,
@@ -803,26 +812,48 @@ async fn archivable_events<S: Store + 'static>(state: &AppState<S>, limit: NonZe
 }
 
 /// The oldest of `events` that fit in [`REPLY_BATCH`], and whether more are left. The first
-/// one is always there, however long, or the job would never get past it.
-fn fit_reply(mut events: Vec<HistoryEntry>, has_more: bool) -> (Vec<HistoryEntry>, bool) {
+/// one is there up to [`MAX_EVENT`], or the job would never get past it; a longer one is
+/// [`StoreError::EventTooLarge`].
+fn fit_reply(
+    mut events: Vec<HistoryEntry>,
+    has_more: bool,
+) -> Result<(Vec<HistoryEntry>, bool), StoreError> {
     // The reply's envelope (`{"archivable_events":{"cutoff":...}}`) is far below this.
     const ENVELOPE: u64 = 1024;
     let mut used = ENVELOPE;
     let mut fits = 0;
     for event in &events {
-        let len = serde_json::to_vec(event)
-            .ok()
-            .and_then(|v| u64::try_from(v.len()).ok())
-            .map_or(u64::MAX, |n| n.saturating_add(1));
-        used = used.saturating_add(len);
+        let bytes = json_len(event);
+        used = used.saturating_add(bytes).saturating_add(1);
         if fits != 0 && used > REPLY_BATCH {
             break;
+        }
+        if bytes > MAX_EVENT {
+            let id = event.id.clone();
+            return Err(StoreError::EventTooLarge { id, bytes });
         }
         fits += 1;
     }
     let trimmed = fits < events.len();
     events.truncate(fits);
-    (events, has_more || trimmed)
+    Ok((events, has_more || trimmed))
+}
+
+/// How long `event` is as JSON, counted without holding it.
+fn json_len(event: &HistoryEntry) -> u64 {
+    struct Count(u64);
+    impl io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+            self.0 = self.0.saturating_add(len);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, event).map_or(u64::MAX, |()| count.0)
 }
 
 /// `archive-events delete` on the running server: computes one cut-off from `musterd`'s clock
@@ -951,31 +982,67 @@ mod tests {
 
     use super::{LockHolder, bind, claim, socket_path};
 
+    /// An event whose body is `text` `n` times.
+    fn event_of(text: &str, n: usize) -> muster_core::HistoryEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("e{n}"),
+            "task": null,
+            "actor": {"system": "admin"},
+            "verb": "expired",
+            "before": null,
+            "after": {"body": text.repeat(n)},
+            "at": "2024-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
     /// `archive-events select` answers only the events that fit in one reply, and says more
     /// are left; an event longer than that goes alone, never an empty page.
     #[test]
     fn an_archive_reply_keeps_to_the_reply_limit() {
-        let event = |n: usize| -> muster_core::HistoryEntry {
-            serde_json::from_value(serde_json::json!({
-                "id": format!("e{n}"),
-                "task": null,
-                "actor": {"system": "admin"},
-                "verb": "expired",
-                "before": null,
-                "after": {"body": "x".repeat(n)},
-                "at": "2024-01-01T00:00:00Z",
-            }))
-            .unwrap()
-        };
+        let event = |n: usize| event_of("x", n);
+        let fit_reply = |events, more| super::fit_reply(events, more).unwrap();
         let six = 6 * 1024 * 1024;
-        let (events, more) = super::fit_reply(vec![event(six), event(six), event(six)], false);
+        let (events, more) = fit_reply(vec![event(six), event(six), event(six)], false);
         assert_eq!((events.len(), more), (2, true));
-        let (events, more) = super::fit_reply(vec![event(10), event(10)], false);
+        let (events, more) = fit_reply(vec![event(10), event(10)], false);
         assert_eq!((events.len(), more), (2, false));
-        assert_eq!(super::fit_reply(Vec::new(), false), (Vec::new(), false));
+        assert_eq!(fit_reply(Vec::new(), false), (Vec::new(), false));
         let large = event(17 * 1024 * 1024);
-        let (events, more) = super::fit_reply(vec![large.clone(), event(10)], false);
+        let (events, more) = fit_reply(vec![large.clone(), event(10)], false);
         assert_eq!((events, more), (vec![large], true));
+    }
+
+    /// An event whose JSON is over [`super::MAX_EVENT`] is refused by name before `musterd`
+    /// writes that JSON out, which its unit's memory can't hold (GitHub #530); the events before
+    /// it are answered first, and text that JSON at most doubles always fits.
+    #[test]
+    fn an_event_too_long_as_json_is_refused_by_name() {
+        let controls = event_of("\u{1}", 22 * 1024 * 1024);
+        let written = u64::try_from(serde_json::to_vec(&controls).unwrap().len()).unwrap();
+        assert!(written > super::MAX_EVENT);
+        let small = event_of("x", 10);
+        let (events, more) =
+            super::fit_reply(vec![small.clone(), controls.clone()], false).unwrap();
+        assert_eq!((events, more), (vec![small], true));
+        match super::fit_reply(vec![controls], false) {
+            Err(muster_store::StoreError::EventTooLarge { id, bytes }) => {
+                assert_eq!((id.as_str(), bytes), ("e23068672", written));
+            }
+            other => panic!("not refused: {:?}", other.map(|(events, _)| events.len())),
+        }
+        let newlines = event_of("\n", 60 * 1024 * 1024);
+        let (events, _) = super::fit_reply(vec![newlines], false).unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    /// The store ends a slow selection before `musterd admin` stops waiting for the reply, so
+    /// that the job's error is the store's.
+    #[test]
+    fn a_selection_ends_before_its_client_gives_up() {
+        assert!(
+            muster_store::ARCHIVE_SELECT_TIMEOUT + super::CLIENT_TIMEOUT < super::REPLY_TIMEOUT
+        );
     }
 
     #[tokio::test]
