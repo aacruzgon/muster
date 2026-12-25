@@ -16,6 +16,9 @@ use crate::admin::sql::Endpoint;
 use crate::admin::surreal_cli::{self, Login};
 use crate::admin::{Admin, tests::new_task};
 
+/// What every failed migration tells the operator to do with the export it names.
+const COPY_IT: &str = "copy the export you would restore elsewhere before you run `migrate` again";
+
 /// The migrations the database records; none when it has no `schema_migration` table.
 async fn recorded(server: &ScratchServer) -> Value {
     let info = rows(server, "INFO FOR DB").await;
@@ -287,6 +290,7 @@ async fn a_failed_unique_index_build_is_a_failed_migration() {
     assert!(shown.contains("the migration failed"), "{shown}");
     assert!(shown.contains(export.to_str().unwrap()), "{shown}");
     assert!(shown.contains("blocks_pair"), "{shown}");
+    assert!(shown.contains(COPY_IT), "{shown}");
     assert_eq!(recorded(&server).await, json!([]));
 }
 
@@ -435,6 +439,7 @@ async fn the_first_export_since_a_restore_is_named_and_kept() {
             before.display()
         );
         assert!(shown.contains(&older), "attempt {attempt}: {shown}");
+        assert!(shown.contains(COPY_IT), "attempt {attempt}: {shown}");
     }
     let holds_the_work = |path: &PathBuf| {
         std::fs::read_to_string(path)

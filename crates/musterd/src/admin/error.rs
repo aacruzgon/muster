@@ -175,6 +175,10 @@ fn to_restore(export: &Path, earlier: &Earlier) -> String {
         )
         .ok();
     }
+    text.push_str(
+        "; copy the export you would restore elsewhere before you run `migrate` again, since \
+         later runs can delete it",
+    );
     text
 }
 
