@@ -27,7 +27,7 @@ use muster_store::{
     ArchivableEvents, CloseRequest, ConnectOptions, Connection, Credentials, DecisionAnswer,
     DecisionQuestion, EVENT_RETENTION, MAX_REPLY, NewTask, Password, ProcedureStart, RequestHash,
     StepOutcome, StepRequest, Store, StoreError, StoredResponse, SurrealStore, TaskPatch,
-    WriteContext, Written, event_archive_cutoff, migrate,
+    TransactionTimedOut, WriteContext, Written, event_archive_cutoff, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::proxy::{FaultProxy, Request};
@@ -1048,6 +1048,48 @@ fn a_slow_purge_finishes_past_the_stores_deadline() {
             assert_eq!(purged.expect(needle), 1);
             assert!(held.arrived() > 0, "{needle}: held");
         }
+    });
+}
+
+/// A purge whose read of ages times out still deletes the old copies it had found, here a page
+/// of 32, so the next one goes on after them. It forgot them, so each pass did the same work
+/// again up to the same place (GitHub #992).
+#[test]
+fn a_purge_that_times_out_keeps_its_progress() {
+    // Each of the purge's transactions has 8 seconds (`PURGE_TIMEOUT`).
+    const PAST_THE_DEADLINE: Duration = Duration::from_millis(8_500);
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store().await else {
+            return;
+        };
+        for n in 0..33 {
+            seed_event_of_bytes(&server, &format!("old{n}"), n, 10).await;
+        }
+        let (proxy, ages) =
+            FaultProxy::start_gated(server.addr(), Request::surreal_query("cbor::encode"))
+                .await
+                .unwrap();
+        // The first page's ages are read, and the second's held until its deadline has passed.
+        ages.release(1);
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        let store = SurrealStore::open(options).await.unwrap();
+        let slow = async {
+            while ages.arrived() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(PAST_THE_DEADLINE).await;
+            ages.release(1 << 20);
+        };
+        let (purged, ()) = tokio::join!(store.purge_feed_copies(Timestamp::now()), slow);
+        let error = purged.expect_err("the second read of ages timed out");
+        let StoreError::Unavailable(source) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(source.is::<TransactionTimedOut>(), "{error:?}");
+        let left = "RETURN count((SELECT VALUE id FROM background_change WHERE entry != NONE))";
+        assert_eq!(server.sql(left).await.unwrap()[0], json!(1));
+        assert_eq!(store.purge_feed_copies(Timestamp::now()).await.unwrap(), 1);
     });
 }
 
