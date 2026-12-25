@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -656,6 +657,42 @@ os.execv(sys.argv[2], sys.argv[2:])
 """
 
 
+# Runs the script, argv[1], with the signal argv[2] sent to it, twice, at argv[3] while it reads
+# its configuration. The arguments after that are the script's.
+SIGNAL_WHILE_CONFIGURING = """
+import importlib.machinery, importlib.util, os, sys
+from pathlib import Path
+script, signum, point = sys.argv[1:4]
+loader = importlib.machinery.SourceFileLoader("muster_backup", script)
+spec = importlib.util.spec_from_loader("muster_backup", loader)
+module = sys.modules["muster_backup"] = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+owner, name, after = {
+    "before load_config": (module, "load_config", False),
+    "after load_config": (module, "load_config", True),
+    "after --now is read": (module, "parse_utc_timestamp", True),
+    "after the export directory is made": (Path, "mkdir", True),
+}[point]
+call = getattr(owner, name)
+
+def signal_twice():
+    for _ in range(2):
+        os.kill(os.getpid(), int(signum))
+
+def signalled(*args, **kwargs):
+    setattr(owner, name, call)
+    if not after:
+        signal_twice()
+    result = call(*args, **kwargs)
+    if after:
+        signal_twice()
+    return result
+
+setattr(owner, name, signalled)
+sys.exit(module.main(sys.argv[4:]))
+"""
+
+
 @contextlib.contextmanager
 def stop_signals_at_default():
     """Gives the stop signals their default actions, which a shell's background job, say,
@@ -739,6 +776,23 @@ class SignalHandlingTests(unittest.TestCase):
     def test_a_signal_at_any_instruction_of_the_deferral_is_raised_not_lost(self) -> None:
         """Sends SIGTERM before each bytecode instruction of an empty deferral in turn."""
 
+        def defer_nothing() -> None:
+            with mb._defer_stop_signals():
+                pass
+
+        # The tracer saw the deferral's instructions, not only the `with` statement's.
+        self.assertGreater(self._signal_at_every_instruction(defer_nothing), 30)
+
+    def test_a_signal_at_any_instruction_of_the_hold_s_release_is_raised_not_lost(self) -> None:
+        sent = self._signal_at_every_instruction(mb._release_stop_signals, hold=True)
+        self.assertGreater(sent, 30)
+
+    def _signal_at_every_instruction(
+        self, step: Callable[[], None], *, hold: bool = False
+    ) -> int:
+        """Runs `step` once for each of its bytecode instructions, with SIGTERM sent before
+        that one, and returns how many there were."""
+
         def run(at: int) -> bool:
             seen = 0
 
@@ -752,12 +806,12 @@ class SignalHandlingTests(unittest.TestCase):
                 return trace
 
             with installed_stop_signals():
+                mb._install_signal_handlers(hold=hold)
                 previous = sys.gettrace()
                 raised = False
                 try:
                     sys.settrace(trace)
-                    with mb._defer_stop_signals():
-                        pass
+                    step()
                 except mb.Terminated:
                     raised = True
                 finally:
@@ -771,8 +825,7 @@ class SignalHandlingTests(unittest.TestCase):
         at = 1
         while run(at):
             at += 1
-        # The tracer saw the deferral's instructions, not only the `with` statement's.
-        self.assertGreater(at, 30)
+        return at
 
     def test_cleanup_of_a_test_never_signals_a_reaped_pid(self) -> None:
         reaped = subprocess.Popen(["true"])
@@ -850,6 +903,7 @@ class UnfinishedRunTests(unittest.TestCase):
         feed_busy: bool = False,
         ignored: tuple[signal.Signals, ...] = (),
         prefix: tuple[str, ...] = (),
+        script: tuple[str, ...] = (str(SCRIPT_PATH),),
     ) -> subprocess.Popen[str]:
         server = StubSurreal(busy=busy, feed_busy=feed_busy)
         self.server = server
@@ -861,7 +915,7 @@ class UnfinishedRunTests(unittest.TestCase):
             previous = {signum: signal.signal(signum, signal.SIG_IGN) for signum in ignored}
             try:
                 proc = subprocess.Popen(
-                    [*prefix, sys.executable, "-I", str(SCRIPT_PATH)]
+                    [*prefix, sys.executable, "-I", *script]
                     + ["--now", "2026-12-09T18:00:00Z"],
                     env=self.env,
                     stdin=subprocess.DEVNULL,
@@ -998,6 +1052,26 @@ class UnfinishedRunTests(unittest.TestCase):
                         # The script ended the command it was waiting on.
                         with self.assertRaises(ProcessLookupError):
                             os.kill(child, 0)
+
+    def test_a_stop_while_the_configuration_is_read_records_the_hour(self) -> None:
+        for point in (
+            "before load_config",
+            "after load_config",
+            "after --now is read",
+            "after the export directory is made",
+        ):
+            for signum in SENT_SIGNALS:
+                with self.subTest(point=point, signal=signum.name):
+                    shutil.rmtree(self.export_dir, ignore_errors=True)
+                    wrapper = ("-c", SIGNAL_WHILE_CONFIGURING, str(SCRIPT_PATH))
+                    proc = self._start(script=(*wrapper, str(int(signum)), point))
+                    _, stderr = proc.communicate(timeout=60)
+                    self.assertEqual(proc.returncode, 1, stderr)
+                    self.assertIn(f"muster-backup: stopped by {signum.name}", stderr)
+                    self.assertNotIn("Traceback", stderr)
+                    self._assert_no_export(f"stopped by {signum.name}")
+                    # It ran nothing.
+                    self.assertFalse(self.exports.exists())
 
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends

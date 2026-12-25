@@ -121,6 +121,9 @@ class Terminated(BaseException):
 
 _stop_deferred = 0
 _stop_pending: int | None = None
+# Set from `main` until `run_backup` can record a stopped run's hour: the configuration is
+# being read, and it names the export directory.
+_stop_held = False
 # Every child this run started, so it can stop them however it is unwound.
 _children: list[subprocess.Popen[Any]] = []
 
@@ -136,14 +139,16 @@ def _prevent_core_dumps() -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
 
 
-def _install_signal_handlers() -> None:
-    """Takes over `STOP_SIGNALS` and resets any deferred-signal state.
+def _install_signal_handlers(*, hold: bool = False) -> None:
+    """Takes over `STOP_SIGNALS` and resets any deferred-signal state. With `hold`, a stop
+    signal waits for `_release_stop_signals`.
 
     Any but SIGTERM inherited as ignored is left alone, so `nohup` keeps working.
     """
-    global _stop_deferred, _stop_pending
+    global _stop_deferred, _stop_pending, _stop_held
     _stop_deferred = 0
     _stop_pending = None
+    _stop_held = hold
     for signum in STOP_SIGNALS:
         if signum != signal.SIGTERM and signal.getsignal(signum) == signal.SIG_IGN:
             continue
@@ -159,7 +164,7 @@ def _terminate(signum: int) -> NoReturn:
 
 def _raise_terminated(signum: int, _frame: object) -> None:
     global _stop_pending
-    if _stop_deferred > 0:
+    if _stop_held or _stop_deferred > 0:
         _stop_pending = signum
         return
     _stop_pending = None
@@ -187,6 +192,14 @@ def _defer_stop_signals() -> Iterator[None]:
         if _stop_deferred == 0 and _stop_pending is not None:
             signum, _stop_pending = _stop_pending, None
             _terminate(signum)
+
+
+def _release_stop_signals() -> None:
+    """Ends `main`'s hold, raising a signal that came during it."""
+    global _stop_held
+    # Leaving the deferral raises what is pending, one that lands in here included.
+    with _defer_stop_signals():
+        _stop_held = False
 
 
 def _raise_pending() -> None:
@@ -1166,6 +1179,7 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
     _children.clear()
     work_dirs: list[Path] = []
     try:
+        _release_stop_signals()
         return _back_up(cfg, now_utc, stamp, manifest_dest, known, work_dirs)
     except Terminated as stopped:
         # A signal that lands while another error is unwinding replaces it, and may skip the
@@ -1298,7 +1312,7 @@ def main(argv: list[str] | None = None) -> int:
     # restore test too.
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     _prevent_core_dumps()
-    _install_signal_handlers()
+    _install_signal_handlers(hold=True)
     try:
         cfg = load_config()
         now = parse_utc_timestamp(args.now) if args.now else None
