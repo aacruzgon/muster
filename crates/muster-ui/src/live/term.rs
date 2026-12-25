@@ -20,7 +20,7 @@ use std::os::fd::AsFd;
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -121,10 +121,17 @@ impl Pane {
             let to_pane = errors_to_pane();
             let said = if to_pane { report(info) } else { String::new() };
             let on_view = thread::current().id() == view;
+            let mut late = false;
             match asked.get() {
                 // Another thread's panic: the view ends as on a quit, and says this once
                 // the pane is back.
-                Some(quit) if !on_view && !panicked_before() => quit.panicked(&said),
+                Some(quit) if !on_view && !panicked_before() => {
+                    late = !quit.panicked(&said);
+                    if late {
+                        // It is back, and what the view had to say is said.
+                        let _ = out::write(&said);
+                    }
+                }
                 // The view's own, which ends it here. So does a thread's second one:
                 // thrown while the first unwinds, it aborts the process.
                 quit => {
@@ -138,6 +145,12 @@ impl Pane {
             }
             if !to_pane {
                 previous(info);
+            }
+            // The view has ended well, but this is a failure all the same. A signal it is
+            // ending by is still what its sender sees.
+            let signalled = || matches!(asked.get().and_then(Quit::asked), Some(Asked::Signal(_)));
+            if late && !signalled() {
+                signal_hook::low_level::exit(1);
             }
         }));
         Ok(Self { saved, quit })
@@ -244,9 +257,18 @@ pub(crate) enum Asked {
 pub(crate) struct Quit {
     /// 0 until asked, [`Quit::KEY`] for a key, [`Quit::PANIC`] for a panic, else the signal.
     asked: Arc<AtomicI32>,
-    /// What the panics that asked said, for the pane once it is back: some once one has.
-    said: Arc<Mutex<Option<String>>>,
+    /// What the panics that asked said, for the pane once it is back.
+    said: Arc<Mutex<Said>>,
     or_else: Arc<OrElse>,
+}
+
+/// What the panics that asked the view to end said.
+#[derive(Debug, Default)]
+struct Said {
+    /// Some once one has.
+    text: Option<String>,
+    /// The view has ended and taken it: whoever panics now says it by itself.
+    over: bool,
 }
 
 /// What ends the process when the view is held up: given what asked, and what a panic said.
@@ -270,22 +292,33 @@ impl Quit {
         }
     }
 
-    /// Notes a panic that said `report`, and asks the view to end.
-    fn panicked(&self, report: &str) {
-        self.said
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_default()
-            .push_str(report);
+    /// Notes a panic that said `report`, and asks the view to end; false, and nothing noted,
+    /// when the view has ended and won't say it.
+    fn panicked(&self, report: &str) -> bool {
+        let mut said = self.held();
+        if said.over {
+            return false;
+        }
+        said.text.get_or_insert_default().push_str(report);
+        drop(said);
         self.ask(Asked::Panic);
+        true
+    }
+
+    fn held(&self) -> MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What the panics that asked the view to end said, taken once; none if none did.
-    pub(crate) fn said(&self) -> Option<String> {
-        self.said
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+    fn said(&self) -> Option<String> {
+        self.held().text.take()
+    }
+
+    /// [`Quit::said`] once the view has ended and the pane is back, for the last time.
+    pub(crate) fn said_at_last(&self) -> Option<String> {
+        let mut said = self.held();
+        said.over = true;
+        said.text.take()
     }
 
     /// Notes that the view was asked to end. A signal is kept over a key or a panic, so the
@@ -927,6 +960,27 @@ mod tests {
                 // The view, held up: the process ends without it.
                 thread::sleep(Duration::from_secs(60));
             }
+            "late panic" => {
+                let quit = pane.quit(|| {});
+                quit.ask(super::Asked::Key);
+                drop(pane);
+                assert_eq!(quit.said_at_last(), None);
+                // The view has ended: what is left of the process is its last lines.
+                let ended = thread::spawn(|| panic!("a worker broke late")).join();
+                panic!("lived on: {ended:?}");
+            }
+            "caught panic" => {
+                let quit = pane.quit(|| {});
+                let worker = thread::spawn(|| {
+                    let _ = catch_unwind(|| panic!("a worker broke"));
+                    panic!("and broke again");
+                });
+                assert!(worker.join().is_err());
+                // Both are said by then, but the view still ends, as a failure.
+                let failed = quit.said().is_some_and(|said| said.is_empty());
+                drop(pane);
+                signal_hook::low_level::exit(if failed { 7 } else { 1 });
+            }
             "stalled panic" => {
                 let _inputs = super::reader(pane.quit(|| {}));
                 mark(marks, "ready");
@@ -1222,6 +1276,61 @@ mod tests {
             said.is_some_and(|s| s.contains("a worker broke") && s.contains("and broke again")),
             "{out}"
         );
+    }
+
+    /// A background thread that panics once the view has ended is heard too: its message is
+    /// on the pane, and the process ends as a failure.
+    #[test]
+    fn a_panic_after_the_view_has_ended_is_said_and_fails() {
+        let mut pane = InAPane::start("late panic", None, &[]);
+        let (status, out, cooked) = pane.end();
+        assert_eq!(status.code(), Some(1), "{status:?} {out}");
+        assert!(cooked, "the pane is still raw");
+        let said = out.rsplit_once(LEAVE).map(|(_, after)| after);
+        assert!(
+            said.is_some_and(|s| s.contains("a worker broke late\r")),
+            "{out}"
+        );
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let log = dir.path().join("errors");
+        let mut pane = InAPane::start("late panic", Some(&log), &[]);
+        let (status, out, _) = pane.end();
+        assert_eq!(status.code(), Some(1), "{status:?} {out}");
+        let said = std::fs::read_to_string(&log).expect("the errors");
+        assert!(said.contains("a worker broke late"), "{said}");
+    }
+
+    /// A thread that caught its first panic and panics again leaves the process running: the
+    /// view must still end, as a failure.
+    #[test]
+    fn a_second_panic_on_a_thread_that_lives_on_still_ends_the_view() {
+        let mut pane = InAPane::start("caught panic", None, &[]);
+        let (status, out, cooked) = pane.end();
+        assert_eq!(status.code(), Some(7), "{status:?} {out}");
+        assert!(cooked, "the pane is still raw");
+        let first = out.find("a worker broke").expect("the first is said");
+        assert!(out[first..].contains("and broke again"), "{out}");
+    }
+
+    /// What asked last isn't always what is kept: a panic over a key, a signal over both.
+    #[test]
+    fn a_panic_is_kept_over_a_key_and_a_signal_over_either() {
+        use super::{Asked, Quit};
+        let quit = Quit::new(|_, _| {});
+        quit.ask(Asked::Key);
+        assert_eq!(quit.asked(), Some(Asked::Key));
+        assert!(quit.panicked("broke"));
+        assert_eq!(quit.asked(), Some(Asked::Panic));
+        quit.ask(Asked::Key);
+        assert_eq!(quit.asked(), Some(Asked::Panic));
+        quit.ask(Asked::Signal(15));
+        assert_eq!(quit.asked(), Some(Asked::Signal(15)));
+        assert!(quit.panicked(" twice"));
+        assert_eq!(quit.asked(), Some(Asked::Signal(15)));
+        assert_eq!(quit.said_at_last().as_deref(), Some("broke twice"));
+        assert!(!quit.panicked("late"), "nobody would say it");
+        assert_eq!(quit.said(), None);
     }
 
     #[test]

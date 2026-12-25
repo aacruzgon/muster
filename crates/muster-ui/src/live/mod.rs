@@ -229,7 +229,7 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
         result = Ok(());
     }
     // What a thread's panic said, after the pane's last reset, where it stays.
-    let panicked = quit.said();
+    let panicked = quit.said_at_last();
     if let Some(said) = &panicked {
         let _ = out::write(said);
     }
