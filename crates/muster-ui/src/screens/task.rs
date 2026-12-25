@@ -211,7 +211,8 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
             Pen::bold(Ink::Fg).on(Ink::WarnBg),
         ));
     }
-    // Last, so that a narrow pane drops it before the verdict: the chain shows it too.
+    // Last, so that a narrow pane drops it before the verdict: the chain's `created` step names
+    // the creator too, for an imported task as well.
     if let Some(by) = &t.created_by {
         items.push((format!("created by {by}"), Pen::new(Ink::Fg2)));
     }
@@ -570,14 +571,14 @@ fn step(m: &Model<'_>, c: &mut Canvas, s: &Step, x: u16, y: u16, w: u16) {
         Pen::new(s.source.ink()),
     );
     let detail_w = u16::try_from(width(&s.detail)).unwrap_or(0).min(w / 3);
-    c.text_in(
+    let at = c.text_in(
         x + 3,
         y,
         &s.what,
         w.saturating_sub(detail_w + 5),
         Pen::bold(s.ink),
     );
-    right(c, x + 3, x + w, y, &s.detail, Pen::new(Ink::Fg3));
+    right(c, at + 1, x + w, y, &s.detail, Pen::new(Ink::Fg3));
     let who = if s.who.is_empty() {
         m.clock(s.at)
     } else {
