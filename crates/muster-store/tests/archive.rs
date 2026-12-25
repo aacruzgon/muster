@@ -1130,6 +1130,47 @@ fn the_purge_passes_over_a_copy_that_is_gone() {
     });
 }
 
+/// A copy the archive deletes before the read of the ages has begun has no age and no size. It
+/// is passed over, and the budget still ends the read after each large copy that follows.
+#[test]
+fn the_purges_budget_holds_past_a_copy_that_is_gone() {
+    const OPENS: u64 = 1;
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
+            return;
+        };
+        for n in 0..4 {
+            // A large one is past the budget of 128 KiB.
+            let bytes = if n == 0 { 10 } else { 200_000 };
+            seed_event_of_bytes(&server, &format!("old{n}"), n, bytes).await;
+        }
+        let (proxy, begun) = FaultProxy::start_gated(server.addr(), Request::surreal_rpc("begin"))
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.max_reply = LARGE_EVENT_CAP;
+        // Opening the store begins `OPENS` transactions. Then the page of ids is read, and the
+        // first read of ages held before its snapshot.
+        begun.release(2);
+        let store = SurrealStore::open(options).await.unwrap();
+        assert_eq!(begun.arrived(), OPENS);
+        let archive = async {
+            while begun.arrived() < OPENS + 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let gone = "DELETE background_change:['event', d'2020-01-01T00:00:00Z', 'old0']";
+            server.sql(gone).await.unwrap();
+            begun.release(1 << 20);
+        };
+        let (purged, ()) = tokio::join!(store.purge_feed_copies(Timestamp::now()), archive);
+        assert_eq!(purged.unwrap(), 3);
+        // The page, the gone copy's age with the first large one's, the other two alone, and
+        // three deletes.
+        assert_eq!(begun.arrived(), OPENS + 7);
+    });
+}
+
 /// Use a 12 MiB cap on the observed WebSocket traffic, well below the SDK's 64 MiB cap.
 /// Ten events with two 900 kB snapshots each would exceed it in one reply.
 #[test]
