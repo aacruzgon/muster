@@ -1,5 +1,5 @@
-//! `muster-ui`: Muster's read-only supervisory view (docs/ui/DESIGN.md), the first
-//! slice of the Phase 4 UI built early (roadmap U1).
+//! `muster-ui`: Muster's supervisory view (docs/ui/DESIGN.md), the first slice of the
+//! Phase 4 UI built early (roadmap U1).
 //!
 //! - [`snapshot`] reads the API (GET only) into one value, or a file, and [`metrics`]
 //!   parses `/metrics`.
@@ -8,10 +8,11 @@
 //! - [`raster`] draws a frame as a PNG; `live` draws it in a pane with kitty images.
 //!
 //! It reads the server with the CLI's own client and configuration (`muster::client`,
-//! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]), and never
-//! writes. Your push target and inbox, which the API gives only to their own agent, are
-//! read as you (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the
-//! server doesn't record you ([`snapshot::ForYou`]).
+//! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]). Your push
+//! target and inbox, which the API gives only to their own agent, are read as you
+//! (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the server
+//! doesn't record you ([`snapshot::ForYou`]). It writes one thing, and only when you ask it
+//! to: your own inbox's read position, as you.
 
 pub mod agent_detail;
 pub mod attention;
@@ -100,6 +101,18 @@ pub fn draw(r: &Render, model: &Model<'_>, canvas: &mut Canvas) {
 /// # Errors
 /// When the image is too large to draw, or the encoder fails.
 pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::RasterError> {
+    render_png_with(snapshot, r, |model, canvas| draw(r, model, canvas))
+}
+
+/// [`render_png`] of what `draw` draws on `r`'s pane, for a screen as its keys have set it.
+///
+/// # Errors
+/// As [`render_png`].
+pub fn render_png_with(
+    snapshot: &Snapshot,
+    r: &Render,
+    draw: impl FnOnce(&Model<'_>, &mut Canvas),
+) -> Result<Vec<u8>, raster::RasterError> {
     let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
     let pixels = if r.screen.is_text() || r.cols < 60 {
         Pixels::TextOnly
@@ -108,7 +121,7 @@ pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::Ra
     };
     let theme = Theme::new(r.mode).styled(r.style);
     let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
-    draw(r, &model, &mut canvas);
+    draw(&model, &mut canvas);
     raster::png(&canvas.finish(), r.cell)
 }
 
@@ -140,8 +153,8 @@ pub const VIEWER: &str = "muster-ui";
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// The CLI's clients, from its configuration: one reading as this machine's viewer,
-/// and one reading as you, `<machine>:human`, passively, for your push target and inbox
-/// alone.
+/// and one acting as you, `<machine>:human`, for your push target and inbox alone. Its
+/// reads are passive; marking the inbox read is something you did, and records you.
 fn clients() -> anyhow::Result<(Client, Client)> {
     let env = Environment::from_process();
     let settings = Settings::load(&env).context("reading muster's config.toml")?;
@@ -305,12 +318,14 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         let (client, you) = clients()?;
         let (focus, _) = clients()?;
         let (graph, _) = clients()?;
+        let (_, act) = clients()?;
         live::Source::Server {
             client: Box::new(client),
             you: Box::new(you),
             every,
             focus: Box::new(focus),
             graph: Box::new(graph),
+            act: Box::new(act),
         }
     };
     let (style, config, warning) = style(cli.style);

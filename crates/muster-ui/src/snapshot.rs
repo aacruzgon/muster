@@ -1,6 +1,7 @@
 //! What the UI knows: the API's answers, as they came, at one moment. A snapshot is
-//! read from a live `musterd` with GET requests only (the UI never writes), or from a
-//! JSON file, so a screen can be drawn and reviewed without a server or a pane.
+//! read from a live `musterd` with GET requests only, or from a JSON file, so a screen can
+//! be drawn and reviewed without a server or a pane. The one thing the UI writes, your own
+//! read position, is followed here once the server has answered ([`ForYou::read_to`]).
 //!
 //! Most answers are read as the viewer (`<machine>:muster-ui`). Your push target and
 //! your inbox are the caller's own, so they are read as you (`<machine>:human`), on every
@@ -16,7 +17,7 @@ use muster_api::{
     ProjectList, ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
 };
 use muster_core::doctor::MACHINES_HEARD_WITHIN;
-use muster_core::{AgentId, ExitCode, Revision, Status, TaskId};
+use muster_core::{AgentId, ExitCode, NoticeNumber, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::frontier::GraphRead;
@@ -106,9 +107,13 @@ pub struct Dossiers {
     /// Each task read, with all its notes and events.
     pub details: Vec<TaskDetail>,
     /// Why a read failed, when one did: the details read before it, or kept from the
-    /// last read at the same revision, are still here.
+    /// last read, are still here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The tasks among them that have changed since they were read, as the failure left
+    /// them, each with up to when what is kept was the whole of it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub as_of: BTreeMap<TaskId, Timestamp>,
 }
 
 impl Dossiers {
@@ -169,8 +174,8 @@ pub const MACHINES_SINCE: jiff::SignedDuration = MACHINES_HEARD_WITHIN;
 
 /// What the server holds for you, read as you (`<machine>:human`): `GET /v1/push` and
 /// `GET /v1/inbox`. The client that reads them is passive, so the server doesn't record
-/// you. Reading the inbox never moves its read position (only `POST /v1/inbox/read`
-/// does, which the UI never sends), so nothing is marked read.
+/// you. Reading the inbox never moves its read position: only `POST /v1/inbox/read` does,
+/// which the UI sends when you mark notices read, and never by itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForYou {
@@ -213,6 +218,37 @@ impl ForYou {
             inbox,
             last_read,
         }
+    }
+
+    /// How many of the unread notices are `through` or older: what reading to it marks.
+    pub fn unread_to(&self, through: NoticeNumber) -> usize {
+        match &self.inbox {
+            Answer::Answered(page) => page.notices.partition_point(|n| n.number <= through),
+            _ => 0,
+        }
+    }
+
+    /// Follows your read position to `read`, as the server answered it: the notices up to it
+    /// are no longer unread. Returns how many those were. The position only moves forward,
+    /// so an answer read before the move is brought up to it the same way.
+    pub fn read_to(&mut self, read: NoticeNumber) -> usize {
+        let Answer::Answered(page) = &self.inbox else {
+            return 0;
+        };
+        if read <= page.read {
+            return 0;
+        }
+        let unread = self.unread_to(read);
+        let Answer::Answered(page) = &mut self.inbox else {
+            return 0;
+        };
+        page.read = read;
+        let gone: Vec<NoticeView> = page.notices.drain(..unread).collect();
+        let count = gone.len();
+        if let Some(last) = gone.into_iter().last() {
+            self.last_read = Some(last);
+        }
+        count
     }
 
     /// The time of your last look: the notice at your read position, when it was read.

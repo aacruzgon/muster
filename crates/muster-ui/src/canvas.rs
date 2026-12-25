@@ -6,7 +6,7 @@ use ratatui_core::buffer::{Buffer, CellWidth as _};
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
 
-use muster_core::{AgentId, TaskId};
+use muster_core::{AgentId, NoticeNumber, TaskId};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::graphic::Graphic;
@@ -142,6 +142,14 @@ pub enum Target {
     Task(TaskId),
     /// Opens this agent's detail (06): an agent's strip, a claim's holder.
     Agent(AgentId),
+    /// Opens what this notice of your inbox concerns: its task, its health check, or the
+    /// group it stands for.
+    Notice(NoticeNumber),
+    /// Marks your inbox read up to and including this notice.
+    ReadThrough(NoticeNumber),
+    /// The same as a turn of the wheel here, -1 up and 1 down: a count of the rows hidden
+    /// that way.
+    Wheel(i32),
     /// Back from what a click opened.
     Back,
 }
@@ -256,6 +264,12 @@ impl Canvas {
         }
     }
 
+    /// Takes back every click so far but what scrolls: a question is asked over them.
+    pub(crate) fn only_scrolls(&mut self) {
+        self.hot
+            .retain(|(_, target)| matches!(target, Target::Wheel(_)));
+    }
+
     /// The hover highlight over `area`: the pane and panel tones under it, and the
     /// marks on them, a step raised. Coloured panels (a chip, an alarm) keep their
     /// colour, so a highlight never changes what a colour means.
@@ -345,6 +359,16 @@ impl Canvas {
         let x = right.saturating_sub(w);
         self.text(x, y, text, pen);
         x
+    }
+
+    /// Whether nothing is written in `area`.
+    pub(crate) fn blank(&self, area: Rect) -> bool {
+        let area = area.intersection(self.cells.area);
+        area.positions().all(|at| {
+            self.cells
+                .cell(at)
+                .is_none_or(|c| c.symbol().trim().is_empty())
+        })
     }
 
     /// Paints `area` as a panel of `ink`, keeping what is written on it.

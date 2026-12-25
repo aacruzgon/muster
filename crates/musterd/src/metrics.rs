@@ -258,8 +258,9 @@ impl History {
 /// makes no store read (docs/operations.md, "The health timer").
 #[derive(Debug, Default)]
 pub(crate) struct Gauges {
-    /// The inboxes with unread notices.
-    pub(crate) unread: Vec<UnreadInbox>,
+    /// The inboxes with unread notices, empty when every one is read; none when they
+    /// couldn't be read.
+    pub(crate) unread: Option<Vec<UnreadInbox>>,
     /// Each process's memory.
     pub(crate) memory: Vec<host::Memory>,
     /// The backups' ages, where this host can read them.
@@ -387,7 +388,7 @@ impl Metrics {
         self.rex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn gauges(&self) -> MutexGuard<'_, Gauges> {
+    pub(crate) fn gauges(&self) -> MutexGuard<'_, Gauges> {
         self.gauges.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -610,7 +611,9 @@ async fn scrape<S>(State(state): State<AppState<S>>) -> impl IntoResponse {
 }
 
 fn write_gauges(text: &mut String, gauges: &Gauges) {
-    write_unread(text, &gauges.unread);
+    if let Some(unread) = &gauges.unread {
+        write_unread(text, unread);
+    }
     write_memory(text, &gauges.memory);
     if let Some(backups) = &gauges.backups {
         if let Some(at) = backups.last_export {
@@ -634,11 +637,9 @@ fn write_gauges(text: &mut String, gauges: &Gauges) {
 
 /// `muster_inbox_unread`: the [`INBOX_UNREAD_SERIES_LIMIT`] deepest inboxes by name, and
 /// the rest summed under [`INBOX_UNREAD_OTHER_LABEL`], which no agent id can be, since every
-/// id has a `:`; `muster_inbox_unread_other_inboxes` counts the inboxes in that sum.
+/// id has a `:`; `muster_inbox_unread_other_inboxes` counts the inboxes in that sum. With
+/// every inbox read both are 0, so that "none unread" isn't taken for "not read".
 fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
-    if inboxes.is_empty() {
-        return;
-    }
     let name = "muster_inbox_unread";
     let mut deepest: Vec<&UnreadInbox> = inboxes.iter().collect();
     deepest.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| a.agent.cmp(&b.agent)));
@@ -646,10 +647,8 @@ fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
     for inbox in deepest.iter().take(INBOX_UNREAD_SERIES_LIMIT) {
         let _ = writeln!(text, "{name}{{agent=\"{}\"}} {}", inbox.agent, inbox.unread);
     }
-    if let Some(rest) = deepest
-        .get(INBOX_UNREAD_SERIES_LIMIT..)
-        .filter(|rest| !rest.is_empty())
-    {
+    let rest = deepest.get(INBOX_UNREAD_SERIES_LIMIT..).unwrap_or_default();
+    if inboxes.is_empty() || !rest.is_empty() {
         let sum: u64 = rest.iter().map(|inbox| inbox.unread).sum();
         let _ = writeln!(text, "{name}{{agent=\"{INBOX_UNREAD_OTHER_LABEL}\"}} {sum}");
         gauge(text, "muster_inbox_unread_other_inboxes", "", rest.len());
@@ -821,14 +820,16 @@ database_user = "musterd"
         let state = AppState::new(Arc::new(()), config);
         state.metrics().notice_lag(Duration::from_secs(12), 2);
         state.metrics().set_gauges(Gauges {
-            unread: (0..53)
-                .map(|i| UnreadInbox {
-                    agent: format!("mac:w{i:02}").parse().unwrap(),
-                    unread: 100 - i,
-                    push: None,
-                    last_seen: Timestamp::UNIX_EPOCH,
-                })
-                .collect(),
+            unread: Some(
+                (0..53)
+                    .map(|i| UnreadInbox {
+                        agent: format!("mac:w{i:02}").parse().unwrap(),
+                        unread: 100 - i,
+                        push: None,
+                        last_seen: Timestamp::UNIX_EPOCH,
+                    })
+                    .collect(),
+            ),
             ..Gauges::default()
         });
         let response = scrape(State(state)).await.into_response();
@@ -860,6 +861,44 @@ database_user = "musterd"
             .lines()
             .filter(|line| line.starts_with("muster_inbox_unread{"));
         assert_eq!(series.count(), INBOX_UNREAD_SERIES_LIMIT + 1);
+    }
+
+    /// Every inbox read is a count, 0; inboxes that couldn't be read are no count at all
+    /// (GitHub #533).
+    #[test]
+    fn no_unread_notice_is_exported_as_zero_and_no_read_as_nothing() {
+        let unread = |unread| {
+            let mut text = String::new();
+            let gauges = Gauges {
+                unread,
+                ..Gauges::default()
+            };
+            write_gauges(&mut text, &gauges);
+            let of = |l: &&str| l.starts_with("muster_inbox_unread");
+            text.lines()
+                .filter(of)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            unread(Some(Vec::new())),
+            [
+                r#"muster_inbox_unread{agent="other"} 0"#,
+                "muster_inbox_unread_other_inboxes 0"
+            ]
+        );
+        assert_eq!(unread(None), Vec::<String>::new());
+        // With an inbox to name there is no such row.
+        let one = UnreadInbox {
+            agent: "mac:w1".parse().unwrap(),
+            unread: 3,
+            push: None,
+            last_seen: Timestamp::UNIX_EPOCH,
+        };
+        assert_eq!(
+            unread(Some(vec![one])),
+            [r#"muster_inbox_unread{agent="mac:w1"} 3"#]
+        );
     }
 
     #[test]

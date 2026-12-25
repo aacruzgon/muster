@@ -2,21 +2,22 @@
  interrupts this hour 1 of 4 · queued 3
  shelving: not built
  YOUR INBOX 21 unread as 8 items · read to #1870 ────
- ● #2011 17:31 health                       interrupt
+  ↵  open  n  next  m  read to here  M  all read  e
+ ● #2011 17:31 health                     interrupt ✓
    push failures fail: webhook:phone 3 of 4 batches …
- ◆ #2004 17:16 blocked                          queue
+ ◆ #2004 17:16 blocked                        queue ✓
    mus-61 · read_password: strip every trailing newl…
- ◆ #1997 16:38 blocked                          queue
+ ◆ #1997 16:38 blocked                        queue ✓
    uwb-142 · Need measured heights of anchors 3 and …
- ▲ #1990 16:23 chatter                          queue
+ ▲ #1976 16:15 chatter                        queue ✓
    notifier cursor warn→ok→warn · 3×
- · #1969 16:00 group                           record
+ · #1892 15:55 group                         record ✓
    12 notices in 5m · 12 ready
- · #1885 15:24 health                          record
+ · #1885 15:24 health                        record ✓
    notifier lag ok: p95 9 s (131 notices)
- · #1878 15:10 health                          record
+ · #1878 15:10 health                        record ✓
    notifier lag warn: p95 22 s (120 notices)
- ✕ #1871 14:20 expired                        ambient
+ ✕ #1871 14:20 expired                      ambient ✓
    gfs-208: the lease expired
 
  FUNNEL since your last look ────────────────────────
@@ -53,5 +54,4 @@
 
 
 
-
-  1  overview    6  debrief    q  quit      at @inbox
+  1   2   3   5   6   t   r   q  quit       at @inbox

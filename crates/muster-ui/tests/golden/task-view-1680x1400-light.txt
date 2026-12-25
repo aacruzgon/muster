@@ -47,4 +47,4 @@
    2026-12-08T16:50:08Z mac:r4-notifier (progress):
      Started on theme.rs; the syntax inks pass 4.5:1 on the pane and both panels.
 
-  esc  back    j k  scroll    c  colour: vivid    q  quit                                               at @task/mus-88
+  esc  back    j k  scroll    c  colour: vivid    r  read now    q  quit                                at @task/mus-88

@@ -11,10 +11,10 @@ use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::focus::Focus;
 use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
-use muster_ui::screens::Screen;
+use muster_ui::screens::{Screen, inbox};
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
-use muster_ui::{Render, render_png};
+use muster_ui::{Render, render_png, render_png_with};
 
 mod common;
 #[expect(dead_code, reason = "tests/overview.rs uses the rest")]
@@ -69,7 +69,7 @@ fn difference(got: &[u8], want: &[u8]) -> (usize, f64) {
 /// The screen's cells as text, one line per row, as `render_png` lays them out. Text
 /// is the same on every CPU, so it is compared exactly: the pixel tolerance would let
 /// a few changed words through on a large image.
-fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
+fn cells_text(snapshot: &Snapshot, r: &Render, draw: impl Fn(&Model<'_>, &mut Canvas)) -> String {
     let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
     let pixels = if r.screen.is_text() || r.cols < 60 {
         Pixels::TextOnly
@@ -78,7 +78,7 @@ fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
     };
     let theme = Theme::new(r.mode).styled(r.style);
     let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
-    muster_ui::draw(r, &model, &mut canvas);
+    draw(&model, &mut canvas);
     let frame = canvas.finish();
     let mut out = String::new();
     for y in 0..frame.cells.area.height {
@@ -115,8 +115,19 @@ fn check_render(name: &str, fixture_name: &str, r: &Render) {
 }
 
 fn check_snapshot(name: &str, snapshot: &Snapshot, r: &Render) {
-    let got = render_png(snapshot, r).unwrap();
-    let text = cells_text(snapshot, r);
+    check_drawn(name, snapshot, r, |model, canvas| {
+        muster_ui::draw(r, model, canvas);
+    });
+}
+
+fn check_drawn(
+    name: &str,
+    snapshot: &Snapshot,
+    r: &Render,
+    draw: impl Fn(&Model<'_>, &mut Canvas),
+) {
+    let got = render_png_with(snapshot, r, &draw).unwrap();
+    let text = cells_text(snapshot, r, &draw);
     let path = root().join("golden").join(format!("{name}.png"));
     let text_path = path.with_extension("txt");
     if std::env::var_os("MUSTER_UI_BLESS").is_some() {
@@ -377,6 +388,30 @@ fn inbox_narrow_light() {
         (760, 1600),
         Mode::Light,
     );
+}
+
+/// The question before every notice listed is marked read, in place of the key row, wide and
+/// narrow.
+#[test]
+fn inbox_asks_before_all_are_marked_read() {
+    let s = fixture("since-you-left");
+    for (name, size, mode) in [
+        ("inbox-mark-all-1820x1400-dark", (1820, 1400), Mode::Dark),
+        (
+            "inbox-mark-all-narrow-760x1600-light",
+            (760, 1600),
+            Mode::Light,
+        ),
+    ] {
+        let r = render(Screen::Inbox, size, mode);
+        check_drawn(name, &s, &r, |model, canvas| {
+            let mut options = inbox::Options {
+                asks: Some(muster_core::NoticeNumber::new(2011)),
+                ..inbox::Options::default()
+            };
+            inbox::draw_with(model, canvas, r.screen, &mut options);
+        });
+    }
 }
 
 /// The new screens on panes of every size, from a snapshot with and without what they

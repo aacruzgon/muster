@@ -473,6 +473,18 @@ async fn a_pass_reads_the_unread_inboxes_once() {
     assert_eq!(reads, 1);
 }
 
+/// A pass that found no unread notice says so, and one that couldn't read the inboxes takes
+/// the count back rather than leave an old one, or none, looking like it.
+#[tokio::test]
+async fn a_pass_tells_no_unread_notice_from_inboxes_it_couldnt_read() {
+    let fx = Fx::new();
+    Watch::default().pass(&fx.state).await;
+    let counted = |fx: &Fx| fx.state.metrics().gauges().unread.as_ref().map(Vec::len);
+    assert_eq!(counted(&fx), Some(0));
+    super::refresh_gauges(&fx.state, &Ok(Err(muster_store::StoreError::Busy))).await;
+    assert_eq!(counted(&fx), None);
+}
+
 /// The timer keeps one history per check name, so a check listed twice in one pass would
 /// count as two passes.
 #[tokio::test]

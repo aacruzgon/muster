@@ -210,14 +210,14 @@ async fn refresh_gauges<S>(state: &AppState<S>, unread: &doctor::Unread) {
         doctor::host::backups(state.config()),
     );
     let unread = match unread {
-        Ok(Ok(unread)) => unread.clone().unwrap_or_default(),
+        Ok(Ok(unread)) => unread.clone(),
         Ok(Err(error)) => {
             tracing::warn!(%error, "can't count the unread inboxes");
-            Vec::new()
+            None
         }
         Err(_) => {
             tracing::warn!("can't count the unread inboxes: no answer in time");
-            Vec::new()
+            None
         }
     };
     state.metrics().set_gauges(Gauges {

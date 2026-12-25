@@ -9,7 +9,7 @@
 //! `notice_once` index is the guard of a bug, never the path of a repeat. The index doesn't
 //! hold between rows that name no task (`health`), where the look is all there is.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
@@ -17,11 +17,11 @@ use muster_core::{
     NoticeNumber, PushTarget, TaskId, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
-use surrealdb::types::{Array, RecordId, SurrealValue, Value};
+use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
 
 use crate::commit::task_record;
 use crate::request::CountOverflow;
-use crate::surreal::{Fail, Param, Stmt, SurrealStore, to_datetime};
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     Inbox, InboxQuery, Owing, PendingPush, PushBacklog, PushSettled, Respond, StoreError,
     StoreResult, UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
@@ -31,30 +31,30 @@ const ID: Param = Param::new("id");
 const AGENT: Param = Param::new("agent");
 const AFTER: Param = Param::new("after_number");
 const LIMIT: Param = Param::new("limit");
-const KIND: Param = Param::new("kind");
-const TASK: Param = Param::new("task");
-const EVENT: Param = Param::new("event_id");
-const SOURCE: Param = Param::new("source");
-const HEALTH: Param = Param::new("health");
-const DETAIL: Param = Param::new("detail");
-const CREATED_AT: Param = Param::new("created_at");
 const NEXT: Param = Param::new("next");
 const THROUGH: Param = Param::new("through");
 const PUSH: Param = Param::new("push");
 const BEFORE_TIME: Param = Param::new("before_time");
-const PENDING: Param = Param::new("pending");
 const IDS: Param = Param::new("ids");
 const AT: Param = Param::new("at");
 const SINCE: Param = Param::new("since");
+const WANTED: Param = Param::new("wanted");
+const ROWS: Param = Param::new("rows");
 
 const NEXT_NUMBER: &str = "SELECT VALUE n FROM ONLY counter:notices";
-const SET_NEXT: &str = "UPSERT counter:notices SET n = $next RETURN NONE";
+/// [`NEXT_NUMBER`], and which of the agents `$ids` have a push target.
+const NEXT_AND_TARGETS: &str = "SELECT VALUE n FROM ONLY counter:notices; \
+    SELECT VALUE id FROM $ids WHERE push != NONE";
 const RAISE_NEXT: &str = "UPSERT counter:notices SET n = math::max([n ?? 0, $next]) RETURN NONE";
-const REPEAT: &str = "SELECT VALUE id FROM notice \
-    WHERE agent = $agent AND kind = $kind AND task = $task AND source = $source LIMIT 1";
-const CREATE_NOTICE: &str = "CREATE $id SET agent = $agent, kind = $kind, task = $task, \
-    event = $event_id, source = $source, health = $health, detail = $detail, created_at = $created_at, \
-    push_pending = $pending RETURN NONE";
+/// The repeat of the notice at a place of `$wanted`, if it was written before
+/// ([`Stmt::for_each`]).
+const REPEAT: &str = "SELECT VALUE id FROM notice WHERE agent = $wanted[#].agent \
+    AND kind = $wanted[#].kind AND task = $wanted[#].task AND source = $wanted[#].source LIMIT 1";
+/// How many repeats one request looks for: each lookup reads `$wanted` whole.
+const REPEATS: usize = 16;
+/// The new notices, in one statement, and the number after the last.
+const CREATE_NOTICES: &str = "INSERT INTO notice $rows RETURN NONE; \
+    UPSERT counter:notices SET n = $next RETURN NONE";
 const READ_POSITION: &str = "SELECT VALUE inbox_read FROM ONLY $id";
 const PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
     (IF task != NONE THEN record::id(task) END) AS task, \
@@ -281,9 +281,66 @@ fn once(notice: &NewNotice) -> Once {
     )
 }
 
-/// [`crate::Store::write_notices`]: one transaction that reads `counter:notices`, looks for
-/// each notice's repeat, creates the rest in order with the next numbers and stores the
-/// counter past the last.
+/// What [`REPEAT`] looks a notice up by, `notice_once`'s fields.
+#[derive(SurrealValue)]
+struct WantedRow {
+    agent: String,
+    kind: String,
+    task: Option<RecordId>,
+    source: String,
+}
+
+impl WantedRow {
+    fn of(notice: &NewNotice) -> Self {
+        Self {
+            agent: notice.agent.to_string(),
+            kind: notice.kind.as_str().to_owned(),
+            task: notice.task.as_ref().map(task_record),
+            source: notice.source.clone(),
+        }
+    }
+}
+
+/// A notice as [`CREATE_NOTICES`] writes it.
+#[derive(SurrealValue)]
+struct NewRow {
+    id: RecordId,
+    agent: String,
+    kind: String,
+    task: Option<RecordId>,
+    event: Option<RecordId>,
+    source: String,
+    health: Option<serde_json::Value>,
+    detail: Option<String>,
+    created_at: Datetime,
+    push_pending: bool,
+}
+
+/// Those of `notices` that aren't written yet, each once, in the order given.
+async fn unwritten<'a>(tx: &Tx, notices: &'a [NewNotice]) -> Result<Vec<&'a NewNotice>, Fail> {
+    let mut seen: BTreeSet<Once> = BTreeSet::new();
+    let distinct: Vec<&NewNotice> = notices.iter().filter(|n| seen.insert(once(n))).collect();
+    let mut new = Vec::with_capacity(distinct.len());
+    for some in distinct.chunks(REPEATS) {
+        let wanted: Vec<WantedRow> = some.iter().map(|n| WantedRow::of(n)).collect();
+        let lookups = Stmt::for_each(REPEAT, some.len()).bind(WANTED, wanted);
+        let mut res = tx.run(lookups).await?;
+        for (place, notice) in some.iter().enumerate() {
+            let found: Vec<RecordId> = res.take(place)?;
+            if found.is_empty() {
+                new.push(*notice);
+            }
+        }
+    }
+    Ok(new)
+}
+
+/// [`crate::Store::write_notices`]: one transaction that reads `counter:notices` and which
+/// recipients have a push target, looks for each notice's repeat, creates the rest in order
+/// with the next numbers and stores the counter past the last. Each step is one request
+/// whatever the number of notices (up to [`REPEATS`]), since the notifier waits for one write
+/// before the next: sent one by one, a change set told to eight subscribers took 26 requests
+/// (GitHub #260).
 pub(crate) async fn write_notices(
     store: &SurrealStore,
     notices: Vec<NewNotice>,
@@ -298,67 +355,46 @@ pub(crate) async fn write_notices(
     store
         .write(|tx| async move {
             let result = async {
-                let mut res = tx.run(Stmt::new(NEXT_NUMBER)).await?;
+                let agents: BTreeSet<&AgentId> = notices.iter().map(|n| &n.agent).collect();
+                let ids: Vec<RecordId> = agents.iter().map(|agent| agent_record(agent)).collect();
+                let mut res = tx.run(Stmt::new(NEXT_AND_TARGETS).bind(IDS, ids)).await?;
                 let stored: Option<i64> = res.take(0)?;
                 let mut next = number(stored, NoticeNumber::FIRST)?.max(NoticeNumber::FIRST);
-                let mut seen: BTreeSet<Once> = BTreeSet::new();
-                // Whether each recipient has a push target, which makes its notices owed a
-                // push, read in the same transaction.
-                let mut targets: BTreeMap<AgentId, bool> = BTreeMap::new();
-                let mut written = Vec::new();
-                for notice in notices {
-                    if !seen.insert(once(notice)) {
-                        continue;
-                    }
-                    let mut res = tx
-                        .run(
-                            Stmt::new(REPEAT)
-                                .bind(AGENT, notice.agent.to_string())
-                                .bind(KIND, notice.kind.as_str().to_owned())
-                                .bind(TASK, notice.task.as_ref().map(task_record))
-                                .bind(SOURCE, notice.source.clone()),
-                        )
-                        .await?;
-                    let found: Vec<RecordId> = res.take(0)?;
-                    if !found.is_empty() {
-                        continue;
-                    }
-                    let event = notice
-                        .event
-                        .as_ref()
-                        .map(|e| RecordId::new("event", e.as_str()));
-                    let pending = if let Some(pending) = targets.get(&notice.agent) {
-                        *pending
-                    } else {
-                        let mut res = tx
-                            .run(Stmt::new(PUSH_TARGET).bind(ID, agent_record(&notice.agent)))
-                            .await?;
-                        let target: Option<String> = res.take(0)?;
-                        targets.insert(notice.agent.clone(), target.is_some());
-                        target.is_some()
-                    };
-                    tx.run(
-                        Stmt::new(CREATE_NOTICE)
-                            .bind(ID, notice_record(&notice.agent, next)?)
-                            .bind(AGENT, notice.agent.to_string())
-                            .bind(KIND, notice.kind.as_str().to_owned())
-                            .bind(TASK, notice.task.as_ref().map(task_record))
-                            .bind(EVENT, event)
-                            .bind(SOURCE, notice.source.clone())
-                            .bind(HEALTH, health_json(notice.health.as_ref())?)
-                            .bind(
-                                DETAIL,
-                                notice.detail.as_ref().map(|d| d.as_str().to_owned()),
-                            )
-                            .bind(CREATED_AT, to_datetime(notice.created_at)?)
-                            .bind(PENDING, pending),
-                    )
-                    .await?;
+                // A recipient with a push target owes its notices a push, as read in the same
+                // transaction.
+                let pushed: Vec<RecordId> = res.take(1)?;
+                let new = unwritten(&tx, notices).await?;
+                let mut written = Vec::with_capacity(new.len());
+                let mut rows = Vec::with_capacity(new.len());
+                for notice in new {
+                    let WantedRow {
+                        agent,
+                        kind,
+                        task,
+                        source,
+                    } = WantedRow::of(notice);
+                    rows.push(NewRow {
+                        id: notice_record(&notice.agent, next)?,
+                        agent,
+                        kind,
+                        task,
+                        event: notice
+                            .event
+                            .as_ref()
+                            .map(|e| RecordId::new("event", e.as_str())),
+                        source,
+                        health: health_json(notice.health.as_ref())?,
+                        detail: notice.detail.as_ref().map(|d| d.as_str().to_owned()),
+                        created_at: to_datetime(notice.created_at)?,
+                        push_pending: pushed.contains(&agent_record(&notice.agent)),
+                    });
                     written.push(notice.clone().numbered(next));
                     next = next.next().ok_or(BadNotice::Number)?;
                 }
-                tx.run(Stmt::new(SET_NEXT).bind(NEXT, as_int(next)?))
-                    .await?;
+                if !rows.is_empty() {
+                    let create = Stmt::new(CREATE_NOTICES).bind(ROWS, rows);
+                    tx.run(create.bind(NEXT, as_int(next)?)).await?;
+                }
                 Ok(written)
             }
             .await;
@@ -741,3 +777,7 @@ pub(crate) async fn unread_inboxes(store: &SurrealStore) -> StoreResult<Vec<Unre
         })
         .await
 }
+
+#[cfg(test)]
+#[path = "notice_tests.rs"]
+mod notice_tests;
