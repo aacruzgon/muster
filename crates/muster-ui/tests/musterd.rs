@@ -27,6 +27,7 @@ use muster_testkit::proxy::FaultProxy;
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use muster_ui::attention::Attention;
 use muster_ui::canvas::{Canvas, Pixels};
+use muster_ui::frontier::{self, GraphRead};
 use muster_ui::metrics::Scrape;
 use muster_ui::model::{Model, Yours};
 use muster_ui::screens::{self, Screen};
@@ -555,4 +556,118 @@ fn a_whole_ready_list_of_other_letters_is_not_said_to_be_cut() {
     assert_eq!((snapshot.tasks.len(), snapshot.ready.len()), (7, 6));
     let model = Model::new(&snapshot, snapshot.taken_at, TimeZone::UTC);
     assert_eq!(model.ready(), "6");
+}
+
+/// A board of two linked projects with a task of every display status.
+fn graph_board(client: &Client) {
+    for key in ["app", "web"] {
+        project(client, key);
+    }
+    let epic = json!({ "project": "app", "title": "phase", "kind": "epic" });
+    post(client, "/tasks", &epic);
+    for _ in 2..=9 {
+        task(client, "app");
+    }
+    task(client, "web");
+    for (from, kind, to) in [
+        ("app-2", "blocks", "app-3"),
+        ("app-3", "blocks", "web-1"),
+        ("web-1", "blocks", "app-4"),
+        ("app-5", "blocks", "app-6"),
+        ("app-7", "blocks", "app-2"),
+        ("app-1", "parent_of", "app-2"),
+        ("app-1", "parent_of", "app-7"),
+        ("app-1", "parent_of", "web-1"),
+    ] {
+        let link = json!({ "kind": kind, "to": to });
+        post(client, &format!("/tasks/{from}/links"), &link);
+    }
+    let done = json!({ "outcome": "done", "report": "done", "force": true });
+    post(client, "/tasks/app-7/close", &done);
+    let ask = json!({ "on": "person", "reason": "which?" });
+    post(client, "/tasks/app-5/block", &ask);
+    let part = json!({ "on": "external", "reason": "a part" });
+    post(client, "/tasks/app-8/block", &part);
+    let later = json!({ "until": "2099-01-01T00:00:00Z" });
+    post(client, "/tasks/app-9/defer", &later);
+    post(client, "/tasks/app-2/claim", &json!({}));
+}
+
+/// The graph tab's one read a project, from a real server: the display status and the downstream
+/// count the server works out are the UI's own, and the figures are those of the reads an older
+/// server needs.
+#[test]
+fn a_projects_graph_says_what_the_ui_works_out_and_what_the_tasks_graphs_said() {
+    let Some((server, _)) = start() else {
+        return;
+    };
+    let lead = server.client("lead");
+    graph_board(&lead);
+    let mut snapshot = snapshot(&server);
+    let Some(Answer::Answered(read)) = snapshot.graph.clone() else {
+        panic!("no graph read: {:?}", snapshot.graph);
+    };
+    let read_of: Vec<&str> = read.projects.iter().map(|p| p.project.as_str()).collect();
+    assert_eq!((read_of, read.roots.len()), (vec!["app", "web"], 0));
+    assert_eq!((read.not_read, read.failure.as_deref()), (0, None));
+
+    let figures = |snapshot: &Snapshot| -> BTreeMap<String, String> {
+        let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+        let f = frontier::frontier(&model, 6, true);
+        let mut out: BTreeMap<_, _> = f
+            .nodes
+            .iter()
+            .map(|(id, n)| (id.to_string(), format!("{:?} {}", n.display, n.unblocks)))
+            .collect();
+        out.insert("critical".to_owned(), format!("{:?}", f.critical));
+        let phase = f.bands.iter().find(|b| b.epic.is_some()).unwrap();
+        out.insert("phase".to_owned(), format!("{:?}", phase.closed));
+        out
+    };
+    let by_project = figures(&snapshot);
+    assert_eq!(by_project["phase"], "Some((1, 3))");
+    let open: Vec<_> = muster_core::DisplayStatus::ALL[..6].to_vec();
+    let mut compared = 0;
+    for project in ["app", "web"] {
+        let project = project.parse().unwrap();
+        let graph = lead.project_graph(&project, &open, Some(6)).unwrap();
+        for t in &graph.tasks {
+            let Some(drawn) = by_project.get(&t.id.to_string()) else {
+                continue;
+            };
+            let display = match t.display.to_string().as_str() {
+                "claimed" => "Claimed",
+                "on_person" => "OnYou",
+                "ready" => "Ready",
+                "waiting" => "Waiting",
+                "deferred" => "Deferred",
+                "blocked" => "Blocked",
+                "closed" => "Closed",
+                other => panic!("{other}"),
+            };
+            assert_eq!(
+                *drawn,
+                format!("{display} {}", t.downstream_open),
+                "{}",
+                t.id
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared >= 7, "{compared} tasks compared");
+
+    let by_task: GraphRead = frontier::read_with(
+        |id, depth| {
+            let depth = depth.to_string();
+            lead.read(&format!("/tasks/{id}/graph"), &[("depth", depth.as_str())])
+        },
+        &snapshot.tasks,
+        &snapshot.ready,
+        snapshot.taken_at,
+        None,
+    )
+    .unwrap();
+    assert!(by_task.roots.len() > 4);
+    snapshot.graph = Some(Answer::Answered(by_task));
+    assert_eq!(figures(&snapshot), by_project);
 }

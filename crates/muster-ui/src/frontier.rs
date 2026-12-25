@@ -3,24 +3,25 @@
 //! folded into its epic's band and deep waiting work into counts, what each blocker holds
 //! up, and the longest chain of open work.
 //!
-//! `/v1` has no project-wide graph, so the edges are read with `GET /v1/tasks/{id}/graph`
-//! for each open task that isn't waiting on another, where every open chain starts, and
-//! for each epic ([`read`]), only while the graph is open, and a task's graph is read again
-//! only when one of the tasks in it has changed. What wasn't read is counted
-//! ([`Frontier::unread`]), and with no graph read nothing is worked out from links at all.
-//! GET requests only, through the CLI's client.
+//! The edges are read with one `GET /v1/projects/{key}/graph` for each project with open work
+//! ([`read`]), only while the graph is open, and a project's is read again only when a task of
+//! it, or of a project it is linked with, has changed. A server older than that route is asked
+//! for `GET /v1/tasks/{id}/graph` instead, for each open task that isn't waiting on another,
+//! where every open chain starts, and for each epic, a task's again only when one of the tasks
+//! in it has changed. What wasn't read is counted ([`Frontier::unread`]), and with no graph
+//! read nothing is worked out from links at all. GET requests only, through the CLI's client.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::{Client, ClientError};
-use muster_api::{GRAPH_MAX_TASKS, Graph, LinkView, TaskView};
-use muster_core::{LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
+use muster_api::{GRAPH_MAX_TASKS, Graph, LinkView, ProjectGraph, TaskView};
+use muster_core::{DisplayStatus, LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Display, Model};
-use crate::snapshot::{Answer, Snapshot};
+use crate::snapshot::{Answer, Snapshot, no_route};
 
 /// How far each task's graph is walked: to its end. The server keeps a graph to
 /// [`GRAPH_MAX_TASKS`] tasks and each hop adds one, so only that limit cuts a chain, and
@@ -50,15 +51,20 @@ pub const HOPS: u8 = 2;
 /// The most hops the reader can ask for.
 pub const MOST_HOPS: u8 = 6;
 
-/// The edges read for the graph, `GET /v1/tasks/{id}/graph`.
+/// The edges read for the graph: each project's, or from an older server each task's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphRead {
     /// When.
     pub at: Timestamp,
-    /// Each task's graph read.
+    /// Each project's graph read, `GET /v1/projects/{key}/graph`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectRead>,
+    /// Each task's graph read, `GET /v1/tasks/{id}/graph`: only from a server that has no
+    /// project's.
     pub roots: Vec<RootRead>,
-    /// How many open tasks' links are not here: past [`GRAPH_ROOTS`], a read failed, or the
+    /// How many open tasks' links are not here: past [`GRAPH_ROOTS`], a read failed, the
+    /// server left the task out of its project's graph, or, of the tasks' graphs, the
     /// task waits on what no graph here says. One that another's graph here follows, its
     /// epic's say, isn't counted.
     #[serde(default)]
@@ -67,6 +73,39 @@ pub struct GraphRead {
     /// [`GraphRead::at`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+}
+
+/// One project's graph, and the revisions of the project's tasks when it was read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRead {
+    /// The project.
+    pub project: ProjectKey,
+    /// When.
+    pub at: Timestamp,
+    /// How many hops from the open work it was asked for.
+    pub hops: u8,
+    /// Each of the project's tasks' revisions, closed ones too: a link added or removed moves
+    /// both ends', and a task closed or created under an epic moves its own.
+    pub revs: BTreeMap<TaskId, Revision>,
+    /// The other projects with a task in it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub others: BTreeSet<ProjectKey>,
+    /// Its `blocks` and `parent_of` edges.
+    pub links: Vec<LinkView>,
+    /// Of each epic in it, how many of its tasks are closed, and how many it has; none for
+    /// one with too many for the server to count.
+    pub epics: BTreeMap<TaskId, (u32, u32)>,
+    /// The project's open tasks that the server left out to keep the answer small.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_out: BTreeSet<TaskId>,
+    /// The server left open tasks, or edges between them, out.
+    #[serde(default)]
+    pub truncated: bool,
+    /// The server left closed tasks or their edges out, so some may not be drawn. No figure
+    /// depends on it.
+    #[serde(default)]
+    pub closed_truncated: bool,
 }
 
 /// One task's graph, and the revisions of its tasks when it was read.
@@ -185,10 +224,146 @@ pub fn read_with(
     };
     Ok(GraphRead {
         at,
+        projects: Vec::new(),
         roots: out,
         not_read,
         failure,
     })
+}
+
+/// The projects with open work, in key order.
+fn open_projects(tasks: &[TaskView]) -> BTreeSet<&ProjectKey> {
+    let open = tasks.iter().filter(|t| !is_closed(t));
+    open.map(|t| &t.id.project).collect()
+}
+
+/// Reads the graph of each project with open work with `get`, which is given the hops to ask
+/// for, keeping those of `previous` that still stand: read at as many hops, with no task of
+/// the project changed since, nor of a project either has a task of the other in its graph.
+/// A read that fails keeps what was read, in this pass and before, with why, and asks for no
+/// more.
+///
+/// # Errors
+/// The first read that fails, when it leaves nothing at all or says that the server has no
+/// such route.
+pub fn read_projects_with(
+    mut get: impl FnMut(&ProjectKey, u8) -> Result<ProjectGraph, ClientError>,
+    tasks: &[TaskView],
+    now: Timestamp,
+    hops: u8,
+    previous: Option<&GraphRead>,
+) -> Result<GraphRead, ClientError> {
+    // The closed blockers of a task are named beside it, however few hops are drawn.
+    let hops = hops.max(1);
+    let held: BTreeMap<&ProjectKey, &ProjectRead> = previous
+        .map(|p| p.projects.iter().map(|r| (&r.project, r)).collect())
+        .unwrap_or_default();
+    let mut revs: BTreeMap<&ProjectKey, BTreeMap<TaskId, Revision>> = BTreeMap::new();
+    for t in tasks {
+        let of = revs.entry(&t.id.project).or_default();
+        of.insert(t.id.clone(), t.rev);
+    }
+    let changed: BTreeSet<&ProjectKey> = held
+        .iter()
+        .filter(|(key, read)| revs.get(*key) != Some(&read.revs))
+        .map(|(key, _)| *key)
+        .collect();
+    let stands = |read: &ProjectRead| {
+        read.hops >= hops
+            && !changed.contains(&read.project)
+            && !read.others.iter().any(|other| changed.contains(other))
+            && !changed
+                .iter()
+                .any(|c| held[c].others.contains(&read.project))
+    };
+    let mut out = Vec::new();
+    let mut failed = None;
+    for project in open_projects(tasks).into_iter().take(GRAPH_ROOTS) {
+        let kept = held.get(project).copied();
+        if let Some(kept) = kept.filter(|k| stands(k)) {
+            out.push(kept.clone());
+            continue;
+        }
+        if failed.is_none() {
+            match get(project, hops) {
+                Ok(graph) => {
+                    let revs = revs.get(project).cloned().unwrap_or_default();
+                    out.push(project_read(graph, revs, tasks, now, hops));
+                    continue;
+                }
+                Err(e) if no_route(&e) => return Err(e),
+                Err(e) => failed = Some(e),
+            }
+        }
+        out.extend(kept.cloned());
+    }
+    let not_read = unread_of_projects(tasks, &out);
+    let (at, failure) = match failed {
+        Some(e) if out.is_empty() => return Err(e),
+        Some(e) => (previous.map_or(now, |p| p.at), Some(why(&e))),
+        None => (now, None),
+    };
+    Ok(GraphRead {
+        at,
+        projects: out,
+        roots: Vec::new(),
+        not_read,
+        failure,
+    })
+}
+
+/// `graph` as it is kept, read when the project's tasks were at `revs`.
+fn project_read(
+    graph: ProjectGraph,
+    revs: BTreeMap<TaskId, Revision>,
+    tasks: &[TaskView],
+    at: Timestamp,
+    hops: u8,
+) -> ProjectRead {
+    let named: BTreeSet<&TaskId> = graph.tasks.iter().map(|t| &t.id).collect();
+    // Only from a graph that was cut: a task missing from a whole one closed since the poll.
+    let left_out = tasks
+        .iter()
+        .filter(|t| graph.truncated && t.id.project == graph.project && !is_closed(t))
+        .filter(|t| !named.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect();
+    let others = named
+        .iter()
+        .map(|id| &id.project)
+        .filter(|project| **project != graph.project)
+        .cloned()
+        .collect();
+    let epics = graph
+        .tasks
+        .iter()
+        .filter_map(|t| t.subtasks.map(|s| (t.id.clone(), (s.closed, s.total))))
+        .collect();
+    ProjectRead {
+        at,
+        hops,
+        revs,
+        others,
+        epics,
+        left_out,
+        truncated: graph.truncated,
+        closed_truncated: graph.closed_truncated,
+        links: graph.links,
+        project: graph.project,
+    }
+}
+
+/// How many open tasks' links the projects' graphs in `read` lack.
+fn unread_of_projects(tasks: &[TaskView], read: &[ProjectRead]) -> usize {
+    let read: BTreeMap<&ProjectKey, &ProjectRead> = read.iter().map(|r| (&r.project, r)).collect();
+    tasks
+        .iter()
+        .filter(|t| !is_closed(t))
+        .filter(|t| {
+            read.get(&t.id.project)
+                .is_none_or(|r| r.left_out.contains(&t.id))
+        })
+        .count()
 }
 
 /// A failed read in words.
@@ -199,13 +374,30 @@ fn why(e: &ClientError) -> String {
     }
 }
 
-/// The graphs of `snapshot`'s frontier and epics, read from `client`; a failure is kept
-/// as the answer, not raised.
+/// The graphs of `snapshot`'s projects, `hops` from their open work, read from `client`; from
+/// a server too old for those, the graphs of its frontier and epics. A failure is kept as the
+/// answer, not raised.
 pub fn read(
     client: &Client,
     snapshot: &Snapshot,
+    hops: u8,
     previous: Option<&GraphRead>,
 ) -> Answer<GraphRead> {
+    let open: Vec<DisplayStatus> = DisplayStatus::ALL
+        .into_iter()
+        .filter(|status| *status != DisplayStatus::Closed)
+        .collect();
+    let projects = read_projects_with(
+        |project, hops| client.project_graph(project, &open, Some(hops)),
+        &snapshot.tasks,
+        snapshot.taken_at,
+        hops,
+        previous,
+    );
+    match projects {
+        Err(e) if no_route(&e) => {}
+        read => return Answer::of(read),
+    }
     Answer::of(read_with(
         |id, depth| {
             client.read(
@@ -324,9 +516,10 @@ impl<'a> Edges<'a> {
             return out;
         };
         let links = read
-            .roots
+            .projects
             .iter()
             .flat_map(|r| &r.links)
+            .chain(read.roots.iter().flat_map(|r| &r.links))
             .chain(snapshot.details.iter().flat_map(|d| &d.links));
         for link in links {
             let (Some((from, _)), Some((to, _))) = (
@@ -828,6 +1021,16 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     } else {
         BTreeSet::new()
     };
+    let projects_read = || read.into_iter().flat_map(|r| &r.projects);
+    // Each epic's tasks as the server counted them. One that two projects' graphs have is
+    // counted by the latest.
+    let mut by_age: Vec<&ProjectRead> = projects_read().collect();
+    by_age.sort_by_key(|r| r.at);
+    let served: BTreeMap<&TaskId, (usize, usize)> = by_age
+        .into_iter()
+        .flat_map(|r| &r.epics)
+        .map(|(id, (closed, total))| (id, (*closed as usize, *total as usize)))
+        .collect();
     // The epics whose tasks are all known.
     let counted: BTreeSet<&TaskId> = roots_read()
         .filter(|r| !r.truncated)
@@ -857,7 +1060,9 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
                 epic: epic.and_then(|e| tasks.get(e).copied()),
                 project,
                 tasks: Vec::new(),
-                closed: None,
+                closed: epic
+                    .and_then(|e| served.get(e).copied())
+                    .filter(|(_, total)| *total > 0),
                 waiting: 0,
                 unlisted: 0,
                 deferred: 0,
@@ -897,15 +1102,18 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         total: all.len(),
         closed_folded,
         all,
-        truncated: roots_read().any(|r| r.truncated && open.contains(&r.root)),
+        truncated: roots_read().any(|r| r.truncated && open.contains(&r.root))
+            || projects_read().any(|r| r.truncated),
         known: read.is_some(),
         unread: read.map_or(0, |r| unread_now(snapshot, r)),
         open: open.len(),
         unlisted,
-        epics_known: tasks
-            .iter()
-            .filter(|(_, t)| is_epic(t))
-            .all(|(id, _)| counted.contains(id)),
+        // A project's graph has the parents of all its tasks.
+        epics_known: projects_read().next().is_some()
+            || tasks
+                .iter()
+                .filter(|(_, t)| is_epic(t))
+                .all(|(id, _)| counted.contains(id)),
         display,
     }
 }
@@ -1012,6 +1220,9 @@ fn unread_now(snapshot: &Snapshot, read: &GraphRead) -> usize {
         return read.not_read;
     }
     let (tasks, ready) = (&snapshot.tasks, &snapshot.ready);
+    if !read.projects.is_empty() {
+        return unread_of_projects(tasks, &read.projects).max(read.not_read);
+    }
     unread(tasks, ready, snapshot.taken_at, &read.roots).max(read.not_read)
 }
 

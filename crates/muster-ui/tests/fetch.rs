@@ -51,7 +51,9 @@ fn a_snapshot_holds_every_page_of_a_tasks_notes() {
         .filter_map(|n| n["body"].as_str())
         .collect();
     assert_eq!(bodies, ["the first page", "the second page"]);
-    // The claimed task is on the frontier, so its graph is read too, to the UI's depth.
+    // The stub has no graph of a project, as an older server, so that of the claimed task, on
+    // the frontier, is read instead, to the UI's depth.
+    assert!(snapshot["graph"]["answered"].get("projects").is_none());
     let root = &snapshot["graph"]["answered"]["roots"][0];
     assert_eq!(root["root"], snapshot["tasks"][0]["id"], "{snapshot}");
     assert_eq!(root["links"][0]["to"], "mus-999");
@@ -105,8 +107,14 @@ fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
     };
     let (status, content, body) = body.map_or_else(
         || {
-            let problem = muster_api::Problem::new(muster_core::ExitCode::NotFound, "not here")
-                .expect("a problem");
+            // The router's own words for a path it doesn't serve.
+            let said = if path.starts_with("/v1/projects/") {
+                "no such route"
+            } else {
+                "not here"
+            };
+            let problem =
+                muster_api::Problem::new(muster_core::ExitCode::NotFound, said).expect("a problem");
             let text = serde_json::to_string(&problem).expect("JSON");
             ("404 Not Found", "application/problem+json", text)
         },

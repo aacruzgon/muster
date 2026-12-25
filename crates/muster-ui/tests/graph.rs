@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::tz::TimeZone;
 use muster::client::ClientError;
-use muster_api::{Graph, Problem, TaskView};
-use muster_core::{ExitCode, TaskId};
+use muster_api::{Graph, Problem, ProjectGraph, TaskView};
+use muster_core::{ExitCode, ProjectKey, TaskId};
 use muster_ui::canvas::{Canvas, Frame, Pixels, Target};
 use muster_ui::frontier::{self, GRAPH_ROOTS, GraphRead};
 use muster_ui::graphic::{CellSize, Graphic};
@@ -135,6 +135,102 @@ impl World {
             json!({ "root": root, "tasks": [], "links": links, "truncated": truncated }),
         )
         .unwrap()
+    }
+
+    /// `GET /v1/projects/{key}/graph?hops=`, from every open task of the project: those within
+    /// `hops` `blocks` links, the parents of all of them, and each epic's counts. Past `most`
+    /// tasks the last open ones are left out. What the view doesn't use is left at a default.
+    fn project_graph(&self, project: &ProjectKey, hops: u8, most: usize) -> ProjectGraph {
+        let row = |id: &str| self.tasks.iter().find(|t| t["id"] == id).unwrap();
+        let is_closed = |id: &str| row(id)["status"] == "closed";
+        let is_epic = |id: &str| row(id)["kind"] == "epic";
+        let prefix = format!("{project}-");
+        let mut nodes: BTreeSet<&str> = self
+            .tasks
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .filter(|id| id.starts_with(&prefix) && !is_closed(id))
+            .collect();
+        let truncated = nodes.len() > most;
+        nodes = nodes.into_iter().take(most).collect();
+        let kind = |of: &'static str| self.links.iter().filter(move |l| l.0 == of);
+        for _ in 0..hops {
+            let near = nodes.clone();
+            for (_, from, to) in kind("blocks") {
+                if near.contains(from.as_str()) || near.contains(to.as_str()) {
+                    nodes.extend([from.as_str(), to.as_str()]);
+                }
+            }
+        }
+        let parent = |id: &str| {
+            let mut found = kind("parent_of").filter(|l| l.2 == id);
+            found.next().map(|l| l.1.as_str())
+        };
+        for id in nodes.clone() {
+            let mut at = id;
+            while let Some(up) = parent(at) {
+                nodes.insert(up);
+                at = up;
+            }
+        }
+        let nearest = |id: &str| {
+            let mut at = parent(id);
+            while let Some(up) = at.filter(|up| !is_epic(up)) {
+                at = parent(up);
+            }
+            at.map(str::to_owned)
+        };
+        let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for id in self.tasks.iter().filter_map(|t| t["id"].as_str()) {
+            if let Some(epic) = nearest(id).filter(|_| !is_epic(id)) {
+                let (closed, total) = counts.entry(epic).or_default();
+                *closed += u32::from(is_closed(id));
+                *total += 1;
+            }
+        }
+        let tasks: Vec<Value> = nodes
+            .iter()
+            .map(|id| {
+                let mut task = json!({ "id": id, "title": "a task", "kind": row(id)["kind"],
+                    "status": row(id)["status"], "display": "waiting", "downstream_open": 0 });
+                if is_epic(id) {
+                    let (closed, total) = counts.get(*id).copied().unwrap_or_default();
+                    task["subtasks"] = json!({ "closed": closed, "total": total });
+                }
+                task
+            })
+            .collect();
+        let links: Vec<Value> = self
+            .links
+            .iter()
+            .filter(|(_, from, to)| nodes.contains(from.as_str()) && nodes.contains(to.as_str()))
+            .map(|(kind, from, to)| json!({ "kind": kind, "from": from, "to": to }))
+            .collect();
+        serde_json::from_value(json!({ "project": project, "tasks": tasks, "links": links,
+                                       "truncated": truncated }))
+        .unwrap()
+    }
+
+    /// The board with its projects' graphs read, and which were asked for: again from
+    /// `previous`, when there is one.
+    fn read_projects(&self, hops: u8, previous: Option<&GraphRead>) -> (Snapshot, Vec<String>) {
+        let mut asked = Vec::new();
+        let mut s = Snapshot::empty(NOW.parse().unwrap());
+        s.answered_at = Some(s.taken_at);
+        s.tasks = self.tasks();
+        s.ready = self.ready_ids();
+        let read = frontier::read_projects_with(
+            |project, hops| {
+                asked.push(format!("{project} {hops}"));
+                Ok(self.project_graph(project, hops, 2048))
+            },
+            &s.tasks,
+            s.taken_at,
+            hops,
+            previous,
+        );
+        s.graph = Some(Answer::of(read));
+        (s, asked)
     }
 
     fn tasks(&self) -> Vec<TaskView> {
@@ -1095,4 +1191,182 @@ fn a_waiting_task_names_the_open_blockers_it_waits_for() {
         ..Options::default()
     };
     has(&page(&s, 171, &options), "blocked by mus-2 ");
+}
+
+/// What the two ways to read a board must agree on: each open task's downstream count, the
+/// critical path, the ranking, each band's closed count and that nothing is missing.
+fn figures(s: &Snapshot) -> Vec<String> {
+    let model = Model::new(s, s.taken_at, TimeZone::UTC);
+    let f = frontier::frontier(&model, 2, false);
+    let mut out = vec![
+        format!("critical {:?}", f.critical),
+        format!("unread {} of {}", f.unread, f.open),
+        format!("cut {} epics {}", f.truncated, f.epics_known),
+    ];
+    let ranked = f.leverage.iter();
+    out.extend(ranked.map(|(t, d, n)| format!("{} {d:?} unblocks {n}", t.id)));
+    for band in f.bands.iter().chain(&f.elsewhere) {
+        let epic = band.epic.map(|e| e.id.to_string());
+        out.push(format!("{epic:?} {} {:?}", band.project, band.closed));
+    }
+    out.sort();
+    out
+}
+
+/// On random boards, the projects' graphs give the figures the tasks' graphs give, and draw at
+/// least the open tasks those draw.
+#[test]
+fn a_boards_figures_are_the_same_from_projects_as_from_tasks() {
+    let mut state = 0x5eed_u64;
+    let mut below = move |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    for case in 0..300 {
+        let mut w = World::default();
+        let mut closed = BTreeSet::new();
+        let n = 16;
+        // The tasks an open one blocks, or whose parent is deferred, aren't ready.
+        let mut waits = BTreeSet::new();
+        for from in 1..=n {
+            if below(3) == 0 {
+                closed.insert(from);
+            }
+            for to in from + 1..=n {
+                if below(7) == 0 {
+                    w.blocks(from, to);
+                    if !closed.contains(&from) {
+                        waits.insert(to);
+                    }
+                }
+            }
+        }
+        for t in 1..=n {
+            if closed.contains(&t) {
+                w.closed(t, "task", if below(2) == 0 { RECENT } else { OLD });
+            } else if waits.contains(&t) {
+                w.open(t);
+            } else if below(3) == 0 {
+                w.claimed(t);
+            } else {
+                w.ready(t);
+            }
+            if below(3) > 0 {
+                w.parent(100 + below(3), t);
+            }
+        }
+        w.task(100, &json!({ "kind": "epic" }))
+            .task(101, &json!({ "kind": "epic" }))
+            .closed(102, "epic", OLD);
+        let by_task = w.snapshot();
+        let (by_project, asked) = w.read_projects(2, None);
+        assert_eq!(asked, ["mus 2"]);
+        assert_eq!(figures(&by_project), figures(&by_task), "board {case}");
+    }
+}
+
+#[test]
+fn a_projects_graph_is_read_again_only_when_it_or_one_it_is_linked_with_changed() {
+    let mut w = World::default();
+    // Two projects linked by a parent, and one on its own.
+    w.task(1, &json!({ "kind": "epic" })).ready(2);
+    let other = |w: &mut World, id: &str, rev: usize, status: &str| {
+        w.open(900);
+        let task = w.tasks.last_mut().unwrap();
+        (task["id"], task["rev"], task["status"]) = (json!(id), json!(rev), json!(status));
+        if status == "closed" {
+            task["outcome"] = json!("done");
+        }
+    };
+    other(&mut w, "uwb-1", 3, "open");
+    other(&mut w, "gfs-1", 3, "open");
+    w.links
+        .push(("parent_of", "mus-1".to_owned(), "uwb-1".to_owned()));
+    let (mut s, asked) = w.read_projects(2, None);
+    assert_eq!(asked, ["gfs 2", "mus 2", "uwb 2"]);
+    let first = answered(&mut s).clone();
+    let again = |w: &World, hops| w.read_projects(hops, Some(&first)).1;
+    assert_eq!(again(&w, 2), [""; 0]);
+    // Fewer hops are in what was read; more are not.
+    assert_eq!(again(&w, 1), [""; 0]);
+    assert_eq!(again(&w, 3), ["gfs 3", "mus 3", "uwb 3"]);
+    // A task of the project alone.
+    let gfs = w.tasks.len() - 1;
+    w.tasks[gfs]["rev"] = json!(4);
+    assert_eq!(again(&w, 2), ["gfs 2"]);
+    w.tasks[gfs]["rev"] = json!(3);
+    // The last open task of a project under another's epic closes: that project is asked
+    // for no more, and the epic is counted again.
+    let uwb = gfs - 1;
+    w.tasks[uwb]["rev"] = json!(4);
+    w.tasks[uwb]["status"] = json!("closed");
+    w.tasks[uwb]["outcome"] = json!("done");
+    let (mut s, asked) = w.read_projects(2, Some(&first));
+    assert_eq!(asked, ["mus 2"]);
+    let mus = &answered(&mut s).projects[1];
+    assert_eq!(mus.epics[&"mus-1".parse().unwrap()], (1, 1));
+    // A new task.
+    w.open(3);
+    assert!(again(&w, 2).contains(&"mus 2".to_owned()));
+}
+
+#[test]
+fn what_a_projects_graph_left_out_or_a_failure_lost_is_said() {
+    let w = pairs(4);
+    let mut s = w.read_projects(2, None).0;
+    let read = |most: Option<usize>, previous: Option<&GraphRead>| {
+        frontier::read_projects_with(
+            |project, hops| {
+                most.map(|most| w.project_graph(project, hops, most))
+                    .ok_or_else(|| {
+                        let gone = Problem::new(ExitCode::Internal, "store gone").unwrap();
+                        ClientError::Server(gone)
+                    })
+            },
+            &w.tasks(),
+            NOW.parse().unwrap(),
+            2,
+            previous,
+        )
+    };
+    // Cut to the first two open tasks and what is near them.
+    s.graph = Some(Answer::of(read(Some(2), None)));
+    assert!(answered(&mut s).not_read > 0);
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "of 8 open tasks not read");
+        has(&page, "a large graph was cut short");
+    }
+    // With nothing read before, the failure is the answer; with something, it is kept.
+    assert!(read(None, None).is_err());
+    let mut whole = read(Some(100), None).unwrap();
+    assert_eq!(whole.not_read, 0);
+    whole.projects[0].revs.clear();
+    let kept = read(None, Some(&whole)).unwrap();
+    assert_eq!(kept.projects, whole.projects);
+    assert_eq!(kept.failure.as_deref(), Some("store gone"));
+    s.graph = Some(Answer::Answered(kept));
+    has(&page(&s, 171, &Options::default()), "links as of 17:42");
+}
+
+#[test]
+fn closed_work_that_was_left_out_is_said_and_qualifies_no_count() {
+    let mut w = World::default();
+    let mut s = w
+        .ready(1)
+        .open(2)
+        .open(3)
+        .chain(1, 3)
+        .read_projects(2, None)
+        .0;
+    answered(&mut s).projects[0].closed_truncated = true;
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "some closed work not read");
+        has(&page, "unblocks 2");
+        hasnt(&page, "unblocks 2+");
+        hasnt(&page, "no epic read");
+    }
 }
