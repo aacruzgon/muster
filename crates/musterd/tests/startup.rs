@@ -1221,7 +1221,8 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
         let Some(server) = migrated(Storage::Memory).await else {
             return;
         };
-        // Hold the real migration at its schema version check, after the export completed.
+        // Hold the real migration at its own schema version check, after the export completed:
+        // the second such read, since the first is for the export's name, before it.
         let (proxy, gate) = FaultProxy::start_gated(
             server.addr(),
             ProxyRequest::surreal_query("applied_at FROM schema_migration"),
@@ -1254,11 +1255,16 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
             .spawn()
             .unwrap();
         let reached_schema = tokio::time::timeout(Duration::from_secs(15), async {
-            while gate.arrived() == 0 {
-                if migration.try_wait().unwrap().is_some() {
-                    return false;
+            for read in 1..=2 {
+                while gate.arrived() < read {
+                    if migration.try_wait().unwrap().is_some() {
+                        return false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                if read == 1 {
+                    gate.release(1);
+                }
             }
             true
         })

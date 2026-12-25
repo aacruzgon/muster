@@ -7,6 +7,11 @@
 //! duration to what the files and this binary say. The namespace and database are defined
 //! only if they don't exist, so a restored database stays as it was.
 //!
+//! The first time it defines `muster_admin` in a database, it writes when in the user's
+//! comment, and keeps that when it runs again. An export holds no users, so the comment tells
+//! a database that was restored since from the one before the restore, which is how `migrate`
+//! knows which export to go back to ([`first_defined`]).
+//!
 //! The root password is `/etc/muster/root.pass`, which only root can read, so the command
 //! runs under `sudo`, with `--config` naming your `musterd.toml`: the users' password files
 //! are read from its directory. A single-user install keeps it in its own mode-700
@@ -16,6 +21,9 @@
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
+
+use jiff::Timestamp;
+use serde_json::Value;
 
 use crate::admin::error::AdminError;
 use crate::admin::sql::{Sql, SqlError};
@@ -63,23 +71,71 @@ fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// The statements, sent as one request.
-fn statements(users: &[(DatabaseUser, Secret)]) -> String {
-    let mut query = format!(
+/// The database's users as they are: its last statement's result is [`first_defined`]'s
+/// argument.
+pub(crate) const READ_USERS: &str = "RETURN (INFO FOR DB STRUCTURE).users";
+
+/// What `muster_admin`'s comment says before the time `define-users` first defined it.
+const FIRST_DEFINED: &str = "first defined ";
+
+/// When `define-users` first defined `muster_admin` in the database whose users are `users`
+/// ([`READ_USERS`]), as `20261225T091500.123Z`. `None` if there is no such user, or a
+/// `musterd` from before this was written defined it.
+pub(crate) fn first_defined(users: &Value) -> Option<&str> {
+    admin_in(users)?
+        .get("comment")?
+        .as_str()?
+        .strip_prefix(FIRST_DEFINED)
+        // It becomes part of a file's name.
+        .filter(|at| {
+            !at.is_empty()
+                && at
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b"TZ.".contains(&b))
+        })
+}
+
+/// `muster_admin` among `users`.
+fn admin_in(users: &Value) -> Option<&Value> {
+    users
+        .as_array()?
+        .iter()
+        .find(|user| user["name"] == MUSTER_ADMIN.name)
+}
+
+/// The namespace and the database, sent as one request, and the users the database has.
+fn database_statements() -> String {
+    format!(
         "DEFINE NAMESPACE IF NOT EXISTS {NAMESPACE}; USE NS {NAMESPACE}; \
-         DEFINE DATABASE IF NOT EXISTS {DATABASE} STRICT; USE DB {DATABASE};"
-    );
+         DEFINE DATABASE IF NOT EXISTS {DATABASE} STRICT; USE DB {DATABASE}; {READ_USERS};"
+    )
+}
+
+/// The users, sent as one request, with `first_defined` in `muster_admin`'s comment.
+fn user_statements(users: &[(DatabaseUser, Secret)], first_defined: Option<&str>) -> String {
+    let mut query = format!("USE NS {NAMESPACE}; USE DB {DATABASE};");
     for (user, password) in users {
         // Writing into a `String` doesn't fail.
         write!(
             query,
             " DEFINE USER OVERWRITE {name} ON DATABASE PASSWORD {password} ROLES {role} \
-             {TOKEN_DURATIONS};",
+             {TOKEN_DURATIONS}",
             name = user.name,
             password = literal(password.expose()),
             role = user.role,
         )
         .ok();
+        if let Some(at) = first_defined
+            && *user == MUSTER_ADMIN
+        {
+            write!(
+                query,
+                " COMMENT {}",
+                literal(&format!("{FIRST_DEFINED}{at}"))
+            )
+            .ok();
+        }
+        query.push(';');
     }
     query
 }
@@ -116,7 +172,14 @@ pub(crate) async fn run(
         .collect::<Result<Vec<_>, _>>()?;
     let endpoint = setup.endpoint()?;
     let sql = Sql::root(&endpoint, ROOT_USER, root.expose()).await?;
-    sql.query(&statements(&users))
+    let found = sql.query(&database_statements()).await?;
+    let found = found.last().ok_or(SqlError::Unexpected)?;
+    // A user from before the comment keeps none: a new one would say the database was restored.
+    let at = match admin_in(found) {
+        Some(_) => first_defined(found).map(str::to_owned),
+        None => Some(Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ").to_string()),
+    };
+    sql.query(&user_statements(&users, at.as_deref()))
         .await
         .map_err(|error| without_passwords(error, &users))?;
     write_line(
@@ -156,11 +219,12 @@ mod tests {
             .into_iter()
             .map(|user| (user, Secret::new("p")))
             .collect();
-        let query = statements(&users);
-        assert!(query.starts_with(
+        assert!(database_statements().starts_with(
             "DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; \
              DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main;"
         ));
+        let query = user_statements(&users, None);
+        assert!(query.starts_with("USE NS muster; USE DB main; DEFINE USER"));
         for (name, role) in [
             ("musterd", "EDITOR"),
             ("muster_admin", "OWNER"),
@@ -178,6 +242,24 @@ mod tests {
             muster_store::SessionPolicy::default().token_lifetime,
             std::time::Duration::from_hours(1)
         );
+    }
+
+    #[test]
+    fn only_a_time_define_users_wrote_is_read_back() {
+        let users = |comment: serde_json::Value| {
+            serde_json::json!([
+                {"name": "musterd", "comment": "first defined 20250101T000000.000Z"},
+                {"name": "muster_admin", "comment": comment},
+            ])
+        };
+        let at = "20261225T091500.123Z";
+        let written = users(format!("{FIRST_DEFINED}{at}").into());
+        assert_eq!(first_defined(&written), Some(at));
+        for other in ["", "ours", "first defined ", "first defined ../../x"] {
+            assert_eq!(first_defined(&users(other.into())), None, "{other}");
+        }
+        assert_eq!(first_defined(&users(serde_json::Value::Null)), None);
+        assert_eq!(first_defined(&serde_json::json!([])), None);
     }
 
     /// What a SurrealQL parser reads back from a literal [`literal`] wrote.

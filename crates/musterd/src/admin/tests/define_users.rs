@@ -9,13 +9,13 @@ use proptest::test_runner::{Config, RngSeed, TestRunner};
 
 use super::{Rig, chain, rows, server};
 use crate::admin::Admin;
-use crate::admin::define_users::USERS;
+use crate::admin::define_users::{READ_USERS, USERS, first_defined};
 use crate::admin::error::AdminError;
 use crate::admin::sql::SqlError;
 
 /// `define-users` with root's password at the default path, which the rig points at its own
 /// directory.
-const DEFINE_USERS: Admin = Admin::DefineUsers {
+pub(super) const DEFINE_USERS: Admin = Admin::DefineUsers {
     root_password_file: None,
 };
 
@@ -34,7 +34,7 @@ async fn signs_in(server: &ScratchServer, name: &str, password: &str) -> bool {
 }
 
 /// A bare server and a rig with a password for each user.
-async fn bare(passwords: [&str; 3]) -> Option<(ScratchServer, Rig)> {
+pub(super) async fn bare(passwords: [&str; 3]) -> Option<(ScratchServer, Rig)> {
     let server = server(Provision::Bare).await?;
     let rig = Rig::of(&server);
     for (user, password) in USERS.into_iter().zip(passwords) {
@@ -70,8 +70,10 @@ async fn an_empty_server_gets_the_strict_database_and_the_three_users_once_or_tw
     ] {
         let definition = users[name].as_str().unwrap();
         let tail = format!("ROLES {role} DURATION FOR TOKEN 1h, FOR SESSION NONE");
-        assert!(definition.ends_with(&tail), "{definition}");
+        assert!(definition.contains(&tail), "{definition}");
     }
+    let defined = rows(&server, READ_USERS).await;
+    let defined = first_defined(&defined).expect("the time it first defined them");
     for (user, password) in USERS.into_iter().zip(passwords) {
         assert!(
             signs_in(&server, user.name, password).await,
@@ -87,6 +89,8 @@ async fn an_empty_server_gets_the_strict_database_and_the_three_users_once_or_tw
     rig.run(DEFINE_USERS).await.ok();
     rig.run(DEFINE_USERS).await.ok();
     assert_eq!(rows(&server, "INFO FOR NS").await, namespace);
+    let kept = rows(&server, READ_USERS).await;
+    assert_eq!(first_defined(&kept), Some(defined), "still the first time");
     let again = rows(&server, "INFO FOR DB").await;
     assert_eq!(
         again["users"]
@@ -113,6 +117,25 @@ async fn an_empty_server_gets_the_strict_database_and_the_three_users_once_or_tw
     rig.run(DEFINE_USERS).await.ok();
     assert!(signs_in(&server, "musterd", "rotated").await);
     assert!(!signs_in(&server, "musterd", passwords[0]).await);
+}
+
+/// Users an older `musterd` defined say nothing of when, and a time written now would say the
+/// database was restored since its last export.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_that_say_no_first_time_are_given_none() {
+    let Some((server, rig)) = bare(["a", "b", "c"]).await else {
+        return;
+    };
+    server
+        .sql(
+            "DEFINE NAMESPACE muster; USE NS muster; DEFINE DATABASE main STRICT; USE DB main; \
+             DEFINE USER muster_admin ON DATABASE PASSWORD 'old' ROLES OWNER",
+        )
+        .await
+        .unwrap();
+    rig.run(DEFINE_USERS).await.ok();
+    assert_eq!(first_defined(&rows(&server, READ_USERS).await), None);
+    assert!(signs_in(&server, "muster_admin", "b").await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

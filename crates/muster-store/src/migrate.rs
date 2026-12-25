@@ -13,9 +13,11 @@
 //! - Each request of a file goes alone, outside any client-side transaction: 4.0.1 refuses a
 //!   `DEFINE INDEX` in the transaction that runs a named `ALTER FIELD ... MIGRATE`.
 //! - After each request of a migration it waits until the database has finished it: until no
-//!   table lists an unfinished `verification` (a named `ALTER FIELD ... MIGRATE` still
-//!   rewriting rows, which reads can't show) and every index is `ready`. So the next request
-//!   starts on finished rows, and the migration is recorded only once its last one is done.
+//!   table lists a rewrite's `progress` or an unfinished `verification` (a named `ALTER FIELD
+//!   ... MIGRATE` still rewriting rows, which reads can't show) and every index is `ready`. So
+//!   the next request starts on finished rows, and the migration is recorded only once its last
+//!   one is done. It never waits for a field to be listed as `guaranteed`, which 4.0.1 may
+//!   never do for a migration that has finished (GitHub #955).
 //! - Before its first request it waits the same way for what an earlier run, killed part way,
 //!   left running in the server. A build still running commits to the index's table, and on a
 //!   starved machine it can beat a request that removes the index at every one of 4.0.1's ten
@@ -539,8 +541,6 @@ struct TableDefinition {
     table: String,
     /// Each field's `DEFINE FIELD`, by name.
     fields: BTreeMap<String, String>,
-    /// The named migrations listed, each as its field and the generation it was defined at.
-    migrations: BTreeSet<(String, String)>,
 }
 
 impl TableDefinition {
@@ -548,36 +548,8 @@ impl TableDefinition {
         Self {
             table,
             fields: object_strings(info, "fields"),
-            migrations: named_migrations(info),
         }
     }
-}
-
-/// The named migrations `INFO FOR TABLE` lists (`{"field": "inbox_read", "generation": 3,
-/// "name": "agent_inbox_read"}`), each as its field and its generation, written out.
-fn named_migrations(info: &Value) -> BTreeSet<(String, String)> {
-    let Value::Object(table) = info else {
-        return BTreeSet::new();
-    };
-    let Some(Value::Object(migrations)) = table.get("migrations") else {
-        return BTreeSet::new();
-    };
-    let Some(Value::Array(entries)) = migrations.get("migrations") else {
-        return BTreeSet::new();
-    };
-    entries.iter().filter_map(migration_key).collect()
-}
-
-/// A named migration's field and its generation, written out: what tells it from another of
-/// the same field.
-fn migration_key(entry: &Value) -> Option<(String, String)> {
-    let Value::Object(entry) = entry else {
-        return None;
-    };
-    let Some(Value::String(field)) = entry.get("field") else {
-        return None;
-    };
-    Some((field.clone(), format!("{:?}", entry.get("generation"))))
 }
 
 async fn definitions(conn: &Connection) -> Result<Definitions, MigrateError> {
@@ -603,8 +575,6 @@ enum Scope {
         /// Whether the table's definition or its set of fields differs from before: what
         /// starts the check for keys no definition declares.
         table: bool,
-        /// The named migrations listed now that weren't before ([`migration_key`]).
-        migrations: BTreeSet<(String, String)>,
     },
 }
 
@@ -623,19 +593,6 @@ impl Scope {
                 .map(|(name, _)| name.clone())
                 .collect(),
             table: before.table != now.table || !before.fields.keys().eq(now.fields.keys()),
-            migrations: now
-                .migrations
-                .difference(&before.migrations)
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// Whether a named migration (its [`migration_key`]) is this request's.
-    fn judges_migration(&self, key: &(String, String)) -> bool {
-        match self {
-            Self::Everything => true,
-            Self::Changed { migrations, .. } => migrations.contains(key),
         }
     }
 
@@ -783,15 +740,6 @@ async fn busy_table(
             Progress::Running => {
                 busy.get_or_insert_with(|| table.clone());
             }
-            Progress::Unguaranteed => {
-                let mut res = conn
-                    .run_text(&format!("SELECT VALUE id FROM {} LIMIT 1", ident(&table)?))
-                    .await?;
-                let rows: Vec<Value> = res.take(0)?;
-                if !rows.is_empty() {
-                    busy.get_or_insert_with(|| table.clone());
-                }
-            }
             Progress::Failed { field, failures } => {
                 return Err(MigrateError::RowsDoNotFit {
                     version,
@@ -864,14 +812,6 @@ enum Progress {
     Done,
     /// A named migration is still rewriting rows, or a check is still running.
     Running,
-    /// Nothing running, but a named migration the request defined isn't listed as guaranteed
-    /// yet. 4.0.1 never lists it for a table with no rows (tested with R4's
-    /// `0004_notices.surql` on an empty `agent` table), where there is nothing to rewrite, so
-    /// the runner looks for a row before it waits. Nor does it list it once rows come later
-    /// (tested on 4.0.1: `inbox_read`, defined on an empty `agent`, stays unguaranteed after
-    /// agents are recorded and after a later `ALTER` of another field), so a named migration
-    /// of an earlier request is never waited for: that request's own wait covered it.
-    Unguaranteed,
     /// A check finished with rows that don't fit: a field's verification, or the
     /// undeclared-key check (`field` is `None`).
     Failed {
@@ -895,14 +835,24 @@ enum Stale {
 
 /// Whether `INFO FOR TABLE` shows a named migration still running, or a check that finished
 /// with failures, as far as `scope` makes them the request's; those it doesn't are to be
-/// checked again once nothing is running ([`Progress::Recheck`]). Running: its `migrations`
-/// object lists an unfinished `verification` entry, or a migrated field that isn't yet in
-/// `guaranteed` (docs/spikes/p0-6.md: `{"guaranteed":
-/// [], "migrations": [{"field": "report", ...}], "verification": [{"field": "report",
-/// "finished": false, ...}]}` until it completes), or an unfinished `undeclared` check. Failed:
-/// a `verification` entry or the `undeclared` check that is `finished` with `failures` above
-/// zero, which 4.0.1 keeps listing (tested: `DEFINE FIELD OVERWRITE a ON t TYPE int ASSERT
+/// checked again once nothing is running ([`Progress::Recheck`]).
+///
+/// Running: its `migrations` object lists a rewrite's `progress`, an unfinished `verification`
+/// entry (docs/spikes/p0-6.md: `{"progress": {"rewritten": 7424, ...}, "verification":
+/// [{"field": "note", "finished": false, ...}], "guaranteed": [], ...}` until it completes), or
+/// an unfinished `undeclared` check. 4.0.1 queues that work in the transaction that makes the
+/// change, and `INFO` counts what is queued, so a request that has returned is listed until the
+/// server has finished with it (`Transaction::get_tb_migration_job`).
+///
+/// Failed: a `verification` entry or the `undeclared` check that is `finished` with `failures`
+/// above zero, which 4.0.1 keeps listing (tested: `DEFINE FIELD OVERWRITE a ON t TYPE int ASSERT
 /// $value > 5` over a row holding 1 gives `{"failures": 1, "field": "a", "finished": true}`).
+///
+/// `guaranteed` says nothing about whether the work is done, so it isn't read. 4.0.1 withdraws
+/// every guarantee of a table when any of its fields changes, and checks only that field again,
+/// so a migrated field is never listed if the table's next `ALTER` or `REMOVE FIELD` lands after
+/// the server finished with it (GitHub #955). Nor does it list a field migrated while the table
+/// had no rows, one the table no longer defines, or one beneath another field.
 fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
     let Value::Object(table) = info else {
         return Progress::Done;
@@ -910,7 +860,10 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
     let Some(Value::Object(migrations)) = table.get("migrations") else {
         return Progress::Done;
     };
-    let mut running = false;
+    let mut running = !matches!(
+        migrations.get("progress"),
+        None | Some(Value::None | Value::Null)
+    );
     let mut stale = Vec::new();
     match migrations.get("verification") {
         Some(Value::Array(entries)) => {
@@ -962,35 +915,7 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
     if running {
         return Progress::Running;
     }
-    let guaranteed: BTreeSet<&str> = match migrations.get("guaranteed") {
-        Some(Value::Array(fields)) => fields
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect(),
-        _ => BTreeSet::new(),
-    };
-    // A `REMOVE FIELD` leaves an entry (`"remove address after 6"`) whose field the table no
-    // longer defines, and 4.0.1 never lists it as guaranteed (tested with R4's
-    // `0004_notices.surql`), so it isn't waited for. An answer without `fields` is judged by
-    // its entries alone.
-    let defined = |field: &str| match table.get("fields") {
-        Some(Value::Object(fields)) => fields.contains_key(field),
-        _ => true,
-    };
-    let unguaranteed = match migrations.get("migrations") {
-        Some(Value::Array(entries)) => entries.iter().filter_map(migration_key).any(|key| {
-            defined(key.0.as_str())
-                && !guaranteed.contains(key.0.as_str())
-                && scope.judges_migration(&key)
-        }),
-        _ => false,
-    };
-    if unguaranteed {
-        Progress::Unguaranteed
-    } else if stale.is_empty() {
+    if stale.is_empty() {
         Progress::Done
     } else {
         Progress::Recheck(stale)
@@ -1787,38 +1712,10 @@ mod tests {
         });
     }
 
-    /// After `REMOVE FIELD address`, 4.0.1 lists the removal and never guarantees it; the
-    /// field the table still defines is waited for as before (R4's `0004_notices`), and on a
-    /// table with no rows the runner looks before it waits.
+    /// A field migrated while its table was empty, which 4.0.1 never lists as guaranteed, isn't
+    /// waited for, and rows recorded later don't change that.
     #[test]
-    fn a_removed_field_is_never_waited_for() {
-        let removed = |guaranteed: serde_json::Value| {
-            Value::from_t(serde_json::json!({
-                "fields": {"agent": "DEFINE FIELD agent ON subscription TYPE string"},
-                "migrations": {
-                    "generation": 10,
-                    "guaranteed": guaranteed,
-                    "migrations": [
-                        {"field": "address", "generation": 7, "name": "remove address after 6"},
-                        {"field": "agent", "generation": 9, "name": "subscription_agent"}
-                    ]
-                }
-            }))
-        };
-        assert_eq!(
-            rewrite_state(&removed(serde_json::json!([])), &Scope::Everything),
-            Progress::Unguaranteed
-        );
-        assert_eq!(
-            rewrite_state(&removed(serde_json::json!(["agent"])), &Scope::Everything),
-            Progress::Done
-        );
-    }
-
-    /// A named migration that 4.0.1 never lists as guaranteed, defined while its table was
-    /// empty: the runner doesn't wait on the empty table, and waits once a row is there.
-    #[test]
-    fn an_unguaranteed_migration_is_waited_for_only_on_a_table_with_rows() {
+    fn a_migration_of_an_empty_table_is_not_waited_for() {
         run(|| async {
             let conn = conn().await;
             conn.run_text("DEFINE TABLE t SCHEMAFULL; DEFINE FIELD n ON t TYPE int;")
@@ -1832,25 +1729,15 @@ mod tests {
             )
             .await
             .unwrap();
-            let busy = |conn: &Connection| {
-                let conn = conn.clone();
-                let before = &before;
-                async move {
-                    let mut res = conn.run_text("INFO FOR TABLE t").await.unwrap();
-                    let info: Value = res.take(0).unwrap();
-                    let progress = rewrite_state(&info, &Scope::Everything);
-                    let busy = busy_table(&conn, SchemaVersion(2), before, &mut BTreeSet::new())
-                        .await
-                        .unwrap();
-                    (progress, busy)
-                }
-            };
-            assert_eq!(busy(&conn).await, (Progress::Unguaranteed, None));
+            settle(&conn, SchemaVersion(2), &before, quick())
+                .await
+                .unwrap();
             conn.run_text("CREATE t:1 SET n = 1").await.unwrap();
-            assert_eq!(
-                busy(&conn).await,
-                (Progress::Unguaranteed, Some("t".to_owned()))
-            );
+            settle(&conn, SchemaVersion(2), &before, quick())
+                .await
+                .unwrap();
+            let info = table_info(&conn, "t").await.unwrap().into_json_value();
+            assert_eq!(info["migrations"]["guaranteed"], serde_json::json!([]));
         });
     }
 
@@ -1859,7 +1746,7 @@ mod tests {
     /// another field of the table isn't held up by it (K12's `0005_agents.surql` over an
     /// `agent` table that was empty when `0004_notices.surql` defined `inbox_read`).
     #[test]
-    fn an_earlier_requests_unguaranteed_migration_is_not_waited_for() {
+    fn an_earlier_requests_migration_of_an_empty_table_is_not_waited_for() {
         run(|| async {
             let conn = conn().await;
             conn.run_text(
@@ -1882,12 +1769,86 @@ mod tests {
             // Settled, `k` is guaranteed and `n` still isn't, though the table has rows.
             let mut res = conn.run_text("INFO FOR TABLE t").await.unwrap();
             let info: Value = res.take(0).unwrap();
-            assert_eq!(
-                rewrite_state(&info, &Scope::Everything),
-                Progress::Unguaranteed
-            );
+            assert_eq!(rewrite_state(&info, &Scope::Everything), Progress::Done);
             let json = info.into_json_value();
             assert_eq!(json["migrations"]["guaranteed"], serde_json::json!(["k"]));
+        });
+    }
+
+    /// GitHub #955: 4.0.1 withdraws every field's guarantee on a table when one of its fields
+    /// changes, and checks only the field that changed. So when it finishes a request's named
+    /// migration before the request's next `ALTER` of the table, as `0004_notices.surql` lets
+    /// it on `subscription`, it never lists the migrated field as guaranteed again, and a
+    /// runner that waits for that waits until it gives up.
+    #[test]
+    fn a_guarantee_a_later_statement_withdraws_is_not_waited_for() {
+        run(|| async {
+            let conn = conn().await;
+            conn.run_text(
+                "DEFINE TABLE t SCHEMAFULL; DEFINE FIELD k ON t TYPE 'a' | 'b'; \
+                 DEFINE FIELD n ON t TYPE option<string>; \
+                 CREATE t:1 SET k = 'a', n = 'x'; CREATE t:2 SET k = 'b', n = 'y';",
+            )
+            .await
+            .unwrap();
+            let guaranteed = async || {
+                let info = table_info(&conn, "t").await.unwrap().into_json_value();
+                info["migrations"]["guaranteed"].clone()
+            };
+            // One request's two statements, with the server's job done in between.
+            let before = definitions(&conn).await.unwrap();
+            conn.run_text(
+                "ALTER FIELD n ON t TYPE string MIGRATE EXISTING ROWS AS t_n USING $value \
+                 FALLBACK '';",
+            )
+            .await
+            .unwrap();
+            let deadline = tokio::time::Instant::now() + quick().settle_timeout;
+            while !guaranteed()
+                .await
+                .as_array()
+                .is_some_and(|fields| fields.contains(&serde_json::json!("n")))
+            {
+                assert!(tokio::time::Instant::now() < deadline, "n isn't guaranteed");
+                tokio::time::sleep(quick().poll_every).await;
+            }
+            conn.run_text("ALTER FIELD k ON t TYPE 'a' | 'b' | 'c';")
+                .await
+                .unwrap();
+            settle(&conn, SchemaVersion(2), &before, quick())
+                .await
+                .unwrap();
+            assert_eq!(guaranteed().await, serde_json::json!(["k"]));
+        });
+    }
+
+    /// 4.0.1 lists no `verification` for a named migration of a field beneath another, only the
+    /// rewrite's `progress`, so that is waited for too.
+    #[test]
+    fn a_rewrite_with_no_verification_is_waited_for() {
+        run(|| async {
+            let conn = conn().await;
+            conn.run_text(
+                "DEFINE TABLE t SCHEMAFULL; DEFINE FIELD o ON t TYPE object; \
+                 DEFINE FIELD o.n ON t TYPE int; \
+                 INSERT INTO t array::map(array::range(0, 9000), |$n| { o: { n: $n } }) \
+                 RETURN NONE;",
+            )
+            .await
+            .unwrap();
+            let before = definitions(&conn).await.unwrap();
+            conn.run_text(
+                "ALTER FIELD o.n ON t TYPE string MIGRATE EXISTING ROWS AS t_o_n \
+                 USING <string> $value FALLBACK '';",
+            )
+            .await
+            .unwrap();
+            settle(&conn, SchemaVersion(2), &before, quick())
+                .await
+                .unwrap();
+            let info = table_info(&conn, "t").await.unwrap().into_json_value();
+            assert!(info["migrations"]["migrations"].is_array(), "{info}");
+            assert!(info["migrations"]["progress"].is_null(), "{info}");
         });
     }
 
@@ -1902,7 +1863,16 @@ mod tests {
                 "verification": [{"failures": 0, "field": "note", "finished": false}]
             }
         }));
-        let unverified = Value::from_t(serde_json::json!({
+        // A rewrite whose field has no verification of its own (one beneath another field).
+        let rewriting = Value::from_t(serde_json::json!({
+            "migrations": {
+                "guaranteed": [],
+                "migrations": [{"field": "note", "generation": 3, "name": "note_trim"}],
+                "progress": {"fallbacks": 0, "lap": 1, "rewritten": 0, "scanned": 0}
+            }
+        }));
+        // Finished, and the guarantee withdrawn since (GitHub #955).
+        let withdrawn = Value::from_t(serde_json::json!({
             "migrations": {
                 "guaranteed": [],
                 "migrations": [{"field": "note", "generation": 3, "name": "note_trim"}]
@@ -1922,8 +1892,12 @@ mod tests {
             Progress::Running
         );
         assert_eq!(
-            rewrite_state(&unverified, &Scope::Everything),
-            Progress::Unguaranteed
+            rewrite_state(&rewriting, &Scope::Everything),
+            Progress::Running
+        );
+        assert_eq!(
+            rewrite_state(&withdrawn, &Scope::Everything),
+            Progress::Done
         );
         assert_eq!(rewrite_state(&done, &Scope::Everything), Progress::Done);
         assert_eq!(rewrite_state(&none, &Scope::Everything), Progress::Done);
@@ -2008,7 +1982,6 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            migrations: BTreeSet::new(),
         };
         let before = def(&[("a", "TYPE int"), ("b", "TYPE int")], "SCHEMAFULL");
         let failed = |field: Option<&str>, failures| Progress::Failed {
@@ -2094,12 +2067,10 @@ mod tests {
         let schemafull = TableDefinition {
             table: "DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS NONE".to_owned(),
             fields: BTreeMap::new(),
-            migrations: BTreeSet::new(),
         };
         let schemaless = TableDefinition {
             table: "DEFINE TABLE t TYPE ANY SCHEMALESS PERMISSIONS NONE".to_owned(),
             fields: BTreeMap::new(),
-            migrations: BTreeSet::new(),
         };
         let info = |fields: serde_json::Value| Value::from_t(serde_json::json!({"fields": fields}));
         let one = info(serde_json::json!([

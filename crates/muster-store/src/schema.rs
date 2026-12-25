@@ -449,6 +449,7 @@ impl SchemaSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     use proptest::prelude::*;
@@ -610,6 +611,75 @@ mod tests {
                     && request.contains("FULLTEXT ANALYZER words BM25 CONCURRENTLY;"),
                 "{request}"
             );
+        }
+    }
+
+    /// The first field, as its table and its path, that `request` defines or alters twice.
+    fn field_changed_twice(request: &str) -> Option<(String, String)> {
+        let code: Vec<&str> = request
+            .lines()
+            .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let is = |word: Option<&&str>, keyword: &str| {
+            word.is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+        };
+        let mut seen = BTreeSet::new();
+        for (at, word) in code.iter().enumerate() {
+            let changes = is(Some(word), "DEFINE") || is(Some(word), "ALTER");
+            if !changes || !is(code.get(at + 1), "FIELD") {
+                continue;
+            }
+            // `[IF [NOT] EXISTS | OVERWRITE] <field> ON [TABLE] <table>`
+            let mut rest = code[at + 2..].iter().skip_while(|word| {
+                ["IF", "NOT", "EXISTS", "OVERWRITE"]
+                    .iter()
+                    .any(|keyword| word.eq_ignore_ascii_case(keyword))
+            });
+            let field = rest.next().expect("a field's name");
+            assert!(is(rest.next(), "ON"), "no ON after field {field}");
+            let table = rest
+                .find(|word| !word.eq_ignore_ascii_case("TABLE"))
+                .expect("a table's name")
+                .trim_end_matches(';');
+            let key = (table.to_owned(), (*field).to_owned());
+            if !seen.insert(key.clone()) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// 4.0.1 drops the check of the stored rows it queued for a field when the field is defined
+    /// again before the check runs, and queues no new one if the type, `FLEXIBLE` and `ASSERT`
+    /// are the same. The runner would then find nothing to wait for and record the migration
+    /// over rows that don't fit, so no request changes one field twice (schema/README.md).
+    #[test]
+    fn no_request_of_a_migration_changes_a_field_twice() {
+        for m in MIGRATIONS {
+            for (i, request) in m.requests().into_iter().enumerate() {
+                assert_eq!(
+                    field_changed_twice(request),
+                    None,
+                    "{}, request {i}: put the second change after a next-request line",
+                    m.name()
+                );
+            }
+        }
+        let n = Some(("t".to_owned(), "n".to_owned()));
+        for twice in [
+            "DEFINE FIELD OVERWRITE n ON t TYPE int ASSERT $value > 5;\n\
+             DEFINE FIELD OVERWRITE n ON t TYPE int DEFAULT 9 ASSERT $value > 5;",
+            "DEFINE FIELD IF NOT EXISTS n ON TABLE t; alter field n on t type int;",
+        ] {
+            assert_eq!(field_changed_twice(twice), n, "{twice}");
+        }
+        for once in [
+            "DEFINE FIELD n ON t TYPE int; DEFINE FIELD n ON u TYPE int; DEFINE FIELD n.a ON t;",
+            "DEFINE FIELD n ON t TYPE int;\n-- ALTER FIELD n ON t TYPE string;",
+            "REMOVE FIELD IF EXISTS n ON t; DEFINE FIELD n ON t TYPE int;",
+        ] {
+            assert_eq!(field_changed_twice(once), None, "{once}");
         }
     }
 
