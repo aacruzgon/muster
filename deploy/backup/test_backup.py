@@ -853,6 +853,24 @@ class SignalHandlingTests(unittest.TestCase):
         self.assertEqual(proc.returncode, -signal.SIGKILL)
 
 
+# Runs the script, and sends it the second argument's signal once `os.open` or `os.mkdir`, the
+# third, has made something in TMPDIR: Python's probe of the directory, or the work directory.
+SIGNAL_IN_MKDTEMP = """
+import os, runpy, signal, sys
+script, signum, call = sys.argv[1:4]
+sys.argv = [script, *sys.argv[4:]]
+real = getattr(os, call)
+def interrupted(path, *args, **kwargs):
+    made = real(path, *args, **kwargs)
+    if os.path.dirname(path) == os.environ["TMPDIR"]:
+        setattr(os, call, real)
+        signal.raise_signal(int(signum))
+    return made
+setattr(os, call, interrupted)
+runpy.run_path(script, run_name="__main__")
+"""
+
+
 class UnfinishedRunTests(unittest.TestCase):
     """Runs that take no export, or are stopped, with the script run as the unit runs it.
 
@@ -1072,6 +1090,22 @@ class UnfinishedRunTests(unittest.TestCase):
                     self._assert_no_export(f"stopped by {signum.name}")
                     # It ran nothing.
                     self.assertFalse(self.exports.exists())
+
+    def test_a_stop_as_the_work_directory_is_made_leaves_nothing_in_tmpdir(self) -> None:
+        for call in ("open", "mkdir"):
+            for signum in SENT_SIGNALS:
+                with self.subTest(call=call, signal=signum.name):
+                    shutil.rmtree(self.export_dir, ignore_errors=True)
+                    shutil.rmtree(self.work)
+                    self.work.mkdir()
+                    wrapper = ("-c", SIGNAL_IN_MKDTEMP, str(SCRIPT_PATH))
+                    proc = self._start(script=(*wrapper, str(int(signum)), call))
+                    _, stderr = proc.communicate(timeout=60)
+                    self.assertEqual(proc.returncode, 1, stderr)
+                    self.assertIn(f"muster-backup: stopped by {signum.name}", stderr)
+                    self.assertNotIn("Traceback", stderr)
+                    # That TMPDIR is empty included.
+                    self._assert_no_export(f"stopped by {signum.name}")
 
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends

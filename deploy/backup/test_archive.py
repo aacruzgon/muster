@@ -333,6 +333,24 @@ def quit_the_group_at(proc: subprocess.Popen, seen: Path) -> str:
     return seen.read_text().split()[0]
 
 
+# Runs the script, and sends it the second argument's signal once `os.open` or `os.mkdir`, the
+# third, has made something in TMPDIR: Python's probe of the directory, or the work directory.
+SIGNAL_IN_MKDTEMP = """
+import os, runpy, signal, sys
+script, signum, call = sys.argv[1:4]
+sys.argv = [script]
+real = getattr(os, call)
+def interrupted(path, *args, **kwargs):
+    made = real(path, *args, **kwargs)
+    if os.path.dirname(path) == os.environ["TMPDIR"]:
+        setattr(os, call, real)
+        signal.raise_signal(int(signum))
+    return made
+setattr(os, call, interrupted)
+runpy.run_path(script, run_name="__main__")
+"""
+
+
 class EndChildrenTests(unittest.TestCase):
     def setUp(self) -> None:
         self.addCleanup(ma._children.clear)
@@ -594,6 +612,41 @@ class CrashSafetyTests(unittest.TestCase):
                     signal=signum.name, by=send.__name__
                 ), tempfile.TemporaryDirectory() as tmp:
                     self._stopped_run(Path(tmp), signum, send)
+
+    def test_a_stop_as_the_work_directory_is_made_leaves_nothing_in_tmpdir(self) -> None:
+        for call in ("open", "mkdir"):
+            for signum in ma.STOP_SIGNALS:
+                if signum == signal.SIGQUIT and sys.platform != "linux":
+                    continue
+                with self.subTest(
+                    call=call, signal=signum.name
+                ), tempfile.TemporaryDirectory() as tmp:
+                    proc = self._signalled_run(Path(tmp), SIGNAL_IN_MKDTEMP, signum, call)
+                    self.assertEqual(proc.returncode, 128 + signum, proc.stderr)
+                    self.assertIn(f"archive-events: stopped by {signum.name}", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertEqual(list((Path(tmp) / "work").iterdir()), [])
+
+    def _signalled_run(
+        self, root: Path, wrapper: str, signum: signal.Signals, at: str
+    ) -> subprocess.CompletedProcess:
+        """A run of the script under `wrapper`, which sends it `signum` at `at`."""
+        work = root / "work"
+        work.mkdir()
+        env = {**self._env(root), "TMPDIR": str(work)}
+        previous = {each: signal.signal(each, signal.SIG_DFL) for each in ma.STOP_SIGNALS}
+        try:
+            return subprocess.run(
+                [sys.executable, "-I", "-c", wrapper, str(SCRIPT_PATH), str(int(signum)), at],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            for each, handler in previous.items():
+                signal.signal(each, handler)
 
     @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
     def test_a_run_that_ignores_sigquit_archives_and_its_command_cant_dump_core(self) -> None:

@@ -173,7 +173,8 @@ def _raise_terminated(signum: int, _frame: object) -> None:
 
 @contextlib.contextmanager
 def _defer_stop_signals() -> Iterator[None]:
-    """Delays raising `Terminated` while starting or reaping a child process.
+    """Delays raising `Terminated` while starting or reaping a child process, or making the
+    work directory.
 
     `subprocess.Popen` is not async-exception-safe: if a signal handler raises after
     `posix_spawn`/`_fork_exec` creates the child and before `Popen.__init__` returns
@@ -1211,8 +1212,11 @@ def _back_up(
     known["surrealdb_version"] = fetch_surreal_version(cfg.surreal_endpoint)
     token = signin_viewer(cfg.surreal_endpoint, password)
 
-    work_dir = Path(tempfile.mkdtemp(prefix="muster-backup-"))
-    work_dirs.append(work_dir)
+    # A stop waits until the folder is on the list of what to delete: one raised inside
+    # `mkdtemp` would leave it, or the file Python tries the directory with, behind.
+    with _defer_stop_signals():
+        work_dir = Path(tempfile.mkdtemp(prefix="muster-backup-"))
+        work_dirs.append(work_dir)
     os.chmod(work_dir, 0o700)
     try:
         export_path = work_dir / "export.surql"
