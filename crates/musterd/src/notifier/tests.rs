@@ -1098,12 +1098,7 @@ impl Fx {
 
     /// Waits until `who`'s inbox holds `n` notices, and a poll more to show no others come.
     async fn settle(&self, who: &str, n: usize) -> Vec<Notice> {
-        for _ in 0..100 {
-            if self.inbox(who).await.len() >= n {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        comes(async || self.inbox(who).await.len() >= n).await;
         tokio::time::sleep(Duration::from_millis(1_200)).await;
         self.inbox(who).await
     }
@@ -1461,39 +1456,41 @@ async fn a_lease_running_out_warns_its_holder_once_per_lease_end() {
 async fn a_long_poll_answers_when_a_notice_is_written() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
+    let clock = StoppedClock::new();
     let task = fx.task().await;
     let _ = fx.claim("mac:w1", &task).await;
-    fx.start();
+    clock.start(&mut fx).await;
     let state = fx.state.clone();
-    let wait = tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let inbox =
-            crate::inbox::read(&state, &agent("mac:w1"), None, Some("30s".parse().unwrap()))
+    let waiting = |after, wait: &str| {
+        let (state, wait) = (state.clone(), wait.parse().unwrap());
+        tokio::spawn(async move {
+            crate::inbox::read(&state, &agent("mac:w1"), after, Some(wait))
                 .await
-                .unwrap();
-        (inbox, started.elapsed())
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+                .unwrap()
+        })
+    };
+    let wait = waiting(None, "30s");
+    real_time(Duration::from_millis(500)).await;
+    assert!(!wait.is_finished(), "it waits until something happens");
     fx.note("mac:orch", &task).await;
-    let (inbox, took) = wait.await.unwrap();
+    // The clock moves one poll of the notifier's on, and the 30 s never run out.
+    clock.poll(&fx).await;
+    until("the long poll's answer", async || wait.is_finished()).await;
+    let inbox = wait.await.unwrap();
     assert_eq!(
         kinds(&inbox.notices),
         [(NoticeKind::NoteAdded, task.to_string())]
     );
-    assert!(took < Duration::from_secs(5), "{took:?}");
     // With nothing to answer, the wait runs out and answers nothing.
-    let started = std::time::Instant::now();
-    let after = inbox.notices[0].number;
-    let empty = crate::inbox::read(
-        &fx.state,
-        &agent("mac:w1"),
-        Some(after),
-        Some("1s".parse().unwrap()),
-    )
-    .await
-    .unwrap();
-    assert!(empty.notices.is_empty(), "expected nothing");
-    assert!(started.elapsed() >= Duration::from_secs(1));
+    let wait = waiting(Some(inbox.notices[0].number), "1s");
+    real_time(Duration::from_millis(500)).await;
+    assert!(!wait.is_finished(), "its second hasn't passed");
+    until("the wait to run out", async || {
+        clock.advance(Duration::from_secs(1)).await;
+        wait.is_finished()
+    })
+    .await;
+    assert!(wait.await.unwrap().notices.is_empty(), "expected nothing");
 }
 
 /// A stop ends a long poll at once, answering what there is, so a waiting `muster inbox` never
@@ -1502,34 +1499,29 @@ async fn a_long_poll_answers_when_a_notice_is_written() {
 #[tokio::test]
 async fn a_stop_ends_a_long_poll_at_once() {
     let fx = Fx::new().await;
-    let state = fx.state.clone();
-    let wait = tokio::spawn(async move {
-        crate::inbox::read(&state, &agent("mac:w1"), None, Some("60s".parse().unwrap())).await
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Its clock never moves, so no wait here runs out.
+    let _clock = StoppedClock::new();
+    let waiting = || {
+        let state = fx.state.clone();
+        tokio::spawn(async move {
+            crate::inbox::read(&state, &agent("mac:w1"), None, Some("60s".parse().unwrap())).await
+        })
+    };
+    let wait = waiting();
+    real_time(Duration::from_millis(200)).await;
     assert!(
         !wait.is_finished(),
         "the poll waits until something happens"
     );
     fx.state.stop();
-    let inbox = tokio::time::timeout(Duration::from_secs(5), wait)
-        .await
-        .expect("a stop ends the wait")
-        .unwrap()
-        .unwrap();
+    until("the stop to end the wait", async || wait.is_finished()).await;
+    let inbox = wait.await.unwrap().unwrap();
     assert!(inbox.notices.is_empty(), "expected nothing");
 
-    let started = std::time::Instant::now();
-    let inbox = crate::inbox::read(
-        &fx.state,
-        &agent("mac:w1"),
-        None,
-        Some("60s".parse().unwrap()),
-    )
-    .await
-    .unwrap();
+    let late = waiting();
+    until("a poll after the stop", async || late.is_finished()).await;
+    let inbox = late.await.unwrap().unwrap();
     assert!(inbox.notices.is_empty(), "expected nothing");
-    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 // ---- Pushes and the cursor ----------------------------------------------------------
@@ -1588,33 +1580,22 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
 }
 
 /// A batch goes out when its window ends, not at the next poll (#304): a notice the poll
-/// wrote is pushed a window later, not up to a second.
+/// wrote is pushed with the clock still short of the next one.
 #[tokio::test]
 async fn a_batch_is_pushed_when_its_window_ends_not_at_the_next_poll() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
+    let clock = StoppedClock::new();
     let log = rex_logging_pushes(&fx, "nobody");
     let task = fx.task().await;
     let _ = fx.claim("mac:w1", &task).await;
     fx.push_to_rex("mac:w1").await;
-    fx.start();
-    // The first poll is at the start; the note is read at the second, a second later.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    clock.start(&mut fx).await;
     fx.note("mac:orch", &task).await;
-    while fx.inbox("mac:w1").await.is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let told = std::time::Instant::now();
-    while pushes_in(&log).is_empty() {
-        assert!(told.elapsed() < Duration::from_secs(3), "no push");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // Its window is 200 ms; the next poll is a second after the one that read it.
-    assert!(
-        told.elapsed() < Duration::from_millis(700),
-        "{:?}",
-        told.elapsed()
-    );
+    clock.poll(&fx).await;
+    fx.told("mac:w1", 1).await;
+    clock.window_over_before_the_poll(&fx).await;
+    pushes_made(&log, 1).await;
 }
 
 /// The loop sleeps for what is left of the batch's window, no more and not nothing: a wait of
@@ -1993,6 +1974,18 @@ impl StoppedClock {
         self.poll(fx).await;
         self.poll(fx).await;
     }
+
+    /// As [`StoppedClock::window_over`], with no poll in between: only the loop's own timer
+    /// for the window ends it. The clock moves a window at a time, more than once in case the
+    /// window opened a moment after its notice could be read, and always short of the next poll.
+    async fn window_over_before_the_poll(&self, fx: &Fx) {
+        let window = Duration::try_from(fx.state.config().notifier_batch).unwrap();
+        assert!((window + Duration::from_millis(1)) * 4 < super::POLL);
+        for _ in 0..4 {
+            real_time(window + Duration::from_millis(1)).await;
+            self.advance(window).await;
+        }
+    }
 }
 
 /// Lets `wait` of real time pass, whether or not tokio's clock is stopped.
@@ -2002,17 +1995,22 @@ async fn real_time(wait: Duration) {
         .unwrap();
 }
 
-/// Waits in real time until `done`. The minute it gives up after is no part of what a test
-/// checks: it is for a `done` that never comes.
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+/// Waits in real time until `done`, and returns whether it came. The minute it gives up after
+/// is no part of what a test checks: it is for a `done` that never comes.
+async fn comes(mut done: impl AsyncFnMut() -> bool) -> bool {
     let started = std::time::Instant::now();
     while !done().await {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "still waiting for {what}"
-        );
+        if started.elapsed() >= Duration::from_secs(60) {
+            return false;
+        }
         real_time(Duration::from_millis(10)).await;
     }
+    true
+}
+
+/// Waits until `done` [`comes`], and fails if it doesn't.
+async fn until(what: &str, done: impl AsyncFnMut() -> bool) {
+    assert!(comes(done).await, "still waiting for {what}");
 }
 
 impl Fx {
@@ -2382,14 +2380,9 @@ impl Fx {
         }
     }
 
-    /// Waits until every owed push is `want`, ten seconds at most; what is owed then.
+    /// Waits until every owed push is `want`; what is owed then.
     async fn wait_all_owed(&self, want: &[(String, u64, u32)]) -> Vec<(String, u64, u32)> {
-        for _ in 0..200 {
-            if self.all_owed().await == want {
-                break;
-            }
-            real_time(Duration::from_millis(50)).await;
-        }
+        comes(async || self.all_owed().await == want).await;
         self.all_owed().await
     }
 }
@@ -2555,7 +2548,7 @@ async fn late_commit_in_a_burst(skew: impl Fn(u32) -> Option<SignedDuration>) {
     }
     let mut told = Vec::new();
     let mut stepped = false;
-    for _ in 0..600 {
+    comes(async || {
         told = fx.whole_inbox("mac:w1").await;
         if !stepped && told.len() >= 3_000 {
             stepped = true;
@@ -2563,11 +2556,9 @@ async fn late_commit_in_a_burst(skew: impl Fn(u32) -> Option<SignedDuration>) {
                 *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
             }
         }
-        if told.len() >= notes {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        told.len() >= notes
+    })
+    .await;
     assert!(
         fx.store
             .passed_hidden
@@ -2598,15 +2589,9 @@ async fn a_backlog_with_gaps_wider_than_the_span_moves_on() {
         fx.note("mac:orch", &task).await;
     }
     fx.start();
-    let mut told = Vec::new();
-    for _ in 0..100 {
-        told = fx.whole_inbox("mac:w1").await;
-        if told.len() >= notes {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(told.len(), notes, "every note told, within five seconds");
+    comes(async || fx.whole_inbox("mac:w1").await.len() >= notes).await;
+    let told = fx.whole_inbox("mac:w1").await;
+    assert_eq!(told.len(), notes, "every note told");
 }
 
 /// At a start with no cursor, nothing has been read yet, so the first catch-up goes back to
@@ -2659,14 +2644,8 @@ async fn a_late_commit_in_the_backlog_after_a_start_with_no_cursor_is_still_told
         .subscriptions_delay
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Duration::ZERO;
-    let mut told = Vec::new();
-    for _ in 0..200 {
-        told = fx.whole_inbox("mac:w1").await;
-        if told.len() >= notes {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    comes(async || fx.whole_inbox("mac:w1").await.len() >= notes).await;
+    let told = fx.whole_inbox("mac:w1").await;
     assert!(
         fx.store
             .passed_hidden
@@ -2783,14 +2762,8 @@ async fn a_commit_visible_3_5_s_after_its_stamp_is_still_told() {
         .read_delay
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Duration::ZERO;
-    let mut told = Vec::new();
-    for _ in 0..200 {
-        told = fx.whole_inbox("mac:w1").await;
-        if told.len() >= notes {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    comes(async || fx.whole_inbox("mac:w1").await.len() >= notes).await;
+    let told = fx.whole_inbox("mac:w1").await;
     assert!(
         fx.store
             .hidden
@@ -2838,12 +2811,7 @@ fn calls(path: &std::path::Path) -> Vec<String> {
 
 /// Waits until `path` holds `n` calls.
 async fn called(path: &std::path::Path, n: usize) -> Vec<String> {
-    for _ in 0..100 {
-        if calls(path).len() >= n {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    comes(async || calls(path).len() >= n).await;
     calls(path)
 }
 
@@ -2908,13 +2876,7 @@ impl Fx {
     }
 
     async fn wait_owed(&self, want: &[(String, u64, u32)]) -> Vec<(String, u64, u32)> {
-        for _ in 0..200 {
-            if self.owed().await == want {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        self.owed().await
+        self.wait_all_owed(want).await
     }
 }
 
@@ -3026,16 +2988,9 @@ async fn a_counter_that_cant_be_read_holds_back_no_new_notice() {
         pushed,
         [format!("mac:w2 [muster #{}] {task}: closed", closed.number)]
     );
-    for _ in 0..100 {
-        if fx.state.notices().owed_read_failures() >= u64::from(super::RETRY_READS) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        fx.state.notices().owed_read_failures(),
-        u64::from(super::RETRY_READS)
-    );
+    let failures = || fx.state.notices().owed_read_failures();
+    comes(async || failures() >= u64::from(super::RETRY_READS)).await;
+    assert_eq!(failures(), u64::from(super::RETRY_READS));
     let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
     assert_eq!(fx.wait_owed(&want).await, want);
     fx.store
@@ -3132,43 +3087,42 @@ async fn a_failed_push_is_tried_again_at_each_start_and_given_up_after_five() {
 async fn pushes_to_several_recipients_run_at_once_and_a_timeout_ends_the_batch() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    fx.state.notices().set_push_timeout(Duration::from_secs(5));
-    let log = stand_in(&fx, 0, Some("mac:w1"));
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
+    fx.state.notices().set_push_timeout(hang);
+    let log = rex_logging_pushes(&fx, "mac:w1");
     for who in ["mac:w1", "mac:w2"] {
         fx.push_to_rex(who).await;
         fx.watch(who, Some("uwb"), &[NoticeKind::Closed]).await;
     }
     let task = fx.task().await;
-    fx.start();
-    // The first poll saves the cursor past the setup; the close comes after it.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    clock.start(&mut fx).await;
+    // The cursor passes the setup; the close comes after it.
+    fx.all_passed().await;
     let before = read_cursor(&fx.cursor_path()).unwrap();
     fx.close("mac:orch", &task, Credential::Force).await;
-    // w2's push comes while w1's still hangs, so the cursor hasn't moved.
-    let pushed = called(&log, 1).await;
-    let told = fx.inbox("mac:w2").await;
-    assert_eq!(
-        pushed,
-        [format!(
-            "mac:w2 [muster #{}] {task}: closed",
-            told[0].number
-        )]
-    );
+    clock.poll(&fx).await;
+    fx.told("mac:w1", 1).await;
+    fx.told("mac:w2", 1).await;
+    clock.window_over(&fx).await;
+    pushes_made(&log, 2).await;
+    let w1 = fx.inbox("mac:w1").await[0].number;
+    let w2 = fx.inbox("mac:w2").await[0].number;
+    let mut pushed = pushes_in(&log);
+    pushed.sort();
+    let push = |who: &str, n| (who.to_owned(), vec![format!("[muster #{n}]")]);
+    assert_eq!(pushed, [push("mac:w1", w1), push("mac:w2", w2)]);
+    // w2's push ends while w1's still hangs, so the cursor hasn't moved.
+    let owed = |tries| [("mac:w1".to_owned(), w1.get(), tries)];
+    assert_eq!(fx.wait_owed(&owed(0)).await, owed(0));
     assert_eq!(read_cursor(&fx.cursor_path()).unwrap(), before);
-    let w1 = fx.inbox("mac:w1").await;
-    let owed = fx
-        .wait_owed(&[("mac:w1".to_owned(), w1[0].number.get(), 1)])
-        .await;
-    assert_eq!(owed, [("mac:w1".to_owned(), w1[0].number.get(), 1)]);
-    let mut saved = None;
-    for _ in 0..40 {
-        saved = read_cursor(&fx.cursor_path()).unwrap();
-        if saved != before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(saved > before, "the cursor moved once the batch ended");
+    clock.advance(hang).await;
+    assert_eq!(fx.wait_owed(&owed(1)).await, owed(1));
+    fx.all_passed().await;
+    assert!(
+        read_cursor(&fx.cursor_path()).unwrap() > before,
+        "the cursor moved once the batch ended"
+    );
 }
 
 /// Owed pushes that hang hold back no new notice: the retry runs beside the feed, so a close
@@ -3178,8 +3132,10 @@ async fn pushes_to_several_recipients_run_at_once_and_a_timeout_ends_the_batch()
 async fn owed_pushes_that_hang_hold_back_no_new_notice() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    fx.state.notices().set_push_timeout(Duration::from_secs(5));
-    let log = stand_in(&fx, 0, Some("mac:w1"));
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
+    fx.state.notices().set_push_timeout(hang);
+    let log = rex_logging_pushes(&fx, "mac:w1");
     for who in ["mac:w1", "mac:w2"] {
         fx.push_to_rex(who).await;
     }
@@ -3193,27 +3149,25 @@ async fn owed_pushes_that_hang_hold_back_no_new_notice() {
             fx.clock.now() - SignedDuration::from_secs(1),
         )
         .await;
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let closed_at = std::time::Instant::now();
+    clock.start(&mut fx).await;
+    pushes_made(&log, 1).await;
+    // The clock stops well short of the retry's timeout, so its push hangs throughout.
     fx.close("mac:orch", &task, Credential::Force).await;
-    let pushed = called(&log, 1).await;
+    clock.poll(&fx).await;
+    fx.told("mac:w2", 1).await;
+    clock.window_over(&fx).await;
+    pushes_made(&log, 2).await;
     let told = fx.inbox("mac:w2").await;
+    let push = |who: &str, n| (who.to_owned(), vec![format!("[muster #{n}]")]);
     assert_eq!(
-        pushed,
-        [format!(
-            "mac:w2 [muster #{}] {task}: closed",
-            told[0].number
-        )]
+        pushes_in(&log),
+        [push("mac:w1", owed.number), push("mac:w2", told[0].number)]
     );
-    assert!(
-        closed_at.elapsed() < Duration::from_secs(4),
-        "the new notice waited for the owed push: {:?}",
-        closed_at.elapsed()
-    );
+    let want = |tries| [("mac:w1".to_owned(), owed.number.get(), tries)];
+    assert_eq!(fx.wait_owed(&want(0)).await, want(0), "still hanging");
     // The hanging retry ends at its timeout, one more try counted.
-    let want = [("mac:w1".to_owned(), owed.number.get(), 1)];
-    assert_eq!(fx.wait_owed(&want).await, want);
+    clock.advance(hang).await;
+    assert_eq!(fx.wait_owed(&want(1)).await, want(1));
 }
 
 /// A store that can't list the owed pushes holds back no new notice either: the sweep gives
@@ -3222,6 +3176,7 @@ async fn owed_pushes_that_hang_hold_back_no_new_notice() {
 async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
+    let clock = StoppedClock::new();
     let log = stand_in(&fx, 0, None);
     fx.push_to_rex("mac:w2").await;
     fx.watch("mac:w2", Some("uwb"), &[NoticeKind::Closed]).await;
@@ -3237,12 +3192,15 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
     fx.store
         .owed_unreadable
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let closed_at = std::time::Instant::now();
+    clock.start(&mut fx).await;
     fx.close("mac:orch", &task, Credential::Force).await;
+    clock.poll(&fx).await;
+    fx.told("mac:w2", 2).await;
+    clock.window_over_before_the_poll(&fx).await;
     let pushed = called(&log, 1).await;
-    assert!(closed_at.elapsed() < Duration::from_secs(4));
+    // The sweep reads a poll apart, and has reads left: the push didn't wait for its last.
+    let failed = fx.state.notices().owed_read_failures();
+    assert!(failed < u64::from(super::RETRY_READS), "{failed}");
     let told = fx.inbox("mac:w2").await;
     let closed = told.last().unwrap();
     assert_ne!(closed.number, owed.number);
@@ -3250,16 +3208,10 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
         pushed,
         [format!("mac:w2 [muster #{}] {task}: closed", closed.number)]
     );
-    for _ in 0..100 {
-        if fx.state.notices().owed_read_failures() >= u64::from(super::RETRY_READS) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        fx.state.notices().owed_read_failures(),
-        u64::from(super::RETRY_READS)
-    );
+    clock.advance(super::POLL).await;
+    let failures = || fx.state.notices().owed_read_failures();
+    comes(async || failures() >= u64::from(super::RETRY_READS)).await;
+    assert_eq!(failures(), u64::from(super::RETRY_READS));
     // The close's push is settled once the stand-in has exited, a moment after its log.
     let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
     assert_eq!(fx.wait_owed(&want).await, want);
@@ -3469,17 +3421,21 @@ async fn a_push_that_fails_is_tried_again_while_the_notifier_runs() {
     fx.start();
     tokio::time::sleep(Duration::from_millis(300)).await;
     fx.close("mac:orch", &task, Credential::Force).await;
-    let _ = called(&log, 4).await;
-    let retry_failed = std::time::Instant::now();
+    // No later than the second failure, however late this sees it: the last look before it.
+    let mut retry_failed = std::time::Instant::now();
+    until("the second failure", async || {
+        let looked = std::time::Instant::now();
+        let failed = calls(&log).len() >= 4;
+        if !failed {
+            retry_failed = looked;
+        }
+        failed
+    })
+    .await;
     let closed = fx.inbox("mac:w1").await.pop().unwrap();
     let w1 = |tries| [("mac:w1".to_owned(), closed.number.get(), tries)];
     assert_eq!(fx.wait_owed(&w1(2)).await, w1(2));
-    for _ in 0..100 {
-        if calls(&log).len() >= 6 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = called(&log, 6).await;
     let waited = retry_failed.elapsed();
     assert!(
         waited >= Duration::from_millis(2_100),
@@ -3502,10 +3458,11 @@ async fn a_push_that_fails_is_tried_again_while_the_notifier_runs() {
 async fn a_push_that_goes_lets_the_owed_ones_follow_at_the_next_sweep() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    // A sweep every 200 ms, and a minute's wait after each push that fails.
+    // A sweep every 200 ms, and ten minutes' wait after each push that fails: far longer than
+    // this waits for the owed ones to follow.
     fx.state
         .notices()
-        .set_retry(schedule(200, &[60_000, 60_000, 60_000, 60_000]));
+        .set_retry(schedule(200, &[600_000, 600_000, 600_000, 600_000]));
     // The Mac sleeps through the first two pushes.
     let log = rex_counting(&fx, &[1, 2], &[]);
     fx.push_to_rex("mac:w1").await;
@@ -3526,9 +3483,7 @@ async fn a_push_that_goes_lets_the_owed_ones_follow_at_the_next_sweep() {
             assert_eq!(fx.wait_owed(&want).await, want, "after push {}", i + 1);
         }
     }
-    let woke = std::time::Instant::now();
     let pushed = called(&log, 9).await;
-    let followed = woke.elapsed();
     let line = |i: usize| format!("[muster #{}] {}: closed", numbers[i], tasks[i]);
     assert_eq!(
         pushed,
@@ -3543,9 +3498,8 @@ async fn a_push_that_goes_lets_the_owed_ones_follow_at_the_next_sweep() {
             line(1),
             "done".to_owned(),
         ],
-        "the owed ones followed {followed:?} after the push that went"
+        "the owed ones follow the push that went"
     );
-    assert!(followed < Duration::from_secs(5), "{followed:?}");
     assert_eq!(fx.wait_owed(&[]).await, []);
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     assert_eq!(calls(&log).len(), 9, "pushed again after it went");
@@ -3842,23 +3796,32 @@ async fn the_retry_pushes_what_a_failed_read_back_left_owed() {
     let extra = 150;
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    fx.state.notices().set_push_timeout(Duration::from_secs(3));
+    let clock = StoppedClock::new();
+    let hang = Duration::from_secs(20);
+    fx.state.notices().set_push_timeout(hang);
+    // A sweep a minute, and a minute's wait: past the two pushes that hang.
+    let minute = Duration::from_secs(60);
     fx.state
         .notices()
-        .set_retry(schedule(2_000, &[2_000, 2_000, 2_000, 2_000]));
+        .set_retry(schedule(60_000, &[60_000, 60_000, 60_000, 60_000]));
     // The first push hangs, and so does the first page read back.
     let log = rex_hanging_on(&fx, "mac:slow", &[1, 3]);
     let slow = fx.task().await;
     let _ = fx.claim("mac:slow", &slow).await;
     fx.push_to_rex("mac:slow").await;
-    fx.start();
-    tokio::time::sleep(Duration::from_millis(500)).await;
     fx.note("mac:orch", &slow).await;
+    clock.start(&mut fx).await;
+    fx.told("mac:slow", 1).await;
+    clock.window_over(&fx).await;
     pushes_made(&log, 1).await;
     for _ in 0..hold + extra {
         fx.note("mac:orch", &slow).await;
     }
+    clock.poll(&fx).await;
+    fx.told("mac:slow", 1 + hold + extra).await;
+    clock.window_over(&fx).await;
     let sizes = || -> Vec<usize> { pushes_in(&log).iter().map(|(_, n)| n.len()).collect() };
+    clock.advance(hang).await;
     pushes_made(&log, 3).await;
     assert_eq!(sizes(), [1, hold, hold], "the first page read back hangs");
     // The first push, the page that hung and the 50 after it, retried in pages, in order.
@@ -3875,14 +3838,15 @@ async fn the_retry_pushes_what_a_failed_read_back_left_owed() {
         .filter(|(i, _)| *i == 0 || *i > hold)
         .map(|(_, n)| format!("[muster #{n}]"))
         .collect();
-    for _ in 0..300 {
-        if pushes_in(&log).len() >= 5 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // It times out, and a sweep comes once the wait after it is over: moved past both at once,
+    // since the clock must then stand still for the retry's own pushes to end in time.
+    clock.advance(hang).await;
+    fx.all_passed().await;
+    assert_eq!(sizes(), [1, hold, hold], "none before the wait is over");
+    clock.advance(minute * 2).await;
+    pushes_made(&log, 5).await;
     assert_eq!(fx.wait_all_owed(&[]).await, []);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    clock.window_over(&fx).await;
     assert_eq!(sizes(), [1, hold, hold, hold, 1 + extra - hold]);
     let again: Vec<String> = pushes_in(&log)[3..]
         .iter()

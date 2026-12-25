@@ -491,6 +491,8 @@ pub struct Pusher {
     retry_at: Mutex<BTreeMap<AgentId, Instant>>,
     rex_program: OsString,
     timeout: Duration,
+    /// [`STDERR_GRACE`], but for a test that needs it longer or shorter.
+    stderr_grace: Duration,
 }
 
 /// Why the HTTP client couldn't be built.
@@ -521,6 +523,7 @@ impl Pusher {
             retry_at: Mutex::new(BTreeMap::new()),
             rex_program,
             timeout,
+            stderr_grace: STDERR_GRACE,
         })
     }
 
@@ -676,7 +679,7 @@ impl Pusher {
             Err(_) => return (Outcome::Timeout, None),
         };
         if let Some(reading) = reading {
-            let _ = tokio::time::timeout(STDERR_GRACE, reading).await;
+            let _ = tokio::time::timeout(self.stderr_grace, reading).await;
         }
         let tail = std::mem::take(&mut *tail.lock().unwrap_or_else(PoisonError::into_inner));
         tracing::debug!(%agent, ?status, "rex-agent tell failed");

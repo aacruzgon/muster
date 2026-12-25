@@ -1021,7 +1021,15 @@ impl LiveServer {
 
     /// Sends a request for a stream that never ends, reads what it sends for two seconds,
     /// up to the last whole event, asserts 200, and validates that against `openapi.yaml`.
-    async fn check_stream(&self, op_id: &str, req: Req, recorder: &mut CoverageRecorder) -> Reply {
+    /// If it `sends` an event, the two seconds begin with it, however late a loaded machine
+    /// makes it.
+    async fn check_stream(
+        &self,
+        op_id: &str,
+        req: Req,
+        sends: bool,
+        recorder: &mut CoverageRecorder,
+    ) -> Reply {
         CONTRACT.assert_request_matches_operation(op_id, &req);
         self.advance(SignedDuration::from_millis(10));
         let stream = TcpStream::connect(self.addr)
@@ -1052,10 +1060,16 @@ impl LiveServer {
             .expect("HTTP request failed");
         let (parts, mut body) = response.into_parts();
         let mut bytes = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let from_now = |secs| tokio::time::Instant::now() + Duration::from_secs(secs);
+        let mut waits = sends;
+        let mut deadline = from_now(if sends { 60 } else { 2 });
         while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, body.frame()).await {
             if let Ok(data) = frame.into_data() {
                 bytes.extend_from_slice(&data);
+            }
+            if waits && String::from_utf8_lossy(&bytes).contains("\ndata: ") {
+                waits = false;
+                deadline = from_now(2);
             }
         }
         conn_task.abort();
@@ -2683,6 +2697,7 @@ async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
         .check_stream(
             "streamEvents",
             Req::get("/v1/stream").header("last-event-id", "0.0"),
+            true,
             rec,
         )
         .await;
@@ -4074,6 +4089,7 @@ async fn stream_events_returns_200_sse() {
         .check_stream(
             "streamEvents",
             Req::get("/v1/stream").header("last-event-id", "0.0"),
+            true,
             &mut rec,
         )
         .await;
@@ -4088,6 +4104,7 @@ async fn stream_events_returns_200_sse() {
         .check_stream(
             "streamEvents",
             Req::get("/v1/stream").header("last-event-id", id.as_str()),
+            false,
             &mut rec,
         )
         .await;

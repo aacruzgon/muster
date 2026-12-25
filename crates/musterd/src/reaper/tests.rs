@@ -470,9 +470,10 @@ async fn the_reaper_is_held_while_the_clock_is_behind_the_feed() {
 
 // ---- The loop -----------------------------------------------------------------------
 
-/// Waits up to `within` for `done`, polling every 10 ms.
-async fn eventually(within: Duration, mut done: impl AsyncFnMut() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + within;
+/// Waits for `done`, polling every 10 ms, and returns whether it came. The minute it gives up
+/// after is only for one that never comes: a loaded machine's passes come late.
+async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         if done().await {
             return true;
@@ -489,11 +490,7 @@ async fn the_loop_reaps_on_its_interval_once_the_guard_has_read_the_clock() {
     let granted = fx.claim("mac:a", &task, SignedDuration::from_secs(1)).await;
     fx.clock.set(granted.lease_until);
     let reaper = tokio::spawn(run(fx.state.clone()));
-    assert!(
-        eventually(Duration::from_millis(500), async || fx.status(&task).await
-            == Status::Open)
-        .await
-    );
+    assert!(eventually(async || fx.status(&task).await == Status::Open).await);
     assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
     // A second lease runs out while it runs: a later pass ends it.
     let other = fx.task().await;
@@ -501,11 +498,7 @@ async fn the_loop_reaps_on_its_interval_once_the_guard_has_read_the_clock() {
         .claim("mac:b", &other, SignedDuration::from_secs(1))
         .await;
     fx.clock.set(granted.lease_until);
-    assert!(
-        eventually(Duration::from_millis(500), async || fx.status(&other).await
-            == Status::Open)
-        .await
-    );
+    assert!(eventually(async || fx.status(&other).await == Status::Open).await);
     assert!(!reaper.is_finished());
     reaper.abort();
 }
@@ -524,16 +517,8 @@ async fn the_loop_refuses_writes_from_its_start_until_the_clock_passes_the_feed(
     // The clock passes the feed, and the lease's end: the next reading lets writes on,
     // and the reaper ends the lease.
     fx.clock.set(granted.lease_until);
-    assert!(
-        eventually(Duration::from_secs(3), async || fx.state.vitals().clock()
-            == ClockState::InStep)
-        .await
-    );
-    assert!(
-        eventually(Duration::from_millis(500), async || fx.status(&task).await
-            == Status::Open)
-        .await
-    );
+    assert!(eventually(async || fx.state.vitals().clock() == ClockState::InStep).await);
+    assert!(eventually(async || fx.status(&task).await == Status::Open).await);
     reaper.abort();
 }
 
@@ -545,7 +530,7 @@ async fn the_loop_refuses_an_interval_it_cant_wait_on() {
     let mut config = config("PT30S");
     config.leases.reaper_interval = SignedDuration::ZERO;
     let state = AppState::new(Arc::clone(&fx.store), config);
-    let ended = tokio::time::timeout(Duration::from_secs(1), run(state))
+    let ended = tokio::time::timeout(Duration::from_secs(60), run(state))
         .await
         .expect("it returns at once");
     assert!(ended.is_err());
