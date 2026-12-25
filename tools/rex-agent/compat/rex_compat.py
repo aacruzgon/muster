@@ -256,6 +256,10 @@ class Scratch:
         self.config = os.path.join(self.home, ".config", "rex")
         self.server = None
         self.closing = False
+        self.agy = "compat-agy-" + os.path.basename(self.root)[5:]
+        # Where rex-agent puts that worker's hooks, outside the scratch folder.
+        self.agy_hooks = os.path.join(os.path.realpath("/var/tmp"), "zzz-rex-agent-hooks-%d" % os.getuid(),
+                                      self.agy)
         self.pids = []  # what the probes started, killed at the end if a check left it
         for d in ("run", "bin", "tmp", "home/.config/rex", "home/.local/bin", "home/.gemini/config",
                   "home/work"):
@@ -292,11 +296,23 @@ class Scratch:
             os.unlink(link)
         os.symlink(self.binary, link)
 
-    def run(self, *argv, env=None, timeout=60, stdin=None):
+    def run(self, *argv, env=None, timeout=60):
         if STOPPING.is_set() and not self.closing:
             raise Failed("interrupted")
-        return subprocess.run(argv, env=dict(self.env, **(env or {})), cwd=self.home, text=True,
-                              capture_output=True, timeout=timeout, input=stdin)
+        end = time.time() + timeout
+        with subprocess.Popen(argv, env=dict(self.env, **(env or {})), cwd=self.home, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            while True:
+                try:
+                    out, err = p.communicate(timeout=0.5)
+                    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    if STOPPING.is_set() and not self.closing:
+                        p.kill()
+                        raise Failed("interrupted")
+                    if time.time() > end:
+                        p.kill()
+                        raise subprocess.TimeoutExpired(argv, timeout)
 
     def rex(self, *args, autostart=False, **kw):
         return self.run(self.binary, *([] if autostart else ["--autostart=false"]), *args, **kw)
@@ -463,6 +479,7 @@ class Scratch:
         left = wait_for(lambda: not self.leftovers(), 5) or self.leftovers()
         if not keep:
             shutil.rmtree(self.root, ignore_errors=True)
+            shutil.rmtree(self.agy_hooks, ignore_errors=True)  # an interrupted check didn't close its worker
         return [] if left is True else left
 
 
@@ -638,7 +655,7 @@ def check_skill_agy(s, note):
     mine = {"mine": {"Stop": [{"type": "command", "command": "true"}]}}
     with open(user, "w") as f:
         json.dump(mine, f)
-    name = "compat-agy-%s" % os.path.basename(s.root)[5:]
+    name = s.agy
     s.rex_agent("spawn", "--agent", "agy", "--name", name, "--session", s.session(), "--cwd",
                 os.path.join(s.home, "work"), "--no-push", "a throwaway worker")
     try:

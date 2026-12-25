@@ -9,6 +9,8 @@ import importlib.util
 import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -88,6 +90,23 @@ class ConfinedTest(unittest.TestCase):
         self.assertRaises(rc.Failed, self.s.run, "true")
         self.s.closing = True
         self.assertEqual(self.s.run("true").returncode, 0)
+
+    def test_an_interrupted_run_ends_the_command_it_is_in(self):
+        self.addCleanup(rc.STOPPING.clear)
+        timer = threading.Timer(0.3, rc.STOPPING.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        began = time.time()
+        self.assertRaises(rc.Failed, self.s.run, "sleep", "5")
+        self.assertLess(time.time() - began, 3)
+
+    def test_the_end_removes_the_agy_worker_s_hooks_folder(self):
+        self.s.agy_hooks = os.path.join(self.s.root + "-hooks", self.s.agy)
+        self.addCleanup(shutil.rmtree, self.s.root + "-hooks", True)
+        os.makedirs(self.s.agy_hooks)
+        with mock.patch.object(self.s, "rex", side_effect=OSError):
+            self.assertEqual(self.s.close(), [])
+        self.assertFalse(os.path.exists(self.s.agy_hooks))
 
     def test_a_worker_gets_its_claim_only_after_its_last_hook(self):
         # A hook that found the claim would start the lease keeper that `status` is to start.
