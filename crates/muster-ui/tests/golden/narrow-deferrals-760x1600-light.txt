@@ -1,0 +1,57 @@
+  ◆ 2 need you   ● silent          ● live · 0 s 17:00
+ 7 working · ready 8 · blocked 2 · health ok · 2 warn
+
+ NEEDS YOU 2 ────────────────────────────────────────
+ ◆ uwb-142 blocked on you                       5h21m
+   Need measured heights of anchors 3 and 4; the CAD…
+   holds uwb-143, uwb-147
+
+ ◆ mus-61 blocked on you                        4h43m
+   read_password: strip every trailing newline (D3),…
+   holds mus-63
+
+ AGENTS 7 ───────────────────────────────────────────
+ ◑ uwb-fw-ota       uwb-151                □□□□ -4h15m
+   lease expired
+ ◑ pr71-audit       mus-96                 □□□□ -4h08m
+   lease expired
+ ◑ gfs-walk-timing  gfs-208                □□□□ -4h07m
+   lease expired
+ ◑ r4-notifier      mus-88                 □□□□ -4h06m
+   lease expired
+ ◑ codex-c4-run     mus-95                 □□□□ -4h05m
+   lease expired
+ ◑ k12-agents       mus-91                 □□□□ -4h04m
+   lease expired
+ ◑ d6-peer-modes    mus-92                 □□□□ -4h03m
+   lease expired
+ first responder mac:alancruz-ad · quiet 4h18m
+
+ HORIZON ────────────────────────────────────────────
+ now        2 need you
+ 18:00      mus-133 deferral ends
+ 2026-12-09 mus-132 deferral ends
+
+ VITALS gray = normal ───────────────────────────────
+ ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50
+ ▃▃▂▃▃▂▃▃  write p95 38 ms ≤ 100
+
+ WATCHING FOR YOU ───────────────────────────────────
+ answers 0 s · health watch ✓
+ push rex · inbox 2 unread
+
+ SINCE YOU LEFT ─────────────────────────────────────
+ not available yet · kept by the live view
+
+ BOARD ──────────────────────────────────────────────
+ gfs    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  142/164
+ mus    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  69/130
+ uwb    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  161/206
+
+
+
+
+
+
+
+  2   3   4   5   6   t   r   q  quit    at @overview

@@ -311,6 +311,18 @@ pub enum Attention {
     Waiting,
 }
 
+/// How much a screen says of when a deferral ends, past what [`Model::deferral_end`]
+/// always says: the date of one set as a date, and the year of one in another year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferralForm {
+    /// The clock: for the horizon, which looks a few hours ahead.
+    Clock,
+    /// The clock today, else the day: for the graph's note beside an id.
+    Day,
+    /// The day and the clock: for a list of deferrals, and a task in full.
+    Full,
+}
+
 /// Something the horizon knows will happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coming {
@@ -322,6 +334,9 @@ pub struct Coming {
     pub detail: String,
     /// Whether it needs a look.
     pub kind: ComingKind,
+    /// Whether it is a deferral ending, which may read as a date
+    /// ([`Model::coming_when`]).
+    pub deferral: bool,
 }
 
 /// How a horizon item is drawn.
@@ -680,6 +695,38 @@ impl<'a> Model<'a> {
         at.to_zoned_datetime(self.tz.clone())
             .strftime("%H:%M:%S")
             .to_string()
+    }
+
+    /// When a deferral ends, as every screen says it. One ending at midnight UTC was set
+    /// as a date (`muster defer --until 2027-06-30`, which is stored so) and reads as that
+    /// date, `2027-06-30`, in every time zone; west of UTC it ends the evening before.
+    /// Any other reads in the screen's time zone, with the year when that isn't this one.
+    pub fn deferral_end(&self, at: Timestamp, form: DeferralForm) -> String {
+        if at.as_second().rem_euclid(86_400) == 0 && at.subsec_nanosecond() == 0 {
+            return at.to_zoned_datetime(TimeZone::UTC).date().to_string();
+        }
+        let local = at.to_zoned_datetime(self.tz.clone());
+        let now = self.now.to_zoned_datetime(self.tz.clone());
+        let pattern = match form {
+            DeferralForm::Day if local.year() != now.year() => "%Y-%m-%d",
+            _ if local.year() != now.year() => "%Y-%m-%d %H:%M",
+            DeferralForm::Full => "%b %d %H:%M",
+            DeferralForm::Day if local.date() != now.date() => "%b %-d",
+            DeferralForm::Day | DeferralForm::Clock => "%H:%M",
+        };
+        local.strftime(pattern).to_string()
+    }
+
+    /// When the horizon's item `h` comes: `now`, its clock time, or a deferral's end as
+    /// [`Model::deferral_end`] says it.
+    pub fn coming_when(&self, h: &Coming) -> String {
+        if h.at == self.now {
+            "now".to_owned()
+        } else if h.deferral {
+            self.deferral_end(h.at, DeferralForm::Clock)
+        } else {
+            self.clock(h.at)
+        }
     }
 
     /// What a screen says of task `id`'s notes when this poll didn't read them, as they
@@ -1740,6 +1787,7 @@ fn horizon(
             what: need_you(needs_you.len()),
             detail: "answer, or they wait".to_owned(),
             kind: ComingKind::You,
+            deferral: false,
         });
     }
     for t in &snapshot.tasks {
@@ -1753,6 +1801,7 @@ fn horizon(
                 what: format!("{} lease ends", t.id),
                 detail: format!("{} · unless renewed", c.agent),
                 kind: ComingKind::Warn,
+                deferral: false,
             });
         }
         if t.status == Status::Open
@@ -1765,6 +1814,7 @@ fn horizon(
                 what: format!("{} deferral ends", t.id),
                 detail: t.title.as_str().to_owned(),
                 kind: ComingKind::Plain,
+                deferral: true,
             });
         }
     }

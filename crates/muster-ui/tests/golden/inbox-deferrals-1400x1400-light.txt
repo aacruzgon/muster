@@ -1,0 +1,50 @@
+ muster 1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief     ● live · 2 s  12:42:08
+  ◆ 2 need you    interrupts this hour 0 of 4 · queued 2 · shelving: not built    push: rex
+
+ SINCE YOUR LAST LOOK tiers not applied ────────────────────────    YOUR ATTENTION BUDGET default
+                                                                    interrupts
+                                                                    per hour    0 used of 4 · ISA…
+
+                                                                    mix, unread high         0%   0
+ ?              2              2              0                                 medium     100%   2
+ events         notices        queued         interrupts                        low          0%   0
+ Muster record… written to you tier · not ap… tier · not ap…                    bar = actual · ti…
+ notices to every inbox: not available yet
+                                                                    floods      none · over 10 in…
+                                                                    chatter     none · a check ch…
+
+ RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built│ EVERY INBOX muster_inbox_unread
+ kind         first to*reaches you when you responshelve*tier     │ not available: /metrics has no
+ ◆ blocked o… orchest… it can't decide… answer, … no     QUEUE    │ unread count
+ ● health fa… both     at once, unless… muster d… 1 h    INTER…   │ push target and last push per
+ ▲ health wa… orchest… still warn at y… schedule  yes    QUEUE    │ agent: not available yet · the
+ ✕ expired    orchest… twice in 6 h, s… look at … yes    QUEUE    │ API keeps them the agent's own
+ ● orchestra… UI rule  10 m silent wit… open its… no     INTER…   │ (DESIGN.md §8, item 6)
+ ● can't vou… UI rule  30 s without an… muster d… no     SCREEN   │
+ · health ok… orchest… never: a recove… —         —      RECORD   │ SHELVED AND SCHEDULED ─────────
+ · lease_exp… the hol… never: the hold… —         —      RECORD   │ ◷ mus-133 Dec 10 18:30 deferral
+ · ready/cla… orchest… never: debrief … —         —      RECORD   │ ◷ mus-132 def… 2027-01-07 12:42
+ ◆ ask · lat… orchest… escalated, or d… answer    no     QUEUE    │ ◷ uwb-150 … 2027-02-01 deferral
+ ◆ close gat… orchest… evidence short … approve,… no     QUEUE    │ ◷ mus-97 G… 2027-06-30 deferral
+ ▲ no_progre… orchest… second time for… look      yes    AMBIE…   │ not available yet · shelving, …
+ tiers, not applied: INTERRUPT would push · QUEUE would wait      │
+ * Design, not built: shelving, and the routing in gray under     │
+ first to (a holder's own notices do go to it alone). musterd     │
+ pushes each notice by your push target's own settings, whatever  │
+ its tier; a webhook's quiet hours hold a health fail unless it   │
+ sets quiet_allow_health_fail. Gray rows are kinds /v1 doesn't    │
+ write yet. Every item needs a response, or it is not sent: the   │
+ design's rule. AMBIENT strips and vitals · RECORD debrief only.  │
+                                                                  │
+ YOUR INBOX 2 unread as 2 items · read to #40 ────── ✓ all read   │
+ ◆ #42 11:38 blocked   uwb-142 · Need …  queue · still blocke… ✓  │
+ ◆ #41 12:16 blocked   mus-61 · read_p…  queue · still blocke… ✓  │
+                                                                  │
+                                                                  │
+                                                                  │
+                                                                  │
+                                                                  │
+                                                                  │
+                                                                  │
+                                                                  │
+  j k  move  ↵  open  n  next unread  m  read to here  M  all read  t   r   q  quit       at @inbox

@@ -13,7 +13,7 @@ use super::{
     more_marker, not_yet, push_words, responder_words, section, silent_lines, team, unread_words,
     window,
 };
-use crate::canvas::{Canvas, List, Pen, Pixels, Target};
+use crate::canvas::{Canvas, List, Pen, Pixels, Target, width};
 use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{
     Attention, ComingKind, Display, Freshness, HORIZON, Model, Orchestrator, Strip, short,
@@ -430,18 +430,18 @@ fn since_you_left(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 fn horizon(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     section(c, col.x, y, col.room, "HORIZON", &[]);
     let mut y = y + 1;
-    for h in m.horizon.iter().take(4) {
+    let listed = || m.horizon.iter().take(4);
+    let column = listed()
+        .map(|h| width(&m.coming_when(h)))
+        .fold(6, usize::max);
+    for h in listed() {
         let ink = match h.kind {
             ComingKind::You => Ink::You,
             ComingKind::Warn => Ink::Warn,
             ComingKind::Plain => Ink::Fg,
         };
-        let when = if h.at == m.now {
-            "now  ".to_owned()
-        } else {
-            m.clock(h.at)
-        };
-        let at = c.text(col.x, y, &format!("{when:<6} "), Pen::new(Ink::Fg3));
+        let when = m.coming_when(h);
+        let at = c.text(col.x, y, &format!("{when:<column$} "), Pen::new(Ink::Fg3));
         c.text_in(at, y, &h.what, col.end().saturating_sub(at), Pen::new(ink));
         y += 1;
     }

@@ -30,7 +30,7 @@ use super::{
     not_yet, push_words, responder_words, section, silent_lines, tab_row, team, unread_words,
     window, wrap,
 };
-use crate::canvas::{Canvas, List, Pen, Target, fit};
+use crate::canvas::{Canvas, List, Pen, Target, fit, width};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
 use crate::keys::tab;
 use crate::markdown;
@@ -504,7 +504,7 @@ fn calm_column(
     let at = c.text(x, y, "next known  ", Pen::new(Ink::Fg3));
     match next {
         Some(h) => {
-            let text = format!("{} {}", m.clock(h.at), h.what);
+            let text = format!("{} {}", m.coming_when(h), h.what);
             c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(Ink::Fg));
         }
         None => {
@@ -1762,17 +1762,18 @@ fn horizon(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, most: usize) -
         c.text(x, y, &none, Pen::new(Ink::Fg3));
         y += 1;
     }
-    for h in m.horizon.iter().take(most) {
+    // A date is wider than a clock time: the column takes the widest listed.
+    let listed = || m.horizon.iter().take(most);
+    let column = listed()
+        .map(|h| width(&m.coming_when(h)))
+        .fold(5, usize::max);
+    for h in listed() {
         let ink = match h.kind {
             ComingKind::You => Ink::You,
             ComingKind::Warn => Ink::Warn,
             ComingKind::Plain => Ink::Fg,
         };
-        let when = if h.at == m.now {
-            "now  ".to_owned()
-        } else {
-            m.clock(h.at)
-        };
+        let when = format!("{:<column$}", m.coming_when(h));
         let at = c.spans(
             x,
             y,
