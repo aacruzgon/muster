@@ -976,6 +976,7 @@ class UnansweredPaneCheckTest(DeliverBase):
             return real() + ticks[0]
 
         with mock.patch.object(self.ra, "pane_alive", check), \
+                mock.patch.object(self.ra, "PANE_GRACE", 0), \
                 mock.patch.object(self.ra, "Codex", Daemon), \
                 mock.patch.object(self.ra, "find_codex_thread", lambda *a: None), \
                 mock.patch.object(self.ra.time, "time", later if not daemon else real), \
