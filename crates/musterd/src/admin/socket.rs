@@ -1045,6 +1045,15 @@ mod tests {
         );
     }
 
+    /// So does the delete, which has two such transactions: the check of every id and the one
+    /// batch that a request's ids come to (about 170 of SurrealDB's own, in `MAX_REQUEST`).
+    #[test]
+    fn a_delete_ends_before_its_client_gives_up() {
+        assert!(
+            2 * muster_store::ARCHIVE_DELETE_TIMEOUT + super::CLIENT_TIMEOUT < super::REPLY_TIMEOUT
+        );
+    }
+
     #[tokio::test]
     async fn dropping_the_guard_unlocks_even_with_a_duplicate_descriptor() {
         let directory = tempfile::tempdir().unwrap();

@@ -1739,12 +1739,16 @@ impl SurrealStore {
     /// committed when it returns `Ok` (for a write), cancelled on any error, retried whole on
     /// a conflict. The whole call, retries included, has one deadline; a transaction still
     /// running when it passes is cancelled, and the call ends in [`TransactionTimedOut`].
-    async fn transact<T, F, Fut>(&self, access: Access, mut body: F) -> StoreResult<T>
+    async fn transact<T, F, Fut>(
+        &self,
+        access: Access,
+        deadline: Deadline,
+        mut body: F,
+    ) -> StoreResult<T>
     where
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        let deadline = self.deadline();
         let mut retries = Retries::new(self.shared.options.retry);
         loop {
             let session = self.session(deadline).await?;
@@ -1767,7 +1771,19 @@ impl SurrealStore {
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        self.transact(Access::ReadWrite, body).await
+        self.transact(Access::ReadWrite, self.deadline(), body)
+            .await
+    }
+
+    /// [`Self::write`] with `whole` for its deadline, rather than
+    /// [`ConnectOptions::transaction_timeout`]: the archive's delete.
+    pub(crate) async fn write_within<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        self.transact(Access::ReadWrite, Deadline::starting_now(whole), body)
+            .await
     }
 
     /// Runs `body` as one `BEGIN READ ONLY` transaction under the same policy.
@@ -1776,7 +1792,17 @@ impl SurrealStore {
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        self.transact(Access::ReadOnly, body).await
+        self.transact(Access::ReadOnly, self.deadline(), body).await
+    }
+
+    /// [`Self::read`] with `whole` for its deadline, as [`Self::write_within`].
+    pub(crate) async fn read_within<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        self.transact(Access::ReadOnly, Deadline::starting_now(whole), body)
+            .await
     }
 
     /// Runs `body` on one `BEGIN READ ONLY` transaction held for up to `whole`, for a read

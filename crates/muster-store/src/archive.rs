@@ -51,6 +51,11 @@ pub const ARCHIVE_SELECT_TIMEOUT: Duration = Duration::from_secs(24);
 /// `event` table, whole events included, so a run of events of tens of megabytes makes it slow
 /// (16 of 58 MB: 1.5 to 1.8 s; GitHub #530).
 const SELECT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long each transaction of the archive's delete may take, its retries included: the check
+/// of every id, then each batch's delete. More than a store call's
+/// [`crate::ConnectOptions::transaction_timeout`], since both read the events whole, and an
+/// event of 58 MB has taken a delete past it on a stalled machine (GitHub #530).
+pub const ARCHIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How many bytes the selection reads in one reply, from
 /// [`crate::ConnectOptions::max_reply`].
@@ -74,7 +79,7 @@ impl Budgets {
     }
 }
 
-/// How many events one delete transaction takes, well inside the transaction timeout.
+/// How many events one delete transaction takes, well inside [`ARCHIVE_DELETE_TIMEOUT`].
 const DELETE_BATCH: usize = 500;
 
 /// The verbs that record their task's status, as
@@ -341,7 +346,8 @@ where
 }
 
 /// [`crate::Store::delete_archived_events`]: checks every id in one read-only snapshot, then
-/// deletes them [`DELETE_BATCH`] at a time. Nothing but this delete removes an event and a
+/// deletes them [`DELETE_BATCH`] at a time, each transaction within
+/// [`ARCHIVE_DELETE_TIMEOUT`]. Nothing but this delete removes an event and a
 /// commit only adds later ones, so an id the check passed stays deletable; were it not, the
 /// guard would refuse its batch whole.
 pub(crate) async fn delete_archived_events(
@@ -366,7 +372,7 @@ pub(crate) async fn delete_archived_events(
 
     let checked = &batches;
     store
-        .read(|tx| async move {
+        .read_within(ARCHIVE_DELETE_TIMEOUT, |tx| async move {
             let result = async {
                 for batch in checked {
                     retained(&tx, batch, cutoff).await?;
@@ -381,7 +387,7 @@ pub(crate) async fn delete_archived_events(
     let mut deleted = 0_u64;
     for batch in &batches {
         let n = store
-            .write(|tx| async move {
+            .write_within(ARCHIVE_DELETE_TIMEOUT, |tx| async move {
                 let result = async {
                     // The marker and the clocks, then the batch again, in the transaction
                     // that deletes it: a refusal here is typed, not the guard's `THROW`.

@@ -776,6 +776,41 @@ fn a_run_of_large_events_is_archived_past_the_stores_deadline() {
     });
 }
 
+/// Each transaction of the delete has a deadline of its own, longer than a store call's: both
+/// its check and its delete read the events whole, and a stall took the delete of a 58 MB one
+/// past the call's 2 seconds. Each is held here for longer than the store's whole deadline.
+#[test]
+fn a_slow_delete_finishes_past_the_stores_deadline() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store().await else {
+            return;
+        };
+        // The check of every id, then the delete itself.
+        for (second, needle) in (0..).zip(["at >= $cutoff", "CREATE event_archive:run"]) {
+            let id = format!("old{second}");
+            seed_event_of_bytes(&server, &id, second, 1_000).await;
+            let (proxy, held) =
+                FaultProxy::start_gated(server.addr(), Request::surreal_query(needle))
+                    .await
+                    .unwrap();
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            options.transaction_timeout = DEADLINE;
+            let store = SurrealStore::open(options).await.unwrap();
+            let slow = async {
+                tokio::time::sleep(DEADLINE + Duration::from_millis(500)).await;
+                held.release(1 << 20);
+            };
+            let list = [EventId::new(id).unwrap()];
+            let (deleted, ()) =
+                tokio::join!(store.delete_archived_events(Timestamp::now(), &list), slow);
+            assert_eq!(deleted.expect(needle), 1);
+            assert!(held.arrived() > 0, "{needle}: held");
+        }
+    });
+}
+
 /// An event no reply can carry is refused by name, after the events before it are taken; the
 /// operator reads it over SurrealDB's HTTP API and deletes it by its id.
 #[test]
