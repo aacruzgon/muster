@@ -829,6 +829,9 @@ def main(argv: list[str] | None = None) -> int:
                     attempt(send_receipt, cfg)
             return 0 if result == "passed" else EXIT_NOT_VERIFIED
     except Stopped as stopped:
+        # A signal that came while a command was starting is raised before anything waits for
+        # it, so nothing else ends the copy's `ssh`, or the receipt's. No other can land now.
+        end_children()
         # After SIGHUP the terminal may be gone.
         with contextlib.suppress(OSError):
             log(f"stopped by {stopped.signal_name}")
