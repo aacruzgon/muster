@@ -183,7 +183,14 @@ fn each_operation_carries_the_body_and_response_the_table_names() {
 
         let body = &operation["requestBody"];
         match op.body {
-            Some(name) => assert_eq!(refs(&body["content"]), [schema(name)], "{}", op.id),
+            Some(name) => {
+                let mut expected = vec![schema(name)];
+                // Each format of an import has a body of its own; a plan's is only a string.
+                if op.id == "importTasks" {
+                    expected.insert(0, schema("BeadsIssue"));
+                }
+                assert_eq!(refs(&body["content"]), expected, "{}", op.id);
+            }
             None => assert!(body.is_null(), "{} has a body", op.id),
         }
 
@@ -410,7 +417,7 @@ fn each_operation_takes_its_query_parameters() {
         ),
         ("graphTask", vec![("depth", false)]),
         ("listEvents", vec![("after", false), ("limit", false)]),
-        ("importTasks", vec![("from", false)]),
+        ("importTasks", vec![("from", false), ("project", false)]),
         ("unsubscribe", vec![("project", false)]),
         ("listInbox", vec![("after", false), ("wait", false)]),
         ("listAgents", vec![("retired", false)]),
@@ -505,16 +512,26 @@ fn the_stream_and_the_export_describe_each_item() {
     let resume = parameters(&document, found["streamEvents"].operation, "header");
     assert_eq!(resume.get("Last-Event-ID"), Some(&false));
 
-    for media in [
-        &content("exportTasks")["application/x-ndjson"],
-        &found["importTasks"].operation["requestBody"]["content"]["application/x-ndjson"],
+    let export = &content("exportTasks")["application/x-ndjson"];
+    assert_eq!(
+        export["itemSchema"]["$ref"],
+        "#/components/schemas/ExportLine"
+    );
+    assert!(export["schema"].is_null(), "{export}");
+
+    // An import takes an export's lines, a Beads file's, or a plan, which is one text.
+    let import = &found["importTasks"].operation["requestBody"]["content"];
+    for (media, item) in [
+        ("application/x-ndjson", "ExportLine"),
+        ("application/x-beads-ndjson", "BeadsIssue"),
     ] {
         assert_eq!(
-            media["itemSchema"]["$ref"],
-            "#/components/schemas/ExportLine"
+            import[media]["itemSchema"]["$ref"],
+            format!("#/components/schemas/{item}")
         );
-        assert!(media["schema"].is_null(), "{media}");
+        assert!(import[media]["schema"].is_null(), "{import}");
     }
+    assert_eq!(import["text/markdown"]["schema"]["type"], "string");
 }
 
 /// Every `$ref` in `value`.

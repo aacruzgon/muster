@@ -1,4 +1,11 @@
-//! `POST /v1/import`: read a bounded JSONL file before opening the transaction.
+//! `POST /v1/import`: read a bounded file before opening the transaction. A Muster export is
+//! taken as it is; a Beads file and a Markdown plan are each converted here to one new
+//! project, so that every client gets the same tasks, a refusal names the line of the file
+//! the user has, and one transaction and one set of limits serve all three.
+
+mod beads;
+mod draft;
+mod markdown;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -8,8 +15,8 @@ use muster_api::{
     ProcedureBody, ProcedureView, RunView, ServesView, TaskView,
 };
 use muster_core::{
-    Blocked, ClaimEpoch, Decision, Link, Note, Project, Run, Serves, Status, StepEvidence, Task,
-    TaskRecord,
+    Blocked, ClaimEpoch, Decision, Link, Note, Project, ProjectKey, Run, Serves, Status,
+    StepEvidence, Task, TaskRecord,
 };
 use muster_store::{ImportFile, Imported, ProcedureVersion, Store};
 use serde::Deserialize;
@@ -17,6 +24,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use self::draft::Draft;
 use super::support::{MAX_BODY, Query, Seen, Write, bad_input, extract_write, reply, stored};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -40,12 +48,38 @@ pub(super) async fn import<S: Store + 'static>(
     request: Request,
 ) -> ApiResult<Response> {
     let format = query.one::<ImportFormat>("from")?.unwrap_or_default();
+    let project = query.one::<ProjectKey>("project")?;
     query.finish()?;
-    if format != ImportFormat::Muster {
-        return Err(bad_input("Beads import isn't built yet"));
-    }
-    let Write { ctx, body: file } =
-        extract_write(request, &state, MAX_IMPORT_BYTES, decode).await?;
+    let (ctx, file, left_out) = match (format, project) {
+        (ImportFormat::Muster, None) => {
+            let Write { ctx, body } =
+                extract_write(request, &state, MAX_IMPORT_BYTES, decode).await?;
+            (ctx, body, Vec::new())
+        }
+        (ImportFormat::Muster, Some(_)) => {
+            return Err(bad_input(
+                "a Muster export names its projects, so project is refused",
+            ));
+        }
+        (_, None) => {
+            return Err(bad_input(
+                "the file names no project: give project, the key of the one to create",
+            ));
+        }
+        (ImportFormat::Beads, Some(project)) => {
+            let read = |bytes: &[u8]| Ok((beads::read(bytes)?, digest(bytes)));
+            let Write { ctx, body } =
+                extract_write(request, &state, MAX_IMPORT_BYTES, read).await?;
+            let made = beads::convert(body, &ctx.agent, Draft::new(project, ctx.now))?;
+            (ctx, made.file, made.left_out)
+        }
+        (ImportFormat::Markdown, Some(project)) => {
+            let read = |bytes: &[u8]| Ok((markdown::read(bytes)?, digest(bytes)));
+            let Write { ctx, body } = extract_write(request, &state, MAX_BODY, read).await?;
+            let made = markdown::convert(&body, Draft::new(project, ctx.now))?;
+            (ctx, made.file, made.left_out)
+        }
+    };
     let tasks = u32::try_from(file.tasks.len()).map_err(|_| bad_input("too many tasks"))?;
     let notes = u32::try_from(file.notes.len()).map_err(|_| bad_input("too many notes"))?;
     let respond = stored(StatusCode::OK, move |result: &Imported| ImportReport {
@@ -54,6 +88,7 @@ pub(super) async fn import<S: Store + 'static>(
         notes,
         procedures: result.procedures,
         skipped_links: result.skipped_links.iter().map(LinkView::from).collect(),
+        left_out: left_out.clone(),
     });
     let written = state.store().import(&ctx, &file, &respond).await?;
     // The search index is built again, so it reads the import's new projects as one: on a
@@ -62,22 +97,62 @@ pub(super) async fn import<S: Store + 'static>(
     Ok(reply(written, &respond))
 }
 
+/// A file as a request hash covers it, when no typed form of it is kept.
+fn digest(bytes: &[u8]) -> Value {
+    Value::String(hex::encode(Sha256::digest(bytes)))
+}
+
+/// A refusal of the file, at the line that caused it.
+fn refused(line: usize, why: impl core::fmt::Display) -> ApiError {
+    bad_input(format!("line {line}: {why}"))
+}
+
+/// The history entries an import has written so far, of [`MAX_EVENTS`].
+#[derive(Debug, Default)]
+struct Room {
+    events: usize,
+}
+
+impl Room {
+    fn take(&mut self, line: usize, entries: usize) -> ApiResult<()> {
+        self.events += entries;
+        if self.events > MAX_EVENTS {
+            return Err(refused(
+                line,
+                format!(
+                    "an import writes at most {MAX_EVENTS} history entries, one for each task \
+                     and note, one more for a task's run and for its decisions, and two for \
+                     each link"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn room_for_task(file: &ImportFile) -> Result<(), String> {
+    if file.tasks.len() >= MAX_TASKS {
+        return Err(format!("an import takes at most {MAX_TASKS} tasks"));
+    }
+    Ok(())
+}
+
 /// Hash the re-encoded typed lines incrementally. JSON strings escape newlines, so
 /// framing by LF is unambiguous even for multiline bodies. No second JSON tree per file.
 pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
     let mut file = ImportFile::default();
     let mut hash = Sha256::new();
-    let mut events = 0;
+    let mut room = Room::default();
     for (i, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         let line = i + 1;
-        let refused = |why| bad_input(format!("line {line}: {why}"));
+        let refused = |why| refused(line, why);
         let record: ExportLine = parse(raw).map_err(refused)?;
         hash.update(
             serde_json::to_vec(&record)
                 .map_err(|_| ApiError::internal("couldn't encode import line"))?,
         );
         hash.update(b"\n");
-        events += match record {
+        let entries = match record {
             ExportLine::Project(_) | ExportLine::Procedure(_) | ExportLine::Unknown(_) => 0,
             ExportLine::Task(ref task) => {
                 1 + usize::from(task.procedure.is_some()) + usize::from(!task.decisions.is_empty())
@@ -85,13 +160,7 @@ pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
             ExportLine::Note(_) => 1,
             ExportLine::Link(_) => 2,
         };
-        if events > MAX_EVENTS {
-            return Err(bad_input(format!(
-                "line {line}: an import writes at most {MAX_EVENTS} history entries, one for \
-                 each task and note, one more for a task's run and for its decisions, and two \
-                 for each link"
-            )));
-        }
+        room.take(line, entries)?;
         if matches!(record, ExportLine::Procedure(_)) && raw.len() > MAX_PROCEDURE_LINE {
             return Err(refused(format!(
                 "a procedure takes at most {MAX_PROCEDURE_LINE} bytes"
@@ -126,9 +195,7 @@ fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> R
             },
         )),
         ExportLine::Task(t) => {
-            if file.tasks.len() >= MAX_TASKS {
-                return Err(format!("an import takes at most {MAX_TASKS} tasks"));
-            }
+            room_for_task(file)?;
             file.tasks.push((line, task(*t)?));
         }
         ExportLine::Note(n) => file.notes.push((
@@ -289,4 +356,12 @@ fn task(t: TaskView) -> Result<Task, String> {
         updated_at: t.updated_at,
     })
     .map_err(|e| e.to_string())
+}
+
+/// How many tasks a plan makes, for the tests that time it.
+#[cfg(test)]
+pub(super) fn converted_plan(text: &str) -> usize {
+    let draft = Draft::new("p".parse().unwrap(), jiff::Timestamp::UNIX_EPOCH);
+    let text = markdown::read(text.as_bytes()).unwrap();
+    markdown::convert(&text, draft).unwrap().file.tasks.len()
 }

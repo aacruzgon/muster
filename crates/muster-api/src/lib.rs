@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod beads;
 mod body;
 mod growing;
 mod machine;
@@ -15,6 +16,7 @@ mod view;
 /// Maximum size of one uncompressed Muster import file, in bytes.
 pub const MAX_IMPORT_BYTES: usize = 16 << 20;
 
+pub use beads::{BeadsComment, BeadsDependency, BeadsIssue};
 pub use body::{
     BlockBody, ClaimBody, CloseBody, CreateProjectBody, CreateTaskBody, DeferBody, EditTaskBody,
     ImportFormat, LinkBody, MapRepoBody, MarkReadBody, NextClaimBody, NoteBody, PushBody,
@@ -159,6 +161,9 @@ pub const INBOX_UNREAD_OTHER_LABEL: &str = "other";
     MarkReadBody,
     PushBody,
     ImportFormat,
+    BeadsIssue,
+    BeadsDependency,
+    BeadsComment,
     TaskList,
     SearchResults,
     SearchHitView,
