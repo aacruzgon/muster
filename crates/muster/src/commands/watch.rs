@@ -31,6 +31,8 @@ pub(super) const fn kind(k: NoticeArg) -> NoticeKind {
         NoticeArg::Expired => NoticeKind::Expired,
         NoticeArg::Claimed => NoticeKind::Claimed,
         NoticeArg::Health => NoticeKind::Health,
+        NoticeArg::Step => NoticeKind::Step,
+        NoticeArg::Decision => NoticeKind::Decision,
     }
 }
 
@@ -103,10 +105,25 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use clap::ValueEnum as _;
     use muster_api::{Growing, SubscriptionList, SubscriptionView};
     use muster_core::{ExitCode, NoticeKind};
 
     use crate::commands::shared::testing::{Env, Rig};
+
+    #[test]
+    fn every_kind_a_subscription_may_name_can_be_asked_for() {
+        let named: std::collections::BTreeSet<String> = crate::cli::NoticeArg::value_variants()
+            .iter()
+            .map(|&k| super::kind(k).to_string())
+            .collect();
+        let subscribable = NoticeKind::ALL
+            .into_iter()
+            .filter(|k| k.subscribable())
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(named, subscribable);
+    }
 
     #[test]
     fn watch_subscribes_the_caller_to_the_default_kinds_or_those_named() {

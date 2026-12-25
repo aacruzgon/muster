@@ -5,13 +5,15 @@ description: >-
   show, claim, renew, note, release, close, block, watch, inbox), what to do on each exit code,
   the worker's loop for a task it was given (MUSTER_TASK and MUSTER_TOKEN), the orchestrator's
   loop (muster ready, rex-agent spawn --task, audit, merge, rex-agent close --done or
-  muster close --force), working without Rex, and the rule that Muster's own tasks are mirrored
+  muster close --force), tasks that follow a procedure (muster step, muster decision, muster
+  procedure gate), working without Rex, and the rule that Muster's own tasks are mirrored
   by GitHub issues. Use whenever a task comes from Muster, a brief names a Muster task id
   (such as muster-34 or uwb-17), MUSTER_TASK is set, or you hand out, track or close work
   in Muster. - Trigger for: muster, Muster task, claim a task, what's ready, muster ready,
   muster close, muster note, muster block, lease lost, exit 4, MUSTER_TOKEN, MUSTER_TASK,
   rex-agent spawn --task, close the task, release the task, take a task back, force close,
-  muster run, muster watch, muster inbox, track this in Muster, file a task.
+  muster run, muster watch, muster inbox, muster step pass, step head, sent_back, muster decision
+  raise, procedure gate, track this in Muster, file a task.
 ---
 
 # Using Muster
@@ -42,6 +44,10 @@ what to do and links to them.
 - **Coming with R5's `rex-agent`:** workers pushed to by Rex and reading their inbox at every
   prompt, the orchestrator subscribed at each spawn, and a task column in `rex-agent status`.
   Until it is installed, run `muster inbox` yourself.
+- **Procedures** (2026-12-25): a task may follow a declared graph of steps whose gates `musterd`
+  enforces ([Procedures](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md)):
+  `muster procedure`, `muster step`, `muster decision`. A CLI or server from before them refuses
+  the commands; check `muster procedure --help` and `muster procedure list --project P`.
 - **Not built yet.**
   `muster import` takes only Muster's own export (`--from beads` isn't built). Check `muster --help` and the
   [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
@@ -84,9 +90,26 @@ the CLI sends `MUSTER_TOKEN` only for the task `MUSTER_TASK` names.
    - giving it back unfinished: `muster release "$MUSTER_TASK" --note - < why.md`.
 5. **Exit 4 from any of these:** stop work on the task and say so in your report.
 
+**If the task follows a procedure**, `muster show "$MUSTER_TASK"` prints its `run`: the procedure,
+the step it is at and the current head. Then the run closes the task, and `muster close` as `done`
+is refused. You finish by passing the `work` step you are at, with the evidence it needs
+(`muster procedure show NAME` lists it), one `--evidence KEY=VALUE` each, and your report:
+
+```sh
+muster step pass "$MUSTER_TASK" build --evidence pr=17 --evidence head=<full sha> \
+  --evidence branch=agent/w --report "<your report>"
+```
+
+Then stop: waiting is the run's job. A `sent_back` notice says that a later step failed and why:
+fix it and pass the step again. If you push anything else, report it:
+`muster step head "$MUSTER_TASK" --head <full sha>`. Ask the user with
+`muster decision raise "$MUSTER_TASK" --question "<text>"`; the answer comes as an `answered`
+notice. Never answer a decision addressed to `person`.
+
 A project may say that its tasks finish another way, and that overrides the brief's "close the
 task" line. **Muster's own tasks finish through a pull request:** the worker notes the PR
-number on the task and leaves it open, and the orchestrator closes it after the merge
+number on the task and leaves it open, and the orchestrator closes it after the merge; a task
+that follows `pr` passes `build`, as above, and its run closes it
 ([AGENTS.md](https://github.com/aacruzgon/muster/blob/main/AGENTS.md), the `muster-dev` skill).
 
 ## The orchestrator's loop
@@ -100,8 +123,9 @@ a project's settings `env`: every session there reads that, workers included. Wi
 `muster` calls are `<machine>:human`, the name Muster gives the person at the terminal, so your
 notes and closes read as the user's.
 Procedures ([ADR 0010](https://github.com/aacruzgon/muster/blob/main/docs/decisions/0010-procedures.md),
-accepted, not built yet) will let only an agent named `human` that names no launcher answer a decision for the user, so an
-orchestrator without `MUSTER_AGENT` would pass as the user there.
+[below](#a-task-that-follows-a-procedure)) let only an agent named `human` that names no launcher
+answer a decision for the user, so an orchestrator without `MUSTER_AGENT` would pass as the user
+there.
 
 **Watch each project you run.** Once in each session, list what you watch, then watch each
 project you run that the list doesn't name, or names for `health` alone:
@@ -169,14 +193,54 @@ you look like a worker of it.
    `muster block ID --force --on person --reason "<why>"`, then `muster unblock ID`. The worker
    gets exit 4 on its next call.
 
+### A task that follows a procedure
+
+In this repository that is `pr`, a code task from claim to merge
+([the PR lifecycle](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md#the-pr-lifecycle)).
+Each step passes on evidence that you or a worker reports. `musterd` never asks GitHub, so report
+only what you have looked at. Send `step` notices to yourself (`muster watch`, with every other
+kind you want kept, plus `--notice step`), and see every live run with
+`muster procedure list --runs`.
+
+| The run is at | You |
+| --- | --- |
+| (no run yet) | create the task with it: `muster create "<title>" --body - --procedure pr --evidence issue=<n>`, or `muster procedure start ID pr --evidence issue=<n>` |
+| `build` | spawn a worker as for any task; it passes the step itself. If it died after opening its pull request: `muster step pass ID build --force --evidence pr=<n> --evidence head=<sha> --evidence branch=<b> --report -` |
+| `ci` | read CI on the run's head, then `muster step pass ID ci --evidence head=<sha>` or `muster step fail ID ci --reason "<what failed>"` |
+| `audit` | the run made the audit task, ready: open its GitHub issue ([tracking rule](#tracking-rule)) and spawn the auditor ([below](#audit-tasks)). If the audit task was closed with no verdict, `muster step retry ID audit` makes another |
+| `decisions` | it waits for the user. Show them the question (`muster show ID`); only they answer it |
+| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge and the closed issue: the run ends and the task closes as `done` |
+| `issue` | the merge left the issue open: close it (`gh issue close <n>`) and run `tools/merge-pr ID` again |
+
+- **A push nobody reported** makes the run's head stale: `muster step head ID --head <sha>`. It goes
+  back to `ci`, and the audit it had is void.
+- **`muster close --outcome done` is refused while the run is live**, with `--force` too, and so is
+  `rex-agent close NAME --done`. Close the worker without `--done` once it has passed `build`.
+- **To leave the procedure:** `muster procedure detach ID --reason "<why>"`, then close the task by
+  hand. It is recorded, so do it only when the run can't go on.
+- **A breach** (a merge out of order, or of another head) ends the run and leaves the task open:
+  tell the user before you close it with `--force`.
+
 `--force` is for an orchestrator or a person, never a worker acting on its own task. The server
 can't tell them apart; it enforces only the machine token, the claim token and `--force`.
 
 ### Audit tasks
 
 For a project that audits (Muster does), the audit is a task, so its auditor is spawned as
-any worker is and reads its whole brief from Muster. The orchestrator creates it when the
-worker's pull request is ready (the procedure and the checklist are in
+any worker is and reads its whole brief from Muster.
+
+**The audit of a task that follows `pr`** is created by its run, ready, with its brief. Open its
+GitHub issue and link the two (the `gh` and `note` lines below), then spawn it with no `--base`:
+`rex-agent` starts the worktree at the pull request's head. Any kind of worker can audit (`--role`
+is a Claude worker's preset: give another kind `--agent` and `--model`). The auditor passes or fails the
+`audit` step, or reports the head it pushed, and then the run makes the next round's audit task
+([Verdicts](https://github.com/aacruzgon/muster/blob/main/docs/development/audit.md#verdicts)):
+
+```sh
+rex-agent spawn --task <audit task> --name audit-N --role deep -w
+```
+
+**Any other audit** the orchestrator creates when the worker's pull request is ready (the procedure and the checklist are in
 [Audit tasks](https://github.com/aacruzgon/muster/blob/main/docs/development/audit.md#audit-tasks)):
 
 ```sh

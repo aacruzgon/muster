@@ -339,8 +339,8 @@ pub enum ProcedureCommand {
     Start(ProcedureStartArgs),
     /// End a task's live run as detached, and leave the task as it is.
     Detach(ProcedureDetachArgs),
-    /// Exit 0 if the task's run could pass STEP now, every earlier gate passed for its head;
-    /// exit 1 with the reason otherwise. It writes nothing.
+    /// Exit 0 if you could pass STEP of the task's run now, every earlier gate passed for its
+    /// head; exit 1 with the reason otherwise. It writes nothing.
     Gate(ProcedureGateArgs),
 }
 
@@ -1029,6 +1029,10 @@ pub enum NoticeArg {
     /// A server check of `muster doctor` changed level, whatever the subscription's
     /// project. Only when named.
     Health,
+    /// A task's procedure run moved or ended. Only when named.
+    Step,
+    /// A decision addressed to `person` waits for its answer. Only when named.
+    Decision,
 }
 
 /// An edge's kind.

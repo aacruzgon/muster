@@ -157,6 +157,12 @@ class CodexPolicyTest(SpawnBase):
         got = self.spawn("--agent", "codex", "--model", "gpt-6.2-sol", "--effort", "high")
         self.assertEqual((got["model"], got["effort"]), ("gpt-6.2-sol", "high"))
 
+    def test_a_role_is_ignored_with_a_note_and_never_picks_a_claude_model(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            got = self.spawn("--agent", "codex", "--role", "deep")
+        self.assertEqual((got["model"], got["effort"]), ("gpt-6.2-astra", "high"))
+        self.assertIn("--role deep ignored", err.getvalue())
+
     def test_a_model_outside_the_list_is_refused_naming_the_allowed_ones(self):
         msg = self.refused_spawn("--agent", "codex", "--model", "gpt-6.2-terra")
         self.assertIn("gpt-6.2-terra", msg)

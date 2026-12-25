@@ -13,7 +13,7 @@ use muster_core::{
     DECISION_OPTIONS, DECISIONS, Decision, DecisionAddressee, DecisionError, EventVerb, Evidence,
     GateActor, GateError, HolderAction, HolderRefusal, LastClaim, LeaseLost, NotReady, Outcome,
     Priority, ProcedureDef, ProcedureError, Readiness, Revision, Run, RunEnd, RunError, Serves,
-    StepAction, StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState, Title,
+    StepAction, StepBy, StepChange, StepFacts, Task, TaskKind, TaskParts, TaskState, Title,
     answer_decision, check_decisions, check_gate, decide_holder_action, decide_step,
     raise_decision,
 };
@@ -897,7 +897,7 @@ fn a_gate_needs_every_earlier_pass_of_this_round_and_head() {
                 spawned: None,
                 now: world.parent.created_at,
             };
-            check_gate(&facts, "merge")
+            check_gate(&facts, &agent(REPORTER), None, "merge")
         };
         assert_eq!(gate(&world), Ok(()));
         damage(&mut world.run);
@@ -912,6 +912,56 @@ fn a_gate_needs_every_earlier_pass_of_this_round_and_head() {
         );
         assert_eq!(passed, Err(missing), "{what}");
     }
+}
+
+/// The gate answers its caller: what a step's `by` rule refuses, the read refuses too.
+#[test]
+fn a_gate_is_shut_to_a_caller_who_may_not_report_its_step() {
+    let asked = |world: &World, by: StepBy, caller: &str, launcher: Option<&str>| {
+        let mut definition = world.definition.clone();
+        let merge = definition.step.iter_mut().find(|s| s.name == "merge");
+        merge.unwrap().by = Some(by);
+        let facts = StepFacts {
+            task: &world.parent,
+            definition: &definition,
+            run: &world.run,
+            decisions: &[],
+            readiness: Readiness::Ready(ClaimMode::Fresh),
+            spawned: None,
+            now: world.parent.created_at,
+        };
+        check_gate(&facts, &agent(caller), launcher, "merge")
+    };
+    let world = World::at("merge", &sha(1));
+    assert!(
+        world.run.authors.contains(&agent(WORKER)),
+        "the holder of build"
+    );
+    for (by, caller, launcher, answer) in [
+        (StepBy::NotAuthor, WORKER, None, Err(GateError::Author)),
+        (StepBy::NotAuthor, REPORTER, None, Ok(())),
+        (StepBy::Anyone, WORKER, None, Ok(())),
+        (StepBy::Person, REPORTER, None, Err(GateError::Reporter)),
+        (StepBy::Person, "mac:human", None, Ok(())),
+        (
+            StepBy::Person,
+            "mac:human",
+            Some("rex-agent"),
+            Err(GateError::Reporter),
+        ),
+    ] {
+        assert_eq!(
+            asked(&world, by, caller, launcher),
+            answer,
+            "{by:?} {caller}"
+        );
+    }
+    // Where the run is comes first, whoever asks.
+    let early = World::at("ci", &sha(1));
+    assert!(matches!(
+        asked(&early, StepBy::NotAuthor, WORKER, None),
+        Err(GateError::WrongStep { .. })
+    ));
 }
 
 /// A person, an agent named `human` that no launcher started, answers any decision; an agent

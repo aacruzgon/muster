@@ -1,0 +1,65 @@
+# The life of a code task in this repository, from claim to merge (docs/procedures.md, "The PR
+# lifecycle"). Define it from the repository's root, since `body` is read relative to the current
+# directory:
+#
+#   muster procedure define procedures/pr.toml --project muster
+#
+# A definition never changes once defined. After an edit here or in pr-audit.md, define it again:
+# that makes the next version, which new runs follow, and a live run keeps its own.
+
+name = "pr"
+description = "A code task from claim to merge"
+head = "head"                     # the evidence field that names the run's current head
+on_new_head = "ci"                # a new head voids ci, audit and what follows
+
+[start]
+evidence = { issue = "int" }      # the task's GitHub issue
+
+# The worker's: its pull request is open and finished. The report closes the task at the end.
+[[step]]
+name = "build"
+kind = "work"
+evidence = { pr = "int", head = "sha", branch = "text" }
+next = "ci"
+
+# The orchestrator's, or a script's: every CI run on the head succeeded or was skipped.
+[[step]]
+name = "ci"
+kind = "check"
+by = "not_author"
+evidence = { head = "sha" }
+next = "audit"
+on_fail = "build"
+
+# The auditor's: a task of its own, which no author of the change can claim.
+[[step]]
+name = "audit"
+kind = "task"
+task = { title = "Audit PR #{pr}: {title}", labels = ["audit"], body = "procedures/pr-audit.md", exclude = "authors" }
+evidence = { head = "sha" }
+next = "decisions"
+on_fail = "build"
+
+# The user's: passes on its own once no decision on the task is open.
+[[step]]
+name = "decisions"
+kind = "decision"
+next = "merge"
+on_fail = "build"
+
+# The orchestrator's, through tools/merge-pr.
+[[step]]
+name = "merge"
+kind = "record"
+by = "not_author"
+evidence = { merge = "sha", head = "sha" }
+breach = true                     # an out-of-order merge is recorded as a breach, not refused
+next = "issue"
+
+# The orchestrator's, through tools/merge-pr too: the GitHub issue is closed. Passing it closes
+# the task.
+[[step]]
+name = "issue"
+kind = "record"
+by = "not_author"
+evidence = { issue_closed = "int" }
