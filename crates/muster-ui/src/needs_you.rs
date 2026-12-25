@@ -47,6 +47,9 @@ const SEGMENT: usize = 32;
 /// How long a signal waits for the records to be cleared, in a pane that takes no more output.
 const LEAVE_WITHIN: Duration = Duration::from_secs(1);
 
+/// How long after a resume the records are told again, so that a burst of them is one poll.
+const SETTLE: Duration = Duration::from_millis(100);
+
 /// Why a record needs you.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
@@ -74,10 +77,14 @@ pub struct Record {
 impl Record {
     fn new(id: &str, why: Why, title: &str, subject: &str, msg: &str) -> Self {
         // One line with no control characters, which would make a terminal refuse the report,
-        // and short enough for its message; and none that turn the text around them, since
-        // agents write it.
+        // and short enough for its message; and no marks or overrides of direction, which could
+        // show the line in another order, since agents write it. Hebrew and Arabic letters have
+        // a direction of their own and stay.
         let line = |text: &str| {
-            let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            let turns = |c| {
+                matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            };
             NoticeDetail::new(&text.replace(turns, ""))
                 .as_str()
                 .to_owned()
@@ -460,7 +467,11 @@ pub fn run(client: &Client, every: Duration) -> anyhow::Result<()> {
             calm = none && (calm || answered);
         }
         again = match resumes.recv_timeout(every) {
-            Ok(()) => true,
+            Ok(()) => {
+                thread::sleep(SETTLE);
+                while resumes.try_recv().is_ok() {}
+                true
+            }
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => bail!("the signals are no longer heard"),
         };

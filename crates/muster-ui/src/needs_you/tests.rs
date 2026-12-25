@@ -117,6 +117,12 @@ fn a_record_is_reported_once_and_cleared_on_its_own() {
     assert_eq!(rig.tasks(&board), [""; 0], "no heartbeat");
     board[0] = blocked(1, "person", "which one?");
     assert_eq!(rig.tasks(&board), ["+task/app-1 which one?"]);
+    board[0].title = task(9, &json!({})).title;
+    assert_eq!(rig.tasks(&board), ["+task/app-1 which one?"], "a new title");
+    assert_eq!(
+        rig.needs_you.told["muster/task/app-1"].title,
+        "app-1 task 9"
+    );
     board[0] = task(1, &json!({}));
     assert_eq!(rig.tasks(&board), ["-task/app-1"]);
     assert_eq!(rig.tasks(&[]), ["-task/app-2"]);
@@ -262,6 +268,18 @@ fn a_report_is_one_the_protocol_takes() {
         "c\u{2066}d\u{2069}",
     );
     assert_eq!((turned.title.as_str(), turned.msg.as_str()), ("ab", "cd"));
+    // Nor a lone mark of direction; the letters and joiners of such a script stay.
+    let marked = Record::new(
+        "health/x",
+        Why::Failed,
+        "\u{200f}שלום\u{200e} a",
+        "x",
+        "\u{61c}مرحبا می\u{200c}خواهم",
+    );
+    assert_eq!(
+        (marked.title.as_str(), marked.msg.as_str()),
+        ("שלום a", "مرحبا می\u{200c}خواهم")
+    );
     let long = "🦀".repeat(3000);
     let record = Record::new("health/x", Why::Failed, &long, &long, &long);
     assert!(record.title.len() <= TITLE_BYTES && record.title.ends_with("🦀…"));

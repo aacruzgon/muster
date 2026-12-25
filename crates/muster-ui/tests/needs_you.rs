@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,13 +18,16 @@ use serde_json::{Value, json};
 /// The report that clears every record of the program's.
 const CLEAR_ALL: &str = "\x1b]7501;app=muster:id=muster:state=clear\x1b\\";
 
-/// What the server answers: its tasks and its checks, as a test sets them.
+/// What the server answers: its tasks and its checks, as a test sets them. With no tasks at all
+/// (`null`) it is away: a 503.
 type Board = Arc<Mutex<(Value, Value)>>;
 
 struct Run {
     child: Child,
     master: File,
     out: Arc<Mutex<Vec<u8>>>,
+    /// How many requests the server has had.
+    asked: Arc<AtomicUsize>,
     /// Kept open, so that what the program wrote last can still be read once it has ended.
     _slave: File,
     _dir: tempfile::TempDir,
@@ -38,8 +42,11 @@ impl Run {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let served = Arc::clone(board);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::Relaxed);
                 let _ = answer(stream, &served);
             }
         });
@@ -67,6 +74,7 @@ impl Run {
             child,
             master,
             out: Arc::default(),
+            asked,
             _slave: slave,
             _dir: dir,
         }
@@ -158,6 +166,11 @@ fn answer(mut stream: TcpStream, board: &Board) -> std::io::Result<()> {
         header.clear();
     }
     let (tasks, checks) = board.lock().unwrap().clone();
+    if tasks.is_null() {
+        return stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+    }
     let body = if request.starts_with("GET /v1/doctor ") {
         json!({ "checks": checks })
     } else {
@@ -217,6 +230,23 @@ fn the_records_follow_the_server_and_go_with_the_program() {
     run.until_all_cleared();
 }
 
+/// No answer isn't calm: it says that nothing needs you once the server has said so.
+#[test]
+fn a_server_that_is_away_is_not_calm() {
+    let board: Board = Arc::new(Mutex::new((Value::Null, Value::Null)));
+    let run = Run::start(&board).read();
+    // Two requests a poll: the fifth is the third poll's, after two that had no answer.
+    let end = Instant::now() + Duration::from_secs(30);
+    while run.asked.load(Ordering::Relaxed) < 5 {
+        assert!(Instant::now() < end, "{:?}", run.sent());
+        thread::sleep(Duration::from_millis(5));
+    }
+    let calm = "nothing needs you";
+    assert_eq!(run.count(calm), 0, "{:?}", run.sent());
+    *board.lock().unwrap() = (json!([]), json!([]));
+    run.until(calm);
+}
+
 /// Ctrl-C and a closed terminal clear the records too, an `error` above all: a terminal keeps
 /// that one after its program.
 #[test]
@@ -250,6 +280,26 @@ fn a_resumed_run_tells_its_records_again_at_once() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(run.count(CLEAR_ALL), 2, "{:?}", run.sent());
+}
+
+/// Resumes that come together are one poll and one report, not one each.
+#[test]
+fn a_burst_of_resumes_is_one_poll() {
+    let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
+    let run = Run::start_every(&board, "1h").read();
+    let waits = "muster/task/mus-61:state=blocked";
+    run.until(waits);
+    thread::sleep(Duration::from_millis(500));
+    let pid = Pid::from_child(&run.child);
+    for _ in 0..20 {
+        kill_process(pid, Signal::CONT).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_secs(2));
+    // The first poll's, the burst's, and one more if a busy machine stretched the burst.
+    let told = run.count(CLEAR_ALL);
+    assert!((2..=3).contains(&told), "{told}: {:?}", run.sent());
+    assert_eq!(run.count(waits), told, "{:?}", run.sent());
 }
 
 /// A pane that takes nothing holds the program in a write: a signal still ends it.
