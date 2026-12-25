@@ -11,7 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use muster_api::{PROBLEM_JSON, Problem};
 use muster_core::{ExitCode, TaskId};
-use muster_store::{Missing, StoreError};
+use muster_store::{MalformedTaskKeys, Missing, StoreError};
 
 use crate::compression::REQUEST_CODINGS;
 
@@ -73,13 +73,19 @@ impl From<Problem> for ApiError {
 
 impl From<StoreError> for ApiError {
     /// The store's error with the exit code it maps to ([`StoreError::exit_code`]). A
-    /// missing task is named in the problem's `task`.
+    /// missing task is named in the problem's `task`. Of a database failure's source the answer
+    /// tells only [`MalformedTaskKeys`], which names the records an operator has to remove.
     fn from(e: StoreError) -> Self {
         let task = match &e {
             StoreError::NotFound(Missing::Task(id)) => Some(id.clone()),
             _ => None,
         };
-        let error = Self::new(e.exit_code(), e.to_string());
+        let malformed = match &e {
+            StoreError::Unavailable(source) => source.downcast_ref::<MalformedTaskKeys>(),
+            _ => None,
+        };
+        let detail = malformed.map_or_else(|| e.to_string(), ToString::to_string);
+        let error = Self::new(e.exit_code(), detail);
         match task {
             Some(id) => error.with_task(id),
             None => error,
@@ -217,5 +223,19 @@ mod tests {
         let (_, _, problem) = read(ApiError::from(down).into_response()).await;
         assert_eq!(problem.code(), ExitCode::Unreachable);
         assert_eq!(problem.detail(), "database unavailable");
+    }
+
+    #[tokio::test]
+    async fn malformed_task_keys_are_named_to_the_caller() {
+        let bad = MalformedTaskKeys {
+            count: 50,
+            first: vec![r#"type::record('task', "odd")"#.to_owned()],
+        };
+        let e = StoreError::Unavailable(Box::new(bad.clone()));
+        let (status, _, problem) = read(ApiError::from(e).into_response()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.code(), ExitCode::Unreachable);
+        assert_eq!(problem.detail(), bad.to_string());
+        assert!(problem.detail().contains(r#"type::record('task', "odd")"#));
     }
 }

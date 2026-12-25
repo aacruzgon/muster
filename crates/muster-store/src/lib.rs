@@ -37,6 +37,7 @@ pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use import::{
     Existing, ImportError, ImportFile, ImportPlan, Imported, ProcedureKey, standing_events,
 };
+pub use read::MalformedTaskKeys;
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
     RetryPolicy, SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,

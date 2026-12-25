@@ -275,6 +275,48 @@ const READY_EVERYWHERE: &str = live_page!(
     " AND (defer_until = NONE OR defer_until <= $now)"
 );
 
+/// How many records [`MalformedTaskKeys`] names.
+const NAMED_KEYS: usize = 5;
+/// The most characters of a key it writes: a key written by hand can be any length.
+const KEY_CHARS: usize = 80;
+
+/// A whole page of the candidates across every project (200 for `ready`, 50 for a claim of the
+/// next ready task) on which no record's key is a project and a number, so there is nowhere to
+/// start the next page. Only SQL run by hand can write such a record. The source of
+/// [`StoreError::Unavailable`], which `musterd` answers as 503, exit 6, with this as its detail.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{count} task records in a row have keys that aren't a project and a number, too many to \
+     page past; the first {}: {}; docs/operations.md, \"Malformed task keys\", says how to find \
+     and remove them",
+    .first.len(),
+    .first.join(", ")
+)]
+pub struct MalformedTaskKeys {
+    /// How many records the page held.
+    pub count: usize,
+    /// The first of them in `ready`'s order, each as the SurrealQL that names it,
+    /// `type::record('task', "odd")`; a very long key is cut short, ending `…`.
+    pub first: Vec<String>,
+}
+
+impl MalformedTaskKeys {
+    fn of(page: &[serde_json::Value]) -> Self {
+        let name = |row: &serde_json::Value| {
+            let mut key = row["key"].to_string();
+            if let Some((end, _)) = key.char_indices().nth(KEY_CHARS) {
+                key.truncate(end);
+                key.push('…');
+            }
+            format!("type::record('task', {key})")
+        };
+        Self {
+            count: page.len(),
+            first: page.iter().take(NAMED_KEYS).map(name).collect(),
+        }
+    }
+}
+
 /// Where a page of the candidates across every project starts: after the last one of the page
 /// before, by its place in `ready`'s order.
 #[derive(Debug, Clone)]
@@ -309,16 +351,19 @@ impl LiveCursor {
 
     /// After the last candidate of `page` that has a place. A record whose key isn't a project and
     /// a number, which only SQL run by hand can write, has none: the next page reads it again, and
-    /// passes it over again. Only a whole page of them, one after another, is an error.
+    /// passes it over again. Only a whole page of them, one after another, is an error,
+    /// [`MalformedTaskKeys`], which names them.
     pub(crate) fn after_page(page: &[serde_json::Value]) -> Result<Self, Fail> {
-        let mut unplaced = None;
-        for row in page.iter().rev() {
-            match Self::after(row) {
-                Ok(after) => return Ok(after),
-                Err(e) => unplaced = Some(e),
-            }
+        if let Some(after) = page.iter().rev().find_map(|row| Self::after(row).ok()) {
+            return Ok(after);
         }
-        unplaced.map_or_else(Self::start, Err)
+        if page.is_empty() {
+            return Self::start();
+        }
+        let bad = MalformedTaskKeys::of(page);
+        // Here, since the notifier logs no more of its scan's error than "database unavailable".
+        tracing::error!(error = %bad, "a page of task candidates has nowhere to go on from");
+        Err(Fail::Store(StoreError::Unavailable(Box::new(bad))))
     }
 
     pub(crate) fn bind(&self, stmt: Stmt) -> Stmt {
@@ -1444,3 +1489,16 @@ mod status_index_tests;
 #[cfg(test)]
 #[path = "history_page_tests.rs"]
 mod history_page_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_malformed_key_is_cut_short_on_a_character_boundary() {
+        let page = [serde_json::json!({ "key": "é".repeat(1000) })];
+        let bad = MalformedTaskKeys::of(&page);
+        let cut = format!("type::record('task', \"{}…)", "é".repeat(KEY_CHARS - 1));
+        assert_eq!((bad.count, bad.first), (1, vec![cut]));
+    }
+}

@@ -47,13 +47,13 @@ use muster_core::{
     AgentId, BlockedOn, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
     GateError, IdempotencyKey, LastClaim, Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind,
     Outcome, Priority, ProjectKey, ProjectName, RenewMode, Repeat, Status, Task, TaskId, TaskKind,
-    Title,
+    Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
     BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions,
-    Connection, Credentials, Missing, NewNote, NewTask, Password, ReadyQuery, RequestHash, Store,
-    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
+    Connection, Credentials, MalformedTaskKeys, Missing, NewNote, NewTask, Password, ReadyQuery,
+    RequestHash, Store, StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -755,6 +755,128 @@ fn bad_keys_last_on_a_full_page_are_passed_over_by_a_claim_of_the_next_ready_tas
                 .unwrap(),
         );
         assert_eq!(g.task, good);
+    });
+}
+
+/// The SQL of docs/operations.md, "Malformed task keys": its two `sql` blocks, the query that
+/// finds such records and the line that deletes them.
+fn documented_sql() -> [String; 2] {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operations.md");
+    let docs = std::fs::read_to_string(path).unwrap();
+    let section = docs.split_once("\n## Malformed task keys\n").unwrap().1;
+    let section = section.split("\n## ").next().unwrap();
+    let blocks: Vec<String> = section
+        .split("```sql\n")
+        .skip(1)
+        .map(|b| b.split_once("```").unwrap().0.trim().to_owned())
+        .collect();
+    blocks.try_into().unwrap()
+}
+
+/// The error of a whole page of malformed keys, taken out of the store's "unavailable".
+fn malformed(e: &StoreError) -> &MalformedTaskKeys {
+    let StoreError::Unavailable(source) = e else {
+        panic!("{e:?}");
+    };
+    source.downcast_ref().unwrap_or_else(|| panic!("{e:?}"))
+}
+
+/// A whole page of records with malformed keys ends `ready` and a claim of the next ready task
+/// across every project in an error that names the first of them and how many the page held.
+/// The documented SQL then finds every one, deletes them past the delete guard and puts the
+/// guard back, after which both calls, the notifier's scan and the change feed work.
+#[test]
+fn a_full_page_of_malformed_keys_is_named_and_the_documented_sql_removes_them() {
+    run(|| async {
+        let Some((server, _)) = setup().await else {
+            return;
+        };
+        let store = patient(&server).await;
+        let good = create(&store, "good").await;
+        // Five first in `ready`'s order, the ones named; then more than a page of others.
+        let first = [
+            r#""odd""#,
+            "5",
+            r#"["uwb","x"]"#,
+            r#"["uwb",1.5]"#,
+            r#"["uwb"]"#,
+        ];
+        for key in first {
+            server
+                .sql(&format!(
+                    "CREATE type::record('task', {key}) SET project = project:uwb, \
+                     title = 'bad', priority = 0, rev = 1;"
+                ))
+                .await
+                .unwrap();
+        }
+        server
+            .sql(
+                "CREATE type::record('task', ['uwb', 1, 2]) SET project = project:uwb, \
+                 title = 'bad', priority = 1, rev = 1; \
+                 FOR $n IN 1..=200 { CREATE type::record('task', ['uwb', 'n' + <string> $n]) \
+                 SET project = project:uwb, title = 'bad', priority = 1, rev = 1; };",
+            )
+            .await
+            .unwrap();
+        let all = ReadyQuery {
+            project: None,
+            labels: BTreeSet::new(),
+            limit: core::num::NonZeroU32::MIN,
+        };
+        let mut want: Vec<String> = first
+            .iter()
+            .map(|key| format!("type::record('task', {key})"))
+            .collect();
+        want.sort();
+
+        let listed = store.ready(&all, t0()).await.unwrap_err();
+        let scanned = store.ready_revisions(t0()).await.unwrap_err();
+        let claimed = claim_err(&store, A, t0(), next_ready(None, &[])).await;
+        for (e, page) in [(&listed, 200), (&scanned, 200), (&claimed, 50)] {
+            let bad = malformed(e);
+            assert_eq!(bad.count, page);
+            let mut named = bad.first.clone();
+            named.sort();
+            assert_eq!(named, want);
+            assert!(bad.to_string().contains(&bad.first[0]), "{bad}");
+            assert_eq!(e.exit_code(), ExitCode::Unreachable);
+        }
+        for name in &want {
+            let found = one(&server, &format!("SELECT VALUE title FROM {name};")).await;
+            assert_eq!(found, json!(["bad"]), "{name} names its record");
+        }
+
+        let [find, delete] = documented_sql();
+        let found = one(&server, &find).await;
+        assert_eq!(found.as_array().unwrap().len(), 206, "{found}");
+        server.sql(&delete).await.unwrap();
+        assert_eq!(one(&server, &find).await, json!([]));
+        assert_eq!(store.schema_drift().await.unwrap(), []);
+        let guarded = server.sql(&format!("DELETE {};", record(&good))).await;
+        assert!(
+            format!("{guarded:?}").contains("tasks are never deleted"),
+            "{guarded:?}"
+        );
+        let ready = store.ready(&all, t0()).await.unwrap();
+        assert_eq!(ready.iter().map(|t| &t.id).collect::<Vec<_>>(), [&good]);
+        assert_eq!(store.ready_revisions(t0()).await.unwrap().len(), 1);
+        let g = fresh(
+            store
+                .claim(&at(A, t0()), next_ready(None, &[]), &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(g.task, good);
+        let feed = store
+            .changes_since(
+                Versionstamp::ZERO,
+                core::num::NonZeroU32::new(1000).unwrap(),
+            )
+            .await
+            .unwrap();
+        let claim = feed.iter().flat_map(|set| &set.entries).last().unwrap();
+        assert_eq!(claim.task.as_ref().unwrap().id, good);
     });
 }
 
