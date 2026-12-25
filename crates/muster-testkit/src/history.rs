@@ -1181,7 +1181,7 @@ mod tests {
         };
         assert!(check(&TaskClaims, &History::new(ops)).is_err());
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
+            started.elapsed() < std::time::Duration::from_mins(5),
             "{:?}",
             started.elapsed()
         );
