@@ -246,9 +246,13 @@ class PushedTest(Repos):
         return super().muster(args, **kw)
 
     def after(self, command, cwd=None):
-        """Runs COMMAND, as the worker would, and the hook's answer after it."""
+        """Runs COMMAND, as the worker would, between the two hooks: the second one's answer."""
+        self.calls = getattr(self, "calls", 0) + 1
+        call = "toolu_%d" % self.calls
+        self.ra.audit_push_before(self.d, {"tool_name": "Bash", "tool_use_id": call,
+                                           "tool_input": {"command": command}})
         subprocess.run(["sh", "-c", command], cwd=cwd or self.wt, capture_output=True, check=True)
-        return self.ra.audit_push(self.d, command)
+        return self.ra.audit_push(self.d, command, call)
 
     PUSH = "git push origin HEAD:agent/x"
 
@@ -292,6 +296,32 @@ class PushedTest(Repos):
                                      "&& " + self.PUSH))
         self.assertEqual(self.reports, [])
 
+    def test_the_authors_push_from_the_same_checkout_is_never_named_as_ours(self):
+        # The same tracking ref, moved by a push, and then the auditor's worktree at that commit:
+        # only where the branch was before the command says that this push sent nothing.
+        theirs = self.commit(self.author, "the author's own fix")
+        self.git(self.author, "push", "-q", "origin", "HEAD:agent/x")
+        said = self.after("git merge -q --ff-only origin/agent/x && " + self.PUSH)
+        self.assertEqual(self.git(self.wt, "rev-parse", "HEAD").strip(), theirs)
+        self.assertEqual(self.reports, [])
+        self.assertIn("If you wrote that commit", said)
+        self.assertIn("muster step head p-1", said)
+        # A fix of our own on top is ours.
+        fix = self.commit(self.wt, "a fix")
+        self.assertIn("reported your push", self.after(self.PUSH))
+        self.assertEqual([r[0][-1] for r in self.reports], [fix])
+
+    def test_a_push_nothing_was_noted_before_is_the_auditors_to_report(self):
+        self.commit(self.wt, "a fix")
+        self.git(self.wt, "push", "-q", "origin", "HEAD:agent/x")
+        for noted in (None, {"call": "toolu_8", "ref": self.head}):  # none, or another command's
+            if noted:
+                with open(os.path.join(self.d, self.ra.PUSH_BEFORE), "w") as f:
+                    json.dump(noted, f)
+            said = self.ra.audit_push(self.d, self.PUSH, "toolu_9")
+            self.assertIn("muster step head p-1", said)
+            self.assertEqual(self.reports, [])
+
     def test_a_report_muster_refuses_is_the_auditors_to_make(self):
         self.reply = answer(code=6, err="no answer")
         self.commit(self.wt, "a fix")
@@ -299,9 +329,9 @@ class PushedTest(Repos):
         self.assertIn("no answer", said)
         self.assertIn("muster step head p-1", said)
         self.assertNotIn(TOKEN, said)
-        # Not taken for reported: the next push there is tried again.
+        # Not taken for reported: pushed again, it is still the auditor's to report.
         self.reply = answer(self.tasks["p-1"])
-        self.assertIn("reported your push", self.after(self.PUSH))
+        self.assertIn("muster step head p-1", self.after(self.PUSH))
 
     def test_a_worker_with_no_audited_run_is_left_alone(self):
         self.run_dir("aud", agent="claude", repo=self.repo, worktree=self.wt)
@@ -311,18 +341,22 @@ class PushedTest(Repos):
 
     def test_the_hook_hands_claude_code_the_answer_as_context(self):
         fix = self.commit(self.wt, "a fix")
-        self.git(self.wt, "push", "-q", "origin", "HEAD:agent/x")
         muster = os.path.join(self.tmp.name, "muster")
         with open(muster, "w") as f:
             f.write("#!/bin/sh\necho \"$MUSTER_TASK $*\" >> %s.log\necho '{}'\n" % muster)
         os.chmod(muster, 0o755)
         self.ra.update_claim(self.d, muster_bin=muster)
-        p = subprocess.run([sys.executable, "-I", "-B", launch.SCRIPT, "hook", "pushed"],
-                           input=json.dumps({"tool_name": "Bash",
-                                             "tool_input": {"command": self.PUSH}}),
-                           env=dict(os.environ, REX_AGENT_RUN=self.d), capture_output=True,
-                           text=True)
-        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        def hook(event):
+            p = subprocess.run([sys.executable, "-I", "-B", launch.SCRIPT, "hook", event],
+                               input=json.dumps({"tool_name": "Bash", "tool_use_id": "toolu_1",
+                                                 "tool_input": {"command": self.PUSH}}),
+                               env=dict(os.environ, REX_AGENT_RUN=self.d), capture_output=True,
+                               text=True)
+            self.assertEqual((p.returncode, p.stderr), (0, ""))
+            return p
+        self.assertEqual(hook("guard").stdout, "")
+        self.git(self.wt, "push", "-q", "origin", "HEAD:agent/x")
+        p = hook("pushed")
         out = json.loads(p.stdout)["hookSpecificOutput"]
         self.assertEqual(out["hookEventName"], "PostToolUse")
         self.assertIn(fix, out["additionalContext"])
@@ -338,6 +372,16 @@ class SettingsTest(Base):
                              json.loads(self.ra.fresh_worker_settings(old, audit)[2])):
                 self.assertEqual("hook pushed" in json.dumps(settings), audit)
         self.assertNotIn("hook pushed", json.dumps(self.ra.worker_settings()))
+
+    def test_revive_starts_an_auditor_with_the_hook(self):
+        old = ["claude", "--settings", json.dumps({"hooks": {}})]
+        for run in (RUN, None):
+            for launched in (old, None):  # None: a worker from before its launch was recorded
+                d, meta = self.run_dir("aud", agent="claude", claude_session_id="s1",
+                                       launch=launched, **({"audit_run": run} if run else {}))
+                cmd, why = self.ra.revive_command("aud", d, meta)
+                self.assertIsNone(why)
+                self.assertEqual("hook pushed" in cmd[cmd.index("--settings") + 1], bool(run))
 
 
 class GuardTest(Base):

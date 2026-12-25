@@ -3895,21 +3895,44 @@ def guard(data):
         sys.exit(2)
 
 
-def audit_push(d, command):
+def pushes_to(command, branch):
+    return any(branch in map(push_destination, push_specs(seg) or []) for seg in _segments(command))
+
+
+PUSH_BEFORE = "push-before.json"  # {"call", "ref"}: what audit_push_before saw
+
+
+def audit_push_before(d, data):
+    """PreToolUse for Bash in the same auditor: before a push to the audited branch, keeps the
+    commit the remote-tracking branch is at, so that audit_push can tell what the push moved."""
+    command = (data.get("tool_input") or {}).get("command", "")
+    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+    run = meta.get("audit_run")
+    if data.get("tool_name") != "Bash" or not run or not pushes_to(command, run["branch"]):
+        return
+    p = subprocess.run(["git", "rev-parse", "--verify", "refs/remotes/origin/" + run["branch"]],
+                       cwd=meta["repo"], capture_output=True, text=True, timeout=30)
+    write_json(os.path.join(d, PUSH_BEFORE), {"call": data.get("tool_use_id"),
+                                              "ref": p.stdout.strip()})
+
+
+def audit_push(d, command, call=None):
     """PostToolUse for Bash in an auditor whose task serves a procedure run: a push to the audited
     pull request's branch is reported as the run's new head, with the audit's claim, which makes
     the auditor an author of it (docs/procedures.md, "Heads and authors"). Returns what to tell
-    the worker, or None when the command pushed nothing there.
+    the worker, or None when the command pushed nothing there. CALL is the tool call's id.
 
     What was pushed is read from the remote-tracking branch, which git moves only on a push that
-    landed: its newest reflog entry must be a push, of the commit the worktree is at. Another
-    worktree's push moves the same ref, so a push of ours that was refused could otherwise name
-    its author's commit as ours, and an author can't give the audit's verdict."""
+    landed: its newest reflog entry must be a push, of the commit the worktree is at, and the
+    branch must have been elsewhere before the command (audit_push_before). Another worktree's
+    push moves the same ref, so a push of ours that was refused, or that had nothing to send,
+    could otherwise name its author's commit as ours, and an author can't give the audit's
+    verdict."""
     meta = read_json(os.path.join(d, "meta.json"), {}) or {}
     run = meta.get("audit_run")
-    if not run or not any(run["branch"] in map(push_destination, push_specs(seg) or [])
-                          for seg in _segments(command)):
+    if not run or not pushes_to(command, run["branch"]):
         return None
+    before = read_json(os.path.join(d, PUSH_BEFORE), {}) or {}
     ask = lambda cwd, *args: subprocess.run(["git", *args], cwd=cwd, capture_output=True,
                                             text=True, timeout=30).stdout.strip()
     try:
@@ -3925,6 +3948,10 @@ def audit_push(d, command):
     if not head or head != ours:
         return ("[rex-agent] couldn't tell which commit you pushed to %s: %s."
                 % (run["branch"], by_hand))
+    if before.get("call") != call or before.get("ref") in (None, "", head):
+        return ("[rex-agent] reported nothing: %s was at %s before this command, or rex-agent "
+                "couldn't tell. If you wrote that commit and haven't reported it, %s."
+                % (run["branch"], head, by_hand))
     # The claim as spawned: a void round's token still names the author of a push.
     claim = read_json(os.path.join(d, "muster.json")) or {}
     if not claim.get("token"):
@@ -5036,16 +5063,19 @@ def cmd_hook(a):
         return  # not a rex-agent worker: do nothing
     if a.event == "guard":
         try:
-            guard(json.loads(sys.stdin.read() or "{}"))
-        except ValueError:
-            pass
+            data = json.loads(sys.stdin.read() or "{}")
+            guard(data)
+            audit_push_before(d, data)
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+            pass  # no record of the branch: audit_push then has the auditor report by hand
         return
     if a.event == "pushed":
         try:
             data = json.loads(sys.stdin.read() or "{}")
         except ValueError:
             return
-        said = audit_push(d, (data.get("tool_input") or {}).get("command", ""))
+        said = audit_push(d, (data.get("tool_input") or {}).get("command", ""),
+                          data.get("tool_use_id"))
         if said:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                                      "additionalContext": said}}))

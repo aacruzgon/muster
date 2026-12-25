@@ -65,7 +65,7 @@ An audit that serves a procedure's run ends its round with evidence `musterd` ch
 
 - **Whoever pushes is an author.** You can't pass a head you wrote part of, and `musterd` refuses you the next round's audit too. So push only what needs fixing: a note or a taste of yours isn't worth another round.
 - **Fail first, push after.** If you leave a finding to the author and also fixed something, fail the step, then push and report the head. The other way round your push voids the round, and the failure is refused.
-- **Report the head right after the push,** with the command above. For a Claude worker, `rex-agent` does it from a hook on a plain `git push origin HEAD:<branch>` and says so; if it says that it couldn't, or says nothing, run the command yourself. Reporting it twice does no harm. Nobody else can say who wrote an unreported push.
+- **Report the head right after the push,** with the command above. A Codex or Antigravity auditor always runs it itself. In Claude Code, the only one with a hook for it, `rex-agent` does it after a plain `git push origin HEAD:<branch>` and says so; if it says that it reported nothing, or says nothing, run the command yourself. Reporting it twice does no harm. Nobody else can say who wrote an unreported push.
 - **A question for the user** is a decision, raised before your verdict: `muster decision raise <id> --question "<text>"`. The run waits at `decisions` until the user answers. Never answer one yourself.
 - **Your round was voided** (a `sent_back` notice, or "the spawned task's round is void"): somebody pushed. Comment what you have, naming the head it is about, leave the task open and stop.
 
