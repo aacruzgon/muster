@@ -295,15 +295,46 @@ fn a_burst_of_resumes_is_one_poll() {
     run.until(waits);
     thread::sleep(Duration::from_millis(500));
     let pid = Pid::from_child(&run.child);
+    let from = Instant::now();
     for _ in 0..20 {
         kill_process(pid, Signal::CONT).unwrap();
         thread::sleep(Duration::from_millis(2));
     }
+    // The first poll's, the burst's, and one more for each 100 ms that a busy machine stretched
+    // the burst by, and for the last of it.
+    let most = 3 + usize::try_from(from.elapsed().as_millis() / 100).unwrap();
     thread::sleep(Duration::from_secs(2));
-    // The first poll's, the burst's, and one more if a busy machine stretched the burst.
     let told = run.count(CLEAR_ALL);
-    assert!((2..=3).contains(&told), "{told}: {:?}", run.sent());
+    assert!((2..=most).contains(&told), "{told}: {:?}", run.sent());
     assert_eq!(run.count(waits), told, "{:?}", run.sent());
+}
+
+/// A resume that comes during a poll gets one of its own: the prompt before it may have dropped
+/// what that poll is about to tell.
+#[test]
+fn a_resume_during_a_poll_is_not_lost() {
+    let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
+    let run = Run::start_every(&board, "1h").read();
+    let waits = "muster/task/mus-61:state=blocked";
+    run.until(waits);
+    thread::sleep(Duration::from_millis(500));
+    let pid = Pid::from_child(&run.child);
+    let polled = run.asked.load(Ordering::Relaxed);
+    // The server holds its answer to the first resume's poll until the second has come.
+    let held = board.lock().unwrap();
+    kill_process(pid, Signal::CONT).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while run.asked.load(Ordering::Relaxed) == polled {
+        assert!(Instant::now() < end, "it didn't poll");
+        thread::sleep(Duration::from_millis(5));
+    }
+    kill_process(pid, Signal::CONT).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    drop(held);
+    while run.count(waits) < 3 {
+        assert!(Instant::now() < end, "{:?}", run.sent());
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A pane that takes nothing holds the program in a write: a signal still ends it.
