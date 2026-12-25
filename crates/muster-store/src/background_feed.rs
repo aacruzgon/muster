@@ -127,7 +127,7 @@ pub(super) async fn read(
         .await?
         .filter(|start| since.get() < *start)
     {
-        let size = paging.size(budget, limit, since);
+        let [size, _] = paging.sizes(budget, limit, since);
         found = legacy(tx, paging, since, size).await?;
         if found.len() >= usize::try_from(size.get()).unwrap_or(usize::MAX) {
             paging.stopped_short();
@@ -141,13 +141,13 @@ pub(super) async fn read(
             paging.stopped_short();
             return Ok(found);
         }
-        let size = paging.size(
+        let [size, _] = paging.sizes(
             budget,
             limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS),
             from,
         );
         let read = page(tx, FeedTable::Background, from, size);
-        let rows = match paging.page(from, size, read).await {
+        let rows = match paging.page(from, [size; 2], read).await {
             Ok(rows) => rows,
             Err(e) => {
                 if found.is_empty() {
@@ -202,7 +202,7 @@ async fn legacy(
         .bind(Param::new("since"), since.get())
         .bind(Param::new("limit"), limit.get()),
     );
-    let mut result = paging.page(since, limit, read).await?;
+    let mut result = paging.page(since, [limit; 2], read).await?;
     let rows: Vec<Legacy> = result.take(0)?;
     // An empty prefix (all of it expired) isn't the feed's end: the compact feed follows, and
     // the paging must not take this page for it, which would end a failed page's span there.
@@ -232,9 +232,9 @@ async fn legacy(
     };
     let past = paging.lock().careful.map(|careful| careful.from);
     paging.read(
-        largest(0),
-        count(0),
-        past.map(|past| ([count(past), TABLE_ENDED], largest(past))),
+        [largest(0), None],
+        [count(0), 0],
+        past.map(|past| ([count(past), TABLE_ENDED], [largest(past), None])),
     );
     if let Some(last) = rows.last() {
         paging.read_to(last.stamp);
