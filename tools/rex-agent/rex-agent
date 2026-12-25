@@ -1078,14 +1078,14 @@ def wait_resume_judged():
         try:
             p = rex("block", "call", "-b", block, "program_resume_records", check=False,
                     timeout=max(0.1, end - time.time()))
-            recs = json.loads(p.stdout).get("records") or []
+            if any((r.get("owner") or {}).get("pid") == os.getpid()
+                   and (r.get("trusted") or r.get("untrusted_reason"))
+                   for r in json.loads(p.stdout).get("records") or []):
+                return
         except OSError:  # no rex to ask
             return
-        except (ValueError, AttributeError):
-            recs = []
-        if any((r.get("owner") or {}).get("pid") == os.getpid()
-               and (r.get("trusted") or r.get("untrusted_reason")) for r in recs):
-            return
+        except (ValueError, AttributeError, TypeError):  # not JSON, or not of a shape we know
+            pass
         time.sleep(0.05)
 
 
@@ -1093,6 +1093,8 @@ def exec_worker(name, cmd, cwd=None):
     """Become the worker program: report `rex-agent resume NAME` as this pane's resume command,
     then exec cmd without the token, so claude or codex can't replace the record with their own
     (Rex's built-in rules would restart them without the worker's --settings hooks and env)."""
+    with contextlib.suppress(OSError):
+        write_atomic(os.path.join(run_dir(name), STARTED_MARK), "%d\n" % time.time())
     if report_resume([SELF, "resume", name], cwd):
         wait_resume_judged()
     env = dict(os.environ)
@@ -1280,11 +1282,31 @@ def git(*args, cwd=None):
 REX_NOT_FOUND = 3  # rex's exit status for a pane or session that doesn't exist
 
 
+STARTED_MARK = "started"  # in a run dir once `rex-agent run` or `resume` has run in the pane
+START_SECONDS = 300       # how long a pane may stay a login shell before the worker's first start
+
+
+def worker_starting(meta):
+    """Whether a worker just spawned hasn't started yet: Rex runs a pane's command from a login
+    shell, so the pane is a plain shell until that is ready, however long it takes. The worker's
+    own mark ends it (exec_worker), or START_SECONDS if it never comes, as when Rex restarted
+    meanwhile. Ask before looking at the pane: a worker that has started is never a shell again."""
+    d = run_dir(str(meta.get("name")))
+    if os.path.exists(os.path.join(d, STARTED_MARK)):
+        return False
+    try:  # written just before the pane is opened
+        return time.time() - os.path.getmtime(os.path.join(d, "first-launch.json")) < START_SECONDS
+    except OSError:
+        return False
+
+
 def pane_alive(meta):
     """True while the worker's pane exists and its program is running, False when Rex says it
     doesn't, and None when Rex couldn't say (no server, a timeout): not alive, but no death.
     A pane that runs only a shell isn't running the worker: Rex restores a pane under its old ID,
-    as a shell when it doesn't resume the worker (#1008)."""
+    as a shell when it doesn't resume the worker (#1008). A worker that is still starting is
+    alive (worker_starting)."""
+    starting = worker_starting(meta)
     p = rex("block", "call", "-s", meta["session"], "-b", meta["block"], "process", check=False)
     if p.returncode != 0:
         return False if p.returncode == REX_NOT_FOUND else None
@@ -1293,7 +1315,7 @@ def pane_alive(meta):
     except ValueError:
         return True
     # A running pane reports its child process; an exited one reports last_exit instead.
-    return info.get("child") is not None and not is_plain_shell(info)
+    return info.get("child") is not None and (starting or not is_plain_shell(info))
 
 
 PANE_GRACE = 2.0  # seconds a gone pane gets before a worker counts as gone (pane_gone)
@@ -1308,16 +1330,16 @@ def pane_gone(d, meta, grace=None):
     (or a Rex restart) meta.json still names the old, dead pane until the new tab's `rex-agent
     resume` records its own (0.1-0.3 s), and a tell or status then mustn't end the worker and
     report its held messages as undelivered (#242). After a Rex restart the pane keeps its ID and
-    is a shell until that `resume`, which its `resumed_at` tells (#1008). A new pane is checked until the period
-    ends, not once: its first check may fail while Rex is slow to answer. A check Rex couldn't
-    answer doesn't count: it is made again, and a pane Rex never answered for isn't gone. No
-    pane recorded: not gone. Once a whole grace period has passed without an answer (REX_SILENT),
-    a check Rex can't answer is made once, until it answers again."""
+    is a shell until that `resume`, which its `resumed_at` tells (#1008). So the pane is checked
+    until the period ends, not once. A check Rex couldn't answer doesn't count: it is made again,
+    and a pane Rex never answered for isn't gone. No pane recorded: not gone. Once a whole grace
+    period has passed without an answer (REX_SILENT), a check Rex can't answer is made once, until
+    it answers again."""
     global REX_SILENT
     if not meta.get("block"):
         return False, meta
     pane = lambda m: (m.get("block"), m.get("resumed_at"))
-    first, alive = pane(meta), pane_alive(meta)
+    alive = pane_alive(meta)
     if alive is not None:
         REX_SILENT = False
     if alive or (alive is None and REX_SILENT):
@@ -1328,10 +1350,9 @@ def pane_gone(d, meta, grace=None):
         fresh = read_json(os.path.join(d, "meta.json"), {}) or {}
         if fresh.get("block") and pane(fresh) != pane(meta):
             meta = fresh
-        if pane(meta) != first or alive is None:
-            alive = pane_alive(meta)
-            if alive:
-                return False, meta
+        alive = pane_alive(meta)
+        if alive:
+            return False, meta
     REX_SILENT = alive is None
     return alive is False, meta
 
@@ -2875,6 +2896,7 @@ def worker_liveness(name, meta):
     record its new pane). A tab back as a plain shell is dead until `revive` reopens it. The
     session counts as gone only when Rex lists its sessions and it isn't among them."""
     session = meta.get("session")
+    starting = worker_starting(meta)
     layout = session_layout(session) if session else None
     if layout is None:
         return "dead" if session and rex_session_listed(session) is False else "unknown"
@@ -2883,7 +2905,7 @@ def worker_liveness(name, meta):
         info = pane_process(session, meta["block"])
         if info is None:
             return "unknown"
-        if info.get("child") is not None and not is_plain_shell(info):
+        if info.get("child") is not None and (starting or not is_plain_shell(info)):
             return "alive"
     for w in windows:
         if w.get("label") != name:
@@ -7091,6 +7113,23 @@ def revive_release(name, d, a):
 REVIVE_SETTLE = 5  # seconds `revive` holds a worker's pool place for its new pane to record itself
 
 
+def close_restored_shell(name, meta, windows, blocks):
+    """Close the shell Rex restored in place of the worker, now that the worker runs in a new tab:
+    the worker's own pane, never another one in its tab, which is the user's. WINDOWS and BLOCKS
+    are the session's from before the new tab. A Rex that gave the restored tab new IDs leaves
+    only its label to go by: then a tab of that name, if a shell is all it holds."""
+    session, own = meta["session"], os.environ.get("REX_BLOCK")
+    panes = [b["block_id"] for b in blocks if b.get("block_id") == meta.get("block")]
+    if not panes and meta.get("window") not in {w.get("window_id") for w in windows}:
+        for w in windows:
+            inside = [b["block_id"] for b in blocks if b.get("window_id") == w.get("window_id")]
+            if w.get("label") == name and len(inside) == 1:
+                panes += inside
+    for block in panes:
+        if block != own and is_plain_shell(pane_process(session, block)):
+            rex("block", "close", "-s", session, block, check=False)
+
+
 def cmd_revive(a):
     """Restart workers whose pane or program is gone (a Rex server restart kills every shell),
     resuming each one's conversation in a tab with its name."""
@@ -7142,17 +7181,6 @@ def cmd_revive(a):
                           % (name, revive_release(name, d, a)))
                     continue
             windows, blocks = layout
-            # After a restart Rex reopens the worker's tab as a plain shell with new IDs and the
-            # same label: close it, but only if all it runs is a shell.
-            own = os.environ.get("REX_BLOCK")
-            for w in windows:
-                if w.get("label") != name or w.get("window_id") == meta.get("window") and pane_alive(meta):
-                    continue
-                wblocks = [b for b in blocks if b.get("window_id") == w.get("window_id")]
-                if any(b.get("block_id") == own for b in wblocks):
-                    continue
-                if all(is_plain_shell(pane_process(session, b["block_id"])) for b in wblocks):
-                    rex("window", "close", "-s", session, w["window_id"], check=False)
             if a.dry_run:
                 print("%s: would run in a new tab: %s" % (name, " ".join(shlex.quote(x) for x in cmd)))
                 continue
@@ -7163,6 +7191,8 @@ def cmd_revive(a):
             out = rex("window", "new", "-s", session, name, "-c", meta["cwd"], "--focus=false",
                       "--json", "--", SELF, "resume", name)
             res = json.loads(out.stdout)
+            # Only now that the new tab is open: a dry run, or a tab Rex refused, closes nothing.
+            close_restored_shell(name, meta, windows, blocks)
             print("%s: revived in tab %s (%s)" % (name, res.get("window_id"), meta.get("agent", "claude")))
             did += 1
             revived.append({"name": name, "agent": meta.get("agent"), "model": meta.get("model") or "",
