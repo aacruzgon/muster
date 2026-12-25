@@ -15,37 +15,32 @@ use muster_core::{Agent, AgentId};
 use ratatui_core::layout::Rect;
 
 use super::sheet::{self, Lines, chips, crumbs, right, text_runs, when};
-use super::{
-    Hint, NARROW_BELOW, Screen, fitted_keys, keys_and_address, may, must, not_yet, section,
-    tab_row, too_narrow,
-};
+use super::{NARROW_BELOW, Screen, fitted_keys, not_yet, own_row, section, tab_row, too_narrow};
 use crate::agent_detail::{AgentDetail, HEARTBEAT, Record, Touch};
 use crate::canvas::{Canvas, Pen, Target, width};
-use crate::focus::Role;
+use crate::focus::{RECORD_WITHIN, Role};
 use crate::graphic::{Graphic, Tone};
+use crate::keys::{self, Does, On, Want, may, must};
 use crate::markdown;
-use crate::model::{LEASE, LEASE_WARN, Model, short};
+use crate::model::{LeaseLength, Model, short};
 use crate::theme::Ink;
-use crate::words::{counted, noun};
+use crate::words::{counted, days, noun};
 
-/// The keys of the wide form's key row.
-const KEYS: [(&str, &str); 5] = [
-    ("o", "its task"),
-    ("t", "text form"),
-    ("esc", "back"),
-    ("r", "read now"),
-    ("q", "quit"),
+/// The keys of the wide form.
+const KEYS: [Want; 5] = [
+    must(Does::ItsTask),
+    may(Does::TextForm),
+    must(Does::Back),
+    may(Does::ReadNow),
+    must(Does::Quit),
 ];
 
-/// The keys of the narrow form's. The ones that must be there keep their place whatever
-/// the address takes; a narrow pane drops the words, then the others.
-const NARROW_KEYS: [Hint; 6] = [
-    must("esc", "back"),
-    must("j k", "scroll"),
-    must("o", "its task"),
-    may("t", "text form"),
-    may("r", "read now"),
-    must("q", "quit"),
+/// The narrow form's own, before the common ones. The ones that must be there keep their
+/// place whatever the address takes; a narrow pane drops the words, then the others.
+const NARROW_KEYS: [Want; 3] = [
+    must(Does::Back),
+    must(Does::Move).saying("scroll"),
+    must(Does::ItsTask),
 ];
 
 /// Draws agent `agent` over `from`'s tab row: the wide form, or the narrow form below
@@ -79,23 +74,22 @@ pub fn draw(
     intent(m, c, &d, 1, top, left, rows);
     c.vrule(xr - 1, top, rows, Ink::Line);
     health(m, c, &d, xr, top, rw, rows);
-    keys_and_address(c, &KEYS, &format!("@agent/{agent}"));
+    fitted_keys(c, &keys::row(On::Agent, &KEYS), &format!("@agent/{agent}"));
     0
 }
 
-/// The lease left of its claim, as a share of [`LEASE`], and its tone.
-fn lease(m: &Model<'_>, d: &AgentDetail) -> Option<(SignedDuration, f64, Tone)> {
+/// The lease left of its claim, how long it is, and its tone.
+fn lease(m: &Model<'_>, d: &AgentDetail) -> Option<(SignedDuration, LeaseLength, Tone)> {
     let claim = d.task.as_ref()?.claim.as_ref()?;
     let left = claim.lease_until.duration_since(m.now);
-    let share = (left.as_secs_f64() / LEASE.as_secs_f64()).clamp(0.0, 1.0);
     let tone = if left <= SignedDuration::ZERO {
         Tone::Alarm
-    } else if left < LEASE_WARN {
+    } else if left < m.lease_warn {
         Tone::Warn
     } else {
         Tone::Calm
     };
-    Some((left, share, tone))
+    Some((left, LeaseLength::of(claim), tone))
 }
 
 /// The name, what it is on, the lease ring and its identity's chips.
@@ -128,7 +122,7 @@ fn head(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) 
             Target::Task(t.id.clone()),
         );
     }
-    if let Some((left, share, tone)) = lease(m, d) {
+    if let Some((left, length, tone)) = lease(m, d) {
         let words = if left <= SignedDuration::ZERO {
             "lease ran out".to_owned()
         } else {
@@ -147,13 +141,10 @@ fn head(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) 
             at,
             ring_x.saturating_sub(1),
             y + 1,
-            &format!("of {}", short(LEASE)),
+            &format!("of {}", length.words()),
             Pen::new(Ink::Fg3),
         );
-        c.mark(
-            Rect::new(ring_x, y, 4, 2),
-            Graphic::Lease { left: share, tone },
-        );
+        c.mark(Rect::new(ring_x, y, 4, 2), length.ring(left, tone));
     }
     let mut items: Vec<(String, Pen)> = Vec::new();
     let quiet = Pen::new(Ink::Fg2);
@@ -769,7 +760,11 @@ fn record(c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) -> u16 {
         .make
         .as_ref()
         .map_or_else(|| d.agent.to_string(), crate::focus::Make::words);
-    let after = format!("{make} · {} role · last 30 days", d.role.name());
+    let after = format!(
+        "{make} · {} role · last {}",
+        d.role.name(),
+        days(RECORD_WITHIN)
+    );
     section(c, x, y, w, "TRACK RECORD", &[(&after, Pen::new(Ink::Fg3))]);
     let col = w / 4;
     let room = col.saturating_sub(1);
@@ -884,11 +879,11 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
         ),
         None => l.text("holds no claim", Pen::new(Ink::Fg2)),
     }
-    if let Some((left, share, tone)) = lease(m, d) {
+    if let Some((left, length, tone)) = lease(m, d) {
         let mut runs = vec![("lease ".to_owned(), Pen::new(Ink::Fg2))];
-        runs.extend(text_runs(&Graphic::Lease { left: share, tone }, 4));
+        runs.extend(text_runs(&length.ring(left, tone), 4));
         runs.push((
-            format!(" {} left of {}", short(left), short(LEASE)),
+            format!(" {} left of {}", short(left), length.words()),
             Pen::new(tone.ink()),
         ));
         l.add(&runs);
@@ -942,7 +937,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
     }
     narrow_rest(m, &mut l, d);
     let most = sheet::scrolled(c, &l.lines, 2, scroll);
-    fitted_keys(c, &NARROW_KEYS, &format!("@agent/{}", d.agent));
+    own_row(c, On::Agent, &NARROW_KEYS, &format!("@agent/{}", d.agent));
     most
 }
 
@@ -996,7 +991,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
         .map_or_else(|| d.agent.to_string(), crate::focus::Make::words);
     l.title(
         "TRACK RECORD",
-        &format!("{make} · {} · 30 days", d.role.name()),
+        &format!("{make} · {} · {}", d.role.name(), days(RECORD_WITHIN)),
     );
     for f in figures(&d.record, d.role) {
         let mut runs = vec![

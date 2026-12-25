@@ -19,7 +19,7 @@ use super::machines;
 use super::{
     Screen, check_mark, chip, health_words, key_row, not_yet, section, tab_row, too_narrow, wrap,
 };
-use crate::canvas::{Canvas, Pen};
+use crate::canvas::{Canvas, Pen, width};
 use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{Check, Model, short};
 use crate::snapshot::VitalSample;
@@ -845,6 +845,18 @@ fn flow(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
         "throughput and work in progress",
     );
     let b = body(a);
+    let on_you = k.on_you.to_string();
+    // What the list of the ready holds is said where there is room.
+    let ready = [m.ready() + &m.ready_listed(), m.ready()]
+        .into_iter()
+        .find(|ready| {
+            let line = format!(
+                "in progress {}   ready {ready}   on you {on_you}",
+                k.claimed
+            );
+            width(&line) <= usize::from(b.width)
+        })
+        .unwrap_or_else(|| m.ready());
     c.spans(
         b.x,
         b.y,
@@ -852,10 +864,10 @@ fn flow(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
             ("in progress ", Pen::new(Ink::Fg2)),
             (&k.claimed.to_string(), Pen::new(Ink::Fg)),
             ("   ready ", Pen::new(Ink::Fg2)),
-            (&k.ready.to_string(), Pen::new(Ink::Fg)),
+            (&ready, Pen::new(Ink::Fg)),
             ("   on you ", Pen::new(Ink::Fg2)),
             (
-                &k.on_you.to_string(),
+                &on_you,
                 Pen::new(if k.on_you > 0 { Ink::You } else { Ink::Fg }),
             ),
         ],

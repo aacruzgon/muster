@@ -4,7 +4,9 @@
 //! 11), so a screen never depends on images to be read.
 
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Shape as _, Stroke};
+use vello_cpu::kurbo::{
+    Affine, BezPath, Cap, Circle, Point, Rect, RoundedRect, Shape as _, Stroke,
+};
 use vello_cpu::{Pixmap, RenderContext, Resources};
 
 use crate::theme::{Ink, Rgb, Theme};
@@ -84,6 +86,8 @@ pub enum Graphic {
         left: f64,
         /// Its colour.
         tone: Tone,
+        /// The lease's length is assumed, not the server's word: the ring is dashed.
+        assumed: bool,
     },
     /// The evidence ladder.
     Ladder {
@@ -255,7 +259,11 @@ pub fn draw(
     let s = cell.scale();
     ctx.set_transform(Affine::IDENTITY);
     match graphic {
-        Graphic::Lease { left, tone } => lease(ctx, theme, area, *left, *tone, s),
+        Graphic::Lease {
+            left,
+            tone,
+            assumed,
+        } => lease(ctx, theme, area, *left, *tone, *assumed, s),
         Graphic::Ladder { rungs } => ladder(ctx, theme, area, *rungs, cell),
         Graphic::Timeline {
             span,
@@ -576,11 +584,24 @@ pub fn render(
     pixmap.data_as_u8_slice().to_vec()
 }
 
-fn lease(ctx: &mut RenderContext, theme: Theme, area: Rect, left: f64, tone: Tone, scale: f64) {
+fn lease(
+    ctx: &mut RenderContext,
+    theme: Theme,
+    area: Rect,
+    left: f64,
+    tone: Tone,
+    assumed: bool,
+    scale: f64,
+) {
     let radius = (area.height().min(area.width()) / 2.0 - 3.0 * scale).max(2.0);
     let centre = area.center();
-    let width = 3.5 * scale;
-    ctx.set_stroke(Stroke::new(width));
+    let mut stroke = Stroke::new(3.5 * scale);
+    if assumed {
+        // Eight dashes around, and as much between them.
+        let dash = radius * std::f64::consts::TAU / 16.0;
+        stroke = stroke.with_caps(Cap::Butt).with_dashes(0.0, [dash, dash]);
+    }
+    ctx.set_stroke(stroke);
     ctx.set_paint(color(theme.rgb(Ink::Line)));
     ctx.stroke_path(&Circle::new(centre, radius).to_path(0.1));
     let left = left.clamp(0.0, 1.0);
@@ -1008,14 +1029,23 @@ impl Graphic {
     pub fn text_form(&self, width: u16) -> Vec<(char, Ink)> {
         let w = usize::from(width);
         match self {
-            Self::Lease { left, tone } => {
+            Self::Lease {
+                left,
+                tone,
+                assumed,
+            } => {
                 let full = share_of(*left, w);
+                let (held, gone) = if *assumed {
+                    ('▪', '▫')
+                } else {
+                    ('■', '□')
+                };
                 (0..w)
                     .map(|i| {
                         if i < full {
-                            ('■', tone.ink())
+                            (held, tone.ink())
                         } else {
-                            ('□', Ink::Line2)
+                            (gone, Ink::Line2)
                         }
                     })
                     .collect()
@@ -1227,9 +1257,25 @@ mod tests {
         let g = Graphic::Lease {
             left: 0.5,
             tone: Tone::Calm,
+            assumed: false,
         };
-        let text: String = g.text_form(4).iter().map(|(c, _)| *c).collect();
-        assert_eq!(text, "■■□□");
+        let text = |g: &Graphic| -> String { g.text_form(4).iter().map(|(c, _)| *c).collect() };
+        assert_eq!(text(&g), "■■□□");
+        let assumed = Graphic::Lease {
+            left: 0.5,
+            tone: Tone::Calm,
+            assumed: true,
+        };
+        assert_eq!(text(&assumed), "▪▪▫▫");
+        // And as pixels: an assumed one has gaps.
+        let theme = Theme::new(crate::theme::Mode::Light);
+        let bg = theme.rgb(Ink::Pane);
+        let bare = |g: &Graphic| {
+            let px = render(theme, g, bg, 28, 28, CellSize::RETINA);
+            let bare = |p: &&[u8]| (p[0], p[1], p[2]) == (bg.0, bg.1, bg.2);
+            px.chunks(4).filter(bare).count()
+        };
+        assert!(bare(&assumed) > bare(&g) + 50);
     }
 
     #[test]
@@ -1389,6 +1435,7 @@ mod tests {
         let g = Graphic::Lease {
             left: 0.3,
             tone: Tone::Warn,
+            assumed: false,
         };
         let px = render(theme, &g, theme.rgb(Ink::Pane), 28, 28, CellSize::RETINA);
         assert_eq!(px.len(), 28 * 28 * 4);

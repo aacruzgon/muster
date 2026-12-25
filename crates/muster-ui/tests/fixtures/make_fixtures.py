@@ -69,6 +69,7 @@ def claim(agent, claimed_min, lease_left_min):
         "epoch": 1,
         "claimed_at": ts(ago(minutes=claimed_min)),
         "lease_until": ts(later(minutes=lease_left_min)),
+        "lease": "15m",
     }
 
 

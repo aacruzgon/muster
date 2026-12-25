@@ -32,13 +32,14 @@ use super::{
 };
 use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
+use crate::keys::tab;
 use crate::markdown;
 use crate::model::{
-    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, Orchestrator,
-    ProjectTeam, QUIET_AFTER, SEEN_WITHIN, Strip, Yours, short,
+    self, Attention, ComingKind, Display, EARLIER, Freshness, Model, NeedsYou, Orchestrator,
+    ProjectTeam, QUIET_AFTER, RECENT, SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
-use crate::words::counted;
+use crate::words::{counted, span};
 
 /// The left column's width: the wireframe's 42 cells, more on a wide pane.
 const fn left_width(cols: u16) -> u16 {
@@ -344,26 +345,47 @@ struct Squeeze {
     gaps: u8,
     /// The receipt's lines kept beside its warnings and failures; the rest are counted.
     calm: usize,
+    /// Whether the paused projects keep their line.
+    paused: bool,
+    /// The failing checks listed under the head.
+    failing: usize,
+    /// The receipt's warnings and failures kept.
+    warned: usize,
 }
+
+/// The most failing checks listed under the head.
+const FAILING: usize = 3;
 
 /// One line of the receipt: how it went, what was checked, and its source.
 type Check = (Option<CheckLevel>, String, String);
 
 /// The all-clear (02), cut no more than it takes to hold its escalation line: the
 /// silence rules fold first, then the blank rows go, then receipt lines that warn of
-/// nothing.
+/// nothing. Under the box of an old answer, or an alarm over failing checks, that may not
+/// do: the paused projects' line goes next, then failing checks past the first, and at last
+/// the receipt's own warnings are counted too.
 fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let receipt = receipt(m);
-    let calm = receipt.iter().filter(|line| !warns(line)).count();
+    let warned = receipt.iter().filter(|line| warns(line)).count();
+    let calm = receipt.len() - warned;
     let whole = Squeeze {
         fold: false,
         gaps: 0,
         calm,
+        paused: true,
+        failing: FAILING,
+        warned,
     };
     let tight = Squeeze {
         fold: true,
         gaps: 2,
         calm: 0,
+        ..whole
+    };
+    let least = Squeeze {
+        paused: false,
+        failing: 1,
+        ..tight
     };
     let squeeze = [(false, 0), (true, 0), (true, 1), (true, 2)]
         .map(|(fold, gaps)| Squeeze {
@@ -378,12 +400,18 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
                 .rev()
                 .map(|calm| Squeeze { calm, ..tight }),
         )
+        .chain(
+            (1..=FAILING)
+                .rev()
+                .map(|failing| Squeeze { failing, ..least }),
+        )
+        .chain((0..warned).rev().map(|warned| Squeeze { warned, ..least }))
         .find(|s| {
             let pushed = calm_column(m, &mut c.scratch(), x, y, w, &receipt, *s).0;
             // The key row is the pane's last.
             pushed + 1 < c.height()
         })
-        .unwrap_or(tight);
+        .unwrap_or(Squeeze { warned: 0, ..least });
     calm_column(m, c, x, y, w, &receipt, squeeze).1
 }
 
@@ -402,15 +430,15 @@ fn calm_column(
     let (head, ink) = calm_head(m);
     c.text_in(x, y, &head, w, Pen::bold(ink));
     let y = if vouch {
-        let after = failing_lines(m, c, x, y + 1, w, 3);
+        let after = failing_lines(m, c, x, y + 1, w, squeeze.failing);
         if after > y + 1 {
-            c.text_in(
-                x,
-                after,
-                "$ muster doctor · 5 Health",
-                w,
-                Pen::new(Ink::Fg2),
-            );
+            let (_, _, fail) = m.check_levels();
+            let more = match fail.saturating_sub(squeeze.failing) {
+                0 => String::new(),
+                more => format!("+{more} more · "),
+            };
+            let all = format!("{more}$ muster doctor · {}", tab(Screen::Health).0);
+            c.text_in(x, after, &all, w, Pen::new(Ink::Fg2));
             after
         } else {
             y
@@ -433,40 +461,33 @@ fn calm_column(
     let mut y = y + if squeeze.gaps < 2 { 3 } else { 2 };
     section(c, x, y, w, "RECEIPT: WHAT WAS CHECKED", &[]);
     y += 1;
-    let shown = kept(receipt, squeeze.calm);
+    let shown = kept(receipt, squeeze);
     for (level, text, source) in &shown {
         receipt_line(c, x, y, w, *level, text, source, vouch);
         y += 1;
     }
     let left_out = receipt.len() - shown.len();
     if left_out > 0 {
-        let more = format!("+{left_out} more, no warning");
+        // A failure left out is still called one.
+        let of = |level: CheckLevel| {
+            let all = receipt.iter().filter(|l| l.0 == Some(level)).count();
+            all - shown.iter().filter(|l| l.0 == Some(level)).count()
+        };
+        let what = match (of(CheckLevel::Fail), of(CheckLevel::Warn)) {
+            (0, 0) => "no warning".to_owned(),
+            (0, warn) => counted(warn, "warning"),
+            (fail, 0) => counted(fail, "failure"),
+            (fail, warn) => format!("{}, {}", counted(fail, "failure"), counted(warn, "warning")),
+        };
+        let more = format!("+{left_out} more, {what}");
         c.text_in(x + 2, y, &more, w.saturating_sub(2), Pen::new(Ink::Fg3));
         y += 1;
     }
-    y = paused(m, c, x, y, w);
+    if squeeze.paused {
+        y = paused(m, c, x, y, w);
+    }
     y += u16::from(squeeze.gaps < 1);
-    section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
-    y += 1;
-    let silence = short(SEEN_WITHIN);
-    let silent = format!("1st responder silent {silence}, work waiting");
-    let either = format!("1st responder silent {silence}, or a project's");
-    let mut rules = vec![
-        "a worker blocks on a person",
-        "a health check reaches fail",
-        "an answer over 30 s old: it can't vouch",
-    ];
-    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
-    match (m.team.several().is_some(), squeeze.fold) {
-        (false, _) => rules.push(&silent),
-        (true, false) => rules.extend([&silent, "a busy project's 1st quiet, another live"]),
-        (true, true) => rules.push(&either),
-    }
-    for rule in rules {
-        c.text(x, y, "·", Pen::new(Ink::Fg3));
-        c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
-        y += 1;
-    }
+    y = breaks_the_calm(m, c, x, y, w, squeeze.fold);
     // The escalation path that works while the UI is closed: your push target.
     let pushed = y;
     let at = c.text(x, y, "→ pushed while closed  ", Pen::new(Ink::Fg2));
@@ -490,7 +511,7 @@ fn calm_column(
             c.text_in(
                 at,
                 y,
-                "none in 3 h",
+                &format!("none in {}", span(model::HORIZON)),
                 (x + w).saturating_sub(at),
                 Pen::new(Ink::Fg2),
             );
@@ -502,23 +523,52 @@ fn calm_column(
     (pushed, y + 1)
 }
 
-/// Whether a receipt line is a warning or a failure, which is never left out.
+/// The rules that would put something in front of the human, a line each, the two silence
+/// ones in one with `fold`; returns the row after them.
+fn breaks_the_calm(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, fold: bool) -> u16 {
+    section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
+    let mut y = y + 1;
+    let silence = short(SEEN_WITHIN);
+    let silent = format!("1st responder silent {silence}, work waiting");
+    let either = format!("1st responder silent {silence}, or a project's");
+    let stale = format!("an answer over {} old: it can't vouch", span(m.stale_after));
+    let mut rules = vec![
+        "a worker blocks on a person",
+        "a health check reaches fail",
+        &stale,
+    ];
+    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
+    match (m.team.several().is_some(), fold) {
+        (false, _) => rules.push(&silent),
+        (true, false) => rules.extend([&silent, "a busy project's 1st quiet, another live"]),
+        (true, true) => rules.push(&either),
+    }
+    for rule in rules {
+        c.text(x, y, "·", Pen::new(Ink::Fg3));
+        c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
+        y += 1;
+    }
+    y
+}
+
+/// Whether a receipt line is a warning or a failure, the last to be left out.
 const fn warns(line: &Check) -> bool {
     matches!(line.0, Some(CheckLevel::Warn | CheckLevel::Fail))
 }
 
-/// The receipt's warnings and failures and `calm` of its other lines, in its order;
-/// the checks not made are the first left out.
-fn kept(receipt: &[Check], calm: usize) -> Vec<&Check> {
-    let mut others: Vec<usize> = (0..receipt.len())
-        .filter(|i| !warns(&receipt[*i]))
-        .collect();
+/// The receipt's lines that `squeeze` keeps, in its order: of its warnings and failures, the
+/// failures first, and of the others, the checks not made are the first left out.
+fn kept(receipt: &[Check], squeeze: Squeeze) -> Vec<&Check> {
+    let (mut alarms, mut others): (Vec<usize>, Vec<usize>) =
+        (0..receipt.len()).partition(|i| warns(&receipt[*i]));
+    alarms.sort_by_key(|i| receipt[*i].0 != Some(CheckLevel::Fail));
+    alarms.truncate(squeeze.warned);
     others.sort_by_key(|i| receipt[*i].0.is_none());
-    others.truncate(calm);
+    others.truncate(squeeze.calm);
     receipt
         .iter()
         .enumerate()
-        .filter(|(i, line)| warns(line) || others.contains(i))
+        .filter(|(i, _)| alarms.contains(i) || others.contains(i))
         .map(|(_, line)| line)
         .collect()
 }
@@ -614,7 +664,9 @@ fn responder_checks(m: &Model<'_>) -> Vec<Check> {
     let warnings = m
         .team
         .uncovered(m.now)
-        // With one, the line on it says it is quiet.
+        // With one, the receipt's own line is today's rule, over the agent no launcher
+        // started that was seen last: that one is quiet too, or another was seen since and
+        // is said to be active, while the band says that this one is quiet.
         .filter(move |(_, first)| several || first.is_none())
         .map(|(p, first)| {
             let mut words = team::warning(m, p, first);
@@ -716,11 +768,12 @@ fn quiet_check(
         .count();
     let claims = if unread == 1 { "claim" } else { "claims" };
     let max = silences.iter().max();
+    let limit = short(QUIET_AFTER);
     let detail = match max {
         _ if unread > 0 && quiet == 0 => format!("quiet: notes not read for {unread} {claims}"),
-        Some(_) if unread > 0 => format!("{quiet} quiet > 30m · {unread} not read"),
-        Some(d) if quiet > 0 => format!("{quiet} quiet > 30m · max {}", short(*d)),
-        Some(d) => format!("none quiet > 30m · max {}", short(*d)),
+        Some(_) if unread > 0 => format!("{quiet} quiet > {limit} · {unread} not read"),
+        Some(d) if quiet > 0 => format!("{quiet} quiet > {limit} · max {}", short(*d)),
+        Some(d) => format!("none quiet > {limit} · max {}", short(*d)),
         None => "no claim to be quiet".to_owned(),
     };
     let level = if quiet == 0 && unread > 0 {
@@ -827,7 +880,7 @@ fn cannot_vouch(
 /// What was recorded lately, from the tasks' own times. Who handled it, and by which
 /// rule, isn't recorded, so this isn't yet the design's "handled for you".
 /// What was recorded lately, at most `most` lines, then `earlier` lines from before
-/// the last 2 hours under a quiet head.
+/// [`RECENT`] under a quiet head.
 fn recorded(
     m: &Model<'_>,
     c: &mut Canvas,
@@ -842,7 +895,7 @@ fn recorded(
         x,
         y,
         w,
-        "RECORDED · LAST 2 H",
+        &format!("RECORDED · LAST {}", span(RECENT).to_uppercase()),
         &[(&m.recorded.len().to_string(), Pen::new(Ink::Fg3))],
     );
     let mut y = y + 1;
@@ -861,11 +914,7 @@ fn recorded(
     for (r, old) in lines.chain(older) {
         if old && first_older {
             first_older = false;
-            let head = format!(
-                "earlier · last {} h · {}",
-                EARLIER.as_hours(),
-                m.earlier.len()
-            );
+            let head = format!("earlier · last {} · {}", span(EARLIER), m.earlier.len());
             c.text_in(x, y, &head, w, Pen::new(Ink::Fg3));
             y += 1;
         }
@@ -942,8 +991,15 @@ fn board(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, words: bool) -> 
                 Display::Deferred,
             ]
             .iter()
-            .filter(|d| row.count(**d) > 0)
-            .map(|d| format!("{} {}", row.count(*d), d.name()))
+            .filter_map(|d| {
+                let n = row.count(*d);
+                let n = if *d == Display::Ready {
+                    m.ready_in(&row.project, n)?
+                } else {
+                    (n > 0).then(|| n.to_string())?
+                };
+                Some(format!("{n} {}", d.name()))
+            })
             .collect();
             let at = x + key_w + 2;
             let text = if counts.is_empty() {
@@ -1104,7 +1160,8 @@ fn agents(
         y,
         &[
             ("ready queue ", Pen::new(Ink::Fg3)),
-            (&m.counts.ready.to_string(), Pen::new(Ink::Fg2)),
+            (&m.ready(), Pen::new(Ink::Fg2)),
+            (&m.ready_listed(), Pen::new(Ink::Fg3)),
             (" · idle workers ", Pen::new(Ink::Fg3)),
         ],
     );
@@ -1158,11 +1215,15 @@ fn bands(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         y += 1;
     }
     if current.len() > BANDS {
-        let more = format!("+{} more → 3 Agents", current.len() - BANDS);
+        let more = format!(
+            "+{} more → {}",
+            current.len() - BANDS,
+            tab(Screen::Agents).0
+        );
         let end = c.text_in(x + 1, y, &more, w.saturating_sub(1), Pen::new(Ink::Fg3));
         c.hot(
             Rect::new(x + 1, y, end.saturating_sub(x + 1), 1),
-            Target::Key('3'),
+            Target::Key(tab(Screen::Agents).1),
         );
         y += 1;
     }
@@ -1220,32 +1281,31 @@ fn band(m: &Model<'_>, c: &mut Canvas, o: &Orchestrator, x: u16, y: u16, w: u16)
 /// as the rows left hold: what the next idle agent would take.
 fn ready_queue(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let rows = usize::from(rows_from(c, y));
-    if m.snapshot.ready.is_empty() || rows < 2 {
+    let ready = m.ready_tasks();
+    if ready.is_empty() || rows < 2 {
         return y;
     }
-    let total = m.snapshot.ready.len();
+    let total = ready.len();
     let fits = if total <= rows { total } else { rows - 1 };
     let mut y = y;
-    for id in m.snapshot.ready.iter().take(fits) {
-        let task = m.snapshot.tasks.iter().find(|t| t.id == *id);
+    for t in ready.into_iter().take(fits) {
         let at = c.text(x, y, "○ ", Pen::new(Ink::Fg3));
         let at = c.text_in(
             at,
             y,
-            &id.to_string(),
+            &t.id.to_string(),
             (x + w).saturating_sub(at),
             Pen::new(Ink::Fg2),
         );
-        if let Some(t) = task {
-            let p = format!("p{}", t.priority.get());
-            let end = c.text_right(x + w, y, &p, Pen::new(Ink::Fg3));
-            let room = end.saturating_sub(at + 4);
-            c.text_in(at + 2, y, t.title.as_str(), room, Pen::new(Ink::Fg3));
-        }
+        let p = format!("p{}", t.priority.get());
+        let end = c.text_right(x + w, y, &p, Pen::new(Ink::Fg3));
+        let room = end.saturating_sub(at + 4);
+        c.text_in(at + 2, y, t.title.as_str(), room, Pen::new(Ink::Fg3));
         y += 1;
     }
     if fits < total {
-        let more = format!("+{} more · muster ready", total - fits);
+        let or_more = if m.ready_short.is_empty() { "" } else { "or " };
+        let more = format!("+{} {or_more}more · muster ready", total - fits);
         c.text_in(x, y, &more, w, Pen::new(Ink::Fg3));
         y += 1;
     }
@@ -1352,10 +1412,7 @@ fn strip_head(
             Pen::new(Ink::Fg2),
         );
     }
-    let ring = Graphic::Lease {
-        left: share(left, LEASE),
-        tone,
-    };
+    let ring = s.lease.ring(left, tone);
     c.mark(Rect::new(ring_x, y, 2, 1), ring);
     let at = c.text(inner + 2, y + 1, &s.task.to_string(), Pen::new(Ink::Fg));
     let room = (x + w).saturating_sub(at + 2);
@@ -1532,11 +1589,6 @@ fn phase(m: &Model<'_>, s: &Strip) -> (String, Ink) {
     }
 }
 
-/// `part` of `whole` as a share, 0 to 1.
-fn share(part: jiff::SignedDuration, whole: jiff::SignedDuration) -> f64 {
-    (part.as_secs_f64() / whole.as_secs_f64()).clamp(0.0, 1.0)
-}
-
 /// A duration in minutes.
 fn minutes(d: jiff::SignedDuration) -> f64 {
     d.as_secs_f64() / 60.0
@@ -1667,8 +1719,9 @@ fn checks(m: &Model<'_>, c: &mut Canvas, columns: &[(u16, u16, u16)]) {
                 &format!("+{} more ", rest.len()),
                 Pen::new(Ink::Fg3),
             );
-            let end = c.text(at, row, "→ 5 Health", Pen::new(Ink::Fg3));
-            c.hot(Rect::new(at, row, end - at, 1), Target::Key('5'));
+            let (health, key) = tab(Screen::Health);
+            let end = c.text(at, row, &format!("→ {health}"), Pen::new(Ink::Fg3));
+            c.hot(Rect::new(at, row, end - at, 1), Target::Key(key));
         }
     }
 }
@@ -1701,10 +1754,12 @@ fn check_line(c: &mut Canvas, x: u16, y: u16, w: u16, name_w: u16, ch: &crate::m
 }
 
 fn horizon(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, most: usize) -> u16 {
-    section(c, x, y, w, "HORIZON", &[("next 3 h", Pen::new(Ink::Fg3))]);
+    let next = format!("next {}", span(model::HORIZON));
+    section(c, x, y, w, "HORIZON", &[(&next, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
     if m.horizon.is_empty() {
-        c.text(x, y, "nothing known in the next 3 h", Pen::new(Ink::Fg3));
+        let none = format!("nothing known in the {next}");
+        c.text(x, y, &none, Pen::new(Ink::Fg3));
         y += 1;
     }
     for h in m.horizon.iter().take(most) {
@@ -1856,10 +1911,11 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16, acro
     if fail > 0 {
         at = c.text(at, y, &format!(" · {fail} fail"), Pen::new(Ink::Alarm));
     }
-    let end = c.text(at, y, " → 5 Health", Pen::new(Ink::Fg3));
+    let (health, key) = tab(Screen::Health);
+    let end = c.text(at, y, &format!(" → {health}"), Pen::new(Ink::Fg3));
     c.hot(
         Rect::new(at + 1, y, end.saturating_sub(at + 1), 1),
-        Target::Key('5'),
+        Target::Key(key),
     );
     y + 1
 }

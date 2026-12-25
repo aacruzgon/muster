@@ -15,8 +15,9 @@ use jiff::Timestamp;
 use muster_api::{ActorView, TaskDetail};
 use muster_core::TaskId;
 
-use super::{NARROW_BELOW, Screen, fitted_keys, may, must, section, tab_row, team, too_narrow};
+use super::{NARROW_BELOW, Screen, fitted_keys, section, tab_row, team, too_narrow};
 use crate::canvas::{Canvas, Pen, width};
+use crate::keys::{self, Does, On, may, must};
 use crate::markdown::{self, Line};
 use crate::model::Model;
 use crate::theme::{Ink, Style, Theme};
@@ -131,14 +132,15 @@ pub fn draw_with(
     };
     // A narrow pane keeps every key and drops the words it has no room for.
     let style = if w >= NARROW_BELOW { style } else { "colour" };
-    let keys = [
-        must("esc", "back"),
-        must("j k", "scroll"),
-        must("c", style),
-        may("r", "read now"),
-        must("q", "quit"),
+    let wanted = [
+        must(Does::Back),
+        must(Does::Move).saying("scroll"),
+        must(Does::Style).saying(style),
+        may(Does::ReadNow),
+        must(Does::Quit),
     ];
-    fitted_keys(c, &keys, &format!("@task/{id}"));
+    let hints = keys::row(On::Brief, &wanted);
+    fitted_keys(c, &hints, &format!("@task/{id}"));
     most
 }
 

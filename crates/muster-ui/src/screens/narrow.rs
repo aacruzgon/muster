@@ -16,9 +16,10 @@ use super::{
 use crate::canvas::{Canvas, List, Pen, Pixels, Target};
 use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{
-    Attention, ComingKind, Display, Freshness, LEASE, Model, Orchestrator, Strip, short,
+    Attention, ComingKind, Display, Freshness, HORIZON, Model, Orchestrator, Strip, short,
 };
 use crate::theme::Ink;
+use crate::words::span;
 
 /// The one column: where it starts, how wide it is, and the last row it may use.
 #[derive(Debug, Clone, Copy)]
@@ -125,7 +126,7 @@ fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
         &[
             (&format!("{} working", k.working), Pen::new(Ink::Fg)),
             (" · ", Pen::new(Ink::Fg3)),
-            (&format!("ready {}", k.ready), Pen::new(Ink::Fg)),
+            (&format!("ready {}", m.ready()), Pen::new(Ink::Fg)),
             (" · ", Pen::new(Ink::Fg3)),
             (&format!("blocked {}", k.blocked), Pen::new(Ink::Fg)),
             (" · health ", Pen::new(Ink::Fg3)),
@@ -328,13 +329,7 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
         bar_x.saturating_sub(x + 20).min(9),
         Pen::new(Ink::Fg2),
     );
-    c.mark(
-        Rect::new(bar_x, y, 4, 1),
-        Graphic::Lease {
-            left: (left.as_secs_f64() / LEASE.as_secs_f64()).clamp(0.0, 1.0),
-            tone,
-        },
-    );
+    c.mark(Rect::new(bar_x, y, 4, 1), s.lease.ring(left, tone));
     let label = if left.is_negative() {
         format!("-{}", short(left.abs()))
     } else {
@@ -454,7 +449,7 @@ fn horizon(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         c.text(
             col.x,
             y,
-            "nothing known in the next 3 h",
+            &format!("nothing known in the next {}", span(HORIZON)),
             Pen::new(Ink::Fg3),
         );
         y += 1;

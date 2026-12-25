@@ -543,6 +543,7 @@ mod tests {
             Graphic::Lease {
                 left: 1.0,
                 tone: crate::graphic::Tone::Calm,
+                assumed: false,
             },
         );
         let frame = c.finish();

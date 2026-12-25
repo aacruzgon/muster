@@ -792,6 +792,491 @@ fn a_24_row_pane_keeps_the_escalation_line() {
     );
 }
 
+/// Under the box of an old answer, and with failing checks over a silent orchestrator, the
+/// escalation line stays too: the paused projects' line gives way, then the failing checks
+/// past the first, then the receipt's own warnings, counted.
+#[test]
+fn a_24_row_pane_keeps_the_escalation_line_under_an_alarm() {
+    fn failing(n: usize) -> impl Fn(&mut Value) {
+        move |v| {
+            let checks = v["doctor"]["checks"].as_array_mut().unwrap();
+            for check in checks.iter_mut().take(n) {
+                check["level"] = json!("fail");
+            }
+        }
+    }
+    fn old(v: &mut Value) {
+        v["answered_at"] = ago(5);
+    }
+    fn failed(v: &mut Value) {
+        old(v);
+        let why = "musterd unreachable: error sending request for url: connection refused by \
+                   the peer, after three tries of two seconds each, and a proxy in between";
+        v["failure"] = json!(why);
+    }
+    type Change = fn(&mut Value);
+    let fail: [Change; 3] = [|_| {}, |v| failing(3)(v), |v| failing(6)(v)];
+    let quiet: [Change; 3] = [|_| {}, ops_quiet, all_quiet];
+    let answers: [Change; 3] = [|_| {}, old, failed];
+    for world in [none, one, two, four] {
+        for fails in fail {
+            for silent in quiet {
+                for answer in answers {
+                    let s = world(move |v: &mut Value| {
+                        not_blocked(v);
+                        // Not every world has the second orchestrator.
+                        let list = v["agents"]["answered"]["agents"].as_array().unwrap();
+                        let has = |id: &str| list.iter().any(|a| a["agent"] == id);
+                        if has("build-box:orchestrator") && has("mac:orchestrator") {
+                            silent(v);
+                        }
+                        fails(v);
+                        answer(v);
+                    });
+                    for cols in [171, 100] {
+                        let p = page(&s, (cols, 24));
+                        let column = words_of_column(&p);
+                        for said in ["WHAT WOULD BREAK THE CALM", "→ pushed while closed"] {
+                            assert!(column.contains(said), "no {said:?} in\n{p}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Six failing: how many are listed, and that the rest are elsewhere, is said.
+    let s = two(|v| {
+        not_blocked(v);
+        all_quiet(v);
+        failing(6)(v);
+    });
+    let p = page(&s, (171, 24));
+    let column = words_of_column(&p);
+    let listed = column.matches('✕').count();
+    let more = column.split_once(" more · $ muster doctor · 5 Health");
+    let more = more.and_then(|(before, _)| before.rsplit_once('+')?.1.parse::<usize>().ok());
+    // The chip and the receipt's own line have a mark each.
+    assert_eq!(more.map(|n| n + listed), Some(6 + 2), "{p}");
+    // An old answer over two orchestrators: the paused line gives way, then one warning, and
+    // the failure stays.
+    let s = two(|v| {
+        ops_quiet(v);
+        old(v);
+    });
+    let column = words_of_column(&page(&s, (171, 24)));
+    says(
+        &column,
+        &["✕ answers: no answer for 5m", "+7 more, 1 warning"],
+        &["paused: uwb"],
+    );
+}
+
+/// The failures and the warnings of the receipt on `page`: those with a line, and those
+/// counted in the line for what was left out. None when its end isn't on the page.
+fn in_the_receipt(page: &str) -> Option<([usize; 2], bool)> {
+    let column: Vec<&str> = page
+        .lines()
+        .map(|l| l.split('│').next().unwrap_or(l).trim())
+        .collect();
+    let from = column.iter().position(|l| l.starts_with("RECEIPT"))?;
+    let to = column.iter().position(|l| l.starts_with("WHAT WOULD"))?;
+    let lines = &column[from..to];
+    let marked = |mark| lines.iter().filter(|l| l.starts_with(mark)).count();
+    let counted = |what: &str| {
+        let more = lines.iter().find(|l| l.contains(" more, "));
+        let n = more.and_then(|l| l.split(", ").find(|part| part.contains(what)));
+        n.map_or(0, |n| n.split(' ').next().unwrap().parse().unwrap_or(0))
+    };
+    let failures = counted("failure");
+    let found = [marked('✕') + failures, marked('▲') + counted("warning")];
+    Some((found, failures > 0))
+}
+
+/// However few rows there are, what the receipt found is what it says: a failure whose line
+/// has no room is counted as a failure, not among the warnings.
+#[test]
+fn a_failure_with_no_room_for_its_line_is_still_a_failure() {
+    let fails = |v: &mut Value| {
+        v["doctor"]["checks"][0]["level"] = json!("fail");
+        v["doctor"]["checks"][1]["level"] = json!("fail");
+    };
+    for old in [false, true] {
+        let s = two(|v| {
+            not_blocked(v);
+            all_quiet(v);
+            fails(v);
+            if old {
+                v["answered_at"] = ago(5);
+            }
+        });
+        let mut hidden = 0;
+        for cols in [171, 100] {
+            let (whole, _) = in_the_receipt(&page(&s, (cols, 90))).expect("the receipt");
+            assert_eq!(whole[0], 1 + usize::from(old));
+            for rows in 12..57 {
+                let p = page(&s, (cols, rows));
+                let Some((found, counted)) = in_the_receipt(&p) else {
+                    continue;
+                };
+                assert_eq!(found, whole, "{cols}x{rows}:\n{p}");
+                hidden += usize::from(counted);
+            }
+        }
+        assert!(hidden > 0, "no pane hid a failure");
+    }
+}
+
+/// A world whose ready list is full: 495 of `app`'s, and as many of the others' as it was. Of
+/// `past` more in `app` and `uwb` each, the server says nothing.
+fn full_list(v: &mut Value, past: usize) {
+    let ready = worlds::task(v, "app-60").clone();
+    let mut add = |id: String, listed: bool| {
+        let mut task = ready.clone();
+        task["id"] = json!(id);
+        v["tasks"].as_array_mut().unwrap().push(task);
+        if listed {
+            v["ready"].as_array_mut().unwrap().push(json!(id));
+        }
+    };
+    for n in 0..491 {
+        add(format!("app-{}", 1000 + n), true);
+    }
+    for n in 0..past {
+        add(format!("app-{}", 2000 + n), false);
+        add(format!("uwb-{}", 2000 + n), false);
+    }
+    assert_eq!(v["ready"].as_array().unwrap().len(), 500);
+}
+
+/// Where the server's ready list was cut, no screen gives the ready it counts as all there are
+/// (GitHub #952): `500+`, as the graph's counts that may be low, and `(the first 500)` as its
+/// frontier where there is room. A project all of whose open work is listed has its number.
+#[test]
+fn a_cut_ready_list_is_said_wherever_the_ready_are_counted() {
+    let s = two(|v| full_list(v, 7));
+    let screens = [
+        Screen::Overview,
+        Screen::Narrow,
+        Screen::Graph,
+        Screen::Agents,
+        Screen::AgentsText,
+        Screen::Inbox,
+        Screen::Health,
+        Screen::Debrief,
+    ];
+    for screen in screens {
+        for cols in [54, 100, 130, 171, 240] {
+            let p = lines(&frame(&s, screen, (cols, 90), Mode::Light)).join("\n");
+            for bare in ["ready 500", "ready queue 500", "ready 495", "ready 2"] {
+                for (at, _) in p.match_indices(bare) {
+                    let after = &p[at + bare.len()..];
+                    let ops = bare == "ready 2" && p[..at].contains("OPS");
+                    assert!(after.starts_with('+') || ops, "{screen:?} {cols}:\n{p}");
+                }
+            }
+        }
+    }
+    let on = |screen, size| words(&lines(&frame(&s, screen, size, Mode::Light)).join("\n"));
+    // Every form that counts them; the graph's text form says what its frontier is.
+    for (screen, said) in [
+        (Screen::Overview, "ready 500+"),
+        (Screen::Narrow, "ready 500+"),
+        (Screen::Agents, "ready 500+"),
+        (Screen::AgentsText, "ready 500+"),
+        (Screen::Health, "ready 500+"),
+        (Screen::Graph, "ready (the first 500)"),
+    ] {
+        says(&on(screen, (171, 57)), &[said], &[]);
+    }
+    let queue = "ready queue 500+ (the first 500)";
+    says(&on(Screen::Overview, (171, 57)), &[queue], &[]);
+    let tall = on(Screen::Overview, (171, 90));
+    says(
+        &tall,
+        &[queue, "495+ ready · 7 waiting", "3 claimed · 2 ready"],
+        &[],
+    );
+    let agents = on(Screen::Agents, (171, 90));
+    says(&agents, &["ready 495+", "uwb · 2+ ready"], &[]);
+    let ops = |l: &str| l.contains("OPS ") && l.ends_with("· ready 2");
+    assert!(agents.lines().any(ops), "{agents}");
+    says(&on(Screen::Agents, (240, 90)), &[queue], &[]);
+    let health = on(Screen::Health, (240, 57));
+    says(&health, &["ready 500+ (the first 500)"], &[]);
+    // With nothing on you: the paused projects, and the strips short enough for the queue.
+    let calm = two(|v| {
+        full_list(v, 7);
+        not_blocked(v);
+    });
+    let calm = words(&page(&calm, (171, 90)));
+    says(
+        &calm,
+        &["paused: uwb · 2+ ready", " or more · muster ready"],
+        &[],
+    );
+}
+
+/// A full list that leaves no open task waiting has them all, as one with room left does, and
+/// says so by its number.
+#[test]
+fn a_ready_list_that_leaves_nothing_out_is_a_number() {
+    let full = two(|v| {
+        full_list(v, 0);
+        let ready = v["ready"].clone();
+        let listed = |t: &Value| ready.as_array().unwrap().contains(&t["id"]);
+        // An epic is open and never ready, so it says nothing of the list.
+        let mut epic = worlds::task(v, "app-60").clone();
+        epic["id"] = json!("app-3000");
+        epic["kind"] = json!("epic");
+        for task in v["tasks"].as_array_mut().unwrap() {
+            if task["status"] == "open" && !listed(task) {
+                task["status"] = json!("closed");
+                task["outcome"] = json!("done");
+            }
+        }
+        v["tasks"].as_array_mut().unwrap().push(epic);
+    });
+    let room = two(|v| {
+        full_list(v, 7);
+        v["ready"].as_array_mut().unwrap().pop();
+    });
+    for (s, said) in [(full, "ready 500 "), (room, "ready 499 ")] {
+        for screen in [Screen::Overview, Screen::Agents, Screen::Health] {
+            let p = lines(&frame(&s, screen, (171, 90), Mode::Light)).join("\n");
+            says(
+                &words(&p),
+                &[said],
+                &["0+", "9+", "the first 500", "or more"],
+            );
+        }
+    }
+}
+
+/// The server also ends its ready list at 4 MiB of task text, however few tasks that is, and
+/// says no more of it than of one cut at 500.
+#[test]
+fn a_ready_list_cut_by_size_is_said_to_be_cut() {
+    for (kib, cut) in [(512, true), (400, false)] {
+        let s = two(|v| {
+            let ready = v["ready"].clone();
+            assert_eq!(ready.as_array().unwrap().len(), 9);
+            let mut left = 8;
+            for task in v["tasks"].as_array_mut().unwrap() {
+                if left > 0 && ready.as_array().unwrap().contains(&task["id"]) {
+                    task["body"] = json!("x".repeat(kib << 10));
+                    left -= 1;
+                }
+            }
+            let mut past = worlds::task(v, "app-60").clone();
+            past["id"] = json!("app-2000");
+            past["body"] = json!("");
+            let detail = json!({"task": past, "links": [], "notes": []});
+            v["details"].as_array_mut().unwrap().push(detail);
+            // The text of a task that isn't listed is no part of it.
+            past["body"] = json!("x".repeat(1 << 20));
+            v["tasks"].as_array_mut().unwrap().push(past);
+        });
+        for screen in [Screen::Overview, Screen::Agents, Screen::Health] {
+            let p = words(&lines(&frame(&s, screen, (240, 90), Mode::Light)).join("\n"));
+            assert_eq!(p.contains("ready 9+"), cut, "{screen:?}:\n{p}");
+            assert_eq!(p.contains("(the first 9)"), cut, "{screen:?}:\n{p}");
+        }
+        // The number is of the tasks listed, on every screen that gives one.
+        for screen in [Screen::Narrow, Screen::AgentsText] {
+            let p = words(&lines(&frame(&s, screen, (171, 90), Mode::Light)).join("\n"));
+            assert_eq!(p.contains("ready 9+"), cut, "{screen:?}:\n{p}");
+        }
+        let graph = lines(&frame(&s, Screen::Graph, (171, 90), Mode::Light)).join("\n");
+        assert_eq!(graph.contains("ready (the first 9)"), cut, "{graph}");
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(171, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+        let id = "app-2000".parse().unwrap();
+        muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
+        let task = lines(&canvas.finish()).join("\n");
+        let said = "may be ready, past those the server lists";
+        assert_eq!(task.contains(said), cut, "{task}");
+    }
+}
+
+/// The server lists a task whose claim has expired as ready, and the screens show it as claimed:
+/// the count, `the first` and the overview's list under them leave it out alike.
+#[test]
+fn an_expired_claim_on_the_ready_list_is_in_no_count_of_it() {
+    let s = two(|v| {
+        not_blocked(v);
+        full_list(v, 7);
+        let claimed = |t: &&mut Value| t["status"] == "in_progress";
+        let task = v["tasks"].as_array_mut().unwrap().iter_mut().find(claimed);
+        let task = task.expect("a claimed task");
+        task["claim"]["lease_until"] = ago(1);
+        let id = task["id"].clone();
+        let ready = v["ready"].as_array_mut().unwrap();
+        ready.pop();
+        ready.insert(0, id);
+    });
+    assert_eq!(s.ready.len(), 500);
+    let expired =
+        |t: &muster_api::TaskView| t.claim.as_ref().is_some_and(|c| c.lease_until < s.taken_at);
+    assert!(s.tasks.iter().any(|t| t.id == s.ready[0] && expired(t)));
+    let on = |screen, size| words(&lines(&frame(&s, screen, size, Mode::Light)).join("\n"));
+    let count = "ready queue 499+ (the first 499)";
+    for (screen, size, said) in [
+        (Screen::Overview, (171, 90), count),
+        (Screen::Agents, (240, 90), count),
+        (Screen::Health, (240, 57), "ready 499+ (the first 499)"),
+        (Screen::Graph, (171, 57), "ready (the first 499)"),
+    ] {
+        says(&on(screen, size), &[said], &["the first 500", "ready 500"]);
+    }
+    // The rows of the list and those it has no room for are as many.
+    let p = on(Screen::Overview, (171, 90));
+    let rows = p.matches("│ ○ ").count();
+    let more = p.split_once(" or more · muster ready").expect("more").0;
+    let more: usize = more.rsplit_once('+').unwrap().1.parse().unwrap();
+    assert!(rows > 9, "{p}");
+    assert_eq!(rows + more, 499, "{p}");
+    says(&p, &["│ ○ app-60 "], &[&format!("│ ○ {} ", s.ready[0])]);
+}
+
+/// Health's FLOW gives up `(the first 500)` where it has no room for it, never the count of
+/// what is on you after it.
+#[test]
+fn health_says_what_the_ready_list_holds_only_where_there_is_room() {
+    let s = two(|v| full_list(v, 7));
+    let on_you = Model::new(&s, s.taken_at, TimeZone::UTC).counts.on_you;
+    let (mut long, mut short) = (0, 0);
+    for cols in 100..=240 {
+        let p = words(&lines(&frame(&s, Screen::Health, (cols, 57), Mode::Light)).join("\n"));
+        let said = |listed: &str| p.contains(&format!("ready 500+{listed} on you {on_you}"));
+        let (with, without) = (said(" (the first 500)"), said(""));
+        assert!(with || without, "{cols}:\n{p}");
+        long += u16::from(with);
+        short += u16::from(without);
+    }
+    assert!(long > 0 && short > 0, "{long} with it, {short} without");
+}
+
+/// A project with nothing ready, of a list that isn't cut, has no count of it.
+#[test]
+fn a_project_with_nothing_ready_has_no_count_of_it() {
+    let s = two(|v| {
+        let ops = |id: &Value| id.as_str().unwrap().starts_with("ops-");
+        v["ready"].as_array_mut().unwrap().retain(|id| !ops(id));
+        for task in v["tasks"].as_array_mut().unwrap() {
+            if task["status"] == "open" && ops(&task["id"]) {
+                task["status"] = json!("closed");
+                task["outcome"] = json!("done");
+            }
+        }
+    });
+    for screen in [Screen::Overview, Screen::Agents, Screen::AgentsText] {
+        for cols in [100, 171, 240] {
+            let p = words(&lines(&frame(&s, screen, (cols, 90), Mode::Light)).join("\n"));
+            says(&p, &[], &["ready 0", " 0 ready"]);
+        }
+    }
+}
+
+/// A task shown as waiting past the end of a cut list says that it may be ready on its own
+/// screen too, unless its links say what it waits for.
+#[test]
+fn a_task_past_the_ready_list_says_so_on_its_own_screen() {
+    let link = |kind: &str, from: &str| json!([{"kind": kind, "from": from, "to": "app-2000"}]);
+    let cases = [
+        // Links that weren't read name nothing either.
+        (Value::Null, 7, false),
+        (json!([]), 7, true),
+        (link("blocks", "app-60"), 7, false),
+        (link("blocks", "app-2001"), 7, true),
+        (link("parent_of", "app-61"), 7, false),
+        (link("parent_of", "app-60"), 7, true),
+        (json!([]), 0, false),
+    ];
+    for (links, past, said) in cases {
+        let s = two(|v| {
+            full_list(v, 7);
+            if past == 0 {
+                v["ready"].as_array_mut().unwrap().pop();
+            }
+            let closed = worlds::task(v, "app-2001");
+            closed["status"] = json!("closed");
+            closed["outcome"] = json!("done");
+            worlds::task(v, "app-61")["defer_until"] = json!("2027-12-14T17:30:00Z");
+            let task = worlds::task(v, "app-2000").clone();
+            if !links.is_null() {
+                let detail = json!({"task": task, "links": links, "notes": []});
+                v["details"].as_array_mut().unwrap().push(detail);
+            }
+        });
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        for cols in [171, 80] {
+            let mut canvas = Canvas::new(cols, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+            let id = "app-2000".parse().unwrap();
+            muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
+            let p = lines(&canvas.finish()).join("\n");
+            let there = p.contains("may be ready, past those the server lists");
+            assert_eq!(there, said, "{links} {past}:\n{p}");
+        }
+    }
+    // An epic is never ready, whatever its links.
+    let s = two(|v| {
+        full_list(v, 7);
+        worlds::task(v, "app-2000")["kind"] = json!("epic");
+        let task = worlds::task(v, "app-2000").clone();
+        let detail = json!({"task": task, "links": [], "notes": []});
+        v["details"].as_array_mut().unwrap().push(detail);
+    });
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(171, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+    let id = "app-2000".parse().unwrap();
+    muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
+    says(&lines(&canvas.finish()).join("\n"), &[], &["may be ready"]);
+}
+
+/// What a short pane gives up, a row at a time as it gets shorter: first the two silence
+/// rules fold, then the blank row over the rules goes, then the one over the receipt, and
+/// only then are receipt lines left out, the checks not made first.
+#[test]
+fn a_pane_getting_shorter_gives_up_one_thing_at_a_time() {
+    let s = two(ops_quiet);
+    let mut steps = Vec::new();
+    for rows in (24..=57).rev() {
+        let p = page(&s, (171, rows));
+        let column: Vec<&str> = p
+            .lines()
+            .map(|l| l.split('│').next().unwrap_or(l).trim())
+            .collect();
+        let over = |head: &str| {
+            let at = column.iter().position(|l| l.starts_with(head));
+            column[at.unwrap_or_else(|| panic!("no {head} in\n{p}")) - 1].is_empty()
+        };
+        let words = column.join(" ");
+        let step = (
+            words.contains("or a project's"),
+            over("WHAT WOULD BREAK"),
+            over("RECEIPT"),
+            words.contains("more, no warning"),
+        );
+        if words.contains("more, no warning") {
+            // What was checked stays longer than what wasn't.
+            assert!(!words.contains("asks, close gates"), "{p}");
+        }
+        if steps.last() != Some(&step) {
+            steps.push(step);
+        }
+    }
+    assert_eq!(
+        steps,
+        [
+            (false, true, true, false),
+            (true, true, true, false),
+            (true, false, true, false),
+            (true, false, false, false),
+            (true, false, false, true),
+        ]
+    );
+}
+
 #[test]
 fn the_named_orchestrator_always_has_a_band() {
     // Fourth of the four (the newest of those first nowhere), and seen last, so the

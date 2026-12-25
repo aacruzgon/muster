@@ -9,23 +9,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{
-    AgentView, CheckLevel, DoctorCheck, Growing, LinkView, MachineSampleView, NoteView, TaskDetail,
-    TaskView,
+    AgentView, CheckLevel, ClaimView, DoctorCheck, Growing, LinkView, MachineSampleView, NoteView,
+    TaskDetail, TaskView,
 };
 use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, LeasePolicy, LinkKind, Machine, MachineSample,
-    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, assess_machine,
+    MachineState, NoteKind, Outcome, ProjectKey, Status, Strain, TaskId, TaskKind, assess_machine,
 };
 
-use crate::graphic::Axis;
+use crate::graphic::{Axis, Graphic, Tone};
 use crate::metrics::Scrape;
 use crate::snapshot::{Answer, MACHINES_SINCE, Snapshot, VitalSample};
 
-/// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2).
+/// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2), polling as
+/// often as it does by default. Polled less often, see [`stale_after`].
 pub const STALE_AFTER: SignedDuration = SignedDuration::from_secs(30);
 
-/// The server's default lease (`--lease 15m`): a full lease ring.
+/// How many polls may bring no answer before the UI stops vouching.
+const STALE_POLLS: i32 = 3;
+
+/// How old an answer may be before the UI stops vouching for it when it polls each `every`:
+/// [`STALE_AFTER`], or three polls where that is longer, so that a slow poll isn't taken for
+/// a server that has gone.
+#[must_use]
+pub fn stale_after(every: SignedDuration) -> SignedDuration {
+    STALE_AFTER.max(every.saturating_mul(STALE_POLLS))
+}
+
+/// The server's default lease (`--lease 15m`), assumed of a claim whose own isn't said.
 pub const LEASE: SignedDuration = LeasePolicy::DEFAULT_LEASE;
 
 /// How long a claim may go without a note before its strip is tinted as quiet.
@@ -35,8 +47,9 @@ pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
 /// no new note, its strip is quiet again (`waiting 4h+`), the ochre edge and all.
 pub const WAITING_AT_MOST: SignedDuration = SignedDuration::from_hours(4);
 
-/// A lease closer than this to its end is news: on the horizon, and a warn ring. The
-/// server's default `warn_before`, when the holder gets `lease_expiring`.
+/// A lease closer than this to its end is news, on the horizon and as a warn ring, where the
+/// server doesn't say when it warns the holder ([`Model::lease_warn`]): its default
+/// `warn_before`.
 pub const LEASE_WARN: SignedDuration = LeasePolicy::DEFAULT_WARN_BEFORE;
 
 /// How far ahead the horizon looks.
@@ -144,6 +157,8 @@ pub struct Strip {
     pub claimed_at: Timestamp,
     /// When the lease ends unless renewed.
     pub lease_until: Timestamp,
+    /// How long the lease is: a full ring.
+    pub lease: LeaseLength,
     /// The task's notes since the claim began, oldest first.
     pub notes: Vec<NoteView>,
     /// Up to when its notes were read: this view's now, or the earlier poll the ones
@@ -157,6 +172,50 @@ pub struct Strip {
     /// Whether its newest note is newer than the human last read it (the UI's own
     /// read positions, [`Model::mark_unread`]).
     pub unread: bool,
+}
+
+/// How long a claim's lease is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseLength {
+    /// The length.
+    pub length: SignedDuration,
+    /// The server didn't say it (an older one, or a claim from before it recorded it), so
+    /// it is taken to be the default, [`LEASE`].
+    pub assumed: bool,
+}
+
+impl LeaseLength {
+    /// `claim`'s.
+    #[must_use]
+    pub fn of(claim: &ClaimView) -> Self {
+        claim.lease.map_or(
+            Self {
+                length: LEASE,
+                assumed: true,
+            },
+            |lease| Self {
+                length: lease.get(),
+                assumed: false,
+            },
+        )
+    }
+
+    /// The ring of a lease of this length with `left` of it left.
+    #[must_use]
+    pub fn ring(self, left: SignedDuration, tone: Tone) -> Graphic {
+        Graphic::Lease {
+            left: (left.as_secs_f64() / self.length.as_secs_f64()).clamp(0.0, 1.0),
+            tone,
+            assumed: self.assumed,
+        }
+    }
+
+    /// In words: `15m`, or `15m, assumed`.
+    #[must_use]
+    pub fn words(self) -> String {
+        let assumed = if self.assumed { ", assumed" } else { "" };
+        format!("{}{assumed}", short(self.length))
+    }
 }
 
 /// A holder whose turn has ended: its newest note since the claim is a `report`, the
@@ -191,9 +250,15 @@ impl Waiting {
             .unwrap_or(last)
     }
 
+    /// How long a wait past its limit is said to be: `4h+`.
+    #[must_use]
+    pub fn past_limit() -> String {
+        format!("{}h+", WAITING_AT_MOST.as_hours())
+    }
+
     /// Its wordings, longest first.
     fn wordings(self) -> Vec<String> {
-        let long = format!("{}h+", WAITING_AT_MOST.as_hours());
+        let long = Self::past_limit();
         match (self.pr, self.long) {
             (Some(n), false) => vec![
                 format!("waiting for review · PR #{n}"),
@@ -425,8 +490,16 @@ pub struct Model<'a> {
     pub tz: TimeZone,
     /// Whether the UI can vouch.
     pub freshness: Freshness,
+    /// How old an answer may be before it can't ([`stale_after`]).
+    pub stale_after: SignedDuration,
+    /// How much of a lease is left when it is news: what the server warns its holder at, or
+    /// [`LEASE_WARN`] from one that doesn't say.
+    pub lease_warn: SignedDuration,
     /// The counts.
     pub counts: Counts,
+    /// The projects that may have more ready tasks than are counted: the server's list was
+    /// cut ([`Snapshot::ready_cut`]), and they have open work that isn't on it.
+    pub ready_short: BTreeSet<ProjectKey>,
     /// What waits on the human, most holding first.
     pub needs_you: Vec<NeedsYou>,
     /// The agents' strips, the ones needing a look first.
@@ -460,6 +533,17 @@ impl<'a> Model<'a> {
     /// Works out the screens' facts from `snapshot` as of `now`: the snapshot's own
     /// `taken_at` for a PNG, the clock in a pane, so ages keep counting between reads.
     pub fn new(snapshot: &'a Snapshot, now: Timestamp, tz: TimeZone) -> Self {
+        Self::stale_past(snapshot, now, tz, STALE_AFTER)
+    }
+
+    /// [`Model::new`] of a view that stops vouching for an answer older than `stale_after`
+    /// ([`stale_after`] of how often it polls).
+    pub fn stale_past(
+        snapshot: &'a Snapshot,
+        now: Timestamp,
+        tz: TimeZone,
+        stale_after: SignedDuration,
+    ) -> Self {
         let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
         let display = |t: &TaskView| display(t, &ready, now);
         let details: BTreeMap<&TaskId, &TaskDetail> =
@@ -492,7 +576,8 @@ impl<'a> Model<'a> {
         let held = |n: &NeedsYou| n.holding.as_ref().map_or(usize::MAX, Vec::len);
         needs_you.sort_by(|a, b| held(b).cmp(&held(a)).then(a.since.cmp(&b.since)));
 
-        let strips = strips(snapshot, &details, now);
+        let lease_warn = lease_warn(snapshot);
+        let strips = strips(snapshot, &details, now, lease_warn);
 
         let mut counts = Counts {
             working: strips
@@ -520,7 +605,7 @@ impl<'a> Model<'a> {
             }
         }
 
-        let horizon = horizon(snapshot, &needs_you, now);
+        let horizon = horizon(snapshot, &needs_you, now, lease_warn);
         let board = board(snapshot, display);
         let recent = now.saturating_sub(RECENT).unwrap_or(now);
         let earlier = recorded(
@@ -531,7 +616,7 @@ impl<'a> Model<'a> {
         let recorded = recorded(snapshot, recent, None);
         let checks = checks(snapshot);
         let vitals = vitals(snapshot);
-        let freshness = freshness(snapshot, now);
+        let freshness = freshness(snapshot, now, stale_after);
         let crew = crew(snapshot, now);
         let team = team(snapshot, now);
         let machines = machines(snapshot, now);
@@ -540,7 +625,10 @@ impl<'a> Model<'a> {
             now,
             tz,
             freshness,
+            stale_after,
+            lease_warn,
             counts,
+            ready_short: ready_short(snapshot, display),
             needs_you,
             strips,
             horizon,
@@ -687,6 +775,52 @@ impl<'a> Model<'a> {
             Some(Answer::TooOld) => Yours::TooOld,
             Some(Answer::Failed(why)) => Yours::Failed(why.clone()),
         }
+    }
+
+    /// How many tasks are ready, `500+` where there may be more ([`Model::ready_short`]).
+    pub fn ready(&self) -> String {
+        let more = if self.ready_short.is_empty() { "" } else { "+" };
+        format!("{}{more}", self.counts.ready)
+    }
+
+    /// `n`, the ready tasks counted in `project`, as [`Model::ready`] says it; none where
+    /// there are none.
+    pub fn ready_in(&self, project: &ProjectKey, n: impl std::fmt::Display) -> Option<String> {
+        let n = n.to_string();
+        if self.ready_short.contains(project) {
+            return Some(format!("{n}+"));
+        }
+        (n != "0").then_some(n)
+    }
+
+    /// ` (the first 500)`, the number being [`Model::ready`]'s, after a count of the ready that
+    /// may be short, where there is room.
+    pub fn ready_listed(&self) -> String {
+        if self.ready_short.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.first_listed())
+        }
+    }
+
+    /// What of the ready tasks the server lists: those counted as ready. It lists a task whose
+    /// claim has expired too, which is shown as claimed.
+    pub(crate) fn first_listed(&self) -> String {
+        format!("(the first {})", self.counts.ready)
+    }
+
+    /// The tasks counted as ready, in the server's order.
+    pub fn ready_tasks(&self) -> Vec<&'a TaskView> {
+        let ready: BTreeSet<&TaskId> = self.snapshot.ready.iter().collect();
+        let counted: BTreeMap<&TaskId, &TaskView> = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|t| display(t, &ready, self.now) == Display::Ready)
+            .map(|t| (&t.id, t))
+            .collect();
+        let listed = self.snapshot.ready.iter();
+        listed.filter_map(|id| counted.get(id).copied()).collect()
     }
 
     /// The task's display status.
@@ -1396,6 +1530,7 @@ fn strips(
     snapshot: &Snapshot,
     details: &BTreeMap<&TaskId, &TaskDetail>,
     now: Timestamp,
+    lease_warn: SignedDuration,
 ) -> Vec<Strip> {
     let mut strips: Vec<Strip> = snapshot
         .tasks
@@ -1420,7 +1555,7 @@ fn strips(
             let quiet = seen_until.is_some_and(|until| until.duration_since(last) >= QUIET_AFTER);
             let attention = if claim.lease_until <= now {
                 Attention::Expired
-            } else if claim.lease_until.duration_since(now) < LEASE_WARN {
+            } else if claim.lease_until.duration_since(now) < lease_warn {
                 Attention::LeaseEnding
             } else if waiting.is_some_and(|w| !w.long) {
                 Attention::Waiting
@@ -1435,6 +1570,7 @@ fn strips(
                 title: t.title.as_str().to_owned(),
                 claimed_at: claim.claimed_at,
                 lease_until: claim.lease_until,
+                lease: LeaseLength::of(claim),
                 notes,
                 seen_until,
                 attention,
@@ -1502,6 +1638,29 @@ pub fn prs_named(text: &str) -> Vec<u64> {
     found.into_iter().map(|(_, n)| n).collect()
 }
 
+/// [`Model::ready_short`], each task's status being what `display` says.
+fn ready_short(
+    snapshot: &Snapshot,
+    display: impl Fn(&TaskView) -> Display,
+) -> BTreeSet<ProjectKey> {
+    if !snapshot.ready_cut() {
+        return BTreeSet::new();
+    }
+    let open =
+        |t: &&TaskView| t.status.known() == Some(&Status::Open) && display(t) == Display::Waiting;
+    snapshot
+        .tasks
+        .iter()
+        .filter(open)
+        .filter(|t| t.kind.known() != Some(&TaskKind::Epic))
+        .map(|t| t.id.project.clone())
+        .collect()
+}
+
+/// The state of a task shown as waiting that nothing read says it waits for, when the list of
+/// the ready was cut.
+pub(crate) const PAST_THE_LIST: &str = "may be ready, past those the server lists";
+
 /// A task's display status.
 pub fn display(task: &TaskView, ready: &BTreeSet<&TaskId>, now: Timestamp) -> Display {
     match task.status.known() {
@@ -1535,7 +1694,7 @@ fn holds(links: &[LinkView], id: &TaskId, open: &BTreeSet<&TaskId>) -> Vec<TaskI
         .collect()
 }
 
-fn freshness(snapshot: &Snapshot, now: Timestamp) -> Freshness {
+fn freshness(snapshot: &Snapshot, now: Timestamp, stale_after: SignedDuration) -> Freshness {
     match (&snapshot.failure, snapshot.answered_at) {
         (Some(why), last_good) => Freshness::CannotVouch {
             last_good,
@@ -1547,7 +1706,7 @@ fn freshness(snapshot: &Snapshot, now: Timestamp) -> Freshness {
         },
         (None, Some(at)) => {
             let age = now.duration_since(at);
-            if age > STALE_AFTER {
+            if age > stale_after {
                 Freshness::CannotVouch {
                     last_good: Some(at),
                     why: format!("no answer for {}", short(age)),
@@ -1559,7 +1718,20 @@ fn freshness(snapshot: &Snapshot, now: Timestamp) -> Freshness {
     }
 }
 
-fn horizon(snapshot: &Snapshot, needs_you: &[NeedsYou], now: Timestamp) -> Vec<Coming> {
+/// How much of a lease is left when the server warns its holder, or its default where it
+/// doesn't say.
+fn lease_warn(snapshot: &Snapshot) -> SignedDuration {
+    let said = snapshot.status.as_ref();
+    said.and_then(|s| s.lease_warn_before.as_ref()?.parse().ok())
+        .unwrap_or(LEASE_WARN)
+}
+
+fn horizon(
+    snapshot: &Snapshot,
+    needs_you: &[NeedsYou],
+    now: Timestamp,
+    lease_warn: SignedDuration,
+) -> Vec<Coming> {
     let until = now.saturating_add(HORIZON).unwrap_or(now);
     let mut out = Vec::new();
     if !needs_you.is_empty() {
@@ -1574,7 +1746,7 @@ fn horizon(snapshot: &Snapshot, needs_you: &[NeedsYou], now: Timestamp) -> Vec<C
         // A lease is renewed every few minutes, so only one about to lapse is news.
         if let Some(c) = &t.claim
             && c.lease_until > now
-            && c.lease_until.duration_since(now) < LEASE_WARN
+            && c.lease_until.duration_since(now) < lease_warn
         {
             out.push(Coming {
                 at: c.lease_until,

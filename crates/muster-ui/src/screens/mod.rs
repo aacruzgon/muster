@@ -25,6 +25,7 @@ use ratatui_core::style::Modifier;
 
 use crate::attention;
 use crate::canvas::{Canvas, Pen, Target, width};
+use crate::keys::{self, Does, Hint, On, QUIT, TABS, Want, may, must};
 use crate::model::{Freshness, Model, SEEN_WITHIN, Yours, need_you};
 use crate::theme::Ink;
 
@@ -121,7 +122,7 @@ fn too_narrow(c: &mut Canvas) -> bool {
     if narrow {
         c.text(0, 0, "too narrow", Pen::new(Ink::Fg2));
         let end = c.text(0, 1, "q quits", Pen::new(Ink::Fg3));
-        c.hot(Rect::new(0, 1, end, 1), Target::Key('q'));
+        c.hot(Rect::new(0, 1, end, 1), Target::Key(QUIT));
     }
     narrow
 }
@@ -211,16 +212,6 @@ fn marker(c: &mut Canvas, area: Rect, hidden: usize, text: &str, target: Target)
     let drawn = end.saturating_sub(area.x);
     c.hot(Rect::new(area.x, area.y, drawn, 1), target);
 }
-
-/// The six views of the design, by key.
-const TABS: [(&str, Screen); 6] = [
-    ("1 Overview", Screen::Overview),
-    ("2 Graph", Screen::Graph),
-    ("3 Agents", Screen::Agents),
-    ("4 Inbox", Screen::Inbox),
-    ("5 Health", Screen::Health),
-    ("6 Debrief", Screen::Debrief),
-];
 
 /// The tab row: the views, the answers' liveness and the clock.
 fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
@@ -499,80 +490,43 @@ fn health_spans(model: &Model<'_>) -> Vec<(String, Pen)> {
 /// Escape goes back to what opened the screen.
 fn key_row(c: &mut Canvas, screen: Screen, back: bool) {
     if back || c.width() < NARROW_BELOW {
-        let own: &[Hint] = if back { &[must("esc", "back")] } else { &[] };
+        let own: &[Want] = if back { &[must(Does::Back)] } else { &[] };
         view_keys(c, screen, own, screen.address());
         return;
     }
-    let keys = [
-        ("1", "overview"),
-        ("2", "graph"),
-        ("3", "agents"),
-        ("4", "inbox"),
-        ("5", "health"),
-        ("6", "debrief"),
-        ("t", "text form"),
-        ("r", "read now"),
-        ("q", "quit"),
-    ];
-    let gap = key_gap(&keys, screen.address(), c.width());
-    keys_spaced(c, &keys, screen.address(), gap);
+    let mut wanted: Vec<Want> = TABS.map(|(_, tab)| must(Does::View(tab))).into();
+    wanted.extend(COMMON);
+    let hints = keys::row(On::view(screen), &wanted);
+    fitted_keys(c, &hints, screen.address());
 }
 
-/// A key of a row that fits its pane ([`fit_keys`]), and what it does.
-#[derive(Debug, Clone, Copy)]
-struct Hint {
-    key: &'static str,
-    word: &'static str,
-    /// Drawn whatever the room; the others where there is some.
-    must: bool,
-}
-
-const fn must(key: &'static str, word: &'static str) -> Hint {
-    Hint {
-        key,
-        word,
-        must: true,
-    }
-}
-
-const fn may(key: &'static str, word: &'static str) -> Hint {
-    Hint {
-        key,
-        word,
-        must: false,
-    }
-}
-
-impl Hint {
-    /// Whether it is a view's own key, `1` to `6`.
-    fn is_tab(self) -> bool {
-        self.key.starts_with(|c: char| c.is_ascii_digit())
-    }
-}
+/// The keys every row ends with.
+const COMMON: [Want; 3] = [may(Does::TextForm), may(Does::ReadNow), must(Does::Quit)];
 
 /// The key row of a view with no tab row over it: its `own` keys, then the other views',
 /// so that a click reaches each of them from here too.
-fn view_keys(c: &mut Canvas, screen: Screen, own: &[Hint], address: &str) {
+fn view_keys(c: &mut Canvas, screen: Screen, own: &[Want], address: &str) {
     let others = TABS.iter().filter(|(_, tab)| *tab != screen.view());
-    let hints: Vec<Hint> = own
+    let wanted: Vec<Want> = own
         .iter()
         .copied()
-        .chain(others.filter_map(|(label, tab)| {
-            let (key, _) = label.split_once(' ')?;
-            let word = tab.address().trim_start_matches('@');
-            Some(if *tab == Screen::Overview {
-                must(key, word)
+        .chain(others.map(|(_, tab)| {
+            let view = Does::View(*tab);
+            if *tab == Screen::Overview {
+                must(view)
             } else {
-                may(key, word)
-            })
+                may(view)
+            }
         }))
-        .chain([
-            may("t", "text form"),
-            may("r", "read now"),
-            must("q", "quit"),
-        ])
+        .chain(COMMON)
         .collect();
-    fitted_keys(c, &hints, address);
+    fitted_keys(c, &keys::row(On::view(screen), &wanted), address);
+}
+
+/// The key row of a screen under its tab row: its `own` keys, then the common ones.
+fn own_row(c: &mut Canvas, on: On, own: &[Want], address: &str) {
+    let wanted = [own, &COMMON].concat();
+    fitted_keys(c, &keys::row(on, &wanted), address);
 }
 
 /// A key row of what of `hints` the pane has room for beside `address`.
@@ -662,13 +616,8 @@ fn fit_keys(hints: &[Hint], room: u16, least: u16) -> (Vec<(&'static str, &'stat
     (keys, gap)
 }
 
-/// A key row of `keys`, each a key and what it does, and a click on one acts as the
-/// key does; the address on the right.
-fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
-    keys_spaced(c, keys, address, 3);
-}
-
-/// [`keys_and_address`] with `gap` cells between two keys.
+/// A key row of `keys`, each a key and what it does, `gap` cells between two, and a click on
+/// one acts as the key does; the address on the right.
 fn keys_spaced(c: &mut Canvas, keys: &[(&str, &str)], address: &str, gap: u16) {
     keys_from(c, 1, keys, address, gap);
 }
@@ -714,11 +663,18 @@ fn keys_from(c: &mut Canvas, x: u16, keys: &[(&str, &str)], address: &str, gap: 
 
 /// What answers a question, and the cells between two: the longest first. Enter is a yes and
 /// Escape a no whether or not there is room to say so.
-const ANSWERS: [(&[(&str, &str)], u16); 3] = [
-    (&[("y", "yes"), ("n", "no"), ("↵", "yes"), ("esc", "no")], 3),
-    (&[("y", "yes"), ("n", "no")], 2),
-    (&[("y", ""), ("n", "")], 1),
-];
+fn answers() -> [(Vec<(&'static str, &'static str)>, u16); 3] {
+    let wanted = [
+        must(Does::Yes),
+        must(Does::No),
+        must(Does::Open).saying("yes"),
+        must(Does::Back).saying("no"),
+    ];
+    let hints = keys::row(On::Question, &wanted);
+    let worded = |hints: &[Hint]| hints.iter().map(|h| (h.key, h.word)).collect();
+    let bare = hints[..2].iter().map(|h| (h.key, "")).collect();
+    [(worded(&hints), 3), (worded(&hints[..2]), 2), (bare, 1)]
+}
 
 /// Asks `question` in place of the key row, its answers beside it; nothing else but what
 /// scrolls answers a click while it is asked. A pane too narrow for both on one row has the
@@ -729,6 +685,7 @@ fn ask_row(c: &mut Canvas, question: &str, address: &str) -> Option<u16> {
     let room = c.width().saturating_sub(2);
     // Words give way to the address, and the address to the bare keys.
     let beside_address = room.saturating_sub(cells(address) + 2);
+    let answers = answers();
     let fitting = |before: u16| {
         let taken = |keys: &[(&str, &str)], gap: u16| {
             let worded = |word: &str| if word.is_empty() { 0 } else { cells(word) + 1 };
@@ -738,7 +695,7 @@ fn ask_row(c: &mut Canvas, question: &str, address: &str) -> Option<u16> {
         };
         [beside_address, room]
             .into_iter()
-            .find_map(|room| ANSWERS.iter().find(|(keys, gap)| taken(keys, *gap) <= room))
+            .find_map(|room| answers.iter().find(|(keys, gap)| taken(keys, *gap) <= room))
     };
     let pen = Pen::bold(Ink::You);
     let row = c.height().saturating_sub(1);
@@ -794,27 +751,6 @@ fn draw_keys(c: &mut Canvas, x: u16, y: u16, keys: &[(&str, &str)], gap: u16) ->
         at += gap;
     }
     end
-}
-
-/// The cells between two keys of a key row: three, fewer where the address wouldn't fit
-/// after them.
-fn key_gap(keys: &[(&str, &str)], address: &str, room: u16) -> u16 {
-    let cells = |s: &str| u16::try_from(width(s)).unwrap_or(u16::MAX);
-    // Each key is its own cells and a space around, a space, and what it does.
-    let taken: u16 = keys
-        .iter()
-        .map(|(key, what)| cells(key) + cells(what) + 3)
-        .sum();
-    let count = u16::try_from(keys.len()).unwrap_or(u16::MAX);
-    // With the "at" before the address first, then the address alone.
-    let fits = |gap: u16, before: u16| {
-        let end = 1 + taken + gap * count.saturating_sub(1);
-        end + before + cells(address) < room
-    };
-    [4, 1]
-        .into_iter()
-        .find_map(|before| [3, 2].into_iter().find(|gap| fits(*gap, before)))
-        .unwrap_or(1)
 }
 
 /// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.

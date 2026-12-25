@@ -8,7 +8,7 @@
 //! poll, as passive reads (`Muster-Agent-Passive`, [`ForYou`]): the server doesn't record
 //! them, so the view's polling doesn't make you look present.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
@@ -398,6 +398,32 @@ pub struct VitalSample {
     pub memory: Option<f64>,
 }
 
+/// The task text that ends the server's ready list, however few tasks it holds: `PAGE_BYTES` in
+/// `musterd`'s routes (docs/cli-and-api.md, "Pages are cut by size").
+const LIST_TEXT: usize = 4 << 20;
+
+/// The text of `task` as the server counts it: `muster_core::Task::text_len`, in characters.
+fn text_len(task: &TaskView) -> usize {
+    let chars = |text: &str| text.chars().count();
+    let all = |texts: &mut dyn Iterator<Item = &String>| texts.map(|t| chars(t)).sum::<usize>();
+    let run = task.procedure.as_ref().map(|r| {
+        let steps: Vec<_> = r.evidence.values().map(|e| &e.fields).collect();
+        serde_json::to_string(&(&r.report, &r.start, steps)).unwrap_or_default()
+    });
+    let decisions = task.decisions.iter().map(|d| {
+        chars(&d.question) + all(&mut d.options.iter()) + d.answer.as_deref().map_or(0, chars)
+    });
+    chars(task.title.as_str())
+        + chars(&task.body)
+        + all(&mut task.labels.iter())
+        + all(&mut task.acceptance.iter())
+        + all(&mut task.files.iter())
+        + task.blocked.as_ref().map_or(0, |b| chars(&b.reason))
+        + task.report.as_deref().map_or(0, chars)
+        + run.as_deref().map_or(0, chars)
+        + decisions.sum::<usize>()
+}
+
 impl Snapshot {
     /// A snapshot that has no answer yet, as of `now`.
     pub fn empty(now: Timestamp) -> Self {
@@ -438,8 +464,9 @@ impl Snapshot {
     pub fn fetch(client: &Client, now: Timestamp, previous: &Self) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
-        // The most a page holds, so the whole list takes the fewest requests. `ready` is
-        // read as one page: past it the board is cut, and the screens say so.
+        // The most a page holds, so the whole list takes the fewest requests. `/v1/ready` has
+        // no second page: a ready task past the first is shown as waiting, and the screens
+        // say that there may be some ([`Snapshot::ready_cut`]).
         let limit = MAX_TASKS.to_string();
         let limit = limit.as_str();
         let mut tasks: TaskList = client.read("/tasks", &[("limit", limit)])?;
@@ -510,6 +537,18 @@ impl Snapshot {
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
+    }
+
+    /// Whether the server's ready list may have been cut: it gives [`MAX_TASKS`] at most, ends
+    /// with the task that takes it to 4 MiB of text, and says neither that there are more nor
+    /// how many.
+    pub fn ready_cut(&self) -> bool {
+        if u32::try_from(self.ready.len()).is_ok_and(|n| n >= MAX_TASKS.get()) {
+            return true;
+        }
+        let ready: BTreeSet<&TaskId> = self.ready.iter().collect();
+        let listed = self.tasks.iter().filter(|t| ready.contains(&t.id));
+        listed.map(text_len).sum::<usize>() >= LIST_TEXT
     }
 
     /// This snapshot after a failed attempt at `now`: the last answers, marked stale.
@@ -585,13 +624,56 @@ fn watched(task: &TaskView) -> bool {
 #[cfg(test)]
 mod tests {
     use muster::client::ClientError;
-    use muster_api::Problem;
-    use muster_core::ExitCode;
+    use muster_api::{Problem, TaskView};
+    use muster_core::{ExitCode, Task};
+    use serde_json::json;
 
-    use super::Answer;
+    use super::{Answer, text_len};
 
     fn problem(code: ExitCode, detail: &str) -> ClientError {
         ClientError::Server(Problem::new(code, detail).expect("a problem"))
+    }
+
+    /// Every text the server counts, in characters: a cut list is known by the same sum.
+    #[test]
+    fn a_tasks_text_is_counted_as_the_server_counts_it() {
+        let t0 = "2026-11-24T00:00:00Z";
+        let whole = json!({
+            "id": "app-1", "title": "ñame", "body": "✓ ok", "kind": "task", "priority": 2,
+            "status": "open", "labels": ["añb"], "acceptance": ["ç", "de"], "files": ["é.rs"],
+            "claim": null, "last_claim": null, "claim_epoch": 0, "blocked": null,
+            "defer_until": null, "outcome": null, "report": null, "rev": 1,
+            "created_at": t0, "updated_at": t0,
+            "procedure": {
+                "name": "pr", "version": 1, "step": "ci", "since": t0, "round": 1,
+                "rounds": {"build": 1, "ci": 1}, "heads": [], "start": {"pr": 5},
+                "evidence": {"build": {"fields": {"n": "ñ"}, "by": "mac:a", "at": t0, "round": 1}},
+                "report": "ñ \"ok\"", "authors": ["mac:a"], "breaches": 0
+            },
+            "decisions": [
+                {"n": 1, "question": "ñ?!", "options": ["ab", "✓"], "to": "person",
+                 "by": "mac:a", "at": t0, "answer": "sí"},
+                {"n": 2, "question": "¿y?", "options": [], "to": "person", "by": "mac:a", "at": t0}
+            ]
+        });
+        let with = |fields: serde_json::Value| {
+            let mut task = whole.clone();
+            for (key, value) in fields.as_object().expect("fields") {
+                task[key] = value.clone();
+            }
+            task
+        };
+        let blocked = json!({"reason": "¿por qué?", "on": "person", "since": t0});
+        for task in [
+            whole.clone(),
+            with(json!({"procedure": null, "decisions": []})),
+            with(json!({"status": "blocked", "blocked": blocked})),
+            with(json!({"status": "closed", "outcome": "done", "report": "añadido"})),
+        ] {
+            let task: Task = serde_json::from_value(task).expect("a task");
+            let counted = u64::try_from(text_len(&TaskView::from(&task))).expect("a length");
+            assert_eq!(counted, task.text_len(), "{task:?}");
+        }
     }
 
     #[test]

@@ -11,28 +11,20 @@
     reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
 )]
 
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
-use super::{Screen, TOO_OLD, chip, keys_and_address, not_yet, section, tab_row, view_keys, wrap};
+use super::{Screen, TOO_OLD, chip, not_yet, section, tab_row, view_keys, wrap};
 use crate::canvas::{Canvas, Pen, Target, width};
 use crate::debrief::{Anchor, Change, Debrief, Lane, LaneMark, Rank};
 use crate::graphic::{Graphic, SpanKind, Tone};
+use crate::keys::tab;
 use crate::model::{Model, Yours, need_you, short};
-use crate::snapshot::Answer;
+use crate::snapshot::{Answer, HISTORY_DEFAULT};
 use crate::theme::Ink;
-use crate::words::{counted, noun};
-
-/// The keys of the debrief's key row.
-const KEYS: [(&str, &str); 6] = [
-    ("1", "overview"),
-    ("4", "inbox"),
-    ("5", "health"),
-    ("t", "text form"),
-    ("r", "read now"),
-    ("q", "quit"),
-];
+use crate::words::{counted, days, noun};
 
 /// The legend under the lanes.
 const LEGEND: &str =
@@ -44,7 +36,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         Yours::Known(d) => d,
         other => {
             unavailable(m, c, &other, 1, c.width().saturating_sub(2));
-            keys_and_address(c, &KEYS, Screen::Debrief.address());
+            view_keys(c, Screen::Debrief, &[], Screen::Debrief.address());
             return;
         }
     };
@@ -61,7 +53,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     ranked(m, c, &d, 1, y, left.saturating_sub(2), rows);
     c.vrule(1 + left, y, rows, Ink::Line);
     then_now(m, c, &d, 3 + left, y, w.saturating_sub(left + 2), rows);
-    keys_and_address(c, &KEYS, &address(m, &d));
+    view_keys(c, Screen::Debrief, &[], &address(m, &d));
 }
 
 /// The narrow form: the same order, as text.
@@ -69,7 +61,7 @@ pub(super) fn draw_narrow(m: &Model<'_>, c: &mut Canvas) {
     let room = c.width().saturating_sub(2);
     c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
     let at = c.text(1, 0, "muster", Pen::bold(Ink::Fg));
-    let at = c.text(at + 1, 0, "6 Debrief", Pen::bold(Ink::Fg));
+    let at = c.text(at + 1, 0, tab(Screen::Debrief).0, Pen::bold(Ink::Fg));
     chip(m, c, at + 2, 0);
     let d = match Debrief::new(m.snapshot, m.now) {
         Yours::Known(d) => d,
@@ -170,7 +162,14 @@ fn sentence(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, room: u1
     let at = c.text_in(x, y, "Since you left", room, Pen::bold(Ink::Fg));
     let anchor = match d.anchor {
         Anchor::LastRead { number } => format!("your last look: read to #{number}"),
-        Anchor::NoReadPosition => "no read position: the last day".to_owned(),
+        Anchor::NoReadPosition => {
+            let days = days(HISTORY_DEFAULT);
+            // `the last day`, or `the last 2 days`.
+            format!(
+                "no read position: the last {}",
+                days.strip_prefix("1 ").unwrap_or(&days)
+            )
+        }
     };
     let window = format!("   {} → {} · {anchor}", m.clock(d.since), m.clock(m.now));
     c.text_in(
@@ -404,6 +403,35 @@ fn lane_row(
     );
 }
 
+/// The times from `since` to `until` whose clock in `tz` is a multiple of `step` seconds past
+/// midnight, a day at most: the hours of the day are the reader's, whatever the zone's offset,
+/// and stay so over a change of clock.
+fn round_times(since: Timestamp, until: Timestamp, step: i64, tz: &TimeZone) -> Vec<Timestamp> {
+    let mut out = Vec::new();
+    let mut day = since.to_zoned_datetime(tz.clone()).date();
+    let last = until.to_zoned_datetime(tz.clone()).date();
+    while day <= last {
+        let mut at = 0;
+        while at < 86_400 {
+            let clock = day
+                .at(0, 0, 0, 0)
+                .checked_add(SignedDuration::from_secs(at));
+            // A time the clocks skip is shown as none; one they repeat, once.
+            let found = clock.ok().and_then(|clock| {
+                let time = tz.to_timestamp(clock).ok()?;
+                (time.to_zoned_datetime(tz.clone()).datetime() == clock).then_some(time)
+            });
+            if let Some(time) = found.filter(|t| (since..=until).contains(t)) {
+                out.push(time);
+            }
+            at += step;
+        }
+        let Ok(next) = day.tomorrow() else { break };
+        day = next;
+    }
+    out
+}
+
 /// The time axis: clock times at round steps, as many as fit.
 fn axis(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16) {
     const STEPS: [i64; 10] = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440];
@@ -414,13 +442,8 @@ fn axis(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16) {
         .map(|mins| mins * 60)
         .find(|secs| span / secs <= fit)
         .unwrap_or(86_400);
-    let first = (d.since.as_second() + step - 1) / step * step;
-    let mut t = first;
     let mut last_end = x;
-    while t <= m.now.as_second() {
-        let Ok(at) = Timestamp::from_second(t) else {
-            break;
-        };
+    for at in round_times(d.since, m.now, step, &m.tz) {
         let cell = super::share_cell(share(d, m.now, at), usize::from(w));
         let col = x + u16::try_from(cell).unwrap_or(0);
         let text = m.clock(at);
@@ -428,7 +451,6 @@ fn axis(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16) {
         if start >= last_end && start + 5 <= x + w {
             last_end = c.text(start, y, &text, Pen::new(Ink::Fg3)) + 1;
         }
-        t += step;
     }
 }
 
@@ -690,4 +712,61 @@ fn project_rows(c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, last: u16) 
         row += 1;
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+    use jiff::{SignedDuration, Timestamp};
+
+    use super::round_times;
+
+    /// The clock times of the ticks from `since`, `hours` long, each `step` hours.
+    fn clocks(zone: &str, since: &str, hours: i64, step: i64) -> Vec<String> {
+        let tz = TimeZone::get(zone).expect("a zone");
+        let since: Timestamp = since.parse().expect("a time");
+        let until = since + SignedDuration::from_hours(hours);
+        round_times(since, until, step * 3600, &tz)
+            .into_iter()
+            .map(|t| {
+                t.to_zoned_datetime(tz.clone())
+                    .strftime("%H:%M")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// In the reader's own hours, whatever their zone's offset from UTC: a multiple of the
+    /// step past midnight.
+    #[test]
+    fn the_axis_is_marked_at_round_local_times() {
+        let since = "2026-12-08T13:05:00Z";
+        assert_eq!(clocks("UTC", since, 9, 3), ["15:00", "18:00", "21:00"]);
+        // 18:35 in Kolkata, 5 h 30 m ahead, and 07:05 in Chicago, 6 h behind.
+        assert_eq!(
+            clocks("Asia/Kolkata", since, 9, 3),
+            ["21:00", "00:00", "03:00"]
+        );
+        assert_eq!(clocks("America/Chicago", since, 13, 6), ["12:00", "18:00"]);
+        assert_eq!(clocks("Asia/Kolkata", since, 48, 24), ["00:00", "00:00"]);
+        // One on either end counts.
+        assert_eq!(
+            clocks("UTC", "2026-12-08T12:00:00Z", 6, 6),
+            ["12:00", "18:00"]
+        );
+    }
+
+    /// Over a change of clock they stay round; a time the clocks skip has no tick.
+    #[test]
+    fn the_axis_stays_round_over_a_change_of_clock() {
+        // New York, 2026: 02:00 to 03:00 is skipped on March 8, 01:00 to 02:00 comes twice on
+        // November 1.
+        let spring = clocks("America/New_York", "2026-03-08T05:30:00Z", 6, 1);
+        assert_eq!(
+            spring,
+            ["01:00", "03:00", "04:00", "05:00", "06:00", "07:00"]
+        );
+        let autumn = clocks("America/New_York", "2026-11-01T04:30:00Z", 9, 3);
+        assert_eq!(autumn, ["03:00", "06:00"]);
+    }
 }

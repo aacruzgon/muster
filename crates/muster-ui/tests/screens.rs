@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use jiff::tz::TimeZone;
 use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels, Target};
-use muster_ui::graphic::Graphic;
+use muster_ui::graphic::{Graphic, Tone};
 use muster_ui::model::{Attention, Freshness, Model};
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, Snapshot};
@@ -1183,8 +1183,11 @@ fn audit_the_checks_panel_pushes_nothing_out_at_any_size() {
                 let page = text(&s, Screen::Overview, cols, rows);
                 let lines: Vec<&str> = page.lines().collect();
                 assert_eq!(lines.len(), usize::from(rows));
+                // Its views' names are in the tab row too, and go where there is no room.
+                let keys = lines.last().unwrap();
+                let named = keys.contains(" 1  overview") || cols < 116;
                 assert!(
-                    lines.last().unwrap().contains("1  overview"),
+                    named && keys.contains(" 1 ") && keys.contains(" q  quit"),
                     "{name} {cols}x{rows}: {page}"
                 );
                 if cols < 150 {
@@ -2291,6 +2294,231 @@ fn a_lease_is_ending_under_five_minutes() {
     };
     assert_eq!(attention(4), Attention::LeaseEnding);
     assert_ne!(attention(5), Attention::LeaseEnding);
+}
+
+/// The server's own `warn_before`, where it says it, is when a lease is ending.
+#[test]
+fn a_lease_is_ending_when_the_server_warns_its_holder() {
+    for (warn, ending) in [("12m", true), ("2m", false), ("5m", false)] {
+        let s = fixture_with(|v| {
+            v["status"]["lease_warn_before"] = warn.into();
+            claim_of(v, "mus-88")["lease_until"] = "2026-12-08T17:50:08Z".into();
+        });
+        let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let strip = m.strips.iter().find(|x| x.task.to_string() == "mus-88");
+        let is = strip.unwrap().attention == Attention::LeaseEnding;
+        assert_eq!(is, ending, "{warn}");
+        let coming = m.horizon.iter().any(|h| h.what == "mus-88 lease ends");
+        assert_eq!(coming, ending, "{warn}");
+        // Its agent's own screen says the same.
+        let mut c = Canvas::new(171, 60, Theme::new(Mode::Light), Pixels::Drawn);
+        let agent = strip.unwrap().agent.clone();
+        screens::agent::draw(&m, &mut c, Screen::Overview, &agent, false, 0);
+        let tone = c.finish().marks.iter().find_map(|m| match m.graphic {
+            Graphic::Lease { tone, .. } => Some(tone),
+            _ => None,
+        });
+        assert_eq!(
+            tone,
+            Some(if ending { Tone::Warn } else { Tone::Calm }),
+            "{warn}"
+        );
+    }
+}
+
+/// A full ring is the claim's own lease, on every screen that has one; the default only
+/// where the server doesn't say how long it is, and then it says so.
+#[test]
+fn a_lease_ring_is_a_share_of_the_claims_own_lease() {
+    let rings = |f: &Frame| -> Vec<(f64, bool)> {
+        f.marks
+            .iter()
+            .filter_map(|m| match m.graphic {
+                Graphic::Lease { left, assumed, .. } => Some((left, assumed)),
+                _ => None,
+            })
+            .collect()
+    };
+    let agent = "mac:r4-notifier".parse().unwrap();
+    // 12 minutes left of an hour, of 15 minutes, and of a length nobody said.
+    for (lease, left, words) in [
+        (Some("1h"), 0.2, "of 1h00m"),
+        (Some("15m"), 0.8, "of 15m"),
+        (None, 0.8, "of 15m, assumed"),
+    ] {
+        let s = fixture_with(|v| {
+            for t in v["tasks"].as_array_mut().unwrap() {
+                let Some(claim) = t.get_mut("claim").filter(|c| c.is_object()) else {
+                    continue;
+                };
+                claim["lease_until"] = "2026-12-08T17:54:08Z".into();
+                claim["lease"] = lease.into();
+            }
+        });
+        for (screen, cols) in [
+            (Screen::Overview, 171),
+            (Screen::Narrow, 54),
+            (Screen::Graph, 171),
+            (Screen::Agents, 171),
+        ] {
+            let rings = rings(&frame(&s, screen, cols, 60));
+            assert!(!rings.is_empty(), "{screen:?}: no ring");
+            for (share, assumed) in rings {
+                assert!(
+                    (share - left).abs() < 1e-9,
+                    "{screen:?}, {lease:?}: {share}"
+                );
+                assert_eq!(assumed, lease.is_none(), "{screen:?}");
+            }
+        }
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        for cols in [171, 80] {
+            let mut c = Canvas::new(cols, 60, Theme::new(Mode::Light), Pixels::Drawn);
+            screens::agent::draw(&model, &mut c, Screen::Overview, &agent, false, 0);
+            let page = lines(&c.finish());
+            assert!(page.contains(words), "{cols}: no {words:?} in\n{page}");
+            assert_eq!(page.contains("assumed"), lease.is_none(), "{page}");
+        }
+    }
+}
+
+/// Each label that states one of the UI's own constants says that constant, and today's
+/// value, so that a change of either is a deliberate one.
+#[test]
+fn labels_say_the_constants_they_state() {
+    use muster_ui::attention::{CHATTER_AT, FLOOD_WINDOW};
+    use muster_ui::model::{
+        EARLIER, FINISHED_WITHIN, HORIZON, QUIET_AFTER, RECENT, SEEN_WITHIN, STALE_AFTER,
+        WAITING_AT_MOST, short,
+    };
+    use muster_ui::words::{days, span};
+    let has = |page: &str, built: String, today: &str| {
+        assert_eq!(built, today);
+        assert!(page.contains(&built), "no {built:?} in\n{page}");
+    };
+    let calm = fixture("all-clear");
+    let page = text(&calm, Screen::Overview, 200, 90);
+    let stale = format!("an answer over {} old", span(STALE_AFTER));
+    has(&page, stale, "an answer over 30 s old");
+    let quiet = format!("quiet > {}", short(QUIET_AFTER));
+    has(&page, quiet, "quiet > 30m");
+    has(&page, format!("next {}", span(HORIZON)), "next 3 h");
+    let recorded = format!("LAST {}", span(RECENT).to_uppercase());
+    has(&page, recorded, "LAST 2 H");
+    let earlier = format!("earlier · last {}", span(EARLIER));
+    has(&page, earlier, "earlier · last 24 h");
+
+    // Nothing to come, in either form.
+    let mut idle = calm.clone();
+    for t in &mut idle.tasks {
+        t.defer_until = None;
+        if let Some(c) = &mut t.claim {
+            c.lease_until = idle.taken_at + jiff::SignedDuration::from_mins(10);
+        }
+    }
+    let none = format!("nothing known in the next {}", span(HORIZON));
+    for (screen, cols) in [(Screen::Overview, 200), (Screen::Narrow, 60)] {
+        let page = text(&idle, screen, cols, 90);
+        has(&page, none.clone(), "nothing known in the next 3 h");
+    }
+    let page = text(&idle, Screen::Overview, 200, 90);
+    has(&page, format!("none in {}", span(HORIZON)), "none in 3 h");
+
+    let page = text(&calm, Screen::Inbox, 200, 60);
+    let mins = FLOOD_WINDOW.as_mins();
+    has(
+        &page,
+        format!("in {mins} min is shown"),
+        "in 10 min is shown",
+    );
+    let chatter = format!("changing {CHATTER_AT}× in {mins} min");
+    has(&page, chatter, "changing 3× in 10 min");
+
+    let graph = lines(&frame(&fixture("graph"), Screen::Graph, 171, 60));
+    let folded = format!(
+        "folded, last {}",
+        span(muster_ui::frontier::RECENTLY_CLOSED)
+    );
+    has(&graph, folded, "folded, last 6 h");
+
+    let agents = text(&fixture("agents"), Screen::Agents, 200, 120);
+    let seen = span(SEEN_WITHIN);
+    has(
+        &agents,
+        format!("seen ≤ {seen}, or 1st"),
+        "seen ≤ 10 m, or 1st",
+    );
+    has(
+        &agents,
+        format!("no claim, seen ≤ {seen}"),
+        "no claim, seen ≤ 10 m",
+    );
+    let finished = format!("seen {seen} to {} ago", short(FINISHED_WITHIN));
+    has(&agents, finished, "seen 10 m to 7 d ago");
+
+    // A wait past its limit, on the Agents tab.
+    let needs = fixture("needs-you");
+    let since = attention_of(&needs, "mus-91").1.expect("k12 waits").since;
+    let late = answered_at(&needs, since + WAITING_AT_MOST);
+    let page = text(&late, Screen::Agents, 200, 120);
+    let waits = format!("waiting {}h+", WAITING_AT_MOST.as_hours());
+    has(&page, waits, "waiting 4h+");
+
+    let detail = fixture("agent-detail");
+    let model = Model::new(&detail, detail.taken_at, TimeZone::UTC);
+    let record = days(muster_ui::focus::RECORD_WITHIN);
+    for (cols, before) in [(200, "last "), (80, "· ")] {
+        let mut c = Canvas::new(cols, 200, Theme::new(Mode::Light), Pixels::Drawn);
+        let agent = "mac:r4-notifier".parse().unwrap();
+        screens::agent::draw(&model, &mut c, Screen::Agents, &agent, false, 0);
+        let page = lines(&c.finish());
+        has(
+            &page,
+            format!("{before}{record}"),
+            &format!("{before}30 days"),
+        );
+        let mut c = Canvas::new(cols, 200, Theme::new(Mode::Light), Pixels::Drawn);
+        let task = "mus-74".parse().unwrap();
+        screens::task::draw(&model, &mut c, Screen::Inbox, &task, false, 0);
+        let page = lines(&c.finish());
+        let rungs = format!(" of {}", muster_ui::provenance::RUNGS.len());
+        has(&page, rungs, " of 7");
+    }
+
+    let mut unread = fixture("since-you-left");
+    if let Some(you) = &mut unread.you {
+        you.last_read = None;
+    }
+    let page = text(&unread, Screen::Debrief, 200, 60);
+    assert!(page.contains("no read position: the last day"), "{page}");
+}
+
+/// Polled less often, an answer is stale later, and the screens say when.
+#[test]
+fn what_is_stale_follows_how_often_the_view_polls() {
+    use muster_ui::model::stale_after;
+    let secs = jiff::SignedDuration::from_secs;
+    assert_eq!(stale_after(secs(1)), secs(30));
+    assert_eq!(stale_after(secs(10)), secs(30));
+    assert_eq!(stale_after(secs(30)), secs(90));
+    assert_eq!(
+        stale_after(jiff::SignedDuration::MAX),
+        jiff::SignedDuration::MAX
+    );
+    let s = fixture("all-clear");
+    let draw = |screen, after| {
+        let m = Model::stale_past(&s, s.taken_at, TimeZone::UTC, after);
+        let mut c = Canvas::new(200, 60, Theme::new(Mode::Light), Pixels::TextOnly);
+        screens::draw(screen, &m, &mut c);
+        lines(&c.finish())
+    };
+    let page = draw(Screen::Overview, stale_after(secs(60)));
+    assert!(
+        page.contains("an answer over 3 m old: it can't vouch"),
+        "{page}"
+    );
+    let page = draw(Screen::Inbox, stale_after(secs(60)));
+    assert!(page.contains("3 m without an answer"), "{page}");
 }
 
 /// The last export's bullet runs to the age at which its check fails, with a tick where

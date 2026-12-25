@@ -248,6 +248,9 @@ pub struct Provenance {
     pub task: TaskView,
     /// Its display status.
     pub display: Display,
+    /// It is shown as waiting, but may be ready past the end of the server's list, which was
+    /// cut: no link of its says what it waits for.
+    pub maybe_ready: bool,
     /// How much of its story was read.
     pub story: Story,
     /// A full read's failure, in words.
@@ -369,6 +372,7 @@ impl Provenance {
         Some(Self {
             told: told(m, id),
             display,
+            maybe_ready: read.links && maybe_ready(m, &task, display, &links),
             story,
             failure,
             rungs,
@@ -695,6 +699,20 @@ fn rungs(
         *r = mark;
     }
     rungs
+}
+
+/// [`Provenance::maybe_ready`] of `task`, whose edges are all in `links`.
+fn maybe_ready(m: &Model<'_>, task: &TaskView, display: Display, links: &[LinkRow]) -> bool {
+    let waits = links.iter().any(|l| match l.kind.as_str() {
+        "blocked by" => l.display != Some(Display::Closed),
+        "parent" => l.display == Some(Display::Deferred),
+        _ => false,
+    });
+    m.snapshot.ready_cut()
+        && display == Display::Waiting
+        && task.status.known() == Some(&Status::Open)
+        && task.kind.known() != Some(&TaskKind::Epic)
+        && !waits
 }
 
 /// The task's edges, seen from it, parents first.

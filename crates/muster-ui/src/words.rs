@@ -1,5 +1,8 @@
 //! Counts in words that agree in number: `1 task`, `2 tasks`. Counts that can be one
-//! take their noun from here, so none says `1 tasks` (GitHub #859).
+//! take their noun from here, so none says `1 tasks` (GitHub #859). And lengths of time in
+//! words, for the labels that state one of the UI's own constants.
+
+use jiff::SignedDuration;
 
 /// `noun` as `n` of it are said: `one` for 1, `many` for any other number, 0 included.
 #[must_use]
@@ -27,9 +30,42 @@ pub fn counted_rounded(n: f64, one: &str, many: &str) -> String {
     format!("{:.0} {word}", n.round())
 }
 
+/// A length of time in its largest whole unit: `6 h`, `10 m`, `30 s`. A label that states a
+/// constant is built from it with this or [`days`], so the two can't disagree.
+#[must_use]
+pub fn span(d: SignedDuration) -> String {
+    let secs = d.as_secs();
+    if secs != 0 && secs % 3600 == 0 {
+        format!("{} h", secs / 3600)
+    } else if secs != 0 && secs % 60 == 0 {
+        format!("{} m", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// A length of time in whole days: `1 day`, `30 days`.
+#[must_use]
+pub fn days(d: SignedDuration) -> String {
+    counted(usize::try_from(d.as_hours() / 24).unwrap_or(0), "day")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{counted, counted_as, counted_rounded, noun};
+    use jiff::SignedDuration;
+
+    use super::{counted, counted_as, counted_rounded, days, noun, span};
+
+    #[test]
+    fn a_length_of_time_is_in_its_largest_whole_unit() {
+        assert_eq!(span(SignedDuration::from_hours(6)), "6 h");
+        assert_eq!(span(SignedDuration::from_mins(10)), "10 m");
+        assert_eq!(span(SignedDuration::from_secs(30)), "30 s");
+        assert_eq!(span(SignedDuration::from_secs(90)), "90 s");
+        assert_eq!(span(SignedDuration::ZERO), "0 s");
+        assert_eq!(days(SignedDuration::from_hours(24)), "1 day");
+        assert_eq!(days(SignedDuration::from_hours(24 * 30)), "30 days");
+    }
 
     #[test]
     fn a_count_of_one_takes_the_singular_and_any_other_the_plural() {
