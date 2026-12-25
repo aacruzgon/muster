@@ -581,7 +581,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         c.text_in(x, row, &said, w, Pen::new(Ink::Warn));
         row += 1;
     }
-    for line in markdown::wrap_plain(&who(), w, 2) {
+    for line in markdown::wrap_plain(&who(t), w, 2) {
         c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
         row += 1;
     }
@@ -592,6 +592,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
 fn orchestrator_words(m: &Model<'_>, t: &Touch) -> String {
     match (&t.orchestrator, t.orchestrated) {
         (Some(o), Some(at)) => format!(" · {o} last acted at {}", m.clock(at)),
+        (Some(o), None) if t.recorded => format!(" · {o} hasn't acted since the claim"),
         (Some(o), None) => {
             format!(" · no orchestrator acted since the claim ({o} is the first responder)")
         }
@@ -623,9 +624,14 @@ fn no_plan(d: &AgentDetail) -> &'static str {
 }
 
 /// What the two bullets measure.
-fn who() -> String {
+fn who(t: &Touch) -> String {
+    let orchestrator = if t.recorded {
+        "the one its launcher recorded"
+    } else {
+        "a non-holder with no launcher"
+    };
     format!(
-        "you = an agent named {} · orchestrator = a non-holder with no launcher",
+        "you = an agent named {} · orchestrator = {orchestrator}",
         Agent::HUMAN
     )
 }
@@ -981,7 +987,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
             if let Some(said) = runs_unread(t, &d.record) {
                 l.text(said, Pen::new(Ink::Warn));
             }
-            l.text(who(), Pen::new(Ink::Fg3));
+            l.text(who(t), Pen::new(Ink::Fg3));
         }
         None => l.text("it holds no claim", Pen::new(Ink::Fg3)),
     }

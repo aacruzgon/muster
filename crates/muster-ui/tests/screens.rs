@@ -12,6 +12,10 @@ use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Ink, Mode, Style, Theme};
 
+#[expect(
+    dead_code,
+    reason = "tests/details.rs and tests/golden.rs use the rest"
+)]
 mod common;
 
 use common::{fixture, three_machines, with_more_agents};
