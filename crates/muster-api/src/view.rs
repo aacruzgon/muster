@@ -147,6 +147,10 @@ pub struct TaskView {
     /// The record's revision.
     #[schema(value_type = u32)]
     pub rev: Revision,
+    /// Who created it; absent when that wasn't recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::created_by, required = false)]
+    pub created_by: Option<AgentId>,
     /// When it was created.
     #[schema(schema_with = schema::timestamp)]
     pub created_at: Timestamp,
@@ -194,6 +198,7 @@ impl From<&Task> for TaskView {
             outcome: state.closure().map(|c| c.outcome.into()),
             report: state.closure().and_then(|c| c.report.clone()),
             rev: t.rev,
+            created_by: t.created_by.clone(),
             created_at: t.created_at,
             updated_at: t.updated_at,
         }

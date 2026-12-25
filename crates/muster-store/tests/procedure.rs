@@ -99,6 +99,11 @@ fn a_run_goes_from_its_tasks_creation_to_its_close() {
             refused,
             Err(StoreError::NotReady(NotReady::ProcedureAuthor))
         ));
+        // Its creator is the agent whose pass of `ci` spawned it.
+        let spawned = events(&server, &audit).await[0]["actor"].clone();
+        let creator = store.task(&audit).await.unwrap().created_by;
+        assert_eq!(creator, Some(agent(ORCH)));
+        assert_eq!(spawned, ORCH);
         let auditing = claim(&store, AUDITOR, &audit).await;
         let gated = store.check_gate(&task, "merge").await.unwrap();
         assert_eq!(

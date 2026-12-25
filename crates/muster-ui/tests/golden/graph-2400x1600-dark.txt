@@ -46,7 +46,7 @@
                                │                                             ready work 3
                                │                                                       unblocks 3
                                │  uwb-140                                    ◆ uwb-142                   ◌ uwb-143
-                               │  Lab B calibr…                              Anchor survey for la…       calibration solve           ◷ uwb-150
+                               │  Lab B calibr…                              Anchor survey for la…       calibration solve           ◷ uwb-150      Dec 10
                                │  0/6 closed                                                                                         field test, lab B
                                │                                            ▌◑ uwb-151 lease 2m          ◌ uwb-147
                                │                                            ▌OTA image signing fo…       multipath model

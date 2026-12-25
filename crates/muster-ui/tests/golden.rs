@@ -705,3 +705,81 @@ fn overview_one_orchestrator() {
         Mode::Dark,
     );
 }
+
+/// The fixture `name` with its deferrals ending at dates of this year and the next, and at
+/// times, drawn in New York: a date reads as set, not as the evening before (#996).
+fn deferred(name: &str, ends: &[(&str, &str)]) -> Snapshot {
+    let mut s = fixture(name);
+    for (id, at) in ends {
+        let task = s.tasks.iter_mut().find(|t| t.id.to_string() == *id);
+        task.unwrap().defer_until = Some(at.parse().unwrap());
+    }
+    s
+}
+
+const DEFERRALS: [(&str, &str); 4] = [
+    ("mus-97", "2027-06-30T00:00:00Z"),
+    ("uwb-150", "2027-02-01T00:00:00Z"),
+    ("mus-132", "2027-01-07T17:42:08Z"),
+    ("mus-133", "2026-12-10T23:30:00Z"),
+];
+
+fn in_new_york(screen: Screen, size: (u16, u16), mode: Mode) -> Render {
+    Render {
+        tz: TimeZone::get("America/New_York").unwrap(),
+        ..render(screen, size, mode)
+    }
+}
+
+/// Shelved and Scheduled, at 171 columns and at the narrowest wide form.
+#[test]
+fn inbox_deferral_dates() {
+    let s = deferred("graph", &DEFERRALS);
+    for (name, size) in [
+        ("inbox-deferrals-2400x1600-light", (2400, 1600)),
+        ("inbox-deferrals-1400x1400-light", (1400, 1400)),
+    ] {
+        check_snapshot(name, &s, &in_new_york(Screen::Inbox, size, Mode::Light));
+    }
+}
+
+/// The graph's notes: beside the id in a wide node, beside the title in a narrow one.
+#[test]
+fn graph_deferral_dates() {
+    let s = deferred("graph", &DEFERRALS);
+    for (name, size) in [
+        ("graph-deferrals-2400x1600-dark", (2400, 1600)),
+        ("graph-deferrals-1820x1400-dark", (1820, 1400)),
+        ("graph-deferrals-narrow-760x1600-dark", (760, 1600)),
+    ] {
+        check_snapshot(name, &s, &in_new_york(Screen::Graph, size, Mode::Dark));
+    }
+}
+
+/// The horizon's deferral items: the clock time each comes at, one set as a date too.
+#[test]
+fn overview_deferral_dates_on_the_horizon() {
+    let mut s = deferred(
+        "graph",
+        &[
+            ("mus-132", "2026-12-09T00:00:00Z"),
+            ("mus-133", "2026-12-08T23:00:00Z"),
+        ],
+    );
+    s.taken_at = "2026-12-08T22:00:00Z".parse().unwrap();
+    s.answered_at = Some(s.taken_at);
+    for (name, screen, size) in [
+        (
+            "overview-deferrals-2400x1600-light",
+            Screen::Overview,
+            (2400, 1600),
+        ),
+        (
+            "narrow-deferrals-760x1600-light",
+            Screen::Narrow,
+            (760, 1600),
+        ),
+    ] {
+        check_snapshot(name, &s, &in_new_york(screen, size, Mode::Light));
+    }
+}

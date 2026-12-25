@@ -269,10 +269,20 @@ pub(crate) fn watching_every_project() -> Object {
 pub(crate) fn machine() -> Object {
     text("A machine, such as mac", Some("^[a-z][a-z0-9-]{0,31}$"))
 }
+const AGENT_ID: &str = "^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$";
+
 pub(crate) fn agent_id() -> Object {
     text(
         "An agent, machine:name, such as mac:w-build-3",
-        Some("^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$"),
+        Some(AGENT_ID),
+    )
+}
+pub(crate) fn created_by() -> Object {
+    text(
+        "The agent that created the task, or whose report made a procedure step create it. \
+         An import keeps the one its file gives. Absent for a task created before the server \
+         recorded it",
+        Some(AGENT_ID),
     )
 }
 pub(crate) fn token() -> Object {

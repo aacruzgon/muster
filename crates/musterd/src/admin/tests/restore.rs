@@ -18,7 +18,8 @@ use crate::admin::{Admin, ROOT_USER, sql::Sql};
 /// A seeded database's export as `muster_backup`, with its manifest.
 async fn exported() -> Option<(ScratchServer, Rig, PathBuf, PathBuf)> {
     let (server, rig) = migrated().await?;
-    everything(&store(&rig, &server).await).await;
+    // Boxed: the seeding holds many tasks, which made every caller's future a large one.
+    Box::pin(everything(&store(&rig, &server).await)).await;
     let (export, manifest) = export_of(&server, &rig).await;
     Some((server, rig, export, manifest))
 }

@@ -12,6 +12,7 @@
     },
     "claim_epoch": 1,
     "created_at": "1970-01-01T00:00:00Z",
+    "created_by": "mac:human",
     "decisions": [
       {
         "at": "2026-11-24T00:00:00.06Z",

@@ -45,6 +45,7 @@ fn held_task() -> Task {
         claim_epoch: e2,
         defer_until: None,
         rev: Revision::FIRST,
+        created_by: Some("mac:w9".parse().unwrap()),
         created_at: t0,
         updated_at: t0,
     })
@@ -83,6 +84,23 @@ fn no_task_response_carries_a_claim_token() {
     assert!(list.contains(r#""agent":"mac:w1""#), "{list}");
     let back: TaskView = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
     assert_eq!(back, view);
+}
+
+/// A client reads a task without `created_by` (one from an older server, or created before it
+/// was recorded), and the document doesn't require it.
+#[test]
+fn a_tasks_creator_is_optional() {
+    let mut task = serde_json::to_value(TaskView::from(&held_task())).unwrap();
+    assert_eq!(task["created_by"], "mac:w9");
+    task.as_object_mut().unwrap().remove("created_by");
+    let view: TaskView = serde_json::from_value(task.clone()).unwrap();
+    assert_eq!(view.created_by, None);
+    assert_eq!(serde_json::to_value(&view).unwrap(), task);
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let schema = &doc["components"]["schemas"]["TaskView"];
+    assert_eq!(schema["properties"]["created_by"]["type"], "string");
+    let required = schema["required"].as_array().unwrap();
+    assert!(!required.contains(&json!("created_by")), "{required:?}");
 }
 
 #[test]

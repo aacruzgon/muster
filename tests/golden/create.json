@@ -5,6 +5,7 @@
   "body": "It drops frames.",
   "claim_epoch": 0,
   "created_at": "2026-11-24T00:00:00.02Z",
+  "created_by": "mac:human",
   "files": [],
   "id": "uwb-1",
   "kind": "bug",

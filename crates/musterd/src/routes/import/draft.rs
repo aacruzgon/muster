@@ -171,6 +171,7 @@ impl Draft {
             defer_until: task.defer_until,
             rev: Revision::FIRST,
             created_at: self.now,
+            created_by: None,
             updated_at: self.now,
         })
         .map_err(|e| ApiError::internal(format!("a drafted task doesn't add up: {e}")))?;

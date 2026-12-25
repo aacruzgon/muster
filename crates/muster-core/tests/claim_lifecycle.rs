@@ -184,6 +184,7 @@ impl World {
             claim_epoch: ClaimEpoch::NEVER,
             defer_until: None,
             rev: Revision::FIRST,
+            created_by: None,
             created_at: t0,
             updated_at: t0,
         })
