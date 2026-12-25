@@ -648,25 +648,41 @@ class CrashSafetyTests(unittest.TestCase):
                     self.assertEqual(list((Path(tmp) / "work").iterdir()), [])
 
     def test_a_stop_once_the_run_is_over_changes_nothing(self) -> None:
-        for line in ("archive-events: archived ", ""):
-            for signum in ma.STOP_SIGNALS:
-                if signum == signal.SIGQUIT and sys.platform != "linux":
-                    continue
-                with self.subTest(
-                    line=line, signal=signum.name
-                ), tempfile.TemporaryDirectory() as tmp:
-                    proc = self._signalled_run(Path(tmp), SIGNAL_AFTER_THE_RUN, signum, line)
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertEqual(proc.stderr, "")
-                    self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
+        for fails, status in ((False, 0), (True, 1)):
+            # As it prints how it ended, and as Python exits.
+            for line in ("archive-events: ", ""):
+                for signum in ma.STOP_SIGNALS:
+                    if signum == signal.SIGQUIT and sys.platform != "linux":
+                        continue
+                    with self.subTest(
+                        fails=fails, line=line, signal=signum.name
+                    ), tempfile.TemporaryDirectory() as tmp:
+                        env = {"MUSTER_ZSTD_BIN": shutil.which("false")} if fails else {}
+                        proc = self._signalled_run(
+                            Path(tmp), SIGNAL_AFTER_THE_RUN, signum, line, env=env
+                        )
+                        self.assertEqual(proc.returncode, status, proc.stderr)
+                        self.assertNotIn("Traceback", proc.stderr)
+                        self.assertNotIn("stopped by", proc.stderr)
+                        if fails:
+                            self.assertRegex(proc.stderr, r"\Aarchive-events: zstd .*failed")
+                        else:
+                            self.assertEqual(proc.stderr, "")
+                            self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
 
     def _signalled_run(
-        self, root: Path, wrapper: str, signum: signal.Signals, at: str
+        self,
+        root: Path,
+        wrapper: str,
+        signum: signal.Signals,
+        at: str,
+        *,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         """A run of the script under `wrapper`, which sends it `signum` at `at`."""
         work = root / "work"
         work.mkdir()
-        env = {**self._env(root), "TMPDIR": str(work)}
+        env = {**self._env(root), "TMPDIR": str(work), **(env or {})}
         previous = {each: signal.signal(each, signal.SIG_DFL) for each in ma.STOP_SIGNALS}
         try:
             return subprocess.run(
