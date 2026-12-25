@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -41,6 +43,17 @@ def load_archive_module():
 ma = load_archive_module()
 
 FAKE_RECIPIENT = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+
+
+@contextlib.contextmanager
+def gone_reader() -> Iterator[int]:
+    """A pipe nobody reads any more: a write to it fails, as one to a closed terminal does."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        yield write
+    finally:
+        os.close(write)
 
 
 def write_executable(path: Path, body: str) -> Path:
@@ -670,6 +683,28 @@ class CrashSafetyTests(unittest.TestCase):
                             self.assertEqual(proc.stderr, "")
                             self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
 
+    def test_a_run_whose_output_cant_be_written_keeps_its_status(self) -> None:
+        """Its terminal closes, say, just as it says how it ended: SIGHUP, and writes that fail."""
+        for case, wrapper, at, status in (
+            ("passed", SIGNAL_AFTER_THE_RUN, "archive-events: ", 0),
+            ("failed", SIGNAL_AFTER_THE_RUN, "archive-events: ", 1),
+            ("stopped", SIGNAL_IN_MKDTEMP, "mkdir", 128 + signal.SIGHUP),
+        ):
+            env = {"MUSTER_ZSTD_BIN": shutil.which("false")} if case == "failed" else {}
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                with gone_reader() as gone:
+                    proc = self._signalled_run(
+                        Path(tmp), wrapper, signal.SIGHUP, at, env=env, stdout=gone, stderr=gone
+                    )
+                self.assertEqual(proc.returncode, status)
+                self.assertEqual(list((Path(tmp) / "work").iterdir()), [])
+        # Only the result's reader is gone: nothing is said of it on stderr either.
+        with tempfile.TemporaryDirectory() as tmp, gone_reader() as gone:
+            proc = self._signalled_run(
+                Path(tmp), SIGNAL_AFTER_THE_RUN, signal.SIGHUP, "archive-events: ", stdout=gone
+            )
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+
     def _signalled_run(
         self,
         root: Path,
@@ -678,6 +713,8 @@ class CrashSafetyTests(unittest.TestCase):
         at: str,
         *,
         env: dict[str, str] | None = None,
+        stdout: int = subprocess.PIPE,
+        stderr: int = subprocess.PIPE,
     ) -> subprocess.CompletedProcess:
         """A run of the script under `wrapper`, which sends it `signum` at `at`."""
         work = root / "work"
@@ -688,7 +725,8 @@ class CrashSafetyTests(unittest.TestCase):
             return subprocess.run(
                 [sys.executable, "-I", "-c", wrapper, str(SCRIPT_PATH), str(int(signum)), at],
                 env=env,
-                capture_output=True,
+                stdout=stdout,
+                stderr=stderr,
                 text=True,
                 timeout=60,
                 check=False,

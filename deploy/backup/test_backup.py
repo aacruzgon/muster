@@ -694,6 +694,17 @@ sys.exit(module.main(sys.argv[4:]))
 
 
 @contextlib.contextmanager
+def gone_reader() -> Iterator[int]:
+    """A pipe nobody reads any more: a write to it fails, as one to a closed terminal does."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        yield write
+    finally:
+        os.close(write)
+
+
+@contextlib.contextmanager
 def stop_signals_at_default():
     """Gives the stop signals their default actions, which a shell's background job, say,
     inherits as ignored: the script leaves an ignored one alone, and so do its children."""
@@ -945,6 +956,8 @@ class UnfinishedRunTests(unittest.TestCase):
         ignored: tuple[signal.Signals, ...] = (),
         prefix: tuple[str, ...] = (),
         script: tuple[str, ...] = (str(SCRIPT_PATH),),
+        stdout: int = subprocess.PIPE,
+        stderr: int = subprocess.PIPE,
     ) -> subprocess.Popen[str]:
         server = StubSurreal(busy=busy, feed_busy=feed_busy)
         self.server = server
@@ -960,8 +973,8 @@ class UnfinishedRunTests(unittest.TestCase):
                     + ["--now", "2026-12-09T18:00:00Z"],
                     env=self.env,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stdout=stdout,
+                    stderr=stderr,
                     text=True,
                     # A process group of its own, as a shell gives a job at a terminal.
                     start_new_session=True,
@@ -1146,6 +1159,36 @@ class UnfinishedRunTests(unittest.TestCase):
                     self.assertNotIn("Traceback", stderr)
                     self.assertNotIn("stopped by", stderr)
                     self.assertIn(line, stdout + stderr)
+
+    def test_a_run_whose_output_cant_be_written_keeps_its_status(self) -> None:
+        """Its terminal closes, say, just as it says how it ended: SIGHUP, and writes that fail.
+        A busy run writes while it is still going too, as it tries again."""
+        passes = self.env["MUSTER_MUSTERD_BIN"]
+        for case, at, status in (
+            ("passed", "muster-backup: ok ", 0),
+            ("busy", "muster-backup: database busy", 5),
+            ("failed", "muster-backup: restore-test failed", 1),
+            ("stopped", "mkdir", 1),
+        ):
+            wrapper = SIGNAL_IN_MKDTEMP if case == "stopped" else SIGNAL_AFTER_THE_RUN
+            self.env["MUSTER_MUSTERD_BIN"] = shutil.which("false") if case == "failed" else passes
+            with self.subTest(case=case), gone_reader() as gone:
+                shutil.rmtree(self.export_dir, ignore_errors=True)
+                proc = self._start(
+                    busy=case == "busy",
+                    script=("-c", wrapper, str(SCRIPT_PATH), str(int(signal.SIGHUP)), at),
+                    stdout=gone,
+                    stderr=gone,
+                )
+                self.assertEqual(proc.wait(timeout=60), status)
+                self.assertEqual(list(self.work.iterdir()), [])
+        # Only the result's reader is gone: nothing is said of it on stderr either.
+        self.env["MUSTER_MUSTERD_BIN"] = passes
+        shutil.rmtree(self.export_dir, ignore_errors=True)
+        with gone_reader() as gone:
+            proc = self._start(stdout=gone)
+            _, stderr = proc.communicate(timeout=60)
+        self.assertEqual((proc.returncode, stderr), (0, ""))
 
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends

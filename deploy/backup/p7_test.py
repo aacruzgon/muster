@@ -597,6 +597,31 @@ class DrillTests(Rig):
                         # So the next run tries again.
                         self.assertEqual(self.receipt(), before)
 
+    def test_a_drill_whose_log_cant_be_written_keeps_its_status(self) -> None:
+        """Its terminal has closed, or the pipe's reader has left: the drill that passes, and
+        the one that SIGHUP then stops."""
+        running = self.root / "running.pid"
+        stuck = script(self.root / "stuck", f'echo $$ > "{running}"\nexec sleep 300')
+        env = dict(os.environ, **self.env)
+        for step, status in ((None, 0), ("MUSTER_MUSTERD_BIN", 128 + signal.SIGHUP)):
+            read, gone = os.pipe()
+            os.close(read)
+            with self.subTest(step=step):
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-c", RUN_WITH_DEFAULT_SIGNALS]
+                    + [sys.executable, "-I", str(SCRIPT), "drill"],
+                    env={**env, step: str(stuck)} if step else env,
+                    stderr=gone,
+                )
+                os.close(gone)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                if step:
+                    once_written(running)
+                    proc.send_signal(signal.SIGHUP)
+                self.assertEqual(proc.wait(timeout=60), status)
+                self.assertFalse((self.cfg.state_dir / "drill-work").exists())
+
     @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
     def test_a_drill_that_ignores_sigquit_passes_and_its_command_cant_dump_core(self) -> None:
         seen = self.root / "seen"

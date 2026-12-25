@@ -42,7 +42,7 @@ import signal
 import subprocess
 import sys
 from time import monotonic, sleep
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TextIO
 
 # The copy is due once a day, from this local time on (the plist's StartCalendarInterval).
 COPY_HOUR = 3
@@ -131,9 +131,23 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     )
 
 
+def say(line: str, stream: TextIO) -> None:
+    """Prints `line`, or drops it if it can't be written, as when the terminal has closed or a
+    pipe's reader has left: how the run ends mustn't depend on that."""
+    try:
+        print(line, file=stream, flush=True)
+    except OSError:
+        # What is left in the buffer would fail again as Python exits, which would make the exit
+        # status 120. Give it, and any later line, somewhere to go.
+        with contextlib.suppress(OSError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, stream.fileno())
+            os.close(devnull)
+
+
 def log(message: str) -> None:
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S%z")
-    print(f"{stamp} p7-backup: {message}", file=sys.stderr, flush=True)
+    say(f"{stamp} p7-backup: {message}", sys.stderr)
 
 
 def redact(text: str) -> str:
@@ -832,9 +846,7 @@ def main(argv: list[str] | None = None) -> int:
         # A signal that came while a command was starting is raised before anything waits for
         # it, so nothing else ends the copy's `ssh`, or the receipt's. No other can land now.
         end_children()
-        # After SIGHUP the terminal may be gone.
-        with contextlib.suppress(OSError):
-            log(f"stopped by {stopped.signal_name}")
+        log(f"stopped by {stopped.signal_name}")
         raise
     except (P7Error, OSError) as err:
         log(str(err))
