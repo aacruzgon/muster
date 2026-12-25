@@ -666,6 +666,64 @@ fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
     });
 }
 
+/// An import and a link that close a cycle together, and share no task: the file's `n-1` blocks
+/// `x-2` and is blocked by `x-1`, the link is `x-3->x-4`, and `x-2->x-3` and `x-4->x-1` exist.
+/// The import, held at its commit while the link commits, conflicts: its walk reached `x-3`,
+/// which the link wrote. Its retry finds the cycle.
+#[test]
+fn import_and_a_link_cannot_close_a_cycle_together() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let direct = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let now = Timestamp::now();
+        let mut x = file("x", 4);
+        x.links.push((6, link(LinkKind::Blocks, "x-2", "x-3")));
+        x.links.push((7, link(LinkKind::Blocks, "x-4", "x-1")));
+        let _ = direct
+            .import(&ctx("mac:x", "x", 1, now), &x, &respond)
+            .await
+            .unwrap();
+        let (_proxy, gate, held) = gated_store(&server).await;
+        let mut n = file("n", 1);
+        n.links.push((3, link(LinkKind::Blocks, "x-1", "n-1")));
+        n.links.push((4, link(LinkKind::Blocks, "n-1", "x-2")));
+        let in_flight =
+            tokio::spawn(
+                async move { held.import(&ctx("mac:x", "n", 2, now), &n, &respond).await },
+            );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gate.arrived() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the import reached its commit");
+        let closing = link(LinkKind::Blocks, "x-3", "x-4");
+        let linked = direct
+            .link(&ctx("mac:x", "link", 3, now), closing, &|_| {
+                respond(&Imported::default())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(linked, Written::Fresh(_)));
+        assert_eq!(gate.forwarded(), 0);
+        gate.release(4);
+        let refused = in_flight.await.unwrap().unwrap_err();
+        let StoreError::Import { line: 4, .. } = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(refused.to_string().contains("cycle"), "{refused}");
+    });
+}
+
 #[test]
 fn import_writes_the_links_between_its_own_tasks_in_pages() {
     run(|| async {

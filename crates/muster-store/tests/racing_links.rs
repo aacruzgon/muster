@@ -9,13 +9,13 @@
 //! - **Three at once**, in harder shapes: each run's answers, and the edges it leaves, are
 //!   those of some order of the three.
 //! - **The control**, the same two transactions written by hand with a barrier after both
-//!   have walked the graph, so their snapshots always overlap: without the `counter:graph`
-//!   bump both commit and the cycle closes, every run; with it, one commit conflicts, every
-//!   run. A test that can't see the skew fails loudly.
+//!   have walked the graph, so their snapshots always overlap: without the walk's `FOR
+//!   UPDATE` locks both commit and the cycle closes, every run; with them, one commit conflicts,
+//!   every run. A test that can't see the skew fails loudly.
 //!
 //! A loser may also give up, answering busy or running past the store's deadline
-//! ([`gave_up`]): every link change writes `counter:graph`, so the racers always conflict
-//! (#105). Then too, some link must have landed, and a busy racer's edge must not have.
+//! ([`gave_up`]): each racer here writes a task that another's walk reaches, or one they both
+//! link, so they always conflict. Then too, some link must have landed, and a busy racer's edge must not have.
 //!
 //! In a file of its own, since it counts the store's conflict retries through a process-wide
 //! `tracing` subscriber.
@@ -308,13 +308,13 @@ fn is_conflict(e: &surrealdb::Error) -> bool {
 }
 
 /// The store's link transaction, by hand: walk `blocks` from `to`, wait at `gate` until the
-/// other racer has walked too, then relate, bump both ends' `rev` and, when `bump`, the link
-/// counter, and commit.
+/// other racer has walked too, then relate, bump both ends' `rev`, and commit. With `lock`, the
+/// walk reads each task it reaches `FOR UPDATE`, as the store's does.
 async fn link_by_hand(
     db: &Surreal<Any>,
     from: &TaskId,
     to: &TaskId,
-    bump: bool,
+    lock: bool,
     gate: &Barrier,
 ) -> Ended {
     let tx = db.clone().begin().await.unwrap();
@@ -329,13 +329,18 @@ async fn link_by_hand(
         }
         seen.extend(frontier.iter().cloned());
         let mut res = tx
-            .query("RETURN array::flatten($frontier->blocks->task)")
+            .query(if lock {
+                "FOR $reached IN $frontier { SELECT VALUE id FROM $reached FOR UPDATE; }; \
+                 RETURN array::flatten($frontier->blocks->task);"
+            } else {
+                "RETURN NONE; RETURN array::flatten($frontier->blocks->task);"
+            })
             .bind(("frontier", frontier))
             .await
             .unwrap()
             .check()
             .unwrap();
-        let next: Vec<RecordId> = res.take(0).unwrap();
+        let next: Vec<RecordId> = res.take(1).unwrap();
         frontier = next.into_iter().filter(|r| !seen.contains(r)).collect();
     }
     gate.wait().await;
@@ -343,14 +348,8 @@ async fn link_by_hand(
         tx.cancel().await.unwrap();
         return Ended::Cycle;
     }
-    let sql = if bump {
-        "RELATE $from_task->blocks->$to_task RETURN NONE; \
-         UPDATE $from_task SET rev += 1 RETURN NONE; UPDATE $to_task SET rev += 1 RETURN NONE; \
-         UPSERT counter:graph SET n += 1 RETURN NONE;"
-    } else {
-        "RELATE $from_task->blocks->$to_task RETURN NONE; \
-         UPDATE $from_task SET rev += 1 RETURN NONE; UPDATE $to_task SET rev += 1 RETURN NONE;"
-    };
+    let sql = "RELATE $from_task->blocks->$to_task RETURN NONE; \
+         UPDATE $from_task SET rev += 1 RETURN NONE; UPDATE $to_task SET rev += 1 RETURN NONE;";
     let written = tx
         .query(sql)
         .bind(("from_task", task_record(from)))
@@ -371,7 +370,7 @@ async fn link_by_hand(
 
 /// `RUNS` races of the two hand-written links, and how they ended, and how many runs
 /// committed the cycle.
-async fn race_by_hand(server: &ScratchServer, bump: bool) -> (BTreeMap<(Ended, Ended), u32>, u32) {
+async fn race_by_hand(server: &ScratchServer, lock: bool) -> (BTreeMap<(Ended, Ended), u32>, u32) {
     let musterd = server.musterd().unwrap();
     let db = any::connect(format!("ws://{}", server.address()))
         .await
@@ -389,12 +388,12 @@ async fn race_by_hand(server: &ScratchServer, bump: bool) -> (BTreeMap<(Ended, E
     let mut cycles = 0;
     // Clear of the store test's tasks, should both run on one server.
     for run in RUNS..2 * RUNS {
-        let ids = square(server, run + if bump { RUNS } else { 0 }).await;
+        let ids = square(server, run + if lock { RUNS } else { 0 }).await;
         let [a, b, c, d] = &ids;
         let gate = Barrier::new(2);
         let pair = tokio::join!(
-            link_by_hand(&db, a, b, bump, &gate),
-            link_by_hand(&db, c, d, bump, &gate),
+            link_by_hand(&db, a, b, lock, &gate),
+            link_by_hand(&db, c, d, lock, &gate),
         );
         *outcomes.entry(pair).or_default() += 1;
         if racing_edges(server, &ids).await == 2 {
@@ -405,13 +404,13 @@ async fn race_by_hand(server: &ScratchServer, bump: bool) -> (BTreeMap<(Ended, E
 }
 
 #[test]
-fn without_the_counter_bump_racing_links_close_the_cycle() {
+fn without_the_walks_locks_racing_links_close_the_cycle() {
     run(|| async {
         let Some(server) = migrated().await else {
             return;
         };
         let (outcomes, cycles) = race_by_hand(&server, false).await;
-        eprintln!("control, no bump: {outcomes:?}, {cycles} cycles");
+        eprintln!("control, no locks: {outcomes:?}, {cycles} cycles");
         // Both walked the graph before either wrote, saw no cycle, and both committed.
         assert_eq!(
             outcomes,
@@ -419,9 +418,9 @@ fn without_the_counter_bump_racing_links_close_the_cycle() {
         );
         assert_eq!(cycles, RUNS);
 
-        // With the bump, the same overlapping transactions conflict: one commits, every run.
+        // With the locks, the same overlapping transactions conflict: one commits, every run.
         let (outcomes, cycles) = race_by_hand(&server, true).await;
-        eprintln!("with the bump: {outcomes:?}, {cycles} cycles");
+        eprintln!("with the locks: {outcomes:?}, {cycles} cycles");
         assert_eq!(cycles, 0);
         let one_won: u32 = outcomes
             .iter()

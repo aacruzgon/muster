@@ -114,14 +114,6 @@ async fn rev(server: &ScratchServer, id: &TaskId) -> u64 {
     .unwrap()
 }
 
-/// `counter:graph`, 0 before its first bump.
-async fn graph(server: &ScratchServer) -> i64 {
-    one(server, "SELECT VALUE n FROM ONLY counter:graph;")
-        .await
-        .as_i64()
-        .unwrap_or(0)
-}
-
 /// Every event about `id`, in its history's order.
 async fn events(server: &ScratchServer, id: &TaskId) -> Vec<Value> {
     let found = one(
@@ -407,8 +399,6 @@ fn a_create_adds_its_blocks_and_parent_edges_with_their_events() {
             assert_eq!(theirs[1]["task_rev"], 2);
             assert_eq!(theirs[1]["task_seq"], 0);
         }
-        // Each edge bumped the link counter.
-        assert_eq!(graph(&server).await, 2);
     });
 }
 
@@ -455,7 +445,6 @@ fn a_create_whose_edge_is_refused_writes_nothing() {
         assert_eq!(task_count(&server).await, 1);
         assert_eq!(event_count(&server).await, events_before);
         assert_eq!(rev(&server, &target.id).await, 1);
-        assert_eq!(graph(&server).await, 0);
         assert_eq!(edges(&server, "blocks").await, BTreeSet::new());
     });
 }
@@ -940,7 +929,7 @@ fn a_link_relates_bumps_both_ends_and_the_counter_and_records_both() {
             (LinkKind::RelatesTo, "relates_to"),
             (LinkKind::Duplicates, "duplicates"),
         ];
-        for (n, (kind, table)) in (1..).zip(kinds) {
+        for (n, (kind, table)) in (1_u64..).zip(kinds) {
             let edge = link(kind, &a.id, &b.id);
             let req = ctx();
             let got = fresh(store.link(&req, edge.clone(), &response).await.unwrap());
@@ -949,10 +938,9 @@ fn a_link_relates_bumps_both_ends_and_the_counter_and_records_both() {
                 edges(&server, table).await,
                 BTreeSet::from([("uwb-1".to_owned(), "web-1".to_owned())])
             );
-            assert_eq!(graph(&server).await, n);
             let described = json!({"kind": table, "from": "uwb-1", "to": "web-1"});
             for end in [&a.id, &b.id] {
-                assert_eq!(rev(&server, end).await, 1 + u64::try_from(n).unwrap());
+                assert_eq!(rev(&server, end).await, 1 + n);
                 let history = events(&server, end).await;
                 let event = history.last().unwrap();
                 assert_eq!(event["verb"], "linked");
@@ -991,7 +979,7 @@ fn a_link_is_refused_for_a_missing_end_an_existing_edge_and_a_second_parent() {
                 .await
                 .unwrap(),
         );
-        let (events_before, graph_before) = (event_count(&server).await, graph(&server).await);
+        let events_before = event_count(&server).await;
         let revs_before = [
             rev(&server, &a).await,
             rev(&server, &b).await,
@@ -1016,7 +1004,6 @@ fn a_link_is_refused_for_a_missing_end_an_existing_edge_and_a_second_parent() {
             assert!(right, "{why}: {err:?}");
         }
         assert_eq!(event_count(&server).await, events_before);
-        assert_eq!(graph(&server).await, graph_before);
         assert_eq!(
             [
                 rev(&server, &a).await,
@@ -1058,7 +1045,6 @@ fn a_link_that_would_close_a_cycle_is_refused() {
                         .unwrap(),
                 );
             }
-            let graph_before = graph(&server).await;
             // Every task of the chain but the first has its parent, which a second parent
             // would refuse first, so `parent_of`'s cycles all end at the root.
             let backs = if kind == LinkKind::Blocks {
@@ -1073,7 +1059,6 @@ fn a_link_that_would_close_a_cycle_is_refused() {
                     .unwrap_err();
                 assert!(matches!(e, StoreError::Cycle), "{kind} {back:?}: {e:?}");
             }
-            assert_eq!(graph(&server).await, graph_before);
         }
         // A shortcut forward closes nothing.
         fresh(
@@ -1115,7 +1100,6 @@ fn an_unlink_removes_the_edge_bumps_both_ends_and_the_counter_and_records_both()
         let req = ctx();
         fresh(store.unlink(&req, edge.clone(), &response).await.unwrap());
         assert_eq!(edges(&server, "blocks").await, BTreeSet::new());
-        assert_eq!(graph(&server).await, 2);
         let described = json!({"kind": "blocks", "from": "uwb-1", "to": "uwb-2"});
         for end in [&a, &b] {
             assert_eq!(rev(&server, end).await, 3);
@@ -1148,7 +1132,6 @@ fn an_unlink_is_refused_for_a_missing_edge_or_end() {
                 .await
                 .unwrap(),
         );
-        let graph_before = graph(&server).await;
         // The other kind, and the other direction, are other edges.
         for l in [
             link(LinkKind::RelatesTo, &a, &b),
@@ -1172,7 +1155,6 @@ fn an_unlink_is_refused_for_a_missing_edge_or_end() {
             matches!(&e, StoreError::NotFound(Missing::Task(t)) if *t == ghost),
             "{e:?}"
         );
-        assert_eq!(graph(&server).await, graph_before);
         assert_eq!(rev(&server, &a).await, 2);
         assert_eq!(edges(&server, "blocks").await.len(), 1);
     });
@@ -1238,7 +1220,6 @@ fn a_link_with_a_reused_key_and_another_request_is_refused() {
             .unwrap_err();
         assert!(matches!(e, StoreError::KeyReused), "{e:?}");
         assert_eq!(edges(&server, "relates_to").await.len(), 0);
-        assert_eq!(graph(&server).await, 1);
     });
 }
 

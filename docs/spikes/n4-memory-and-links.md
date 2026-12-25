@@ -97,6 +97,20 @@ If it is wanted later, the cheapest fixes, in order of cost:
 
 Per-project counters aren't sound: a cycle can cross projects.
 
+### The walk's locks instead of the counter (#105)
+
+Done on 2026-12-24, the second fix above: the cycle walk reads each task it reaches `FOR UPDATE`, and no link or unlink writes `counter:graph` any more ([why it is enough](../concurrency.md#why-the-walks-locks-are-enough)). 4.0.1's `FOR UPDATE` takes a record or a parameter that holds one, not an array, so a hop locks its tasks in a `FOR` loop, in the request that finds the next hop.
+
+Measured on the PC, on a scratch N4 database under the deployment's limits, at load 30 to 37 from CI and other agents. Each writer has a project of its own and links random pairs of its closed tasks, two `blocks` to one `relates_to`, unlinking 30% again, with no client retry; 7 s a row, the two builds by turns:
+
+| Writers | Counter: writes, Busy | Links a second | Locks: writes, Busy | Links a second |
+| --- | --- | --- | --- | --- |
+| 2 | 81, **8.6%**; 83, **9.6%** | 9; 8 | 185, **0**; 149, **0** | 21; 16 |
+| 5 | 130, **37%**; 113, **35%** | 10; 9 | 343, **0**; 321, **0** | 38; 34 |
+| 16 | 175, **69%**; 160, **70%** | 7; 6 | 637, **0**; 515, **0** | 70; 56 |
+
+With 16 writers a link's p95 fell from 770 and 887 ms to 234 and 289 ms. These writers are unpaced, so the Busy rates before are far above a realistic load's 0.2% (above).
+
 ## An aside: writes take about 0.5 s at a low rate
 
 Not memory and not Busy, but found on the way, and it bears on N3. In the link runs at 5 to 20 writes/s, every kind of write had a p50 of 7 to 65 ms and a p95 of 430 to 780 ms, with SurrealDB limited or not, at load 1 to 2 as at 25. Unpaced, the p95 was 11 to 92 ms. `musterd`'s own `latency_us` shows the same, so it is inside the server: 708 of 3,782 POSTs took over 300 ms in the 4× run. `musterd`'s log shows no reconnect or sign-in.

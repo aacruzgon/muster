@@ -382,9 +382,9 @@ def seed_project(args, token, key, rng):
 
 
 def seed_write(args, api, tally, what, path, body):
-    """One link or note write, retried with backoff while it is answered Busy (every link
-    change in the database bumps `counter:graph`, so links from parallel workers conflict
-    even across projects; docs/concurrency.md). Its outcome is counted in `tally[what]`:
+    """One link or note write, retried with backoff while it is answered Busy (a write to a
+    task it links, or that its cycle check reached, committed meanwhile;
+    docs/concurrency.md). Its outcome is counted in `tally[what]`:
     `ok`, `busy` (still Busy after `--busy-retries`), or the HTTP status it was refused
     with; `retried` counts the Busy answers that a retry got past. Returns the writes made."""
     t = tally.setdefault(what, {})

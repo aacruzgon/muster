@@ -573,10 +573,12 @@ pub(crate) async fn apply(
         procedures: procedure::existing(tx, &file.definitions()).await?,
     };
     let mut plan = file.plan(&existing)?;
-    // Two files with a crossing link can each see the other project missing.
-    // Even an omitted edge must contend on the graph, so one retries and adds it.
-    if !plan.links.is_empty() || !plan.result.skipped_links.is_empty() {
-        write::bump_graph(tx).await?;
+    // Two files with a crossing link can each see the other project missing, and write no
+    // record in common. So an import that leaves an edge out bumps one global record: of two
+    // that overlap, one retries, finds the other's tasks and adds the edge.
+    if !plan.result.skipped_links.is_empty() {
+        tx.run(Stmt::new("UPSERT counter:graph SET n += 1 RETURN NONE"))
+            .await?;
     }
     create_projects(tx, file).await?;
     procedure::create_all(tx, &plan.procedures).await?;

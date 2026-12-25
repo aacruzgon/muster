@@ -16,8 +16,10 @@
 //!   after their walk of the graph and their write until both have: exactly one links, every
 //!   run, and the two answers are linearizable against a model of the graph. The loser is
 //!   refused as a cycle, or gives up, busy or past the store's deadline ([`gave_up`]). The control,
-//!   the same two transactions by hand without the `counter:graph` bump, closes the cycle
-//!   every run, and the same check rejects every one of its histories.
+//!   the same two transactions by hand without the walk's locks, closes the cycle
+//!   every run, and the same check rejects every one of its histories. Three links that close a
+//!   ring of six together leave it open too, and links that share no task, and reach none of
+//!   each other's, both commit their first attempt.
 //! - **A claim against a new blocker**, `link a blocks b` and `reopen a`, each racing a claim
 //!   of `b` with both held after their write until both have: they always conflict, and the
 //!   answers are those of one commit order ([`judge`]), or the loser gives up, busy or past
@@ -1063,10 +1065,145 @@ fn racing_links_through_the_store_link_exactly_one_every_time() {
     });
 }
 
-/// The store's link transaction by hand, without the `counter:graph` bump: walk `blocks` from
+/// Run `run`'s six tasks, with `edges` of `blocks` between them, by their indexes.
+async fn six(server: &ScratchServer, run: u32, edges: &[(usize, usize)]) -> [TaskId; 6] {
+    let ids: [TaskId; 6] = core::array::from_fn(|i| {
+        format!("{PROJECT}-{}", run * 6 + 1 + u32::try_from(i).unwrap())
+            .parse()
+            .unwrap()
+    });
+    let mut sql = String::new();
+    for t in &ids {
+        write!(
+            sql,
+            "CREATE {} SET project = project:{PROJECT}, title = '{t}';",
+            record(t)
+        )
+        .unwrap();
+    }
+    for (from, to) in edges {
+        let (from, to) = (record(&ids[*from]), record(&ids[*to]));
+        write!(sql, "RELATE {from}->blocks->{to};").unwrap();
+    }
+    server.sql(&sql).await.unwrap();
+    ids
+}
+
+/// Links each pair of `ids` in `racers` as `blocks` at once, each held after its write until all
+/// have written, and returns each one's answer (`None` past its deadline) with how many times it
+/// decided to link.
+async fn race_blocks(
+    clients: &[SurrealStore],
+    ids: &[TaskId; 6],
+    racers: &[(usize, usize)],
+) -> Vec<(Option<Linked>, u32)> {
+    let gate = Gate::new(racers.len());
+    let mut racing = Vec::new();
+    for (client, (from, to)) in clients.iter().zip(racers) {
+        let store = client.clone();
+        let link = Link::new(LinkKind::Blocks, ids[*from].clone(), ids[*to].clone()).unwrap();
+        let attempts = Attempts::new(Some(&gate));
+        racing.push(tokio::spawn(async move {
+            let respond = |l: &Link| {
+                attempts.wrote();
+                response(l)
+            };
+            let result = store
+                .link(&at("mac:orch", Timestamp::now()), link, &respond)
+                .await;
+            attempts.finished();
+            let answer = match result {
+                Ok(Written::Fresh(_)) => Some(Linked::Linked),
+                Err(StoreError::Cycle) => Some(Linked::Cycle),
+                Err(e) => match GaveUp::from_error(&e) {
+                    Some(GaveUp::Busy) => Some(Linked::Busy),
+                    Some(GaveUp::TimedOut) => None,
+                    None => panic!("{e:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            (answer, attempts.calls())
+        }));
+    }
+    let mut answers = Vec::new();
+    for racer in racing {
+        answers.push(racer.await.unwrap());
+    }
+    answers
+}
+
+/// Three links that close a ring together, `a->b`, `c->d` and `e->f` where `b->c`, `d->e` and
+/// `f->a` exist, all decided before any commits. No two of them close it, and each walk reaches
+/// one other's source only, so what keeps the ring open is that the last to commit conflicts with
+/// whichever it reaches. Never all three link, and one that is refused is refused as a cycle
+/// that is there.
+#[test]
+fn three_links_that_close_a_ring_together_leave_it_open_every_time() {
+    run(|| async {
+        let Some((server, _store)) = setup().await else {
+            return;
+        };
+        let racers = clients(&server, 3).await;
+        let mut outcomes: BTreeMap<String, u32> = BTreeMap::new();
+        for run in 0..scale().links {
+            let ids = six(&server, run, &[(1, 2), (3, 4), (5, 0)]).await;
+            let pairs = [(0, 1), (2, 3), (4, 5)];
+            let answers = race_blocks(&racers, &ids, &pairs).await;
+            let mut stored = 0;
+            for ((from, to), (answer, _)) in pairs.into_iter().zip(&answers) {
+                let landed = blocks_edge(&server, &ids[from], &ids[to]).await;
+                stored += usize::from(landed);
+                match answer {
+                    Some(Linked::Linked) => assert!(landed, "run {run}: {answers:?}"),
+                    Some(_) => assert!(!landed, "run {run}: {answers:?}"),
+                    None => {}
+                }
+            }
+            assert!(stored < 3, "run {run}: the ring closed: {answers:?}");
+            if answers.iter().any(|(a, _)| *a == Some(Linked::Cycle)) {
+                assert_eq!(stored, 2, "run {run}: no cycle to refuse: {answers:?}");
+            }
+            let shown: Vec<_> = answers.iter().map(|(a, _)| *a).collect();
+            *outcomes.entry(format!("{shown:?}")).or_default() += 1;
+        }
+        eprintln!("three links around a ring: {outcomes:?}");
+        // Most runs end with two linked and the third refused, not with everyone giving up.
+        let settled: u32 = outcomes
+            .iter()
+            .filter(|(shown, _)| shown.contains("Cycle"))
+            .map(|(_, n)| n)
+            .sum();
+        assert!(settled * 2 > scale().links, "{outcomes:?}");
+    });
+}
+
+/// Links in unrelated parts of the graph don't contend (GitHub #105): `a->b` and `d->e`, where
+/// `b->c` and `e->f` exist, each held after its write until both have written, both commit their
+/// first attempt. With one record that every link writes, one of them conflicts every run.
+#[test]
+fn links_that_reach_none_of_each_others_tasks_both_commit_their_first_attempt() {
+    run(|| async {
+        let Some((server, _store)) = setup().await else {
+            return;
+        };
+        let racers = clients(&server, 2).await;
+        for run in 0..scale().controls {
+            let ids = six(&server, run, &[(1, 2), (4, 5)]).await;
+            let answers = race_blocks(&racers, &ids, &[(0, 1), (3, 4)]).await;
+            // A racer past its deadline on a loaded machine shows nothing either way.
+            for (answer, calls) in answers {
+                if answer.is_some() {
+                    assert_eq!((answer, calls), (Some(Linked::Linked), 1), "run {run}");
+                }
+            }
+        }
+    });
+}
+
+/// The store's link transaction by hand, without the walk's `FOR UPDATE` locks: walk `blocks` from
 /// `to`, relate, bump both ends' `rev`, hold at `gate` until the other racer has written too,
 /// and commit.
-async fn link_without_the_counter(
+async fn link_without_the_locks(
     db: &Surreal<Any>,
     from: &TaskId,
     to: &TaskId,
@@ -1107,11 +1244,11 @@ async fn link_without_the_counter(
     Linked::Linked
 }
 
-/// The control: without the `counter:graph` bump, the same two racing links both commit and
+/// The control: without the walk's locks, the same two racing links both commit and
 /// close the cycle, every run, and [`link_order`], the check the store's test passes, rejects
 /// every one of those histories. A test that can't see the skew fails loudly.
 #[test]
-fn without_the_counter_bump_racing_links_close_the_cycle_and_the_check_sees_it() {
+fn without_the_walks_locks_racing_links_close_the_cycle_and_the_check_sees_it() {
     run(|| async {
         let Some((server, _store)) = setup().await else {
             return;
@@ -1129,7 +1266,7 @@ fn without_the_counter_bump_racing_links_close_the_cycle_and_the_check_sees_it()
                 tokio::spawn(async move {
                     let attempts = Attempts::new(Some(&gate));
                     let call = recorder.invoke(Client(n), (from, to));
-                    let answer = link_without_the_counter(&db, &from_id, &to_id, &attempts).await;
+                    let answer = link_without_the_locks(&db, &from_id, &to_id, &attempts).await;
                     call.returned(answer);
                     answer
                 })
@@ -1356,8 +1493,7 @@ async fn change_without_the_bump(
         // The link without `UPDATE $b SET rev += 1`.
         Change::Link => {
             "SELECT VALUE status FROM ONLY $b; \
-             RELATE $a->blocks->$b RETURN NONE; UPDATE $a SET rev += 1 RETURN NONE; \
-             UPSERT counter:graph SET n += 1 RETURN NONE;"
+             RELATE $a->blocks->$b RETURN NONE; UPDATE $a SET rev += 1 RETURN NONE;"
         }
         // The reopen without the dependants' bump.
         Change::Reopen => {

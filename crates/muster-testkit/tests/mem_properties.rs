@@ -179,7 +179,6 @@ struct Snap {
     notes: BTreeMap<TaskId, Vec<Note>>,
     links: HashSet<Link>,
     feed: Vec<ChangeSet>,
-    graph: u64,
     requests: usize,
 }
 
@@ -208,7 +207,6 @@ async fn snap(store: &MemStore) -> Snap {
             .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
             .await
             .unwrap(),
-        graph: store.graph_counter(),
         requests: store.request_count(),
     }
 }
@@ -385,7 +383,7 @@ fn last_claim_by_events(events: &[HistoryEntry]) -> Option<(AgentId, u32, ClaimE
 }
 
 /// The feed grows at its end, in stamp order, and holds every event once; notes and links
-/// change with their events, and the graph counter counts link changes.
+/// change with their events.
 fn check_feed(before: &Snap, after: &Snap) {
     assert!(after.feed.starts_with(&before.feed));
     assert!(
@@ -435,7 +433,6 @@ fn check_feed(before: &Snap, after: &Snap) {
         count_verb(after, EventVerb::Unlinked),
     );
     assert_eq!(after.links.len() * 2, linked - unlinked);
-    assert_eq!(after.graph * 2, u64::try_from(linked + unlinked).unwrap());
 }
 
 /// The graphs stay acyclic, a task has one parent, and nothing links to itself.
@@ -916,7 +913,10 @@ fn every_kind_of_step_does_something_over_a_long_run() {
                     .is_none()),
             "no revive inside a close or block"
         );
-        assert!(after.graph > 0, "no link change");
+        assert!(
+            all.iter().any(|e| e.verb == EventVerb::Linked),
+            "no link change"
+        );
     });
 }
 

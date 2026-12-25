@@ -1,5 +1,5 @@
 //! Creates, edits and links: numbering from `project.next_number` in one query with the
-//! `CREATE`, the cycle check, `counter:graph`, and both ends' `rev`. Roadmap task **S3**.
+//! `CREATE`, the cycle check, and both ends' `rev`. Roadmap task **S3**.
 //!
 //! Every write goes through [`SurrealStore::write_once`], which stores the idempotency record
 //! with it, and every one follows the trait's rules for the SurrealDB implementation
@@ -13,10 +13,10 @@
 //!   upserts a task.
 //! - **Links.** A `blocks` or `parent_of` edge that would close a cycle is refused: before
 //!   relating `from->to`, the store walks the edges of that kind from `to`, one hop per query,
-//!   and refuses if it reaches `from`. Every link and unlink bumps `counter:graph`, so two link
-//!   changes always conflict and the walk of the one that retries sees the other's edge
-//!   (docs/concurrency.md, "Write skew"; P0.5's racing links). Each also bumps `rev` on both
-//!   ends, and writes one event about each, `from`'s first.
+//!   and refuses if it reaches `from`. The walk reads each task it reaches `FOR UPDATE`, so a
+//!   link conflicts with any that committed an edge out of one of them since it began, and its
+//!   retry's walk sees that edge (docs/concurrency.md, "Write skew"; P0.5's racing links). Every
+//!   link and unlink bumps `rev` on both ends, and writes one event about each, `from`'s first.
 //! - **Events.** Each write records its events with the task's new `rev` as `task_rev` and
 //!   `task_seq` counting that commit's events about the task from 0 ([`Commit`]). A task's `rev`
 //!   moves once per commit, however many times the commit touches it.
@@ -328,9 +328,9 @@ async fn edit(
 }
 
 /// Adds an edge by the rules of [`crate::Store::link`]: both ends exist, the edge doesn't, a
-/// task gets one parent, and a `blocks` or `parent_of` edge closes no cycle. Then it bumps
-/// `counter:graph` and both ends' `rev`, relates them, and writes a `linked` event about each
-/// end, `from`'s first.
+/// task gets one parent, and a `blocks` or `parent_of` edge closes no cycle. Then it
+/// relates them, bumps both ends' `rev`, and writes a `linked` event about each end, `from`'s
+/// first.
 pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
     let edge = Edge::of(link.kind())?;
     let (from, to) = (task_record(link.from()), task_record(link.to()));
@@ -356,7 +356,6 @@ pub(crate) async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> R
     {
         return Err(StoreError::Cycle.into());
     }
-    bump_graph(tx).await?;
     tx.run(
         Stmt::new(edge.relate)
             .bind(FROM_TASK, from)
@@ -399,9 +398,9 @@ pub(crate) async fn relate_all(tx: &Tx, kind: LinkKind, links: &[&Link]) -> Resu
 }
 
 /// Removes an edge by the rules of [`crate::Store::unlink`]: both ends and the edge exist, and
-/// it isn't the `duplicates` edge of a task closed as `duplicate`. Then it bumps
-/// `counter:graph` and both ends' `rev`, deletes the edge, and writes an `unlinked` event about
-/// each end, `from`'s first.
+/// it isn't the `duplicates` edge of a task closed as `duplicate`. Then it
+/// deletes the edge, bumps both ends' `rev`, and writes an `unlinked` event about each end,
+/// `from`'s first. It can close no cycle, so it needs to conflict with no other link.
 async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
     let edge = Edge::of(link.kind())?;
     let (from, to) = (task_record(link.from()), task_record(link.to()));
@@ -417,7 +416,6 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
     {
         return Err(StoreError::DuplicateEdgeKept.into());
     }
-    bump_graph(tx).await?;
     tx.run(
         Stmt::new(edge.delete)
             .bind(FROM_TASK, from)
@@ -439,16 +437,14 @@ async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<()
         .await
 }
 
-/// Bumps `counter:graph`, which every link change writes, so any two conflict and run one at
-/// a time (docs/concurrency.md, "Write skew"). Its first bump creates it.
-pub(crate) async fn bump_graph(tx: &Tx) -> Result<(), Fail> {
-    tx.run(Stmt::new("UPSERT counter:graph SET n += 1 RETURN NONE"))
-        .await?;
-    Ok(())
-}
-
 /// Whether following edges of one kind (`next`, [`Edge::next`]) from `start` reaches `goal`:
 /// a breadth-first walk, one query per hop, each task visited once.
+///
+/// `next` also reads each task of the hop `FOR UPDATE`, which enrols it in the commit's conflict
+/// check as a write would, without writing it. That keeps two links from closing a cycle
+/// together (docs/concurrency.md, "Write skew"): were this link the last to commit of a cycle's
+/// edges, the first edge on the way from `start` that this walk couldn't see leaves a task it did
+/// reach, and the link that added it wrote that task's `rev`.
 #[expect(
     clippy::mutable_key_type,
     reason = "a task's `RecordId` holds only a string and an int; the interior mutability \
@@ -468,7 +464,7 @@ async fn reaches(
         }
         seen.extend(frontier.iter().cloned());
         let mut res = tx.run(Stmt::new(next).bind(FRONTIER, frontier)).await?;
-        let found: Vec<RecordId> = res.take(0)?;
+        let found: Vec<RecordId> = res.take(1)?;
         let fresh: BTreeSet<RecordId> = found.into_iter().filter(|r| !seen.contains(r)).collect();
         frontier = fresh.into_iter().collect();
     }
@@ -492,8 +488,21 @@ struct Edge {
     /// Deletes the edge from `$from_task` to `$to_task`.
     delete: &'static str,
     /// For a kind that must stay acyclic, the tasks one hop on from each task in
-    /// `$frontier`.
+    /// `$frontier`, which it locks ([`reaches`]). Its second result is the tasks.
     next: Option<&'static str>,
+}
+
+/// [`Edge::next`] over one table. 4.0.1's `FOR UPDATE` takes a record, never an array of them,
+/// so the hop's tasks are locked one by one, in the one request.
+macro_rules! next_hop {
+    ($table:literal) => {
+        concat!(
+            "FOR $reached IN $frontier { SELECT VALUE id FROM $reached FOR UPDATE; }; \
+             RETURN array::flatten($frontier->",
+            $table,
+            "->task);"
+        )
+    };
 }
 
 impl Edge {
@@ -504,14 +513,14 @@ impl Edge {
                 relate: "RELATE $from_task->blocks->$to_task RETURN NONE",
                 relate_all: "INSERT RELATION INTO blocks $rows RETURN NONE",
                 delete: "DELETE blocks WHERE in = $from_task AND out = $to_task RETURN NONE",
-                next: Some("RETURN array::flatten($frontier->blocks->task)"),
+                next: Some(next_hop!("blocks")),
             },
             LinkKind::ParentOf => Self {
                 find: "SELECT VALUE id FROM parent_of WHERE in = $from_task AND out = $to_task LIMIT 1",
                 relate: "RELATE $from_task->parent_of->$to_task RETURN NONE",
                 relate_all: "INSERT RELATION INTO parent_of $rows RETURN NONE",
                 delete: "DELETE parent_of WHERE in = $from_task AND out = $to_task RETURN NONE",
-                next: Some("RETURN array::flatten($frontier->parent_of->task)"),
+                next: Some(next_hop!("parent_of")),
             },
             LinkKind::RelatesTo => Self {
                 find: "SELECT VALUE id FROM relates_to WHERE in = $from_task AND out = $to_task LIMIT 1",

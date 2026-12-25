@@ -31,7 +31,7 @@ The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#c
 Five support tables hold no task data:
 
 - `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, query, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md)). A claim's stored response holds its token, in plaintext, as `task.claim.token` does, so a claimer whose answer was lost asks again with the same key and gets the token back ([Testing](testing.md#the-concurrency-tests-in-detail));
-- `counter`: the global link counter, `counter:graph`, the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)), and `counter:notices`, the next notice number, which only the notifier bumps, so it never conflicts;
+- `counter`: `counter:graph`, which an import that leaves out a crossing link bumps, so that two such imports conflict ([Concurrency](concurrency.md#why-the-walks-locks-are-enough)), the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)), and `counter:notices`, the next notice number, which only the notifier bumps, so it never conflicts;
 - `schema_migration`: the migrations applied, with their times;
 - `machine_sample`: what each machine reports about its load, kept six hours ([below](#machine-samples));
 - `event_archive`: the cut-off of the event archive's delete, `event_archive:run`, which the archive writes and removes in the delete's own transaction, so the table is always empty; the `append_only` guard reads it ([Database guards](#database-guards)).
@@ -163,7 +163,7 @@ DEFINE FIELD IF NOT EXISTS response.body         ON request TYPE bytes;
 DEFINE FIELD IF NOT EXISTS created_at ON request TYPE datetime;
 DEFINE INDEX IF NOT EXISTS request_age ON request FIELDS created_at;
 
--- counter:graph, bumped by every link change
+-- counter:graph, bumped by an import that leaves out a crossing link
 DEFINE TABLE IF NOT EXISTS counter SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS n ON counter TYPE int DEFAULT 0;
 
