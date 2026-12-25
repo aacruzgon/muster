@@ -47,8 +47,8 @@ fn signal(signal: &str, pid: &str) -> bool {
         .success()
 }
 
-/// Sends the shim `SIGTERM` and waits up to 90 s for it, well past its own deadline. On a timeout, kills both processes
-/// the test started and fails.
+/// Sends the shim `SIGTERM` and waits up to 90 s for it, well past the deadline of a shim that
+/// has to use it. On a timeout, kills both processes the test started and fails.
 fn stop(shim: &mut Child, command: &str) -> ExitStatus {
     assert!(signal("-TERM", &shim.id().to_string()));
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -79,9 +79,9 @@ fn a_command_that_outlasts_the_stop_is_killed_by_the_shim() {
 fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
     let (mut shim, command) = start(
         "trap 'exit 3' TERM; echo $$; while :; do sleep 1; done",
-        &[],
+        // Far past `stop`'s 90 s, so a shim that waits out its deadline fails there.
+        &[("LAUNCHD_RUN_KILL_AFTER", "600")],
     );
-    // Its own status, so before the shim's `SIGKILL`, which makes it 137.
     let status = stop(&mut shim, &command);
     assert_eq!(status.code(), Some(3));
 }
