@@ -694,6 +694,17 @@ sys.exit(module.main(sys.argv[4:]))
 
 
 @contextlib.contextmanager
+def gone_reader() -> Iterator[int]:
+    """A pipe nobody reads any more: a write to it fails, as one to a closed terminal does."""
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        yield write
+    finally:
+        os.close(write)
+
+
+@contextlib.contextmanager
 def stop_signals_at_default():
     """Gives the stop signals their default actions, which a shell's background job, say,
     inherits as ignored: the script leaves an ignored one alone, and so do its children."""
@@ -945,6 +956,8 @@ class UnfinishedRunTests(unittest.TestCase):
         ignored: tuple[signal.Signals, ...] = (),
         prefix: tuple[str, ...] = (),
         script: tuple[str, ...] = (str(SCRIPT_PATH),),
+        stdout: int = subprocess.PIPE,
+        stderr: int = subprocess.PIPE,
     ) -> subprocess.Popen[str]:
         server = StubSurreal(busy=busy, feed_busy=feed_busy)
         self.server = server
@@ -960,8 +973,8 @@ class UnfinishedRunTests(unittest.TestCase):
                     + ["--now", "2026-12-09T18:00:00Z"],
                     env=self.env,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stdout=stdout,
+                    stderr=stderr,
                     text=True,
                     # A process group of its own, as a shell gives a job at a terminal.
                     start_new_session=True,
@@ -1147,12 +1160,68 @@ class UnfinishedRunTests(unittest.TestCase):
                     self.assertNotIn("stopped by", stderr)
                     self.assertIn(line, stdout + stderr)
 
+    def test_a_run_whose_output_cant_be_written_keeps_its_status(self) -> None:
+        """Its terminal closes, say, just as it says how it ended: SIGHUP, and writes that fail.
+        A busy run writes while it is still going too, as it tries again."""
+        passes = self.env["MUSTER_MUSTERD_BIN"]
+        for case, at, status in (
+            ("passed", "muster-backup: ok ", 0),
+            ("busy", "muster-backup: database busy", 5),
+            ("failed", "muster-backup: restore-test failed", 1),
+            ("stopped", "mkdir", 1),
+        ):
+            wrapper = SIGNAL_IN_MKDTEMP if case == "stopped" else SIGNAL_AFTER_THE_RUN
+            self.env["MUSTER_MUSTERD_BIN"] = shutil.which("false") if case == "failed" else passes
+            with self.subTest(case=case), gone_reader() as gone:
+                shutil.rmtree(self.export_dir, ignore_errors=True)
+                proc = self._start(
+                    busy=case == "busy",
+                    script=("-c", wrapper, str(SCRIPT_PATH), str(int(signal.SIGHUP)), at),
+                    stdout=gone,
+                    stderr=gone,
+                )
+                self.assertEqual(proc.wait(timeout=60), status)
+                self.assertEqual(list(self.work.iterdir()), [])
+        # Only the result's reader is gone: nothing is said of it on stderr either.
+        self.env["MUSTER_MUSTERD_BIN"] = passes
+        shutil.rmtree(self.export_dir, ignore_errors=True)
+        with gone_reader() as gone:
+            proc = self._start(stdout=gone)
+            _, stderr = proc.communicate(timeout=60)
+        self.assertEqual((proc.returncode, stderr), (0, ""))
+
+    def test_a_busy_run_started_with_stderr_closed_records_the_hour(self) -> None:
+        """`2>&-`, with stdout's reader gone: `sys.stderr` is None, which `print` takes for stdout."""
+        with gone_reader() as gone:
+            proc = self._start(
+                busy=True, prefix=("/bin/sh", "-c", 'exec "$@" 2>&-', "sh"), stdout=gone
+            )
+            self.assertEqual(proc.wait(timeout=60), 5)
+        self._assert_no_export("database busy, export not taken")
+
+    def test_an_uncaught_error_exits_1_though_stderr_is_gone(self) -> None:
+        # The export directory is a file, which nothing expects.
+        self.export_dir.write_text("", encoding="utf-8")
+        proc = self._start()
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        self.assertIn("Traceback", stderr)
+        self.assertIn("FileExistsError", stderr)
+        with gone_reader() as gone:
+            self.assertEqual(self._start(stderr=gone).wait(timeout=60), 1)
+
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends
         the group while the export and then `restore-test` run, the hour is a passed one."""
         ignored = tuple(signum for signum in SENT_SIGNALS if signum != signal.SIGTERM)
         finish = self.tmp / "finish"
-        wait = f'while [ ! -e "{finish}" ]; do sleep 0.05; done'
+        # The commands are in sessions of their own, which a failed test's clean-up doesn't
+        # reach, so each gives up by itself: once the run is gone, or the test's directory, or
+        # after two minutes (2400 times 50 ms).
+        wait = (
+            f'n=0; while [ ! -e "{finish}" ]; do kill -0 $PPID 2>/dev/null && [ -d "{self.tmp}" ]'
+            ' && [ $n -lt 2400 ] || exit 4; sleep 0.05; n=$((n+1)); done'
+        )
         started = self.tmp / "restore-test.pid"
         self.env["MUSTER_SURREAL_BIN"] = self._tool(
             "surreal", f'echo $$ >> "{self.exports}"; for a; do d=$a; done\n{wait}; echo x > "$d"'
@@ -1163,8 +1232,12 @@ class UnfinishedRunTests(unittest.TestCase):
             f'exec "{sys.executable}" -I -c \'\n'
             "import os, signal, sys, time\n"
             "signal.signal(signal.SIGQUIT, lambda *_: sys.exit(1))\n"
+            "parent, deadline = os.getppid(), time.monotonic() + 120\n"
             f'open("{started}", "w").write(f"{{os.getpid()}}\\n")\n'
-            f'while not os.path.exists("{finish}2"): time.sleep(0.05)\n'
+            f'while not os.path.exists("{finish}2"):\n'
+            f'    orphaned = os.getppid() != parent or not os.path.isdir("{self.tmp}")\n'
+            "    if orphaned or time.monotonic() > deadline: sys.exit(4)\n"
+            "    time.sleep(0.05)\n"
             "'",
         )
         proc = self._start(ignored=ignored)
@@ -1177,6 +1250,35 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, stderr)
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(manifest["restore_test"], "passed")
+
+    def test_a_failed_ignored_signals_test_leaves_no_stand_in(self) -> None:
+        once_written = UnfinishedRunTests._pid_once_written
+        # Failed while the export's command waits, and while `restore-test` does.
+        for stage in (1, 2):
+            pids: list[int] = []
+
+            def fail(case: UnfinishedRunTests, path: Path) -> int:
+                pids.append(once_written(case, path))
+                if len(pids) == stage:
+                    raise AssertionError("as the test goes on")
+                return pids[-1]
+
+            test = UnfinishedRunTests("test_a_run_started_with_its_signals_ignored_goes_on")
+            result = unittest.TestResult()
+            with self.subTest(stage=stage):
+                with mock.patch.object(UnfinishedRunTests, "_pid_once_written", fail):
+                    test.run(result)
+                self.assertEqual(len(result.failures), 1, result.errors)
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        os.kill(pids[-1], 0)
+                    except ProcessLookupError:
+                        break
+                    if time.monotonic() > deadline:
+                        os.kill(pids[-1], signal.SIGKILL)
+                        self.fail("the stand-in outlived the test")
+                    time.sleep(0.02)
 
     def test_no_command_can_dump_core(self) -> None:
         """Ctrl-\\ ends them as well, and a core of one would hold the export."""

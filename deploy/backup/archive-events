@@ -50,7 +50,8 @@ import subprocess
 import sys
 import tempfile
 from time import monotonic, sleep
-from typing import Any, Callable, Iterator, NoReturn
+import traceback
+from typing import Any, Callable, Iterator, NoReturn, TextIO
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
@@ -210,6 +211,22 @@ def format_rfc3339(dt: datetime) -> str:
 
 def format_stamp(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def say(line: str, stream: TextIO | None) -> None:
+    """Prints `line`, or drops it if it can't be written, as when the terminal has closed or a
+    pipe's reader has left: how the run ends mustn't depend on that."""
+    if stream is None:  # Closed before Python started. `print` would take None for stdout.
+        return
+    try:
+        print(line, file=stream, flush=True)
+    except OSError:
+        # What is left in the buffer would fail again as Python exits, which would make the exit
+        # status 120. Give it, and any later line, somewhere to go.
+        with contextlib.suppress(OSError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, stream.fileno())
+            os.close(devnull)
 
 
 def redact_tokens(text: str) -> str:
@@ -799,22 +816,28 @@ def main(argv: list[str] | None = None) -> int:
             # printed, or while Python exits, it would only print a traceback.
             signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     except ArchiveError as err:
-        print(f"archive-events: {err}", file=sys.stderr)
+        say(f"archive-events: {err}", sys.stderr)
         return 1
     except Stopped as stopped:
-        # After SIGHUP the terminal may be gone.
-        with contextlib.suppress(OSError):
-            print(f"archive-events: stopped by {stopped.signal_name}", file=sys.stderr)
+        say(f"archive-events: stopped by {stopped.signal_name}", sys.stderr)
         raise
 
     archives = result["archives"]
     assert isinstance(archives, list)
-    print(
+    say(
         f"archive-events: archived {result['archived_events']} event(s) in "
-        f"{len(archives)} file(s), deleted {result['deleted_events']} event(s)"
+        f"{len(archives)} file(s), deleted {result['deleted_events']} event(s)",
+        sys.stdout,
     )
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        status = main()
+    except Exception:
+        # The traceback Python would print, through `say`: left to Python, one that can't be
+        # written makes the exit status 120.
+        say(traceback.format_exc().rstrip(), sys.stderr)
+        status = 1
+    raise SystemExit(status)
