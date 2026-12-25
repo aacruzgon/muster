@@ -1312,6 +1312,47 @@ fn a_projects_graph_is_read_again_only_when_it_or_one_it_is_linked_with_changed(
     assert!(again(&w, 2).contains(&"mus 2".to_owned()));
 }
 
+/// `app-1` blocks `web-1`. A change of `app-1` has both read again: when only the first read
+/// succeeds, the next pass asks for the other, though nothing has moved since.
+#[test]
+fn a_projects_graph_kept_after_a_failure_is_asked_for_again() {
+    let mut w = World::default();
+    for id in ["app-1", "web-1"] {
+        w.open(1);
+        w.tasks.last_mut().unwrap()["id"] = json!(id);
+    }
+    w.links
+        .push(("blocks", "app-1".to_owned(), "web-1".to_owned()));
+    let pass = |w: &World, answers: usize, previous: Option<&GraphRead>| {
+        let mut asked = Vec::new();
+        let read = frontier::read_projects_with(
+            |project, hops| {
+                asked.push(project.to_string());
+                if asked.len() > answers {
+                    let busy = Problem::new(ExitCode::Busy, "busy").unwrap();
+                    return Err(ClientError::Server(busy));
+                }
+                Ok(w.project_graph(project, hops, 2048))
+            },
+            &w.tasks(),
+            NOW.parse().unwrap(),
+            2,
+            previous,
+        );
+        (read.unwrap(), asked)
+    };
+    let (first, _) = pass(&w, 2, None);
+    w.tasks[0]["rev"] = json!(4);
+    let (half, asked) = pass(&w, 1, Some(&first));
+    assert_eq!(asked, ["app", "web"]);
+    assert_eq!(half.failure.as_deref(), Some("busy"));
+    assert_eq!((half.projects.len(), half.not_read), (2, 0));
+    let (whole, asked) = pass(&w, 2, Some(&half));
+    assert!(asked.contains(&"web".to_owned()), "{asked:?}");
+    assert_eq!(whole.failure, None);
+    assert!(pass(&w, 2, Some(&whole)).1.is_empty());
+}
+
 #[test]
 fn what_a_projects_graph_left_out_or_a_failure_lost_is_said() {
     let w = pairs(4);

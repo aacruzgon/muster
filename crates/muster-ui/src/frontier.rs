@@ -295,7 +295,12 @@ pub fn read_projects_with(
                 Err(e) => failed = Some(e),
             }
         }
-        out.extend(kept.cloned());
+        // Kept, but asked for again by the next pass: what moved may be a linked project's
+        // task, which that pass finds read already.
+        out.extend(kept.map(|k| ProjectRead {
+            revs: BTreeMap::new(),
+            ..k.clone()
+        }));
     }
     let not_read = unread_of_projects(tasks, &out);
     let (at, failure) = match failed {
