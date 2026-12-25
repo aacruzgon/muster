@@ -463,6 +463,7 @@ never handed out). This replaces claiming by hand (`MUSTER_AGENT=<worker> muster
 rex-agent spawn --task muster-14 --name m-r1 -w --role build                # brief from the task
 rex-agent spawn --task muster-14 --name m-r1 -w --role build - < extra.md   # plus your own lines
 rex-agent spawn --next --project muster --name m-next -w --role build
+rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an audit a procedure's run made
 ```
 
 - **The claim is the worker's.** It claims as `MUSTER_AGENT=<worker name>`, so the holder is
@@ -550,6 +551,15 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   person --reason ...`). A CLI older than `--brief` gets the same text from rex-agent's own copy
   of the template (`render_brief`, built from `show --json --notes`). The positional brief, if
   given, is appended under "## From the orchestrator".
+- **Audits of a procedure's run (#546).** A task labelled `audit` that `serves` a run gets its
+  worktree at the pull request's head with no `--base`: rex-agent reads the branch from the run and
+  fetches it, for `--task` and `--next` alike. The auditor's push grant is read from the run when
+  you typed the `--base`; with the base taken from the run, `gh pr view` must confirm it. Such an
+  auditor's `git push` to that branch is reported as the run's new head (`muster step head`, by a
+  `PostToolUse` hook, logged in `events.log`), and the worker is told. Only a Claude worker takes
+  one: `--agent codex` or `agy` gives the claim back. A Muster without procedures has no `serves`,
+  and nothing changes there. `close NAME --done` is refused by Muster while the task's run is live
+  (the message says where it is): close without `--done` once the worker has passed its `work` step.
 - **Who the worker is (K12, R5, #205):** every worker runs with `MUSTER_AGENT_KIND` (`claude`,
   `codex` or `agy`), `MUSTER_LAUNCHER=rex-agent` and `MUSTER_RUN=<name>`, and so does every
   `muster` call rex-agent makes as it (the claim, renewals, hooks, the keeper), never the spawning
@@ -727,9 +737,11 @@ rex-agent spawn --account work [--require-quota] ...
   hook blocks `rex … session rename`. Rex's SessionStart note tells every session to name
   itself, and workers obeyed it over the prompt.
 - **Pull-request-only repositories:** in a repo with a `.rex-agent-pr-only` file at its root
-  (Muster has one), the guard refuses a worker's `gh pr merge`, a merge through `gh api`, and
+  (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a merge through `gh api`, and
   a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
   number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+- **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
+  addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't
