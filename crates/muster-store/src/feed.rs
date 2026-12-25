@@ -2356,6 +2356,10 @@ mod paging_tests {
     /// reply past the limit per burst in one pass, and that no call asks a table for a page it
     /// already holds: one its last page of that table ends the feed for, or has the rows of.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one model: its feeds, its reader, its checks"
+    )]
     async fn collect_change_sets_model_keeps_one_reset_and_skips_sparse_rereads() {
         // `event_row` carries ~165 bytes of decoded event fields; scale the reply cap and
         // burst sizes 10x over `REPLY` so 102 small events stay well under the cap while 16-40

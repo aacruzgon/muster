@@ -382,11 +382,10 @@ fn task_of(kib: usize) -> String {
 /// in production: 500 renewals, then commits over the budget or near it (the audit of #814's
 /// cases), then 150 renewals, and no commit after them. No reread passes the limit. The
 /// background reader's, whose one table holds every commit, and the public reader's read the
-/// renewals many to a page, at most [`REREAD_QUERIES`] queries a reread poll, but for the 40
-/// events of 480 KiB, which the public one reads up to two a page. Sizing a reread only by the
-/// commits over a thousandth of the budget cost 509 queries a background reread poll in the
-/// event case; sizing both tables' pages alike cost the public reader 516 there, one a page for
-/// each renewal before the event (GitHub #835).
+/// renewals many to a page, at most [`REREAD_QUERIES`] queries a reread poll. Sizing a reread
+/// only by the commits over a thousandth of the budget cost 509 queries a background reread poll
+/// in the event case; sizing both tables' pages alike cost the public reader 516 to 661 there,
+/// one a page for each renewal before the event (GitHub #835).
 ///
 /// A reread reads only the 5 s of stamps before the last commit, so a case puts the renewals
 /// before its large commit in the reread window only if its writes take under 5 s. The event

@@ -570,8 +570,8 @@ async fn reference(server: &ScratchServer) -> SurrealStore {
     SurrealStore::open(options).await.unwrap()
 }
 
-/// A reader at the head of the feed, its pages grown on small commits, meets a burst of
-/// large ones: its first page passes the limit, and the read fails with nothing read. Its
+/// A reader at the head of the feed, its pages of both tables grown on small commits, meets a
+/// burst of large ones: its first page passes the limit, and the read fails with nothing read. Its
 /// next read, from the same place, reads the failed page's span one change set a page, and
 /// gets every large commit: it never fails the same way again.
 #[test]
@@ -580,9 +580,7 @@ fn a_read_after_a_failed_page_makes_progress() {
         let Some((server, store)) = env().await else {
             return;
         };
-        for _ in 0..60 {
-            server.sql(SMALL).await.unwrap();
-        }
+        tiny_tasks_in(&store, "small", 60).await;
         let thousand = NonZeroU32::new(1000).unwrap();
         let paging = FeedPaging::new();
         let small = store
@@ -615,6 +613,33 @@ fn a_read_after_a_failed_page_makes_progress() {
             .await
             .unwrap();
         assert_eq!(next, want);
+    });
+}
+
+/// Each table's pages are sized by its own commits (GitHub #835): a reader that has read many
+/// small events and no commit of a task meets a burst of large tasks with short pages of
+/// `task`, and none passes the limit. With one size for both tables, its first page did.
+#[test]
+fn small_events_dont_size_the_pages_of_a_burst_of_tasks() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        for _ in 0..60 {
+            server.sql(SMALL).await.unwrap();
+        }
+        let hundred = NonZeroU32::new(100).unwrap();
+        let paging = FeedPaging::new();
+        let small = store
+            .changes_since_paged(Versionstamp::ZERO, hundred, &paging)
+            .await
+            .unwrap();
+        assert_eq!(small.len(), 60);
+        let head = small.last().unwrap().versionstamp.next().unwrap();
+        let ids = large_tasks(&store).await;
+        let burst = store.changes_since_paged(head, hundred, &paging).await;
+        assert_eq!(burst.unwrap().len(), ids.len());
+        assert!(!paging.cut_short());
     });
 }
 
@@ -1061,9 +1086,7 @@ fn audit3_a_reread_from_before_the_failed_span_gets_past_it() {
 /// short, or `None` with no server to run on.
 async fn reread_from_before_the_span() -> Option<usize> {
     let (server, store) = env().await?;
-    for _ in 0..400 {
-        server.sql(SMALL).await.unwrap();
-    }
+    tiny_tasks_in(&store, "small", 400).await;
     let thousand = NonZeroU32::new(1000).unwrap();
     let paging = FeedPaging::new();
     let small = store
