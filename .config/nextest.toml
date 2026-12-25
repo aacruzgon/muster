@@ -4,14 +4,15 @@
 # counts as one of those slots unless an override below says it needs more.
 #
 # A test here finds its own free port and temporary directory, so sharing the machine is all that
-# side-by-side tests can do to each other. That matters to three kinds:
+# side-by-side tests can do to each other. That matters to two kinds:
 #
 #   - every test of the store: a call that takes over the store's 2-second transaction deadline
 #     fails, and most tests accept no such answer. This is what bounds `test-threads`;
-#   - tests that race a clock, since they assert something took less than a second, or need a lot
-#     of work done before a fixed deadline: they run first, two at once;
 #   - the race tests, which fail if a quarter of their runs pass that deadline (docs/testing.md,
 #     "A loser may give up"): two at once, each counted as two slots.
+#
+# A test gets no room here to beat a clock. A limit on time is to end a hang and no more
+# (docs/development/rust-style.md, rule 17): make the test so instead.
 
 [profile.default]
 # A test that passes only the second time is a finding, so nothing is retried.
@@ -33,24 +34,6 @@ junit.path = "junit.xml"
 races = { max-threads = 4 }
 
 # The first override that sets a value wins, so the special cases come first.
-
-# Against the clock: most assert a time under a second, and the switch of screens in the terminal
-# one of 1.5 s. The search index's test kills its child after up to 0.6 s, 24 times, and wants 25
-# rounds of its work done by then: it failed on a starved machine (2026-12-24). At the start,
-# before the long tests, since waiting for free slots later would leave them idle.
-[[profile.default.overrides]]
-filter = '''
-  test(=delay_slows_each_chunk_and_zero_removes_it)
-  | test(=delay_slows_a_store_call)
-  | test(=live::term::tests::a_view_held_up_loses_input_rather_than_the_q_behind_it)
-  | test(=push::tests::recipients_sharing_a_slack_name_send_in_parallel)
-  | test(=push::tests::rex_agents_standard_error_holds_no_push_up)
-  | test(=client::tests::a_busy_write_is_the_callers_to_repeat_not_retried_here)
-  | test(=a_lost_reply_doesnt_hold_up_a_switch_of_screens)
-  | test(=tests::a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead)
-'''
-priority = 100
-threads-required = 4
 
 # One thread busy for minutes, whatever runs beside it: 2,100 commits on the embedded engine's
 # debug build. Started late, they alone would hold up the end of the run.
