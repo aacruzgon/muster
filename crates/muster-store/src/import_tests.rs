@@ -1303,8 +1303,8 @@ async fn seed_copies_of_both_kinds(server: &ScratchServer, admin: &Connection) -
 /// a full page, and each batch it deletes is one commit with no entry to a reader.
 ///
 /// Some copies were made before migration 0017, which put the time in a copy's id (GitHub
-/// #983). The purge takes both kinds, and its pages end among each. A time in an id doesn't always sort within its second,
-/// as `whole`'s doesn't against the cut-off, half a second later.
+/// #983). The purge takes both kinds, and its pages end among each. A time in an id doesn't
+/// always sort within its second, as `whole`'s doesn't against the cut-off, half a second later.
 #[test]
 fn the_compact_feeds_old_copies_are_purged_and_its_readers_lose_nothing() {
     run(|| async {
