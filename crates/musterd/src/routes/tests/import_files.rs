@@ -742,6 +742,41 @@ async fn a_beads_body_ends_with_what_has_no_field_of_its_own() {
     );
 }
 
+/// The creator is the one the file gives, if that is an agent. It is never the importer, and a
+/// name that is no agent's isn't lost.
+#[tokio::test]
+async fn a_beads_creator_is_kept_and_never_the_importer() {
+    for (given, creator, last) in [
+        (json!("debian:opener"), Some("debian:opener"), ""),
+        (json!(" debian:opener "), Some("debian:opener"), ""),
+        (json!("matt wilkie"), None, "; created by matt wilkie"),
+        (json!("relay/ace"), None, "; created by relay/ace"),
+        (json!(""), None, ""),
+        (Value::Null, None, ""),
+    ] {
+        let line = json!({"id": "b-1", "title": "T", "created_by": given}).to_string();
+        let (app, _, lines) = imported("?from=beads&project=b", &line).await;
+        let creator = creator.map(|name| json!(name));
+        assert_eq!(lines[1].get("created_by"), creator.as_ref(), "{given}");
+        assert_eq!(
+            lines[1]["body"],
+            format!("Beads issue b-1{last}"),
+            "{given}"
+        );
+        let shown = app.get("/tasks/b-1").await.json();
+        assert_eq!(shown["task"].get("created_by"), creator.as_ref(), "{given}");
+    }
+}
+
+#[tokio::test]
+async fn a_plans_tasks_have_no_creator() {
+    let (_, _, lines) = imported("?from=markdown&project=p", PLAN).await;
+    assert!(lines.len() > 2, "{lines:?}");
+    for task in &lines[1..] {
+        assert_eq!(task.get("created_by"), None, "{task}");
+    }
+}
+
 /// Reading a file takes many times its size, so files are read one after another.
 #[tokio::test(start_paused = true)]
 async fn one_file_is_converted_at_a_time() {

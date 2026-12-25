@@ -2295,7 +2295,7 @@ components:
           type:
           - string
           - 'null'
-          description: Who created it, in Beads' own words.
+          description: Who created it, as Beads has it. An agent id becomes the task's creator.
         defer_until:
           type:
           - string

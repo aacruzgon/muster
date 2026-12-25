@@ -755,6 +755,7 @@ impl<'a> Plan<'a> {
             labels: BTreeSet::new(),
             acceptance,
             defer_until: None,
+            created_by: None,
         })
     }
 

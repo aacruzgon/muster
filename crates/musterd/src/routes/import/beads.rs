@@ -256,7 +256,14 @@ fn task(issue: &BeadsIssue, known: &BTreeSet<&str>, draft: &Draft) -> Result<Dra
             .map(criteria)
             .unwrap_or_default(),
         defer_until: issue.defer_until,
+        created_by: creator(issue),
     })
+}
+
+/// The agent that created the issue, if Beads names one. It takes any name, and one that is no
+/// agent id goes in the body.
+fn creator(issue: &BeadsIssue) -> Option<AgentId> {
+    given(issue.created_by.as_deref())?.parse().ok()
 }
 
 /// `text`, unless it is absent or blank, which Beads doesn't tell apart.
@@ -324,10 +331,11 @@ fn body(issue: &BeadsIssue, title: Option<String>) -> String {
             parts.push(format!("## {heading}\n\n{text}"));
         }
     }
+    let no_agent = creator(issue).is_none();
     let mut origin = format!("Beads issue {}", issue.id);
     let facts = [
         ("created", issue.created_at.map(|at| at.to_string())),
-        ("created by", issue.created_by.clone()),
+        ("created by", issue.created_by.clone().filter(|_| no_agent)),
         ("closed", issue.closed_at.map(|at| at.to_string())),
         ("assignee", issue.assignee.clone()),
         ("external ref", issue.external_ref.clone()),

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
-    ClaimEpoch, Link, LinkKind, Note, Priority, Project, ProjectKey, ProjectName, Revision, Task,
-    TaskId, TaskKind, TaskNumber, TaskParts, TaskState, Title,
+    AgentId, ClaimEpoch, Link, LinkKind, Note, Priority, Project, ProjectKey, ProjectName,
+    Revision, Task, TaskId, TaskKind, TaskNumber, TaskParts, TaskState, Title,
 };
 use muster_store::ImportFile;
 
@@ -58,6 +58,8 @@ pub(super) struct Drafted {
     pub(super) labels: BTreeSet<String>,
     pub(super) acceptance: Vec<String>,
     pub(super) defer_until: Option<Timestamp>,
+    /// Who the file says created it. Never the importer, who only brings it across.
+    pub(super) created_by: Option<AgentId>,
 }
 
 /// A title made of `text`, and whether all of it fitted.
@@ -171,7 +173,7 @@ impl Draft {
             defer_until: task.defer_until,
             rev: Revision::FIRST,
             created_at: self.now,
-            created_by: None,
+            created_by: task.created_by,
             updated_at: self.now,
         })
         .map_err(|e| ApiError::internal(format!("a drafted task doesn't add up: {e}")))?;

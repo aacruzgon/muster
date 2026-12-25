@@ -103,7 +103,7 @@ The server walks one hop at a time, taking a hop's edges in that same order. It 
 - **Name the project with `--project P`.** The file names none, so without the flag the command exits 1 and sends nothing. The repository's mapping and `MUSTER_PROJECT` aren't used. `P` must be new, as for every import: a project that is already there refuses the file.
 - **A file that can't be read is refused whole**, exit 1, naming the line of your file.
 - **Read what was left out.** The report's `left_out` (and the CLI, a line each) names what the file holds that didn't come across: the first 100 things, then a count of the rest.
-- The importing agent is the actor in the history. Tasks get the import's own creation time.
+- The importing agent is the actor in the history, never a task's creator. Tasks get the import's own creation time.
 
 ### Beads files
 
@@ -111,7 +111,8 @@ The file is the `issues.jsonl` that [Beads](https://github.com/gastownhall/beads
 
 | In Beads | In Muster |
 | --- | --- |
-| the id, `bd-a3f8` | The next number, in the order the issues were created. The body's last line keeps the Beads id, with who created it and when, when it was closed, the assignee, external reference and due date. |
+| the id, `bd-a3f8` | The next number, in the order the issues were created. The body's last line keeps the Beads id, with when it was created and closed, the assignee, external reference and due date. |
+| `created_by` | The task's creator, if it is an agent id (`mac:w1`). Any other name goes in the body's last line, and the task has no creator: never the importing agent. |
 | `title`, `description`, `design`, `notes` | The title and the body. A title over 200 characters is cut, and the body starts with all of it. |
 | `acceptance_criteria` | The acceptance criteria, one for each item of a list; any other text is one. |
 | `priority`, `labels`, `defer_until` | The same. |

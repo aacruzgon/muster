@@ -81,7 +81,7 @@ pub struct BeadsIssue {
     #[serde(default)]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub created_at: Option<Timestamp>,
-    /// Who created it, in Beads' own words.
+    /// Who created it, as Beads has it. An agent id becomes the task's creator.
     #[serde(default)]
     pub created_by: Option<String>,
     /// When it last changed.
