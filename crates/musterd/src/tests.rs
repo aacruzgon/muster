@@ -1489,18 +1489,24 @@ async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
     let directory = temp.path().join("api");
     let socket = directory.join("http.sock");
 
-    // Leave a socket inode with no listener behind.
+    // Leave a socket inode with no listener behind. Another test in this process may be
+    // starting a child, which holds a copy of the listener until it runs its program.
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)
         .unwrap();
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert_eq!(
-        std::os::unix::net::UnixStream::connect(&socket)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::ConnectionRefused
-    );
+    let refused = tokio::time::timeout(HANG, async {
+        loop {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("the dropped listener is gone");
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 
     let config = peer_check_config(&format!(
         "peer_check = \"local\"\nsocket = \"{}\"",
