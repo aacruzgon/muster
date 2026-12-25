@@ -1199,6 +1199,17 @@ class UnfinishedRunTests(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=60), 5)
         self._assert_no_export("database busy, export not taken")
 
+    def test_an_uncaught_error_exits_1_though_stderr_is_gone(self) -> None:
+        # The export directory is a file, which nothing expects.
+        self.export_dir.write_text("", encoding="utf-8")
+        proc = self._start()
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        self.assertIn("Traceback", stderr)
+        self.assertIn("FileExistsError", stderr)
+        with gone_reader() as gone:
+            self.assertEqual(self._start(stderr=gone).wait(timeout=60), 1)
+
     def test_a_run_started_with_its_signals_ignored_goes_on(self) -> None:
         """As under `nohup`, or as a shell script's background job: whatever the terminal sends
         the group while the export and then `restore-test` run, the hour is a passed one."""

@@ -42,6 +42,7 @@ import signal
 import subprocess
 import sys
 from time import monotonic, sleep
+import traceback
 from typing import Any, NoReturn, TextIO
 
 # The copy is due once a day, from this local time on (the plist's StartCalendarInterval).
@@ -856,4 +857,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        status = main()
+    except Exception:
+        # The traceback Python would print, through `say`: left to Python, one that can't be
+        # written makes the exit status 120.
+        say(traceback.format_exc().rstrip(), sys.stderr)
+        status = 1
+    raise SystemExit(status)

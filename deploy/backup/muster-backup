@@ -66,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from typing import Any, NoReturn, TextIO
 import urllib.error
 import urllib.request
@@ -1362,4 +1363,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        status = main()
+    except Exception:
+        # The traceback Python would print, through `say`: left to Python, one that can't be
+        # written makes the exit status 120.
+        say(traceback.format_exc().rstrip(), sys.stderr)
+        status = 1
+    raise SystemExit(status)

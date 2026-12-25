@@ -72,6 +72,18 @@ def at(text: str) -> datetime:
     return datetime.fromisoformat(text).astimezone()
 
 
+# Runs the script, argv[1], with an error that it doesn't expect where it takes its lock. The
+# arguments after that are the script's.
+RAISES_AT_THE_LOCK = """
+import fcntl, runpy, sys
+def fail(*args):
+    raise RuntimeError("nothing catches this")
+fcntl.flock = fail
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 # Runs its arguments with the stop signals at their default.
 RUN_WITH_DEFAULT_SIGNALS = """
 import os, signal, sys
@@ -689,6 +701,18 @@ class DrillTests(Rig):
             check=False,
         )
         self.assertEqual(proc.returncode, 0)
+
+    def test_an_uncaught_error_exits_1_though_stderr_is_gone(self) -> None:
+        argv = [sys.executable, "-I", "-c", RAISES_AT_THE_LOCK, str(SCRIPT), "drill"]
+        env = dict(os.environ, **self.env)
+        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("Traceback", done.stderr)
+        self.assertIn("RuntimeError: nothing catches this", done.stderr)
+        read, gone = os.pipe()
+        os.close(read)
+        self.addCleanup(os.close, gone)
+        self.assertEqual(subprocess.run(argv, env=env, stderr=gone, timeout=60).returncode, 1)
 
     @unittest.skipUnless(sys.platform == "linux", "a Mac's crash dialog for SIGQUIT")
     def test_a_drill_that_ignores_sigquit_passes_and_its_command_cant_dump_core(self) -> None:

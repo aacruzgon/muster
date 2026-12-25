@@ -771,6 +771,19 @@ class CrashSafetyTests(unittest.TestCase):
             )
         self.assertEqual(proc.returncode, 1)
 
+    def test_an_uncaught_error_exits_1_though_stderr_is_gone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, gone_reader() as gone:
+            env = self._env(Path(tmp))
+            # The export directory is a file, which nothing expects.
+            Path(env["MUSTER_EXPORT_DIR"]).write_text("", encoding="utf-8")
+            argv = [sys.executable, "-I", str(SCRIPT_PATH)]
+            done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("Traceback", done.stderr)
+            self.assertIn("FileExistsError", done.stderr)
+            done = subprocess.run(argv, env=env, stderr=gone, timeout=60)
+            self.assertEqual(done.returncode, 1)
+
     def _signalled_run(
         self,
         root: Path,
