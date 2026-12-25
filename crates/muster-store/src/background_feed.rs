@@ -333,8 +333,9 @@ const DELETE_COPIES: &str = "DELETE $copies RETURN VALUE record::id($before.id)[
 /// once it has read a budget of them ([`COPIES_AGES`]). A page of 500 whole copies had no bound
 /// in bytes, and 40 of 40 MB took SurrealDB near its `MemoryMax=1536M`.
 ///
-/// A pass that fails still deletes the old copies it found, so the next one starts after them
-/// and repeats none of its work (GitHub #992).
+/// A pass that fails still deletes the old copies it had found, so the next one starts after
+/// them (GitHub #992). The exception is a full batch whose own delete failed: the next pass
+/// finds it again.
 ///
 /// The change feed holds what it recorded apart from the table's records, so a reader still
 /// gets an event whose copy is gone. It gets each batch's delete too, as a commit with no entry.
@@ -350,12 +351,13 @@ pub(super) async fn purge(store: &SurrealStore, before: Timestamp) -> StoreResul
     } else {
         delete_copies(store, &old.ids).await
     };
-    // The first failure is the pass's: the last delete only keeps what came before it.
+    // The first failure is the pass's: the last delete only keeps what was found before it.
     Ok(found?.saturating_add(rest?))
 }
 
 /// Finds every old copy, and deletes them a full batch at a time. Those of the last batch stay
-/// in `old`, for [`purge`] to delete, and so do those found before a failure.
+/// in `old`, for [`purge`] to delete, and so do those found before a failure, but for a full
+/// batch whose own delete failed.
 async fn purge_full_batches(
     store: &SurrealStore,
     before: Datetime,
