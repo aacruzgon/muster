@@ -32,8 +32,10 @@ pub struct ProjectGraph {
     /// The `blocks` links between two of those tasks, and the `parent_of` link that arrives at
     /// each, once each, by kind, from and to.
     pub links: Vec<Link>,
-    /// Open work, or a link between open tasks, was left out, or a chain through other projects
-    /// was too long to follow, so a count of what a task holds up may be low.
+    /// Open work, or a link between open tasks, may be missing, so a count of what a task holds
+    /// up may be low: it didn't fit, the project has more open tasks than a graph holds, so that
+    /// some of the frontier wasn't read, or a chain through other projects was too long to
+    /// follow.
     pub truncated: bool,
     /// Closed tasks or their links were left out.
     pub closed_truncated: bool,
