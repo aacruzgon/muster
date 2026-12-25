@@ -487,11 +487,37 @@ fn earlier_gates(
     Ok(())
 }
 
-/// Tests whether the run has reached a step with its required prior passes.
+/// Whether the step's `by` rule lets this agent report it, whatever claim token the step also
+/// takes: no author where authors are excluded, and only a person where a person is asked for.
+fn may_report(
+    step: &StepDefinition,
+    run: &Run,
+    agent: &AgentId,
+    launcher: Option<&str>,
+) -> Result<(), GateError> {
+    match step.reporter() {
+        Some(StepBy::NotAuthor | StepBy::TaskHolder) if run.authors.contains(agent) => {
+            Err(GateError::Author)
+        }
+        Some(StepBy::Person) if agent.name() != "human" || launcher.is_some() => {
+            Err(GateError::Reporter)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Tests whether the run has reached a step with its required prior passes, and whether the
+/// step's `by` rule lets the caller report it. A claim token isn't asked for: a step that takes
+/// one still refuses a report without it.
 ///
 /// # Errors
-/// Returns why this gate is currently unavailable.
-pub fn check_gate(facts: &StepFacts<'_>, step: &str) -> Result<(), GateError> {
+/// Returns why this gate is currently unavailable, to this caller.
+pub fn check_gate(
+    facts: &StepFacts<'_>,
+    agent: &AgentId,
+    launcher: Option<&str>,
+    step: &str,
+) -> Result<(), GateError> {
     let path = facts.definition.path()?;
     if facts.run.name != facts.definition.name {
         return Err(GateError::DefinitionMismatch);
@@ -502,7 +528,7 @@ pub fn check_gate(facts: &StepFacts<'_>, step: &str) -> Result<(), GateError> {
     {
         return Err(GateError::OpenDecisions);
     }
-    Ok(())
+    may_report(path[index], facts.run, agent, launcher)
 }
 
 /// Decides a procedure action without writing anything.
@@ -579,12 +605,10 @@ impl Evaluation<'_> {
                 Err(GateError::Force)
             };
         }
+        may_report(step, facts.run, self.actor.agent, self.actor.launcher)?;
         let claimant = match step.reporter() {
             Some(StepBy::Holder) => Some((facts.task, facts.readiness)),
             Some(StepBy::TaskHolder) => {
-                if facts.run.authors.contains(self.actor.agent) {
-                    return Err(GateError::Author);
-                }
                 // A step the run isn't at has no round to call void: the wrong step comes first.
                 let void = || match step_position(&self.path, facts.run, &step.name) {
                     Ok(_) => GateError::VoidRound,
@@ -602,15 +626,7 @@ impl Evaluation<'_> {
                 }
                 Some((task, readiness))
             }
-            Some(StepBy::NotAuthor) if facts.run.authors.contains(self.actor.agent) => {
-                return Err(GateError::Author);
-            }
-            Some(StepBy::Anyone | StepBy::NotAuthor) => None,
-            Some(StepBy::Person)
-                if self.actor.agent.name() == "human" && self.actor.launcher.is_none() =>
-            {
-                None
-            }
+            Some(StepBy::Anyone | StepBy::NotAuthor | StepBy::Person) => None,
             _ => return Err(GateError::Reporter),
         };
         if let Some((task, readiness)) = claimant {

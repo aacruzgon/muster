@@ -232,6 +232,8 @@ pub(crate) async fn report_step(
 /// [`crate::Store::check_gate`].
 pub(crate) async fn check_step_gate(
     store: &SurrealStore,
+    agent: &AgentId,
+    launcher: Option<&str>,
     task: &TaskId,
     step: &str,
 ) -> StoreResult<Result<(), GateError>> {
@@ -246,7 +248,7 @@ pub(crate) async fn check_step_gate(
                 // The gate is about the run alone, so the instant doesn't matter.
                 let now = loaded.task.updated_at;
                 let facts = facts(&loaded, &pinned, &loaded.task.decisions, None, now)?;
-                Ok(check_gate(&facts, step))
+                Ok(check_gate(&facts, agent, launcher, step))
             }
             .await;
             (tx, result)

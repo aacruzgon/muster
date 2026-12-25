@@ -2812,7 +2812,7 @@ components:
       properties:
         allowed:
           type: boolean
-          description: Whether the earlier gates have passed and this gate is current.
+          description: Whether the earlier gates have passed, this gate is current and the caller may pass it.
         reason:
           type:
           - string

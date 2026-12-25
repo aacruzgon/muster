@@ -390,6 +390,12 @@ async fn every_procedure_operation_answers_as_its_schema_says() {
         .await;
     assert_eq!(answered["answered_by"], json!(PERSON));
     assert_eq!(gate("merge").await, json!({"allowed": true}));
+    let path = "/tasks/uwb-1/procedure/gate/merge";
+    let authors = rig.call(WORKER, "checkGate", path, None, 200).await;
+    assert_eq!(
+        authors,
+        json!({"allowed": false, "reason": "an author can't give this verdict"})
+    );
 
     let merged = rig.report(ORCH, "uwb-1", "merge", green, 200).await;
     assert_eq!(

@@ -12,7 +12,7 @@
 //! - **start** starts a run of the latest version on a task, its evidence typed by that
 //!   version ([`evidence`]).
 //! - **detach** ends a live run as `detached`, leaving the task as it is.
-//! - **gate** asks whether the run could pass a step now. It writes nothing, exits 0 when it
+//! - **gate** asks whether the caller could pass a step now. It writes nothing, exits 0 when it
 //!   could, and exit 1 with the reason when it couldn't, as any refused gate.
 
 use core::num::NonZeroU32;

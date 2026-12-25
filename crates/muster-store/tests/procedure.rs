@@ -100,7 +100,10 @@ fn a_run_goes_from_its_tasks_creation_to_its_close() {
             Err(StoreError::NotReady(NotReady::ProcedureAuthor))
         ));
         let auditing = claim(&store, AUDITOR, &audit).await;
-        let gated = store.check_gate(&task, "merge").await.unwrap();
+        let gated = store
+            .check_gate(&agent(ORCH), None, &task, "merge")
+            .await
+            .unwrap();
         assert_eq!(
             gated.unwrap_err().to_string(),
             "the run is at audit, not merge"
@@ -108,7 +111,21 @@ fn a_run_goes_from_its_tasks_creation_to_its_close() {
         let verdict = with(passing(&task, "audit", &head), token(&auditing));
         let audited = send(&store, &at(AUDITOR), verdict).await.unwrap();
         assert_eq!(run_of(&audited).step, "merge", "no decision was open");
-        assert_eq!(store.check_gate(&task, "merge").await.unwrap(), Ok(()));
+        assert_eq!(
+            store
+                .check_gate(&agent(ORCH), None, &task, "merge")
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        // Who asks counts: the worker wrote the change, so its merge record would be refused.
+        assert_eq!(
+            store
+                .check_gate(&agent(WORKER), None, &task, "merge")
+                .await
+                .unwrap(),
+            Err(GateError::Author)
+        );
         // The verdict leaves the audit to its holder, who closes it.
         assert_eq!(
             store.task(&audit).await.unwrap().status(),
@@ -785,7 +802,10 @@ fn a_report_takes_only_what_it_records() {
             .unwrap_err();
         assert_eq!(gate(refused), GateError::NoRun);
         assert_eq!(
-            store.check_gate(&plain, "merge").await.unwrap(),
+            store
+                .check_gate(&agent(ORCH), None, &plain, "merge")
+                .await
+                .unwrap(),
             Err(GateError::NoRun)
         );
     });
