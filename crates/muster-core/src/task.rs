@@ -412,6 +412,9 @@ pub struct TaskParts {
     pub defer_until: Option<Timestamp>,
     /// The record's revision.
     pub rev: Revision,
+    /// The agent that created it, or whose report made a procedure step create it. None for a
+    /// task created before Muster recorded it.
+    pub created_by: Option<AgentId>,
     /// When it was created.
     pub created_at: Timestamp,
     /// When it last changed.
@@ -452,6 +455,9 @@ pub struct Task {
     pub defer_until: Option<Timestamp>,
     /// The record's revision.
     pub rev: Revision,
+    /// The agent that created it, or whose report made a procedure step create it. None for a
+    /// task created before Muster recorded it.
+    pub created_by: Option<AgentId>,
     /// When it was created.
     pub created_at: Timestamp,
     /// When it last changed.
@@ -530,6 +536,7 @@ impl Task {
             files: parts.files,
             defer_until: parts.defer_until,
             rev: parts.rev,
+            created_by: parts.created_by,
             created_at: parts.created_at,
             updated_at: parts.updated_at,
             state: parts.state,
@@ -557,6 +564,7 @@ impl Task {
             claim_epoch: self.claim_epoch,
             defer_until: self.defer_until,
             rev: self.rev,
+            created_by: self.created_by,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -685,6 +693,10 @@ pub struct TaskRecord {
     pub report: Option<String>,
     /// The record's revision.
     pub rev: Revision,
+    /// The agent that created it, or whose report made a procedure step create it. None for a
+    /// task created before Muster recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<AgentId>,
     /// When it was created.
     pub created_at: Timestamp,
     /// When it last changed.
@@ -735,6 +747,7 @@ impl TryFrom<TaskRecord> for Task {
             claim_epoch: w.claim_epoch,
             defer_until: w.defer_until,
             rev: w.rev,
+            created_by: w.created_by,
             created_at: w.created_at,
             updated_at: w.updated_at,
         })
@@ -771,6 +784,7 @@ impl From<Task> for TaskRecord {
             outcome,
             report,
             rev: t.rev,
+            created_by: t.created_by,
             created_at: t.created_at,
             updated_at: t.updated_at,
         }
@@ -801,6 +815,7 @@ mod tests {
             claim_epoch: ClaimEpoch::NEVER,
             defer_until: None,
             rev: Revision::FIRST,
+            created_by: None,
             created_at: t0,
             updated_at: t0,
         };
@@ -925,6 +940,7 @@ mod tests {
             claim_epoch: epoch(claim_epoch),
             defer_until: None,
             rev: Revision::FIRST,
+            created_by: None,
             created_at: t0(),
             updated_at: t0(),
         }

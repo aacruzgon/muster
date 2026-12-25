@@ -105,6 +105,34 @@ async fn import_replays_a_key_and_releases_claims_without_reusing_an_epoch() {
     assert_eq!(app.task("next").await, id("uwb-3"));
 }
 
+/// An import keeps the creator its file gives, as it keeps a note's author, and one the file
+/// lacks (an export from before creators were recorded) stays absent: never the importer.
+#[tokio::test]
+async fn an_import_keeps_a_tasks_creator_and_invents_none() {
+    for creator in [Some("debian:opener"), None] {
+        let app = App::new();
+        let lines = EXPORT.lines().map(|line| {
+            let mut line: Value = serde_json::from_str(line).unwrap();
+            if line["record"] == "task" {
+                line.as_object_mut().unwrap().remove("created_by");
+                if let Some(creator) = creator {
+                    line["created_by"] = json!(creator);
+                }
+            }
+            line.to_string()
+        });
+        let file = lines.collect::<Vec<_>>().join("\n");
+        app.send(request(&app, &file)).await.expect(StatusCode::OK);
+        let task = app.store.task(&id("uwb-1")).await.unwrap();
+        assert_eq!(task.created_by, creator.map(agent));
+        let shown = app.get("/tasks/uwb-1").await.json();
+        assert_eq!(
+            shown["task"].get("created_by"),
+            creator.map(|c| json!(c)).as_ref()
+        );
+    }
+}
+
 #[tokio::test]
 async fn import_rejects_an_existing_empty_project_and_bad_lines_without_partial_writes() {
     let app = App::new();

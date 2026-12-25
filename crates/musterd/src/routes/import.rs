@@ -285,6 +285,7 @@ fn task(t: TaskView) -> Result<Task, String> {
         outcome: t.outcome.map(known).transpose()?,
         report: t.report,
         rev: t.rev,
+        created_by: t.created_by,
         created_at: t.created_at,
         updated_at: t.updated_at,
     })
