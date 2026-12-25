@@ -230,10 +230,11 @@ fn a_report_is_one_the_protocol_takes() {
         "task/app-1",
         Why::Waits,
         "app-1 é",
+        "app-1",
         "a;b:\n\u{1b}]0;x\u{7}\u{9b}c",
     );
     let title = B64.encode("app-1 é");
-    let msg = B64.encode("a;b: ]0;xc");
+    let msg = B64.encode("app-1: a;b: ]0;xc");
     assert_eq!(
         record.report(),
         format!(
@@ -242,9 +243,9 @@ fn a_report_is_one_the_protocol_takes() {
         )
     );
     let long = "🦀".repeat(3000);
-    let record = Record::new("health/x", Why::Failed, &long, &long);
+    let record = Record::new("health/x", Why::Failed, &long, &long, &long);
     assert!(record.title.len() <= TITLE_BYTES && record.title.ends_with("🦀…"));
-    assert!(record.msg.len() <= 2048);
+    assert!(record.subject.len() + 2 + record.msg.len() <= 2048);
     assert!(record.report().contains(":state=error:title="));
 }
 
@@ -252,9 +253,15 @@ fn a_report_is_one_the_protocol_takes() {
 #[test]
 fn a_pipe_gets_the_lines_alone() {
     let changes = [
-        Change::Report(Record::new("task/app-1", Why::Waits, "app-1 one", "which?")),
-        Change::Report(Record::new("health/x", Why::Failed, "x failed", "bad")),
-        Change::Clear(Record::new("health/x", Why::Failed, "x failed", "bad")),
+        Change::Report(Record::new(
+            "task/app-1",
+            Why::Waits,
+            "app-1 one",
+            "app-1",
+            "which?",
+        )),
+        Change::Report(Record::new("health/x", Why::Failed, "x failed", "x", "bad")),
+        Change::Clear(Record::new("health/x", Why::Failed, "x failed", "x", "bad")),
     ];
     let told = |terminal| {
         let mut pane = Pane {

@@ -64,12 +64,14 @@ pub struct Record {
     pub why: Why,
     /// What it is about, on one line.
     pub title: String,
+    /// The few words that open the message in the report, such as `mus-74`.
+    pub subject: String,
     /// What is asked or what failed, on one line.
     pub msg: String,
 }
 
 impl Record {
-    fn new(id: &str, why: Why, title: &str, msg: &str) -> Self {
+    fn new(id: &str, why: Why, title: &str, subject: &str, msg: &str) -> Self {
         // One line with no control characters, which would make a terminal refuse the report,
         // and short enough for its message.
         let line = |text: &str| NoticeDetail::new(text).as_str().to_owned();
@@ -77,11 +79,15 @@ impl Record {
             id: format!("{ROOT}/{id}"),
             why,
             title: clipped(line(title), TITLE_BYTES),
+            subject: line(subject),
             msg: line(msg),
         }
     }
 
     /// The report that sets this record, whole: a report replaces everything its record held.
+    ///
+    /// The message says what it is about too: Rex for Mac shows one record's message on the
+    /// tab, and not its title.
     pub fn report(&self) -> String {
         let state = match self.why {
             Why::Waits => "blocked:kind=question",
@@ -91,7 +97,7 @@ impl Record {
             "\x1b]7501;app=muster:id={}:state={state}:title={}:msg={}\x1b\\",
             self.id,
             B64.encode(&self.title),
-            B64.encode(&self.msg)
+            B64.encode(format!("{}: {}", self.subject, self.msg))
         )
     }
 }
@@ -145,8 +151,9 @@ fn waiting(tasks: &[TaskView]) -> Vec<Record> {
                 (None, _) => blocked?.reason.clone(),
             };
             let id = format!("task/{}", t.id);
-            let title = format!("{} {}", t.id, t.title.as_str());
-            Some((since, Record::new(&id, Why::Waits, &title, &msg)))
+            let subject = t.id.to_string();
+            let title = format!("{subject} {}", t.title.as_str());
+            Some((since, Record::new(&id, Why::Waits, &title, &subject, &msg)))
         })
         .collect();
     found.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.id.cmp(&y.id)));
@@ -181,7 +188,8 @@ impl Check {
                     .collect();
                 let title = format!("Muster check failed: {name}");
                 let id = format!("health/{id}");
-                self.told = Some(Record::new(&id, Why::Failed, &title, detail));
+                let subject = format!("{name} failed");
+                self.told = Some(Record::new(&id, Why::Failed, &title, &subject, detail));
             }
             (Some(_), None) if !previous => self.told = None,
             _ => {}
@@ -249,7 +257,7 @@ impl NeedsYou {
                 let silence = now.saturating_duration_since(self.answered);
                 if self.silent.is_none() && silence > self.patience {
                     let title = "Muster doesn't answer";
-                    self.silent = Some(Record::new("server", Why::Failed, title, &why));
+                    self.silent = Some(Record::new("server", Why::Failed, title, title, &why));
                 }
             }
         }
@@ -288,7 +296,7 @@ impl NeedsYou {
             let more = wanted.split_off(MOST - 1).len();
             let title = format!("{more} more need you");
             let msg = "muster-ui shows them all";
-            wanted.push(Record::new("more", Why::Waits, &title, msg));
+            wanted.push(Record::new("more", Why::Waits, &title, &title, msg));
         }
         wanted
     }
