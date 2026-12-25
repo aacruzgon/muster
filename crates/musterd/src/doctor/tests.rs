@@ -1106,23 +1106,90 @@ fn inbox_of(unread: u64, push: Option<PushTarget>, seen_ago: SignedDuration) -> 
 #[test]
 fn unread_inboxes_warn_only_for_a_live_agent_with_no_push_target() {
     let recently = SignedDuration::from_mins(60);
-    let level = |inbox| {
-        unread_check(Ok(Ok(Some(vec![inbox]))), time())
+    let level = |inbox, audience| {
+        unread_check(Ok(Ok(Some(vec![inbox]))), time(), audience)
             .unwrap()
             .level
     };
-    assert_eq!(level(inbox_of(101, None, recently)), CheckLevel::Warn);
-    assert_eq!(level(inbox_of(100, None, recently)), CheckLevel::Ok);
-    assert_eq!(
-        level(inbox_of(500, Some(PushTarget::Rex), recently)),
-        CheckLevel::Ok
+    for audience in [Audience::Doctor, Audience::Health] {
+        assert_eq!(
+            level(inbox_of(101, None, recently), audience),
+            CheckLevel::Warn
+        );
+        assert_eq!(
+            level(inbox_of(100, None, recently), audience),
+            CheckLevel::Ok
+        );
+        assert_eq!(
+            level(inbox_of(500, Some(PushTarget::Rex), recently), audience),
+            CheckLevel::Ok
+        );
+        assert_eq!(
+            level(inbox_of(500, None, SignedDuration::from_mins(61)), audience),
+            CheckLevel::Ok
+        );
+        // A store without agent records has no check to run.
+        assert_eq!(unread_check(Ok(Ok(None)), time(), audience), None);
+    }
+}
+
+#[tokio::test]
+async fn unread_inboxes_timeout_warns_in_doctor_and_is_unmeasured_in_health() {
+    let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    let doctor = unread_check(Err(elapsed), time(), Audience::Doctor).unwrap();
+    assert_eq!(doctor.check, DoctorCheck::UnreadInboxes);
+    assert_eq!(doctor.level, CheckLevel::Warn);
+    assert!(
+        doctor.detail.contains("not counted") && doctor.detail.contains("no answer within 1 s"),
+        "{}",
+        doctor.detail
+    );
+    let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    assert_eq!(unread_check(Err(elapsed), time(), Audience::Health), None);
+
+    let store_timeout = || {
+        Ok(Err(muster_store::StoreError::Unavailable(Box::new(
+            muster_store::TransactionTimedOut {
+                after: muster_store::TRANSACTION_TIMEOUT,
+            },
+        ))))
+    };
+    let doctor_store = unread_check(store_timeout(), time(), Audience::Doctor).unwrap();
+    assert_eq!(doctor_store.level, CheckLevel::Warn);
+    assert!(
+        doctor_store.detail.contains("not counted")
+            && doctor_store
+                .detail
+                .contains("no answer from the database within"),
+        "{}",
+        doctor_store.detail
     );
     assert_eq!(
-        level(inbox_of(500, None, SignedDuration::from_mins(61))),
-        CheckLevel::Ok
+        unread_check(store_timeout(), time(), Audience::Health),
+        None
     );
-    // A store without agent records has no check to run.
-    assert_eq!(unread_check(Ok(Ok(None)), time()), None);
+
+    // A real non-timeout store error still fails in both audiences.
+    for audience in [Audience::Doctor, Audience::Health] {
+        let failed = unread_check(
+            Ok(Err(muster_store::StoreError::Unavailable(
+                "corrupt row".into(),
+            ))),
+            time(),
+            audience,
+        )
+        .unwrap();
+        assert_eq!(failed.level, CheckLevel::Fail);
+        assert!(
+            failed.detail.contains("could not count the unread inboxes"),
+            "{}",
+            failed.detail
+        );
+    }
 }
 
 #[test]

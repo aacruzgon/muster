@@ -126,7 +126,7 @@ impl Levels {
 impl Watch {
     async fn pass<S: Store + 'static>(&mut self, state: &AppState<S>) {
         // Read once, for the gauge and for `unread_inboxes`.
-        let unread = doctor::read_unread(state).await;
+        let unread = doctor::read_unread_within(state, doctor::HEALTH_UNREAD_TIMEOUT).await;
         refresh_gauges(state, &unread).await;
         let at = state.now();
         let checks =

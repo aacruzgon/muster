@@ -55,6 +55,10 @@ pub(crate) struct Hooked {
     failing_shows: std::sync::atomic::AtomicBool,
     /// How many times the unread inboxes were read.
     pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
+    /// How long each read of the unread inboxes takes at least.
+    pub(crate) unread_delay: Mutex<Duration>,
+    /// When set, every read of the unread inboxes fails with this fault.
+    pub(crate) unread_fault: Mutex<Option<UnreadFault>>,
     /// The reads of the feed and the writes of notices, in order.
     feed_calls: Mutex<Vec<FeedCall>>,
     /// How long each read of the feed takes at least.
@@ -126,6 +130,15 @@ enum FeedCall {
     Write,
 }
 
+/// How a read of the unread inboxes fails in tests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UnreadFault {
+    /// The store's own transaction deadline expired (`TransactionTimedOut`).
+    TimedOut,
+    /// A non-timeout database error.
+    Unavailable,
+}
+
 /// How a write of notices fails.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum NoticeFault {
@@ -148,6 +161,8 @@ impl Hooked {
             shown_after: Mutex::new(Vec::new()),
             failing_shows: std::sync::atomic::AtomicBool::new(false),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
+            unread_delay: Mutex::new(Duration::ZERO),
+            unread_fault: Mutex::new(None),
             feed_calls: Mutex::new(Vec::new()),
             read_delay: Mutex::new(Duration::ZERO),
             reads: Mutex::new(Vec::new()),
@@ -697,7 +712,28 @@ impl Store for Hooked {
     async fn unread_inboxes(&self) -> StoreResult<Option<Vec<muster_store::UnreadInbox>>> {
         self.unread_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner.unread_inboxes().await
+        let delay = *self
+            .unread_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let fault = *self
+            .unread_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match fault {
+            Some(UnreadFault::TimedOut) => Err(muster_store::StoreError::Unavailable(Box::new(
+                muster_store::TransactionTimedOut {
+                    after: muster_store::TRANSACTION_TIMEOUT,
+                },
+            ))),
+            Some(UnreadFault::Unavailable) => Err(muster_store::StoreError::Unavailable(
+                "database error".into(),
+            )),
+            None => self.inner.unread_inboxes().await,
+        }
     }
     async fn raise_notice_counter(&self, next: NoticeNumber) -> StoreResult<()> {
         self.inner.raise_notice_counter(next).await
