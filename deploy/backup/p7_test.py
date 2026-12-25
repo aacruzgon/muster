@@ -589,7 +589,8 @@ class DrillTests(Rig):
         )
         self.addCleanup(proc.communicate)
         self.addCleanup(proc.kill)
-        self.assertEqual(quit_the_group_at(proc, seen), "0")
+        # The limit that stops a dump to a pipe as well as to a file.
+        self.assertEqual(quit_the_group_at(proc, seen), "1")
         _, stderr = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(self.receipt()["drill"]["result"], "passed")

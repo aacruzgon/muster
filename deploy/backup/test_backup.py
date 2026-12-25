@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import random
 import re
-import resource
 import shutil
 import signal
 import socket
@@ -649,6 +648,14 @@ SENT_SIGNALS = tuple(
 )
 
 
+# Runs the rest of its arguments with the first as its core file size limits, soft and hard.
+RUN_WITH_CORE_LIMIT = """
+import os, resource, sys
+resource.setrlimit(resource.RLIMIT_CORE, (int(sys.argv[1]),) * 2)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
 @contextlib.contextmanager
 def stop_signals_at_default():
     """Gives the stop signals their default actions, which a shell's background job, say,
@@ -842,6 +849,7 @@ class UnfinishedRunTests(unittest.TestCase):
         busy: bool = False,
         feed_busy: bool = False,
         ignored: tuple[signal.Signals, ...] = (),
+        prefix: tuple[str, ...] = (),
     ) -> subprocess.Popen[str]:
         server = StubSurreal(busy=busy, feed_busy=feed_busy)
         self.server = server
@@ -853,7 +861,8 @@ class UnfinishedRunTests(unittest.TestCase):
             previous = {signum: signal.signal(signum, signal.SIG_IGN) for signum in ignored}
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, "-I", str(SCRIPT_PATH), "--now", "2026-12-09T18:00:00Z"],
+                    [*prefix, sys.executable, "-I", str(SCRIPT_PATH)]
+                    + ["--now", "2026-12-09T18:00:00Z"],
                     env=self.env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -1023,13 +1032,22 @@ class UnfinishedRunTests(unittest.TestCase):
 
     def test_no_command_can_dump_core(self) -> None:
         """Ctrl-\\ ends them as well, and a core of one would hold the export."""
-        limit = self.tmp / "core-limit"
-        self.env["MUSTER_MUSTERD_BIN"] = self._tool("musterd", f'ulimit -c > "{limit}"')
-        soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
-        resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
-        self.addCleanup(resource.setrlimit, resource.RLIMIT_CORE, (soft, hard))
-        _, stderr = self._start().communicate(timeout=60)
-        self.assertEqual(limit.read_text(), "0\n", stderr)
+        seen = self.tmp / "core-limit"
+        self.env["MUSTER_MUSTERD_BIN"] = self._tool(
+            "musterd",
+            f'exec "{sys.executable}" -I -c \'import resource; '
+            f'print(*resource.getrlimit(resource.RLIMIT_CORE), file=open("{seen}", "w"))\'',
+        )
+        # On Linux 1 stops a dump to a pipe as well, which 0 doesn't. Elsewhere only 0 is sure.
+        low = "1" if sys.platform == "linux" else "0"
+        for hard, soft in (("4096", low), ("0", "0")):
+            with self.subTest(hard_limit=hard):
+                # In a process of its own: a hard limit can't be raised again.
+                lower = (sys.executable, "-I", "-c", RUN_WITH_CORE_LIMIT, hard)
+                proc = self._start(prefix=lower)
+                _, stderr = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, stderr)
+                self.assertEqual(seen.read_text().split(), [soft, hard])
 
     def test_a_failed_restore_test_fails_though_sigchld_was_inherited_as_ignored(self) -> None:
         """The kernel then reaps every child itself, and `subprocess` takes that for exit 0."""
