@@ -94,3 +94,47 @@ fn a_write_is_a_fixed_number_of_requests() {
         }
     });
 }
+
+/// The unread inboxes are one request however many agents there are (GitHub #921), and a read
+/// position out of range is an error even where the inbox is empty.
+#[test]
+fn unread_inboxes_are_one_request_and_refuse_a_bad_read_position() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let (proxy, queries) =
+            FaultProxy::start_gated(server.addr(), Request::surreal_rpc("query"))
+                .await
+                .unwrap();
+        queries.release(10_000);
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        let store = SurrealStore::open(options).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let seed = "FOR $i IN 0..20 { CREATE agent:['mac', <string> $i] SET kind = 'claude', \
+            first_seen = time::now(), last_seen = time::now() }";
+        let _ = conn.run(Stmt::new(seed)).await.unwrap().check().unwrap();
+
+        let before = queries.arrived();
+        assert_eq!(store.unread_inboxes().await.unwrap().unwrap(), []);
+        assert_eq!(queries.arrived() - before, 1);
+
+        let spoil = "UPDATE agent:['mac', '7'] SET inbox_read = -1";
+        let _ = conn.run(Stmt::new(spoil)).await.unwrap().check().unwrap();
+        let Err(StoreError::Unavailable(source)) = store.unread_inboxes().await else {
+            panic!("a negative read position was accepted");
+        };
+        assert!(
+            matches!(source.downcast_ref::<BadNotice>(), Some(BadNotice::Number)),
+            "{source}"
+        );
+    });
+}

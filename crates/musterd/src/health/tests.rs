@@ -719,6 +719,14 @@ async fn a_real_unread_backlog_warns_survives_timeouts_and_recovers() {
         fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
         watch.pass(&fx.state).await;
     }
+    let told: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .map(|(_, level, _)| level)
+        .collect();
+    assert_eq!(told, [HealthLevel::Warn], "a timeout is not a recovery");
     *fx.store.unread_fault.lock().unwrap() = None;
 
     // Once the agent reads its inbox, two measured passes report recovery.
