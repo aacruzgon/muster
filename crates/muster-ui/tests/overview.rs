@@ -792,6 +792,129 @@ fn a_24_row_pane_keeps_the_escalation_line() {
     );
 }
 
+/// Under the box of an old answer, and with failing checks over a silent orchestrator, the
+/// escalation line stays too: the paused projects' line gives way, then the failing checks
+/// past the first, then the receipt's own warnings, counted.
+#[test]
+fn a_24_row_pane_keeps_the_escalation_line_under_an_alarm() {
+    fn failing(n: usize) -> impl Fn(&mut Value) {
+        move |v| {
+            let checks = v["doctor"]["checks"].as_array_mut().unwrap();
+            for check in checks.iter_mut().take(n) {
+                check["level"] = json!("fail");
+            }
+        }
+    }
+    fn old(v: &mut Value) {
+        v["answered_at"] = ago(5);
+    }
+    fn failed(v: &mut Value) {
+        old(v);
+        let why = "musterd unreachable: error sending request for url: connection refused by \
+                   the peer, after three tries of two seconds each, and a proxy in between";
+        v["failure"] = json!(why);
+    }
+    type Change = fn(&mut Value);
+    let fail: [Change; 3] = [|_| {}, |v| failing(3)(v), |v| failing(6)(v)];
+    let quiet: [Change; 3] = [|_| {}, ops_quiet, all_quiet];
+    let answers: [Change; 3] = [|_| {}, old, failed];
+    for world in [none, one, two, four] {
+        for fails in fail {
+            for silent in quiet {
+                for answer in answers {
+                    let s = world(move |v: &mut Value| {
+                        not_blocked(v);
+                        // Not every world has the second orchestrator.
+                        let list = v["agents"]["answered"]["agents"].as_array().unwrap();
+                        let has = |id: &str| list.iter().any(|a| a["agent"] == id);
+                        if has("build-box:orchestrator") && has("mac:orchestrator") {
+                            silent(v);
+                        }
+                        fails(v);
+                        answer(v);
+                    });
+                    for cols in [171, 100] {
+                        let p = page(&s, (cols, 24));
+                        let column = words_of_column(&p);
+                        for said in ["WHAT WOULD BREAK THE CALM", "→ pushed while closed"] {
+                            assert!(column.contains(said), "no {said:?} in\n{p}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Six failing: how many are listed, and that the rest are elsewhere, is said.
+    let s = two(|v| {
+        not_blocked(v);
+        all_quiet(v);
+        failing(6)(v);
+    });
+    let p = page(&s, (171, 24));
+    let column = words_of_column(&p);
+    let listed = column.matches('✕').count();
+    let more = column.split_once(" more · $ muster doctor · 5 Health");
+    let more = more.and_then(|(before, _)| before.rsplit_once('+')?.1.parse::<usize>().ok());
+    // The chip and the receipt's own line have a mark each.
+    assert_eq!(more.map(|n| n + listed), Some(6 + 2), "{p}");
+    // An old answer over two orchestrators: the paused line gives way, then one warning, and
+    // the failure stays.
+    let s = two(|v| {
+        ops_quiet(v);
+        old(v);
+    });
+    let column = words_of_column(&page(&s, (171, 24)));
+    says(
+        &column,
+        &["✕ answers: no answer for 5m", "+7 more, 1 warning"],
+        &["paused: uwb"],
+    );
+}
+
+/// What a short pane gives up, a row at a time as it gets shorter: first the two silence
+/// rules fold, then the blank row over the rules goes, then the one over the receipt, and
+/// only then are receipt lines left out, the checks not made first.
+#[test]
+fn a_pane_getting_shorter_gives_up_one_thing_at_a_time() {
+    let s = two(ops_quiet);
+    let mut steps = Vec::new();
+    for rows in (24..=57).rev() {
+        let p = page(&s, (171, rows));
+        let column: Vec<&str> = p
+            .lines()
+            .map(|l| l.split('│').next().unwrap_or(l).trim())
+            .collect();
+        let over = |head: &str| {
+            let at = column.iter().position(|l| l.starts_with(head));
+            column[at.unwrap_or_else(|| panic!("no {head} in\n{p}")) - 1].is_empty()
+        };
+        let words = column.join(" ");
+        let step = (
+            words.contains("or a project's"),
+            over("WHAT WOULD BREAK"),
+            over("RECEIPT"),
+            words.contains("more, no warning"),
+        );
+        if words.contains("more, no warning") {
+            // What was checked stays longer than what wasn't.
+            assert!(!words.contains("asks, close gates"), "{p}");
+        }
+        if steps.last() != Some(&step) {
+            steps.push(step);
+        }
+    }
+    assert_eq!(
+        steps,
+        [
+            (false, true, true, false),
+            (true, true, true, false),
+            (true, false, true, false),
+            (true, false, false, false),
+            (true, false, false, true),
+        ]
+    );
+}
+
 #[test]
 fn the_named_orchestrator_always_has_a_band() {
     // Fourth of the four (the newest of those first nowhere), and seen last, so the

@@ -345,26 +345,47 @@ struct Squeeze {
     gaps: u8,
     /// The receipt's lines kept beside its warnings and failures; the rest are counted.
     calm: usize,
+    /// Whether the paused projects keep their line.
+    paused: bool,
+    /// The failing checks listed under the head.
+    failing: usize,
+    /// The receipt's warnings and failures kept.
+    warned: usize,
 }
+
+/// The most failing checks listed under the head.
+const FAILING: usize = 3;
 
 /// One line of the receipt: how it went, what was checked, and its source.
 type Check = (Option<CheckLevel>, String, String);
 
 /// The all-clear (02), cut no more than it takes to hold its escalation line: the
 /// silence rules fold first, then the blank rows go, then receipt lines that warn of
-/// nothing.
+/// nothing. Under the box of an old answer, or an alarm over failing checks, that may not
+/// do: the paused projects' line goes next, then failing checks past the first, and at last
+/// the receipt's own warnings are counted too.
 fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let receipt = receipt(m);
-    let calm = receipt.iter().filter(|line| !warns(line)).count();
+    let warned = receipt.iter().filter(|line| warns(line)).count();
+    let calm = receipt.len() - warned;
     let whole = Squeeze {
         fold: false,
         gaps: 0,
         calm,
+        paused: true,
+        failing: FAILING,
+        warned,
     };
     let tight = Squeeze {
         fold: true,
         gaps: 2,
         calm: 0,
+        ..whole
+    };
+    let least = Squeeze {
+        paused: false,
+        failing: 1,
+        ..tight
     };
     let squeeze = [(false, 0), (true, 0), (true, 1), (true, 2)]
         .map(|(fold, gaps)| Squeeze {
@@ -379,12 +400,18 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
                 .rev()
                 .map(|calm| Squeeze { calm, ..tight }),
         )
+        .chain(
+            (1..=FAILING)
+                .rev()
+                .map(|failing| Squeeze { failing, ..least }),
+        )
+        .chain((0..warned).rev().map(|warned| Squeeze { warned, ..least }))
         .find(|s| {
             let pushed = calm_column(m, &mut c.scratch(), x, y, w, &receipt, *s).0;
             // The key row is the pane's last.
             pushed + 1 < c.height()
         })
-        .unwrap_or(tight);
+        .unwrap_or(Squeeze { warned: 0, ..least });
     calm_column(m, c, x, y, w, &receipt, squeeze).1
 }
 
@@ -403,15 +430,15 @@ fn calm_column(
     let (head, ink) = calm_head(m);
     c.text_in(x, y, &head, w, Pen::bold(ink));
     let y = if vouch {
-        let after = failing_lines(m, c, x, y + 1, w, 3);
+        let after = failing_lines(m, c, x, y + 1, w, squeeze.failing);
         if after > y + 1 {
-            c.text_in(
-                x,
-                after,
-                &format!("$ muster doctor · {}", tab(Screen::Health).0),
-                w,
-                Pen::new(Ink::Fg2),
-            );
+            let (_, _, fail) = m.check_levels();
+            let more = match fail.saturating_sub(squeeze.failing) {
+                0 => String::new(),
+                more => format!("+{more} more · "),
+            };
+            let all = format!("{more}$ muster doctor · {}", tab(Screen::Health).0);
+            c.text_in(x, after, &all, w, Pen::new(Ink::Fg2));
             after
         } else {
             y
@@ -434,41 +461,26 @@ fn calm_column(
     let mut y = y + if squeeze.gaps < 2 { 3 } else { 2 };
     section(c, x, y, w, "RECEIPT: WHAT WAS CHECKED", &[]);
     y += 1;
-    let shown = kept(receipt, squeeze.calm);
+    let shown = kept(receipt, squeeze);
     for (level, text, source) in &shown {
         receipt_line(c, x, y, w, *level, text, source, vouch);
         y += 1;
     }
     let left_out = receipt.len() - shown.len();
     if left_out > 0 {
-        let more = format!("+{left_out} more, no warning");
+        let warned = receipt.iter().filter(|line| warns(line)).count();
+        let more = match warned.saturating_sub(squeeze.warned) {
+            0 => format!("+{left_out} more, no warning"),
+            hidden => format!("+{left_out} more, {}", counted(hidden, "warning")),
+        };
         c.text_in(x + 2, y, &more, w.saturating_sub(2), Pen::new(Ink::Fg3));
         y += 1;
     }
-    y = paused(m, c, x, y, w);
+    if squeeze.paused {
+        y = paused(m, c, x, y, w);
+    }
     y += u16::from(squeeze.gaps < 1);
-    section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
-    y += 1;
-    let silence = short(SEEN_WITHIN);
-    let silent = format!("1st responder silent {silence}, work waiting");
-    let either = format!("1st responder silent {silence}, or a project's");
-    let stale = format!("an answer over {} old: it can't vouch", span(m.stale_after));
-    let mut rules = vec![
-        "a worker blocks on a person",
-        "a health check reaches fail",
-        &stale,
-    ];
-    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
-    match (m.team.several().is_some(), squeeze.fold) {
-        (false, _) => rules.push(&silent),
-        (true, false) => rules.extend([&silent, "a busy project's 1st quiet, another live"]),
-        (true, true) => rules.push(&either),
-    }
-    for rule in rules {
-        c.text(x, y, "·", Pen::new(Ink::Fg3));
-        c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
-        y += 1;
-    }
+    y = breaks_the_calm(m, c, x, y, w, squeeze.fold);
     // The escalation path that works while the UI is closed: your push target.
     let pushed = y;
     let at = c.text(x, y, "→ pushed while closed  ", Pen::new(Ink::Fg2));
@@ -504,23 +516,52 @@ fn calm_column(
     (pushed, y + 1)
 }
 
-/// Whether a receipt line is a warning or a failure, which is never left out.
+/// The rules that would put something in front of the human, a line each, the two silence
+/// ones in one with `fold`; returns the row after them.
+fn breaks_the_calm(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, fold: bool) -> u16 {
+    section(c, x, y, w, "WHAT WOULD BREAK THE CALM", &[]);
+    let mut y = y + 1;
+    let silence = short(SEEN_WITHIN);
+    let silent = format!("1st responder silent {silence}, work waiting");
+    let either = format!("1st responder silent {silence}, or a project's");
+    let stale = format!("an answer over {} old: it can't vouch", span(m.stale_after));
+    let mut rules = vec![
+        "a worker blocks on a person",
+        "a health check reaches fail",
+        &stale,
+    ];
+    // The per-project rule needs a second orchestrator, so one alone isn't told of it.
+    match (m.team.several().is_some(), fold) {
+        (false, _) => rules.push(&silent),
+        (true, false) => rules.extend([&silent, "a busy project's 1st quiet, another live"]),
+        (true, true) => rules.push(&either),
+    }
+    for rule in rules {
+        c.text(x, y, "·", Pen::new(Ink::Fg3));
+        c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
+        y += 1;
+    }
+    y
+}
+
+/// Whether a receipt line is a warning or a failure, the last to be left out.
 const fn warns(line: &Check) -> bool {
     matches!(line.0, Some(CheckLevel::Warn | CheckLevel::Fail))
 }
 
-/// The receipt's warnings and failures and `calm` of its other lines, in its order;
-/// the checks not made are the first left out.
-fn kept(receipt: &[Check], calm: usize) -> Vec<&Check> {
-    let mut others: Vec<usize> = (0..receipt.len())
-        .filter(|i| !warns(&receipt[*i]))
-        .collect();
+/// The receipt's lines that `squeeze` keeps, in its order: of its warnings and failures, the
+/// failures first, and of the others, the checks not made are the first left out.
+fn kept(receipt: &[Check], squeeze: Squeeze) -> Vec<&Check> {
+    let (mut alarms, mut others): (Vec<usize>, Vec<usize>) =
+        (0..receipt.len()).partition(|i| warns(&receipt[*i]));
+    alarms.sort_by_key(|i| receipt[*i].0 != Some(CheckLevel::Fail));
+    alarms.truncate(squeeze.warned);
     others.sort_by_key(|i| receipt[*i].0.is_none());
-    others.truncate(calm);
+    others.truncate(squeeze.calm);
     receipt
         .iter()
         .enumerate()
-        .filter(|(i, line)| warns(line) || others.contains(i))
+        .filter(|(i, _)| alarms.contains(i) || others.contains(i))
         .map(|(_, line)| line)
         .collect()
 }
@@ -616,7 +657,9 @@ fn responder_checks(m: &Model<'_>) -> Vec<Check> {
     let warnings = m
         .team
         .uncovered(m.now)
-        // With one, the line on it says it is quiet.
+        // With one, the receipt's own line is today's rule, over the agent no launcher
+        // started that was seen last: that one is quiet too, or another was seen since and
+        // is said to be active, while the band says that this one is quiet.
         .filter(move |(_, first)| several || first.is_none())
         .map(|(p, first)| {
             let mut words = team::warning(m, p, first);
