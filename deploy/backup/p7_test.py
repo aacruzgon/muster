@@ -106,6 +106,29 @@ os.execv(sys.argv[2], sys.argv[2:])
 """
 
 
+# Runs the script, argv[1], with the signal argv[2] sent to it as the ssh that asks p7-gate for
+# argv[3] starts: the ssh is there, and `Popen` hasn't returned it. Its process id goes to
+# argv[4], and the arguments after that are the script's.
+SIGNAL_AS_SSH_STARTS = """
+import os, runpy, signal, subprocess, sys
+for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+    signal.signal(signum, signal.SIG_DFL)
+script, signum, request, started = sys.argv[1:5]
+init = subprocess.Popen.__init__
+
+def init_and_signal(self, argv, *args, **kwargs):
+    init(self, argv, *args, **kwargs)
+    if argv[-1] == request:
+        with open(started, "w") as out:
+            out.write(f"{self.pid}\\n")
+        os.kill(os.getpid(), int(signum))
+
+subprocess.Popen.__init__ = init_and_signal
+sys.argv = [script] + sys.argv[5:]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
 def start_ignoring_sigquit(argv: list[str], env: dict[str, str]) -> subprocess.Popen:
     """`argv` in a process group of its own, as a shell script's background job starts it, and
     with core dumps allowed as far as they can be."""
@@ -619,6 +642,53 @@ class DrillTests(Rig):
 
         self.assertEqual(done.returncode, 1)
         self.assertIn("can't read the keychain item", self.receipt()["drill"]["detail"])
+
+
+class StoppedSshTests(Rig):
+    def test_a_stop_as_an_ssh_starts_ends_it_with_the_run(self) -> None:
+        """The receipt's `ssh`, in each command that sends one, and the copy's first."""
+        self.hourly("20261209T060000Z")
+        self.assertEqual(self.run_cli("copy", "--now", "2026-12-09T07:00:00Z").returncode, 0)
+        cases = (("copy", "list"), ("copy", "put-receipt"), ("run", "put-receipt"))
+        cases += (("drill", "put-receipt"),)
+        started = self.root / "ssh.pid"
+        day = 10
+        for command, request in cases:
+            # An `ssh` that never ends at that request.
+            stuck = script(
+                self.root / "stuck-ssh",
+                'for last; do :; done\n'
+                f'[ "$last" = {request} ] && exec sleep 3583\n'
+                f'exec "{self.env["MUSTER_P7_SSH_BIN"]}" "$@"',
+            )
+            for signum in p7.STOP_SIGNALS:
+                # On a Mac a process that SIGQUIT ends raises a crash dialog.
+                if signum == signal.SIGQUIT and sys.platform != "linux":
+                    continue
+                with self.subTest(command=command, request=request, signal=signum.name):
+                    started.unlink(missing_ok=True)
+                    # A day later each time, so `run` has a copy and a drill due.
+                    day += 1
+                    done = subprocess.run(
+                        [sys.executable, "-I", "-c", SIGNAL_AS_SSH_STARTS, str(SCRIPT)]
+                        + [str(int(signum)), request, str(started)]
+                        + [command, "--now", f"2026-12-{day}T12:00:00Z"],
+                        env={**os.environ, **self.env, "MUSTER_P7_SSH_BIN": str(stuck)},
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    pid = once_written(started)
+                    left = subprocess.run(
+                        ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True
+                    ).stdout
+                    if "sleep 3583" in left or str(stuck) in left:
+                        os.kill(pid, signal.SIGKILL)
+                        self.fail(f"the ssh outlived the run: {done.stderr}")
+                    self.assertEqual(done.returncode, 128 + signum, done.stderr)
+                    self.assertIn(f"stopped by {signum.name}", done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertFalse((self.cfg.state_dir / "drill-work").exists())
 
 
 class GateTests(unittest.TestCase):

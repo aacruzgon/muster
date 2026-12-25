@@ -50,7 +50,7 @@ import subprocess
 import sys
 import tempfile
 from time import monotonic, sleep
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, Iterator, NoReturn
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
@@ -123,22 +123,29 @@ def _stop(signum: int) -> NoReturn:
     raise Stopped(signum)
 
 
-def start(argv: list[str], **kwargs: Any) -> subprocess.Popen:
-    """`subprocess.Popen`, in `_children`. A signal waits until the command is in there: one
-    raised inside `Popen` would leave it running, and writing plaintext."""
+@contextlib.contextmanager
+def deferred_stop() -> Iterator[None]:
+    """Holds a stop signal back until the block is done: one raised inside `Popen` would leave
+    the command running, and writing plaintext; one inside `mkdtemp`, a folder or file behind."""
     global _starting
-    # With SIGQUIT ignored this run goes on after Ctrl-\, but `age` and `musterd` take the
-    # signal over all the same: keep them out of the terminal's reach.
-    if signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN:
-        kwargs["start_new_session"] = True
     _starting = True
     try:
-        proc = subprocess.Popen(argv, **kwargs)
-        _children.append(proc)
+        yield
     finally:
         _starting = False
         if _stopped_by is not None:
             _stop(_stopped_by)
+
+
+def start(argv: list[str], **kwargs: Any) -> subprocess.Popen:
+    """`subprocess.Popen`, in `_children`. A signal waits until the command is in there."""
+    # With SIGQUIT ignored this run goes on after Ctrl-\, but `age` and `musterd` take the
+    # signal over all the same: keep them out of the terminal's reach.
+    if signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN:
+        kwargs["start_new_session"] = True
+    with deferred_stop():
+        proc = subprocess.Popen(argv, **kwargs)
+        _children.append(proc)
     return proc
 
 
@@ -665,9 +672,10 @@ def run_archive(
                 f"another archive run holds {lock_path}; refusing to overlap"
             ) from err
 
-        work_dir = Path(tempfile.mkdtemp(prefix="muster-archive-"))
-        # A stop signal may land in the clean-up below, and then no other can: do it again.
-        atexit.register(clean_up, work_dir)
+        with deferred_stop():
+            work_dir = Path(tempfile.mkdtemp(prefix="muster-archive-"))
+            # A stop signal may land in the clean-up below, and then no other can: do it again.
+            atexit.register(clean_up, work_dir)
         os.chmod(work_dir, 0o700)
         try:
             recovered_deleted = recover_pending(cfg, work_dir)
@@ -783,8 +791,13 @@ def main(argv: list[str] | None = None) -> int:
 
     handle_stop_signals()
     try:
-        cfg = load_config(direct=args.direct, musterd_config=args.config)
-        result = run_archive(cfg)
+        try:
+            cfg = load_config(direct=args.direct, musterd_config=args.config)
+            result = run_archive(cfg)
+        finally:
+            # The run is over, so a stop has nothing left to stop: raised while the result is
+            # printed, or while Python exits, it would only print a traceback.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     except ArchiveError as err:
         print(f"archive-events: {err}", file=sys.stderr)
         return 1
