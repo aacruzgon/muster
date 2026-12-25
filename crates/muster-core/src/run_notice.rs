@@ -287,7 +287,9 @@ pub struct RunFacts<'a> {
     pub voided_holder: Option<&'a AgentId>,
     /// The numbers of the decisions that were open then and wait on a person.
     pub asks_person: &'a BTreeSet<u32>,
-    /// Whether the task is ready now. Read for a commit's last event, when nobody held it.
+    /// Whether the task is ready now. Read for a commit's last event, when nobody held the
+    /// task and a live subscription would hear a `ready` for its project; `false` when it
+    /// wasn't read.
     pub ready: bool,
 }
 
