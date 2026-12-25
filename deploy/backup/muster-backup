@@ -36,10 +36,11 @@ Steps performed on each run:
      exports (`pre-migrate-*.surql`), archives (`archive-*`), directories,
      symlinks and unrelated files are untouched.
 
-A run sent SIGTERM (the unit's `TimeoutStartSec=`, or a stop), SIGINT (Ctrl-C) or SIGHUP
-(a closed terminal) stops the command it is waiting on, deletes the plaintext and exits 1;
-before its hourly manifest is written, it records one with no file. SIGINT or SIGHUP inherited
-as ignored (`nohup`, a shell script's background job) stays ignored.
+A run sent SIGTERM (the unit's `TimeoutStartSec=`, or a stop), SIGINT (Ctrl-C), SIGQUIT
+(Ctrl-\\) or SIGHUP (a closed terminal) stops the command it is waiting on, deletes the
+plaintext and exits 1; before its hourly manifest is written, it records one with no file. Any
+of these but SIGTERM, inherited as ignored (`nohup`, a shell script's background job), stays
+ignored.
 
 Exit status: 0 done, 5 database busy, 1 any other failure.
 """
@@ -57,6 +58,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -92,8 +94,8 @@ HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.(?:zst\.age|gz)$
 HOURLY_MANIFEST_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.manifest\.json$")
 DAILY_ARCHIVE_RE = re.compile(r"^muster-daily-(\d{8})\.jsonl\.(?:zst\.age|gz)$")
 DAILY_MANIFEST_RE = re.compile(r"^muster-daily-(\d{8})\.manifest\.json$")
-# The signals that stop a run: the unit's, Ctrl-C's and a closed terminal's.
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# The signals that stop a run: the unit's, Ctrl-C's, a closed terminal's and Ctrl-\'s.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 # How long a child sent SIGTERM has to end before SIGKILL: `restore-test` uses it to stop
 # its throwaway SurrealDB.
 STOP_GRACE_SECONDS = 5.0
@@ -126,7 +128,7 @@ _children: list[subprocess.Popen[Any]] = []
 def _install_signal_handlers() -> None:
     """Takes over `STOP_SIGNALS` and resets any deferred-signal state.
 
-    SIGINT or SIGHUP inherited as ignored is left alone, so `nohup` keeps working.
+    Any but SIGTERM inherited as ignored is left alone, so `nohup` keeps working.
     """
     global _stop_deferred, _stop_pending
     _stop_deferred = 0
@@ -183,6 +185,10 @@ def _raise_pending() -> None:
 
 def _popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
     """`subprocess.Popen`, recorded in `_children`. Call it under `_defer_stop_signals`."""
+    # A run that ignores SIGQUIT goes on after Ctrl-\, but `age` and `restore-test` take the
+    # signal over even when started ignoring it: keep them out of the terminal's reach.
+    if signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN:
+        kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
     _children.append(proc)
     return proc
@@ -1277,6 +1283,9 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MUSTER_BACKUP_NOW") or None,
     )
     args = parser.parse_args(argv)
+    # Ctrl-\ reaches the commands this runs as well, and its default action dumps core: the
+    # export they hold in memory, in a file nothing deletes.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
     _install_signal_handlers()
     try:
         cfg = load_config()

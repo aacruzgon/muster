@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 BACKUP_DIR = Path(__file__).resolve().parent
@@ -497,6 +498,82 @@ class CrashSafetyTests(unittest.TestCase):
                 ev["id"] for ev in json.loads(db_path.read_text(encoding="utf-8"))["events"]
             )
             self.assertEqual(remaining_ids, ["ev_newest_old", "ev_young"])
+
+    def test_a_stopped_run_leaves_no_plaintext_and_the_next_one_archives_the_events(self) -> None:
+        """Each signal, while the selected events are being compressed, sent to the script alone
+        and to its process group, as a terminal sends Ctrl-C, Ctrl-\\ and its hangup."""
+        for signum in ma.STOP_SIGNALS:
+            # On a Mac a process that SIGQUIT ends raises a crash dialog.
+            if signum == signal.SIGQUIT and sys.platform != "linux":
+                continue
+            for send in (os.kill, os.killpg):
+                with self.subTest(
+                    signal=signum.name, by=send.__name__
+                ), tempfile.TemporaryDirectory() as tmp:
+                    self._stopped_run(Path(tmp), signum, send)
+
+    def _stopped_run(self, root: Path, signum: signal.Signals, send) -> None:
+        export_dir = root / "exports"
+        work = root / "work"
+        work.mkdir()
+        db_path = root / "db.json"
+        db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+        zstd_bin = make_fake_zstd(root)
+        running = root / "running.pid"
+        stuck = write_executable(
+            root / "stuck", f'#!/bin/sh\necho $$ > "{running}"\nexec sleep 300\n'
+        )
+        env = {
+            **os.environ,
+            "HOME": str(root),
+            "TMPDIR": str(work),
+            "MUSTER_EXPORT_DIR": str(export_dir),
+            "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT,
+            "MUSTER_MUSTERD_BIN": make_fake_musterd(root, db_path),
+            "MUSTER_AGE_BIN": make_fake_age(root),
+            "MUSTER_ZSTD_BIN": str(stuck),
+        }
+        # A shell's background job, say, starts with some of the signals ignored.
+        previous = {each: signal.signal(each, signal.SIG_DFL) for each in ma.STOP_SIGNALS}
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(SCRIPT_PATH)],
+                env=env,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        finally:
+            for each, handler in previous.items():
+                signal.signal(each, handler)
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 30.0
+        while not (running.is_file() and running.read_text().endswith("\n")):
+            self.assertLess(time.monotonic(), deadline, "zstd never started")
+            time.sleep(0.02)
+        self.assertEqual(len(list(work.glob("*/selected.jsonl"))), 1)
+        send(proc.pid, signum)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(list(work.iterdir()), [], "plaintext left behind")
+        self.assertEqual(proc.returncode, 128 + signum, stderr)
+        self.assertIn(f"archive-events: stopped by {signum.name}", stderr)
+        self.assertNotIn("Traceback", stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(running.read_text()), 0)
+
+        # Nothing was archived or deleted, and nothing is in the next run's way.
+        self.assertEqual(collect_all_archived_events(export_dir, zstd_bin=zstd_bin), [])
+        self.assertEqual(len(json.loads(db_path.read_text(encoding="utf-8"))["events"]), 5)
+        again = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT_PATH)],
+            env={**env, "MUSTER_ZSTD_BIN": zstd_bin},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(len(collect_all_archived_events(export_dir, zstd_bin=zstd_bin)), 3)
 
     def test_batches_multiple_pages_without_collision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

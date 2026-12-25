@@ -24,11 +24,17 @@ Crash-safety protocol (no loss and no duplicates across a crash at any point):
      d. Run `musterd admin archive-events delete --ids-file <tmp>` (one cut-off from
         `musterd`'s clock before deleting; guarded by `append_only`).
      e. Remove `.archive-pending.json` (and fsync `MUSTER_EXPORT_DIR`).
+
+A run sent SIGTERM, SIGINT, SIGQUIT or SIGHUP stops the command it is waiting on, deletes the
+plaintext and exits with 128 plus the signal's number. That is a crash to the protocol above:
+the next run recovers.
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -37,10 +43,14 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from typing import Callable
+from time import monotonic
+from typing import Any, Callable, NoReturn
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
@@ -53,6 +63,102 @@ DEFAULT_BATCH_SIZE = 1000
 
 class ArchiveError(Exception):
     """Any configuration, selection, encryption, publication or deletion failure."""
+
+
+# ---- Stopping ------------------------------------------------------------------------
+# As muster-backup stops (docs/backup-and-recovery.md, "Stopping a run"), so that no signal
+# leaves plaintext behind. p7-backup has the same lines: each script is installed alone.
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+# How long a command sent SIGTERM has to end before SIGKILL.
+STOP_GRACE_SECONDS = 5.0
+
+
+class Stopped(SystemExit):
+    """A stop signal. It passes every handler of a failed step, and exits with 128 plus it."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(128 + signum)
+        self.signal_name = signal.Signals(signum).name
+
+
+_starting = False
+_stopped_by: int | None = None
+_children: list[subprocess.Popen] = []
+
+
+def handle_stop_signals() -> None:
+    """Takes over `STOP_SIGNALS`, except any but SIGTERM inherited as ignored (`nohup`)."""
+    # Ctrl-\ reaches the commands this runs as well, and its default action dumps core: the
+    # plaintext they hold in memory, in a file nothing deletes.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+    for signum in STOP_SIGNALS:
+        if signum == signal.SIGTERM or signal.getsignal(signum) != signal.SIG_IGN:
+            signal.signal(signum, _on_stop_signal)
+
+
+def _on_stop_signal(signum: int, _frame: object) -> None:
+    global _stopped_by
+    _stopped_by = signum
+    if not _starting:
+        _stop(signum)
+
+
+def _stop(signum: int) -> NoReturn:
+    # From here on nothing interrupts the clean-up but SIGKILL.
+    for each in STOP_SIGNALS:
+        signal.signal(each, signal.SIG_IGN)
+    raise Stopped(signum)
+
+
+def start(argv: list[str], **kwargs: Any) -> subprocess.Popen:
+    """`subprocess.Popen`, in `_children`. A signal waits until the command is in there: one
+    raised inside `Popen` would leave it running, and writing plaintext."""
+    global _starting
+    # With SIGQUIT ignored this run goes on after Ctrl-\, but `age` and `musterd` take the
+    # signal over all the same: keep them out of the terminal's reach.
+    if signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN:
+        kwargs["start_new_session"] = True
+    _starting = True
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+        _children.append(proc)
+    finally:
+        _starting = False
+        if _stopped_by is not None:
+            _stop(_stopped_by)
+    return proc
+
+
+def run(
+    argv: list[str], *, input: Any = None, timeout: float | None = None, **kwargs: Any
+) -> subprocess.CompletedProcess:
+    """`subprocess.run`, with its output captured, that ends the command as `end_children`
+    does when it is interrupted."""
+    kwargs.setdefault("stdin", subprocess.DEVNULL if input is None else subprocess.PIPE)
+    kwargs.setdefault("stdout", subprocess.PIPE)
+    proc = start(argv, stderr=subprocess.PIPE, **kwargs)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        end_children()
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def end_children() -> None:
+    """Ends and reaps the commands still running: SIGTERM first, on which `restore-test` stops
+    its throwaway SurrealDB, then SIGKILL."""
+    running = [proc for proc in _children if proc.poll() is None]
+    for proc in running:
+        proc.terminate()
+    deadline = monotonic() + STOP_GRACE_SECONDS
+    for proc in running:
+        try:
+            proc.wait(timeout=max(0.0, deadline - monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 @dataclass(frozen=True)
@@ -250,7 +356,7 @@ def compress_and_encrypt(
     age_cmd = [age_bin, "-r", recipient, "-o", str(dest)]
 
     try:
-        zstd_proc = subprocess.Popen(
+        zstd_proc = start(
             zstd_cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -260,15 +366,14 @@ def compress_and_encrypt(
         raise ArchiveError(f"cannot run {zstd_bin}: {err}") from err
 
     try:
-        age_proc = subprocess.Popen(
+        age_proc = start(
             age_cmd,
             stdin=zstd_proc.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
     except OSError as err:
-        zstd_proc.kill()
-        zstd_proc.wait()
+        end_children()
         raise ArchiveError(f"cannot run {age_bin}: {err}") from err
 
     assert zstd_proc.stdout is not None
@@ -313,13 +418,7 @@ def run_select(cfg: Config, out_jsonl: Path) -> tuple[str, int, bool]:
     if cfg.direct:
         cmd.append("--direct")
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = run(cmd, text=True)
     except OSError as err:
         raise ArchiveError(f"cannot run {cfg.musterd_bin}: {err}") from err
     if proc.returncode != 0:
@@ -354,13 +453,7 @@ def run_delete(cfg: Config, event_ids: list[str], work_dir: Path) -> int:
     if cfg.direct:
         cmd.append("--direct")
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = run(cmd, text=True)
     except OSError as err:
         raise ArchiveError(f"cannot run {cfg.musterd_bin}: {err}") from err
     if proc.returncode != 0:
@@ -517,6 +610,12 @@ def next_archive_names(export_dir: Path, base_time: datetime) -> tuple[str, str,
         dt += timedelta(seconds=1)
 
 
+def clean_up(work_dir: Path) -> None:
+    """Deletes the plaintext, once nothing is left that writes it."""
+    end_children()
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def run_archive(
     cfg: Config,
     now: datetime | None = None,
@@ -543,6 +642,8 @@ def run_archive(
             ) from err
 
         work_dir = Path(tempfile.mkdtemp(prefix="muster-archive-"))
+        # A stop signal may land in the clean-up below, and then no other can: do it again.
+        atexit.register(clean_up, work_dir)
         os.chmod(work_dir, 0o700)
         try:
             recovered_deleted = recover_pending(cfg, work_dir)
@@ -631,12 +732,7 @@ def run_archive(
                 "archives": manifests,
             }
         finally:
-            try:
-                for entry in work_dir.iterdir():
-                    entry.unlink(missing_ok=True)
-                work_dir.rmdir()
-            except OSError:
-                pass
+            clean_up(work_dir)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -661,12 +757,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    handle_stop_signals()
     try:
         cfg = load_config(direct=args.direct, musterd_config=args.config)
         result = run_archive(cfg)
     except ArchiveError as err:
         print(f"archive-events: {err}", file=sys.stderr)
         return 1
+    except Stopped as stopped:
+        # After SIGHUP the terminal may be gone.
+        with contextlib.suppress(OSError):
+            print(f"archive-events: stopped by {stopped.signal_name}", file=sys.stderr)
+        raise
 
     archives = result["archives"]
     assert isinstance(archives, list)

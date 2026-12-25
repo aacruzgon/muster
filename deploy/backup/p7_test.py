@@ -22,10 +22,12 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +67,25 @@ def script(path: Path, body: str) -> Path:
 def at(text: str) -> datetime:
     """A local time, since the daily slot and the drill's days are local."""
     return datetime.fromisoformat(text).astimezone()
+
+
+# Runs its arguments with the stop signals at their default.
+RUN_WITH_DEFAULT_SIGNALS = """
+import os, signal, sys
+for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+    signal.signal(signum, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+
+
+def once_written(path: Path) -> int:
+    """The process id in `path`, once it is there."""
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        if path.is_file() and path.read_text().endswith("\n"):
+            return int(path.read_text())
+        time.sleep(0.02)
+    raise AssertionError(f"{path.name} was never written")
 
 
 class Rig(unittest.TestCase):
@@ -431,6 +452,49 @@ class DrillTests(Rig):
         self.assertEqual(self.receipt()["drill"]["result"], "failed")
         self.assertIn("decrypting failed", self.receipt()["drill"]["detail"])
         self.assertNotIn("AGE-SECRET-KEY-1", done.stderr)
+
+    def test_a_stopped_drill_leaves_no_plaintext_and_no_result(self) -> None:
+        """Each signal, during restore-test and during the decompression, sent to the script
+        alone and to its process group, as a terminal sends Ctrl-C, Ctrl-\\ and its hangup."""
+        before = self.receipt()
+        work = self.cfg.state_dir / "drill-work"
+        running = self.root / "running.pid"
+        stuck = script(
+            self.root / "stuck",
+            f'[ "$1" = -d ] && echo plaintext > "$5"\necho $$ > "{running}"\nexec sleep 300',
+        )
+        env = dict(os.environ, **self.env)
+        for step in ("MUSTER_MUSTERD_BIN", "MUSTER_ZSTD_BIN"):
+            for signum in p7.STOP_SIGNALS:
+                # On a Mac a process that SIGQUIT ends raises a crash dialog.
+                if signum == signal.SIGQUIT and sys.platform != "linux":
+                    continue
+                for send in (os.kill, os.killpg):
+                    with self.subTest(step=step, signal=signum.name, by=send.__name__):
+                        running.unlink(missing_ok=True)
+                        proc = subprocess.Popen(
+                            # A shell's background job, say, starts with some of them ignored.
+                            [sys.executable, "-I", "-c", RUN_WITH_DEFAULT_SIGNALS]
+                            + [sys.executable, "-I", str(SCRIPT), "drill"],
+                            env={**env, step: str(stuck)},
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            start_new_session=True,
+                        )
+                        self.addCleanup(proc.communicate)
+                        self.addCleanup(proc.kill)
+                        child = once_written(running)
+                        self.assertTrue((work / "export.surql").is_file())
+                        send(proc.pid, signum)
+                        _, stderr = proc.communicate(timeout=60)
+                        self.assertFalse(work.exists(), "plaintext left behind")
+                        self.assertEqual(proc.returncode, 128 + signum, stderr)
+                        self.assertIn(f"stopped by {signum.name}", stderr)
+                        self.assertNotIn("Traceback", stderr)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(child, 0)
+                        # So the next run tries again.
+                        self.assertEqual(self.receipt(), before)
 
     def test_a_missing_keychain_item_fails_the_drill(self) -> None:
         (self.root / "keychain").unlink()
