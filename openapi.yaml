@@ -2796,6 +2796,7 @@ components:
       - pending_pushes
       - health_watch
       - machine_pressure
+      - compaction
     DoctorReport:
       type: object
       description: '`GET /v1/doctor`.'
@@ -2989,7 +2990,7 @@ components:
       properties:
         allowed:
           type: boolean
-          description: Whether the earlier gates have passed and this gate is current.
+          description: Whether the earlier gates have passed, this gate is current and the caller may pass it.
         reason:
           type:
           - string

@@ -294,6 +294,12 @@ class RestoredPaneTest(launch.Base):
             self.panes.append(("block:users", "window:new"))  # which is the worker's can't be told
             self.assertEqual(self.revive(), [("window", "new", "w")])
 
+    def test_revive_closes_no_pane_that_runs_a_program(self):
+        # Rex gave the tab new IDs, and resumed the worker there itself.
+        self.panes[0], self.process = ("block:new", "window:new"), SPAWNED
+        with mock.patch.object(self.ra, "pane_alive", lambda m: False):
+            self.assertEqual(self.revive(), [("window", "new", "w")])
+
     def test_a_dry_run_of_revive_changes_nothing(self):
         def files():
             return {f: open(os.path.join(self.d, f)).read() for f in os.listdir(self.d)}

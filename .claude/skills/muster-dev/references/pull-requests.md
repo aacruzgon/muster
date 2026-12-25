@@ -85,6 +85,32 @@ refuses a command whose text mentions a push to `main` or `gh pr merge`, a hered
 
 When the work is done and CI is green: finish the body, then `gh pr ready <n>`.
 
+## A task that follows the `pr` procedure
+
+`muster show "$MUSTER_TASK"` prints a `run` for one. Everything above and below still holds; the
+difference is that each step is passed with evidence, and the run closes the task
+([the PR lifecycle](../../../../docs/procedures.md#the-pr-lifecycle)):
+
+```sh
+# the worker, once its work is pushed and the pull request is ready; no need to wait for CI
+muster step pass "$MUSTER_TASK" build --evidence pr=<n> --evidence head="$(git rev-parse HEAD)" \
+  --evidence branch=agent/<name> --report "<your report>"
+# the worker, after any later push that isn't followed by another `build` pass
+muster step head "$MUSTER_TASK" --head "$(git rev-parse HEAD)"
+# the orchestrator, once every CI run on the head is success or skipped
+muster step pass <id> ci --evidence head=<sha>
+# the auditor, on the audited task (<id>), one of: verdict pass, verdict fail, the fix it pushed
+muster step pass <id> audit --evidence head=<sha>
+muster step fail <id> audit --reason "<the must-fix findings>"
+muster step head <id> --head <sha>
+# the orchestrator: the merge and the closed issue, which closes the task
+tools/merge-pr <id>
+```
+
+Changing the procedure is a pull request to `procedures/`; after the merge the orchestrator defines
+the new version with `muster procedure define procedures/pr.toml --project muster`, from the
+repository's root. Live runs keep the version they started with.
+
 ## Labels
 
 From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github/labels.tsv`:
@@ -102,8 +128,8 @@ From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github
 
 ## Audit and merge
 
-**The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate Claude
-worker, usually `deep`, never the author and never a Codex or agy worker. It reads CI's results,
+**The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate
+worker, never the author. It reads CI's results,
 runs the [checks that fit](#checks) the Mac or the PC, reads every changed line against the docs, writes missing tests, pushes fixes (each with a test
 that fails first) to the PR's branch, comments its report (`gh pr comment <n> --body-file`), and
 sets the status on the head it audited:
@@ -113,7 +139,9 @@ gh api repos/aacruzgon/muster/statuses/"$(gh pr view <n> --json headRefOid -q .h
   -f state=success -f context=audit -f description="<auditor>: no must-fix findings"
 ```
 
-`failure` and `audit: changes` if a must-fix finding remains. A status belongs to one commit:
+`failure` and `audit: changes` if a must-fix finding remains. An audit that serves a procedure's run
+also gives its [verdict](../../../../docs/development/audit.md#verdicts) to Muster, and an auditor
+that pushed a fix sets no status: a fresh one takes the next round. A status belongs to one commit:
 **any later push (an author's fix, a merge of `main`, `gh pr update-branch`) needs a re-audit**,
 usually a short one of what changed. Only auditors set `audit`; the orchestrator never does.
 
@@ -133,7 +161,8 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
 4. no must-fix finding is open, and nothing in the report is a decision for the user (if one
    is, ask the user first).
 
-Then `gh pr merge <n> --merge` (a merge commit; never squash), watch `main`'s CI, and close the
+Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
+that follows the `pr` procedure ([Tools](../../../../tools/README.md#merge-pr)). Watch `main`'s CI, and close the
 task (`rex-agent close NAME --done`, or `muster close ID --force --report -` if nobody holds it).
 Before the day's first merge, read the [nightly results](../../../../docs/development/pull-requests.md#nightly-and-weekly-results).
 A red `main` is fixed before anything else merges.

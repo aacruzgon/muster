@@ -215,7 +215,7 @@ From the restore review (2026-12-08), for later:
 
 - **Restore notices if `rex-agent fanout` claims tasks automatically on `ready`.** The restore's scan runs at once today ([Backup](backup-and-recovery.md#restore)). If `fanout` starts claiming tasks on its own, hold back `ready` only for tasks whose live lease the restore's `expire-all` cut short (the current `last_claim` matches the restore's `expired` event by `admin`, and the event's `before.claim.lease_until` is still in the future). Have the deferral scan's timer announce each of those tasks if it is still ready when its original lease would have ended. Announce the other ready tasks at once.
 
-Accepted on 2026-12-12 ([GitHub #303](https://github.com/aacruzgon/muster/issues/303)). Steps 1 to 5 of its build order are built, backups the last of them; this deployment's own procedure and the UI are to come.
+Accepted on 2026-12-12 ([GitHub #303](https://github.com/aacruzgon/muster/issues/303)). Steps 1 to 6 of its build order are built, this deployment's own procedure the last of them; the UI is to come.
 
 - **Procedures** ([ADR 0010](decisions/0010-procedures.md), [the design](procedures.md)): a task may follow a declared, versioned graph of steps whose gates `musterd` enforces and whose every step is an event, starting with the PR lifecycle (build, CI green, audit task, user decisions, merge, issue closed). It subsumes the close-gates item below. The user answered its design questions on 2026-12-12; one of the answers merges the `ask` and `answer` item below into its decisions. Its build order is in [Building it](procedures.md#building-it).
 

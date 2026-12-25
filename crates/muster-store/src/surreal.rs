@@ -2014,10 +2014,12 @@ impl Store for SurrealStore {
 
     async fn check_gate(
         &self,
+        agent: &muster_core::AgentId,
+        launcher: Option<&str>,
         task: &TaskId,
         step: &str,
     ) -> StoreResult<Result<(), muster_core::GateError>> {
-        crate::run::check_step_gate(self, task, step).await
+        crate::run::check_step_gate(self, agent, launcher, task, step).await
     }
 
     async fn raise_decision(

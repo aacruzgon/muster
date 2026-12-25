@@ -336,13 +336,16 @@ class GrantTest(Base):
                "muster --json run --task p-1 -- sh",
                "muster --agent w run --task p-1 -- sh",
                "muster import /Users/me/.ssh/id_ed25519",
+               "muster procedure define /Users/me/.ssh/x.toml",
                "muster run")
     NEEDED = ('muster note "$MUSTER_TASK" --kind progress --body "x"',
               'muster close "$MUSTER_TASK" --report "r"',
               'muster block "$MUSTER_TASK" --on person --reason "why"',
               'muster show "$MUSTER_TASK"', 'muster show "$MUSTER_TASK" --json',
               'muster renew "$MUSTER_TASK"', "muster inbox", "muster status",
-              "muster ready", "muster list --label audit", 'muster create "t" --body "b"')
+              "muster ready", "muster list --label audit", 'muster create "t" --body "b"',
+              "muster step pass p-1 audit --evidence head=1", "muster step head p-1 --head 1",
+              'muster decision raise "$MUSTER_TASK" --question "q"')
 
     def grants(self):
         claude = self.ra.worker_settings()["sandbox"]["excludedCommands"]

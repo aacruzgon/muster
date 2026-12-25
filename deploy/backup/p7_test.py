@@ -916,6 +916,8 @@ class GateTests(unittest.TestCase):
         "archive-20261201T020000Z.jsonl",
         ".muster-20261209T060000Z.surql.zst.age.partial",
         ".archive-pending.json",
+        ".backup.lock",
+        "compaction.json",
     ]
 
     def fill(self) -> None:

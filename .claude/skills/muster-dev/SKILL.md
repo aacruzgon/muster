@@ -10,7 +10,7 @@ description: >-
   worker's task and notes for one. - Trigger for: work on Muster, musterd, muster-store, muster-core,
   muster-testkit, open a PR on muster, CI failed, mac-cargo-lock,
   MUSTER_SURREAL_BIN, scratch server, audit status, merge the PR, breaking label, openapi
-  fails, contract label, cargo xtask deploy, install-pc.sh, text file busy, required status
+  fails, contract label, procedures/pr.toml, merge-pr, cargo xtask deploy, install-pc.sh, text file busy, required status
   checks are expected, too_many_lines.
 ---
 
@@ -43,6 +43,8 @@ docs are the source of truth, and this skill links to them.
 | `xtask/` | `cargo xtask openapi` (regenerates `openapi.yaml`) and `cargo xtask deploy` |
 | `schema/` | Migrations (`schema/migrations/`) and `expected.json`, the schema the binary checks at startup |
 | `tests/golden/` | The CLI's `--json` goldens, one per command and per exit code |
+| `procedures/` | This repository's procedure: `pr.toml`, a code task from claim to merge, and `pr-audit.md`, its audit's brief ([Procedures](../../../docs/procedures.md#the-pr-lifecycle)) |
+| `tools/` | `rex-agent`, `merge-pr` and other scripts, with their tests ([Tools](../../../tools/README.md)) |
 | `deploy/` | systemd units, `install-pc.sh`, the Mac fallback, backups, the CI runners and their [host budget](../../../deploy/ci-runner/HOST-CI-BUDGET.md) |
 | `docs/` | Design, contracts, operations, [ADRs](../../../docs/decisions/), the [roadmap](../../../docs/roadmap.md) |
 
@@ -77,12 +79,15 @@ them; it says how to do the work they govern.
 5. **Record progress on the task** (`muster note "$MUSTER_TASK"`), including the PR number.
 6. **When the work is done and CI is green:** finish the PR body, `gh pr ready <n>`, note the
    PR's number on the task and report, as [AGENTS.md](../../../AGENTS.md#always) says. The
-   orchestrator closes the task after the merge (`rex-agent close NAME --done`).
+   orchestrator closes the task after the merge (`rex-agent close NAME --done`). **If the task
+   follows the `pr` procedure**, pass its `build` step instead of noting the number, without
+   waiting for CI; the run closes the task
+   ([commands](references/pull-requests.md#a-task-that-follows-the-pr-procedure)).
 
 ## Audit and merge, in one paragraph
 
 The audit is a Muster task (`Audit PR #N: ...`, [audit tasks](../../../docs/development/audit.md#audit-tasks)).
-An auditor (a Claude worker that didn't write the change; never Codex or agy) audits the head,
+An auditor (a worker that didn't write the change) audits the head,
 reading CI's results and running the PC's heavier checks when the audit needs them. It pushes
 fixes with tests, comments its report, and sets the `audit` commit status on the head it
 audited. Any later push leaves the new head unaudited, so it needs a re-audit; the orchestrator
@@ -90,7 +95,8 @@ never sets `audit` itself. The orchestrator merges with `gh pr merge <n> --merge
 every CI run on the head is `success` or `skipped`, `gh pr checks` shows `check`, `deny`,
 `links` and `openapi` passing, `audit` is `success` from the account (not `github-actions[bot]`)
 on that head with the report on the PR, no must-fix finding is open, and nothing waits on the
-user. Details and commands: [references/pull-requests.md](references/pull-requests.md#audit-and-merge).
+user. For a task that follows the `pr` procedure, the auditor also gives its verdict to Muster and
+the orchestrator merges with `tools/merge-pr`, which asks the run's gate first and records the merge and the closed issue. Details and commands: [references/pull-requests.md](references/pull-requests.md#audit-and-merge).
 
 ## Deploys
 

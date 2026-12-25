@@ -3,7 +3,7 @@
 //!
 //! The claim token comes in the request's body, as for a close, and is never logged. Who a
 //! `person` is depends on the launcher the caller names (`Muster-Agent-Launcher`), so the
-//! reports and the answers pass it on.
+//! reports, the gate and the answers pass it on.
 
 use core::num::NonZeroU32;
 
@@ -163,13 +163,18 @@ pub(super) async fn report<S: Store + 'static>(
     Ok(reply(written, &respond))
 }
 
-/// `GET /v1/tasks/{id}/procedure/gate/{step}`: whether the run could pass it now, and why not.
+/// `GET /v1/tasks/{id}/procedure/gate/{step}`: whether the caller could pass it now, and why not.
 pub(super) async fn gate<S: Store + 'static>(
     State(state): State<AppState<S>>,
-    _: Seen,
+    Seen(agent): Seen,
+    Launcher(launcher): Launcher,
     StepPath(task, step): StepPath,
 ) -> ApiResult<Response> {
-    let refused = state.store().check_gate(&task, &step).await?.err();
+    let refused = state
+        .store()
+        .check_gate(&agent, launcher.as_deref(), &task, &step)
+        .await?
+        .err();
     json(&GateView {
         allowed: refused.is_none(),
         reason: refused.map(|why| why.to_string()),

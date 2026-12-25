@@ -509,6 +509,156 @@ pub(super) fn stamped(value: &Value) -> Value {
 /// The instant [`stamped`] puts in place of the database's.
 const STAMP: &str = "1970-01-01T00:00:00Z";
 
+// ---- this repository's own procedure ----------------------------------------------------------
+
+/// Project `uwb` with this repository's `procedures/pr.toml` defined in it, read as the
+/// orchestrator defines it: from a directory that holds `procedures/`.
+fn with_this_repositorys_pr() -> Option<Rig> {
+    let r = Rig::surreal()?;
+    r.add_project("uwb");
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../procedures");
+    let to = r.work().join("procedures");
+    std::fs::create_dir_all(&to).unwrap();
+    for file in ["pr.toml", "pr-audit.md"] {
+        std::fs::copy(from.join(file), to.join(file)).unwrap();
+    }
+    r.json(&[
+        "--project",
+        "uwb",
+        "procedure",
+        "define",
+        "procedures/pr.toml",
+    ]);
+    Some(r)
+}
+
+/// `agent` passes `step` of `uwb-1` with `evidence`; where the run is then.
+#[track_caller]
+fn passes(r: &Rig, agent: &str, step: &str, evidence: &[String]) -> Value {
+    let mut args = vec!["--agent", agent, "step", "pass", "uwb-1", step];
+    for field in evidence {
+        args.extend(["--evidence", field]);
+    }
+    r.json(&args)["procedure"].clone()
+}
+
+/// The environment `rex-agent` gives `agent` for the audit the run awaits, which it claims.
+fn auditing(r: &Rig, agent: &str) -> (String, String) {
+    let audit = task(r, "uwb-1")["procedure"]["awaits"]
+        .as_str()
+        .expect("an audit task")
+        .to_owned();
+    let token = r.claim(agent, &audit);
+    (audit, token)
+}
+
+/// `muster args` as `agent`, holding the audit that `held` names.
+fn as_auditor(r: &Rig, agent: &str, held: &(String, String), args: &[&str]) -> Run {
+    let mut all = vec!["--json", "--agent", agent];
+    all.extend_from_slice(args);
+    r.run_with(
+        &all,
+        "",
+        &[("MUSTER_TASK", &held.0), ("MUSTER_TOKEN", &held.1)],
+    )
+}
+
+#[test]
+fn this_repositorys_pr_procedure_runs_from_claim_to_the_closed_issue() {
+    let Some(r) = with_this_repositorys_pr() else {
+        return;
+    };
+    with_run(&r);
+    let token = r.claim("w-1", "uwb-1");
+    pass_build(&r, &token, H1);
+    passes(&r, "orch", "ci", &[format!("head={H1}")]);
+
+    // The audit is a task whose text the run filled in.
+    let (audit, claim) = auditing(&r, "aud-1");
+    let spawned = task(&r, &audit);
+    assert_eq!(spawned["title"], json!("Audit PR #17: Fix the relay"));
+    assert_eq!(spawned["labels"], json!(["audit"]));
+    let body = spawned["body"].as_str().unwrap();
+    for filled in [
+        "#17 (`fix-relay`, task `uwb-1`, GitHub issue #303)",
+        "git push origin HEAD:fix-relay",
+        &format!("muster step pass uwb-1 audit --evidence head={H1}"),
+    ] {
+        assert!(body.contains(filled), "{filled}: {body}");
+    }
+
+    // The auditor leaves a must-fix finding to the author, and only then pushes what it fixed
+    // (pr-audit.md, 3): the run is back at `build`, and the auditor is an author of the head.
+    let claim = (audit, claim);
+    let failed = as_auditor(
+        &r,
+        "aud-1",
+        &claim,
+        &["step", "fail", "uwb-1", "audit", "--reason", "a race"],
+    );
+    assert_eq!(failed.document()["procedure"]["step"], json!("build"));
+    let reported = as_auditor(
+        &r,
+        "aud-1",
+        &claim,
+        &["step", "head", "uwb-1", "--head", H2],
+    );
+    let run = &reported.document()["procedure"];
+    assert_eq!(run["step"], json!("build"));
+    assert_eq!(run["authors"], json!(["mac:aud-1", "mac:w-1"]));
+
+    // The next round's audit isn't that auditor's to claim; a fresh one passes it.
+    pass_build(&r, &token, H2);
+    passes(&r, "orch", "ci", &[format!("head={H2}")]);
+    let audit = task(&r, "uwb-1")["procedure"]["awaits"].clone();
+    let audit = audit.as_str().unwrap();
+    let refused = r.run(&["--json", "--agent", "aud-1", "claim", audit]);
+    assert_eq!(refused.code, 1, "{refused:?}");
+    assert_eq!(
+        r.run(&["procedure", "gate", "uwb-1", "merge"]).code,
+        1,
+        "not before the audit"
+    );
+    let claim = auditing(&r, "aud-2");
+    let head = format!("head={H2}");
+    let verdict = as_auditor(
+        &r,
+        "aud-2",
+        &claim,
+        &["step", "pass", "uwb-1", "audit", "--evidence", &head],
+    );
+    assert_eq!(verdict.document()["procedure"]["step"], json!("merge"));
+
+    // The merge, by the orchestrator and never the worker, then the issue, which ends the run.
+    assert_eq!(r.run(&["procedure", "gate", "uwb-1", "merge"]).code, 0);
+    let merge = [format!("merge={}", "3".repeat(40)), head];
+    let by_author = r.run(&[
+        "--json",
+        "--agent",
+        "w-1",
+        "step",
+        "pass",
+        "uwb-1",
+        "merge",
+        "--evidence",
+        &merge[0],
+        "--evidence",
+        &merge[1],
+    ]);
+    assert_eq!(by_author.code, 1, "{by_author:?}");
+    assert_eq!(
+        passes(&r, "orch", "merge", &merge)["step"],
+        json!("issue"),
+        "the task isn't done before its issue is closed"
+    );
+    passes(&r, "orch", "issue", &["issue_closed=303".to_owned()]);
+    let done = task(&r, "uwb-1");
+    assert_eq!(
+        (&done["status"], &done["report"]),
+        (&json!("closed"), &json!("Fixed, with tests."))
+    );
+}
+
 // ---- what the CLI decides itself -------------------------------------------------------------
 
 /// `uwb-1`'s task view, as `show` gives it.
