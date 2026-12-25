@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal as _, Stdout, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use jiff::tz::TimeZone;
@@ -23,7 +24,7 @@ use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster_api::{CheckLevel, CheckResult, DoctorReport, Growing, TaskView};
 use muster_core::{BlockedOn, DecisionAddressee, NoticeDetail};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::model::stale_after;
@@ -73,8 +74,14 @@ pub struct Record {
 impl Record {
     fn new(id: &str, why: Why, title: &str, subject: &str, msg: &str) -> Self {
         // One line with no control characters, which would make a terminal refuse the report,
-        // and short enough for its message.
-        let line = |text: &str| NoticeDetail::new(text).as_str().to_owned();
+        // and short enough for its message; and none that turn the text around them, since
+        // agents write it.
+        let line = |text: &str| {
+            let turns = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            NoticeDetail::new(&text.replace(turns, ""))
+                .as_str()
+                .to_owned()
+        };
         Self {
             id: format!("{ROOT}/{id}"),
             why,
@@ -160,6 +167,17 @@ fn waiting(tasks: &[TaskView]) -> Vec<Record> {
     found.into_iter().map(|(_, record)| record).collect()
 }
 
+/// A check's name as a segment of an id. Every check this build knows keeps its own.
+fn segment(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '+' | '-' => c,
+            _ => '-',
+        })
+        .take(SEGMENT)
+        .collect()
+}
+
 /// One check, as the last reads found it.
 #[derive(Debug, Default)]
 struct Check {
@@ -178,16 +196,8 @@ impl Check {
         self.reads = [older, previous, failed.is_some()];
         match (&self.told, failed) {
             (None, Some(detail)) if older || previous => {
-                let id: String = name
-                    .chars()
-                    .map(|c| match c {
-                        'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '+' | '-' => c,
-                        _ => '-',
-                    })
-                    .take(SEGMENT)
-                    .collect();
                 let title = format!("Muster check failed: {name}");
-                let id = format!("health/{id}");
+                let id = format!("health/{name}");
                 let subject = format!("{name} failed");
                 self.told = Some(Record::new(&id, Why::Failed, &title, &subject, detail));
             }
@@ -202,7 +212,7 @@ impl Check {
 pub struct NeedsYou {
     /// The tasks that wait on you, as last read.
     tasks: Vec<Record>,
-    /// Every check seen, by its name.
+    /// Every check seen, by its name as an id has it: two that an id can't tell apart are one.
     checks: BTreeMap<String, Check>,
     /// When every read last succeeded, or when this began.
     answered: Instant,
@@ -230,6 +240,11 @@ impl NeedsYou {
     /// How many records the terminal holds.
     pub fn told(&self) -> usize {
         self.told.len()
+    }
+
+    /// Forgets what the terminal was told, so that the next read tells it all again.
+    pub fn forget(&mut self) {
+        self.told.clear();
     }
 
     /// Takes one poll's answers, or why there was none, and says what to tell the terminal, the
@@ -271,7 +286,7 @@ impl NeedsYou {
                 Growing::Known(check) => check.to_string(),
                 Growing::Unknown(name) => name.clone(),
             };
-            failed.insert(name, &result.detail);
+            failed.insert(segment(&name), &result.detail);
         }
         for name in failed.keys() {
             self.checks.entry(name.clone()).or_default();
@@ -295,7 +310,8 @@ impl NeedsYou {
         if wanted.len() > MOST {
             let more = wanted.split_off(MOST - 1).len();
             let title = format!("{more} more need you");
-            let msg = "muster-ui shows them all";
+            // No screen of the UI has the open decisions yet (GitHub #547).
+            let msg = "muster list --json has every task's block and decisions";
             wanted.push(Record::new("more", Why::Waits, &title, &title, msg));
         }
         wanted
@@ -366,17 +382,25 @@ fn held<T>(pane: &Mutex<T>) -> MutexGuard<'_, T> {
     pane.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Clears the records when a signal ends the program, then ends it as the signal would. A
-/// terminal drops a `blocked` record with its program, but keeps an `error`.
-fn clear_on_signals(pane: &Arc<Mutex<Pane<Stdout>>>) -> std::io::Result<()> {
+/// Clears the records when a signal ends the program, then ends it as the signal would: a
+/// terminal drops a `blocked` record with its program, but keeps an `error`. Says when the
+/// program goes on after it was suspended (Ctrl-Z, `fg`).
+fn hear_signals(pane: &Arc<Mutex<Pane<Stdout>>>) -> std::io::Result<mpsc::Receiver<()>> {
     fn end(signal: i32) -> ! {
         let _ = signal_hook::low_level::emulate_default_handler(signal);
         signal_hook::low_level::exit(1)
     }
-    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+    let mut signals = Signals::new([SIGCONT, SIGHUP, SIGINT, SIGTERM])?;
     let pane = Arc::clone(pane);
+    let (goes_on, resumes) = mpsc::channel();
     thread::spawn(move || {
-        let Some(signal) = signals.forever().next() else {
+        let ending = signals.forever().find(|signal| {
+            if *signal == SIGCONT {
+                let _ = goes_on.send(());
+            }
+            *signal != SIGCONT
+        });
+        let Some(signal) = ending else {
             return;
         };
         thread::spawn(move || {
@@ -388,7 +412,7 @@ fn clear_on_signals(pane: &Arc<Mutex<Pane<Stdout>>>) -> std::io::Result<()> {
         let _ = pane.clear_all();
         end(signal);
     });
-    Ok(())
+    Ok(resumes)
 }
 
 /// Polls `client` every `every` and tells this terminal what needs you, until a signal ends it.
@@ -402,21 +426,30 @@ pub fn run(client: &Client, every: Duration) -> anyhow::Result<()> {
         out,
         tz: TimeZone::system(),
     }));
-    clear_on_signals(&pane).context("listening for signals")?;
+    let resumes = hear_signals(&pane).context("listening for signals")?;
     held(&pane).clear_all().context("writing to the pane")?;
     let patience = stale_after(SignedDuration::try_from(every).unwrap_or(SignedDuration::MAX));
     let patience = Duration::try_from(patience).unwrap_or(Duration::MAX);
     let mut needs_you = NeedsYou::new(Instant::now(), patience);
     // Whether the last line says that nothing needs you.
     let mut calm = false;
+    // Whether to tell it all again.
+    let mut again = false;
     loop {
         let tasks = every_task(client).map_err(|e| e.to_string());
         let doctor = client.read("/doctor", &[]).map_err(|e| e.to_string());
         let answered = tasks.is_ok() && doctor.is_ok();
+        if again {
+            // The shell's prompt dropped the `blocked` records of a suspended program.
+            needs_you.forget();
+        }
         let changes = needs_you.read(tasks, doctor, Instant::now());
         let now = Timestamp::now();
         {
             let mut pane = held(&pane);
+            if again {
+                pane.clear_all().context("writing to the pane")?;
+            }
             pane.tell(&changes, now).context("writing to the pane")?;
             // Said only on an answer: silence isn't calm.
             let none = needs_you.told() == 0;
@@ -426,7 +459,11 @@ pub fn run(client: &Client, every: Duration) -> anyhow::Result<()> {
             }
             calm = none && (calm || answered);
         }
-        thread::sleep(every);
+        again = match resumes.recv_timeout(every) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => bail!("the signals are no longer heard"),
+        };
     }
 }
 

@@ -186,6 +186,11 @@ fn a_failed_check_is_an_error_until_it_recovers() {
     assert_eq!(rig.checks(&odd), ["+health/new-check-- bad"]);
     assert_eq!(rig.checks(&[]), [""; 0]);
     assert_eq!(rig.checks(&[]), ["-health/new-check--"]);
+    // Two that an id can't tell apart are one, not each other's news at every read.
+    let alike = [("new check", "fail", "a"), ("new-check", "fail", "b")];
+    assert_eq!(rig.checks(&alike), [""; 0]);
+    assert_eq!(rig.checks(&alike), ["+health/new-check b"]);
+    assert_eq!(rig.checks(&alike), [""; 0]);
 }
 
 /// A server that stops answering clears nothing, and is an error of its own past the patience.
@@ -209,7 +214,13 @@ fn past_the_limit_one_record_counts_the_rest() {
     assert_eq!(rig.needs_you.told(), MOST);
     board.push(blocked(MOST + 1, "person", "?"));
     let said = rig.tasks(&board);
-    assert_eq!(said, ["-task/app-64", "+more muster-ui shows them all"]);
+    assert_eq!(
+        said,
+        [
+            "-task/app-64",
+            "+more muster list --json has every task's block and decisions"
+        ]
+    );
     assert_eq!(rig.needs_you.told(), MOST);
     let more = &rig.needs_you.told["muster/more"];
     assert_eq!(more.title, "2 more need you");
@@ -242,6 +253,15 @@ fn a_report_is_one_the_protocol_takes() {
              title={title}:msg={msg}\u{1b}\\"
         )
     );
+    // Nor one that would show the rest of its line backwards.
+    let turned = Record::new(
+        "health/x",
+        Why::Failed,
+        "a\u{202e}b",
+        "x",
+        "c\u{2066}d\u{2069}",
+    );
+    assert_eq!((turned.title.as_str(), turned.msg.as_str()), ("ab", "cd"));
     let long = "🦀".repeat(3000);
     let record = Record::new("health/x", Why::Failed, &long, &long, &long);
     assert!(record.title.len() <= TITLE_BYTES && record.title.ends_with("🦀…"));

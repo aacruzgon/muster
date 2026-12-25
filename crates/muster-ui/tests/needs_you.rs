@@ -31,6 +31,10 @@ struct Run {
 
 impl Run {
     fn start(board: &Board) -> Self {
+        Self::start_every(board, "1s")
+    }
+
+    fn start_every(board: &Board, every: &str) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let served = Arc::clone(board);
@@ -53,7 +57,7 @@ impl Run {
         let child = Command::new(env!("CARGO_BIN_EXE_muster-ui"))
             .env_clear()
             .env("XDG_CONFIG_HOME", dir.path())
-            .args(["needs-you", "--every", "1s"])
+            .args(["needs-you", "--every", every])
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio())
@@ -93,15 +97,28 @@ impl Run {
         }
     }
 
-    /// Sends SIGTERM and answers the signal the program ended by.
-    fn end(&mut self) -> Option<i32> {
-        kill_process(Pid::from_child(&self.child), Signal::TERM).unwrap();
+    fn count(&self, what: &str) -> usize {
+        self.sent().matches(what).count()
+    }
+
+    /// Waits until the last thing sent is that every record is cleared.
+    fn until_all_cleared(&self) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !self.sent().ends_with(CLEAR_ALL) {
+            assert!(Instant::now() < end, "{:?}", self.sent());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Sends `signal` and answers the signal the program ended by.
+    fn end(&mut self, signal: Signal) -> Option<i32> {
+        kill_process(Pid::from_child(&self.child), signal).unwrap();
         let end = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status.signal();
             }
-            assert!(Instant::now() < end, "SIGTERM didn't end it");
+            assert!(Instant::now() < end, "{signal:?} didn't end it");
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -188,18 +205,61 @@ fn the_records_follow_the_server_and_go_with_the_program() {
     assert!(!sent.contains(&over("task/uwb-142")), "{sent:?}");
     assert_eq!(sent.matches(&waits("uwb-142")).count(), 1, "{sent:?}");
 
-    assert_eq!(run.end(), Some(Signal::TERM.as_raw()));
+    // Said once, when there is nothing left, and not again at each poll.
+    let calm = "nothing needs you; asking every 1 second\r\n";
+    assert_eq!(run.count(calm), 0, "{:?}", run.sent());
+    *board.lock().unwrap() = (json!([]), json!([]));
+    run.until(calm);
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(run.count(calm), 1, "{:?}", run.sent());
+
+    assert_eq!(run.end(Signal::TERM), Some(Signal::TERM.as_raw()));
+    run.until_all_cleared();
+}
+
+/// Ctrl-C and a closed terminal clear the records too, an `error` above all: a terminal keeps
+/// that one after its program.
+#[test]
+fn every_signal_that_ends_it_clears_the_records() {
+    for signal in [Signal::INT, Signal::HUP] {
+        let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
+        let mut run = Run::start(&board).read();
+        run.until("muster/task/mus-61:state=blocked");
+        assert_eq!(run.end(signal), Some(signal.as_raw()));
+        run.until_all_cleared();
+    }
+}
+
+/// The prompt of the shell that suspended it dropped its `blocked` records: it tells them again
+/// as soon as it goes on, not at its next poll.
+#[test]
+fn a_resumed_run_tells_its_records_again_at_once() {
+    let board: Board = Arc::new(Mutex::new((json!(tasks()), json!([]))));
+    let run = Run::start_every(&board, "1h").read();
+    let waits = "muster/task/mus-61:state=blocked";
+    // The last of the first poll's lines, so that it is waiting when it is stopped.
+    run.until(waits);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(run.count(waits), 1);
+    let pid = Pid::from_child(&run.child);
+    kill_process(pid, Signal::STOP).unwrap();
+    kill_process(pid, Signal::CONT).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
-    while !run.sent().ends_with(CLEAR_ALL) {
+    while run.count(waits) < 2 {
         assert!(Instant::now() < end, "{:?}", run.sent());
         thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(run.count(CLEAR_ALL), 2, "{:?}", run.sent());
 }
 
 /// A pane that takes nothing holds the program in a write: a signal still ends it.
 #[test]
 fn a_stalled_pane_doesnt_keep_a_signal_from_ending_it() {
-    let one = tasks().into_iter().find(|t| t["id"] == "mus-61").unwrap();
+    // The fixture has a closed mus-61 too, which waits on nobody.
+    let one = tasks()
+        .into_iter()
+        .find(|t| t["id"] == "mus-61" && t["blocked"]["on"] == "person")
+        .unwrap();
     let many: Vec<Value> = (1..=60)
         .map(|n| {
             let mut task = one.clone();
@@ -214,5 +274,9 @@ fn a_stalled_pane_doesnt_keep_a_signal_from_ending_it() {
     let mut first = [0_u8; 8];
     run.master.read_exact(&mut first).unwrap();
     thread::sleep(Duration::from_secs(2));
-    assert_eq!(run.end(), Some(Signal::TERM.as_raw()));
+    assert_eq!(run.end(Signal::TERM), Some(Signal::TERM.as_raw()));
+    // It was held in the middle of its reports, or this proves nothing.
+    let run = run.read();
+    run.until("muster/task/app-1:state=blocked");
+    assert_eq!(run.count("muster/task/app-60:"), 0, "{:?}", run.sent());
 }
