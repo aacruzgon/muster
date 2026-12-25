@@ -185,6 +185,20 @@ An event too large for the archive job, saved by hand
 `archive-event-<ID>.json.age` with `archive-event-<ID>.manifest.json`, which gives its `file` and
 `sha256`, all that the copy to the P7 needs.
 
+Monthly table compaction receipt (`compaction.json`, written by `archive-events` after
+`ALTER TABLE task COMPACT; ALTER TABLE note COMPACT;`, read by `muster doctor`):
+
+```json
+{
+  "duration_seconds": 62.14,
+  "tables": ["task", "note"],
+  "time": "2026-12-09T02:01:02Z"
+}
+```
+
+`archive-events` and `muster-backup` share `.backup.lock` in `MUSTER_EXPORT_DIR` so compaction
+never overlaps the hourly export; neither file is copied to the P7 or pruned by retention.
+
 ## Tests
 
 ```sh
