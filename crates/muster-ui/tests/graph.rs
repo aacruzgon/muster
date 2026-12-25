@@ -552,7 +552,7 @@ fn from_100_to_149_columns_p_shows_the_panel() {
     for cols in [100, 120, 149] {
         let without = page(&s, cols, &Options::default());
         hasnt(&without, "CRITICAL PATH");
-        for key in [" c  path", " p  panel"] {
+        for key in [" c ", " p "] {
             has(&without, key);
         }
         let options = Options {

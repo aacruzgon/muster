@@ -609,6 +609,25 @@ impl<'a> Model<'a> {
         })
     }
 
+    /// What a detail screen says of task `id`'s notes when they aren't as of now: those of
+    /// its `full` read when a later one failed, or without one the poll's
+    /// ([`Model::busy_notes`]).
+    pub fn old_notes(&self, id: &TaskId, full: bool) -> Option<String> {
+        if !full {
+            return self.busy_notes(id, false);
+        }
+        let at = self.kept_until(id)?;
+        let clock = self.clock(at);
+        Some(format!(
+            "notes as of {clock} (the last read of them failed)"
+        ))
+    }
+
+    /// Up to when task `id`'s full read was current, when a later one failed.
+    pub fn kept_until(&self, id: &TaskId) -> Option<Timestamp> {
+        self.snapshot.dossiers.as_ref()?.as_of.get(id).copied()
+    }
+
     /// What a card says task `item` holds: the open tasks it blocks, with when its links
     /// were read if that was an earlier poll, or that they weren't read. `none` is said
     /// when they were read and it blocks nothing.

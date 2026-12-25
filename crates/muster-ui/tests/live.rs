@@ -47,9 +47,67 @@ struct Server {
     /// The `GET /v1/status` answered: one a poll.
     #[cfg(target_os = "linux")]
     polls: Arc<AtomicUsize>,
+    inbox: Arc<Mutex<Inbox>>,
+}
+
+/// Your inbox as the server has it, none at all until a test gives it one.
+#[derive(Default)]
+struct Inbox {
+    /// Every notice, oldest first.
+    notices: Vec<Value>,
+    /// Your read position.
+    read: u64,
+    /// The server refuses to move it.
+    refuses: bool,
+    /// No poll is answered once the position has moved, until this is unset.
+    holds_polls: bool,
+    /// Each request about it: its first line, its headers in lower case, and its body.
+    seen: Vec<(String, String, String)>,
+}
+
+impl Inbox {
+    /// Answers `method` on `path` with `query`, or none for a path that isn't the inbox's.
+    fn answer(&mut self, method: &str, path: &str, query: &str, body: &str) -> Option<Value> {
+        match (method, path) {
+            _ if self.notices.is_empty() => None,
+            ("GET", "/v1/inbox") => {
+                let after = query.strip_prefix("after=").and_then(|n| n.parse().ok());
+                let after = after.unwrap_or(self.read);
+                let newer = |n: &&Value| n["number"].as_u64().is_some_and(|n| n > after);
+                let notices: Vec<&Value> = self.notices.iter().filter(newer).collect();
+                Some(json!({ "notices": notices, "read": self.read, "more": false }))
+            }
+            ("POST", "/v1/inbox/read") if !self.refuses => {
+                let body: Value = serde_json::from_str(body).expect("JSON");
+                self.read = self.read.max(body["through"].as_u64().expect("a number"));
+                Some(json!({ "read": self.read }))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Server {
+    /// The server with the fixture's board and your unread notices.
+    fn with_inbox() -> Self {
+        let server = Self::busy();
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/since-you-left.json")).unwrap();
+        let page = &fixture["you"]["inbox"]["answered"];
+        {
+            let mut inbox = server.inbox();
+            inbox
+                .notices
+                .clone_from(page["notices"].as_array().unwrap());
+            inbox.read = page["read"].as_u64().unwrap();
+        }
+        server
+    }
+
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().expect("not poisoned")
+    }
+
     fn start() -> Self {
         Self::with(false, 0)
     }
@@ -76,14 +134,23 @@ impl Server {
         let polls = Arc::new(AtomicUsize::new(0));
         let (gone, seen) = (Arc::clone(&down), Arc::clone(&connections));
         let asked = Arc::clone(&polls);
+        let inbox = Arc::<Mutex<Inbox>>::default();
+        let yours = Arc::clone(&inbox);
         // Comment lines, which the view reads past: as heavy as they are, they say nothing.
         let metrics = "# nothing to see\n".repeat(metrics / 17);
+        let (fixture, metrics) = (Arc::new(fixture), Arc::new(metrics));
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 seen.fetch_add(1, Ordering::SeqCst);
-                if !gone.load(Ordering::SeqCst) {
-                    let _ = answer(stream, &fixture, tasks, &metrics, &asked);
+                if gone.load(Ordering::SeqCst) {
+                    continue;
                 }
+                let (fixture, metrics) = (Arc::clone(&fixture), Arc::clone(&metrics));
+                let (asked, yours) = (Arc::clone(&asked), Arc::clone(&yours));
+                // On its own, so that a poll held up holds up nothing else.
+                thread::spawn(move || {
+                    let _ = answer(stream, &fixture, tasks, &metrics, &asked, &yours);
+                });
             }
         });
         Self {
@@ -92,31 +159,66 @@ impl Server {
             connections,
             #[cfg(target_os = "linux")]
             polls,
+            inbox,
         }
     }
 }
 
-/// Answers one `GET`: an empty board (the fixture's, with `tasks`), the fixture's status
-/// and doctor, `metrics` when there are any, and "not found" for what the view can do
-/// without.
+/// Answers one request: `inbox`'s own, and to a `GET` an empty board (the fixture's, with
+/// `tasks`), the fixture's status and doctor, `metrics` when there are any, and "not found"
+/// for what the view can do without.
 fn answer(
     stream: TcpStream,
     fixture: &Value,
     tasks: bool,
     metrics: &str,
     polls: &AtomicUsize,
+    inbox: &Mutex<Inbox>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
     reader.read_line(&mut request)?;
-    let mut header = String::new();
-    while reader.read_line(&mut header)? > 0 && !header.trim_end().is_empty() {
-        header.clear();
+    let mut headers = String::new();
+    while reader.read_line(&mut headers)? > 0 && !headers.ends_with("\r\n\r\n") {
+        if headers == "\r\n" {
+            break;
+        }
     }
-    let target = request.split_whitespace().nth(1).unwrap_or_default();
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let headers = headers.to_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok());
+    let mut sent = vec![0_u8; length.unwrap_or(0)];
+    reader.read_exact(&mut sent)?;
+    let sent = String::from_utf8_lossy(&sent).into_owned();
+    let mut words = request.split_whitespace();
+    let method = words.next().unwrap_or_default();
+    let target = words.next().unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/v1/status" {
         polls.fetch_add(1, Ordering::SeqCst);
+        let held = || {
+            let inbox = inbox.lock().expect("not poisoned");
+            inbox.holds_polls
+                && inbox
+                    .seen
+                    .iter()
+                    .any(|(first, ..)| first.starts_with("POST"))
+        };
+        while held() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let yours = {
+        let mut inbox = inbox.lock().expect("not poisoned");
+        if path.starts_with("/v1/inbox") {
+            let seen = (request.clone(), headers, sent.clone());
+            inbox.seen.push(seen);
+        }
+        inbox.answer(method, path, query, &sent)
+    };
+    if let Some(yours) = yours {
+        return reply(stream, "200 OK", "application/json", &yours.to_string());
     }
     if path == "/metrics" && !metrics.is_empty() {
         return reply(stream, "200 OK", "text/plain", metrics);
@@ -412,6 +514,24 @@ impl View {
 
     fn key(&mut self, key: u8) {
         self.master.write_all(&[key]).expect("written");
+    }
+
+    /// Clicks where the screen has `text`, the first place it does.
+    fn click(&mut self, text: &str) {
+        self.click_after("", text);
+    }
+
+    /// Clicks on `text` after `before` on the same row, the first place the screen has them.
+    fn click_after(&mut self, before: &str, text: &str) {
+        let screen = screen(&self.out(), PANE);
+        let place = screen.lines().enumerate().find_map(|(y, line)| {
+            let from = line.find(before)?;
+            let x = from + line[from..].find(text)?;
+            Some((line[..x].chars().count() + 1, y + 1))
+        });
+        let (x, y) = place.unwrap_or_else(|| panic!("no {text:?} to click:\n{screen}"));
+        let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+        self.master.write_all(click.as_bytes()).expect("written");
     }
 
     /// How the view ended, which it must within `within`.
@@ -904,6 +1024,122 @@ fn a_stalled_pane_keeps_neither_the_polls_it_missed_nor_a_processor_busy() {
     view.shows("can't vouch", Duration::from_secs(30));
     view.key(b'q');
     let status = view.ended(Duration::from_secs(10), "q after a stall");
+    assert!(status.success(), "{status:?}");
+    view.gave_the_pane_back();
+}
+
+/// Your inbox is read from the UI, by key and by click: the position moves on the server, as
+/// you and not as a passive read, and the count follows at once, with no poll answered since.
+#[test]
+fn notices_are_marked_read_on_the_server_by_key_and_by_click() {
+    let within = Duration::from_secs(30);
+    let server = Server::with_inbox();
+    server.inbox().holds_polls = true;
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", within);
+    view.key(b'4');
+    view.shows("21 unread as 8 items", within);
+    // The oldest alone.
+    view.key(b'n');
+    view.key(b'm');
+    view.shows("20 unread as 7 items · read to #1871", within);
+    // Up to one of them, on its own mark: the group's row ends with it.
+    view.click_after("#1892", "✓");
+    view.shows("as 4 items · read to #1969", within);
+    // All of the rest, once that is confirmed.
+    view.click("✓ all read");
+    view.shows("notices read?", within);
+    assert_eq!(server.inbox().read, 1969);
+    view.click_after(" read?", " no");
+    view.shows("next unread", within);
+    view.click("✓ all read");
+    view.shows("notices read?", within);
+    view.click_after(" read?", " yes");
+    view.shows("nothing unread", within);
+    server.inbox().holds_polls = false;
+    assert_eq!(server.inbox().read, 2011);
+    // The next polls agree with it.
+    let polled = server.inbox().seen.len();
+    until("no poll read the inbox", || {
+        server.inbox().seen.len() > polled + 2
+    });
+    view.shows("nothing unread", within);
+
+    let inbox = server.inbox();
+    let (posts, gets): (Vec<_>, Vec<_>) = inbox
+        .seen
+        .iter()
+        .partition(|(first, ..)| first.starts_with("POST"));
+    let through: Vec<Value> = posts
+        .iter()
+        .map(|(.., body)| serde_json::from_str(body).expect("JSON"))
+        .collect();
+    let numbers = [1871, 1969, 2011].map(|n| json!({ "through": n }));
+    assert_eq!(through, numbers);
+    for (first, headers, _) in &posts {
+        assert!(first.starts_with("POST /v1/inbox/read "), "{first}");
+        assert!(headers.contains("muster-agent: mac:human\r\n"), "{headers}");
+        assert!(headers.contains("idempotency-key: "), "{headers}");
+        assert!(!headers.contains("passive"), "{headers}");
+    }
+    for (_, headers, _) in &gets {
+        assert!(headers.contains("muster-agent-passive: true"), "{headers}");
+    }
+}
+
+/// A position the server doesn't move is said, and the inbox stays as it was.
+#[test]
+fn a_mark_the_server_refuses_is_said_and_changes_nothing() {
+    let within = Duration::from_secs(30);
+    let server = Server::with_inbox();
+    server.inbox().refuses = true;
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", within);
+    view.key(b'4');
+    view.shows("21 unread as 8 items", within);
+    view.click("✓ all read");
+    view.shows("Mark 21 notices read?", within);
+    view.key(b'\r');
+    view.shows("nothing marked read: not here", within);
+    view.shows("21 unread as 8 items · read to #1870", within);
+    assert_eq!(server.inbox().read, 1870);
+}
+
+/// The whole way round by the mouse alone: the tabs, a notice's task and check and back from
+/// each, the text form and back, and out.
+#[test]
+fn the_mouse_alone_goes_everywhere_and_quits() {
+    let within = Duration::from_secs(30);
+    let server = Server::with_inbox();
+    let mut view = View::start(&server, PANE).read();
+    view.shows("● live", within);
+    for (tab, address) in [
+        ("2 Graph", "@graph"),
+        // Without images the graph is its text form, whose key row has the other views.
+        (" 3 ", "@agents"),
+        ("5 Health", "@health"),
+        ("6 Debrief", "@debrief"),
+        ("4 Inbox", "@inbox"),
+    ] {
+        view.click(tab);
+        view.shows(address, within);
+    }
+    view.shows("21 unread as 8 items", within);
+    view.click("#2004");
+    view.shows("@mus-61", within);
+    view.click("esc");
+    view.shows("@inbox", within);
+    view.click("#2011");
+    view.shows("› ", within);
+    view.shows("@health", within);
+    view.click("esc");
+    view.shows("@inbox", within);
+    view.click("t  text");
+    view.shows("muster 4 Inbox", within);
+    view.click("1  overview");
+    view.shows("@overview", within);
+    view.click(" q ");
+    let status = view.ended(Duration::from_secs(5), "a click on q");
     assert!(status.success(), "{status:?}");
     view.gave_the_pane_back();
 }

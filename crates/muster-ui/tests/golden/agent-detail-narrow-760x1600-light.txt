@@ -54,4 +54,4 @@
  reader.
 
  HEARTBEAT  turns and tokens: not recorded
-  esc      j k      o      q   @agent/mac:r4-notifier
+  esc   j k   o   t   r   q    @agent/mac:r4-notifier

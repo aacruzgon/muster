@@ -54,4 +54,4 @@
  by time across tasks: GET /v1/events?since=
  (DESIGN.md §8, item 4)
 
-  1  overview    q  quit      at @debrief?since=13:05
+  1   2   3   4   5   t   r   q  @debrief?since=13:05

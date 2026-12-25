@@ -54,4 +54,4 @@
                                │                                             ○ uwb-148
                                │ +18 open in 1 more band with nothing on the frontier
                                │ ◀ closed work folds into its epic band · e expands                                                                      ↓ +5 more · j
-  1  overview    4  inbox    5  health    6  debrief    +  more hops    -  fewer    c  critical path    e  expand    j  down    k  up    t  text form    q  quit    @graph
+  +  more hops    -  fewer    c  critical path    e  expand    j  down    k  up    t  text form    r  read now    q  quit                                        at @graph
