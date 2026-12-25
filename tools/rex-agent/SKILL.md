@@ -422,14 +422,15 @@ them; its README says what each needs).
   `OSC7577_TOKEN`, removes the token from the environment and execs the worker. After a Rex
   server restart, Rex reopens the pane with `rex-agent resume NAME`, trusted by the rule
   `resume.trust.rex-agent` (in `agents.lua`, or your own `init.lua`; `rex config check` lists it). `resume` points
-  `meta.json` at the new pane (`rex whoami`), restarts trust-watch and the Codex watcher,
+  `meta.json` at its pane (`rex whoami`), restarts trust-watch and the Codex watcher,
   reports itself again and execs `claude … --resume <id>` / `codex resume <thread>` with the
   original `meta.launch` (hooks, model, env). Why a wrapper: Claude's own record is
   `claude --resume <id>` under Rex's built-in rule, which drops `REX_AGENT_RUN` and with it
   every worker hook. Check a worker's record: `rex block call -s S -b B program_resume_records`
   (`"trusted": true, "rule": "rex-agent"`). Workers spawned before this change have no record:
   `revive` them. Tested with a Codex worker: record trusted, killed by pid, revived through
-  `resume`, recalled its first reply. A real server restart was not yet tested.
+  `resume`, recalled its first reply. Real server restarts (a stop, a kill, an upgrade, a rollback)
+  are tested with stand-ins for the agents' programs (#1008).
 - **`rex-agent revive [NAME...] [-n]`:** the fallback when Rex didn't restore a worker (an
   older worker, a closed tab, a rejected record). It closes a tab that came back as a plain
   shell and opens a new one running `rex-agent resume NAME` (above). Without names it revives
@@ -876,7 +877,7 @@ left out, not refused: `rex-agent config` lists it under `ignored`. Accounts sta
   has the history, and `hook-*.json` holds the last input each hook received.
 - A worker stuck at `working` with no progress: capture its pane to see what it's doing.
 - `exited`: the pane or `claude` is gone. Its last report, if any, is still in `result.md`.
-- After a Rex restart, tabs come back as plain shells with new IDs. `close` then finds a worker's
-  tab by its name, and says so; it closes nothing if two tabs share the name. A reopened split
-  pane loses its label, so `close` reports it as gone and you close it in Rex.
+- After a Rex restart a pane keeps its ID, and a worker Rex didn't resume is a plain shell in it:
+  `rex-agent revive` brings it back. If a worker's recorded tab is gone, `close` looks for one with
+  its name, and says so; it closes nothing if two tabs share the name.
 - A finished run's name can't be reused. Pick a new name, or delete its run folder.

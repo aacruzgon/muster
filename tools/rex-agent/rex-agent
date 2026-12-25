@@ -7141,9 +7141,9 @@ def session_layout(session):
 
 def close_worker_pane(meta, name):
     """Close the worker's tab or pane; return a note for close's message ("" when all went as
-    recorded). When Rex restarts it reopens every tab as a plain shell with new window and block
-    IDs, so the IDs in meta.json no longer match; the tab keeps its label, the worker's name, so a
-    tab is then found by name. A pane reopened in a split loses its label and isn't guessed at."""
+    recorded). Rex keeps a pane's ID across a server restart (#1008). Where meta.json names a tab
+    that is gone all the same (the worker was moved or reopened by hand), one labelled with the
+    worker's name is taken for it; a split pane has no such tab and isn't guessed at."""
     session = meta["session"]
     layout = session_layout(session)
     if layout is None:
@@ -7167,7 +7167,7 @@ def close_worker_pane(meta, name):
                  if w.get("label") == name and w.get("window_id") != own_window]
         if len(found) == 1:
             rex("window", "close", "-s", session, found[0], check=False)
-            return " (its tab had a new ID, as after a Rex restart; closed the tab named %s)" % name
+            return " (its recorded tab is gone; closed the one named %s)" % name
         if not found:
             return " (no tab named %s is open)" % name
         return " (%d tabs are named %s, so none was closed; close the right one in Rex)" % (
@@ -7175,8 +7175,7 @@ def close_worker_pane(meta, name):
     if meta.get("block") in block_ids:
         rex("block", "close", "-s", session, meta["block"], check=False)
         return ""
-    return " (its pane %s is gone; if Rex restarted, a reopened pane may be left: close it in Rex)" % (
-        meta.get("block"))
+    return " (its pane %s is gone)" % meta.get("block")
 
 
 SHELLS = {"zsh", "bash", "sh", "fish", "dash", "-zsh", "-bash", "login"}
@@ -7347,8 +7346,8 @@ def cmd_revive(a):
                           % (name, revive_release(name, d, a)))
                     continue
             windows, blocks = layout
-            # After a restart Rex reopens the worker's tab as a plain shell with new IDs and the
-            # same label: close it, but only if all it runs is a shell.
+            # A worker Rex didn't resume after a restart has left its tab, with the same label and
+            # pane ID, as a plain shell (#1008): close it, but only if all it runs is a shell.
             own = os.environ.get("REX_BLOCK")
             for w in windows:
                 if w.get("label") != name or w.get("window_id") == meta.get("window") and pane_alive(meta):
