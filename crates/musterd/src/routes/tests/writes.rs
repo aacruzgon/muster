@@ -86,8 +86,32 @@ async fn a_task_is_created_with_every_field_and_its_edges() {
     assert_eq!(status_of(&task), "open");
     assert!(task.get("claim").is_none());
     let shown = app.get("/tasks/uwb-3").await;
+    assert_eq!(shown.json()["task"], task);
     let links = shown.json()["links"].clone();
     assert_eq!(links.as_array().unwrap().len(), 2, "{links}");
+}
+
+#[tokio::test]
+async fn a_task_says_which_agent_created_it_and_a_body_cant() {
+    let app = App::new();
+    app.project().await;
+    let create = |body: Value| Req::write(Method::Post, "/tasks", &body).agent("mac:opener");
+    let body = json!({"project": "uwb", "title": "Ranging"});
+    let created = app.send(create(body.clone()).key("\"c1\"")).await;
+    created.expect(StatusCode::CREATED);
+    assert_eq!(created.json()["created_by"], "mac:opener");
+    // Another agent's claim doesn't change it, and every view carries it.
+    app.claim("mac:worker", &"uwb-1".parse().unwrap()).await;
+    let shown = app.get("/tasks/uwb-1").await.json();
+    assert_eq!(shown["task"]["created_by"], "mac:opener");
+    assert_eq!(shown["task"]["claim"]["agent"], "mac:worker");
+    let listed = app.get("/tasks?project=uwb").await.json();
+    assert_eq!(listed["tasks"][0]["created_by"], "mac:opener");
+    // It is the caller's identity, never a field of the request.
+    let mut forged = body;
+    forged["created_by"] = json!("mac:somebody");
+    let refused = app.send(create(forged).key("\"c2\"")).await;
+    refused.expect_problem(ExitCode::BadInput);
 }
 
 #[tokio::test]

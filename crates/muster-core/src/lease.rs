@@ -843,6 +843,7 @@ mod tests {
             claim_epoch: epoch(e),
             defer_until: None,
             rev: Revision::FIRST,
+            created_by: None,
             created_at: t("2026-11-24T00:00:00Z"),
             updated_at: t("2026-11-24T00:00:00Z"),
         })

@@ -2,7 +2,7 @@
   ◆ 2 need you     overview › mus-74
 
  ✓ mus-74  K11: the notices contract
-    closed · done   p1   contract   lane:core   phase:3   epic mus-70 Phase 3   16:12 today   evidence: 4 of 7 rungs
+    closed · done   p1   contract   lane:core   phase:3   epic mus-70 Phase 3   16:12 today   evidence: 4 of 7 rungs   created by mac:alancruz-ad
 
  BRIEF b: the whole task ──────────────────────────────────────── │PROVENANCE how this is backed ────────────────────────────── │LINKS ───────────────────────────────────
  The notices contract (docs/notices.md, ADR 0006): in             │                                                             │parent      ◌ mus-70 Phase 3

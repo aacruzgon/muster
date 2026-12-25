@@ -56,6 +56,7 @@ fn parts(id: &str, body: &str) -> muster_core::TaskParts {
         claim_epoch: muster_core::ClaimEpoch::NEVER,
         defer_until: None,
         rev: Revision::FIRST,
+        created_by: None,
         created_at: at(),
         updated_at: at(),
     }

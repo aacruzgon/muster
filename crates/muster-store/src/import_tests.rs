@@ -240,6 +240,53 @@ fn background_import_and_idle_rereads_fit_a_tiny_reply_limit() {
     });
 }
 
+/// A task from before migration 0018 has no creator, reads and changes as before, and none is
+/// made up from its `created` event.
+#[test]
+fn a_task_from_before_creators_were_recorded_has_none() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let before = crate::schema::MIGRATIONS
+            .iter()
+            .position(|m| m.name() == "0018_task_created_by")
+            .unwrap();
+        let _ = migrate::migrate_with(
+            &admin,
+            &crate::schema::MIGRATIONS[..before],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server
+            .sql(
+                "CREATE project:old SET name = 'Old', next_number = 2; \
+                 CREATE task:['old', 1] SET project = project:old, title = 'Legacy'; \
+                 CREATE event SET task = task:['old', 1], task_rev = 1, task_seq = 0, \
+                   actor = 'mac:a', machine = 'mac', verb = 'created', at = time::now(), \
+                   after = { status: 'open' };",
+            )
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let id: TaskId = "old-1".parse().unwrap();
+        assert_eq!(store.task(&id).await.unwrap().created_by, None);
+        server
+            .sql("UPDATE task:['old', 1] SET priority = 1, rev += 1")
+            .await
+            .unwrap();
+        let task = store.task(&id).await.unwrap();
+        assert_eq!((task.priority.get(), task.created_by), (1, None));
+    });
+}
+
 /// An upgrade must preserve old event ids/stamps and compact old imports too. The offline
 /// migration may read the old import once; the server's reader must fit a 4 KiB reply limit.
 #[test]

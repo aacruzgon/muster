@@ -126,11 +126,11 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
         let labels: Vec<&str> = t.labels.iter().map(String::as_str).collect();
         writeln!(out, "  labels    {}", labels.join(", "))?;
     }
-    writeln!(
-        out,
-        "  created   {}\n  updated   {}",
-        t.created_at, t.updated_at
-    )?;
+    write!(out, "  created   {}", t.created_at)?;
+    if let Some(by) = &t.created_by {
+        write!(out, " by {by}")?;
+    }
+    writeln!(out, "\n  updated   {}", t.updated_at)?;
     if let Some(last) = &t.last_claim {
         write!(
             out,
