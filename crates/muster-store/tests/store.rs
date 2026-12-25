@@ -17,7 +17,12 @@ use muster_store::{ConnectOptions, Connection, Credentials, SchemaVersion, Store
 use runtime::run;
 
 fn mem() -> ConnectOptions {
-    ConnectOptions::new("mem://", "muster", "main", Credentials::Unauthenticated)
+    muster_testkit::surreal::patient(ConnectOptions::new(
+        "mem://",
+        "muster",
+        "main",
+        Credentials::Unauthenticated,
+    ))
 }
 
 async fn store() -> SurrealStore {

@@ -57,7 +57,7 @@ const ORCH: &str = "mac:alancruz-ad";
 // ---------------------------------------------------------------------------------------------
 
 fn as_user(address: &str, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{address}"),
         NAMESPACE,
         DATABASE,
@@ -65,7 +65,7 @@ fn as_user(address: &str, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A migrated server with project `uwb`, and a store on it as `musterd`; `None` to skip.

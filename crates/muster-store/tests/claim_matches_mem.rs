@@ -43,7 +43,7 @@ const TASKS: u32 = 4;
 const CASES: u32 = 20;
 
 fn as_user(address: &str, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{address}"),
         NAMESPACE,
         DATABASE,
@@ -51,7 +51,7 @@ fn as_user(address: &str, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 fn t0() -> Timestamp {

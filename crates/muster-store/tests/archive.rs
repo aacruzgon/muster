@@ -89,7 +89,12 @@ impl Writer {
 }
 
 async fn embedded_store() -> SurrealStore {
-    let options = ConnectOptions::new("mem://", "muster", "main", Credentials::Unauthenticated);
+    let options = muster_testkit::surreal::patient(ConnectOptions::new(
+        "mem://",
+        "muster",
+        "main",
+        Credentials::Unauthenticated,
+    ));
     let conn = Connection::open(&options).await.unwrap();
     let _ = migrate::migrate(&conn).await.unwrap();
     SurrealStore::from_connection(conn, options).await.unwrap()
@@ -633,7 +638,7 @@ fn the_archive_keeps_a_tasks_newest_run_and_decision_events() {
 }
 
 fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -641,7 +646,7 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// Reply limit used by the large-event archive tests, matching `reply_cap.rs`: 1 MiB instead

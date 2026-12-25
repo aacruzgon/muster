@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use muster_core::{Actor, ExitCode, Status, SystemActor, TaskId};
-use muster_store::Store;
+use muster_store::{Store, SurrealStore};
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{Provision, ScratchServer, Storage};
 use serde_json::json;
 
-use super::{Rig, agent, chain, claim, migrated, new_task, project, rows, server, store, task};
+use super::{
+    Rig, agent, chain, claim, migrated, new_task, project, rows, server, store, store_options, task,
+};
 use crate::admin::Admin;
 use crate::admin::error::AdminError;
 use crate::admin::socket::SocketError;
@@ -208,8 +210,12 @@ async fn a_store_failure_reaches_the_command_with_its_exit_code() {
     };
     let rig = Rig::of(&server);
     rig.run(Admin::Migrate).await.ok();
-    let store = Arc::new(store(&rig, &server).await);
-    let state = AppState::new(store, rig.loaded());
+    // With production's deadline: it is what ends the call on a server that is gone, well
+    // within the command's own wait.
+    let store = SurrealStore::open(store_options(&rig, &server))
+        .await
+        .unwrap();
+    let state = AppState::new(Arc::new(store), rig.loaded());
     let _served = rig.serve(state, Arc::new(MachineTokens::default())).await;
     server.kill().unwrap();
     let error = rig.run(OVER_SOCKET).await.err();

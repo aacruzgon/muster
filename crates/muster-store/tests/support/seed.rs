@@ -158,7 +158,7 @@ pub(crate) async fn event(server: &ScratchServer, e: &HistoryEntry, machine: &st
 }
 
 pub(crate) fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
-    ConnectOptions::new(
+    muster_testkit::surreal::patient(ConnectOptions::new(
         format!("ws://{}", server.address()),
         NAMESPACE,
         DATABASE,
@@ -166,7 +166,7 @@ pub(crate) fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
             username: login.username.clone(),
             password: Password::new(login.password.clone()),
         },
-    )
+    ))
 }
 
 /// A migrated `memory` server and the store, signed in as `musterd`; `None` to skip.

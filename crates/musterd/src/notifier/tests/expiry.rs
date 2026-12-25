@@ -23,7 +23,7 @@ use crate::push::{PUSH_TIMEOUT, Pusher};
 async fn scratch() -> Option<(ScratchServer, SurrealStore)> {
     let server = ScratchServer::start_or_skip(Storage::SurrealKv).await?;
     let options = |login: &Login| {
-        ConnectOptions::new(
+        muster_testkit::surreal::patient(ConnectOptions::new(
             format!("ws://{}", server.address()),
             NAMESPACE,
             DATABASE,
@@ -31,7 +31,7 @@ async fn scratch() -> Option<(ScratchServer, SurrealStore)> {
                 username: login.username.clone(),
                 password: Password::new(login.password.clone()),
             },
-        )
+        ))
     };
     let admin = Connection::open(&options(server.muster_admin().unwrap()))
         .await
