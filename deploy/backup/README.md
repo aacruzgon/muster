@@ -196,10 +196,10 @@ Monthly table compaction receipt (`compaction.json`, written by `archive-events`
 }
 ```
 
-When an attempt fails or is skipped, `archive-events` preserves any earlier successful `time`,
-`duration_seconds` and `tables` (or writes `"time": null` if no run has succeeded yet) and adds
-`last_attempt` (`time`, `status`, `detail`) so `muster doctor` warns immediately; the next
-successful compaction clears `last_attempt`. `archive-events` and `muster-backup` share
+When an attempt fails, is skipped or is stopped by a signal, `archive-events` preserves any
+earlier successful `time`, `duration_seconds` and `tables` (or writes `"time": null` if no run
+has succeeded yet) and adds `last_attempt` (`time`, `status`, `detail`) so `muster doctor`
+warns immediately; the next successful compaction clears `last_attempt`. `archive-events` and `muster-backup` share
 `.backup.lock` in `MUSTER_EXPORT_DIR` to serialize compaction with the hourly export
 (`archive-events` retries the lock every 5 s for up to 10 minutes before skipping; if compaction
 exceeds `MUSTER_COMPACT_TIMEOUT` or is stopped, SurrealDB finishes its in-flight compaction in

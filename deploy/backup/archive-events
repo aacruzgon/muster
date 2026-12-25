@@ -69,6 +69,7 @@ import urllib.error
 import urllib.request
 
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
+URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/'\"<>?#]+)@")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -268,8 +269,29 @@ def say(line: str, stream: TextIO | None) -> None:
             os.close(devnull)
 
 
+def sanitize_endpoint(url: str) -> str:
+    """Strips any userinfo (`user:pass@`) from a URL or authority before logging or saving."""
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+        prefix = f"{scheme}://"
+    else:
+        prefix = ""
+        rest = url
+    cut = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < cut:
+            cut = idx
+    authority, suffix = rest[:cut], rest[cut:]
+    if "@" in authority:
+        _, hostport = authority.rsplit("@", 1)
+        return f"{prefix}<redacted>@{hostport}{suffix}"
+    return url
+
+
 def redact_tokens(text: str) -> str:
-    """Redacts any run of 64+ hex digits (claim tokens, token hashes)."""
+    """Redacts any run of 64+ hex digits (claim tokens, token hashes) and URL userinfo."""
+    text = URL_USERINFO_RE.sub(r"\1<redacted>@", text)
     return HEX_SECRET_RE.sub("<redacted>", text)
 
 
@@ -329,22 +351,23 @@ def parse_bool_env(name: str, raw: str) -> bool:
 
 def validate_http_endpoint(url: str) -> str:
     url = url.strip().rstrip("/")
+    safe_url = sanitize_endpoint(url)
     if not url.startswith("http://"):
         raise CompactionError(
-            f"MUSTER_SURREAL_ENDPOINT must use http:// (got {url!r})"
+            f"MUSTER_SURREAL_ENDPOINT must use http:// (got {safe_url!r})"
         )
     authority = url[len("http://") :]
     if not authority or "/" in authority or "@" in authority or ":" not in authority:
         raise CompactionError(
-            f"MUSTER_SURREAL_ENDPOINT must be http://host:port (got {url!r})"
+            f"MUSTER_SURREAL_ENDPOINT must be http://host:port (got {safe_url!r})"
         )
     host, port_str = authority.rsplit(":", 1)
     try:
         port = int(port_str)
     except ValueError as err:
-        raise CompactionError(f"invalid port in MUSTER_SURREAL_ENDPOINT {url!r}") from err
+        raise CompactionError(f"invalid port in MUSTER_SURREAL_ENDPOINT {safe_url!r}") from err
     if not host or not (1 <= port <= 65535):
-        raise CompactionError(f"invalid host or port in MUSTER_SURREAL_ENDPOINT {url!r}")
+        raise CompactionError(f"invalid host or port in MUSTER_SURREAL_ENDPOINT {safe_url!r}")
     return url
 
 
@@ -1059,6 +1082,15 @@ def run_compaction(
             "status": "failed",
             "error": msg,
         }
+    except Stopped as stopped:
+        with contextlib.suppress(Exception):
+            _record_compaction_attempt(
+                cfg.export_dir,
+                attempted_at=attempted_at,
+                status="stopped",
+                detail=f"signal {stopped.signal_name}",
+            )
+        raise
     finally:
         if lock_fd is not None:
             try:

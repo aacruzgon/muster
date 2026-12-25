@@ -1640,6 +1640,30 @@ class CompactionTests(unittest.TestCase):
             ("missing_pass", {}, "missing_pass", "cannot open password file"),
             ("bad_pass_mode", {}, "bad_pass_mode", "has mode 0644"),
             ("ws_endpoint", {}, "ws://127.0.0.1:8000", "must use http://"),
+            (
+                "http_userinfo",
+                None,
+                "http://musterd:url-secret-789@127.0.0.1:8000",
+                "http://<redacted>@127.0.0.1:8000",
+            ),
+            (
+                "https_userinfo",
+                None,
+                "https://musterd:url-secret-789@127.0.0.1:8000",
+                "https://<redacted>@127.0.0.1:8000",
+            ),
+            (
+                "userinfo_at_in_pass",
+                None,
+                "http://musterd:p@ss-secret-789@127.0.0.1:8000",
+                "http://<redacted>@127.0.0.1:8000",
+            ),
+            (
+                "userinfo_space_in_pass",
+                None,
+                "http://musterd:url secret 789@127.0.0.1:8000",
+                "http://<redacted>@127.0.0.1:8000",
+            ),
             ("lock_is_dir", {}, "lock_is_dir", "IsADirectoryError"),
             ("host_space", None, "http://127.0.0.1 :8000", "InvalidURL"),
             (
@@ -1707,8 +1731,22 @@ class CompactionTests(unittest.TestCase):
                 self.assertIn("archive-events: archived 3 event(s)", proc.stdout)
                 self.assertIn("archive-events: warning: table compaction failed:", proc.stderr)
                 self.assertIn(expected_msg, proc.stderr)
-                self.assertNotIn("editor-pass-123", proc.stderr)
-                saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+                for secret in (
+                    "editor-pass-123",
+                    "url-secret-789",
+                    "p@ss-secret-789",
+                    "url secret 789",
+                ):
+                    self.assertNotIn(secret, proc.stderr)
+                receipt_text = receipt_path.read_text(encoding="utf-8")
+                for secret in (
+                    "editor-pass-123",
+                    "url-secret-789",
+                    "p@ss-secret-789",
+                    "url secret 789",
+                ):
+                    self.assertNotIn(secret, receipt_text)
+                saved = json.loads(receipt_text)
                 self.assertEqual(saved["time"], prior["time"])
                 self.assertEqual(saved["duration_seconds"], prior["duration_seconds"])
                 self.assertEqual(saved["tables"], prior["tables"])
@@ -1865,38 +1903,67 @@ class CompactionTests(unittest.TestCase):
             self.assertFalse((root / "exports" / ma.COMPACT_RECEIPT_FILENAME).exists())
 
     def test_sigterm_during_compaction_stops_cleanly_and_releases_lock(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            started = threading.Event()
-            release = threading.Event()
-            self.addCleanup(release.set)
-            endpoint, _ = _start_fake_surreal_http(self, on_sql=started, release_sql=release)
-            env = {
-                **self._base_env(root, events={"cutoff": "2025-12-09T02:00:00Z", "events": []}),
-                "MUSTER_SURREAL_ENDPOINT": endpoint,
-            }
-            proc = subprocess.Popen(
-                [sys.executable, "-I", str(SCRIPT_PATH)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            self.addCleanup(proc.kill)
-            self.assertTrue(started.wait(timeout=15.0), "compaction never reached /sql")
-            proc.send_signal(signal.SIGTERM)
-            _, stderr = proc.communicate(timeout=15.0)
-            self.assertEqual(proc.returncode, 128 + signal.SIGTERM, stderr)
-            self.assertIn("archive-events: stopped by SIGTERM", stderr)
-            self.assertFalse((root / "exports" / ma.COMPACT_RECEIPT_FILENAME).exists())
+        for case, prior in (
+            ("first_run", None),
+            (
+                "after_prior_success",
+                {
+                    "time": "2026-11-01T00:05:00Z",
+                    "duration_seconds": 11.2,
+                    "tables": ["task", "note"],
+                },
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                export_dir = root / "exports"
+                export_dir.mkdir(mode=0o700)
+                receipt_path = export_dir / ma.COMPACT_RECEIPT_FILENAME
+                if prior is not None:
+                    receipt_path.write_text(json.dumps(prior) + "\n", encoding="utf-8")
 
-            # `.backup.lock` must be released so the next hourly backup is not blocked.
-            lock_fd = os.open(root / "exports" / ma.BACKUP_LOCK_FILENAME, os.O_WRONLY)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
+                started = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+                endpoint, _ = _start_fake_surreal_http(self, on_sql=started, release_sql=release)
+                env = {
+                    **self._base_env(
+                        root, events={"cutoff": "2025-12-09T02:00:00Z", "events": []}
+                    ),
+                    "MUSTER_SURREAL_ENDPOINT": endpoint,
+                }
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", str(SCRIPT_PATH)],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.addCleanup(proc.kill)
+                self.assertTrue(started.wait(timeout=15.0), "compaction never reached /sql")
+                proc.send_signal(signal.SIGTERM)
+                _, stderr = proc.communicate(timeout=15.0)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM, stderr)
+                self.assertIn("archive-events: stopped by SIGTERM", stderr)
+                self.assertTrue(receipt_path.is_file())
+                self.assertEqual(stat.S_IMODE(receipt_path.stat().st_mode), 0o600)
+                saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if prior is None:
+                    self.assertIsNone(saved["time"])
+                else:
+                    self.assertEqual(saved["time"], prior["time"])
+                    self.assertEqual(saved["duration_seconds"], prior["duration_seconds"])
+                    self.assertEqual(saved["tables"], prior["tables"])
+                self.assertEqual(saved["last_attempt"]["status"], "stopped")
+                self.assertEqual(saved["last_attempt"]["detail"], "signal SIGTERM")
+
+                # `.backup.lock` must be released so the next hourly backup is not blocked.
+                lock_fd = os.open(export_dir / ma.BACKUP_LOCK_FILENAME, os.O_WRONLY)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
 
     def test_real_surreal_compact_leaves_schema_and_change_feeds_unchanged(self) -> None:
         """Runs real SurrealDB 4.0.1 with production's SurrealKV flags and checks that
