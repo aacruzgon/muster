@@ -45,6 +45,11 @@ const MIN_REX_SPAN: Duration = Duration::from_hours(1);
 /// The reads run together. Leave room for the round trip inside the CLI's 2.5 s
 /// attempt even when every read stalls. The readiness probe keeps its shorter limit.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// Budget for `unread_inboxes` on the background health timer, which runs every 60 s and
+/// isn't inside the CLI's 2.5 s attempt. Longer than `SurrealStore`'s 2 s transaction
+/// deadline so a slow read on a loaded host can finish (or record its own store deadline
+/// hit) instead of being clipped at 1 s.
+pub(crate) const HEALTH_UNREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The authenticated doctor endpoint.
 pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
@@ -72,7 +77,21 @@ pub(crate) type Unread = TimedRead<Option<Vec<UnreadInbox>>>;
 
 /// Reads the unread inboxes, waiting at most [`READ_TIMEOUT`].
 pub(crate) async fn read_unread<S: Store>(state: &AppState<S>) -> Unread {
-    timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
+    read_unread_within(state, READ_TIMEOUT).await
+}
+
+/// Reads the unread inboxes, waiting at most `budget`.
+pub(crate) async fn read_unread_within<S: Store>(state: &AppState<S>, budget: Duration) -> Unread {
+    timeout(budget, state.store().unread_inboxes()).await
+}
+
+fn store_timeout(error: &muster_store::StoreError) -> Option<muster_store::TransactionTimedOut> {
+    match error {
+        muster_store::StoreError::Unavailable(source) => source
+            .downcast_ref::<muster_store::TransactionTimedOut>()
+            .copied(),
+        _ => None,
+    }
 }
 
 /// Health notices can leave the server by webhook. Keep command output in doctor.
@@ -169,7 +188,7 @@ pub(crate) async fn checks<S: Store>(
     checks.extend(latencies(&hour));
     checks.extend(notifier_lag_checks(&hour));
     checks.push(cursor_check(state.metrics().commits().behind(now)));
-    checks.extend(unread_check(unread, now));
+    checks.extend(unread_check(unread, now, audience));
     checks.push(reaper_check(
         now,
         state.started.get().copied().unwrap_or(now),
@@ -643,7 +662,12 @@ fn cursor_check(behind: Duration) -> CheckResult {
 /// `unread_inboxes`: `warn` when an agent with no push target, seen in the last hour, has
 /// more unread notices than one `muster inbox` answer holds. An agent with a push target is
 /// told by push and may never read its inbox. Not run on a store without agent records.
-fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
+///
+/// A timed-out count on a busy host isn't the failure this check exists to catch: `muster
+/// doctor` warns that the inboxes weren't counted in time (exiting 0), and the health timer
+/// leaves the check out of that pass so its remembered level and recent passes stay unchanged
+/// instead of flapping into an urgent `fail` notice.
+fn unread_check(result: Unread, now: Timestamp, audience: Audience) -> Option<CheckResult> {
     // More unread than this is more than one `muster inbox` answer holds.
     let most = u64::from(INBOX_PAGE);
     let (level, detail) = match result {
@@ -687,11 +711,32 @@ fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
             }
         }
         Ok(Ok(None)) => return None,
-        Ok(Err(error)) => (
-            CheckLevel::Fail,
-            format!("could not count the unread inboxes: {error}"),
-        ),
-        Err(_) => (CheckLevel::Fail, no_answer("count the unread inboxes")),
+        Ok(Err(error)) => {
+            if let Some(timed_out) = store_timeout(&error) {
+                match audience {
+                    Audience::Health => return None,
+                    Audience::Doctor => (
+                        CheckLevel::Warn,
+                        format!("unread inboxes were not counted: {timed_out}"),
+                    ),
+                }
+            } else {
+                (
+                    CheckLevel::Fail,
+                    format!("could not count the unread inboxes: {error}"),
+                )
+            }
+        }
+        Err(_) => match audience {
+            Audience::Health => return None,
+            Audience::Doctor => (
+                CheckLevel::Warn,
+                format!(
+                    "unread inboxes were not counted: no answer within {} s",
+                    READ_TIMEOUT.as_secs()
+                ),
+            ),
+        },
     };
     Some(check(DoctorCheck::UnreadInboxes, level, detail))
 }

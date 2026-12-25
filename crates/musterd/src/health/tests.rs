@@ -6,15 +6,16 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck};
 use muster_core::{
-    AgentId, HealthLevel, Notice, NoticeKind, NoticeNumber, ProjectKey, Subscription,
+    AgentId, AgentKind, HealthLevel, INBOX_PAGE, NewNotice, Notice, NoticeKind, NoticeNumber,
+    ProjectKey, Subscription,
 };
-use muster_store::{InboxQuery, RequestHash, Store, StoredResponse, WriteContext};
+use muster_store::{AgentReport, InboxQuery, RequestHash, Store, StoredResponse, WriteContext};
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
 
 use super::Watch;
 use crate::config::Config;
-use crate::notifier::tests::{Hooked, NoticeFault};
+use crate::notifier::tests::{Hooked, NoticeFault, UnreadFault};
 use crate::{AppState, doctor, notifier};
 
 fn config() -> Config {
@@ -113,6 +114,37 @@ impl Fx {
             expires_at: None,
         };
         let _ = self.mem.subscribe(&ctx, subscription, &rsp).await.unwrap();
+    }
+
+    /// Records `who` as a recently seen agent with no push target and `count` unread notices.
+    async fn seed_unread_backlog(&self, who: &str, count: usize) -> Vec<Notice> {
+        let who_id = agent(who);
+        self.mem
+            .touch_agent(
+                AgentReport {
+                    agent: &who_id,
+                    kind: AgentKind::Other,
+                    model: None,
+                    launcher: None,
+                    run: None,
+                },
+                self.clock.now(),
+            )
+            .await
+            .unwrap();
+        let notices: Vec<NewNotice> = (0..count)
+            .map(|i| NewNotice {
+                agent: who_id.clone(),
+                kind: NoticeKind::Ready,
+                task: Some("uwb-1".parse().unwrap()),
+                event: None,
+                source: format!("backlog-{i}"),
+                created_at: self.clock.now(),
+                detail: None,
+                health: None,
+            })
+            .collect();
+        self.mem.write_notices(notices).await.unwrap()
     }
 
     async fn checks(&self) -> Vec<CheckResult> {
@@ -556,4 +588,203 @@ async fn rex_outage_and_recovery_reach_health_subscribers_without_stderr() {
     assert!(changes[0].detail.contains("rex to mac: all 5"));
     assert!(!changes[0].detail.contains("SSH refused"));
     assert_eq!(changes[1].level, HealthLevel::Ok);
+}
+
+/// An injected slow `unread_inboxes` read that misses the health timer's budget (or hits
+/// the store's transaction deadline) leaves the check unmeasured instead of sending a
+/// `fail` notice.
+#[tokio::test(start_paused = true)]
+async fn a_slow_unread_inboxes_read_produces_no_health_notice() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let mut fx = Fx::new();
+    fx.watch_health("mac:human", None).await;
+    // Seed a real backlog so a non-timed-out read would produce a `warn` notice: this
+    // proves the injected delay actually tripped the timeout rather than returning ok.
+    let _ = fx
+        .seed_unread_backlog("mac:worker", usize::try_from(INBOX_PAGE).unwrap() + 1)
+        .await;
+    *fx.store.unread_delay.lock().unwrap() = doctor::HEALTH_UNREAD_TIMEOUT + Duration::from_secs(1);
+
+    let started = tokio::time::Instant::now();
+    let mut watch = Watch::default();
+    for _ in 0..3 {
+        fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+        watch.pass(&fx.state).await;
+    }
+    assert_eq!(fx.store.unread_reads.load(Ordering::Relaxed), 3);
+    assert!(
+        started.elapsed() >= doctor::HEALTH_UNREAD_TIMEOUT * 3,
+        "timeout must have elapsed on each pass: {:?}",
+        started.elapsed()
+    );
+    let unread_notices: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .collect();
+    assert_eq!(unread_notices, [], "timeout must not notify");
+
+    // Store-level TransactionTimedOut is treated the same way.
+    *fx.store.unread_delay.lock().unwrap() = Duration::ZERO;
+    *fx.store.unread_fault.lock().unwrap() = Some(UnreadFault::TimedOut);
+    for _ in 0..3 {
+        fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+        watch.pass(&fx.state).await;
+    }
+    assert_eq!(fx.store.unread_reads.load(Ordering::Relaxed), 6);
+    let unread_notices: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .collect();
+    assert_eq!(unread_notices, [], "store deadline timeout must not notify");
+}
+
+/// A read slower than `/v1/doctor`'s 1 s budget but within the health timer's 5 s budget
+/// still completes on the health timer and detects a real unread backlog, while
+/// `muster doctor` reports `warn` rather than `fail`.
+#[tokio::test(start_paused = true)]
+async fn a_slow_unread_read_within_health_budget_still_detects_a_backlog() {
+    use std::time::Duration;
+
+    let mut fx = Fx::new();
+    fx.watch_health("mac:human", None).await;
+    let _ = fx
+        .seed_unread_backlog("mac:worker", usize::try_from(INBOX_PAGE).unwrap() + 1)
+        .await;
+    *fx.store.unread_delay.lock().unwrap() = Duration::from_millis(1_500);
+
+    // `/v1/doctor` keeps its 1 s budget and warns instead of failing when it expires.
+    let doctor_checks = doctor::checks(
+        &fx.state,
+        doctor::read_unread(&fx.state),
+        doctor::Audience::Doctor,
+    )
+    .await;
+    let unread_doctor = doctor_checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::UnreadInboxes)
+        .unwrap();
+    assert_eq!(unread_doctor.level, CheckLevel::Warn);
+    assert!(
+        unread_doctor.detail.contains("not counted"),
+        "{}",
+        unread_doctor.detail
+    );
+
+    // The health timer waits up to 5 s, reads the backlog, and notifies `warn`.
+    let mut watch = Watch::default();
+    watch.pass(&fx.state).await;
+    fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+    watch.pass(&fx.state).await;
+
+    let unread_notices: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .collect();
+    assert_eq!(
+        unread_notices,
+        [(
+            "unread_inboxes".to_owned(),
+            HealthLevel::Warn,
+            HealthLevel::Ok
+        )]
+    );
+}
+
+/// A real unread backlog still notifies `warn`, stays `warn` across timed-out passes, and
+/// recovers to `ok` once the agent reads its inbox.
+#[tokio::test(start_paused = true)]
+async fn a_real_unread_backlog_warns_survives_timeouts_and_recovers() {
+    let mut fx = Fx::new();
+    fx.watch_health("mac:human", None).await;
+    let written = fx
+        .seed_unread_backlog("mac:worker", usize::try_from(INBOX_PAGE).unwrap() + 1)
+        .await;
+
+    let mut watch = Watch::default();
+    watch.pass(&fx.state).await;
+    fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+    watch.pass(&fx.state).await;
+
+    // Timed-out passes neither fail nor clear the existing `warn`.
+    *fx.store.unread_fault.lock().unwrap() = Some(UnreadFault::TimedOut);
+    for _ in 0..2 {
+        fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+        watch.pass(&fx.state).await;
+    }
+    let told: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .map(|(_, level, _)| level)
+        .collect();
+    assert_eq!(told, [HealthLevel::Warn], "a timeout is not a recovery");
+    *fx.store.unread_fault.lock().unwrap() = None;
+
+    // Once the agent reads its inbox, two measured passes report recovery.
+    let last = written.last().unwrap().number;
+    let ctx = fx.ctx("mac:worker");
+    let _ = fx.mem.mark_inbox_read(&ctx, last, &rsp).await.unwrap();
+    for _ in 0..2 {
+        fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+        watch.pass(&fx.state).await;
+    }
+
+    let unread_notices: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .collect();
+    assert_eq!(
+        unread_notices,
+        [
+            (
+                "unread_inboxes".to_owned(),
+                HealthLevel::Warn,
+                HealthLevel::Ok
+            ),
+            (
+                "unread_inboxes".to_owned(),
+                HealthLevel::Ok,
+                HealthLevel::Warn
+            ),
+        ]
+    );
+}
+
+/// A non-timeout store error on `unread_inboxes` still notifies `fail`.
+#[tokio::test]
+async fn a_non_timeout_unread_error_still_fails_in_health() {
+    let mut fx = Fx::new();
+    fx.watch_health("mac:human", None).await;
+    *fx.store.unread_fault.lock().unwrap() = Some(UnreadFault::Unavailable);
+
+    let mut watch = Watch::default();
+    watch.pass(&fx.state).await;
+    fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+    watch.pass(&fx.state).await;
+
+    let unread_notices: Vec<_> = fx
+        .changes("mac:human")
+        .await
+        .into_iter()
+        .filter(|(check, _, _)| check == "unread_inboxes")
+        .collect();
+    assert_eq!(
+        unread_notices,
+        [(
+            "unread_inboxes".to_owned(),
+            HealthLevel::Fail,
+            HealthLevel::Ok
+        )]
+    );
 }
