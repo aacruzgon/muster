@@ -1047,6 +1047,52 @@ fn a_ready_list_that_leaves_nothing_out_is_a_number() {
     }
 }
 
+/// The server also ends its ready list at 4 MiB of task text, however few tasks that is, and
+/// says no more of it than of one cut at 500.
+#[test]
+fn a_ready_list_cut_by_size_is_said_to_be_cut() {
+    for (kib, cut) in [(512, true), (400, false)] {
+        let s = two(|v| {
+            let ready = v["ready"].clone();
+            assert_eq!(ready.as_array().unwrap().len(), 9);
+            let mut left = 8;
+            for task in v["tasks"].as_array_mut().unwrap() {
+                if left > 0 && ready.as_array().unwrap().contains(&task["id"]) {
+                    task["body"] = json!("x".repeat(kib << 10));
+                    left -= 1;
+                }
+            }
+            let mut past = worlds::task(v, "app-60").clone();
+            past["id"] = json!("app-2000");
+            past["body"] = json!("");
+            let detail = json!({"task": past, "links": [], "notes": []});
+            v["details"].as_array_mut().unwrap().push(detail);
+            // The text of a task that isn't listed is no part of it.
+            past["body"] = json!("x".repeat(1 << 20));
+            v["tasks"].as_array_mut().unwrap().push(past);
+        });
+        for screen in [Screen::Overview, Screen::Agents, Screen::Health] {
+            let p = words(&lines(&frame(&s, screen, (240, 90), Mode::Light)).join("\n"));
+            assert_eq!(p.contains("ready 9+"), cut, "{screen:?}:\n{p}");
+            assert_eq!(p.contains("(the first 9)"), cut, "{screen:?}:\n{p}");
+        }
+        // The number is of the tasks listed, on every screen that gives one.
+        for screen in [Screen::Narrow, Screen::AgentsText] {
+            let p = words(&lines(&frame(&s, screen, (171, 90), Mode::Light)).join("\n"));
+            assert_eq!(p.contains("ready 9+"), cut, "{screen:?}:\n{p}");
+        }
+        let graph = lines(&frame(&s, Screen::Graph, (171, 90), Mode::Light)).join("\n");
+        assert_eq!(graph.contains("ready (the first 9)"), cut, "{graph}");
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(171, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+        let id = "app-2000".parse().unwrap();
+        muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
+        let task = lines(&canvas.finish()).join("\n");
+        let said = "may be ready, past the 9 the server lists";
+        assert_eq!(task.contains(said), cut, "{task}");
+    }
+}
+
 /// A task shown as waiting past the end of a cut list says that it may be ready on its own
 /// screen too, unless its links say what it waits for.
 #[test]

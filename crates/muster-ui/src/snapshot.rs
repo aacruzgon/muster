@@ -8,7 +8,7 @@
 //! poll, as passive reads (`Muster-Agent-Passive`, [`ForYou`]): the server doesn't record
 //! them, so the view's polling doesn't make you look present.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
@@ -398,6 +398,26 @@ pub struct VitalSample {
     pub memory: Option<f64>,
 }
 
+/// The task text that ends the server's ready list, however few tasks it holds: `PAGE_BYTES` in
+/// `musterd`'s routes (docs/cli-and-api.md, "Pages are cut by size").
+const LIST_TEXT: usize = 4 << 20;
+
+/// The text the server counts of `task` (`muster_core::Task::text_len`), in bytes where it
+/// counts characters: never less than it counts, so a cut list is never taken for a whole one.
+fn text_len(task: &TaskView) -> usize {
+    let all = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
+    let run = task.procedure.as_ref();
+    task.title.as_str().len()
+        + task.body.len()
+        + task.labels.iter().map(String::len).sum::<usize>()
+        + all(&task.acceptance)
+        + all(&task.files)
+        + task.blocked.as_ref().map_or(0, |b| b.reason.len())
+        + task.report.as_ref().map_or(0, String::len)
+        + run.map_or(0, |r| serde_json::to_string(r).map_or(0, |r| r.len()))
+        + serde_json::to_string(&task.decisions).map_or(0, |d| d.len())
+}
+
 impl Snapshot {
     /// A snapshot that has no answer yet, as of `now`.
     pub fn empty(now: Timestamp) -> Self {
@@ -513,10 +533,16 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    /// Whether the server's ready list may have been cut: it gives [`MAX_TASKS`] at most, and
-    /// says neither that there are more nor how many.
+    /// Whether the server's ready list may have been cut: it gives [`MAX_TASKS`] at most, ends
+    /// with the task that takes it to 4 MiB of text, and says neither that there are more nor
+    /// how many.
     pub fn ready_cut(&self) -> bool {
-        u32::try_from(self.ready.len()).is_ok_and(|n| n >= MAX_TASKS.get())
+        if u32::try_from(self.ready.len()).is_ok_and(|n| n >= MAX_TASKS.get()) {
+            return true;
+        }
+        let ready: BTreeSet<&TaskId> = self.ready.iter().collect();
+        let listed = self.tasks.iter().filter(|t| ready.contains(&t.id));
+        listed.map(text_len).sum::<usize>() >= LIST_TEXT
     }
 
     /// This snapshot after a failed attempt at `now`: the last answers, marked stale.

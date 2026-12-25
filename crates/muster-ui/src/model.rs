@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{
-    AgentView, CheckLevel, ClaimView, DoctorCheck, Growing, LinkView, MAX_TASKS, MachineSampleView,
-    NoteView, TaskDetail, TaskView,
+    AgentView, CheckLevel, ClaimView, DoctorCheck, Growing, LinkView, MachineSampleView, NoteView,
+    TaskDetail, TaskView,
 };
 use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 use muster_core::{
@@ -793,12 +793,13 @@ impl<'a> Model<'a> {
         (n != "0").then_some(n)
     }
 
-    /// ` (the first 500)` after a count of the ready that may be short, where there is room.
+    /// ` (the first 500)`, or as many as the server listed, after a count of the ready that may
+    /// be short, where there is room.
     pub fn ready_listed(&self) -> String {
         if self.ready_short.is_empty() {
             String::new()
         } else {
-            format!(" {}", first_listed())
+            format!(" {}", first_listed(self.snapshot))
         }
     }
 
@@ -1637,14 +1638,15 @@ fn ready_short(
 }
 
 /// What of the ready tasks the server lists.
-pub(crate) fn first_listed() -> String {
-    format!("(the first {MAX_TASKS})")
+pub(crate) fn first_listed(snapshot: &Snapshot) -> String {
+    format!("(the first {})", snapshot.ready.len())
 }
 
 /// The state of a task shown as waiting that nothing read says it waits for, when the list of
 /// the ready was cut.
-pub(crate) fn past_the_list() -> String {
-    format!("may be ready, past the {MAX_TASKS} the server lists")
+pub(crate) fn past_the_list(snapshot: &Snapshot) -> String {
+    let listed = snapshot.ready.len();
+    format!("may be ready, past the {listed} the server lists")
 }
 
 /// A task's display status.

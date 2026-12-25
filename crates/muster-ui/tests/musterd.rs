@@ -514,3 +514,22 @@ fn a_snapshot_of_a_real_musterd_has_what_the_screens_read() {
     the_uis_checks_are_all_there(&snapshot);
     the_unnamed_inboxes_are_counted(&snapshot);
 }
+
+/// The server ends its ready list at 4 MiB of text too, and doesn't say so: the UI knows it by
+/// the same measure.
+#[test]
+fn a_ready_list_the_server_cuts_by_size_is_known_to_be_cut() {
+    let Some((server, _)) = start() else {
+        return;
+    };
+    let lead = server.client("lead");
+    project(&lead, "big");
+    let body = json!({ "project": "big", "title": "a task", "body": "x".repeat(1 << 20) });
+    for _ in 0..6 {
+        post(&lead, "/tasks", &body);
+    }
+    let snapshot = snapshot(&server);
+    assert_eq!((snapshot.tasks.len(), snapshot.ready.len()), (6, 4));
+    let model = Model::new(&snapshot, snapshot.taken_at, TimeZone::UTC);
+    assert_eq!(model.ready(), "4+");
+}
