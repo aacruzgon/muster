@@ -454,6 +454,7 @@ mod tests {
     fn claim_tokens_are_64_hex_digits_and_never_debug_printed() {
         let t = ClaimToken::from_hex("a".repeat(64)).unwrap();
         assert_eq!(format!("{t:?}"), "ClaimToken(..)");
+        assert_eq!(t.expose(), "a".repeat(64), "its holder is sent the whole");
         assert!(ClaimToken::from_hex("A".repeat(64)).is_err());
         assert!(ClaimToken::from_hex("a".repeat(63)).is_err());
     }

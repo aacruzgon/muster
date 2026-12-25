@@ -693,7 +693,7 @@ fn a_server_that_goes_away_is_said_asked_less_often_and_found_again() {
     server.down.store(false, Ordering::SeqCst);
     view.shows("● live", Duration::from_secs(40));
     view.key(b'q');
-    let status = view.ended(Duration::from_secs(3), "q");
+    let status = view.ended(Duration::from_secs(30), "q");
     assert!(status.success(), "{status:?}");
     view.gave_the_pane_back();
 }
@@ -715,32 +715,43 @@ fn each_signal_ends_it_and_gives_the_pane_back() {
 }
 
 /// A pane whose reply to a frame is late or lost doesn't hold up the keys: each used to
-/// wait two seconds for it (GitHub #824).
+/// wait two seconds for it (GitHub #824). The fastest of as many tries as it takes: a loaded
+/// machine only ever makes one slower, and a view that waits for the reply makes them all slow.
 #[test]
 fn a_lost_reply_doesnt_hold_up_a_switch_of_screens() {
+    const LIMIT: Duration = Duration::from_millis(1500);
     let server = Server::busy();
     let mut view = View::start(&server, PANE).read();
     view.shows("● live", Duration::from_secs(30));
-    view.taking.mute.store(true, Ordering::SeqCst);
-    // A frame whose reply is lost: the clock's, within a second or so.
-    let before = view.out().len();
-    until("no frame was drawn", || {
-        contains(&view.out()[before..], b"\x1b[6n")
-    });
-    let pressed = Instant::now();
-    for (key, address) in [(b'5', "@health"), (b'4', "@inbox")] {
-        view.key(key);
-        until("the screen didn't change", || {
-            screen(&view.out(), PANE).contains(address)
+    let drawn = |view: &View| {
+        let before = view.out().len();
+        until("no frame was drawn", || {
+            contains(&view.out()[before..], b"\x1b[6n")
         });
+    };
+    let mut fastest = Duration::MAX;
+    for _ in 0..20 {
+        view.taking.mute.store(true, Ordering::SeqCst);
+        // A frame whose reply is lost: the clock's, within a second or so.
+        drawn(&view);
+        let pressed = Instant::now();
+        for (key, address) in [(b'5', "@health"), (b'4', "@inbox")] {
+            view.key(key);
+            until("the screen didn't change", || {
+                screen(&view.out(), PANE).contains(address)
+            });
+        }
+        fastest = fastest.min(pressed.elapsed());
+        if fastest < LIMIT {
+            break;
+        }
+        // The pane answers again, a frame at least, before the next try.
+        view.taking.mute.store(false, Ordering::SeqCst);
+        drawn(&view);
     }
-    let took = pressed.elapsed();
-    assert!(
-        took < Duration::from_millis(1500),
-        "two switches took {took:?}"
-    );
+    assert!(fastest < LIMIT, "two switches took {fastest:?} at best");
     view.key(b'q');
-    let status = view.ended(Duration::from_secs(5), "q");
+    let status = view.ended(Duration::from_secs(30), "q");
     assert!(status.success(), "{status:?}");
 }
 
@@ -763,7 +774,7 @@ fn a_pane_slow_to_parse_isnt_sent_ever_more_frames() {
     let most = view.taking.most_unparsed.load(Ordering::SeqCst);
     assert!((1..=3).contains(&most), "{most} frames behind");
     view.key(b'q');
-    let status = view.ended(Duration::from_secs(5), "q");
+    let status = view.ended(Duration::from_secs(30), "q");
     assert!(status.success(), "{status:?}");
 }
 
@@ -803,10 +814,11 @@ fn a_signal_waits_for_the_read_positions_being_written() {
     .read();
     view.shows("● live", Duration::from_secs(30));
     // The Agents tab, the first agent selected and opened: it is read as of now.
-    for key in *b"3j\r" {
-        view.key(key);
-        thread::sleep(Duration::from_millis(300));
-    }
+    view.key(b'3');
+    view.shows("@agents", Duration::from_secs(30));
+    view.key(b'j');
+    view.key(b'\r');
+    view.shows("@agent/", Duration::from_secs(30));
     let kept = view.dir.path().join(".local/state/muster/ui-read.toml");
     view.signal(Signal::TERM);
     until("the pane wasn't given back", || {
@@ -819,7 +831,7 @@ fn a_signal_waits_for_the_read_positions_being_written() {
     );
     assert!(!kept.exists(), "written while held");
     std::fs::write(&go, "").expect("released");
-    let status = view.ended(Duration::from_secs(10), "released");
+    let status = view.ended(Duration::from_secs(30), "released");
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
     let text = std::fs::read_to_string(&kept).expect("the positions were kept");
     assert!(text.contains("[read]"), "{text}");
@@ -832,7 +844,7 @@ fn a_signal_during_start_up_ends_it() {
     let mut view = View::start(&server, PANE).read();
     view.probed();
     view.signal(Signal::TERM);
-    let status = view.ended(Duration::from_secs(5), "SIGTERM during start-up");
+    let status = view.ended(Duration::from_secs(30), "SIGTERM during start-up");
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
     view.gave_the_pane_back();
 }
@@ -1139,7 +1151,7 @@ fn the_mouse_alone_goes_everywhere_and_quits() {
     view.click("1  overview");
     view.shows("@overview", within);
     view.click(" q ");
-    let status = view.ended(Duration::from_secs(5), "a click on q");
+    let status = view.ended(Duration::from_secs(30), "a click on q");
     assert!(status.success(), "{status:?}");
     view.gave_the_pane_back();
 }

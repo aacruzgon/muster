@@ -487,13 +487,25 @@ fn crash_child() {
 /// A process killed at any moment, in a build, its switch or a commit, leaves an index that
 /// opens, whose recorded position `n` has every task up to `cr-n` and no other: the position
 /// never runs ahead of what is indexed, and a build that stops leaves the old index.
+///
+/// 24 kills at random moments of a child's first 0.6 s, and then as many more as it takes for
+/// the kills to have met builds as well as commits, each child with longer to work than the
+/// last: a loaded machine's may not have opened the index in 0.6 s.
 #[test]
 fn a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("search");
     let mut random = fastrand::Rng::with_seed(0x4561);
-    let mut positions = Vec::new();
-    for _ in 0..24 {
+    let mut positions: Vec<u64> = Vec::new();
+    // A child's first build is its 25th round.
+    let built = |positions: &[u64]| positions.last().is_some_and(|&last| last >= 25);
+    let mut longest = 600;
+    let mut kills = 0;
+    while kills < 24 || (!built(&positions) && longest < 60_000) {
+        kills += 1;
+        if kills > 24 {
+            longest += longest / 4;
+        }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -506,7 +518,7 @@ fn a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(core::time::Duration::from_millis(random.u64(30..600)));
+        std::thread::sleep(core::time::Duration::from_millis(random.u64(30..longest)));
         child.kill().unwrap();
         child.wait().unwrap();
         let index = match SearchIndex::open(&root).unwrap() {
@@ -537,10 +549,7 @@ fn a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead() {
         positions.push(n);
     }
     // The kills landed in builds as well as in commits: some position passed a build's round.
-    assert!(
-        positions.last().copied().unwrap_or(0) >= 25,
-        "{positions:?}"
-    );
+    assert!(built(&positions), "after {kills} kills: {positions:?}");
 }
 
 /// Until tantivy merges segments, a replaced document still counts in BM25's statistics (the

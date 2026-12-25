@@ -515,6 +515,21 @@ mod tests {
         );
     }
 
+    /// `as_str` and `Display` are each strain's serde name.
+    #[test]
+    fn a_strain_is_shown_by_its_wire_name() {
+        for (strain, name) in [
+            (Strain::Cpu, "cpu"),
+            (Strain::Memory, "memory"),
+            (Strain::Disk, "disk"),
+            (Strain::GpuMemory, "gpu_memory"),
+        ] {
+            assert_eq!(strain.as_str(), name);
+            assert_eq!(strain.to_string(), name);
+            assert_eq!(serde_json::to_value(strain).unwrap(), name);
+        }
+    }
+
     #[test]
     fn each_strain_starts_at_its_limit() {
         assert_eq!(calm().strains(), []);

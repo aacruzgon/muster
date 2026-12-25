@@ -542,7 +542,7 @@ pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
                 quit.ask(Asked::Key);
             }
             for input in inputs {
-                let Some(now_held) = pass(&tx, (at, input), held) else {
+                let Some(now_held) = pass(&tx, (at, input), held, HELD_WAIT) else {
                     return;
                 };
                 held = now_held;
@@ -552,10 +552,10 @@ pub(crate) fn reader(quit: Quit) -> Receiver<(Instant, Input)> {
     rx
 }
 
-/// Queues `input` for the view, waiting for room. After [`HELD_WAIT`] without any, or at
-/// once while already `held`, it is dropped instead, so what follows it (a `q`) is still
+/// Queues `input` for the view, waiting for room. After `wait` ([`HELD_WAIT`]) without any, or
+/// at once while already `held`, it is dropped instead, so what follows it (a `q`) is still
 /// read. Returns whether the view is held up, or none when it is gone.
-fn pass<T>(tx: &SyncSender<T>, mut input: T, held: bool) -> Option<bool> {
+fn pass<T>(tx: &SyncSender<T>, mut input: T, held: bool, wait: Duration) -> Option<bool> {
     let since = Instant::now();
     loop {
         match tx.try_send(input) {
@@ -563,7 +563,7 @@ fn pass<T>(tx: &SyncSender<T>, mut input: T, held: bool) -> Option<bool> {
             Err(TrySendError::Disconnected(_)) => return None,
             Err(TrySendError::Full(back)) => input = back,
         }
-        if held || since.elapsed() >= HELD_WAIT {
+        if held || since.elapsed() >= wait {
             return Some(true);
         }
         thread::sleep(Duration::from_millis(1));
@@ -1532,21 +1532,24 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        use super::{HELD_WAIT, pass};
+        use super::pass;
+        // A wait never run out on the way, and one short enough to sit through.
+        let long = Duration::from_secs(120);
+        let wait = Duration::from_millis(200);
         let (tx, rx) = mpsc::sync_channel(1);
-        assert_eq!(pass(&tx, 1, false), Some(false));
+        assert_eq!(pass(&tx, 1, false, long), Some(false));
         // No room: waited for, then given up, and at once from then on.
         let began = Instant::now();
-        assert_eq!(pass(&tx, 2, false), Some(true));
-        assert!(began.elapsed() >= HELD_WAIT);
+        assert_eq!(pass(&tx, 2, false, wait), Some(true));
+        assert!(began.elapsed() >= wait);
         let began = Instant::now();
-        assert_eq!(pass(&tx, 3, true), Some(true));
-        assert!(began.elapsed() < Duration::from_millis(500));
+        assert_eq!(pass(&tx, 3, true, long), Some(true));
+        assert!(began.elapsed() < long / 2);
         // Room again: queued, and the next one is waited for again.
         assert_eq!(rx.recv(), Ok(1));
-        assert_eq!(pass(&tx, 4, true), Some(false));
+        assert_eq!(pass(&tx, 4, true, long), Some(false));
         drop(rx);
-        assert_eq!(pass(&tx, 5, false), None);
+        assert_eq!(pass(&tx, 5, false, long), None);
     }
 
     #[test]

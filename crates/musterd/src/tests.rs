@@ -26,6 +26,10 @@ use tower::ServiceExt;
 use super::*;
 use crate::auth::{FixedPeers, TokenHash, UserId};
 
+/// How long a test waits for what ends at once when the code is right: the end of a hang, and
+/// no measure of how soon it came.
+const HANG: Duration = Duration::from_secs(60);
+
 // ---- A store that answers `status` and nothing else ---------------------------------
 
 /// What [`StatusOnly`]'s `status` does.
@@ -651,17 +655,19 @@ async fn readyz_fails_as_unreachable_when_the_database_is_down() {
     assert!(headers.get("muster-schema-version").is_none());
 }
 
-#[tokio::test]
+/// On tokio's clock, which stands still but for the wait itself.
+#[tokio::test(start_paused = true)]
 async fn readyz_fails_when_the_database_doesnt_answer_within_500_ms() {
     let h = harness(StatusIs::Hangs);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let response = h.app.oneshot(request(MAC, "/readyz", &[])).await.unwrap();
     let waited = started.elapsed();
     let (status, _, problem) = problem_of(response).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(problem.code(), ExitCode::Unreachable);
     assert!(waited >= READYZ_TIMEOUT, "answered after {waited:?}");
-    assert!(waited < Duration::from_secs(3), "answered after {waited:?}");
+    let late = READYZ_TIMEOUT + Duration::from_millis(100);
+    assert!(waited < late, "answered after {waited:?}");
 }
 
 #[tokio::test]
@@ -1284,7 +1290,7 @@ async fn serve_hands_the_connections_peer_address_to_the_peer_check_and_stops_on
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(HANG, server)
         .await
         .expect("the server stops on shutdown")
         .unwrap()
@@ -1375,12 +1381,12 @@ async fn an_open_stream_ends_when_the_server_stops() {
     );
 
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(HANG, server)
         .await
         .expect("the server stops with a stream open")
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), body)
+    tokio::time::timeout(HANG, body)
         .await
         .expect("the stream ends when the server stops")
         .unwrap()
@@ -1456,7 +1462,7 @@ async fn peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
         let _ = stopped.await;
     }));
 
-    let stream = tokio::time::timeout(Duration::from_secs(5), async {
+    let stream = tokio::time::timeout(HANG, async {
         loop {
             if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
                 break stream;
@@ -1483,18 +1489,24 @@ async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
     let directory = temp.path().join("api");
     let socket = directory.join("http.sock");
 
-    // Leave a socket inode with no listener behind.
+    // Leave a socket inode with no listener behind. Another test in this process may be
+    // starting a child, which holds a copy of the listener until it runs its program.
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)
         .unwrap();
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert_eq!(
-        std::os::unix::net::UnixStream::connect(&socket)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::ConnectionRefused
-    );
+    let refused = tokio::time::timeout(HANG, async {
+        loop {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("the dropped listener is gone");
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 
     let config = peer_check_config(&format!(
         "peer_check = \"local\"\nsocket = \"{}\"",
@@ -1511,7 +1523,7 @@ async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
         let _ = stopped.await;
     }));
 
-    let stream = tokio::time::timeout(Duration::from_secs(5), async {
+    let stream = tokio::time::timeout(HANG, async {
         loop {
             if let Ok(stream) = tokio::net::UnixStream::connect(&socket).await {
                 break stream;
@@ -1748,7 +1760,7 @@ async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>, Option<(u32, u64)
         raw.extend_from_slice(&buf[..n]);
     }
     stop.send(()).unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    let _ = tokio::time::timeout(HANG, server).await;
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

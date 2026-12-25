@@ -470,7 +470,9 @@ async fn the_reaper_is_held_while_the_clock_is_behind_the_feed() {
 
 // ---- The loop -----------------------------------------------------------------------
 
-/// Waits up to `within` for `done`, polling every 10 ms.
+/// Waits up to `within` of tokio's clock for `done`, polling every 10 ms. The loop's tests run
+/// with that clock paused, so it moves only while the loop waits, however loaded the machine:
+/// `within` can be short enough to fail a loop that waits longer than its interval.
 async fn eventually(within: Duration, mut done: impl AsyncFnMut() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + within;
     while tokio::time::Instant::now() < deadline {
@@ -482,7 +484,7 @@ async fn eventually(within: Duration, mut done: impl AsyncFnMut() -> bool) -> bo
     done().await
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_loop_reaps_on_its_interval_once_the_guard_has_read_the_clock() {
     let mut fx = Fixture::new("PT0.02S").await;
     let task = fx.task().await;
@@ -510,7 +512,7 @@ async fn the_loop_reaps_on_its_interval_once_the_guard_has_read_the_clock() {
     reaper.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_loop_refuses_writes_from_its_start_until_the_clock_passes_the_feed() {
     let mut fx = Fixture::new("PT0.02S").await;
     let task = fx.task().await;
@@ -545,7 +547,7 @@ async fn the_loop_refuses_an_interval_it_cant_wait_on() {
     let mut config = config("PT30S");
     config.leases.reaper_interval = SignedDuration::ZERO;
     let state = AppState::new(Arc::clone(&fx.store), config);
-    let ended = tokio::time::timeout(Duration::from_secs(1), run(state))
+    let ended = tokio::time::timeout(Duration::from_secs(60), run(state))
         .await
         .expect("it returns at once");
     assert!(ended.is_err());

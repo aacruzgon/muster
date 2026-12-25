@@ -44,6 +44,8 @@ struct Answer {
     headers: Vec<(&'static str, String)>,
     body: String,
     delay: Duration,
+    /// How many requests must be waiting for their answers before any of them gets one.
+    together: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl Answer {
@@ -53,6 +55,7 @@ impl Answer {
             headers: Vec::new(),
             body: String::new(),
             delay: Duration::ZERO,
+            together: None,
         }
     }
 }
@@ -97,6 +100,9 @@ async fn record(
         .clone()
         .unwrap_or_else(Answer::ok);
     tokio::time::sleep(answer.delay).await;
+    if let Some(together) = answer.together {
+        together.wait().await;
+    }
     let mut response = (answer.status, answer.body).into_response();
     for (name, value) in answer.headers {
         response.headers_mut().insert(name, value.parse().unwrap());
@@ -132,6 +138,21 @@ fn webhooks(tables: &str) -> BTreeMap<WebhookName, crate::config::WebhookConfig>
         .unwrap()
         .push
         .webhook
+}
+
+/// A timeout for a push that is answered, however loaded the machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Waits until `done`, and returns whether it came within [`PATIENCE`].
+async fn comes(mut done: impl FnMut() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while !done() {
+        if started.elapsed() >= PATIENCE {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
 }
 
 fn pusher(tables: &str, timeout: Duration) -> Pusher {
@@ -606,19 +627,19 @@ async fn a_fully_filtered_batch_makes_no_request() {
 #[tokio::test]
 async fn a_slow_webhook_times_out_and_a_refusal_fails() {
     let (stub, url) = stub().await;
-    let p = pusher(
-        &format!("[push.webhook.h]\nurl = \"{url}/x\"\nsecret = \"k\""),
-        Duration::from_millis(200),
-    );
+    let table = format!("[push.webhook.h]\nurl = \"{url}/x\"\nsecret = \"k\"");
     let metrics = Metrics::new();
     stub.answer(Answer {
-        delay: Duration::from_secs(2),
+        delay: Duration::from_secs(600),
         ..Answer::ok()
     });
+    let hasty = pusher(&table, Duration::from_millis(200));
     assert_eq!(
-        push_one(&p, &metrics, "h", &[lease(1)]).await,
+        push_one(&hasty, &metrics, "h", &[lease(1)]).await,
         Outcome::Timeout
     );
+    // With time to spare for the answers that do come.
+    let p = pusher(&table, PATIENCE);
     stub.answer(Answer {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         ..Answer::ok()
@@ -697,16 +718,13 @@ async fn an_untrusted_certificate_fails_the_push() {
     );
     // The client reached the server and refused its certificate: the server's side of the
     // handshake ends just after the client gives up.
-    for _ in 0..100 {
-        if !handshakes
+    comes(|| {
+        !handshakes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
     let handshakes = handshakes.lock().unwrap_or_else(PoisonError::into_inner);
     assert!(!handshakes.is_empty(), "expected nothing");
     assert!(handshakes.iter().all(|ok| !ok));
@@ -716,16 +734,16 @@ async fn an_untrusted_certificate_fails_the_push() {
 #[tokio::test]
 async fn recipients_sharing_a_slack_name_send_in_parallel() {
     let (stub, url) = stub().await;
+    // None is answered until all three have come: one sent after another would time out.
     stub.answer(Answer {
-        delay: Duration::from_millis(300),
+        together: Some(Arc::new(tokio::sync::Barrier::new(3))),
         ..Answer::ok()
     });
     let p = Arc::new(pusher(
         &format!("[push.webhook.team]\nformat = \"slack\"\nurl = \"{url}/s\""),
-        PUSH_TIMEOUT,
+        PATIENCE,
     ));
     let metrics = Arc::new(Metrics::new());
-    let started = std::time::Instant::now();
     let mut pushes = tokio::task::JoinSet::new();
     for who in ["mac:a", "mac:b", "mac:c"] {
         let (p, metrics) = (Arc::clone(&p), Arc::clone(&metrics));
@@ -745,8 +763,6 @@ async fn recipients_sharing_a_slack_name_send_in_parallel() {
     while let Some(outcome) = pushes.join_next().await {
         assert_eq!(outcome.unwrap(), Outcome::Ok);
     }
-    // Three 300 ms answers in well under 900 ms: they overlapped.
-    assert!(started.elapsed() < Duration::from_millis(800));
     assert_eq!(stub.got().len(), 3);
     assert_eq!(metrics.count(Counter::Push("webhook:team", "ok")), 3);
 }
@@ -969,46 +985,45 @@ async fn a_hanging_rex_agent_times_out() {
     let pid = dir.path().join("pid");
     muster_testkit::script::write_executable(
         &program,
-        &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid.display()),
+        &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 600\n", pid.display()),
     );
-    let p = Pusher::new(
-        BTreeMap::new(),
-        program.into_os_string(),
-        Duration::from_millis(300),
-    )
-    .unwrap();
     let metrics = Metrics::new();
-    let started = std::time::Instant::now();
-    let outcome = p
-        .push(
-            &metrics,
-            &agent("mac:w1"),
-            &PushTarget::Rex,
-            &[lease(1843)],
-            noon(),
-            Attempt::First,
-        )
-        .await;
-    assert_eq!(outcome, Outcome::Timeout);
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(metrics.count(Counter::Push("rex", "timeout")), 1);
+    // A loaded machine may take longer than the first timeout to start the script, which is
+    // then killed before it has said its pid: it gets longer, until it has.
+    let mut said = String::new();
+    let mut pushes = 0;
+    for timeout in [300, 3_000, 30_000].map(Duration::from_millis) {
+        let program = program.clone().into_os_string();
+        let p = Pusher::new(BTreeMap::new(), program, timeout).unwrap();
+        let outcome = p
+            .push(
+                &metrics,
+                &agent("mac:w1"),
+                &PushTarget::Rex,
+                &[lease(1843)],
+                noon(),
+                Attempt::First,
+            )
+            .await;
+        assert_eq!(outcome, Outcome::Timeout);
+        pushes += 1;
+        assert_eq!(metrics.count(Counter::Push("rex", "timeout")), pushes);
+        said = std::fs::read_to_string(&pid).unwrap_or_default();
+        if said.ends_with('\n') {
+            break;
+        }
+    }
+    assert!(said.ends_with('\n'), "rex-agent never started");
     // The child was killed with the push: signal 0 finds no such process.
-    let pid = std::fs::read_to_string(&pid).unwrap();
-    let mut gone = false;
-    for _ in 0..100 {
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
+    let gone = comes(|| {
+        !std::process::Command::new("kill")
+            .args(["-0", said.trim()])
             .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
-            .success();
-        if !alive {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(gone, "the hanging rex-agent was killed");
+            .success()
+    });
+    assert!(gone.await, "the hanging rex-agent was killed");
 }
 
 /// A `rex-agent` stand-in in `dir` that runs `body`.
@@ -1184,43 +1199,50 @@ async fn a_failed_rex_push_says_why() {
 async fn rex_agents_standard_error_holds_no_push_up() {
     let dir = tempfile::tempdir().unwrap();
     let items = [lease(1843)];
-    // The pipe stays open for 8 s, far past the grace, so a wait for its end shows.
-    let ok = stand_in(dir.path(), "ok", "sleep 8 &\nexit 0");
-    let started = std::time::Instant::now();
-    assert_eq!(ok.rex(&agent("mac:w1"), &items).await, (Outcome::Ok, None));
-    let took = started.elapsed();
-    assert!(took < STDERR_GRACE, "a push that worked waited {took:?}");
-    let failed = stand_in(
+    // The pipe stays open until this file is gone, so a wait for its end never ends.
+    let open = dir.path().join("open");
+    std::fs::write(&open, "").unwrap();
+    let hold = format!("while [ -e '{}' ]; do sleep 0.2; done &", open.display());
+    // A grace as long as this is never waited out: the push that worked doesn't take it.
+    let long = PATIENCE * 10;
+    let mut ok = stand_in(dir.path(), "ok", &format!("{hold}\nexit 0"));
+    ok.stderr_grace = long;
+    let worked = tokio::time::timeout(PATIENCE, ok.rex(&agent("mac:w1"), &items)).await;
+    assert_eq!(
+        worked.expect("a push that worked waits for nothing"),
+        (Outcome::Ok, None)
+    );
+    let mut failed = stand_in(
         dir.path(),
         "failed",
-        "echo 'gone away' >&2\nsleep 8 &\nexit 1",
+        &format!("echo 'gone away' >&2\n{hold}\nexit 1"),
     );
-    let started = std::time::Instant::now();
+    assert_eq!(failed.stderr_grace, STDERR_GRACE);
+    failed.stderr_grace = Duration::from_secs(3);
+    let ended = tokio::time::timeout(PATIENCE, failed.rex(&agent("mac:w1"), &items)).await;
     // What was read by the end of the grace is the reason.
     assert_eq!(
-        failed.rex(&agent("mac:w1"), &items).await,
+        ended.expect("a failed push waits no longer than the grace"),
         (Outcome::Failed, Some("gone away".to_owned()))
     );
-    let took = started.elapsed();
-    assert!(
-        took < STDERR_GRACE + Duration::from_secs(3),
-        "a failed push waited {took:?}"
-    );
+    std::fs::remove_file(&open).unwrap();
     // What is written just after the exit, within the grace, is read.
-    let late = stand_in(
+    let mut late = stand_in(
         dir.path(),
         "late",
         "(sleep 0.3; echo 'said late' >&2) &\nexit 1",
     );
+    late.stderr_grace = long;
     assert_eq!(
         late.rex(&agent("mac:w1"), &items).await,
         (Outcome::Failed, Some("said late".to_owned()))
     );
-    let loud = stand_in(
+    let mut loud = stand_in(
         dir.path(),
         "loud",
         "head -c 200000 /dev/zero | tr '\\0' y >&2\necho >&2\necho 'the end' >&2\nexit 2",
     );
+    loud.stderr_grace = long;
     assert_eq!(
         loud.rex(&agent("mac:w1"), &items).await,
         (Outcome::Failed, Some("the end".to_owned()))

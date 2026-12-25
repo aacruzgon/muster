@@ -861,8 +861,8 @@ fn dense(seed: u64, bytes: usize, head: &str, tail: &str) -> String {
 const ATTEMPTS: u64 = 5;
 
 /// The first attempt at `write` that ends inside its store's deadline, and its number: a starved
-/// runner can hold up one attempt with nothing wrong, and a write too slow for the deadline is
-/// too slow in every one. An attempt past the deadline may have committed, so `write` sends
+/// runner can hold up one attempt with nothing wrong, and a write far too slow for the deadline
+/// is too slow in every one. An attempt past the deadline may have committed, so `write` sends
 /// other text each time, and no attempt finds its own already written.
 async fn inside_the_deadline<T: Debug>(
     mut write: impl AsyncFnMut(u64) -> StoreResult<Written<T>>,

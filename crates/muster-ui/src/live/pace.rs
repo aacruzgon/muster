@@ -173,6 +173,16 @@ impl Pace {
         self.unparsed.iter().filter(|sent| sent.frame).count()
     }
 
+    /// As if what is unparsed was sent this moment, and no time passes until it is parsed: a
+    /// test of what waits for the pane's reply then waits for that alone.
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self) {
+        let never = Instant::now() + Duration::from_secs(3_600);
+        for sent in &mut self.unparsed {
+            sent.at = never;
+        }
+    }
+
     /// How long until the next frame may go; `answers` says whether it answers an input.
     pub(crate) fn left(&self, answers: bool, now: Instant) -> Duration {
         let Some(last) = self.unparsed.iter().rfind(|sent| sent.frame) else {

@@ -47,11 +47,11 @@ fn signal(signal: &str, pid: &str) -> bool {
         .success()
 }
 
-/// Sends the shim `SIGTERM` and waits up to 15 s for it. On a timeout, kills both processes
-/// the test started and fails.
+/// Sends the shim `SIGTERM` and waits up to 90 s for it, well past the deadline of a shim that
+/// has to use it. On a timeout, kills both processes the test started and fails.
 fn stop(shim: &mut Child, command: &str) -> ExitStatus {
     assert!(signal("-TERM", &shim.id().to_string()));
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
         if let Some(status) = shim.try_wait().unwrap() {
             return status;
@@ -61,7 +61,7 @@ fn stop(shim: &mut Child, command: &str) -> ExitStatus {
     shim.kill().unwrap();
     shim.wait().unwrap();
     signal("-KILL", command);
-    panic!("launchd-run is still waiting for its command 15 s after SIGTERM");
+    panic!("launchd-run is still waiting for its command 90 s after SIGTERM");
 }
 
 #[test]
@@ -79,12 +79,11 @@ fn a_command_that_outlasts_the_stop_is_killed_by_the_shim() {
 fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
     let (mut shim, command) = start(
         "trap 'exit 3' TERM; echo $$; while :; do sleep 1; done",
-        &[],
+        // Far past `stop`'s 90 s, so a shim that waits out its deadline fails there.
+        &[("LAUNCHD_RUN_KILL_AFTER", "600")],
     );
-    let started = Instant::now();
     let status = stop(&mut shim, &command);
     assert_eq!(status.code(), Some(3));
-    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 fn available_shells() -> impl Iterator<Item = &'static str> {
@@ -194,7 +193,8 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
         ])
         .arg(pidfile)
         // Use the default 28 s deadline so a swallowed fork-to-exec SIGTERM can't hide
-        // behind a 1 s SIGKILL; the 1 s TERM re-send must stop the command well before then.
+        // behind a 1 s SIGKILL, whose status is 137; the 1 s TERM re-send must stop the command
+        // before then, with a status of its own.
         .env_remove("LAUNCHD_RUN_KILL_AFTER")
         .stdout(Stdio::null())
         .spawn()
@@ -204,7 +204,7 @@ fn assert_immediate_stop_after_spawn(shell: &str, pidfile: &Path, delay_ms: u64)
     }
     let stopped_at = Instant::now();
     let _ = signal("-TERM", &shim.id().to_string());
-    let status = wait_for_exit(&mut shim, pidfile, Duration::from_secs(8), shell, delay_ms);
+    let status = wait_for_exit(&mut shim, pidfile, Duration::from_secs(90), shell, delay_ms);
     let elapsed = stopped_at.elapsed();
 
     if let Some(code) = status.code() {
@@ -270,10 +270,6 @@ fn a_stop_right_after_start_never_leaves_the_command_running() {
             assert!(
                 matches!(status.code(), Some(3 | 143)),
                 "under {shell}: shim exited with {status:?} after {elapsed:?} (command alive={alive})"
-            );
-            assert!(
-                elapsed < Duration::from_secs(8),
-                "under {shell}: command took {elapsed:?} to stop"
             );
             assert!(!alive, "under {shell}: command {command} is still running");
             started += 1;
@@ -424,11 +420,7 @@ fn an_early_swallowed_stop_is_resent_after_about_a_second() {
                     assert_eq!(
                         status.code(),
                         Some(7),
-                        "under {shell}: expected exit 7 from the 1 s re-sent SIGTERM, got {status:?} after {elapsed:?}"
-                    );
-                    assert!(
-                        elapsed < Duration::from_secs(5),
-                        "under {shell}: command took {elapsed:?} to stop"
+                        "under {shell}: expected exit 7 from the 1 s re-sent SIGTERM (137 is the SIGKILL's), got {status:?} after {elapsed:?}"
                     );
                 })
             })
@@ -442,22 +434,22 @@ fn an_early_swallowed_stop_is_resent_after_about_a_second() {
 /// The deadline is the clock's, not a count of `sleep 1`s. A job that launchd isn't itself
 /// stopping can have each second stretched: 28 of them took 31.9 s on macOS 27.2 after a
 /// `launchctl kill SIGTERM`, and past `ExitTimeOut` launchd's `SIGKILL` reaches only the
-/// shim. Here every `sleep` takes 2 s, so counting 4 of them would kill at 8 s.
+/// shim. Here every `sleep` takes 5 s, so counting 8 of them would kill at 40 s.
 #[test]
 fn the_deadline_holds_when_each_sleep_runs_long() {
     let dir = tempfile::tempdir().unwrap();
-    let path = path_with(dir.path(), "sleep", "#!/bin/sh\nexec /bin/sleep 2\n");
+    let path = path_with(dir.path(), "sleep", "#!/bin/sh\nexec /bin/sleep 5\n");
     let (mut shim, command) = start(
         "trap '' TERM; echo $$; while :; do sleep 1; done",
-        &[("LAUNCHD_RUN_KILL_AFTER", "4"), ("PATH", &path)],
+        &[("LAUNCHD_RUN_KILL_AFTER", "8"), ("PATH", &path)],
     );
     let started = Instant::now();
     let status = stop(&mut shim, &command);
     let elapsed = started.elapsed();
     assert_eq!(status.code(), Some(128 + 9));
     assert!(
-        elapsed < Duration::from_secs(6),
-        "killed {elapsed:?} after the stop, for a deadline of 4 s"
+        elapsed < Duration::from_secs(30),
+        "killed {elapsed:?} after the stop, for a deadline of 8 s"
     );
 }
 

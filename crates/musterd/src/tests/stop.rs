@@ -188,12 +188,12 @@ async fn a_stream_a_stop_ends_resumes_from_its_last_event_id_with_no_gap() {
         assert!(next_frame(&mut body, &mut text).await, "the stream sends");
     }
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(HANG, async {
         while next_frame(&mut body, &mut text).await {}
     })
     .await
     .expect("the stream ends when the server stops");
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(HANG, server)
         .await
         .expect("the server stops with a stream open")
         .unwrap()
@@ -216,7 +216,7 @@ async fn a_stream_a_stop_ends_resumes_from_its_last_event_id_with_no_gap() {
     .await;
     let mut text = String::new();
     let want: BTreeSet<&String> = cursors[first.len()..].iter().collect();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG, async {
         loop {
             let got: BTreeSet<String> = ids(&text).into_iter().collect();
             if want.iter().all(|cursor| got.contains(*cursor)) {
@@ -229,7 +229,7 @@ async fn a_stream_a_stop_ends_resumes_from_its_last_event_id_with_no_gap() {
     .expect("the resumed stream sends everything after the last id");
     assert!(!ids(&text).contains(&last), "resent the last id it got");
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(HANG, server)
         .await
         .expect("the server stops")
         .unwrap()
@@ -268,7 +268,7 @@ async fn serve_api_ends_the_streams_on_both_listeners_when_it_stops() {
         let _ = stopped.await;
     }));
 
-    let (tcp, unix) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (tcp, unix) = tokio::time::timeout(HANG, async {
         loop {
             if let (Ok(tcp), Ok(unix)) = (
                 tokio::net::TcpStream::connect(addr).await,
@@ -289,13 +289,13 @@ async fn serve_api_ends_the_streams_on_both_listeners_when_it_stops() {
     assert!(bodies.iter().all(|body| !body.is_finished()));
 
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(HANG, server)
         .await
         .expect("the server stops with streams open")
         .unwrap()
         .unwrap();
     for body in bodies {
-        tokio::time::timeout(Duration::from_secs(5), body)
+        tokio::time::timeout(HANG, body)
             .await
             .expect("the stream ends when the server stops")
             .unwrap()
@@ -314,7 +314,7 @@ async fn a_stream_opened_after_the_stop_ends_at_once() {
     state.stop();
     let (addr, stop, server) = served(state).await;
     let body = open_stream(tokio::net::TcpStream::connect(addr).await.unwrap(), None).await;
-    tokio::time::timeout(Duration::from_secs(5), body.collect())
+    tokio::time::timeout(HANG, body.collect())
         .await
         .expect("the stream ends at once")
         .expect("the stream ends cleanly");

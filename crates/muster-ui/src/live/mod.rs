@@ -2057,14 +2057,14 @@ impl Drop for Kept {
 #[cfg(debug_assertions)]
 const HOLD_SAVES_ENV: &str = "MUSTER_UI_HOLD_SAVES_UNTIL";
 
-/// Waits for the file [`HOLD_SAVES_ENV`] names, if it names one, for up to 20 s. Only a
+/// Waits for the file [`HOLD_SAVES_ENV`] names, if it names one, for up to five minutes. Only a
 /// build with debug assertions, which is what the tests run, looks.
 #[cfg(debug_assertions)]
 fn held_for_a_test() {
     let Some(until) = std::env::var_os(HOLD_SAVES_ENV).map(PathBuf::from) else {
         return;
     };
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(300);
     while !until.exists() && Instant::now() < end {
         thread::sleep(Duration::from_millis(5));
     }
@@ -3280,6 +3280,7 @@ mod tests {
         let frame = written();
         assert_eq!(frame.matches(",t=t;").count(), 0, "none could be made");
         made(&mut view);
+        view.pace.hold();
         assert!(!view.send(false).expect("nothing to send"));
         assert!(
             !written().contains("\x1b_G"),
@@ -3291,6 +3292,7 @@ mod tests {
         assert!(images.matches(",t=t;").count() > 5, "{images:?}");
         assert!(!view.painter.busy(), "all of them");
         assert_eq!(view.pace.behind(), 1);
+        view.pace.hold();
         assert!(view.send(true).expect("not yet"), "the clock's waits");
         assert!(!written().contains("\x1b[?2026h"));
         view.input(reply(&images)).expect("handled");
@@ -3969,9 +3971,9 @@ mod tests {
     /// While set, [`held_write`] holds the write of the style.
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// A write of the style that waits while [`HELD`], for 20 s at most.
+    /// A write of the style that waits while [`HELD`], for five minutes at most.
     fn held_write(path: &Path, style: Style) -> Result<(), String> {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(300);
         while HELD.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end {
             thread::sleep(Duration::from_millis(5));
         }
@@ -3989,11 +3991,9 @@ mod tests {
         view.reads.write_style = held_write;
         view.opened = Some(("mus-88".parse().expect("an id"), 0));
         HELD.store(true, Ordering::SeqCst);
-        let at = Instant::now();
         assert_eq!(view.key('c'), Step::Redraw);
-        let took = at.elapsed();
+        assert!(!path.exists(), "it waited for the write, which is held");
         HELD.store(false, Ordering::SeqCst);
-        assert!(took < Duration::from_secs(5), "{took:?}");
         assert_eq!(
             view.note.as_ref().map(|n| n.0.as_str()),
             Some("colour: quiet")

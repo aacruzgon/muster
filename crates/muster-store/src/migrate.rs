@@ -2167,7 +2167,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                started.elapsed() < MigrateOptions::default().settle_timeout / 3,
                 "it didn't wait"
             );
             assert!(
@@ -2204,7 +2204,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                started.elapsed() < MigrateOptions::default().settle_timeout / 3,
                 "it didn't wait"
             );
             assert!(

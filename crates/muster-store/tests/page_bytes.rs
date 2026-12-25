@@ -24,10 +24,11 @@ use muster_core::{
 };
 use muster_store::migrate;
 use muster_store::{
-    ConnectOptions, Connection, EditGuard, HistoryRequest, Missing, ReadyQuery, RequestHash,
-    ShowRequest, Store, StoreError, StoredResponse, SurrealStore, TaskFilter, TaskPage, TaskPatch,
-    WriteContext, history_cut, within_bytes,
+    ConnectOptions, Connection, EditGuard, HistoryRequest, Missing, NewTask, ReadyQuery,
+    RequestHash, ShowRequest, Store, StoreError, StoredResponse, SurrealStore, TaskFilter,
+    TaskPage, TaskPatch, WriteContext, history_cut, within_bytes,
 };
+use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
 use seed::{as_user, env, project, put};
@@ -188,6 +189,52 @@ fn task_pages_are_the_cut_of_the_whole_tasks() {
             }
         }
         assert!(checked > 500, "{checked}");
+    });
+}
+
+/// The trait's own `task_page`, which the in-memory store takes as it is, reads one task more
+/// than the page's limit, so a page cut by the count alone still says that more follow.
+#[test]
+fn the_traits_own_page_says_more_follow_past_the_limit() {
+    run(|| async {
+        let mem = MemStore::new(MemClock::new(at()));
+        let ctx = |n: u32| WriteContext {
+            agent: "mac:w1".parse().unwrap(),
+            idempotency: IdempotencyKey::new(format!("k-{n}")).unwrap(),
+            request_hash: RequestHash([1; 32]),
+            now: at(),
+        };
+        let name = "UWB".parse().unwrap();
+        let _ = mem
+            .create_project(&ctx(0), key("uwb"), name, &stored)
+            .await
+            .unwrap();
+        for n in 1..=3 {
+            let task = parts(&format!("uwb-{n}"), "");
+            let new = NewTask {
+                project: key("uwb"),
+                title: task.title,
+                body: task.body,
+                kind: task.kind,
+                priority: task.priority,
+                labels: task.labels,
+                acceptance: task.acceptance,
+                files: task.files,
+                blocks: Vec::new(),
+                parent: None,
+            };
+            let _ = mem.create_task(&ctx(n), new, &stored).await.unwrap();
+        }
+        let mut pages = Vec::new();
+        for limit in [1, 2, 3, 4] {
+            let filter = TaskFilter {
+                limit: NonZeroU32::new(limit),
+                ..TaskFilter::default()
+            };
+            let page = mem.task_page(&filter, bytes(100_000)).await.unwrap();
+            pages.push((page.tasks.len(), page.more));
+        }
+        assert_eq!(pages, [(1, true), (2, true), (3, false), (3, false)]);
     });
 }
 
