@@ -855,6 +855,24 @@ fn a_ready_list_that_misses_nothing_says_nothing_of_it() {
     }
 }
 
+/// With no graph read, what a waiting task waits for isn't known, so none is said to be ready.
+#[test]
+fn a_cut_ready_list_marks_no_task_before_the_links_are_read() {
+    let mut w = World::default();
+    for n in 1..=500 {
+        w.ready(n);
+    }
+    w.open(700).blocks(1, 700);
+    let mut s = w.snapshot();
+    s.graph = None;
+    for cols in WIDTHS {
+        let page = page(&s, cols, &Options::default());
+        has(&page, "(the first 500)");
+        hasnt(&page, "may be ready");
+        hasnt(&page, "ready?");
+    }
+}
+
 /// Every key of the drawn graph is a click away at every width it is drawn at, `c` and `p`
 /// among them, with the panel shown or not.
 #[test]

@@ -1024,12 +1024,17 @@ fn a_ready_list_that_leaves_nothing_out_is_a_number() {
         full_list(v, 0);
         let ready = v["ready"].clone();
         let listed = |t: &Value| ready.as_array().unwrap().contains(&t["id"]);
+        // An epic is open and never ready, so it says nothing of the list.
+        let mut epic = worlds::task(v, "app-60").clone();
+        epic["id"] = json!("app-3000");
+        epic["kind"] = json!("epic");
         for task in v["tasks"].as_array_mut().unwrap() {
             if task["status"] == "open" && !listed(task) {
                 task["status"] = json!("closed");
                 task["outcome"] = json!("done");
             }
         }
+        v["tasks"].as_array_mut().unwrap().push(epic);
     });
     let room = two(|v| {
         full_list(v, 7);
@@ -1093,12 +1098,53 @@ fn a_ready_list_cut_by_size_is_said_to_be_cut() {
     }
 }
 
+/// Health's FLOW gives up `(the first 500)` where it has no room for it, never the count of
+/// what is on you after it.
+#[test]
+fn health_says_what_the_ready_list_holds_only_where_there_is_room() {
+    let s = two(|v| full_list(v, 7));
+    let on_you = Model::new(&s, s.taken_at, TimeZone::UTC).counts.on_you;
+    let (mut long, mut short) = (0, 0);
+    for cols in 100..=240 {
+        let p = words(&lines(&frame(&s, Screen::Health, (cols, 57), Mode::Light)).join("\n"));
+        let said = |listed: &str| p.contains(&format!("ready 500+{listed} on you {on_you}"));
+        let (with, without) = (said(" (the first 500)"), said(""));
+        assert!(with || without, "{cols}:\n{p}");
+        long += u16::from(with);
+        short += u16::from(without);
+    }
+    assert!(long > 0 && short > 0, "{long} with it, {short} without");
+}
+
+/// A project with nothing ready, of a list that isn't cut, has no count of it.
+#[test]
+fn a_project_with_nothing_ready_has_no_count_of_it() {
+    let s = two(|v| {
+        let ops = |id: &Value| id.as_str().unwrap().starts_with("ops-");
+        v["ready"].as_array_mut().unwrap().retain(|id| !ops(id));
+        for task in v["tasks"].as_array_mut().unwrap() {
+            if task["status"] == "open" && ops(&task["id"]) {
+                task["status"] = json!("closed");
+                task["outcome"] = json!("done");
+            }
+        }
+    });
+    for screen in [Screen::Overview, Screen::Agents, Screen::AgentsText] {
+        for cols in [100, 171, 240] {
+            let p = words(&lines(&frame(&s, screen, (cols, 90), Mode::Light)).join("\n"));
+            says(&p, &[], &["ready 0", " 0 ready"]);
+        }
+    }
+}
+
 /// A task shown as waiting past the end of a cut list says that it may be ready on its own
 /// screen too, unless its links say what it waits for.
 #[test]
 fn a_task_past_the_ready_list_says_so_on_its_own_screen() {
     let link = |kind: &str, from: &str| json!([{"kind": kind, "from": from, "to": "app-2000"}]);
     let cases = [
+        // Links that weren't read name nothing either.
+        (Value::Null, 7, false),
         (json!([]), 7, true),
         (link("blocks", "app-60"), 7, false),
         (link("blocks", "app-2001"), 7, true),
@@ -1117,8 +1163,10 @@ fn a_task_past_the_ready_list_says_so_on_its_own_screen() {
             closed["outcome"] = json!("done");
             worlds::task(v, "app-61")["defer_until"] = json!("2027-12-14T17:30:00Z");
             let task = worlds::task(v, "app-2000").clone();
-            let detail = json!({"task": task, "links": links, "notes": []});
-            v["details"].as_array_mut().unwrap().push(detail);
+            if !links.is_null() {
+                let detail = json!({"task": task, "links": links, "notes": []});
+                v["details"].as_array_mut().unwrap().push(detail);
+            }
         });
         let model = Model::new(&s, s.taken_at, TimeZone::UTC);
         for cols in [171, 80] {
@@ -1130,6 +1178,19 @@ fn a_task_past_the_ready_list_says_so_on_its_own_screen() {
             assert_eq!(there, said, "{links} {past}:\n{p}");
         }
     }
+    // An epic is never ready, whatever its links.
+    let s = two(|v| {
+        full_list(v, 7);
+        worlds::task(v, "app-2000")["kind"] = json!("epic");
+        let task = worlds::task(v, "app-2000").clone();
+        let detail = json!({"task": task, "links": [], "notes": []});
+        v["details"].as_array_mut().unwrap().push(detail);
+    });
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(171, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+    let id = "app-2000".parse().unwrap();
+    muster_ui::screens::task::draw(&model, &mut canvas, Screen::Overview, &id, false, 0);
+    says(&lines(&canvas.finish()).join("\n"), &[], &["may be ready"]);
 }
 
 /// What a short pane gives up, a row at a time as it gets shorter: first the two silence
