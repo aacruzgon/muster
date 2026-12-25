@@ -1312,15 +1312,100 @@ fn a_projects_graph_is_read_again_only_when_it_or_one_it_is_linked_with_changed(
     assert!(again(&w, 2).contains(&"mus 2".to_owned()));
 }
 
+/// Open tasks with these ids.
+fn named(ids: &[&str]) -> World {
+    let mut w = World::default();
+    for id in ids {
+        w.open(1);
+        w.tasks.last_mut().unwrap()["id"] = json!(id);
+    }
+    w
+}
+
+/// A project the server fails for every time hides no other, before or after it, and what was
+/// read of it stays.
+#[test]
+fn a_project_whose_read_keeps_failing_leaves_the_others_read() {
+    let mut w = named(&["app-1", "gfs-1", "web-1"]);
+    let pass = |w: &World, failing: &[&str], previous: Option<&GraphRead>| {
+        let mut asked = Vec::new();
+        let read = frontier::read_projects_with(
+            |project, hops| {
+                asked.push(project.to_string());
+                if failing.contains(&project.as_str()) {
+                    let slow = Problem::new(ExitCode::Busy, format!("{project} is slow")).unwrap();
+                    return Err(ClientError::Server(slow));
+                }
+                Ok(w.project_graph(project, hops, 2048))
+            },
+            &w.tasks(),
+            NOW.parse().unwrap(),
+            2,
+            previous,
+        );
+        (read, asked)
+    };
+    let names = |read: &GraphRead| -> Vec<String> {
+        let read = read.projects.iter();
+        read.map(|p| p.project.to_string()).collect()
+    };
+    let (first, asked) = pass(&w, &["app", "gfs"], None);
+    let first = first.unwrap();
+    assert_eq!(asked, ["app", "gfs", "web"]);
+    assert_eq!((names(&first), first.not_read), (vec!["web".to_owned()], 2));
+    assert_eq!(first.failure.as_deref(), Some("app is slow"));
+    // Only those that failed are asked for again, and they don't cost `web` its next change.
+    let (second, asked) = pass(&w, &["app"], Some(&first));
+    let second = second.unwrap();
+    assert_eq!(asked, ["app", "gfs"]);
+    assert_eq!((names(&second).len(), second.not_read), (2, 1));
+    let (whole, _) = pass(&w, &[], Some(&second));
+    let whole = whole.unwrap();
+    assert_eq!((whole.not_read, whole.failure.as_deref()), (0, None));
+    for task in &mut w.tasks {
+        task["rev"] = json!(4);
+    }
+    let (kept, asked) = pass(&w, &["app"], Some(&whole));
+    let kept = kept.unwrap();
+    assert_eq!(asked, ["app", "gfs", "web"]);
+    assert_eq!((names(&kept).len(), kept.not_read), (3, 0));
+    assert_eq!(kept.projects[2].revs.values().next().unwrap().get(), 4);
+    // With every one failing and nothing read, the first is the answer.
+    let (none, asked) = pass(&w, &["app", "gfs", "web"], None);
+    assert_eq!(asked.len(), 3);
+    let Err(ClientError::Server(problem)) = none else {
+        panic!("{none:?}");
+    };
+    assert_eq!(problem.detail(), "app is slow");
+}
+
+/// When the server doesn't answer at all, it isn't asked for each of the rest.
+#[test]
+fn with_no_answer_from_the_server_no_more_projects_are_asked_for() {
+    let w = named(&["app-1", "web-1"]);
+    let mut asked = 0;
+    let read = frontier::read_projects_with(
+        |_, _| {
+            asked += 1;
+            Err(ClientError::Broken {
+                server: "http://127.0.0.1:1".parse().unwrap(),
+                source: std::io::ErrorKind::ConnectionReset.into(),
+            })
+        },
+        &w.tasks(),
+        NOW.parse().unwrap(),
+        2,
+        None,
+    );
+    assert!(read.is_err());
+    assert_eq!(asked, 1);
+}
+
 /// `app-1` blocks `web-1`. A change of `app-1` has both read again: when only the first read
 /// succeeds, the next pass asks for the other, though nothing has moved since.
 #[test]
 fn a_projects_graph_kept_after_a_failure_is_asked_for_again() {
-    let mut w = World::default();
-    for id in ["app-1", "web-1"] {
-        w.open(1);
-        w.tasks.last_mut().unwrap()["id"] = json!(id);
-    }
+    let mut w = named(&["app-1", "web-1"]);
     w.links
         .push(("blocks", "app-1".to_owned(), "web-1".to_owned()));
     let pass = |w: &World, answers: usize, previous: Option<&GraphRead>| {

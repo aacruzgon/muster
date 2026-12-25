@@ -242,12 +242,13 @@ fn open_projects(tasks: &[TaskView]) -> BTreeSet<&ProjectKey> {
 /// Reads the graph of each project with open work with `get`, which is given the hops to ask
 /// for, keeping those of `previous` that still stand: read at as many hops, with no task of
 /// the project changed since, nor of a project either has a task of the other in its graph.
-/// A read that fails keeps what was read, in this pass and before, with why, and asks for no
-/// more.
+/// A project whose read the server refuses keeps what was read of it before, and the others are
+/// read all the same; with no answer from the server, no more is asked for. Why the first read
+/// failed is kept.
 ///
 /// # Errors
-/// The first read that fails, when it leaves nothing at all or says that the server has no
-/// such route.
+/// The first read that fails, when it leaves nothing at all, or the one that says that the
+/// server has no such route.
 pub fn read_projects_with(
     mut get: impl FnMut(&ProjectKey, u8) -> Result<ProjectGraph, ClientError>,
     tasks: &[TaskView],
@@ -280,13 +281,14 @@ pub fn read_projects_with(
     };
     let mut out = Vec::new();
     let mut failed = None;
+    let mut answers = true;
     for project in open_projects(tasks).into_iter().take(GRAPH_ROOTS) {
         let kept = held.get(project).copied();
         if let Some(kept) = kept.filter(|k| stands(k)) {
             out.push(kept.clone());
             continue;
         }
-        if failed.is_none() {
+        if answers {
             match get(project, hops) {
                 Ok(graph) => {
                     let revs = revs.get(project).cloned().unwrap_or_default();
@@ -294,7 +296,10 @@ pub fn read_projects_with(
                     continue;
                 }
                 Err(e) if no_route(&e) => return Err(e),
-                Err(e) => failed = Some(e),
+                Err(e) => {
+                    answers = answered(&e);
+                    failed.get_or_insert(e);
+                }
             }
         }
         // Kept, but asked for again by the next pass: what moved may be a linked project's
@@ -371,6 +376,15 @@ fn unread_of_projects(tasks: &[TaskView], read: &[ProjectRead]) -> usize {
                 .is_none_or(|r| r.left_out.contains(&t.id))
         })
         .count()
+}
+
+/// Whether `e` is what became of an answer, so that the server may well answer another
+/// request.
+const fn answered(e: &ClientError) -> bool {
+    matches!(
+        e,
+        ClientError::Server(_) | ClientError::Status(_) | ClientError::Response(_)
+    )
 }
 
 /// A failed read in words.
