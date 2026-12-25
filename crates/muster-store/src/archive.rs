@@ -163,9 +163,10 @@ const CANDIDATES: &str = concat!(
 );
 
 /// The size of each of `$ids`, in their order: the two snapshots account for most of a row's
-/// size on the SDK's CBOR connection. A subquery each, so that SurrealDB holds one event at a
-/// time: one `SELECT ... FROM $ids` held them all, and 16 of 40 MB got it killed at its
-/// `MemoryMax=1536M` (GitHub #530).
+/// size on the SDK's CBOR connection. A subquery each, so that SurrealDB holds each event once,
+/// though still all of `$ids` together: one `SELECT ... FROM $ids` held them several times over,
+/// and 16 of 40 MB got it killed at its `MemoryMax=1536M` (GitHub #530). [`sized_prefix`] keeps
+/// a run of large events to one a statement.
 const SIZES: &str = "RETURN array::map($ids, |$id| \
      (SELECT VALUE bytes::len(encoding::cbor::encode([before, after])) FROM ONLY $id))";
 
