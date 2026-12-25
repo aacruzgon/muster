@@ -120,14 +120,21 @@ pub struct ConnectOptions {
     /// The largest reply the connection takes, in bytes: [`MAX_REPLY`] by default, the SDK's
     /// own limit on one WebSocket message. A reply past it fails every call in flight on the
     /// connection, since the SDK resets it (GitHub #459), so reads whose replies could grow
-    /// with the data are sized to stay far under it (the change feed's and archive's pages come
-    /// to an eighth of it, and a single archived event to fifteen sixteenths). Tests set it low
-    /// to reach it with a few tasks. An embedded engine has no messages and ignores it.
+    /// with the data are sized to stay under it: a page of the change feed or of the archive
+    /// comes to about an eighth of it, and an archived event too large for a page is read
+    /// alone, up to fifteen sixteenths of it. Tests set it low to reach it with a few tasks.
+    /// An embedded engine has no messages and ignores it.
     pub max_reply: usize,
 }
 
 /// The SDK's limit on one WebSocket message, 64 MiB: [`ConnectOptions::max_reply`]'s default.
 pub const MAX_REPLY: usize = 64 << 20;
+
+/// The bytes a page of several records should come to, of a connection whose largest reply is
+/// `max_reply`: an eighth of it.
+pub(crate) const fn page_budget(max_reply: u64) -> u64 {
+    max_reply / 8
+}
 
 impl ConnectOptions {
     /// Options for `endpoint`, namespace and database, signing in with `credentials`, with
@@ -150,9 +157,9 @@ impl ConnectOptions {
         }
     }
 
-    /// The bytes a change-feed page should come to: an eighth of [`Self::max_reply`].
+    /// The bytes a change-feed page should come to ([`page_budget`]).
     pub(crate) fn feed_budget(&self) -> u64 {
-        u64::try_from(self.max_reply / 8).unwrap_or(u64::MAX)
+        page_budget(u64::try_from(self.max_reply).unwrap_or(u64::MAX))
     }
 }
 
@@ -1761,11 +1768,11 @@ impl SurrealStore {
     }
 
     /// Runs `body` on one `BEGIN READ ONLY` transaction held for up to `whole`, for a read
-    /// too large for one call's deadline: the export. Its `begin` is bounded and retried as
+    /// too large for one call's deadline: the export, and the archive's selection. Its `begin` is bounded and retried as
     /// any call's (a refused or expired token opens a new session), but `body` runs once,
     /// never retried, since it may already have handed out what it read. Each statement
-    /// `body` runs must be bounded by [`ConnectOptions::transaction_timeout`] itself, with
-    /// [`Tx::within`] (the `bound` it is given), so that a SurrealDB that stops answering
+    /// `body` runs must be bounded, by [`ConnectOptions::transaction_timeout`] (the `bound` it
+    /// is given) or a bound of its own, with [`Tx::within`], so that a SurrealDB that stops answering
     /// ends the read within that. Past `whole`, the transaction is cancelled and the read
     /// ends in [`StoreError::Unavailable`].
     pub(crate) async fn read_snapshot<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>

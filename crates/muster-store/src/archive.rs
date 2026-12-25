@@ -19,16 +19,17 @@
 //! of its own and not as the guard's `THROW`.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition, Revision};
 use serde::Deserialize;
-use surrealdb::types::{Datetime, RecordId};
+use surrealdb::types::{Datetime, RecordId, RecordIdKey};
 
 use crate::read::{BadRecord, stored_actor, task_id};
 use crate::request::CountOverflow;
-use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, page_budget, to_datetime};
 use crate::{ArchivableEvents, StoreError, StoreResult, event_archive_cutoff};
 
 const CUTOFF: Param = Param::new("cutoff");
@@ -37,20 +38,41 @@ const LIMIT: Param = Param::new("limit");
 
 /// The most events one batch takes, whatever larger limit was asked for.
 const SELECT_BATCH: u32 = 1000;
-/// Size only a few candidates at a time, since sizing reads both snapshots whole.
+/// The most candidates one statement sizes.
 const SIZE_BATCH: usize = 16;
-/// Derives the archive's multi-event page budget and single-event cap from
-/// [`crate::ConnectOptions::max_reply`]: an eighth for a page (8 MiB at the default 64 MiB
-/// limit) and fifteen sixteenths for a single event in a batch of its own (60 MiB at 64 MiB),
-/// leaving a sixteenth of headroom for the CBOR envelope and the extra tags the SDK's CBOR
-/// variant can use for typed numbers.
-fn budgets(max_reply: u64) -> (u64, u64) {
-    let page = max_reply / 8;
-    let single_event = max_reply - max_reply / 16;
-    (page, single_event)
-}
 /// Covers the columns outside the snapshots, including the projected event and task keys.
 const ROW_OVERHEAD: u64 = 1024;
+
+/// How long the archive's selection may take, all its statements included: under the 30
+/// seconds `musterd admin` waits for a reply on the admin socket.
+pub const ARCHIVE_SELECT_TIMEOUT: Duration = Duration::from_secs(24);
+/// How long each of the selection's statements may take, rather than the store's
+/// [`crate::ConnectOptions::transaction_timeout`] for all of them: the candidates' scans the
+/// `event` table, whole events included, so a run of events of tens of megabytes makes it slow
+/// (16 of 58 MB: 1.5 to 1.8 s; GitHub #530).
+const SELECT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How many bytes the selection reads in one reply, from
+/// [`crate::ConnectOptions::max_reply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Budgets {
+    /// Of several events together: 8 MiB at the default 64 MiB limit, as a page of the change
+    /// feed ([`page_budget`]).
+    page: u64,
+    /// Of one event in a batch of its own: fifteen sixteenths of the limit, 60 MiB at 64 MiB.
+    /// The rest is headroom for the CBOR envelope and the extra tags the SDK's CBOR variant
+    /// can use for typed numbers.
+    single_event: u64,
+}
+
+impl Budgets {
+    fn new(max_reply: u64) -> Self {
+        Self {
+            page: page_budget(max_reply),
+            single_event: max_reply - max_reply / 16,
+        }
+    }
+}
 
 /// How many events one delete transaction takes, well inside the transaction timeout.
 const DELETE_BATCH: usize = 500;
@@ -135,9 +157,12 @@ const CANDIDATES: &str = concat!(
     ")) ORDER BY at, id LIMIT $limit"
 );
 
-/// The two snapshots account for most of each row's size on the SDK's CBOR connection.
-const SIZES: &str = "SELECT id, record::id(id) AS key, at, \
-     bytes::len(encoding::cbor::encode([before, after])) AS size FROM $ids ORDER BY at, id";
+/// The size of each of `$ids`, in their order: the two snapshots account for most of a row's
+/// size on the SDK's CBOR connection. A subquery each, so that SurrealDB holds one event at a
+/// time: one `SELECT ... FROM $ids` held them all, and 16 of 40 MB got it killed at its
+/// `MemoryMax=1536M` (GitHub #530).
+const SIZES: &str = "RETURN array::map($ids, |$id| \
+     (SELECT VALUE bytes::len(encoding::cbor::encode([before, after])) FROM ONLY $id))";
 
 /// Only the whole rows that fit the reply budget, in the candidates' order.
 const SELECT: &str = "SELECT *, record::id(id) AS key, \
@@ -206,11 +231,20 @@ fn event_record(id: &EventId) -> RecordId {
     RecordId::new("event", id.as_str())
 }
 
+fn event_id(record: &RecordId) -> Result<EventId, BadRecord> {
+    match &record.key {
+        RecordIdKey::String(key) => EventId::new(key.clone()).ok(),
+        _ => None,
+    }
+    .ok_or(BadRecord::Key("event"))
+}
+
 fn datetime(t: Timestamp) -> StoreResult<Datetime> {
     to_datetime(t).map_err(|e| StoreError::Unavailable(Box::new(e)))
 }
 
-/// [`crate::Store::archivable_events`].
+/// [`crate::Store::archivable_events`]: one snapshot, held for up to
+/// [`ARCHIVE_SELECT_TIMEOUT`], each statement within [`SELECT_STATEMENT_TIMEOUT`].
 pub(crate) async fn archivable_events(
     store: &SurrealStore,
     now: Timestamp,
@@ -222,27 +256,24 @@ pub(crate) async fn archivable_events(
     let wanted =
         usize::try_from(limit).map_err(|_| StoreError::Unavailable(Box::new(CountOverflow)))?;
     let fetch = i64::from(limit) + 1;
-    let (page_bytes, single_event_bytes) = budgets(store.max_reply());
+    let budgets = Budgets::new(store.max_reply());
     store
-        .read(|tx| async move {
+        .read_snapshot(ARCHIVE_SELECT_TIMEOUT, |tx, _| async move {
             let result = async {
+                let candidates = Stmt::new(CANDIDATES).bind(CUTOFF, at).bind(LIMIT, fetch);
                 let mut res = tx
-                    .run(Stmt::new(CANDIDATES).bind(CUTOFF, at).bind(LIMIT, fetch))
+                    .within(SELECT_STATEMENT_TIMEOUT, tx.run(candidates))
                     .await?;
                 let mut ids: Vec<RecordId> = res.take((0, "id"))?;
-                let keep = sized_prefix(
-                    &tx,
-                    &ids[..ids.len().min(wanted)],
-                    page_bytes,
-                    single_event_bytes,
-                )
-                .await?;
+                let candidates = &ids[..ids.len().min(wanted)];
+                let keep = sized_prefix(candidates, budgets, |ids| sizes(&tx, ids)).await?;
                 let has_more = keep < ids.len();
                 ids.truncate(keep);
                 let events = if ids.is_empty() {
                     Vec::new()
                 } else {
-                    let mut res = tx.run(Stmt::new(SELECT).bind(IDS, ids)).await?;
+                    let select = Stmt::new(SELECT).bind(IDS, ids);
+                    let mut res = tx.within(SELECT_STATEMENT_TIMEOUT, tx.run(select)).await?;
                     rows(&mut res, 0)?
                         .into_iter()
                         .map(|row| {
@@ -264,32 +295,47 @@ pub(crate) async fn archivable_events(
         .await
 }
 
-/// Count the oldest candidates that fit, in the same snapshot as their full read.
-async fn sized_prefix(
-    tx: &Tx,
+/// The size of each of `ids`' events, in their order ([`SIZES`]).
+async fn sizes(tx: &Tx, ids: Vec<RecordId>) -> Result<Vec<u64>, Fail> {
+    let sizes = Stmt::new(SIZES).bind(IDS, ids);
+    let mut res = tx.within(SELECT_STATEMENT_TIMEOUT, tx.run(sizes)).await?;
+    Ok(res.take(0)?)
+}
+
+/// How many of `ids`, the oldest candidates, fit `budgets`; `sizes` reads their sizes, in the
+/// same snapshot as their full read.
+///
+/// Sizing an event reads it whole, so this sizes the first alone, then twice as many at a time,
+/// up to [`SIZE_BATCH`], and none once the page is full: a run of large events is sized one a
+/// call and not sixteen (GitHub #530).
+async fn sized_prefix<F, Fut>(
     ids: &[RecordId],
-    page_bytes: u64,
-    single_event_bytes: u64,
-) -> Result<usize, Fail> {
+    budgets: Budgets,
+    mut sizes: F,
+) -> Result<usize, Fail>
+where
+    F: FnMut(Vec<RecordId>) -> Fut,
+    Fut: Future<Output = Result<Vec<u64>, Fail>>,
+{
     let mut used = 0_u64;
     let mut keep = 0;
-    for batch in ids.chunks(SIZE_BATCH) {
-        let mut res = tx.run(Stmt::new(SIZES).bind(IDS, batch.to_vec())).await?;
-        let sizes: Vec<u64> = res.take((0, "size"))?;
-        let keys: Vec<String> = res.take((0, "key"))?;
-        for (size, key) in sizes.into_iter().zip(keys) {
+    let mut batch = 1;
+    while used < budgets.page && keep < ids.len() {
+        let asked = &ids[keep..ids.len().min(keep + batch)];
+        for (size, id) in sizes(asked.to_vec()).await?.into_iter().zip(asked) {
             let bytes = size.saturating_add(ROW_OVERHEAD);
             let next = used.saturating_add(bytes);
-            if keep != 0 && next > page_bytes {
+            if keep != 0 && next > budgets.page {
                 return Ok(keep);
             }
-            if bytes > single_event_bytes {
-                let id = EventId::new(key).map_err(|_| BadRecord::Key("event"))?;
+            if bytes > budgets.single_event {
+                let id = event_id(id)?;
                 return Err(StoreError::EventTooLarge { id, bytes }.into());
             }
             used = next;
             keep += 1;
         }
+        batch = SIZE_BATCH.min(batch * 2);
     }
     Ok(keep)
 }
@@ -401,18 +447,57 @@ mod tests {
     use std::collections::BTreeSet;
 
     use muster_core::EventVerb;
+    use surrealdb::types::RecordId;
 
-    use super::{MARKER, budgets};
+    use super::{Budgets, MARKER, ROW_OVERHEAD, SIZE_BATCH, sized_prefix};
 
     #[test]
     fn budgets_match_production_defaults_and_scale_with_max_reply() {
+        let budgets = |page, single_event| Budgets { page, single_event };
         let default = u64::try_from(crate::MAX_REPLY).unwrap();
-        assert_eq!(budgets(default), (8 << 20, 60 << 20));
-        assert_eq!(budgets(1 << 20), (128 << 10, 960 << 10));
+        assert_eq!(Budgets::new(default), budgets(8 << 20, 60 << 20));
+        assert_eq!(Budgets::new(1 << 20), budgets(128 << 10, 960 << 10));
         for cap in [0, 1, 15, 16, 4096, 1 << 20, default, u64::MAX] {
-            let (page, single) = budgets(cap);
-            assert!(page <= single && single <= cap, "{cap}: ({page}, {single})");
+            let Budgets { page, single_event } = Budgets::new(cap);
+            assert!(
+                page <= single_event && single_event <= cap,
+                "{cap}: ({page}, {single_event})"
+            );
         }
+    }
+
+    /// How many of events of `sizes` bytes a batch keeps, and how many each call sized.
+    async fn sized(sizes: &[u64]) -> (usize, Vec<usize>) {
+        let ids: Vec<RecordId> = (0..sizes.len())
+            .map(|n| RecordId::new("event", format!("{n}")))
+            .collect();
+        let budgets = Budgets::new(u64::try_from(crate::MAX_REPLY).unwrap());
+        let mut calls = Vec::new();
+        let mut read = sizes.iter().copied();
+        let keep = sized_prefix(&ids, budgets, |asked| {
+            calls.push(asked.len());
+            let sizes: Vec<u64> = read.by_ref().take(asked.len()).collect();
+            async move { Ok(sizes) }
+        })
+        .await
+        .unwrap();
+        (keep, calls)
+    }
+
+    /// Each call reads the events it sizes whole, so of a run of large ones the first alone is
+    /// sized, which fills its batch, and small ones are sized many a call (GitHub #530).
+    #[tokio::test]
+    async fn a_run_of_large_events_is_sized_one_at_a_time() {
+        const MB: u64 = 1_000_000;
+        assert_eq!(sized(&[58 * MB; 16]).await, (1, vec![1]));
+        assert_eq!(sized(&[9 * MB; 16]).await, (1, vec![1]));
+        assert_eq!(sized(&[3 * MB; 16]).await, (2, vec![1, 2]));
+        // Exactly the page's budget: full, and nothing after it is sized.
+        assert_eq!(sized(&[(8 << 20) - ROW_OVERHEAD; 2]).await, (1, vec![1]));
+        let (keep, calls) = sized(&[100; 100]).await;
+        assert_eq!((keep, calls.iter().sum()), (100, 100));
+        assert_eq!(calls[..5], [1, 2, 4, 8, SIZE_BATCH]);
+        assert_eq!(sized(&[]).await, (0, vec![]));
     }
 
     /// The guard as the last migration that defines it leaves it.

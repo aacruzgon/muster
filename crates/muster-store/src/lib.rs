@@ -32,6 +32,7 @@ mod write;
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
 
+pub use archive::ARCHIVE_SELECT_TIMEOUT;
 pub use feed::FeedPaging;
 pub use graph::{DependencyGraph, DependencyTask, GraphWalk, Walked};
 pub use import::{

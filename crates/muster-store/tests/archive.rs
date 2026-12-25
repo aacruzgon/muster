@@ -29,7 +29,7 @@ use muster_store::{
     WriteContext, Written, event_archive_cutoff, migrate,
 };
 use muster_testkit::mem::{MemClock, MemStore};
-use muster_testkit::proxy::FaultProxy;
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
 use serde_json::json;
@@ -678,18 +678,11 @@ async fn proxied_store_with_cap(
 /// request cap. `string::repeat` caps one call at 1 MiB, so larger bodies join chunks.
 async fn seed_event_of_bytes(server: &ScratchServer, id: &str, second: u32, bytes: usize) {
     const MAX_REPEAT: usize = 1_000_000;
-    let mut parts = Vec::new();
-    let mut left = bytes;
-    while left > 0 {
-        let n = left.min(MAX_REPEAT);
-        parts.push(format!("string::repeat('x', {n})"));
-        left -= n;
-    }
-    let body = if parts.is_empty() {
-        "''".to_owned()
-    } else {
-        parts.join(" + ")
-    };
+    let body: Vec<String> = (0..bytes)
+        .step_by(MAX_REPEAT)
+        .map(|at| format!("string::repeat('x', {})", MAX_REPEAT.min(bytes - at)))
+        .collect();
+    let body = body.join(" + ");
     let sql = format!(
         "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
          at = d'2020-01-01T00:00:{second:02}Z', after = {{ body: {body} }} \
@@ -735,6 +728,51 @@ fn a_large_event_is_archived_in_a_batch_of_its_own() {
         let last = all_archivable(&store, now).await;
         assert_eq!(ids(&last.events), [EventId::new("small").unwrap()]);
         assert_eq!(proxy.connections(), connections);
+    });
+}
+
+/// Each of the selection's statements has a deadline of its own, longer than a store call's: a
+/// run of large events makes the candidates' scan and the sizing slow, and together they
+/// passed the call's 2 seconds, which stopped the archive for good (GitHub #530). The sizing is
+/// held here for longer than the store's whole deadline. The run is archived one event a batch.
+#[test]
+fn a_run_of_large_events_is_archived_past_the_stores_deadline() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    run(|| async {
+        let Some((server, _proxy, _store)) = proxied_store_with_cap(LARGE_EVENT_CAP).await else {
+            return;
+        };
+        for n in 0..16 {
+            seed_event_of_bytes(&server, &format!("big{n:02}"), n, 900_000).await;
+        }
+        let (proxy, sizing) =
+            FaultProxy::start_gated(server.addr(), Request::surreal_query("bytes::len"))
+                .await
+                .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.transaction_timeout = DEADLINE;
+        options.max_reply = LARGE_EVENT_CAP;
+        let store = SurrealStore::open(options).await.unwrap();
+
+        let now = Timestamp::now();
+        let slow = async {
+            tokio::time::sleep(DEADLINE + Duration::from_millis(500)).await;
+            sizing.release(1 << 20);
+        };
+        let (first, ()) = tokio::join!(store.archivable_events(now, limit(1000)), slow);
+        let mut page = first.expect("a slow statement isn't the call's deadline");
+        for n in 0..16 {
+            assert_eq!(
+                ids(&page.events),
+                [EventId::new(format!("big{n:02}")).unwrap()]
+            );
+            assert_eq!(page.has_more, n < 15);
+            assert_eq!(delete_now(&store, &ids(&page.events)).await, 1);
+            page = store.archivable_events(now, limit(1000)).await.unwrap();
+        }
+        assert_eq!(page.events, []);
+        assert_eq!(sizing.arrived(), 16, "one event sized for each batch");
     });
 }
 
