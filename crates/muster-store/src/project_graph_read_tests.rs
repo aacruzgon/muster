@@ -301,3 +301,52 @@ fn a_task_whose_blockers_there_is_no_time_to_read_is_left_out() {
         }
     });
 }
+
+/// An open task that more blocks than one read takes is left out unread, whatever the time; one
+/// that as many block is judged.
+#[test]
+fn a_task_that_more_blocks_than_one_read_takes_is_left_out() {
+    run(|| async {
+        let store = mem_store().await;
+        // What blocks `uwb-2` is one more than what blocks `uwb-1`, and all of it is closed.
+        raw(&store)
+            .run_text(
+                "CREATE project:uwb SET name = 'uwb', next_number = 12;
+                 FOR $n IN 1..=11 {
+                    CREATE type::record('task', ['uwb', $n]) SET project = project:uwb,
+                        title = 'a task', status = IF $n > 2 { 'closed' } ELSE { 'open' },
+                        outcome = IF $n > 2 { 'done' } ELSE { NONE };
+                 };
+                 FOR $n IN 3..=11 {
+                    LET $from = type::record('task', ['uwb', $n]);
+                    IF $n < 11 { RELATE $from->blocks->task:['uwb', 1] };
+                    RELATE $from->blocks->task:['uwb', 2];
+                 };",
+            )
+            .await
+            .unwrap();
+        let project = &"uwb".parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let listed = store
+            .read(|tx| async move {
+                let reads = ProjectReads {
+                    tx: &tx,
+                    project,
+                    now: Timestamp::UNIX_EPOCH,
+                    links_until: until,
+                    tasks_until: until,
+                };
+                let listed = reads.open_tasks(10).await;
+                (tx, listed)
+            })
+            .await
+            .unwrap();
+        let found: Vec<_> = listed
+            .tasks
+            .iter()
+            .map(|(t, d)| (t.id.to_string(), *d))
+            .collect();
+        assert_eq!(found, [("uwb-1".to_owned(), DisplayStatus::Ready)]);
+        assert!(listed.cut);
+    });
+}

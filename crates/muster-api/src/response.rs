@@ -366,9 +366,10 @@ pub struct ProjectGraph {
     /// each: at most 8192, those between open tasks first.
     pub links: Vec<LinkView>,
     /// True when open tasks, or links between open tasks, may be missing: they didn't fit,
-    /// the project has more open tasks than a graph holds, a count went past as many tasks, or
-    /// links, again, or time ran out. A `downstream_open` may then be low. A graph cut because
-    /// time ran out can be cut elsewhere the next time, though the project hasn't changed.
+    /// the project has more open tasks than a graph holds, a task has more links one way than
+    /// that, a count went past as many tasks, or links, again, or time ran out. A
+    /// `downstream_open` may then be low. A graph cut because time ran out can be cut elsewhere
+    /// the next time, though the project hasn't changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// True when a chain through other projects took more reads, or more time, than it may. A

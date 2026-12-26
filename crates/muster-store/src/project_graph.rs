@@ -34,9 +34,10 @@ pub struct ProjectGraph {
     pub links: Vec<Link>,
     /// Open work, or a link between open tasks, may be missing, so a count of what a task holds
     /// up may be low: it didn't fit, the project has more open tasks than a graph holds, so
-    /// that some of the frontier wasn't read, a count went past as many tasks, or links,
-    /// again, or time ran out ([`ProjectGraphReads::time_is_up`]), which can cut the same
-    /// project elsewhere the next time.
+    /// that some of the frontier wasn't read, a task has more links one way than a graph holds,
+    /// so that none of them was, a count went past as many tasks, or links, again, or time ran
+    /// out ([`ProjectGraphReads::time_is_up`]), which can cut the same project elsewhere the
+    /// next time.
     pub truncated: bool,
     /// A chain through other projects took more reads, or more time, than it may, so a count of
     /// what a task holds up may be low. No task or link is missing for it.
@@ -94,7 +95,8 @@ impl Direction {
 pub struct JudgedTasks {
     /// The tasks.
     pub tasks: Vec<(DependencyTask, DisplayStatus)>,
-    /// Some were left out, since there was no time to read what blocks them.
+    /// Some were left out, since what blocks them is more than a graph holds, or than there was
+    /// time to read.
     pub cut: bool,
 }
 
@@ -212,8 +214,13 @@ const AT_ONCE: usize = if cfg!(test) { 5 } else { 256 };
 
 /// How many links those tasks may have. A read goes through every link of its tasks, however
 /// few it may give, so this is what bounds the time one takes: 32 tasks that each block 4,000
-/// are more than a call has time for.
-const LINKS_AT_ONCE: usize = PROJECT_GRAPH_MAX_LINKS;
+/// are more than a call has time for. One task with more is read by itself, and with more than
+/// [`READABLE`] not at all.
+const LINKS_AT_ONCE: usize = 4096;
+
+/// How many links a task may have one way for them to be read. A graph has no room for more, and
+/// one read may not have time for them.
+pub(crate) const READABLE: usize = PROJECT_GRAPH_MAX_LINKS;
 
 /// `items`, each with how many links it has, in order and in parts of at most `most` items and
 /// `links` links; one with more links than that is a part of its own.
@@ -239,7 +246,8 @@ pub(crate) fn parts<T>(
     parts
 }
 
-/// The parts `ids` are read in for their links in one direction.
+/// The parts `ids` are read in for their links in one direction, without those that have too
+/// many to read.
 fn at_once(
     ids: &BTreeSet<TaskId>,
     counts: &BTreeMap<TaskId, LinkCounts>,
@@ -247,6 +255,7 @@ fn at_once(
 ) -> Vec<BTreeSet<TaskId>> {
     let has = |id: &TaskId| counts.get(id).map_or(0, |counts| counts.of(direction));
     let ids = ids.iter().map(|id| (id.clone(), has(id)));
+    let ids = ids.filter(|(_, has)| *has <= READABLE);
     let parts = parts(ids, AT_ONCE, LINKS_AT_ONCE);
     parts.into_iter().map(BTreeSet::from_iter).collect()
 }
@@ -385,16 +394,21 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
         blocked.insert(link.to().clone());
     }
 
-    /// How many links each of `ids` has; none is said to have any once there is no time to read
-    /// them.
+    /// How many links each of `ids` has, a few tasks at a time: a count goes through all of a
+    /// task's links too, though without reading them. None is said to have any once there is no
+    /// time to read them.
     async fn counts(
         &self,
         ids: &BTreeSet<TaskId>,
     ) -> Result<BTreeMap<TaskId, LinkCounts>, R::Error> {
-        if self.reads.time_is_up() {
-            return Ok(BTreeMap::new());
+        let mut counts = BTreeMap::new();
+        for some in parts(ids.iter().map(|id| (id.clone(), 0)), AT_ONCE, 0) {
+            if self.reads.time_is_up() {
+                break;
+            }
+            counts.extend(self.reads.link_counts(&some.into_iter().collect()).await?);
         }
-        self.reads.link_counts(ids).await
+        Ok(counts)
     }
 
     /// The links in one direction of the tasks of `parts` to open tasks, as many as a graph

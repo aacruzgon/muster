@@ -511,9 +511,14 @@ const JUDGED_BY_ID: &str = judged!("$ids");
 /// The statuses of what blocks each task, once each. It reads every blocker of every task.
 const BLOCKERS: &str = "\
     SELECT record::id(id) AS key, array::distinct(<-blocks<-task.status) AS statuses FROM $ids";
-/// How many tasks' blockers are read at once, and how many blockers those may have.
+/// How many tasks' blockers are read at once, and how many blockers those may have: no one task
+/// has more, since what blocks one with more than a graph holds isn't read. Tests have fewer.
 const BLOCKED_AT_ONCE: usize = 256;
-const BLOCKERS_AT_ONCE: usize = 16_384;
+const BLOCKERS_AT_ONCE: usize = if cfg!(test) {
+    8
+} else {
+    crate::project_graph::READABLE
+};
 // The links' own records aren't read to count them.
 const LINK_COUNTS: &str = "\
     SELECT record::id(id) AS key, count(<-blocks) AS arriving, count(->blocks) AS leaving \
@@ -1358,7 +1363,7 @@ struct ProjectReads<'a> {
 impl ProjectReads<'_> {
     /// The tasks of `found`, rows of [`judged`], with their display statuses and in the same
     /// order: those of open tasks that something blocks for as long as there is time, a few
-    /// tasks at once.
+    /// tasks at once, and none that more blocks than can be read.
     async fn judge_all(
         &self,
         found: Vec<serde_json::Value>,
@@ -1367,6 +1372,7 @@ impl ProjectReads<'_> {
         // Each with its place in `found`.
         let mut tasks = Vec::new();
         let mut blocked = Vec::new();
+        let mut cut = false;
         for (place, mut row) in found.into_iter().enumerate() {
             let blockers = row
                 .as_object_mut()
@@ -1375,12 +1381,13 @@ impl ProjectReads<'_> {
             row["blocker_statuses"] = serde_json::Value::Array(Vec::new());
             if blockers == 0 || row["status"] != Status::Open.to_string() {
                 tasks.push((place, self.judged(row)?));
+            } else if blockers > BLOCKERS_AT_ONCE {
+                cut = true;
             } else {
                 let id = task_id(decode(row["key"].clone())?)?;
                 blocked.push(((id, (place, row)), blockers));
             }
         }
-        let mut cut = false;
         for some in crate::project_graph::parts(blocked, BLOCKED_AT_ONCE, BLOCKERS_AT_ONCE) {
             if Instant::now() >= until {
                 cut = true;

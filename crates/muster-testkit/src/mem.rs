@@ -575,7 +575,7 @@ impl muster_store::ProjectGraphReads for ProjectReads<'_> {
         false
     }
 
-    /// Nothing here takes long enough to be read in parts.
+    /// Nothing here takes long enough to be read in parts, or not to be read.
     async fn link_counts(
         &self,
         _: &BTreeSet<TaskId>,

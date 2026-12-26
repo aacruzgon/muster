@@ -4030,9 +4030,10 @@ components:
           type: boolean
           description: |-
             True when open tasks, or links between open tasks, may be missing: they didn't fit,
-            the project has more open tasks than a graph holds, a count went past as many tasks, or
-            links, again, or time ran out. A `downstream_open` may then be low. A graph cut because
-            time ran out can be cut elsewhere the next time, though the project hasn't changed.
+            the project has more open tasks than a graph holds, a task has more links one way than
+            that, a count went past as many tasks, or links, again, or time ran out. A
+            `downstream_open` may then be low. A graph cut because time ran out can be cut elsewhere
+            the next time, though the project hasn't changed.
     ProjectGraphTask:
       type: object
       description: A task of a [`ProjectGraph`].

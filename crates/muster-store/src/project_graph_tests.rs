@@ -129,6 +129,7 @@ impl ProjectGraphReads for Board {
         &self,
         ids: &BTreeSet<TaskId>,
     ) -> Result<BTreeMap<TaskId, LinkCounts>, Infallible> {
+        assert!(ids.len() <= AT_ONCE, "{} tasks counted at once", ids.len());
         let mut counts = BTreeMap::<TaskId, LinkCounts>::new();
         for (from, to) in &self.blocks {
             if ids.contains(from) {
@@ -869,18 +870,47 @@ fn links_are_read_a_few_tasks_at_once_and_fewer_when_they_have_many() {
     let read = parts(many, 4, 100);
     assert_eq!(read, [vec![0, 1], vec![2], vec![3], vec![4, 5], vec![6]]);
 
-    let ids: BTreeSet<TaskId> = ["p-1", "p-2", "p-3"].map(id).into();
-    let counts = LinkCounts {
+    let ids: BTreeSet<TaskId> = ["p-1", "p-2", "p-3", "p-4"].map(id).into();
+    let counts = |leaving| LinkCounts {
         arriving: 1,
-        leaving: LINKS_AT_ONCE,
+        leaving,
     };
-    let counts = BTreeMap::from([(id("p-1"), counts), (id("p-2"), counts)]);
-    let parts = |direction| at_once(&ids, &counts, direction).len();
-    // `p-3` has none, so it comes with `p-2`.
-    assert_eq!(
-        (parts(Direction::Arriving), parts(Direction::Leaving)),
-        (1, 2)
-    );
+    let counts = BTreeMap::from([
+        (id("p-1"), counts(LINKS_AT_ONCE)),
+        (id("p-2"), counts(READABLE)),
+        (id("p-4"), counts(READABLE + 1)),
+    ]);
+    let read = |direction| -> Vec<Vec<String>> {
+        let parts = at_once(&ids, &counts, direction);
+        let written = |part: BTreeSet<TaskId>| part.iter().map(ToString::to_string).collect();
+        parts.into_iter().map(written).collect()
+    };
+    assert_eq!(read(Direction::Arriving), [["p-1", "p-2", "p-3", "p-4"]]);
+    // `p-3` has none, and `p-4` more than are read.
+    let leaving = [vec!["p-1"], vec!["p-2"], vec!["p-3"]];
+    assert_eq!(read(Direction::Leaving), leaving);
+}
+
+/// A task with more links one way than a graph holds has none of those read, and the graph says
+/// that it lacks them; one with as many as it holds has them all.
+#[test]
+fn a_task_with_more_links_than_a_graph_holds_has_none_of_them_read() {
+    let most = u32::try_from(READABLE).unwrap();
+    for (blocks, tasks, held, cut) in [(most, 5, 3, false), (most + 1, 2, 0, true)] {
+        let mut board = Board::default();
+        board.task("p-1", Ready).task("p-2", Ready);
+        // All but three are closed.
+        for n in 1..=blocks {
+            let other = format!("q-{n}");
+            board.task(&other, if n <= 3 { Waiting } else { Closed });
+            board.blocks("p-1", &other);
+        }
+        let graph = board.asked(&[Ready], 1, WHOLE);
+        let open = graph.tasks.iter().filter(|t| t.display != Closed).count();
+        assert_eq!((open, of(&graph, "p-1").downstream_open), (tasks, held));
+        assert_eq!(graph.truncated, cut);
+        assert!(graph.closed_truncated);
+    }
 }
 
 /// A task whose display status there is no time for is left out with its links, and said to be;
