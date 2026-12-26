@@ -40,8 +40,8 @@ pub use import::{
     Existing, ImportError, ImportFile, ImportPlan, Imported, ProcedureKey, standing_events,
 };
 pub use project_graph::{
-    Direction, ProjectGraph, ProjectGraphQuery, ProjectGraphReads, ProjectGraphTask, Subtask,
-    SubtaskCounts, project_graph,
+    Direction, JudgedTasks, LinkCounts, ProjectGraph, ProjectGraphQuery, ProjectGraphReads,
+    ProjectGraphTask, Subtask, SubtaskCounts, project_graph,
 };
 pub use read::MalformedTaskKeys;
 pub use surreal::{

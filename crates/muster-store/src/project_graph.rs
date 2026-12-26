@@ -89,6 +89,33 @@ impl Direction {
     }
 }
 
+/// Tasks with their display statuses, as a read gives them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JudgedTasks {
+    /// The tasks.
+    pub tasks: Vec<(DependencyTask, DisplayStatus)>,
+    /// Some were left out, since there was no time to read what blocks them.
+    pub cut: bool,
+}
+
+/// How many `blocks` links a task has, whether the tasks at their other ends are open or closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkCounts {
+    /// Those that arrive.
+    pub arriving: usize,
+    /// Those that leave.
+    pub leaving: usize,
+}
+
+impl LinkCounts {
+    fn of(self, direction: Direction) -> usize {
+        match direction {
+            Direction::Arriving => self.arriving,
+            Direction::Leaving => self.leaving,
+        }
+    }
+}
+
 /// One task under another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subtask {
@@ -114,11 +141,17 @@ pub trait ProjectGraphReads: Sync {
     fn open_tasks(
         &self,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<(DependencyTask, DisplayStatus)>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<JudgedTasks, Self::Error>> + Send;
 
     /// Whether the graph has taken as long as its links may. No more of them are read then, and
     /// it says what it left out.
     fn time_is_up(&self) -> bool;
+
+    /// How many `blocks` links each of `ids` has; one that isn't in the answer has none.
+    fn link_counts(
+        &self,
+        ids: &BTreeSet<TaskId>,
+    ) -> impl Future<Output = Result<BTreeMap<TaskId, LinkCounts>, Self::Error>> + Send;
 
     /// The `blocks` links of `ids` in one direction whose other end is open: the first `limit`,
     /// in order of the project and number of the task of `ids`, then of the other.
@@ -159,7 +192,7 @@ pub trait ProjectGraphReads: Sync {
     fn tasks(
         &self,
         ids: &BTreeSet<TaskId>,
-    ) -> impl Future<Output = Result<Vec<(DependencyTask, DisplayStatus)>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<JudgedTasks, Self::Error>> + Send;
 }
 
 /// How much a graph may hold.
@@ -173,17 +206,49 @@ struct Limits {
 /// read of its own. Work in the project is all read at once, however long its chains.
 const ROUNDS: usize = 32;
 
-/// How many tasks' links are read at once. A read goes through every link of its tasks, however
-/// few it may give, so with a few tasks at a time little is read past the most links a graph
-/// holds, or past its time: 256 tasks that each block 1,000 are more than one read has time
-/// for. Tests have boards of a few tasks, and read them in parts too.
-const AT_ONCE: usize = if cfg!(test) { 5 } else { 32 };
+/// How many tasks' links are read at once. Tests have boards of a few tasks, and read them in
+/// parts too.
+const AT_ONCE: usize = if cfg!(test) { 5 } else { 256 };
 
-fn at_once(ids: &BTreeSet<TaskId>) -> Vec<BTreeSet<TaskId>> {
-    let ids: Vec<&TaskId> = ids.iter().collect();
-    let some = ids.chunks(AT_ONCE);
-    some.map(|ids| ids.iter().copied().cloned().collect())
-        .collect()
+/// How many links those tasks may have. A read goes through every link of its tasks, however
+/// few it may give, so this is what bounds the time one takes: 32 tasks that each block 4,000
+/// are more than a call has time for.
+const LINKS_AT_ONCE: usize = PROJECT_GRAPH_MAX_LINKS;
+
+/// `items`, each with how many links it has, in order and in parts of at most `most` items and
+/// `links` links; one with more links than that is a part of its own.
+pub(crate) fn parts<T>(
+    items: impl IntoIterator<Item = (T, usize)>,
+    most: usize,
+    links: usize,
+) -> Vec<Vec<T>> {
+    let mut parts: Vec<Vec<T>> = Vec::new();
+    let mut held = 0;
+    for (item, has) in items {
+        match parts.last_mut() {
+            Some(part) if part.len() < most && held + has <= links => {
+                held += has;
+                part.push(item);
+            }
+            _ => {
+                held = has;
+                parts.push(vec![item]);
+            }
+        }
+    }
+    parts
+}
+
+/// The parts `ids` are read in for their links in one direction.
+fn at_once(
+    ids: &BTreeSet<TaskId>,
+    counts: &BTreeMap<TaskId, LinkCounts>,
+    direction: Direction,
+) -> Vec<BTreeSet<TaskId>> {
+    let has = |id: &TaskId| counts.get(id).map_or(0, |counts| counts.of(direction));
+    let ids = ids.iter().map(|id| (id.clone(), has(id)));
+    let parts = parts(ids, AT_ONCE, LINKS_AT_ONCE);
+    parts.into_iter().map(BTreeSet::from_iter).collect()
 }
 
 /// Works out `query`'s graph from `reads`.
@@ -218,8 +283,13 @@ async fn within<R: ProjectGraphReads>(
         chains_truncated: false,
         closed_truncated: false,
     };
-    let mut listed = reads.open_tasks(limits.tasks + 1).await?;
-    walk.truncated = listed.len() > limits.tasks;
+    let JudgedTasks {
+        tasks: mut listed,
+        cut,
+    } = reads.open_tasks(limits.tasks + 1).await?;
+    walk.truncated = cut || listed.len() > limits.tasks;
+    // Closed work is then looked for near only some of the frontier.
+    walk.closed_truncated = cut;
     listed.truncate(limits.tasks);
     let work: BTreeSet<TaskId> = listed.iter().map(|(task, _)| task.id.clone()).collect();
     let start = listed
@@ -247,8 +317,11 @@ async fn within<R: ProjectGraphReads>(
         .cloned()
         .collect();
     if !missing.is_empty() {
+        // A task left out here takes its links with it, those to closed tasks too.
         let read = reads.tasks(&missing).await?;
-        facts.extend(read.into_iter().map(|t| (t.0.id.clone(), t)));
+        walk.truncated |= read.cut;
+        walk.closed_truncated |= read.cut;
+        facts.extend(read.tasks.into_iter().map(|t| (t.0.id.clone(), t)));
     }
     let open: BTreeSet<TaskId> = facts
         .iter()
@@ -312,17 +385,30 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
         blocked.insert(link.to().clone());
     }
 
-    /// The links of `ids` in one direction to open tasks, as many as a graph holds and there is
-    /// time for, and those of `ids` that it has every link of. The links come a task's at a
-    /// time, so when some don't fit, that is each task before the one they were cut at.
-    async fn open_links(
+    /// How many links each of `ids` has; none is said to have any once there is no time to read
+    /// them.
+    async fn counts(
         &self,
         ids: &BTreeSet<TaskId>,
+    ) -> Result<BTreeMap<TaskId, LinkCounts>, R::Error> {
+        if self.reads.time_is_up() {
+            return Ok(BTreeMap::new());
+        }
+        self.reads.link_counts(ids).await
+    }
+
+    /// The links in one direction of the tasks of `parts` to open tasks, as many as a graph
+    /// holds and there is time for, and those of the tasks that it has every link of. The links
+    /// come a task's at a time, so when some don't fit, that is each task before the one they
+    /// were cut at.
+    async fn open_links(
+        &self,
+        parts: Vec<BTreeSet<TaskId>>,
         direction: Direction,
     ) -> Result<(Vec<Link>, BTreeSet<TaskId>), R::Error> {
         let most = self.limits.links;
         let (mut found, mut whole) = (Vec::new(), BTreeSet::new());
-        for some in at_once(ids) {
+        for some in parts {
             if self.reads.time_is_up() {
                 break;
             }
@@ -340,16 +426,16 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
         Ok((found, whole))
     }
 
-    /// The links of `ids` in one direction to closed tasks, as many as a graph holds and there
-    /// is time for, and whether that is all of them.
+    /// The links in one direction of the tasks of `parts` to closed tasks, as many as a graph
+    /// holds and there is time for, and whether that is all of them.
     async fn closed_links(
         &self,
-        ids: &BTreeSet<TaskId>,
+        parts: Vec<BTreeSet<TaskId>>,
         direction: Direction,
     ) -> Result<(Vec<(Link, Timestamp)>, bool), R::Error> {
         let most = self.limits.links;
         let mut found = Vec::new();
-        for some in at_once(ids) {
+        for some in parts {
             if self.reads.time_is_up() {
                 return Ok((found, false));
             }
@@ -370,8 +456,10 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
     async fn look(&mut self, ids: &BTreeSet<TaskId>) -> Result<Ends, R::Error> {
         let mut ends = Ends::default();
         let mut cut = Vec::new();
+        let counts = self.counts(ids).await?;
         for direction in [Direction::Arriving, Direction::Leaving] {
-            let (open, whole) = self.open_links(ids, direction).await?;
+            let parts = at_once(ids, &counts, direction);
+            let (open, whole) = self.open_links(parts, direction).await?;
             for link in open {
                 let other = direction.ends(&link).1;
                 self.open_ends.insert(other.clone());
@@ -388,7 +476,8 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
                 self.closed_truncated = true;
                 continue;
             }
-            let (closed, all) = self.closed_links(ids, direction).await?;
+            let parts = at_once(ids, &counts, direction);
+            let (closed, all) = self.closed_links(parts, direction).await?;
             self.closed_truncated |= !all;
             for (link, changed) in closed {
                 ends.closed.insert(direction.ends(&link).1.clone(), changed);
@@ -553,7 +642,9 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
             } else {
                 rounds += 1;
             }
-            let (links, mut whole) = self.open_links(&unread, Direction::Leaving).await?;
+            let counts = self.counts(&unread).await?;
+            let parts = at_once(&unread, &counts, Direction::Leaving);
+            let (links, mut whole) = self.open_links(parts, Direction::Leaving).await?;
             for link in links {
                 self.open_ends.insert(link.to().clone());
                 self.add_block(&link);

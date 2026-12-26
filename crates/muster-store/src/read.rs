@@ -29,7 +29,7 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
@@ -487,14 +487,14 @@ const GRAPH_HOP: &str = "\
 const GRAPH_TASKS: &str = "SELECT record::id(id) AS key, title, kind, status, \
     claim.agent AS claimed_by, blocked.on AS blocked_on FROM $ids";
 
-/// A task with what its display status is judged from, as [`READY_IN_PROJECT`] reads a
-/// candidate: without its large fields, a blocked one's reason among them.
+/// A task with what its display status is judged from but the statuses of its blockers, only how
+/// many it has ([`BLOCKERS`]): without its large fields, a blocked one's reason among them.
 macro_rules! judged {
     ($from:expr) => {
         concat!(
             "SELECT *, ",
             crate::procedure::procedure_fields!(),
-            "record::id(id) AS key, <-blocks<-task.status AS blocker_statuses, \
+            "record::id(id) AS key, count(<-blocks) AS blockers, \
              <-parent_of<-task.defer_until AS parent_defer OMIT blocked.reason, ",
             crate::procedure::large_fields!(),
             " FROM ",
@@ -508,6 +508,16 @@ const JUDGED_IN_PROJECT: &str = judged!(
      ORDER BY priority, created_at, id LIMIT $page"
 );
 const JUDGED_BY_ID: &str = judged!("$ids");
+/// The statuses of what blocks each task, once each. It reads every blocker of every task.
+const BLOCKERS: &str = "\
+    SELECT record::id(id) AS key, array::distinct(<-blocks<-task.status) AS statuses FROM $ids";
+/// How many tasks' blockers are read at once, and how many blockers those may have.
+const BLOCKED_AT_ONCE: usize = 256;
+const BLOCKERS_AT_ONCE: usize = 16_384;
+// The links' own records aren't read to count them.
+const LINK_COUNTS: &str = "\
+    SELECT record::id(id) AS key, count(<-blocks) AS arriving, count(->blocks) AS leaving \
+    FROM $ids";
 // The `blocks` links that arrive at `$ids` or leave them, by whether the task at the other end is
 // open. Ordered, by the task of `$ids` first, before they are cut.
 const OPEN_ARRIVING: &str = "\
@@ -1309,9 +1319,11 @@ pub(crate) async fn project_graph(
     query: &crate::ProjectGraphQuery,
     now: Timestamp,
 ) -> StoreResult<crate::ProjectGraph> {
-    // The other half of the call's time is for the links being read then, and for the reads of
-    // the graph's own tasks, whose size is bounded.
-    let links_until = Instant::now() + store.transaction_timeout() / 2;
+    // The rest of the call's time is for the links being read then, and for the reads of the
+    // graph's own tasks: half of it for the statuses of what blocks them.
+    let time = store.transaction_timeout();
+    let links_until = Instant::now() + time / 2;
+    let tasks_until = links_until + time / 4;
     store
         .read(|tx| async move {
             let result = async {
@@ -1321,6 +1333,7 @@ pub(crate) async fn project_graph(
                     project: &query.project,
                     now,
                     links_until,
+                    tasks_until,
                 };
                 crate::project_graph(&reads, query).await
             }
@@ -1335,12 +1348,62 @@ struct ProjectReads<'a> {
     tx: &'a Tx,
     project: &'a ProjectKey,
     now: Timestamp,
-    /// When to read no more links, so that a graph too large to read in time is cut short
-    /// rather than refused.
+    /// When to read no more links, nor what blocks the project's tasks, so that a graph too
+    /// large to read in time is cut short rather than refused.
     links_until: Instant,
+    /// When to read no more of what blocks the graph's other tasks.
+    tasks_until: Instant,
 }
 
 impl ProjectReads<'_> {
+    /// The tasks of `found`, rows of [`judged`], with their display statuses and in the same
+    /// order: those of open tasks that something blocks for as long as there is time, a few
+    /// tasks at once.
+    async fn judge_all(
+        &self,
+        found: Vec<serde_json::Value>,
+        until: Instant,
+    ) -> Result<crate::JudgedTasks, Fail> {
+        // Each with its place in `found`.
+        let mut tasks = Vec::new();
+        let mut blocked = Vec::new();
+        for (place, mut row) in found.into_iter().enumerate() {
+            let blockers = row
+                .as_object_mut()
+                .and_then(|fields| fields.remove("blockers"));
+            let blockers: usize = decode(blockers.unwrap_or_default())?;
+            row["blocker_statuses"] = serde_json::Value::Array(Vec::new());
+            if blockers == 0 || row["status"] != Status::Open.to_string() {
+                tasks.push((place, self.judged(row)?));
+            } else {
+                let id = task_id(decode(row["key"].clone())?)?;
+                blocked.push(((id, (place, row)), blockers));
+            }
+        }
+        let mut cut = false;
+        for some in crate::project_graph::parts(blocked, BLOCKED_AT_ONCE, BLOCKERS_AT_ONCE) {
+            if Instant::now() >= until {
+                cut = true;
+                break;
+            }
+            let mut some: BTreeMap<TaskId, (usize, serde_json::Value)> = some.into_iter().collect();
+            let ids: Vec<RecordId> = some.keys().map(task_record).collect();
+            let stmt = Stmt::new(BLOCKERS).bind(IDS, ids);
+            for row in rows(&mut self.tx.run(stmt).await?, 0)? {
+                let row: BlockersRow = decode(row)?;
+                if let Some((_, task)) = some.get_mut(&task_id(row.key)?) {
+                    task["blocker_statuses"] = row.statuses;
+                }
+            }
+            for (place, row) in some.into_values() {
+                tasks.push((place, self.judged(row)?));
+            }
+        }
+        tasks.sort_by_key(|(place, _)| *place);
+        let tasks = tasks.into_iter().map(|(_, task)| task).collect();
+        Ok(crate::JudgedTasks { tasks, cut })
+    }
+
     /// A row of [`judged`], and its display status.
     fn judged(
         &self,
@@ -1387,10 +1450,7 @@ fn edge(kind: LinkKind, from: (String, u32), to: (String, u32)) -> Result<Link, 
 impl crate::ProjectGraphReads for ProjectReads<'_> {
     type Error = Fail;
 
-    async fn open_tasks(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<(crate::DependencyTask, DisplayStatus)>, Fail> {
+    async fn open_tasks(&self, limit: usize) -> Result<crate::JudgedTasks, Fail> {
         let mut found = Vec::new();
         for status in [Status::InProgress, Status::Blocked, Status::Open] {
             let left = limit - found.len();
@@ -1401,15 +1461,31 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
                 .bind(PROJECT, project_record(self.project))
                 .bind(STATUS, status.to_string())
                 .bind(PAGE, page_of(left));
-            for row in rows(&mut self.tx.run(stmt).await?, 0)? {
-                found.push(self.judged(row)?);
-            }
+            found.extend(rows(&mut self.tx.run(stmt).await?, 0)?);
         }
-        Ok(found)
+        self.judge_all(found, self.links_until).await
     }
 
     fn time_is_up(&self) -> bool {
         Instant::now() >= self.links_until
+    }
+
+    async fn link_counts(
+        &self,
+        ids: &BTreeSet<TaskId>,
+    ) -> Result<BTreeMap<TaskId, crate::LinkCounts>, Fail> {
+        let stmt = Stmt::new(LINK_COUNTS).bind(IDS, records(ids));
+        rows(&mut self.tx.run(stmt).await?, 0)?
+            .into_iter()
+            .map(|row| {
+                let row: LinkCountsRow = decode(row)?;
+                let counts = crate::LinkCounts {
+                    arriving: row.arriving,
+                    leaving: row.leaving,
+                };
+                Ok((task_id(row.key)?, counts))
+            })
+            .collect()
     }
 
     async fn open_neighbours(
@@ -1496,10 +1572,7 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
     }
 
     /// The closed ones need no judging, so what would judge them isn't read.
-    async fn tasks(
-        &self,
-        ids: &BTreeSet<TaskId>,
-    ) -> Result<Vec<(crate::DependencyTask, DisplayStatus)>, Fail> {
+    async fn tasks(&self, ids: &BTreeSet<TaskId>) -> Result<crate::JudgedTasks, Fail> {
         let mut found = Vec::new();
         let mut open = Vec::new();
         for task in dependency_tasks(self.tx, ids).await? {
@@ -1509,14 +1582,30 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
                 open.push(task_record(&task.id));
             }
         }
+        let mut judged = crate::JudgedTasks::default();
         if !open.is_empty() {
             let stmt = Stmt::new(JUDGED_BY_ID).bind(IDS, open);
-            for row in rows(&mut self.tx.run(stmt).await?, 0)? {
-                found.push(self.judged(row)?);
-            }
+            let open = rows(&mut self.tx.run(stmt).await?, 0)?;
+            judged = self.judge_all(open, self.tasks_until).await?;
         }
-        Ok(found)
+        judged.tasks.extend(found);
+        Ok(judged)
     }
+}
+
+/// A row of [`BLOCKERS`].
+#[derive(Debug, Deserialize)]
+struct BlockersRow {
+    key: (String, u32),
+    statuses: serde_json::Value,
+}
+
+/// A row of [`LINK_COUNTS`].
+#[derive(Debug, Deserialize)]
+struct LinkCountsRow {
+    key: (String, u32),
+    arriving: usize,
+    leaving: usize,
 }
 
 /// A row of [`CLOSED_ARRIVING`] or [`CLOSED_LEAVING`].

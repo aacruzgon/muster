@@ -50,6 +50,7 @@ fn neighbours_are_the_first_links_by_id_told_apart_by_the_other_ends_status() {
                         project,
                         now: Timestamp::UNIX_EPOCH,
                         links_until: Instant::now(),
+                        tasks_until: Instant::now(),
                     };
                     let open = reads.open_neighbours(hub, direction, 8).await;
                     let closed = reads.closed_neighbours(hub, direction, 8).await;
@@ -106,6 +107,7 @@ fn neighbours_come_one_tasks_after_anothers() {
                     project,
                     now: Timestamp::UNIX_EPOCH,
                     links_until: Instant::now(),
+                    tasks_until: Instant::now(),
                 };
                 let open = reads.open_neighbours(blocked, Direction::Arriving, 3).await;
                 let closed = reads
@@ -158,6 +160,7 @@ fn neighbours_that_leave_come_one_tasks_after_anothers() {
                     project,
                     now: Timestamp::UNIX_EPOCH,
                     links_until: Instant::now(),
+                    tasks_until: Instant::now(),
                 };
                 let open = reads.open_neighbours(blocking, Direction::Leaving, 3).await;
                 let closed = reads
@@ -206,6 +209,7 @@ fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
                     project: &query.project,
                     now,
                     links_until: Instant::now(),
+                    tasks_until: Instant::now(),
                 };
                 let graph = crate::project_graph(&reads, query).await;
                 (tx, graph)
@@ -215,5 +219,85 @@ fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
         let held: Vec<_> = graph.tasks.iter().map(|t| t.downstream_open).collect();
         assert_eq!(held, [0]);
         assert!(graph.truncated && graph.closed_truncated);
+    });
+}
+
+/// Open tasks are judged by the statuses of what blocks them, which are read while there is time.
+#[test]
+fn a_task_whose_blockers_there_is_no_time_to_read_is_left_out() {
+    run(|| async {
+        let store = mem_store().await;
+        // `uwb-3` waits on `uwb-1`; what blocked `uwb-4` is closed. Nothing blocks `uwb-5`,
+        // which comes last all the same.
+        raw(&store)
+            .run_text(
+                "CREATE project:uwb SET name = 'uwb', next_number = 6;
+                 FOR $n IN 1..6 {
+                    CREATE type::record('task', ['uwb', $n]) SET project = project:uwb,
+                        title = 'a task', priority = IF $n = 5 { 3 } ELSE { 2 },
+                        status = IF $n = 2 { 'closed' } ELSE { 'open' },
+                        outcome = IF $n = 2 { 'done' } ELSE { NONE };
+                 };
+                 RELATE task:['uwb', 1]->blocks->task:['uwb', 3];
+                 RELATE task:['uwb', 2]->blocks->task:['uwb', 3];
+                 RELATE task:['uwb', 2]->blocks->task:['uwb', 4];",
+            )
+            .await
+            .unwrap();
+        let project = &"uwb".parse().unwrap();
+        let all = &(1..6)
+            .map(|n| format!("uwb-{n}").parse().unwrap())
+            .collect();
+        for time in [false, true] {
+            let until = Instant::now() + Duration::from_secs(if time { 60 } else { 0 });
+            let (listed, named, counts) = store
+                .read(|tx| async move {
+                    let reads = ProjectReads {
+                        tx: &tx,
+                        project,
+                        now: Timestamp::UNIX_EPOCH,
+                        links_until: until,
+                        tasks_until: until,
+                    };
+                    let found = async {
+                        let listed = reads.open_tasks(10).await?;
+                        Ok((
+                            listed,
+                            reads.tasks(all).await?,
+                            reads.link_counts(all).await?,
+                        ))
+                    };
+                    let found = found.await;
+                    (tx, found)
+                })
+                .await
+                .unwrap();
+            assert_eq!((listed.cut, named.cut), (!time, !time));
+            let said = |judged: crate::JudgedTasks| -> Vec<String> {
+                let tasks = judged.tasks.iter();
+                tasks
+                    .map(|(task, display)| format!("{} {display}", task.id))
+                    .collect()
+            };
+            let (listed, mut named) = (said(listed), said(named));
+            named.sort();
+            if time {
+                let open = ["uwb-1 ready", "uwb-3 waiting", "uwb-4 ready", "uwb-5 ready"];
+                assert_eq!(listed, open);
+                let every = [
+                    "uwb-1 ready",
+                    "uwb-2 closed",
+                    "uwb-3 waiting",
+                    "uwb-4 ready",
+                    "uwb-5 ready",
+                ];
+                assert_eq!(named, every);
+            } else {
+                assert_eq!(listed, ["uwb-1 ready", "uwb-5 ready"]);
+                assert_eq!(named, ["uwb-1 ready", "uwb-2 closed", "uwb-5 ready"]);
+            }
+            let counts: Vec<_> = counts.values().map(|c| (c.arriving, c.leaving)).collect();
+            assert_eq!(counts, [(0, 1), (0, 2), (2, 0), (1, 0), (0, 0)]);
+        }
     });
 }

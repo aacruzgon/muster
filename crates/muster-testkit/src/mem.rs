@@ -550,10 +550,7 @@ impl ProjectReads<'_> {
 impl muster_store::ProjectGraphReads for ProjectReads<'_> {
     type Error = StoreError;
 
-    async fn open_tasks(
-        &self,
-        limit: usize,
-    ) -> StoreResult<Vec<(muster_store::DependencyTask, muster_core::DisplayStatus)>> {
+    async fn open_tasks(&self, limit: usize) -> StoreResult<muster_store::JudgedTasks> {
         let mut found: Vec<&Task> = self
             .state
             .tasks
@@ -566,15 +563,24 @@ impl muster_store::ProjectGraphReads for ProjectReads<'_> {
             _ => 2,
         };
         found.sort_by_key(|t| (place(t.status()), t.priority, t.created_at, t.id.clone()));
-        found
+        let tasks = found
             .into_iter()
             .take(limit)
             .map(|t| self.judged(&t.id))
-            .collect()
+            .collect::<StoreResult<_>>()?;
+        Ok(muster_store::JudgedTasks { tasks, cut: false })
     }
 
     fn time_is_up(&self) -> bool {
         false
+    }
+
+    /// Nothing here takes long enough to be read in parts.
+    async fn link_counts(
+        &self,
+        _: &BTreeSet<TaskId>,
+    ) -> StoreResult<BTreeMap<TaskId, muster_store::LinkCounts>> {
+        Ok(BTreeMap::new())
     }
 
     async fn open_neighbours(
@@ -636,11 +642,12 @@ impl muster_store::ProjectGraphReads for ProjectReads<'_> {
             .collect()
     }
 
-    async fn tasks(
-        &self,
-        ids: &BTreeSet<TaskId>,
-    ) -> StoreResult<Vec<(muster_store::DependencyTask, muster_core::DisplayStatus)>> {
-        ids.iter().map(|id| self.judged(id)).collect()
+    async fn tasks(&self, ids: &BTreeSet<TaskId>) -> StoreResult<muster_store::JudgedTasks> {
+        let tasks = ids
+            .iter()
+            .map(|id| self.judged(id))
+            .collect::<StoreResult<_>>()?;
+        Ok(muster_store::JudgedTasks { tasks, cut: false })
     }
 }
 

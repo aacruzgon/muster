@@ -20,6 +20,8 @@ struct Board {
     /// The reads of links made, and of how many tasks' in all.
     reads: AtomicUsize,
     looked_at: AtomicUsize,
+    /// The tasks there is no time to work out the display status of.
+    unjudged: BTreeSet<TaskId>,
 }
 
 fn id(text: &str) -> TaskId {
@@ -69,6 +71,14 @@ impl Board {
         (of, display)
     }
 
+    fn unless_unjudged<'a>(&self, tasks: impl Iterator<Item = &'a TaskId>) -> JudgedTasks {
+        let (cut, judged): (Vec<_>, Vec<_>) = tasks.partition(|t| self.unjudged.contains(*t));
+        JudgedTasks {
+            tasks: judged.into_iter().map(|t| self.row(t)).collect(),
+            cut: !cut.is_empty(),
+        }
+    }
+
     /// The `blocks` links of `ids`, each with its other end.
     fn neighbours(&self, ids: &BTreeSet<TaskId>, direction: Direction) -> Vec<(Link, TaskId)> {
         self.reads.fetch_add(1, Relaxed);
@@ -109,16 +119,26 @@ impl Board {
 impl ProjectGraphReads for Board {
     type Error = Infallible;
 
-    async fn open_tasks(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<(DependencyTask, DisplayStatus)>, Infallible> {
+    async fn open_tasks(&self, limit: usize) -> Result<JudgedTasks, Infallible> {
         let open = self.tasks.keys().filter(|t| t.project.as_str() == "p");
-        Ok(open
-            .filter(|t| self.is_open(t))
-            .take(limit)
-            .map(|t| self.row(t))
-            .collect())
+        let open = open.filter(|t| self.is_open(t)).take(limit);
+        Ok(self.unless_unjudged(open))
+    }
+
+    async fn link_counts(
+        &self,
+        ids: &BTreeSet<TaskId>,
+    ) -> Result<BTreeMap<TaskId, LinkCounts>, Infallible> {
+        let mut counts = BTreeMap::<TaskId, LinkCounts>::new();
+        for (from, to) in &self.blocks {
+            if ids.contains(from) {
+                counts.entry(from.clone()).or_default().leaving += 1;
+            }
+            if ids.contains(to) {
+                counts.entry(to.clone()).or_default().arriving += 1;
+            }
+        }
+        Ok(counts)
     }
 
     fn time_is_up(&self) -> bool {
@@ -178,11 +198,8 @@ impl ProjectGraphReads for Board {
             .collect())
     }
 
-    async fn tasks(
-        &self,
-        ids: &BTreeSet<TaskId>,
-    ) -> Result<Vec<(DependencyTask, DisplayStatus)>, Infallible> {
-        Ok(ids.iter().map(|t| self.row(t)).collect())
+    async fn tasks(&self, ids: &BTreeSet<TaskId>) -> Result<JudgedTasks, Infallible> {
+        Ok(self.unless_unjudged(ids.iter()))
     }
 }
 
@@ -841,4 +858,61 @@ fn closed_work_there_was_no_time_to_read_is_said_to_be_missing_alone() {
         assert_eq!(ids(&graph), tasks);
         assert_eq!((graph.truncated, graph.closed_truncated), (open_cut, true));
     }
+}
+
+/// A read goes through every link of its tasks, so it takes as few tasks as have many.
+#[test]
+fn links_are_read_a_few_tasks_at_once_and_fewer_when_they_have_many() {
+    let few = [2, 0, 1, 1, 0, 3].into_iter().enumerate();
+    assert_eq!(parts(few, 4, 100), [vec![0, 1, 2, 3], vec![4, 5]]);
+    let many = [60, 40, 1, 500, 0, 99, 2].into_iter().enumerate();
+    let read = parts(many, 4, 100);
+    assert_eq!(read, [vec![0, 1], vec![2], vec![3], vec![4, 5], vec![6]]);
+
+    let ids: BTreeSet<TaskId> = ["p-1", "p-2", "p-3"].map(id).into();
+    let counts = LinkCounts {
+        arriving: 1,
+        leaving: LINKS_AT_ONCE,
+    };
+    let counts = BTreeMap::from([(id("p-1"), counts), (id("p-2"), counts)]);
+    let parts = |direction| at_once(&ids, &counts, direction).len();
+    // `p-3` has none, so it comes with `p-2`.
+    assert_eq!(
+        (parts(Direction::Arriving), parts(Direction::Leaving)),
+        (1, 2)
+    );
+}
+
+/// A task whose display status there is no time for is left out with its links, and said to be;
+/// what is held up through it is counted all the same.
+#[test]
+fn tasks_there_is_no_time_to_judge_are_left_out_and_said_to_be() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .task("p-2", Waiting)
+        .task("p-3", Waiting);
+    board.blocks("p-1", "p-2").blocks("p-2", "p-3");
+    board.parent("p-2", "p-1");
+    for (unjudged, tasks, held) in [
+        (vec!["p-2"], vec!["p-1", "p-3"], 2),
+        (vec!["p-2", "p-3"], vec!["p-1"], 2),
+    ] {
+        board.unjudged = unjudged.into_iter().map(id).collect();
+        let graph = board.asked(&[Ready], 2, WHOLE);
+        assert_eq!(ids(&graph), tasks);
+        assert_eq!(of(&graph, "p-1").downstream_open, held);
+        assert!(graph.links.is_empty() && graph.truncated && graph.closed_truncated);
+    }
+    // Another project's is read once the walk is over.
+    board.task("q-1", Waiting).blocks("p-1", "q-1");
+    board.unjudged = [id("q-1")].into();
+    let graph = board.asked(&[Ready], 2, WHOLE);
+    assert_eq!(ids(&graph), ["p-1", "p-2", "p-3"]);
+    assert_eq!(of(&graph, "p-1").downstream_open, 3);
+    assert!(graph.truncated && graph.closed_truncated);
+    // One of the frontier's own is not walked from.
+    board.unjudged = [id("p-1")].into();
+    let graph = board.asked(&[Ready], 2, WHOLE);
+    assert!(graph.tasks.is_empty() && graph.truncated && graph.closed_truncated);
 }
