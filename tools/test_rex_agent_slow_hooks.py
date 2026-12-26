@@ -196,6 +196,13 @@ class OutboxTest(Base):
         self.assertEqual(os.listdir(self.hooks), ["outbox.jsonl"])
         self.assertEqual(self.left(), ["two", "three"])
 
+    def test_the_file_a_stopped_hook_left_half_way_goes_with_the_next_flush(self):
+        for name in (".outbox-left", "other"):
+            with open(os.path.join(self.hooks, name), "w") as f:
+                f.write("{}\n")
+        self.assertEqual(len(self.flush(lambda *a, **k: "ok")), 3)
+        self.assertEqual(sorted(os.listdir(self.hooks)), ["other", "outbox.jsonl"])
+
     def test_a_message_sent_while_one_is_taken_out_is_kept(self):
         path = self.ra.agy_outbox_path(self.hooks)
         replace, senders = os.replace, []

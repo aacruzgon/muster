@@ -5225,6 +5225,10 @@ def agy_flush_outbox(d, hooks_dir):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return []  # another hook is delivering them
+        for name in os.listdir(hooks_dir):  # a hook stopped inside _jsonl_drain left its new file
+            if name.startswith(".outbox-"):
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(hooks_dir, name))
         while time.monotonic() < until:
             item = _jsonl_first(path)
             if item is None:
