@@ -3728,7 +3728,10 @@ def kill_rule(command):
 # Workers run as tabs in the orchestrator's Rex session, and Rex's SessionStart hook tells
 # every Claude session to name its session: a worker renamed the orchestrator's session on
 # 2026-11-17 and again on 2026-11-23 (a Haiku worker, despite WORKER_PROMPT saying not to).
-RENAME_RULE = re.compile(r"\brex\b[^;&|\n]*\bsession\s+rename\b")
+def renames_session(command):
+    """Whether a command runs `rex ... session rename`."""
+    return any(os.path.basename(seg[0]) == "rex" and ["session", "rename"] in
+               [seg[i:i + 2] for i in range(1, len(seg))] for seg in _segments(command))
 
 
 # A repository with this file at its root takes changes by pull request only, merged by the
@@ -4177,7 +4180,7 @@ def _broken_rule(command, cwd):
                 "couldn't be read. Leave it open and say in your report what it waits for; if you "
                 "can't go on without the answer, `muster block \"$MUSTER_TASK\" --on person "
                 "--reason \"<why>\"`." % what)
-    if RENAME_RULE.search(command or ""):
+    if renames_session(command):
         return ("rex-agent blocked this command: you are a worker running as a tab in the "
                 "orchestrator's Rex session, so the session's name is the orchestrator's. Don't "
                 "rename it (ignore the SessionStart note asking you to); carry on with your task.")

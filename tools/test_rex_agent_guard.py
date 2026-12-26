@@ -144,6 +144,14 @@ class GuardShellTest(launch.Base):
     def test_a_command_too_deep_to_read_is_refused(self):
         self.assertIn("too deeply", self.ra.guard_reason("eval " * 3000 + "ls", self.tmp.name))
 
+    def test_only_a_rename_that_runs_is_refused(self):
+        for command in ("rex session rename x", "rex -S pc session rename x",
+                        "sh -c 'rex session rename x'", "true && rex 'session' rename x"):
+            self.assertIn("rename", self.ra.guard_reason(command, self.tmp.name) or "", command)
+        for command in ("git commit -m 'never rex session rename'", "rg 'rex session rename' docs",
+                        "cat > f <<'EOF'\nrex session rename x\nEOF", "rex session list"):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
     def test_the_hook_blocks_a_wrapped_pattern_kill(self):
         run = os.path.join(self.tmp.name, "run")
         os.makedirs(run)
