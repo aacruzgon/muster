@@ -249,6 +249,84 @@ fn an_answer_is_no_news() {
     assert_eq!(read(renamed), is("waits app-1: blue?"));
 }
 
+/// Each question of each task is news by itself, one addressed to an agent and a block on something
+/// else are none, and a server that was away and is back asks nothing again.
+#[test]
+fn only_what_is_newly_asked_of_you_is_news() {
+    let mut rig = Rig::new();
+    let mut read = |tasks: Result<&[TaskView], &str>| {
+        let tasks = tasks.map(<[TaskView]>::to_vec).map_err(str::to_owned);
+        let changes = rig.needs_you.read(tasks, Ok(doctor(&[])), rig.start);
+        overall(&changes)
+    };
+    let is = |text: &str| Some(text.to_owned());
+    let ask = |n: usize, all: &[Value]| task(n, &json!({ "decisions": all }));
+    let first = question(1, "person", "red?", None);
+    let mut board = vec![
+        ask(1, &[question(1, "mac:orch", "ok?", None)]),
+        blocked(2, "external", "CI"),
+    ];
+    assert_eq!(read(Ok(&board)), None, "not asked of you");
+    board[0] = ask(1, slice::from_ref(&first));
+    assert_eq!(read(Ok(&board)), is("!waits app-1: red?"));
+    board[0] = ask(1, &[first.clone(), question(2, "person", "blue?", None)]);
+    assert_eq!(read(Ok(&board)), is("!waits app-1: (2 questions) red?"));
+    board[1] = ask(2, &[first]);
+    assert_eq!(read(Ok(&board)), is("!waits 2 need you: app-1, app-2"));
+    assert_eq!(read(Err("away")), None);
+    assert_eq!(read(Ok(&board)), None, "back, with nothing new");
+}
+
+/// What is asked is news whatever else is so: a question to an agent open beside it, the same words
+/// as before, a closed task, checks that can't be read; and so is silence after another failure.
+#[test]
+fn what_else_is_so_hides_no_news() {
+    let mut rig = Rig::new();
+    let export = || Ok(doctor(&[("hourly_export", "fail", "7 h old")]));
+    let away = || Err("away".to_owned());
+    let mut read = |tasks: Result<&[TaskView], String>, doctor, after| {
+        let at = rig.start + Duration::from_secs(after);
+        overall(
+            &rig.needs_you
+                .read(tasks.map(<[TaskView]>::to_vec), doctor, at),
+        )
+    };
+    let is = |text: &str| Some(text.to_owned());
+    let stuck = |n| {
+        task(
+            n,
+            &json!({"status": "blocked", "decisions": [question(1, "mac:orch", "ok?", None)],
+                "blocked": {"reason": "log in", "on": "person", "since": "2026-12-25T01:00:00Z"}}),
+        )
+    };
+    let mut board = vec![stuck(1)];
+    assert_eq!(read(Ok(&board), away(), 0), is("!waits app-1: log in"));
+    board.push(stuck(2));
+    let two = is("!waits 2 need you: app-1, app-2");
+    assert_eq!(read(Ok(&board), away(), 0), two, "at the same time");
+    assert_eq!(read(Ok(&board), away(), 0), None);
+    board.truncate(1);
+    let first = question(1, "person", "red?", None);
+    board[0] = task(1, &json!({ "decisions": [first] }));
+    assert_eq!(read(Ok(&board), away(), 0), is("!waits app-1: red?"));
+    let answered = question(1, "person", "red?", Some("yes"));
+    let again = question(2, "person", "red?", None);
+    board[0] = task(1, &json!({ "decisions": [answered, again] }));
+    assert_eq!(read(Ok(&board), away(), 0), is("!waits app-1: red?"));
+    let closed = json!({"status": "closed", "outcome": "done",
+        "decisions": [question(1, "person", "blue?", None)]});
+    board.push(task(2, &closed));
+    assert_eq!(read(Ok(&board), export(), 0), two);
+    assert_eq!(
+        read(Ok(&board), export(), 0),
+        is("!failed 3 need you: hourly_export failed, app-1, app-2")
+    );
+    assert_eq!(
+        read(Err("away".to_owned()), away(), 91),
+        is("!failed 4 need you: Muster doesn't answer, hourly_export failed, app-1, app-2")
+    );
+}
+
 /// Past the limit a new task is news though it has no record of its own, and one that gets its
 /// own when another is over is not.
 #[test]
