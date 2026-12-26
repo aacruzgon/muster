@@ -3745,8 +3745,11 @@ def _kills_search_result(commands):
     `read`. A variable given another value since (`$!`, a pid file) is no longer the search's,
     in the branch that gave it one and, unless that was conditional, after it.
 
-    Not followed: a file (`pgrep x > f; kill $(cat f)`), a function's arguments, and what one turn
-    of a loop leaves for the next."""
+    Not followed: a file (`pgrep x > f; kill $(cat f)`), a function's arguments or output, a
+    function or trap written before the search it kills, `printf -v`, `$((p))`, a group whose last
+    command isn't the search (`{ pgrep x; echo; } | ...`), what one turn of a loop leaves for the
+    next, and a variable that a `for` over nothing, or in bash a loop at a pipe's end, left as it
+    was."""
     if not any(os.path.basename(c.words[0]) == "kill" for c in commands):
         return False
     held = {}  # a variable with a search's result -> the branches that gave it another value since
@@ -3924,6 +3927,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
     last = source = None  # the command before, and the one whose output the next one reads
     base, either = branch, False  # the branch of this list's first command; whether it has a ||
     blocks = []  # the open if, loop and case: (base, branch, the command that opens it)
+    groups = []  # the base around each open ( ), whose assignments end with it, as a branch's do
     # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
     ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
 
@@ -3987,7 +3991,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
 
     def substitute(text, start, skip, close, data=False):
         inner = []
-        end = _read_shell(text, start + skip, close, inner, data, branch)
+        # What a substitution assigns ends with it.
+        end = _read_shell(text, start + skip, close, inner, data, (branch,))
         out.extend(inner)
         cmd.subs.extend(inner)
         return end
@@ -4077,21 +4082,25 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 body = t[i:end.start() if end else len(t)]
                 i = end.end() if end else len(t)
                 if fed:
-                    _read_shell(body, 0, None, out, branch=branch)
+                    _read_shell(body, 0, None, out, branch=(branch,))
                 elif not quoted:  # its substitutions run, as no later command's words
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
-                                 _read_shell(text, start + skip, close, out, branch=branch))
+                                 _read_shell(text, start + skip, close, out, branch=(branch,)))
             heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
             end_command()
             pattern = True
             i += 3 if t.startswith(";;&", i) else 2
         elif c in ";&|()":
+            closes = c == ")" and depth
+            end_command()
             if c == "(":
                 depth += 1
-            elif c == ")" and depth:
+                groups.append(base)
+                base = branch = (branch,)
+            elif closes:
                 depth -= 1
-            end_command()
+                base = groups.pop()
             if t.startswith("&&", i):
                 branch = (base if either else branch,)
             elif t.startswith("||", i):
@@ -4252,14 +4261,16 @@ def _commands(command, wrappers=None):
     """The simple commands a shell command line runs, unwrapped: see _unwrap, which passes its
     WRAPPERS for the text a command runs."""
     global _unwrapped, _text_read
+    branch = None
     if wrappers is None:
         _unwrapped, _text_read, wrappers = 0, 0, ()
     else:
+        branch = [None]  # what another shell (`sh -c`, ssh) assigns ends with it
         _text_read += len(command or "")
         if _text_read > _MOST_TEXT:
             raise RecursionError("too much text to read")
     out = []
-    _read_shell(command or "", 0, None, out)
+    _read_shell(command or "", 0, None, out, branch=branch)
     return _unwrap_all(out, wrappers)
 
 

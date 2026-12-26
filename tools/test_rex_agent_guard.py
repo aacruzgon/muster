@@ -108,6 +108,12 @@ KILLS = {
         "P=$(pgrep x); if a; then for P in 1; do b; done; fi; kill $P",
         "P=$(pgrep x); read p <<< $P; kill $p", "P=$(pgrep x); Q=$(cat <<< $P); kill $Q",
         "P=$(pgrep x); cat <<< $P | while read p; do kill $p; done",
+        # What another shell assigns ends with it.
+        "P=$(pgrep x); (P=1); kill $P", "P=$(pgrep x); (cd d; (P=1); a); kill $P",
+        "P=$(pgrep x); q=$(P=1; echo a); kill $P", "P=$(pgrep x); echo \"`P=1`\"; kill $P",
+        "P=$(pgrep x); sh -c 'P=1'; kill $P", "P=$(pgrep x); ssh pc 'P=1'; kill $P",
+        "P=$(pgrep x); bash <<EOF\nP=1\nEOF\nkill $P", "P=$(pgrep x); cat <<EOF\n$(P=1)\nEOF\nkill $P",
+        "P=$(pgrep x); (a); b && P=1; kill $P", "P=$(pgrep x); sh -c 'P=1'; sh -c 'kill $P'",
         # A search is a search, whatever recorded pid it starts from.
         "C=$(pgrep -P $PID); kill $C", "for c in $(pgrep -P $PID); do kill $c; done",
         'c=($(pgrep -P 123)); kill "${c[@]}"', "pgrep -P $PID | while read c; do kill $c; done",
@@ -162,6 +168,10 @@ ORDINARY = (
     "state=$(ps -o stat= -p $pid); [ $state = Z ] || kill $pid",
     "P=$(pgrep x); Q=$P; P=2; if a; then Q=1; kill $(echo $P $Q); fi",
     "P=$(pgrep x); Q=$P; if a; then P=1; b && Q=1 && kill $(echo $P $Q); fi",
+    "P=$(pgrep x); (P=1; kill $P)", "P=$(pgrep x); a && (b)\nP=1\nkill $P", "P=$(pgrep x); (a); P=1; kill $P",
+    "P=$(pgrep x); sh -c 'P=1; kill $P'", "P=$(pgrep x); q=(a $(b)); P=1; kill $P",
+    "pgrep x; P=$(cat f | head -1); kill $P", "pgrep x | wc -l; read P < f; kill $P",
+    "P=$(pgrep x); if a; then P=1; cat <<EOF\n$(kill $P)\nEOF\nfi",
     "local p=$(pgrep x) q=1; kill $q", "P=$(pgrep x); if a; then P=1; echo \"$(kill $P)\"; fi",
     "P=$(pgrep x); if a; then P=1; bash <<EOF\nkill $P\nEOF\nfi",
     "eval 'kill $(eval \"find . -exec a {} + -exec b {} +\")'",
