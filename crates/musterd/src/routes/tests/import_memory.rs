@@ -258,3 +258,31 @@ async fn one_file_is_read_into_tasks_at_a_time() {
         assert!(has_room(gate));
     }
 }
+
+/// Files that are refused together are taken from their clients a few at a time: the kernel
+/// keeps several MiB of each one being read, which count as `musterd`'s memory. Another is
+/// answered without being read.
+#[tokio::test(start_paused = true)]
+async fn refused_files_are_taken_a_few_at_a_time() {
+    let app = App::new();
+    let gate = app.state.imports();
+    let _all = [gate.room().await.unwrap(), gate.room().await.unwrap()];
+    let read = Arc::new(AtomicUsize::new(0));
+    let stalled = || {
+        let read = Arc::clone(&read);
+        let start = stream::once(async move {
+            read.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(Bytes::from_static(b"{"))
+        });
+        Body::from_stream(start.chain(stream::pending()))
+    };
+    let asked = (0..10).map(|_| import(&app, "", stalled()));
+    let mut answers = Box::pin(futures_util::future::join_all(asked));
+    let early = tokio::time::timeout(Duration::from_secs(9), &mut answers).await;
+    assert!(early.is_err());
+    assert_eq!(read.load(Ordering::Relaxed), 4);
+    for refused in answers.await {
+        refused.expect_problem(ExitCode::Busy);
+    }
+    assert_eq!(read.load(Ordering::Relaxed), 4);
+}

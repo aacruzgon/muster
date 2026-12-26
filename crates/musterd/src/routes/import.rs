@@ -81,7 +81,11 @@ pub(super) async fn import<S: Store + 'static>(
     let mut room = match gate.room().await {
         Ok(room) => room,
         Err(busy) => {
-            let _ = timeout(ARRIVAL, unread.discard(limit)).await;
+            // Without a turn it is answered unread, and its client may see only that the
+            // connection closed.
+            if let Ok(_turn) = gate.discard().await {
+                let _ = timeout(ARRIVAL, unread.discard(limit)).await;
+            }
             return Err(busy);
         }
     };

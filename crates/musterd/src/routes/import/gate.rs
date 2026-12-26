@@ -30,6 +30,11 @@ const WAIT: Duration = Duration::from_secs(5);
 /// keep it. The CLI gives up on an attempt before this (docs/cli-and-api.md).
 pub(super) const ARRIVAL: Duration = Duration::from_secs(75);
 
+/// How many refused files are taken from their clients at once. Each fills the kernel's buffers
+/// for its connection, several MiB that count as `musterd`'s memory, and imports that come
+/// together are refused together.
+const DISCARDS: usize = 4;
+
 /// The memory of imports, bounded two ways. An import holds [`Room`] from before its file is
 /// read until its transaction ends, so a file that waits is still with its client. And files are
 /// read into tasks one at a time, since that takes many times a file's size for a moment.
@@ -37,6 +42,7 @@ pub(super) const ARRIVAL: Duration = Duration::from_secs(75);
 pub(crate) struct ImportGate {
     room: Semaphore,
     turn: Semaphore,
+    discards: Semaphore,
 }
 
 impl Default for ImportGate {
@@ -44,6 +50,7 @@ impl Default for ImportGate {
         Self {
             room: Semaphore::new(ROOM),
             turn: Semaphore::new(1),
+            discards: Semaphore::new(DISCARDS),
         }
     }
 }
@@ -55,6 +62,14 @@ impl ImportGate {
     /// Busy, when none comes free in time.
     pub(in crate::routes) async fn room(&self) -> ApiResult<Room<'_>> {
         take(&self.room, FULL).await.map(Room)
+    }
+
+    /// The turn to take a refused file from its client.
+    ///
+    /// # Errors
+    /// Busy, when it doesn't come free in time.
+    pub(in crate::routes) async fn discard(&self) -> ApiResult<SemaphorePermit<'_>> {
+        take(&self.discards, 1).await
     }
 
     /// The turn to read a file into tasks, held until it is dropped.
