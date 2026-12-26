@@ -328,6 +328,8 @@ struct View {
     agents: Option<List>,
     /// The opened task's lines as last laid out.
     layout: screens::detail::Layout,
+    /// What needs you, in full, as last laid out.
+    queue: screens::queue::Layout,
     /// Where the style is kept.
     config: Option<PathBuf>,
     /// When each agent was last read here.
@@ -661,6 +663,7 @@ impl View {
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
+            queue: screens::queue::Layout::default(),
             config: options.config,
             reads: Kept::open(options.reads),
             images: Images::new(medium, files.clone()),
@@ -1811,9 +1814,14 @@ impl View {
                     self.text_form,
                     *scroll,
                 ),
-                Focus::NeedsYou => {
-                    screens::queue::draw(&model, &mut canvas, self.screen, self.text_form, *scroll)
-                }
+                Focus::NeedsYou => screens::queue::draw_with(
+                    &model,
+                    &mut canvas,
+                    self.screen,
+                    self.text_form,
+                    *scroll,
+                    &mut self.queue,
+                ),
             };
             *scroll = (*scroll).min(most);
         } else if screen.view() == Screen::Graph {
@@ -2754,6 +2762,7 @@ mod tests {
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
+            queue: screens::queue::Layout::default(),
             config,
             reads: super::Kept::default(),
             images: Images::new(Medium::Inline, super::Files::default()),

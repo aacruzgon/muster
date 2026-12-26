@@ -2,8 +2,6 @@
 //! it: what the overview's cards have no room for, where a click on its `+N more need you`, or
 //! `e`, leads. One column of text at any width, scrolled.
 
-use std::ops::Range;
-
 use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
@@ -28,10 +26,109 @@ const KEYS: [Want; 4] = [
 /// The widest line: past it, words are hard to follow.
 const WIDEST: u16 = 100;
 
+/// Between two items.
+static BLANK: Line = Line {
+    spans: Vec::new(),
+    fill: None,
+};
+
+/// The items as last laid out. Setting Markdown is the costly part of a frame, so an item is
+/// set again only when it changes, or what the clock says of it does.
+#[derive(Debug, Default)]
+pub struct Layout {
+    /// What all were set for: the measure and the style.
+    of: Option<(u16, Style)>,
+    items: Vec<Laid>,
+    builds: u64,
+}
+
+/// An item's lines, and what they were set from.
+#[derive(Debug)]
+struct Laid {
+    item: NeedsYou,
+    /// How long ago each thing was, and what it holds, as said.
+    said: Vec<String>,
+    lines: Vec<Line>,
+}
+
+impl Layout {
+    /// How many items have been laid out, each time counted.
+    pub const fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    /// Lays out what changed of `m`'s items.
+    fn update(&mut self, m: &Model<'_>, room: u16, style: Style) {
+        if self.of != Some((room, style)) {
+            self.items.clear();
+            self.of = Some((room, style));
+        }
+        self.items.truncate(m.needs_you.len());
+        for (i, item) in m.needs_you.iter().enumerate() {
+            let said = said(m, item);
+            let kept = self.items.get(i);
+            if kept.is_some_and(|k| k.item == *item && k.said == said) {
+                continue;
+            }
+            let mut l = Lines::new(room);
+            whole(m, &mut l, item, style);
+            let laid = Laid {
+                item: item.clone(),
+                said,
+                lines: l.lines,
+            };
+            match self.items.get_mut(i) {
+                Some(old) => *old = laid,
+                None => self.items.push(laid),
+            }
+            self.builds += 1;
+        }
+    }
+
+    /// How many lines there are, with the blank ones between items.
+    fn len(&self) -> usize {
+        let lines: usize = self.items.iter().map(|laid| laid.lines.len() + 1).sum();
+        lines.saturating_sub(1)
+    }
+
+    /// Every line, with the task it is of.
+    fn lines(&self) -> impl Iterator<Item = (Option<&TaskId>, &Line)> {
+        self.items.iter().enumerate().flat_map(|(i, laid)| {
+            let gap = (i > 0).then_some((None, &BLANK));
+            let own = laid.lines.iter().map(|line| (Some(&laid.item.id), line));
+            gap.into_iter().chain(own)
+        })
+    }
+}
+
+/// What [`whole`] says of `item` that isn't in it.
+fn said(m: &Model<'_>, item: &NeedsYou) -> Vec<String> {
+    let times = std::iter::once(item.since)
+        .chain(item.questions.iter().map(|q| q.at))
+        .chain(item.block.as_ref().map(|b| b.since));
+    times
+        .map(|at| m.ago(at))
+        .chain([m.holding_words(item, "no open task")])
+        .collect()
+}
+
 /// Draws the queue over `from`'s tab row, or with the narrow head below [`NARROW_BELOW`] columns
 /// or when `text` asks for it, scrolled by `scroll`. Returns the largest scroll that still shows
-/// the last line.
+/// the last line. It lays every item out afresh; the live view keeps a [`Layout`] and calls
+/// [`draw_with`].
 pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, text: bool, scroll: u16) -> u16 {
+    draw_with(m, c, from, text, scroll, &mut Layout::default())
+}
+
+/// [`draw`], with the lines kept in `layout` between frames.
+pub fn draw_with(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    from: Screen,
+    text: bool,
+    scroll: u16,
+    layout: &mut Layout,
+) -> u16 {
     if too_narrow(c) {
         return 0;
     }
@@ -43,27 +140,20 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, text: bool, scroll: u16
         sheet::crumbs(m, c, from, "needs you");
         3
     };
-    let mut l = Lines::new(c.width().saturating_sub(2).min(WIDEST));
-    let mut items: Vec<(Range<usize>, &TaskId)> = Vec::with_capacity(m.needs_you.len());
-    for item in &m.needs_you {
-        if !l.lines.is_empty() {
-            l.blank();
-        }
-        let first = l.lines.len();
-        whole(m, &mut l, item, c.theme().style());
-        items.push((first..l.lines.len(), &item.id));
-    }
-    if items.is_empty() {
+    let room = c.width().saturating_sub(2).min(WIDEST);
+    layout.update(m, room, c.theme().style());
+    if layout.items.is_empty() {
         // Answered while it was open.
         let (head, ink) = calm_head(m);
-        l.text(head, Pen::bold(ink));
+        c.text_in(1, top, &head, room, Pen::bold(ink));
     }
-    let most = sheet::scrolled(c, &l.lines, top, scroll);
-    let from = usize::from(scroll.min(most));
+    let lines = layout.lines().map(|(_, line)| line);
+    let most = sheet::scrolled_of(c, layout.len(), lines, top, scroll);
     let bottom = c.height().saturating_sub(1);
-    for (y, line) in (top..bottom).zip(from..) {
-        if let Some((_, id)) = items.iter().find(|(lines, _)| lines.contains(&line)) {
-            c.hot(Rect::new(0, y, c.width(), 1), Target::Task((*id).clone()));
+    let shown = layout.lines().skip(usize::from(scroll.min(most)));
+    for (y, (task, _)) in (top..bottom).zip(shown) {
+        if let Some(id) = task {
+            c.hot(Rect::new(0, y, c.width(), 1), Target::Task(id.clone()));
         }
     }
     let keys = if most > 0 { &KEYS[..] } else { &KEYS[..2] };

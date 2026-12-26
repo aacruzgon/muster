@@ -1277,3 +1277,39 @@ fn the_whole_queue_sets_markdown_and_says_who_blocked() {
         assert!(text.contains("mac:w-9 blocked --on person · "), "{text}");
     }
 }
+
+/// A frame sets again only the items that changed: Markdown is what makes a long queue slow.
+#[test]
+fn the_whole_queue_sets_an_item_again_only_when_it_changes() {
+    let ask = |n: usize, question: &str| {
+        let question = question.to_owned();
+        world(move |v| {
+            for t in v["tasks"].as_array_mut().unwrap().iter_mut().take(30) {
+                t["decisions"] = json!([{"n": 1, "question": "Which?", "options": [],
+                                         "to": "person", "by": "mac:w-1", "at": ago(5)}]);
+            }
+            v["tasks"][n]["decisions"][0]["question"] = json!(question);
+        })
+    };
+    let mut layout = screens::queue::Layout::default();
+    let mut drawn_at = |s: &Snapshot, cols: u16, scroll: u16, later: i64| {
+        let mut c = canvas(cols, 57, Pixels::Drawn);
+        let m = Model::new(s, now() + SignedDuration::from_mins(later), TimeZone::UTC);
+        let before = layout.builds();
+        screens::queue::draw_with(&m, &mut c, Screen::Overview, false, scroll, &mut layout);
+        let kept = text_of(&c.finish());
+        let mut c = canvas(cols, 57, Pixels::Drawn);
+        screens::queue::draw(&m, &mut c, Screen::Overview, false, scroll);
+        assert_eq!(kept, text_of(&c.finish()), "as laid out afresh");
+        (layout.builds() - before, m.needs_you.len())
+    };
+    let first = ask(3, "Which?");
+    // A minute later, each says a new age.
+    let (set, all) = drawn_at(&first, 171, 0, 0);
+    assert_eq!(drawn_at(&first, 171, 0, 1).0, all as u64);
+    let mut drawn = |s: &Snapshot, cols: u16, scroll: u16| drawn_at(s, cols, scroll, 1);
+    assert_eq!(set, all as u64);
+    assert_eq!(drawn(&first, 171, 9).0, 0, "a scroll sets nothing");
+    assert_eq!(drawn(&ask(3, "What now?"), 171, 9).0, 1);
+    assert_eq!(drawn(&ask(3, "What now?"), 54, 9).0, all as u64);
+}
