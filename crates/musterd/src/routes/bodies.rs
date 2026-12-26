@@ -39,9 +39,9 @@ const ARRIVAL: Duration = Duration::from_secs(10);
 /// count as `musterd`'s memory, and writes that come together are refused together.
 const DISCARDS: usize = 4;
 
-/// How long a refused body waits for its turn to be taken, as long as an import's. It costs
-/// little meanwhile, and without a turn its client may not read the answer.
-const DISCARD_WAIT: Duration = Duration::from_secs(5);
+/// How long a refused body waits for its turn to be taken. With [`WAIT`] it ends inside the
+/// 2.5 s the CLI gives an attempt, so that the CLI reads a busy answer and doesn't time out.
+const DISCARD_WAIT: Duration = Duration::from_secs(1);
 
 /// The room for the bodies of writes. A write takes its part before its body is read, so the
 /// body of one that waits is still with its client, and keeps it until its handler is done
@@ -76,14 +76,14 @@ impl WriteGate {
             held.ok_or_else(|| ApiError::internal("a write has nowhere to keep its room"))?;
         let coded = request_coding(&head.parts.headers)?.is_some();
         let size = size_of(&body);
-        let (gate, needs) = match (size <= SMALL, coded) {
-            (true, false) => (&self.small, size),
-            (true, true) => (&self.small, SMALL),
-            (false, false) => (&self.large, size.min(MAX_BODY)),
+        let room = match (size <= SMALL, coded) {
+            (true, false) => self.small_room(size).await,
+            (true, true) => self.small_room(SMALL).await,
+            (false, false) => self.large_room(size.min(MAX_BODY)).await,
             // Its size once decompressed isn't known yet.
-            (false, true) => (&self.large, MAX_BODY),
+            (false, true) => self.large_room(MAX_BODY).await,
         };
-        let mut room = match take(gate, needs, WAIT).await {
+        let mut room = match room {
             Ok(room) => room,
             Err(busy) => {
                 self.discard(body).await;
@@ -99,11 +99,11 @@ impl WriteGate {
                 Some((_, Ok(plain))) => plain.into(),
                 // It holds more than it seemed to, or can't be read, which the second try says.
                 Some((coding, Err(_))) => {
-                    let mut large = take(&self.large, MAX_BODY, WAIT).await?;
-                    let plain = decompress(coding, &received, MAX_BODY)?;
-                    fit(&mut large, plain.len());
-                    held.keep(large);
-                    plain.into()
+                    // It waits with the large ones, so it keeps no small write waiting. What
+                    // it holds meanwhile is no more than a waiting connection's own buffers.
+                    drop(room);
+                    room = self.large_room(MAX_BODY).await?;
+                    decompress(coding, &received, MAX_BODY)?.into()
                 }
             }
         };
@@ -112,11 +112,21 @@ impl WriteGate {
         Ok((head, bytes))
     }
 
+    async fn small_room(&self, bytes: usize) -> ApiResult<OwnedSemaphorePermit> {
+        let room = take(&self.small, bytes, WAIT).await;
+        room.ok_or_else(|| busy("too many writes at once: try again"))
+    }
+
+    async fn large_room(&self, bytes: usize) -> ApiResult<OwnedSemaphorePermit> {
+        let room = take(&self.large, bytes, WAIT).await;
+        room.ok_or_else(|| busy("too many large writes at once: try again"))
+    }
+
     /// Takes a refused body from its client, so that the client reads the answer. A large one
     /// that gets no turn is left, and its client may see only that the connection closed.
     pub(crate) async fn discard(&self, body: Body) {
         let _turn = if size_of(&body) > SMALL {
-            let Ok(turn) = take(&self.discards, 1, DISCARD_WAIT).await else {
+            let Some(turn) = take(&self.discards, 1, DISCARD_WAIT).await else {
                 return;
             };
             Some(turn)
@@ -135,9 +145,14 @@ impl WriteGate {
         (free[0], free[1])
     }
 
+    /// All the room of small bodies.
+    pub(super) async fn fill_small(&self) -> OwnedSemaphorePermit {
+        take(&self.small, SMALL_ROOM, WAIT).await.unwrap()
+    }
+
     /// All the room of large bodies.
-    pub(super) async fn fill(&self) -> Vec<OwnedSemaphorePermit> {
-        vec![take(&self.large, LARGE_ROOM, WAIT).await.unwrap()]
+    pub(super) async fn fill(&self) -> OwnedSemaphorePermit {
+        take(&self.large, LARGE_ROOM, WAIT).await.unwrap()
     }
 
     /// Every turn to take a refused body.
@@ -152,15 +167,13 @@ fn size_of(body: &Body) -> usize {
     exact.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-/// `n` of `gate`'s permits, in the order they are asked for; busy if they don't come free in
-/// `wait`.
-async fn take(gate: &Arc<Semaphore>, n: usize, wait: Duration) -> ApiResult<OwnedSemaphorePermit> {
-    let n = u32::try_from(n).map_err(|_| ApiError::internal("too many permits"))?;
-    match timeout(wait, Arc::clone(gate).acquire_many_owned(n)).await {
-        Ok(Ok(permits)) => Ok(permits),
-        // The semaphore is never closed, so only the wait can run out.
-        Ok(Err(_)) | Err(_) => Err(busy("too many large writes at once: try again")),
-    }
+/// `n` of `gate`'s permits, in the order they are asked for, if they come free in `wait`.
+async fn take(gate: &Arc<Semaphore>, n: usize, wait: Duration) -> Option<OwnedSemaphorePermit> {
+    // No write asks for more than fits, and the semaphore is never closed: only the wait runs
+    // out.
+    let n = u32::try_from(n).ok()?;
+    let permits = timeout(wait, Arc::clone(gate).acquire_many_owned(n)).await;
+    permits.ok()?.ok()
 }
 
 /// Gives back what a body of `bytes` doesn't need of `room`.
@@ -181,12 +194,12 @@ fn busy(why: &'static str) -> ApiError {
 
 /// Where a request keeps its room while its handler runs, in the request's extensions.
 #[derive(Debug, Clone, Default)]
-struct Held(Arc<Mutex<Vec<OwnedSemaphorePermit>>>);
+struct Held(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
 
 impl Held {
     fn keep(&self, room: OwnedSemaphorePermit) {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        held.push(room);
+        *held = Some(room);
     }
 }
 

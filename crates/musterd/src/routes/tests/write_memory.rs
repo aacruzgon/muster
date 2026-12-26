@@ -73,6 +73,25 @@ fn stalled(read: &Arc<AtomicUsize>) -> Body {
     Body::from_stream(start.chain(stream::pending()))
 }
 
+/// A body that says it is `bytes` long, and never comes.
+struct Silent(u64);
+
+impl HttpBody for Silent {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Poll::Pending
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0)
+    }
+}
+
 fn create(app: &App) -> Req {
     Req::new(Method::Post, "/tasks").key(&app.fresh_key())
 }
@@ -117,8 +136,8 @@ async fn a_write_keeps_room_for_its_body_until_it_is_stored() {
         (zstd(&task_of(SMALL)).into(), true, (SMALL, 0)),
         (unsized_body(zstd(&task_of(MIB))), true, (0, MIB)),
         // A few hundred bytes that hold 1 MiB, or 4.
-        (zstd(&task_of(MIB)).into(), true, (SMALL, MIB)),
-        (zstd(&at_cap).into(), true, (SMALL, 4 * MIB)),
+        (zstd(&task_of(MIB)).into(), true, (0, MIB)),
+        (zstd(&at_cap).into(), true, (0, 4 * MIB)),
     ] {
         let mut request = create(&app);
         if coded {
@@ -140,7 +159,7 @@ async fn a_large_write_without_room_is_answered_busy_and_its_body_not_kept() {
     let app = App::new();
     app.project().await;
     let all = app.state.writes();
-    let mut held = all.fill().await;
+    let held = all.fill().await;
     let (body, read) = counted(task_of(MIB));
     let asked = Instant::now();
     let mut answer = Box::pin(app.send_body(create(&app), body));
@@ -175,7 +194,7 @@ async fn a_large_write_without_room_is_answered_busy_and_its_body_not_kept() {
     let request = create(&app).bytes(task_of(MIB));
     let (reply, ()) = tokio::join!(app.send(request), async {
         tokio::time::sleep(Duration::from_millis(900)).await;
-        held.clear();
+        drop(held);
     });
     reply.expect(StatusCode::CREATED);
 }
@@ -226,6 +245,88 @@ async fn a_body_that_stalls_gives_its_room_back() {
     assert!(detail.contains("took too long to arrive"), "{detail}");
     assert_eq!(asked.elapsed().as_secs(), 10);
     assert_eq!(app.state.writes().free(), (128 * SMALL, 16 * MIB));
+
+    // Small or large, compressed or not. A large compressed one may hold 4 MiB.
+    for (bytes, coding, takes) in [
+        (300, "identity", (300, 0)),
+        (300, "zstd", (SMALL, 0)),
+        (100_000, "identity", (0, 100_000)),
+        (100_000, "zstd", (0, 4 * MIB)),
+    ] {
+        let request = create(&app).header("content-encoding", coding);
+        let asked = Instant::now();
+        let mut answer = Box::pin(app.send_body(request, Body::new(Silent(bytes))));
+        assert!((&mut answer).now_or_never().is_none());
+        let free = app.state.writes().free();
+        assert_eq!((128 * SMALL - free.0, 16 * MIB - free.1), takes);
+        answer.await.expect_problem(ExitCode::Busy);
+        assert_eq!(asked.elapsed().as_secs(), 10);
+        assert_eq!(app.state.writes().free(), (128 * SMALL, 16 * MIB));
+    }
+}
+
+/// Text that is large, but small as the CLI sends it, waits with the large writes, and keeps no
+/// claim waiting meanwhile.
+#[tokio::test(start_paused = true)]
+async fn compressed_writes_that_wait_keep_no_small_one_waiting() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("small").await;
+    let _held = app.state.writes().fill().await;
+    // Hex, which compresses to half: nearly 64 KiB.
+    let mut n = 1_u64;
+    let text: String = (0..7_500)
+        .map(|_| {
+            n = n
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            format!("{:016x}", n ^ (n >> 29))
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let body = json!({"project": "uwb", "title": "t", "body": text}).to_string();
+    let coded = zstd::bulk::compress(body.as_bytes(), 0).unwrap();
+    assert!((60_000..=SMALL).contains(&coded.len()), "{}", coded.len());
+    let waiting = join_all((0..128).map(|_| {
+        let request = create(&app).header("content-encoding", "zstd");
+        app.send(request.bytes(coded.clone()))
+    }));
+    let claim = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let asked = Instant::now();
+        app.claim("mac:w1", &task).await;
+        asked.elapsed()
+    };
+    let (refused, waited) = tokio::join!(waiting, claim);
+    assert!(waited.is_zero(), "the claim waited {waited:?}");
+    for refused in refused {
+        refused.expect_problem(ExitCode::Busy);
+    }
+}
+
+/// A small write waits only for small ones, and isn't told that large ones are in its way.
+#[tokio::test(start_paused = true)]
+async fn a_small_write_without_room_is_told_so() {
+    let app = App::new();
+    let _held = app.state.writes().fill_small().await;
+    let task = json!({"project": "uwb", "title": "t"});
+    let refused = app.post("/tasks", &task).await;
+    let detail = refused.expect_problem(ExitCode::Busy).detail().to_owned();
+    assert_eq!(detail, "too many writes at once: try again");
+}
+
+/// The CLI gives an attempt 2.5 s, so a refused body with no turn is answered within it.
+#[tokio::test(start_paused = true)]
+async fn a_refused_body_without_a_turn_is_answered_in_time_for_the_cli() {
+    let app = App::new();
+    let writes = app.state.writes();
+    let (_held, _turns) = (writes.fill().await, writes.take_discards().await);
+    let asked = Instant::now();
+    let (body, read) = counted(task_of(MIB));
+    let refused = app.send_body(create(&app), body).await;
+    refused.expect_problem(ExitCode::Busy);
+    assert_eq!(asked.elapsed().as_secs(), 2);
+    assert_eq!(read.load(Ordering::Relaxed), 0);
 }
 
 /// Bodies that are refused together are taken from their clients a few at a time: the kernel
