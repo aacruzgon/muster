@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use muster_core::{
-    Closure, DecisionError, EventVerb, Link, LinkKind, Note, Outcome, ProcedureDef, ProcedureError,
-    Project, ProjectKey, Run, RunError, Serves, Status, Task, TaskId, TaskState, check_decisions,
+    Closure, DecisionError, EventVerb, Evidence, EvidenceValue, Link, LinkKind, Note, Outcome,
+    ProcedureDef, ProcedureError, Project, ProjectKey, Run, RunError, Serves, Status, Task, TaskId,
+    TaskState, check_decisions,
 };
 use serde_json::json;
 use surrealdb::types::{Object, SurrealValue, Value};
@@ -573,21 +574,48 @@ fn batches(mut rest: &[(usize, Task)]) -> impl Iterator<Item = &[(usize, Task)]>
     })
 }
 
-/// About how many bytes `task` takes: its text, and what its lists can hold many of.
+/// About how many bytes `task` takes: its text, and the entries of its lists and maps.
 fn weight(task: &Task) -> usize {
+    let state = task.state();
+    let report = state.closure().and_then(|c| c.report.as_ref());
+    let said = state.blocked().map(|b| &b.reason).into_iter().chain(report);
     let lists = task
         .labels
         .iter()
         .chain(&task.acceptance)
         .chain(&task.files);
-    let run = task.procedure.as_deref().map_or(0, |run| {
-        let evidence = run.evidence.values().map(|given| 1 + given.fields.len());
-        let given = run.start.len() + evidence.sum::<usize>();
-        run.rounds.len() + run.heads.len() + run.authors.len() + given
+    let decisions = task.decisions.iter().map(|d| {
+        let answer = d.answer.iter();
+        strings(d.options.iter().chain([&d.question]).chain(answer))
     });
-    let decisions = task.decisions.iter().map(|d| 1 + d.options.len());
-    let entries = 1 + run + decisions.sum::<usize>();
-    task.body.len() + entries * ENTRY + lists.map(|text| text.len() + ENTRY).sum::<usize>()
+    ENTRY
+        + task.title.as_str().len()
+        + task.body.len()
+        + strings(said.chain(lists))
+        + decisions.sum::<usize>()
+        + task.procedure.as_deref().map_or(0, run_weight)
+}
+
+fn run_weight(run: &Run) -> usize {
+    let fields = |given: &Evidence| -> usize {
+        let text = |value: &EvidenceValue| match value {
+            EvidenceValue::Text(text) => text.len(),
+            EvidenceValue::Int(_) => 0,
+        };
+        given.values().map(|value| ENTRY + text(value)).sum()
+    };
+    let steps = run
+        .evidence
+        .values()
+        .map(|step| ENTRY + fields(&step.fields));
+    strings(run.rounds.keys().chain(&run.heads).chain(&run.report))
+        + run.authors.len() * ENTRY
+        + fields(&run.start)
+        + steps.sum::<usize>()
+}
+
+fn strings<'a>(all: impl Iterator<Item = &'a String>) -> usize {
+    all.map(|text| ENTRY + text.len()).sum()
 }
 
 /// All transaction-dependent checks run again on a retry. Bulk inserts keep round

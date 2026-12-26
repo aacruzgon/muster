@@ -64,31 +64,92 @@ fn a_batch_of_tasks_is_bounded_by_its_memory() {
     assert_eq!(sizes(&file("a", 0)), [0; 0]);
     assert_eq!(sizes(&file("a", 600)), [256, 256, 88]);
 
-    let run = |rounds: usize| {
-        let rounds: serde_json::Map<_, _> =
-            (0..rounds).map(|n| (n.to_string(), json!(1))).collect();
-        json!({"name": "p", "version": 1, "step": "p", "since": Timestamp::now(), "round": 1,
-            "rounds": rounds, "heads": [], "start": {}, "evidence": {}, "authors": [],
-            "breaches": 0})
+    // Whatever of a task holds it: text of `size` bytes, or as many entries as take that.
+    let at = Timestamp::now();
+    let many = |size: usize| (0..size / ENTRY).map(|n| n.to_string());
+    let numbers = |size: usize| -> serde_json::Map<_, _> {
+        many(size).map(|name| (name, json!(1))).collect()
     };
-    let half: [fn(&mut Task, usize); 3] = [
-        |task, half| task.body = "x".repeat(half),
-        |task, half| task.acceptance = vec!["a".to_owned(); half / 64],
-        |task, half| task.labels = (0..half / 64).map(|n| n.to_string()).collect(),
+    let run = |field: &str, value: serde_json::Value| {
+        let mut run = json!({"name": "p", "version": 1, "step": "p", "since": at, "round": 1,
+            "rounds": {}, "heads": [], "start": {}, "evidence": {}, "authors": [],
+            "breaches": 0});
+        run[field] = value;
+        json!({"procedure": run})
+    };
+    let step = |fields| json!({"fields": fields, "by": "mac:a", "at": at, "round": 1});
+    let decision = |field: &str, value: serde_json::Value| {
+        let mut decision = json!({"n": 1, "question": "?", "options": [], "to": "person",
+            "by": "mac:a", "at": at});
+        decision[field] = value;
+        json!({"decisions": [decision]})
+    };
+    let holders: [(&str, &dyn Fn(usize) -> serde_json::Value); 17] = [
+        ("body", &|size| json!({"body": "x".repeat(size)})),
+        (
+            "labels",
+            &|size| json!({"labels": many(size).collect::<Vec<_>>()}),
+        ),
+        (
+            "criteria",
+            &|size| json!({"acceptance": vec!["a"; size / ENTRY]}),
+        ),
+        ("files", &|size| json!({"files": vec!["a"; size / ENTRY]})),
+        ("reason", &|size| {
+            let blocked = json!({"reason": "x".repeat(size), "on": "person", "since": at});
+            json!({"status": "blocked", "blocked": blocked})
+        }),
+        (
+            "report",
+            &|size| json!({"status": "closed", "outcome": "done", "report": "x".repeat(size)}),
+        ),
+        ("question", &|size| {
+            decision("question", json!("x".repeat(size)))
+        }),
+        ("options", &|size| {
+            decision("options", json!(vec!["a"; size / ENTRY]))
+        }),
+        ("answer", &|size| {
+            decision("answer", json!("x".repeat(size)))
+        }),
+        ("rounds", &|size| run("rounds", numbers(size).into())),
+        ("heads", &|size| run("heads", many(size).collect())),
+        ("authors", &|size| {
+            run("authors", many(size).map(|n| format!("mac:a{n}")).collect())
+        }),
+        ("start", &|size| run("start", numbers(size).into())),
+        ("run's report", &|size| {
+            run("report", json!("x".repeat(size)))
+        }),
+        ("steps", &|size| {
+            let steps = many(size).map(|name| (name, step(json!({}))));
+            let steps: serde_json::Map<_, _> = steps.collect();
+            run("evidence", steps.into())
+        }),
+        ("evidence", &|size| {
+            run("evidence", json!({"p": step(numbers(size).into())}))
+        }),
+        ("evidence's text", &|size| {
+            run(
+                "evidence",
+                json!({"p": step(json!({"a": "x".repeat(size)}))}),
+            )
+        }),
     ];
-    for fill in half {
+    for (name, holder) in holders {
         let mut heavy = file("a", 5);
-        for (_, task) in &mut heavy.tasks {
-            fill(task, 400 << 10);
+        for (n, (_, task)) in heavy.tasks.iter_mut().enumerate() {
+            let mut record = json!({"id": task.id, "title": "A", "status": "open", "rev": 1,
+                "claim_epoch": 0, "created_at": at, "updated_at": at});
+            let size = if n == 2 { 3 << 20 } else { 400 << 10 };
+            let serde_json::Value::Object(held) = holder(size) else {
+                panic!("{name} isn't fields of a task");
+            };
+            record.as_object_mut().unwrap().extend(held);
+            *task = serde_json::from_value(record).unwrap();
         }
-        fill(&mut heavy.tasks[2].1, 3 << 20);
-        assert_eq!(sizes(&heavy), [2, 1, 2]);
+        assert_eq!(sizes(&heavy), [2, 1, 2], "{name}");
     }
-    let mut heavy = file("a", 3);
-    for (_, task) in &mut heavy.tasks {
-        task.procedure = Some(Box::new(serde_json::from_value(run(10_000)).unwrap()));
-    }
-    assert_eq!(sizes(&heavy), [1, 1, 1]);
 }
 
 /// Hold commit requests from this store until the test releases them. Its ordinary calls'
