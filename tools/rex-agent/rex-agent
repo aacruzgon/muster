@@ -4046,12 +4046,22 @@ def _read_quoted(t, i, close, substitute):
     return "".join(out), i + 1
 
 
-def _read_shell(t, i, closer, out, data=False, branch=None):
+def _test_ends(t, i, searched):
+    """Whether a `]]` follows t[i]. SEARCHED is where the last search of T began and what it found,
+    shared with T's substitutions: one search serves every `[[` before what it finds."""
+    if not searched[0] <= i <= searched[1]:
+        found = _TEST_END.search(t, i)
+        searched[:] = i, found.start() if found else len(t)
+    return searched[1] < len(t)
+
+
+def _read_shell(t, i, closer, out, data=False, branch=None, searched=None):
     """Reads shell text from t[i] up to `closer` (None: the end; ")" or "`": a substitution), adds
     to out, in the order they run, each simple command, those of its substitutions and of a heredoc
     into a shell, and returns the index after the closer. With `data` (an array's words) only those
     run. BRANCH is the one the text is in."""
     cmd, word, redirect, depth = _Command(), None, None, 0
+    searched = searched or [0, -1]  # for _test_ends
     line, heredocs = [], []  # this line's commands, and the heredocs that start after it
     closing = {}  # a heredoc's closing word -> where its next closing line starts, or None
     cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
@@ -4061,15 +4071,6 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
     groups = []  # the base around each open ( ), whose assignments end with it, as a branch's do
     # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
     ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
-
-    test_end = -1  # where the next `]]` is, len(t) if there is none: one search serves every `[[`
-
-    def test_ends():
-        nonlocal test_end
-        if test_end < i:
-            found = _TEST_END.search(t, i)
-            test_end = found.start() if found else len(t)
-        return test_end < len(t)
 
     def begins(n):  # whether the first n words are all keywords
         return all(cmd.words[k] in _KEYWORDS for k in range(n))
@@ -4084,7 +4085,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 if word == "]]":
                     test = False
                 elif (word == "[[" and t.endswith("[[", 0, i) and not t.endswith("\\[[", 0, i)
-                      and begins(len(cmd.words) - 1) and test_ends()):
+                      and begins(len(cmd.words) - 1) and _test_ends(t, i, searched)):
                     test = True
                 elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(len(cmd.words) - 3):
                     cases, pattern, cmd = cases + 1, True, _Command()
@@ -4132,7 +4133,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
     def substitute(text, start, skip, close, data=False):
         inner = []
         # What a substitution assigns ends with it.
-        end = _read_shell(text, start + skip, close, inner, data, (branch,))
+        end = _read_shell(text, start + skip, close, inner, data, (branch,), searched)  # text is t
         out.extend(inner)
         cmd.subs.extend(inner)
         return end
@@ -4228,8 +4229,9 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 if fed:  # as shell too: `osascript <<EOF | sh`
                     _read_shell(body, 0, None, out, branch=(branch,))
                 elif not quoted:  # its substitutions run, as no later command's words
+                    ahead = [0, -1]  # the body's own, for _test_ends
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
-                                 _read_shell(text, start + skip, close, out, branch=(branch,)))
+                                 _read_shell(text, start + skip, close, out, False, (branch,), ahead))
             heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
             end_command()
@@ -4295,17 +4297,27 @@ def _reads_stdin_as_script(cmd):
         return cmd.words[1:2] in [[x] for x in stdin]
     if prog not in _SHELL_PROGRAMS:
         return False
+    return any(_shell_reads_stdin(kind, cmd.words, stdin) for kind in _shell_kinds(prog))
+
+
+def _shell_kinds(prog):
+    """The shells to read PROG's flags as. $SHELL may be either kind, so what either would run counts."""
+    return ("bash", "zsh") if prog[0] == "$" else (prog,)
+
+
+def _shell_reads_stdin(prog, words, stdin):
+    """Whether a shell started with WORDS runs what it is fed, with its flags read as PROG reads them."""
     k = 1
-    while k < len(cmd.words) and cmd.words[k][:1] in ("-", "+"):
-        if cmd.words[k] in ("-", "--"):  # the end of its flags
+    while k < len(words) and words[k][:1] in ("-", "+"):
+        if words[k] in ("-", "--"):  # the end of its flags
             k += 1
             break
-        if cmd.words[k] in ("--help", "--version"):
+        if words[k] in ("--help", "--version"):
             return False
-        if _short_flags(cmd.words[k], "s"):
+        if _short_flags(words[k], "s"):
             return True
-        k = _after_flag(prog, cmd.words, k)
-    return k >= len(cmd.words) or cmd.words[k] in stdin  # else a script file
+        k = _after_flag(prog, words, k)
+    return k >= len(words) or words[k] in stdin  # else a script file
 
 
 def _short_flags(word, flag):
@@ -4319,9 +4331,9 @@ def _after_flag(prog, words, k):
     word for each o and O in a cluster (`-eoc pipefail TEXT`); zsh and ksh only for an o that ends
     it, the rest of the word being the option's name (`-oerrexit`)."""
     flag = words[k]
-    if flag in ("--rcfile", "--init-file"):
+    if flag in ("--rcfile", "--init-file", "-rcfile", "-init-file"):  # bash takes either
         return k + 2  # any word, `-` too
-    if flag.startswith("--"):
+    if flag.startswith("--") or flag in ("-norc", "-noprofile", "-posix", "-login"):
         n = 0
     elif prog in ("zsh", "ksh"):
         n = int(flag.find("o", 1) == len(flag) - 1)
@@ -4334,14 +4346,14 @@ def _after_flag(prog, words, k):
     return end
 
 
-def _shell_script(words):
-    """The TEXT of `sh -c TEXT`, or None."""
-    prog, k, asked = _program(words[0]), 1, False
+def _shell_script(prog, words):
+    """The TEXT of `sh -c TEXT`, or None, with its flags read as PROG reads them."""
+    k, asked = 1, False
     while k < len(words) and words[k][:1] in ("-", "+"):
         if words[k] in ("-", "--"):  # the end of its flags
             k += 1
             break
-        asked = asked or _short_flags(words[k], "c")
+        asked = asked or _short_flags(words[k].replace("+", "-", 1), "c")  # `sh +c TEXT` runs too
         k = _after_flag(prog, words, k)
     return words[k] if asked and k < len(words) else None  # else a script file, or stdin
 
@@ -4444,9 +4456,10 @@ def _unwrap(cmd, wrappers=()):
         return out
     prog = _program(seg[0])
     if prog in _SHELL_PROGRAMS:
-        script = _shell_script(seg)
-        if script is not None:
-            return _commands(script, seen)
+        scripts = dict.fromkeys(_shell_script(kind, seg) for kind in _shell_kinds(prog))
+        scripts.pop(None, None)
+        if scripts:
+            return [c for script in scripts for c in _commands(script, seen)]
     elif prog == "su":
         for k, word in enumerate(seg):
             if re.fullmatch(r"-[a-zA-Z]*c|--(?:session-)?command", word):
