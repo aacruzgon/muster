@@ -4896,46 +4896,63 @@ def agy_last_reply(transcript):
     return "\n\n".join(t for t in buf if t.strip()).strip()
 
 
-def _jsonl_push(path, obj):
+@contextlib.contextmanager
+def _jsonl_locked(path, mode):
+    """The file, open and locked. _jsonl_drain may have put another in its place while this
+    waited for the lock, and what is written to the old one is lost: then the new one is opened."""
     import fcntl
+    while True:
+        with open(path, mode) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # until it is closed
+            try:
+                current = os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+            except FileNotFoundError:
+                current = False
+            if current:
+                yield f
+                return
+
+
+def _jsonl_push(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            f.write(json.dumps(obj) + "\n")
-            f.flush()
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+    with _jsonl_locked(path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
 
 
 def _jsonl_drain(path, most=None):
-    """The file's records, which leave it; with MOST, only that many from the front."""
-    import fcntl
+    """The file's records, which leave it; with MOST, only that many from the front. They leave in
+    one step, so a hook stopped on the way loses none of the rest."""
+    import tempfile
     if not os.path.isfile(path):
         return []
     items = []
     try:
-        with open(path, "r+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            try:
-                rest = []
-                for line in f:
-                    if most is not None and len(items) >= most:
-                        rest.append(line)
-                        continue
-                    try:
-                        rec = json.loads(line)
-                        if isinstance(rec, dict):
-                            items.append(rec)
-                    except ValueError:
-                        pass
-                if items:
-                    f.seek(0)
-                    f.truncate()
-                    f.writelines(rest)
-                    f.flush()
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+        with _jsonl_locked(path, "r+") as f:
+            rest = []
+            for line in f:
+                if most is not None and len(items) >= most:
+                    rest.append(line)
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        items.append(rec)
+                except ValueError:
+                    pass
+            if items and rest:
+                # A new name each time: a worker can write its outbox's folder, and a link it put
+                # at a name it can guess would be written through.
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".outbox-")
+                try:
+                    with os.fdopen(fd, "w") as new:
+                        new.writelines(rest)
+                    os.replace(tmp, path)
+                except OSError:
+                    os.unlink(tmp)
+                    raise
+            elif items:
+                f.seek(0)
+                f.truncate()
     except OSError:
         return []
     return items
@@ -5185,7 +5202,8 @@ def _jsonl_first(path):
 def agy_flush_outbox(d, hooks_dir):
     """Host-side (outside sandbox): deliver any queued outbound `tell` messages from a worker. A
     message leaves the outbox once it is delivered or refused, so a hook stopped on the way loses
-    none, and what is left after OUTBOX_SECONDS waits for the next hook."""
+    none (the one it was delivering may go again with the next hook), and what is left after
+    OUTBOX_SECONDS waits for the next hook."""
     import fcntl
     path = agy_outbox_path(hooks_dir) if hooks_dir else ""
     if not os.path.isfile(path):

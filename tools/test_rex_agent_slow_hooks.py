@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -126,6 +127,7 @@ class HookTest(Base):
                 said = self.hook(d, event)
             for text in ("[from orch] held", "LOST", "#7 NOTICE"):
                 self.assertIn(text, said, event)
+            self.assertLess(said.index("held"), said.index("#7 NOTICE"), event)
             self.assertFalse(self.ra.inbox_pending(d))
 
     def test_the_hooks_that_wait_have_time_for_their_slowest_calls(self):
@@ -176,6 +178,41 @@ class OutboxTest(Base):
         self.ra.OUTBOX_SECONDS = 60
         self.assertEqual(len(self.flush(lambda *a, **k: "ok")), 2)
         self.assertEqual(self.left(), [])
+
+    def test_a_hook_stopped_while_it_takes_a_message_out_loses_none_of_the_rest(self):
+        path = self.ra.agy_outbox_path(self.hooks)
+        replace, seen = os.replace, []
+
+        def replacing(new, old):
+            with open(old) as f, open(new) as g:
+                seen.append((len(f.readlines()), len(g.readlines())))
+            return replace(new, old)
+
+        with mock.patch.object(self.ra.os, "replace", replacing):
+            self.assertEqual([r["text"] for r in self.ra._jsonl_drain(path, 1)], ["one"])
+        self.assertEqual(seen, [(3, 2)])  # whole until the rest, whole too, takes its place
+        with mock.patch.object(self.ra.os, "replace", side_effect=OSError("disk full")):
+            self.assertEqual(self.ra._jsonl_drain(path, 1), [])  # none taken, so none lost
+        self.assertEqual(os.listdir(self.hooks), ["outbox.jsonl"])
+        self.assertEqual(self.left(), ["two", "three"])
+
+    def test_a_message_sent_while_one_is_taken_out_is_kept(self):
+        path = self.ra.agy_outbox_path(self.hooks)
+        replace, senders = os.replace, []
+
+        def replacing(new, old):
+            sender = threading.Thread(target=self.ra.agy_outbox_push,
+                                      args=(self.hooks, "peer", "four", "w-slow"))
+            sender.start()  # it opens the file that is about to go, and waits for its lock
+            senders.append(sender)
+            time.sleep(0.3)
+            self.assertTrue(sender.is_alive())
+            return replace(new, old)
+
+        with mock.patch.object(self.ra.os, "replace", replacing):
+            self.ra._jsonl_drain(path, 1)
+        senders[0].join(10)
+        self.assertEqual(self.left(), ["two", "three", "four"])
 
     def test_a_refused_message_is_reported_once_and_the_next_still_goes(self):
         def deliver(target, text, **_):
