@@ -46,6 +46,7 @@
         "last_seen": "DEFINE FIELD last_seen ON agent TYPE datetime PERMISSIONS FULL",
         "launcher": "DEFINE FIELD launcher ON agent TYPE none | string PERMISSIONS FULL",
         "model": "DEFINE FIELD model ON agent TYPE none | string PERMISSIONS FULL",
+        "orchestrator": "DEFINE FIELD orchestrator ON agent TYPE none | string PERMISSIONS FULL",
         "push": "DEFINE FIELD push ON agent TYPE none | string ASSERT $value = NONE OR $value = 'rex' OR string::starts_with($value, 'webhook:') PERMISSIONS FULL",
         "retired_at": "DEFINE FIELD retired_at ON agent TYPE none | datetime PERMISSIONS FULL",
         "run": "DEFINE FIELD run ON agent TYPE none | string PERMISSIONS FULL"

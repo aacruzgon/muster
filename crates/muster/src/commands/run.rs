@@ -289,9 +289,12 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
         .thread_set_mask()
         .map_err(|e| RunError::Signals(e.into()))?;
     let run_id = new_run_id()?;
+    // The command inherits `MUSTER_ORCHESTRATOR` too, if it is set.
+    let orchestrator = ctx.client.orchestrator().cloned();
     ctx.client = ctx.client.with_launch(Launch {
         launcher: Some(LAUNCHER.to_owned()),
         run: Some(run_id.clone()),
+        orchestrator,
     });
     // Before the claim, so a temporary directory that can't be written costs no claim.
     let mut report = ReportDir::create(&run_id)?;

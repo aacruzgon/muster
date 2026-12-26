@@ -46,6 +46,7 @@ const KIND: Param = Param::new("kind");
 const MODEL: Param = Param::new("model");
 const LAUNCHER: Param = Param::new("launcher");
 const RUN: Param = Param::new("run");
+const ORCHESTRATOR: Param = Param::new("orchestrator");
 const UNSEEN_SINCE: Param = Param::new("unseen_since");
 
 // A project's key is its record id, projected as `key`.
@@ -67,14 +68,14 @@ const LIVE_SUBSCRIPTIONS: &str = "SELECT agent, \
     FROM subscription WHERE expires_at = NONE OR expires_at > $now";
 const LAST_SEEN: &str = "SELECT VALUE last_seen FROM ONLY $id";
 const FIRST_SEEN: &str = "CREATE $id SET kind = $kind, model = $model, launcher = $launcher, \
-    run = $run, first_seen = $now, last_seen = $now RETURN NONE";
+    run = $run, orchestrator = $orchestrator, first_seen = $now, last_seen = $now RETURN NONE";
 const SEEN_AGAIN: &str = "UPDATE $id SET kind = $kind, model = $model, launcher = $launcher, \
-    run = $run, last_seen = $now, retired_at = NONE RETURN NONE";
+    run = $run, orchestrator = $orchestrator, last_seen = $now, retired_at = NONE RETURN NONE";
 /// Every agent, or those not retired, in id order: `[machine, name]` sorts by machine, then name.
-const AGENTS: &str = "SELECT record::id(id) AS key, kind, model, launcher, run, first_seen, \
-    last_seen, retired_at FROM agent ORDER BY id";
-const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, kind, model, launcher, run, first_seen, \
-    last_seen, retired_at FROM agent WHERE retired_at = NONE ORDER BY id";
+const AGENTS: &str = "SELECT record::id(id) AS key, kind, model, launcher, run, \
+    orchestrator, first_seen, last_seen, retired_at FROM agent ORDER BY id";
+const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, kind, model, launcher, run, \
+    orchestrator, first_seen, last_seen, retired_at FROM agent WHERE retired_at = NONE ORDER BY id";
 const RETIRE: &str = "UPDATE agent SET retired_at = $now \
     WHERE retired_at = NONE AND last_seen < $unseen_since RETURN VALUE record::id(id)";
 
@@ -534,6 +535,7 @@ struct AgentRow {
     model: Option<String>,
     launcher: Option<String>,
     run: Option<String>,
+    orchestrator: Option<AgentId>,
     first_seen: Timestamp,
     last_seen: Timestamp,
     retired_at: Option<Timestamp>,
@@ -559,6 +561,7 @@ pub(crate) async fn agents(store: &SurrealStore, scope: AgentScope) -> StoreResu
                             model: row.model,
                             launcher: row.launcher,
                             run: row.run,
+                            orchestrator: row.orchestrator,
                             first_seen: row.first_seen,
                             last_seen: row.last_seen,
                             retired_at: row.retired_at,
@@ -644,6 +647,7 @@ async fn see(tx: &Tx, report: &AgentReport<'_>, now: Timestamp) -> Result<(), Fa
             .bind(MODEL, report.model.map(str::to_owned))
             .bind(LAUNCHER, report.launcher.map(str::to_owned))
             .bind(RUN, report.run.map(str::to_owned))
+            .bind(ORCHESTRATOR, report.orchestrator.map(ToString::to_string))
             .bind(NOW, to_datetime(now)?),
     )
     .await?;

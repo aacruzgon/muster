@@ -42,9 +42,9 @@ use std::time::Instant;
 
 use muster_api::{
     API_VERSION, CliVersion, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER,
-    HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION,
-    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, ImportFormat, Method, Problem, TaskDetail,
-    cli_too_old,
+    HEADER_AGENT_ORCHESTRATOR, HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION,
+    HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, ImportFormat, Method,
+    Problem, TaskDetail, cli_too_old,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, ProjectKey, TaskId};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -173,7 +173,8 @@ pub struct Client {
     token: MachineToken,
     identity: AgentId,
     kind: Option<AgentKind>,
-    /// What started the agent, sent as `Muster-Agent-Launcher` and `Muster-Agent-Run`.
+    /// What started the agent, sent as `Muster-Agent-Launcher`, `Muster-Agent-Run` and
+    /// `Muster-Agent-Orchestrator`.
     launch: Launch,
     /// Whether its reads leave the agent unrecorded (`Muster-Agent-Passive`).
     reads: Reads,
@@ -242,12 +243,18 @@ impl Client {
         }
     }
 
-    /// This client, naming `launch`'s launcher and run on every request: what started the
-    /// agent, which [`Launch::from_env`] reads from `MUSTER_LAUNCHER` and `MUSTER_RUN`.
+    /// This client, naming `launch`'s launcher, run and orchestrator on every request: what
+    /// started the agent, which [`Launch::from_env`] reads from `MUSTER_LAUNCHER`, `MUSTER_RUN`
+    /// and `MUSTER_ORCHESTRATOR`.
     #[must_use]
     pub fn with_launch(mut self, launch: Launch) -> Self {
         self.launch = launch;
         self
+    }
+
+    /// The agent that orchestrates this client's, if its launcher named one.
+    pub const fn orchestrator(&self) -> Option<&AgentId> {
+        self.launch.orchestrator.as_ref()
     }
 
     /// This client, its reads `reads`: [`Reads::Passive`] sends `Muster-Agent-Passive`
@@ -788,6 +795,9 @@ impl Client {
         }
         if let Some(launcher) = &self.launch.launcher {
             builder = builder.header(HEADER_AGENT_LAUNCHER, launcher.as_str());
+        }
+        if let Some(orchestrator) = &self.launch.orchestrator {
+            builder = builder.header(HEADER_AGENT_ORCHESTRATOR, orchestrator.to_string());
         }
         if let Some(run) = &self.launch.run {
             builder = builder.header(HEADER_AGENT_RUN, run.as_str());
@@ -1983,6 +1993,7 @@ mod tests {
         .with_launch(Launch {
             launcher: Some("rex-agent".into()),
             run: Some("w-build-3".into()),
+            orchestrator: Some("debian:orch".parse().unwrap()),
         });
         let got: serde_json::Value = c
             .read("/ready", &[("label", "a b&c"), ("limit", "20")])
@@ -2001,6 +2012,7 @@ mod tests {
         assert_eq!(h("muster-agent-kind"), Some("claude"));
         assert_eq!(h("muster-agent-launcher"), Some("rex-agent"));
         assert_eq!(h("muster-agent-run"), Some("w-build-3"));
+        assert_eq!(h("muster-agent-orchestrator"), Some("debian:orch"));
         assert_eq!(h("muster-cli-version"), Some(CLI_VERSION));
         assert_eq!(h("idempotency-key"), None);
     }

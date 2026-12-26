@@ -106,3 +106,34 @@ pub(crate) fn with_more_agents(snapshot: &Snapshot, more: usize) -> Snapshot {
     }
     serde_json::from_value(v).unwrap()
 }
+
+/// The agent-detail world with `orchestrator` recorded for mac:r4-notifier, and a later note
+/// on its task by a worker started by hand, which the guess takes for an orchestrator.
+pub(crate) fn orchestrated_by(orchestrator: Option<&str>) -> Snapshot {
+    let mut v = serde_json::to_value(fixture("agent-detail")).unwrap();
+    let agents = v["agents"]["answered"]["agents"].as_array_mut().unwrap();
+    let r4 = agents
+        .iter_mut()
+        .find(|a| a["agent"] == "mac:r4-notifier")
+        .unwrap();
+    let mut by_hand = r4.clone();
+    r4["orchestrator"] = serde_json::json!(orchestrator);
+    by_hand["agent"] = "mac:m-ui-polish3".into();
+    by_hand["name"] = "m-ui-polish3".into();
+    by_hand["launcher"] = serde_json::Value::Null;
+    by_hand["claims"] = serde_json::json!([]);
+    agents.push(by_hand);
+    let details = v["dossiers"]["details"].as_array_mut().unwrap();
+    let detail = details
+        .iter_mut()
+        .find(|d| d["task"]["id"] == "mus-88")
+        .unwrap();
+    let notes = detail["notes"].as_array_mut().unwrap();
+    notes.push(serde_json::json!({
+        "task": "mus-88", "author": "mac:m-ui-polish3", "kind": "progress",
+        "body": "The port is free now.", "created_at": "2026-12-08T17:22:08Z",
+    }));
+    // In commit order, as the server lists them.
+    notes.sort_by_key(|n| n["created_at"].as_str().unwrap().to_owned());
+    serde_json::from_value(v).unwrap()
+}

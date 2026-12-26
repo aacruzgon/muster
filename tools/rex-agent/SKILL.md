@@ -229,7 +229,7 @@ other and the orchestrator.
   `git status`. **Its environment too** (#326): the daemon runs the thread's commands with its
   own environment, not the TUI's, so the file's `[shell_environment_policy.set]` gives them the
   worker's `MUSTER_AGENT`, `MUSTER_TASK`, `MUSTER_TOKEN`, `MUSTER_PROJECT`, identity
-  (`MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER`, `MUSTER_RUN`), `REX_AGENT_RUN`,
+  (`MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER`, `MUSTER_RUN`, `MUSTER_ORCHESTRATOR`), `REX_AGENT_RUN`,
   `REX_AGENT_SHARE_DIR` and `PATH`; the file is mode 600 since it holds the claim token. The
   daemon is started without the starter's `MUSTER_*` settings, so no worker inherits an
   orchestrator's identity (a daemon already running keeps the environment it started with). Other sessions' sandboxes don't change, and the worker can't edit the file (its
@@ -571,6 +571,13 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   (`muster push --show`) succeeds first; against an older CLI or server, which refuse `agy`, it is
   `other`, and the run keeps the kind chosen (`muster_kind` in `meta.json`). Muster records an
   agent's kind on its requests.
+- **Who orchestrates it (#522):** each worker also runs with `MUSTER_ORCHESTRATOR`, your Muster id
+  (`mac:alancruz-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
+  Muster, or, for a `--host` spawn, on the machine you ran it on. `muster agents` shows it, and
+  `muster-ui` names you as the worker's orchestrator from it. It is set at spawn and kept in
+  `meta.json` (`muster_orchestrator`), so a session renamed later stays under its old name. A
+  spawn from a plain shell, or under a name Muster wouldn't take, sets none. `--host` passes it as
+  `--orchestrator-muster`, which an older rex-agent there refuses: install the same version on both.
 - **Notices (R5, #204).** A spawn from Muster runs `muster push rex` as the worker, so its holder
   notices (`lease_expiring`, `taken_back`, `expired`, `note_added`) come as `rex-agent tell`
   lines `[muster #N] uwb-17: ...`. For the orchestrator it reads your subscriptions

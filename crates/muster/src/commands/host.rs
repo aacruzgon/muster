@@ -43,8 +43,8 @@ use crate::error::CliError;
 pub const REPORTER: &str = "muster-host";
 
 /// The environment `command` runs in: for `host report`, one whose agent is
-/// [`REPORTER`], with no kind, launcher or run of its own, so the reporter is never taken for
-/// the human or for the worker whose shell starts it. `--agent` still names another.
+/// [`REPORTER`], with no kind, launcher, run or orchestrator of its own, so the reporter is
+/// never taken for the human or for the worker whose shell starts it. `--agent` still names another.
 pub fn environment(command: &Command, env: &Environment) -> Environment {
     match command {
         Command::Host(HostCommand::Report { .. }) => Environment {
@@ -52,6 +52,7 @@ pub fn environment(command: &Command, env: &Environment) -> Environment {
             agent_kind: None,
             launcher: None,
             run: None,
+            orchestrator: None,
             ..env.clone()
         },
         _ => env.clone(),

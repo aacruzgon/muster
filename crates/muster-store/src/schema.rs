@@ -173,6 +173,11 @@ pub const MIGRATIONS: &[Migration] = &[
         "0018_task_created_by",
         include_str!("../../../schema/migrations/0018_task_created_by.surql"),
     ),
+    Migration::new(
+        SchemaVersion(19),
+        "0019_agent_orchestrator",
+        include_str!("../../../schema/migrations/0019_agent_orchestrator.surql"),
+    ),
 ];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
@@ -489,7 +494,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(18));
+        assert_eq!(latest(), SchemaVersion(19));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the

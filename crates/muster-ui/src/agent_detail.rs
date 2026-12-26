@@ -10,12 +10,13 @@
 //! - **Supervision**: the time since a person last acted on its task, an event or a note,
 //!   or since the claim began; and since an orchestrator did. A person is an agent named
 //!   `human` (`mac:human`): many workers report the kind `human`, so the kind alone says
-//!   nothing. An orchestrator is any other agent that acted on the task without holding it
-//!   and wasn't started by a launcher (the agents list shows no `launcher`): the API
-//!   doesn't record which agent orchestrates a worker, and an orchestrator runs under its
-//!   own session's name. Two limits of what is recorded: a worker started without a
-//!   launcher reads as an orchestrator on a task it didn't hold, and an orchestrator that
-//!   ran as `human` reads as a person. The **tolerance** is the median, over its record's
+//!   nothing. The orchestrator is the one the agent's record names (`orchestrator` in the
+//!   agents list, which `rex-agent spawn` reports), and only its acts count. For a record
+//!   that names none, one from before Muster kept it or of an agent started by hand, it is
+//!   guessed: any other agent that acted on the task without holding it and wasn't started
+//!   by a launcher (the agents list shows no `launcher`). Two limits of the guess: a worker
+//!   started without a launcher reads as an orchestrator on a task it didn't hold, and an
+//!   orchestrator that ran as `human` reads as a person. The **tolerance** is the median, over its record's
 //!   closed tasks read in full, of each one's longest stretch, while a claim was held,
 //!   without a person's touch: learned from the lane's history, as DESIGN.md P10 asks.
 //! - **Track record**: the tasks held (now or last) by agents of its kind and model in its
@@ -67,9 +68,11 @@ pub struct Touch {
     pub human: Option<Timestamp>,
     /// Since then, or since the claim began.
     pub since_human: SignedDuration,
-    /// The orchestrator that last acted on its task since the claim began, else the first
-    /// responder when the agents list names one.
+    /// The orchestrator its record names; else, guessed, the one that last acted on its task
+    /// since the claim began, or the first responder when the agents list names one.
     pub orchestrator: Option<AgentId>,
+    /// Whether its record names the orchestrator, rather than it being guessed.
+    pub recorded: bool,
     /// When it last acted on the task, if it did since the claim began.
     pub orchestrated: Option<Timestamp>,
     /// Since then, or since the claim began.
@@ -210,7 +213,16 @@ impl AgentDetail {
         let touch = task.as_ref().and_then(|t| {
             let c = t.claim.as_ref()?;
             let holders = crate::provenance::holders(t, &events);
-            Some(touch(m, c.claimed_at, &events, &notes, &holders, &runs))
+            let recorded = view.as_ref().and_then(|v| recorded_orchestrator(v));
+            Some(touch(
+                m,
+                c.claimed_at,
+                &events,
+                &notes,
+                recorded,
+                &holders,
+                &runs,
+            ))
         });
         let mut newest_first = notes.clone();
         newest_first.reverse();
@@ -254,8 +266,13 @@ pub fn is_person(s: &Snapshot, agent: &AgentId) -> bool {
         && focus::agent_view(s, agent).is_none_or(|v| v.kind == Growing::Known(AgentKind::Human))
 }
 
-/// Whether `agent`, acting on a task `holders` held, is an orchestrator: not a holder, not
-/// a person, and listed with no launcher (a launcher starts workers and auditors).
+/// The orchestrator `view`'s record names, unless that is the agent itself.
+fn recorded_orchestrator(view: &AgentView) -> Option<&AgentId> {
+    view.orchestrator.as_ref().filter(|o| **o != view.agent)
+}
+
+/// Whether `agent`, acting on a task `holders` held, looks like its orchestrator, where the
+/// holder's record names none: not a holder, not a person, and listed with no launcher (a launcher starts workers and auditors).
 pub fn is_orchestrator(s: &Snapshot, agent: &AgentId, holders: &[AgentId]) -> bool {
     !holders.contains(agent)
         && !is_person(s, agent)
@@ -289,19 +306,21 @@ fn last_touch(
     by_event.chain(by_note).max_by_key(|(at, _)| *at)
 }
 
-/// Supervision of a claim that began at `claimed_at`.
+/// Supervision of a claim that began at `claimed_at`, whose holder's record names the
+/// orchestrator `recorded`, if any.
 fn touch(
     m: &Model<'_>,
     claimed_at: Timestamp,
     events: &[HistoryView],
     notes: &[NoteView],
+    recorded: Option<&AgentId>,
     holders: &[AgentId],
     runs: &[SignedDuration],
 ) -> Touch {
     let s = m.snapshot;
     let human = last_touch(claimed_at, events, notes, |a| is_person(s, a)).map(|(at, _)| at);
     let orchestrated = last_touch(claimed_at, events, notes, |a| {
-        is_orchestrator(s, a, holders)
+        recorded.map_or_else(|| is_orchestrator(s, a, holders), |o| a == o)
     });
     let since = |at: Option<Timestamp>| m.now.duration_since(at.unwrap_or(claimed_at));
     let orchestrated_at = orchestrated.as_ref().map(|(at, _)| *at);
@@ -309,9 +328,11 @@ fn touch(
         since_human: since(human),
         since_orchestrator: since(orchestrated_at),
         human,
-        orchestrator: orchestrated
-            .map(|(_, a)| a)
+        orchestrator: recorded
+            .cloned()
+            .or_else(|| orchestrated.map(|(_, a)| a))
             .or_else(|| AgentDetail::orchestrator(m)),
+        recorded: recorded.is_some(),
         orchestrated: orchestrated_at,
         tolerance: (runs.len() >= TOLERANCE_RUNS).then(|| (median(runs), runs.len())),
         runs: runs.len(),
