@@ -44,6 +44,21 @@ WRAPPED = (
     "orb -ps '{}'", "orb -s=true '{}'", "orb -smvm '{}'", "orb -s 'A=1 {}'", "orb -s cd /x '&&' {}",
     "orbctl shell -p {}", "orb <<'EOF'\n{}\nEOF", "orb run -m vm <<'EOF'\n{}\nEOF",
     "orbctl shell -s -m vm <<'EOF'\n{}\nEOF", "orb -m vm <<< '{}'", "orb -s -m vm <<< '{}'",
+    # An assignment before orb is orb's own: it still starts a shell that reads what it is fed.
+    "A=1 orb <<'EOF'\n{}\nEOF", "env A=1 orb -m vm <<< '{}'", "A=1 timeout 5 orb <<< '{}'",
+    "ssh pc 'A=1 orb' <<< '{}'", "orb A=1 <<< '{}'",
+    # A here-string reaches a shell that another command runs, as a heredoc does.
+    "ssh pc bash <<< '{}'", "ssh pc 'bash -s' <<< '{}'", "ssh pc sudo bash <<< '{}'",
+    "sh -c bash <<< '{}'", "eval bash <<< '{}'", "env -S bash <<< '{}'", "orb -s bash <<< '{}'",
+    "flock /tmp/l -c bash <<< '{}'", "rex run -- bash <<< '{}'",
+    # A shell's flags that take a value, and the other names of its input.
+    "bash -euo pipefail <<'EOF'\n{}\nEOF", "bash -euo pipefail <<< '{}'", "bash --rcfile x <<< '{}'",
+    "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
+    ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
+    # With no command, these run what they are fed too.
+    "sudo -s <<'EOF'\n{}\nEOF", "sudo -i -u root <<< '{}'", "A=1 sudo -s <<< '{}'", "sudo A=1 -s <<< '{}'", "doas -s <<< '{}'",
+    "su <<'EOF'\n{}\nEOF", "sudo su - <<< '{}'", "parallel -j 4 <<< '{}'",
+    "systemd-run --user --shell <<'EOF'\n{}\nEOF", "systemd-run -S <<< '{}'",
     "gtimeout 5 {}", "taskpolicy -b {}", "taskpolicy -c utility {}", "arch -x86_64 {}",
     "arch -arm64e {}", "arch -arch arm64 {}", "systemd-run --user --scope -p Nice=19 {}",
     "systemd-run --user --unit x --collect {}", "echo 1 | xargs -J % {}", "ssh pc -p 22 '{}'",
@@ -186,7 +201,11 @@ ORDINARY = (
     "[[ $x == a ||\n  killall == $x ]]", "cat <<\\EOF\n$(pkill x)\nEOF",
     "case $c in pkill) ls;; esac", "case $c in\n  ls) ;;\n  pkill|killall) ls ;;\nesac",
     "case $c in (pkill) ls;; a | killall) ;; esac", "cat <<'END OF FILE'\npkill x\nEND OF FILE",
-    "orb list", "orb -m vm cat <<'EOF'\npkill x\nEOF", "orb -s 'grep pkill f'", "orb -ms ls", "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
+    "orb list", "orb -m vm cat <<'EOF'\npkill x\nEOF", "orb -s 'grep pkill f'", "orb -ms ls",
+    "A=1 orb -m vm cat <<< 'pkill x'", "bash run.sh -s <<< 'pkill x'", "bash -euo pipefail run.sh <<< 'pkill x'",
+    "sh -c cat <<< 'pkill x'", "ssh pc 'cat > f' <<< 'pkill x'", "su -c ls <<< 'pkill x'",
+    "sudo -u root cat <<< 'pkill x'", "source env.sh <<< 'pkill x'", "systemd-run --user <<< 'pkill x'",
+    "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
     "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",
     "ssh pc -p 22 'grep pkill f'", "echo case x in; ls", "echo '[[' ; ls",
     'echo "it\'s"; ls', "echo 'unterminated",
@@ -195,7 +214,7 @@ ORDINARY = (
 MERGES = {
     "gh pr merge": ("gh pr merge 1",),
     "git push to main": ("git push origin HEAD:main", 'git push origin "$(git rev-parse HEAD)":main'),
-    "merge-pr": ("tools/merge-pr muster-9",),
+    "merge-pr": ("tools/merge-pr muster-9", "python3 -I -B tools/merge-pr muster-9"),
 }
 
 NOT_MERGES = (
@@ -334,6 +353,42 @@ class GuardShellTest(launch.Base):
             self.assertEqual(self.ra.kill_rule(quoted + " a ; pkill x ]]"), "pkill/killall", quoted)
         for command in ("ls # a; pkill x", "# don't; pkill x\nls # isn't"):
             self.assertIsNone(self.ra.kill_rule(command), command)
+
+    def test_a_spawn_is_refused_through_an_interpreter_and_osascript(self):
+        script = 'do shell script "rex-agent spawn x"'
+        for command in (
+                "rex-agent spawn x", "python3 /x/bin/rex-agent spawn x",
+                "python3 -I -B ~/.local/bin/rex-agent spawn x",
+                "/usr/bin/python3.12 -X utf8 -W ignore -- rex-agent spawn x",
+                "python -uW ignore rex-agent --host pc spawn x",
+                "env -u REX_AGENT_RUN python3 rex-agent spawn x",
+                "sh -c 'uv run python rex-agent spawn x'",
+                "osascript -e '%s'" % script,
+                "/usr/bin/osascript -l AppleScript -e '%s'" % script,
+                '''osascript -e "do shell script \\"rex-agent spawn x\\""''',
+                """osascript -e 'do shell script "cd /r && python3 rex-agent spawn x" with x'""",
+                """osascript -e 'tell app "Terminal" to do script "rex-agent spawn x"'""",
+                """osascript -l JavaScript -e 'app.doShellScript("rex-agent spawn x")'""",
+                '''osascript -l JavaScript -e "app.doShellScript('rex-agent spawn x')"''',
+                "osascript <<'EOF'\n%s\nEOF" % script, "cat <<EOF | osascript\n%s\nEOF" % script,
+                "ssh mac osascript <<'EOF'\n%s\nEOF" % script, "osascript <<< '%s'" % script,
+                "sh -c osascript <<< '%s'" % script,
+                # AppleScript's escapes are undone before the shell reads the literal.
+                r"""osascript -e 'do shell script "sh -c \"rex-agent spawn x\""'""",
+                r"""osascript -e 'do shell script "cd /r\nrex-agent spawn x"'"""):
+            reason = self.ra.guard_reason(command, self.tmp.name)
+            self.assertIn("start other workers", reason or "", command)
+        for command in (
+                "python3 rex-agent list", "python3 test.py rex-agent spawn",
+                "python3 -c 'x' rex-agent spawn", "python3 -m unittest rex-agent spawn",
+                "python3 - rex-agent spawn", "python3 -cpass rex-agent spawn",
+                "python3 -Imtimeit rex-agent spawn",
+                """osascript -e 'display dialog "rex-agent spawn x"'""",
+                "cat > f <<'EOF'\n%s\nEOF" % script, "echo '%s'" % script,
+                "git commit -m '%s'" % script):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        self.assertEqual(self.ra.kill_rule("""osascript -e 'do shell script "pkill x"'"""),
+                         "pkill/killall")
 
     def test_only_a_rename_that_runs_is_refused(self):
         for command in ("rex session rename x", "rex -S pc session rename x",

@@ -8,6 +8,7 @@ Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_slow_hooks.p
 
 import argparse
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -207,6 +208,14 @@ class OutboxTest(Base):
             self.assertEqual(self.ra._jsonl_drain(path, 1), [])  # none taken, so none lost
         self.assertEqual(os.listdir(self.hooks), ["outbox.jsonl"])
         self.assertEqual(self.left(), ["two", "three"])
+
+    def test_a_flush_that_finds_another_delivering_leaves_its_file_alone(self):
+        left = os.path.join(self.hooks, ".outbox-left")
+        open(left, "w").close()
+        with open(os.path.join(self.d, "outbox.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # the other hook, in its _jsonl_drain
+            self.assertEqual(self.flush(lambda *a, **k: "ok"), [])
+        self.assertTrue(os.path.exists(left))
 
     def test_the_file_a_stopped_hook_left_half_way_goes_with_the_next_flush(self):
         for name in (".outbox-left", "other"):
