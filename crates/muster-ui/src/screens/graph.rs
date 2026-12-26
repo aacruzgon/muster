@@ -755,7 +755,7 @@ fn draw_node(
                 Attention::None | Attention::Waiting => Tone::Calm,
             };
             right = x + across - 3;
-            c.mark(Rect::new(right, y, 2, 1), s.lease.ring(left, tone));
+            c.mark(Rect::new(right, y, 2, 1), m.ring(s.lease, left, tone));
             right -= 1;
         }
         if let Some((text, ink)) = &beside {

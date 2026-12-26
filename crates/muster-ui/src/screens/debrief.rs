@@ -226,13 +226,30 @@ fn lower_rows(d: &Debrief) -> u16 {
     left.max(right).max(10)
 }
 
-/// The share of the window `at` is at: 0 its start, 1 now.
-fn share(d: &Debrief, now: Timestamp, at: Timestamp) -> f64 {
-    let span = now.duration_since(d.since).as_secs_f64();
+/// The share of the window `at` is at: 0 its start, 1 its end, which is now as the graphics
+/// draw it ([`DrawnAt::to`](crate::model::DrawnAt)).
+fn share(m: &Model<'_>, d: &Debrief, at: Timestamp) -> f64 {
+    // Your last look stands still; the last day slides with every poll.
+    let start = match d.anchor {
+        Anchor::LastRead { .. } => d.since,
+        Anchor::NoReadPosition => {
+            let read_at = match &m.snapshot.history {
+                Some(Answer::Answered(history)) => history.read_at,
+                _ => None,
+            };
+            let read_at = read_at.unwrap_or(m.snapshot.taken_at);
+            m.drawn_at.start(d.since, read_at)
+        }
+    };
+    let span = m.drawn_at.to.duration_since(start).as_secs_f64();
     if span <= 0.0 {
         return 1.0;
     }
-    (at.duration_since(d.since).as_secs_f64() / span).clamp(0.0, 1.0)
+    // What began before the window is at its left edge.
+    if at <= d.since {
+        return 0.0;
+    }
+    (at.duration_since(start).as_secs_f64() / span).clamp(0.0, 1.0)
 }
 
 /// The density, the health and you lanes, the agents' lanes, the time axis and the
@@ -248,11 +265,11 @@ fn timeline(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, 
     let cells = usize::from(lane_w);
     let mut counts = vec![0_u32; cells];
     for t in &d.times {
-        let i = super::share_cell(share(d, m.now, *t), cells);
+        let i = super::share_cell(share(m, d, *t), cells);
         counts[i] = counts[i].saturating_add(1);
     }
     let slice = SignedDuration::from_secs(
-        m.now.duration_since(d.since).as_secs() / i64::from(lane_w.max(1)),
+        m.drawn_at.to.duration_since(d.since).as_secs() / i64::from(lane_w.max(1)),
     );
     c.text_in(
         x,
@@ -304,7 +321,7 @@ fn lane_rows(
 ) -> u16 {
     let lane_x = x + label;
     let lane_w = w.saturating_sub(label + 1);
-    let s = |at: Timestamp| share(d, m.now, at);
+    let s = |at: Timestamp| share(m, d, at);
     let mut row = y;
     // Health: each check's time away from ok.
     c.text_in(x, row, "health", label, Pen::new(Ink::Fg2));
@@ -374,7 +391,7 @@ fn lane_row(
     label: u16,
     lane_w: u16,
 ) {
-    let s = |at: Timestamp| share(d, m.now, at);
+    let s = |at: Timestamp| share(m, d, at);
     c.text_in(
         x,
         y,
@@ -435,7 +452,7 @@ fn round_times(since: Timestamp, until: Timestamp, step: i64, tz: &TimeZone) -> 
 /// The time axis: clock times at round steps, as many as fit.
 fn axis(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16) {
     const STEPS: [i64; 10] = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440];
-    let span = m.now.duration_since(d.since).as_secs();
+    let span = m.drawn_at.to.duration_since(d.since).as_secs();
     let fit = i64::from(w / 10).max(1);
     let step = STEPS
         .iter()
@@ -444,7 +461,7 @@ fn axis(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16) {
         .unwrap_or(86_400);
     let mut last_end = x;
     for at in round_times(d.since, m.now, step, &m.tz) {
-        let cell = super::share_cell(share(d, m.now, at), usize::from(w));
+        let cell = super::share_cell(share(m, d, at), usize::from(w));
         let col = x + u16::try_from(cell).unwrap_or(0);
         let text = m.clock(at);
         let start = col.saturating_sub(2).max(x);

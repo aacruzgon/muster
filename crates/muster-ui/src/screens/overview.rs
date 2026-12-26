@@ -1412,7 +1412,7 @@ fn strip_head(
             Pen::new(Ink::Fg2),
         );
     }
-    let ring = s.lease.ring(left, tone);
+    let ring = m.ring(s.lease, left, tone);
     c.mark(Rect::new(ring_x, y, 2, 1), ring);
     let at = c.text(inner + 2, y + 1, &s.task.to_string(), Pen::new(Ink::Fg));
     let room = (x + w).saturating_sub(at + 2);
@@ -1450,7 +1450,7 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
         return;
     }
     let span = 60.0;
-    let mins = |t: jiff::Timestamp| minutes(m.now.duration_since(t));
+    let mins = |t: jiff::Timestamp| minutes(m.drawn_age(m.now.duration_since(t)));
     let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
     let quiet = s.attention == Attention::Quiet;
     c.mark(
@@ -1954,9 +1954,9 @@ fn export(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
         return;
     };
     let age = m.now.duration_since(at);
-    let hours = age.as_secs_f64() / 3600.0;
+    let hours = m.drawn_age(age).as_secs_f64() / 3600.0;
     let warn = BACKUP_WARN_AGE.as_secs_f64() / 3600.0;
-    let over = hours > warn;
+    let over = age > BACKUP_WARN_AGE;
     let ink = if over { Ink::Warn } else { Ink::Fg };
     let at_x = c.text(x, y + 1, &short(age), Pen::bold(ink));
     let limit = format!("≤ {} h", BACKUP_WARN_AGE.as_hours());
