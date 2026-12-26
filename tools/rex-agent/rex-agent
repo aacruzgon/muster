@@ -2131,9 +2131,10 @@ def default_session():
 # (K12), with MUSTER_ORCHESTRATOR, the Muster id of the agent that spawned it, when it is known
 # (#522). A spawn from Muster sets the worker's push target to `rex`, and for the orchestrator
 # reads its subscriptions (`muster watch --show`) and adds only the default kinds they lack for
-# the task's project, and sets its push target to `rex` only if it has none, in the server's
-# own transaction (`muster push rex --if-unset`: #204). Against an older CLI or server both are
-# left as they are and logged. A Claude or
+# the task's project, and sets its push target to `rex` only if it has none, each in the server's
+# own transaction (`muster watch --add`: #217; `muster push rex --if-unset`: #204). An older CLI
+# or server that doesn't know `--add` gets the whole subscription written instead; one that
+# doesn't know `--show` or `--if-unset` leaves both as they are, logged. A Claude or
 # Antigravity worker's prompt hook runs `muster inbox` and adds the unread notices to its
 # context; a Codex worker's watcher fetches them at each turn end and steers them into the next
 # turn. `tell` and the inbox drop a notice whose number was already delivered to that agent.
@@ -2785,12 +2786,25 @@ def orchestrator_agent(meta, bin=None):
 MUSTER_DEFAULT_NOTICES = ("ready", "blocked", "closed", "expired")  # `muster watch`'s default
 
 
+def muster_lacks_watch_add(p):
+    """Whether P, a failed `muster --json watch --add`, failed because the server is older than the
+    request's `add` field, or the CLI older than the option; not for any other refusal, nor for a
+    server that can't be reached (exit 6), which may have added the kinds."""
+    said = muster_problem(p)
+    return p.returncode == 1 and ("unknown field `add`" in said
+                                  or "unexpected argument '--add'" in said)
+
+
 def orchestrator_watch(call, project):
     """Subscribes the orchestrator (CALL runs muster as it) to PROJECT without replacing what it
     chose (#204): reads its subscriptions (`watch --show`), counts the kinds of its subscription
-    to PROJECT and to every project, and adds only the default kinds neither has, keeping the
-    project's subscription's own kinds and its end. Runs nothing when nothing is missing, and
-    nothing when the subscriptions can't be read (an older CLI or server): returns what it did."""
+    to PROJECT and to every project, and, when neither has some default kind, adds the defaults
+    its every-project one lacks (`watch --add`). The server adds them in one transaction, so the
+    project's subscription's own kinds and its end are kept, even those set since the read
+    (#217). Only a server or CLI that doesn't know `--add` gets the whole subscription written
+    from what was read, which a change made in between is lost to. Runs nothing when nothing is
+    missing, and nothing when the subscriptions can't be read (an older CLI or server): returns
+    what it did."""
     p = call(["--json", "watch", "--show"])
     try:
         shown = json.loads(p.stdout) if p.returncode == 0 else None
@@ -2811,6 +2825,19 @@ def orchestrator_watch(call, project):
     if not missing:
         return "already watching %s for %s" % (project, ", ".join(
             k for k in MUSTER_DEFAULT_NOTICES))
+    # Those the project's subscription had at the read too: adding them again changes nothing,
+    # and if it was removed since, the one this makes has every default.
+    elsewhere = {k for s in every for k in s["notices"]}
+    args = ["--json", "--project", project, "watch", "--add"]
+    for k in MUSTER_DEFAULT_NOTICES:
+        if k not in elsewhere:
+            args += ["--notice", k]
+    p = call(args)
+    if p.returncode == 0:
+        return "watching %s for %s (added %s)" % (
+            project, ", ".join(watched_kinds(p.stdout) or ["what it had"]), ", ".join(missing))
+    if not muster_lacks_watch_add(p):
+        return "not subscribed (%s, exit %d)" % (muster_problem(p), p.returncode)
     kinds = (list(here[0]["notices"]) if here else []) + missing
     args = ["--project", project, "watch"]
     for k in kinds:
@@ -2822,6 +2849,16 @@ def orchestrator_watch(call, project):
     if p.returncode != 0:
         return "not subscribed (%s, exit %d)" % (muster_problem(p), p.returncode)
     return "watching %s for %s (added %s)" % (project, ", ".join(kinds), ", ".join(missing))
+
+
+def watched_kinds(text):
+    """The notice kinds of the subscription TEXT, `muster --json watch`'s output, shows; [] when
+    it shows none."""
+    try:
+        kinds = json.loads(text)["notices"]
+        return [k for k in kinds if isinstance(k, str)]
+    except (ValueError, KeyError, TypeError):
+        return []
 
 
 def orchestrator_push(call):

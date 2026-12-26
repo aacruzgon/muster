@@ -585,7 +585,10 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   lines `[muster #N] uwb-17: ...`. For the orchestrator it reads your subscriptions
   (`muster watch --show`) and adds only the default kinds (`ready`, `blocked`, `closed`,
   `expired`) that neither your subscription to the task's project nor your every-project one has,
-  keeping the project's own kinds and its `--until`; with nothing missing it runs nothing. Then
+  with `muster watch --add`, which the server does in one transaction: the project's own kinds and
+  its `--until` are kept, even those you set at the same moment (#217). With nothing missing it
+  runs nothing. A CLI or server that doesn't know `--add` gets the whole subscription written
+  from what was read, as before, so there a change you make in between can be lost. Then
   `muster push rex --if-unset` sets your push target to `rex` only if you have none, checked and
   set by the server in one transaction, so a target you chose (`muster push webhook:NAME`) is
   kept, even one set at the same moment. Against a CLI or server without `watch --show` or
