@@ -60,9 +60,15 @@ WRAPPED = (
     "su <<'EOF'\n{}\nEOF", "sudo su - <<< '{}'", "parallel -j 4 <<< '{}'",
     "systemd-run --user --shell <<'EOF'\n{}\nEOF", "systemd-run -S <<< '{}'",
     "sudo -iu root <<< '{}'", "sudo --login <<< '{}'", "sudo --shell <<< '{}'",
-    "bash +o posix <<< '{}'", "bash --init-file x <<< '{}'", ". /dev/stdin a <<< '{}'",
-    "doas -ns <<< '{}'", "sudo -E -s <<< '{}'", "bash -c -- '-x; {}'", "bash -c - '-x; {}'",
-    "bash -- /dev/stdin <<< '{}'", "bash - <<< '{}'", "sh -e -- <<'EOF'\n{}\nEOF", "parallel -j 2 <<< '{}'",
+    "su -c '{}'", "sudo su - root -c '{}'", "su -lc '{}' root", "su --command='{}'",
+    "su --command '{}'", "su -c bash <<< '{}'", "sshpass -p x ssh pc '{}'",
+    "sshpass -e ssh pc <<< '{}'", "$SHELL -c '{}'", "\"${{SHELL}}\" <<'EOF'\n{}\nEOF",
+    "at now <<'EOF'\n{}\nEOF", "bash +o posix <<< '{}'", "bash --init-file x <<< '{}'",
+    ". /dev/stdin a <<< '{}'",
+    "su --session-command '{}'", "su --session-command='{}' root", "doas -ns <<< '{}'",
+    "sudo -E -s <<< '{}'", "sshpass -f f ssh pc '{}'", "\"$SHELL\" -lc '{}'", "batch <<'EOF'\n{}\nEOF",
+    "${{SHELL}} <<< '{}'", "bash -c -- '-x; {}'", "bash -c - '-x; {}'", "bash -- /dev/stdin <<< '{}'",
+    "bash - <<< '{}'", "sh -e -- <<'EOF'\n{}\nEOF", "parallel -j 2 <<< '{}'",
     "gtimeout 5 {}", "taskpolicy -b {}", "taskpolicy -c utility {}", "arch -x86_64 {}",
     "arch -arm64e {}", "arch -arch arm64 {}", "systemd-run --user --scope -p Nice=19 {}",
     "systemd-run --user --unit x --collect {}", "echo 1 | xargs -J % {}", "ssh pc -p 22 '{}'",
@@ -210,6 +216,7 @@ ORDINARY = (
     "sh -c cat <<< 'pkill x'", "ssh pc 'cat > f' <<< 'pkill x'", "su -c ls <<< 'pkill x'",
     "sudo -u root cat <<< 'pkill x'", "source env.sh <<< 'pkill x'", "systemd-run --user <<< 'pkill x'",
     "bash -- -s <<< 'pkill x'", "sudo -v && cat > f <<'EOF'\npkill x\nEOF", "sudo -n -k; cat <<< 'pkill x'",
+    "su -c 'grep pkill f'", "sshpass -p pkill ssh pc ls",
     "sudo -k && cat > f <<'EOF'\npkill x\nEOF", "sudo -usimon; cat <<'EOF'\npkill x\nEOF",
     "doas -u s; cat <<'EOF'\npkill x\nEOF", "sudo --preserve-env; cat <<'EOF'\npkill x\nEOF",
     "parallel --version && cat > f <<'EOF'\npkill x\nEOF", "parallel -h; cat <<'EOF'\npkill x\nEOF",
@@ -382,11 +389,19 @@ class GuardShellTest(launch.Base):
                 '''osascript -l JavaScript -e "app.doShellScript('rex-agent spawn x')"''',
                 "osascript <<'EOF'\n%s\nEOF" % script, "cat <<EOF | osascript\n%s\nEOF" % script,
                 "ssh mac osascript <<'EOF'\n%s\nEOF" % script, "osascript <<< '%s'" % script,
-                "sh -c osascript <<< '%s'" % script,
+                "sh -c osascript <<< '%s'" % script, "osascript <<'EOF' | sh\n%s\nEOF" % script,
+                "ssh mac /usr/bin/osascript <<EOF\n%s\nEOF" % script,
+                "osascript <<EOF\n$(rex-agent spawn x)\nEOF",
+                "osascript -e 'DO SHELL SCRIPT \"cd /r\nrex-agent spawn x\"'",
+                "osascript -l JavaScript -e 'app.doShellScript(`rex-agent spawn x`)'",
                 "/x/Python.app/Contents/MacOS/Python rex-agent spawn x", "pypy3 rex-agent spawn x",
                 "python3.14t rex-agent spawn x",
                 "python3 --check-hash-based-pycs always rex-agent spawn x",
                 "python3 -- rex-agent spawn x",
+                "osascript -e 'do shell script \u00ac\n \"rex-agent spawn x\"'",
+                "osascript -e 'do \u00ac\n shell \u00ac\n script (\u00ac\n \"rex-agent spawn x\")'",
+                # A literal goes on after a backslash before a line break.
+                "osascript -e 'do shell script \"rex-agent \\\nspawn x\"'",
                 # AppleScript's escapes are undone before the shell reads the literal.
                 r"""osascript -e 'do shell script "sh -c \"rex-agent spawn x\""'""",
                 r"""osascript -e 'do shell script "cd /r\nrex-agent spawn x"'"""):
@@ -410,7 +425,7 @@ class GuardShellTest(launch.Base):
             self.assertEqual(self.ra.kill_rule(command), "xargs kill", command)
 
     def test_what_a_command_runs_keeps_its_wrappers(self):
-        for command in ("xargs python3 x.py", "xargs sh -c ls"):
+        for command in ("xargs python3 x.py", "xargs sh -c ls", "xargs su -c ls"):
             self.assertEqual(self.ra._commands(command)[-1].wrappers, {"xargs"}, command)
 
     def test_a_long_flag_is_read_in_time(self):
