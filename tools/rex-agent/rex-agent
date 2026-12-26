@@ -1414,7 +1414,25 @@ def screen_has_trust_prompt(meta):
 # "Enter to confirm", and had no repository section. When the dialog doesn't fit the pane,
 # the blank lines go and the repository path is drawn behind a "│" gutter; a long path wraps
 # at the pane's width.
-TRUST_HEADERS = ("Accessing workspace:", "Adding a new directory:")
+#
+# 2.1.358 asks "Trust this repository?" (captured 2026-12-26), with the repository's path first and
+# the folder after "Opened from"; for a folder in no repository, or a repository's own top folder,
+# "Trust this folder?" with that path alone:
+#
+#    Trust this repository?
+#
+#    /Users/someone/work/app
+#    Opened from /Volumes/P7/worktrees/app/worker
+#
+#    Files here can run code without asking. Learn more
+#
+#    ❯ No, exit
+#      Yes, I trust this repository
+#
+#    enter to confirm · esc to cancel
+TRUST_HEADERS = ("Accessing workspace:", "Adding a new directory:", "Trust this repository?",
+                 "Trust this folder?")
+TRUST_OPENED = "Opened from "
 # The line under the options, in lower case: "Enter to confirm" before 2.1.346, "enter to
 # confirm · esc to cancel" in its workspace prompt, "To add it, press ↓ to Yes, then Enter
 # (your text is kept) · esc to exit" in its --add-dir prompt.
@@ -1428,6 +1446,13 @@ def trust_prompt_on_screen(screen):
     """A folder trust prompt is on SCREEN, whether parse_trust_prompt can read it or not."""
     low = (screen or "").lower()
     return "trust this folder" in low or any(h.lower() in low for h in TRUST_HEADERS)
+
+
+def trust_prompt_reported(meta):
+    """Claude Code tells Rex it waits at its trust prompt, whatever words its screen has: 2.1.358's
+    new ones matched nothing here, so its workers waited with nobody told (#264's live test)."""
+    ps = rex_program_status(meta) or {}
+    return ps.get("state") == "blocked" and "trust this" in str(ps.get("msg")).lower()
 
 
 def _trust_line(line):
@@ -1482,7 +1507,11 @@ def parse_trust_prompt(screen):
     path = _wrapped_path(tail, paths[0])
     repo = None
     at = [i for i, l in enumerate(tail) if TRUST_REPO in l]
-    if at:
+    opened = [i for i, l in enumerate(tail) if l.startswith(TRUST_OPENED + "/")]
+    if opened:
+        i = opened[0]
+        path, repo = _wrapped_path([tail[i][len(TRUST_OPENED):]] + tail[i + 1:], 0), path
+    elif at:
         after = [i for i in paths if i > at[0]]
         if not after:
             return None  # it names a repository this version can't find: don't guess
@@ -1575,7 +1604,7 @@ def cmd_trust_watch(a):
             log("the worker is past its start; no trust prompt left to answer")
             break
         found = parse_trust_prompt(p.stdout)
-        unread = not found and trust_prompt_on_screen(p.stdout)
+        unread = not found and (trust_prompt_on_screen(p.stdout) or trust_prompt_reported(meta))
         unread_since = (unread_since or time.time()) if unread else None
         if not found:
             # A trust prompt this version can't read (the wording changed again): never guess

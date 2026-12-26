@@ -1,0 +1,15 @@
+
+────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ │ /Users/someone/.cache/fanout-trust-probe/a-long-folder-name-for-the-reposit
+ │ ory-so-its-path-wraps-too-in-the-pane
+ │ Opened from /Volumes/P7/worktrees/repo/a-very-long-worktree-name-that-has-to
+ │ -wrap-in-an-eighty-column-pane-because-it-is-long
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel

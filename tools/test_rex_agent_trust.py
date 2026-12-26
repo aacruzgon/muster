@@ -39,6 +39,12 @@ LONG_REPO = ("/Volumes/P7/worktrees/.agent-share/m-trust/probe-git-repo-with-a-r
              "so-that-its-path-wraps-in-the-pane-x")
 NO_REPO = "/Volumes/P7/m-pr232-probe-nongit"  # 2.1.346-no-repository.txt: not in a git repo
 ADD_SHARE = "/Users/someone/.claude/rex-agent/share/rtrust-180857-b"
+# 2.1.358's
+HOME_358 = "/Users/someone/.cache/fanout-trust-probe/"
+WT_358, REPO_358 = "/Volumes/P7/worktrees/repo/trust-probe", HOME_358 + "repo"
+LONG_WT_358 = ("/Volumes/P7/worktrees/repo/a-very-long-worktree-name-that-has-to-wrap-in-an-eighty-"
+               "column-pane-because-it-is-long")
+LONG_REPO_358 = HOME_358 + "a-long-folder-name-for-the-repository-so-its-path-wraps-too-in-the-pane"
 NO_PROMPT = "\n ▐▛███▛█   Claude Code v2.1.346\n\n❯ \n"
 
 
@@ -60,7 +66,8 @@ class Base(unittest.TestCase):
         self.ra = importlib.util.module_from_spec(spec)
         loader.exec_module(self.ra)
         # The captured screens' paths exist on the Mac they came from, not here.
-        self.known = [WT, REPO, YES_WT, YES_REPO, LONG_WT, LONG_REPO, NO_REPO]
+        self.known = [WT, REPO, YES_WT, YES_REPO, LONG_WT, LONG_REPO, NO_REPO,
+                      WT_358, REPO_358, LONG_WT_358, LONG_REPO_358]
         self.ra._path_prefix_exists = lambda p: any(k.startswith(p) for k in self.known)
 
     def tearDown(self):
@@ -110,6 +117,25 @@ class ParseTest(Base):
         # Captured by the audit: a folder in no git repository has no repository section.
         self.assertEqual(self.ra.parse_trust_prompt(screen("2.1.346-no-repository.txt")),
                          (NO_REPO, None, "No, exit"))
+
+    def test_2_1_358(self):
+        parse, yes = self.ra.parse_trust_prompt, "Yes, I trust this repository"
+        for name, want in (("repository", (WT_358, REPO_358, "No, exit")),
+                           ("yes-selected", (WT_358, REPO_358, yes)),
+                           ("wrapped", (LONG_WT_358, LONG_REPO_358, "No, exit")),
+                           ("folder", (HOME_358 + "plain", None, "No, exit")),
+                           ("add-dir", (HOME_358 + "add-dir-share", None, "No, start without it"))):
+            s = screen("2.1.358-%s.txt" % name)
+            self.assertEqual(parse(s), want, name)
+            self.assertTrue(self.ra.trust_prompt_on_screen(s), name)
+        self.assertTrue(self.ra.trust_choice_is_yes(yes))
+        self.assertFalse(self.ra.trust_choice_is_yes("No, start without it"))
+
+    def test_2_1_358_yes_for_a_repository_is_never_read_as_the_folder_alone(self):
+        s = screen("2.1.358-yes-selected.txt")
+        cut = s.replace(" Opened from %s\n" % WT_358, "")
+        self.assertNotEqual(cut, s)
+        self.assertIsNone(self.ra.parse_trust_prompt(cut))
 
     def test_yes_for_a_repository_whose_section_is_not_on_screen(self):
         # "Yes, I trust this folder and its repository" with the repository section missing (a
@@ -277,6 +303,27 @@ class TrustWatchTest(Base):
                          "Yes, I trust this folder and its repository")
         self.assertEqual(pushed, [])
         self.assertIn("accepted the trust prompt for %s (repository %s)" % (WT, REPO), log)
+
+    def test_2_1_358_is_accepted_for_its_own_repository_only(self):
+        screens = [screen("2.1.358-repository.txt"), screen("2.1.358-yes-selected.txt")]
+        fake, pushed, log, _ = self.run_watch("w358", screens, worktree=WT_358, cwd=WT_358,
+                                              repo=REPO_358)
+        self.assertEqual(([k for k, _ in fake.keys], pushed), (["down", "enter"], []))
+        self.assertIn("accepted the trust prompt for %s (repository %s)" % (WT_358, REPO_358), log)
+        fake, pushed, _, _ = self.run_watch("w358b", screens, worktree=WT_358, cwd=WT_358,
+                                            repo="/elsewhere")
+        self.assertEqual((fake.keys, len(pushed)), ([], 1))
+
+    def test_a_prompt_in_words_it_doesnt_know_is_reported_from_claude_codes_status(self):
+        new = "\n Is this place yours?\n\n /x\n\n ❯ Leave\n   Stay\n"
+        self.assertFalse(self.ra.trust_prompt_on_screen(new))
+        for status, told in (({"state": "blocked", "msg": "trust this folder"}, 1),
+                             ({"state": "blocked", "msg": "run a command?"}, 0),
+                             ({"state": "working", "msg": "trust this folder"}, 0), (None, 0)):
+            with mock.patch.object(self.ra, "rex_program_status", lambda meta: status):
+                fake, pushed, _, d = self.run_watch("wn%s" % (status or {}).get("msg", "")[:3] + str(
+                    len((status or {}).get("state", ""))), [new], worktree=WT, cwd=WT, repo=REPO)
+            self.assertEqual((fake.keys, len(pushed)), ([], told), status)
 
     def test_never_enter_when_down_does_not_reach_yes(self):
         fake, pushed, log, _ = self.run_watch(

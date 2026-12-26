@@ -724,7 +724,8 @@ rex-agent spawn --account work [--require-quota] ...
   and for a folder in a git repository it says that yes trusts **the whole repository**. Its
   `--add-dir` prompt (a share folder outside the worktree, as with the generic defaults) offers
   "Yes, add it", for that session only.
-  rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
+  Since 2.1.358 the question is "Trust this repository?" (or "folder?"), with the repository's
+  path first and the worktree after "Opened from". rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
   `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a
   prompt only for the worker's **own** folders (its worktree, its `--cwd` and its share
   folder, joined across wrapped lines) and only when the repository it names is the one the
