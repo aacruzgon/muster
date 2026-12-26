@@ -11,10 +11,13 @@
 #                                  hand out, and that it leaves a task a restore took from a
 #                                  worker. Starts no worker and needs no Rex.
 #
-# Options: --port N (musterd's; SurrealDB gets N+1; default 21870), --work DIR (where the scratch
-# folder goes; default the config's worktree_root, else ~/.cache: a folder Claude Code already
-# trusts saves a trust prompt, which rex-agent answers itself). SurrealDB 4.0.1 comes from
-# MUSTER_SURREAL_BIN, else ~/.local/opt/muster/surreal-4.0.1; musterd and muster from PATH.
+# Options: --port N (musterd's; SurrealDB gets N+1; default 21870).
+# --bin DIR: the musterd and muster to test, which must have this checkout's schema; default this
+# checkout's target/debug (`cargo build -p musterd -p muster`), never the installed ones.
+# --work DIR: where the scratch folder goes, default the config's worktree_root, else ~/.cache.
+# With one Claude Code doesn't trust yet (`--work ~/.cache`), each worker also meets its trust
+# prompt, which rex-agent answers; Claude Code then remembers the throwaway repository as trusted.
+# SurrealDB 4.0.1 comes from MUSTER_SURREAL_BIN, else ~/.local/opt/muster/surreal-4.0.1.
 #
 # It never touches another server: the CLI's config, musterd's HOME and its runtime directory are in
 # the scratch folder, and ports 7070 and 8000 are refused. At the end, and when interrupted, it
@@ -22,11 +25,12 @@
 # servers by the pids it started. Run folders stay in ~/.claude/rex-agent/runs, as for any worker.
 set -u
 usage() { sed -n '2,/^set -u$/p' "$0" | sed '$d'; exit 2; }
-port=21870 workers=1 parent=
+port=21870 workers=1 parent= bin=
 while [ $# -gt 0 ]; do
   case $1 in
     --no-workers) workers=; shift ;;
     --port) [ $# -ge 2 ] || usage; port=$2; shift 2 ;;
+    --bin) [ $# -ge 2 ] || usage; bin=$2; shift 2 ;;
     --work) [ $# -ge 2 ] || usage; parent=$2; shift 2 ;;
     *) usage ;;
   esac
@@ -43,8 +47,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 ra=$here/../rex-agent
 surreal=${MUSTER_SURREAL_BIN:-$HOME/.local/opt/muster/surreal-4.0.1}
 [ -x "$surreal" ] || stop_here "no SurrealDB 4.0.1 at $surreal: set MUSTER_SURREAL_BIN"
-muster=$(command -v muster) && musterd=$(command -v musterd) || stop_here "muster and musterd must be on PATH"
-[ -n "$parent" ] || parent=$("$ra" config | python3 -c 'import json, sys; print(json.load(sys.stdin)["worktree_root"])')
+root=$(cd "$here/../../.." && pwd)
+bin=${bin:-$root/target/debug}
+[ -x "$bin/musterd" ] && [ -x "$bin/muster" ] && bin=$(cd "$bin" && pwd) ||
+  stop_here "no musterd and muster in $bin: run \`cargo build -p musterd -p muster\` in $root, or pass --bin DIR"
+muster=$bin/muster musterd=$bin/musterd
+[ -n "$parent" ] || parent=$("$ra" config | python3 -c '
+import json, os, sys
+root = (json.load(sys.stdin).get("settings") or {}).get("worktree_root") or ""
+print(os.environ.get("REX_AGENT_WORKTREE_ROOT", root))')
+free=$(df -Pk "$HOME" | awk 'NR == 2 {print int($4 / 1048576)}')
+[ "$free" -ge 2 ] || stop_here "only $free GiB free on the disk of $HOME, where the run folders and Claude Code's files go: free some first"
 [ -d "$parent" ] || { parent=$HOME/.cache; mkdir -p "$parent"; }
 umask 077
 work=$(mktemp -d "$parent/live-fanout.XXXXXX") && work=$(cd "$work" && pwd -P) || exit 2
@@ -56,8 +69,11 @@ check() {  # check "what" CONDITION...: PASS when the test command succeeds
   if "$@"; then echo "PASS $what"; else echo "FAIL $what"; fails=$((fails + 1)); fi
 }
 
-mine() {  # the workers this run started: their run folders' tasks are of this run's project
-  python3 - "${REX_AGENT_HOME:-$HOME/.claude/rex-agent}/runs" "$key" "$@" <<'PY'
+runs=${REX_AGENT_HOME:-$HOME/.claude/rex-agent}/runs
+# The workers this run started: their run folders' tasks are of this run's project. No heredoc here:
+# bash writes one to a temporary file, and a full disk would then hide workers left to close.
+mine() {
+  python3 -c '
 import json, os, sys
 runs, key = sys.argv[1:3]
 for n in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
@@ -67,8 +83,7 @@ for n in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
     except (OSError, ValueError, KeyError, TypeError):
         continue
     if task.rsplit("-", 1)[0] == key and not (sys.argv[3:] == ["--open"] and state == "closed"):
-        print(n)
-PY
+        print(n)' "$runs" "$key" "$@"
 }
 
 clean_up() {
@@ -80,10 +95,13 @@ clean_up() {
       "$ra" close "$n" --remove-worktree 2>&1 | sed 's/^/  /'
     done
     for n in $(mine); do  # those fanout closed itself still have their worktrees
-      git -C "$work/repo" worktree list --porcelain | sed -n 's/^worktree //p' | grep "/$n\$" |
-        while read -r wt; do git -C "$work/repo" worktree remove "$wt" || echo "  kept $wt"; done
+      git -C "$work/$key" worktree list --porcelain | sed -n 's/^worktree //p' | grep "/$n\$" |
+        while read -r wt; do
+          git -C "$work/$key" worktree remove "$wt" || echo "  kept $wt"
+          rmdir "$(dirname "$wt")" 2>/dev/null
+        done
     done
-    left=$(mine --open)
+    left=$(mine --open) || left="unknown, since the run folders can't be read"
   fi
   for n in $pids; do kill "$n" 2>/dev/null; wait "$n" 2>/dev/null; done
   if [ -n "$left" ]; then
@@ -130,10 +148,13 @@ pids="$! $pids"
 printf '#!/bin/sh\nXDG_CONFIG_HOME=%s exec %s "$@"\n' "'$work/xdg'" "'$muster'" > "$work/bin/muster"
 chmod 700 "$work/bin/muster"
 export PATH="$work/bin:$PATH" REX_AGENT_MUSTER="$work/bin/muster"
-unset MUSTER_AGENT MUSTER_TASK MUSTER_TOKEN MUSTER_PROJECT MUSTER_AGENT_KIND MUSTER_LAUNCHER \
-  MUSTER_RUN MUSTER_ORCHESTRATOR XDG_CONFIG_HOME
+unset MUSTER_TASK MUSTER_TOKEN MUSTER_PROJECT XDG_CONFIG_HOME  # its MUSTER_AGENT stays: who it is
 for _ in $(seq 60); do muster status > "$work/status" 2>&1 && break; sleep 0.5; done
+echo "using $musterd and $muster"
 muster status || { tail -5 "$work/musterd.log"; fails=1; exit; }
+want=$(ls "$root/schema/migrations" | sed -n 's/^0*\([0-9]*\)_.*/\1/p' | sort -n | tail -1)
+grep -q "schema $want," "$work/status" || {
+  echo "this checkout is at schema $want: build its musterd and muster"; fails=1; exit; }
 muster project add "$key" --name "Live fanout" > /dev/null || { fails=1; exit; }
 
 new() {  # new TITLE BODY [create's options]: the new task's id
@@ -188,8 +209,8 @@ PY
 fi
 
 # ---- with workers
-git init -q -b main "$work/repo" &&
-  git -C "$work/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty \
+git init -q -b main "$work/$key" &&
+  git -C "$work/$key" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty \
     --no-gpg-sign -m init || { fails=1; exit; }
 brief='This is a test of the launcher that started you, on a scratch server. Do only what the task says, with plain `muster` commands. Change no files and make no commits.'
 finish='Run `muster note "$MUSTER_TASK" --kind progress --body "seen"`, then `muster close "$MUSTER_TASK" --report "done"`, and stop.'
@@ -200,31 +221,65 @@ gives=$(new "Give this task back" 'Run `muster release "$MUSTER_TASK"`, and stop
 two=$(new "Close this task too" "$finish")
 three=$(new "Close this one as well" "$finish")
 
-start() { (cd "$work/repo" && "$ra" fanout --project "$key" --name "$key" --max 2 --role quick -w --no-seed --lean "$@" "$brief"); }
+start() { (cd "$work/$key" && "$ra" fanout --project "$key" --name "$key" --max 2 --role quick -w --no-seed --lean "$@" "$brief"); }
 running() { "$ra" fanout --status --name "$key" --json | python3 -c 'import json, sys; sys.exit(not json.load(sys.stdin)[0]["running"])'; }
 worker_on() {  # the fanout's worker on task $1
   "$ra" fanout --status --name "$key" --json |
     python3 -c 'import json, sys; print(" ".join(w["name"] for w in json.load(sys.stdin)[0]["workers"] if w["task"] == sys.argv[1]))' "$1"
 }
+stuck() {  # the workers of this run that have waited at a prompt for three minutes
+  for n in $(mine --open); do
+    python3 -c '
+import json, os, sys, time
+d = os.path.join(sys.argv[1], sys.argv[2])
+s = json.load(open(d + "/status.json"))
+if s["state"] == "blocked" and time.time() - s["updated"] > 180:
+    print("%s waits at a prompt: %s" % (sys.argv[2], s.get("message")))' "$runs" "$n"
+  done
+}
 state_of() { "$ra" status "$1" --json --no-check | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["state"])'; }
 
 say "first run: two workers at a time, until nothing is ready"
 start --until-empty || { fails=1; exit; }
-peak=0 end=$(($(date +%s) + 1200))
+orch=$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("orchestrator") or {}).get("name") or "nobody")' \
+  "$(dirname "$runs")/fanouts/$key/state.json")
+echo "reports go to the session $orch"
+end=$(($(date +%s) + 1200))
 while running; do
-  now=$(muster --json list --project "$key" --status in_progress | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["tasks"]))')
-  [ "${now:-0}" -le "$peak" ] || peak=$now
   [ "$(date +%s)" -lt "$end" ] || { echo "it still runs after 20 minutes"; fails=1; exit; }
+  at_prompt=$(stuck)
+  [ -z "$at_prompt" ] || { echo "$at_prompt"; fails=1; exit; }
   sleep 2
 done
 "$ra" fanout --status --name "$key"
+peak=$(for t in $(muster --json list --project "$key" | python3 -c 'import json, sys; print(*[t["id"] for t in json.load(sys.stdin)["tasks"]])'); do
+  muster --json show "$t" --events; done | python3 -c '
+import json, sys  # the most claims Muster had at once, from each one'"'"'s start and end
+text, at, marks = sys.stdin.read(), 0, []
+while text[at:].strip():
+    at += len(text[at:]) - len(text[at:].lstrip())
+    task, at = json.JSONDecoder().raw_decode(text, at)
+    for e in task["events"]:
+        if e["verb"] in ("claimed", "released", "closed", "blocked", "expired"):
+            marks.append((e["at"], 1 if e["verb"] == "claimed" else -1))
+held = most = 0
+for _, change in sorted(marks):
+    held += change
+    most = max(most, held)
+print(most)')
 check "two tasks at a time, never more" is "$peak" 2
 for t in "$one" "$two" "$three"; do check "$t was closed" is "$(status_of "$t")" closed; done
 check "$blocks is blocked" is "$(status_of "$blocks")" blocked
 check "$gives came back, and was handed out once" is "$(status_of "$gives") $(mine | grep -c "^fan-$gives\(-[0-9]*\)\{0,1\}\$")" "open 1"
 check "$decision was never handed out" is "$(status_of "$decision") $(mine | grep -c "^fan-$decision\$")" "open 0"
-check "the tab of a worker that finished is closed" is "$(state_of "fan-$one")" closed
+check "the tab of every worker that finished is closed" \
+  is "$(state_of "fan-$one") $(state_of "fan-$two") $(state_of "fan-$three")" "closed closed closed"
 check "the blocked worker's tab is open" is "$(state_of "fan-$blocks")" "done"
+for n in $(mine); do  # each finished turn's report, as its own hook logs the push
+  check "$n's report reached $orch, which started the fanout" \
+    grep -q "push to $orch: delivered" "$runs/$n/events.log"
+  sed -n "s/^/  $n: /; /trust prompt/p" "$runs/$n/trust.log" 2>/dev/null
+done
 echo "the workers and who started them, as Muster has it:"
 muster agents | sed 's/^/  /'
 

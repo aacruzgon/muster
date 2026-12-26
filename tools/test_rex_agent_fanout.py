@@ -36,10 +36,12 @@ class Base(launch.Base):
         self.tasks, self.events, self.down = {}, {}, False  # the fake Muster
         self.spawned, self.closed, self.told, self.muster_agents = [], [], [], set()
         self.refuse = {}  # task: (exit status, stderr) of its spawn
+        self.stuck_closes = 0  # how many `close`s fail
+        self.prompts = {}  # worker: what Rex says it waits on, which its status doesn't say yet
         self.tabs, self.session, self.quota = 1, {"name": "orch", "pid": 7}, None
         for name, fake in {
                 "muster": self.fake_muster, "session_layout": self.layout,
-                "snapshot": lambda n: {"state": self.ra.load_status(self.ra.run_dir(n))["state"]},
+                "snapshot": self.snapshot,
                 "claude_session": lambda **k: self.session,
                 "quota_guard": self.quota_guard,
                 "push_to_orchestrator": lambda d, meta, text: self.told.append(text)}.items():
@@ -58,6 +60,13 @@ class Base(launch.Base):
 
     def layout(self, session):
         return None if self.tabs is None else ([{"window_id": str(i)} for i in range(self.tabs)], [])
+
+    def snapshot(self, name):
+        """As the real one: it records a prompt it is first to see, and says nothing of it."""
+        d = self.ra.run_dir(name)
+        if name in self.prompts and self.ra.load_status(d)["state"] == "working":
+            self.ra.set_status(d, "blocked", message=self.prompts[name])
+        return self.ra.load_status(d)
 
     def quota_guard(self, agent, acct, model, require):
         self.assertTrue(require)
@@ -83,6 +92,9 @@ class Base(launch.Base):
     def run_command(self, argv, **kw):
         if argv[:2] != [sys.executable, self.ra.SELF]:
             return self.real_run(argv, **kw)
+        if argv[2] == "close" and self.stuck_closes:
+            self.stuck_closes -= 1
+            return subprocess.CompletedProcess(argv, 1, "", "No space left on device")
         if argv[2] == "close":
             self.closed.append(argv[3])
             self.ra.set_status(self.ra.run_dir(argv[3]), "closed")
@@ -281,6 +293,21 @@ class EndedWorkerTest(Base):
         self.look(f)
         self.assertEqual((self.closed, f["workers"]), (["fan-p-1"], []))
 
+    def test_a_close_that_fails_is_tried_three_times(self):
+        for fails, closed in ((2, ["fan-p-1"]), (3, [])):
+            self.task("p-1")
+            f = self.fanout("--name", "f%d" % fails)
+            self.look(f)
+            name = self.spawned[-1][0]
+            self.ends(name, "closed")
+            self.later(999)
+            self.stuck_closes = fails
+            for left in (1, 1, 0):
+                self.look(f)
+                self.assertEqual(len(f["workers"]), left)
+            self.assertEqual(self.closed, closed)
+            self.closed.clear()
+
     def test_keep_tabs_leaves_it(self):
         self.task("p-1")
         f = self.fanout("--keep-tabs")
@@ -369,6 +396,45 @@ class EndedWorkerTest(Base):
         self.ra.set_status(self.ra.run_dir("fan-p-1"), "exited")
         self.look(f)
         self.assertEqual((self.names(), self.told), (["p-1", "p-1"], []))
+
+
+class PromptTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.task("p-1")
+        self.f = self.fanout()
+        self.look(self.f)
+
+    def test_a_prompt_its_own_look_found_is_told_once_if_nobody_answers_it(self):
+        self.prompts["fan-p-1"] = "trust this folder (answer in the pane)"
+        self.look(self.f)
+        self.assertEqual(self.told, [], "rex-agent answers a trust prompt itself")
+        self.later(self.ra.FANOUT_PROMPT_SECONDS + 1)
+        self.look(self.f)
+        self.look(self.f)
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("fan-p-1 on p-1, that is blocked: trust this folder", self.told[0])
+
+    def test_one_answered_meanwhile_isnt_told_and_the_next_one_is(self):
+        self.prompts["fan-p-1"] = "trust this folder"
+        self.look(self.f)
+        self.prompts.clear()
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "working")
+        self.later(999)
+        self.look(self.f)
+        self.assertEqual(self.told, [])
+        self.prompts["fan-p-1"] = "run a command?"
+        self.look(self.f)
+        self.later(999)
+        self.look(self.f)
+        self.assertEqual(len(self.told), 1)
+
+    def test_one_the_workers_hook_reported_isnt_told_again(self):
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "blocked", message="run a command?")
+        self.look(self.f)
+        self.later(999)
+        self.look(self.f)
+        self.assertEqual(self.told, [])
 
 
 class PauseTest(Base):
@@ -514,7 +580,12 @@ class LoopTest(Base):
                 self.assertEqual(self.names(), ["p-1"])
                 self.ends("fan-p-1", "closed")
 
+            if len(sleeps) == self.ra.FANOUT_POLL_SECONDS + 1:  # the look after its turn ended
+                self.assertEqual(self.closed, [])
+                self.later(self.ra.FANOUT_SETTLE_SECONDS + 1)
+
         self.assertEqual(self.run_loop(f, sleep)["status"]["key"], "stopped")
+        self.assertEqual(self.closed, ["fan-p-1"], "it doesn't leave the last one's tab open")
         self.assertIn("nothing it may hand out is ready", self.told[-1])
 
     def test_until_empty_waits_for_a_busy_worker_whose_task_may_free_others(self):

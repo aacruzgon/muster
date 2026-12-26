@@ -9246,6 +9246,7 @@ FANOUT_SETTLE_SECONDS = 30  # a finished worker's tab stays this long, so its la
 FANOUT_SPAWN_GRACE = 900  # a spawn takes no longer; one without a run folder by then failed
 FANOUT_SPAWN_FAILURES = 3  # this many failed spawns in a row pause it ...
 FANOUT_RETRY_SECONDS = 1800  # ... this long, and a task whose spawn failed is left as long
+FANOUT_PROMPT_SECONDS = 60  # a prompt gets this long, since rex-agent answers trust prompts itself
 FANOUT_TELL_AGAIN = 3600  # the orchestrator hears of one kind of pause at most this often
 FANOUT_READY_LIMIT = 200
 FANOUT_NAME_MAX = 40  # its Muster name is `fanout-<name>`, of at most 48 characters
@@ -9285,7 +9286,8 @@ def fanout_log(f, text):
 def fanout_tell(f, key, text):
     """Tell the orchestrator, once for KEY in FANOUT_TELL_AGAIN seconds: each message costs it a
     turn. Its workers' reports reach it from their own hooks, as any worker's do."""
-    fanout_log(f, text)
+    if (f.get("status") or {}).get("text") != text:  # which fanout_state logged
+        fanout_log(f, text)
     now = time.time()
     if now - f["told"].get(key, 0) < FANOUT_TELL_AGAIN:
         return
@@ -9341,7 +9343,14 @@ def fanout_worker(w):
     if not os.path.isfile(os.path.join(d, "meta.json")):
         # A spawn outlives a fanout that is stopped under it.
         return ("busy" if time.time() - w["at"] < FANOUT_SPAWN_GRACE else "missing"), "starting"
-    state = snapshot(w["name"])["state"]
+    before, snap = load_status(d).get("state"), snapshot(w["name"])
+    state = snap["state"]
+    if state != "blocked":
+        w.pop("prompt", None)
+    elif before == "working" and not w.get("prompt"):
+        # This look found the prompt before the worker's own hook did, which then says nothing
+        # (it reports only a worker still recorded as working), so telling is up to the fanout.
+        w["prompt"] = {"at": time.time(), "message": snap.get("message") or "a prompt"}
     if state == "closed":
         return "closed", state
     if live_claim(d) or state in ACTIVE:
@@ -9350,10 +9359,13 @@ def fanout_worker(w):
 
 
 def fanout_close(f, name):
-    """Closes a worker's tab; its worktree, branch and run folder stay."""
+    """Closes a worker's tab; its worktree, branch and run folder stay. False if it couldn't."""
     p = subprocess.run([sys.executable, SELF, "close", name], stdin=subprocess.DEVNULL,
                        capture_output=True, text=True)
-    fanout_log(f, (p.stdout or p.stderr).strip() or "couldn't close %s" % name)
+    said = (p.stdout if p.returncode == 0 else p.stderr).strip().splitlines()
+    fanout_log(f, "%s%s" % ("" if p.returncode == 0 else "couldn't close %s: " % name,
+                            said[-1] if said else ""))
+    return p.returncode == 0
 
 
 def fanout_settle(f):
@@ -9369,6 +9381,13 @@ def fanout_settle(f):
         if what == "busy":
             keep.append(w)
             busy.append(w)
+            prompt = w.get("prompt")
+            if prompt and not prompt.get("told") and \
+                    time.time() - prompt["at"] >= FANOUT_PROMPT_SECONDS:
+                prompt["told"] = True
+                fanout_tell(f, "prompt:%s:%d" % (w["name"], prompt["at"]),
+                            "has a worker, %s on %s, that is blocked: %s"
+                            % (w["name"], w["task"], prompt["message"]))
             continue
         status = muster_task(w["task"], me, timeout=30).get("status")
         if not status:
@@ -9382,8 +9401,9 @@ def fanout_settle(f):
                 fanout_log(f, "%s finished %s" % (w["name"], w["task"]))
             elif time.time() - since < FANOUT_SETTLE_SECONDS:
                 keep.append(w)
-            else:
-                fanout_close(f, w["name"])
+            elif not fanout_close(f, w["name"]) and w.get("tries", 0) < 2:
+                w["tries"] = w.get("tries", 0) + 1
+                keep.append(w)
         elif what == "closed" or state in ENDED or not w.get("blocked") and status != "blocked":
             # Given back, by the worker, by `close` or because it died. Only a task that is ready
             # again came back: one that waits on its procedure's run may be handed out later,
@@ -9612,7 +9632,8 @@ def fanout_pass(f, stop=()):
             return False
         if why:
             fanout_state(f, "empty", "no ready task to hand out; %d at work" % n)
-            return o["until_empty"] and not n
+            # Not before a finished worker's tab is closed, either: only blocked ones stay.
+            return o["until_empty"] and not n and all(w.get("blocked") for w in f["workers"])
         passed.add(task["id"])
         if fanout_spawn(f, task) in (5, 6):
             fanout_state(f, "server", "waits: Muster is busy or unreachable")
