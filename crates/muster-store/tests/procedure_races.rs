@@ -27,6 +27,13 @@
 //! The reaper's expiry has no `respond` to hold it, so there the other write is held while the
 //! expiry runs to its commit.
 //!
+//! **A write given no answer**, busy because its conflicts outlasted the store's retries, or
+//! past its deadline ([`gave_up`]), is sent again alone under the same key, as its caller may,
+//! before the rule is checked: a rule is of two writes that were both answered. Busy is
+//! accepted only beside a commit it could have met ([`order`]), and must have stored nothing
+//! ([`taken`]). Every race ends with a run in which one writer is answered busy without being
+//! sent, and one in which the other is, so that each test judges that answer on any machine.
+//!
 //! `MUSTER_CONCURRENCY_LONG=1` runs ten times as many. Each test skips, with a message, when
 //! there is no `surreal` binary, unless `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
@@ -48,7 +55,7 @@ use jiff::Timestamp;
 use muster_core::{Credential, DecisionAddressee, Outcome, Run, RunEnd, Status, TaskId};
 use muster_store::{
     ClaimGranted, CloseRequest, DecisionAnswer, DecisionQuestion, ProcedureStart, StepRequest,
-    Store, StoreError, StoreResult, StoredResponse, SurrealStore, Written,
+    Store, StoreError, StoreResult, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::surreal::{DATABASE, NAMESPACE, ScratchServer, Storage};
 use runs::*;
@@ -92,6 +99,44 @@ enum Act {
     Hand(String),
 }
 
+impl Act {
+    /// Who sends it and when, and its idempotency key.
+    fn context(&self) -> WriteContext {
+        match self {
+            Self::Report(who, now, _) => when(who, *now),
+            Self::Claim(who, _) | Self::Release(who, ..) => at(who),
+            Self::Raise(_) => at(WORKER),
+            Self::Answer(..) => at(PERSON),
+            // The reaper's and a hand-written write take none.
+            _ => at(ORCH),
+        }
+    }
+}
+
+/// A write and its context, fixed before it is first sent, so that sending it again sends the
+/// same request.
+type Sent = (Act, WriteContext);
+
+fn sent((first, second): (Act, Act)) -> [Sent; 2] {
+    [first, second].map(|what| {
+        let ctx = what.context();
+        (what, ctx)
+    })
+}
+
+/// How a write is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sending {
+    /// Beside the other, held at its gate.
+    Racing,
+    /// Not at all, and answered busy, as a write that lost every attempt is.
+    ForcedBusy,
+    /// With nothing beside it.
+    Alone,
+    /// Alone again, after it was given no answer.
+    Again(GaveUp),
+}
+
 /// How a write ended, and how many times it decided to take effect and wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
@@ -116,7 +161,12 @@ enum Order {
 
 fn order(first: &Seen, second: &Seen) -> Order {
     match (first, second) {
-        (Seen::GaveUp(..), _) | (_, Seen::GaveUp(..)) => Order::Unjudged,
+        // Past a deadline, whatever the other says. Busy only beside the commit it lost to,
+        // the other's first attempt: both were held until both had written.
+        (Seen::GaveUp(GaveUp::TimedOut, _), _)
+        | (_, Seen::GaveUp(GaveUp::TimedOut, _))
+        | (Seen::GaveUp(GaveUp::Busy, _), Seen::Won(1))
+        | (Seen::Won(1), Seen::GaveUp(GaveUp::Busy, _)) => Order::Unjudged,
         (Seen::Won(1), Seen::Won(1)) => Order::Skew,
         (Seen::Won(1), Seen::Won(_) | Seen::Refused(..)) => Order::First,
         (Seen::Won(_) | Seen::Refused(..), Seen::Won(1)) => Order::Second,
@@ -139,55 +189,62 @@ fn holding<T>(attempts: &Arc<Attempts>) -> impl Fn(&T) -> StoredResponse + Send 
 async fn act(
     store: SurrealStore,
     db: Surreal<Any>,
-    what: Act,
+    (what, ctx): Sent,
     gate: Arc<Gate>,
-    serial: bool,
+    sending: Sending,
 ) -> Seen {
+    if sending == Sending::ForcedBusy {
+        gate.arrive();
+        return Seen::GaveUp(GaveUp::Busy, 0);
+    }
     let attempts = Attempts::new(Some(&gate));
     let a = &attempts;
     let done: StoreResult<()> = match what {
-        Act::Report(who, now, request) => {
+        Act::Report(_, _, request) => {
             let respond = holding(a);
             store
-                .report_step(&when(who, now), request, &respond)
+                .report_step(&ctx, request, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Detach(task) => {
             let respond = holding(a);
             store
-                .detach_procedure(&at(ORCH), &task, "by hand", &respond)
+                .detach_procedure(&ctx, &task, "by hand", &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
-        Act::Claim(who, task) => {
+        Act::Claim(_, task) => {
             let respond = holding(a);
             store
-                .claim(&at(who), by_id(&task), &respond)
+                .claim(&ctx, by_id(&task), &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Close(request) => {
             let respond = holding(a);
-            store.close(&at(ORCH), request, &respond).await.map(taken)
+            store
+                .close(&ctx, request, &respond)
+                .await
+                .map(|w| taken(w, sending))
         }
         Act::Reopen(task) => {
             let respond = holding(a);
             let why = "again".to_owned();
             store
-                .reopen(&at(ORCH), &task, why, &respond)
+                .reopen(&ctx, &task, why, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
-        Act::Release(who, task, credential) => {
+        Act::Release(_, task, credential) => {
             let Credential::Token(token) = credential else {
                 panic!("a release needs a token")
             };
             let respond = holding(a);
             store
-                .release(&at(who), &task, &token, None, &respond)
+                .release(&ctx, &task, &token, None, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Raise(task) => {
             let question = DecisionQuestion {
@@ -197,9 +254,9 @@ async fn act(
             };
             let respond = holding(a);
             store
-                .raise_decision(&at(WORKER), &task, &question, &respond)
+                .raise_decision(&ctx, &task, &question, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Answer(task, number) => {
             let answer = DecisionAnswer {
@@ -210,17 +267,17 @@ async fn act(
             };
             let respond = holding(a);
             store
-                .answer_decision(&at(PERSON), &task, &answer, &respond)
+                .answer_decision(&ctx, &task, &answer, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Define(definition) => {
             let definition = serde_json::from_value(definition).unwrap();
             let respond = holding(a);
             store
-                .define_procedure(&at(ORCH), &"uwb".parse().unwrap(), &definition, &respond)
+                .define_procedure(&ctx, &"uwb".parse().unwrap(), &definition, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Start(task) => {
             let start = ProcedureStart {
@@ -229,9 +286,9 @@ async fn act(
             };
             let respond = holding(a);
             store
-                .start_procedure(&at(ORCH), &task, &start, &respond)
+                .start_procedure(&ctx, &task, &start, &respond)
                 .await
-                .map(taken)
+                .map(|w| taken(w, sending))
         }
         Act::Expire(_) | Act::ExpireAll => {
             gate.others(1).await;
@@ -242,8 +299,11 @@ async fn act(
             gate.arrive();
             return match ended {
                 Ok(ended) => {
-                    // One after the other, the pass may find its claim ended already.
-                    assert!(serial || !ended.is_empty(), "the pass ended no claim");
+                    // Alone, the pass may find its claim ended already.
+                    assert!(
+                        sending != Sending::Racing || !ended.is_empty(),
+                        "the pass ended no claim"
+                    );
                     Seen::Won(1)
                 }
                 Err(e) => Seen::GaveUp(GaveUp::from_error(&e).expect("a give-up"), 1),
@@ -274,8 +334,13 @@ async fn act(
     }
 }
 
-fn taken<T: core::fmt::Debug>(written: Written<T>) {
-    let _ = fresh(written);
+/// A write that took effect, and did so by this send: a busy one stored nothing, so sending it
+/// again is answered afresh. Only one past its deadline may have committed, and be answered
+/// with its stored response.
+fn taken<T: core::fmt::Debug>(written: Written<T>, sending: Sending) {
+    if sending != Sending::Again(GaveUp::TimedOut) {
+        let _ = fresh(written);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -303,33 +368,50 @@ impl Ring {
         })
     }
 
-    async fn once(&self, first: Act, second: Act) -> (Seen, Seen) {
+    /// The two writes at once, each sent as `sending` says.
+    async fn once(&self, writes: &[Sent; 2], sending: [Sending; 2]) -> (Seen, Seen) {
         let gate = Gate::new(2);
-        let [a, b] = &self.sides;
         // Each is a task of its own, since one holding at the gate blocks its task.
-        let first = tokio::spawn(act(
-            a.0.clone(),
-            a.1.clone(),
-            first,
-            Arc::clone(&gate),
-            false,
-        ));
-        let second = tokio::spawn(act(b.0.clone(), b.1.clone(), second, gate, false));
+        let [first, second] = [0, 1].map(|side| {
+            let (store, db) = self.sides[side].clone();
+            let write = writes[side].clone();
+            tokio::spawn(act(store, db, write, Arc::clone(&gate), sending[side]))
+        });
         (first.await.unwrap(), second.await.unwrap())
     }
 
-    /// The same two writes one after the other, each on its own side and held by nothing: the
-    /// second sees all the first wrote.
+    /// One write on its side, held by nothing.
+    async fn alone(&self, side: usize, write: Sent, sending: Sending) -> Seen {
+        let gate = Gate::new(1);
+        gate.arrive();
+        let (store, db) = self.sides[side].clone();
+        act(store, db, write, gate, sending).await
+    }
+
+    /// The same two writes one after the other, each on its own side: the second sees all the
+    /// first wrote.
     async fn serially(&self, first: Act, second: Act) -> (Seen, Seen) {
-        let [a, b] = &self.sides;
-        let mut seen = Vec::new();
-        for (what, side) in [(first, a), (second, b)] {
-            let gate = Gate::new(1);
-            gate.arrive();
-            seen.push(act(side.0.clone(), side.1.clone(), what, gate, true).await);
+        let [first, second] = sent((first, second));
+        let first = Box::pin(self.alone(0, first, Sending::Alone)).await;
+        let second = Box::pin(self.alone(1, second, Sending::Alone)).await;
+        (first, second)
+    }
+
+    /// Sends again, alone, each write that was given no answer (docs/concurrency.md, "Retries
+    /// and timeouts"). `false` if one still has none, past its deadline again.
+    async fn send_again(&self, writes: [Sent; 2], seen: &(Seen, Seen)) -> bool {
+        let mut answered = true;
+        for (side, (write, seen)) in writes.into_iter().zip([&seen.0, &seen.1]).enumerate() {
+            let &Seen::GaveUp(why, _) = seen else {
+                continue;
+            };
+            let again = Box::pin(self.alone(side, write, Sending::Again(why))).await;
+            if let Seen::GaveUp(why, _) = again {
+                assert_eq!(why, GaveUp::TimedOut, "busy with nothing else writing");
+                answered = false;
+            }
         }
-        let second = seen.pop().unwrap();
-        (seen.pop().unwrap(), second)
+        answered
     }
 }
 
@@ -411,30 +493,13 @@ async fn race<S>(
     let Some(ring) = ring else {
         return BTreeMap::new();
     };
-    let mut orders = BTreeMap::new();
-    let mut gave_ups = GaveUps::default();
     let runs = races();
-    for n in 0..runs {
-        let scene = scene(&ring.store, n).await;
-        let (first, second) = real(&scene);
-        let seen = ring.once(first, second).await;
-        let gave_up = [&seen.0, &seen.1].into_iter().filter_map(|s| match s {
-            Seen::GaveUp(why, _) => Some(*why),
-            _ => None,
-        });
-        gave_ups.count(gave_up).await;
-        let order = order(&seen.0, &seen.1);
-        assert_ne!(order, Order::Skew, "{name}, run {n}: {seen:?}");
-        if let Err(why) = kept(&ring, &scene, Judge::Store).await {
-            panic!("{name}, run {n}, {order:?}, {seen:?}: {why}");
-        }
-        *orders.entry(order).or_default() += 1;
-    }
+    let (orders, gave_ups) = Box::pin(the_stores_races(&ring, name, &scene, &real, &kept)).await;
     let mut broken = 0;
     for n in runs..2 * runs {
-        let scene = scene(&ring.store, n).await;
-        let (first, second) = control(&scene);
-        let seen = ring.once(first, second).await;
+        let scene = Box::pin(scene(&ring.store, n)).await;
+        let writes = sent(control(&scene));
+        let seen = ring.once(&writes, [Sending::Racing; 2]).await;
         let order = order(&seen.0, &seen.1);
         assert_eq!(order, Order::Skew, "{name}'s control, run {n}: {seen:?}");
         let why = kept(&ring, &scene, Judge::Hand).await;
@@ -458,6 +523,54 @@ async fn race<S>(
     );
     gave_ups.report(name);
     orders
+}
+
+/// The store's two writes raced, [`races`] times as they fall and then once with each writer
+/// forced busy: the database keeps the rule after every one. Gives the orders of the first
+/// [`races`] and how often their writers gave up.
+async fn the_stores_races<S>(
+    ring: &Ring,
+    name: &str,
+    scene: &impl AsyncFn(&SurrealStore, u32) -> S,
+    real: &impl Fn(&S) -> (Act, Act),
+    kept: &impl AsyncFn(&Ring, &S, Judge) -> Result<(), String>,
+) -> (BTreeMap<Order, u32>, GaveUps) {
+    let runs = races();
+    let mut orders = BTreeMap::new();
+    let mut gave_ups = GaveUps::default();
+    let mut forced_gave_ups = GaveUps::default();
+    // The forced two take numbers past every other scene's, and aren't counted.
+    let forced = [
+        (2 * runs + 4, [Sending::ForcedBusy, Sending::Racing]),
+        (2 * runs + 5, [Sending::Racing, Sending::ForcedBusy]),
+    ];
+    for (n, sending) in (0..runs).map(|n| (n, [Sending::Racing; 2])).chain(forced) {
+        let scene = scene(&ring.store, n).await;
+        let writes = sent(real(&scene));
+        let seen = ring.once(&writes, sending).await;
+        let gave_up = [&seen.0, &seen.1].into_iter().filter_map(|s| match s {
+            Seen::GaveUp(why, _) => Some(*why),
+            _ => None,
+        });
+        let counted = sending == [Sending::Racing; 2];
+        let tally = if counted {
+            &mut gave_ups
+        } else {
+            &mut forced_gave_ups
+        };
+        tally.count(gave_up).await;
+        let order = order(&seen.0, &seen.1);
+        assert_ne!(order, Order::Skew, "{name}, run {n}: {seen:?}");
+        if ring.send_again(writes, &seen).await
+            && let Err(why) = kept(ring, &scene, Judge::Store).await
+        {
+            panic!("{name}, run {n}, {order:?}, {seen:?}: {why}");
+        }
+        if counted {
+            *orders.entry(order).or_default() += 1;
+        }
+    }
+    (orders, gave_ups)
 }
 
 /// Runs the store's two writes and then the control's one after the other, in each order the
@@ -1246,7 +1359,7 @@ fn two_defines_of_one_name_take_a_version_each() {
 
 /// "A run pins one version": a start that read version `n` commits beside a define of the next,
 /// without a conflict, and its run keeps the version it read. There is nothing to exclude, so
-/// there is no control.
+/// there is no control, and neither write may be answered busy: there is nothing to lose to.
 #[test]
 fn a_start_meeting_a_define_keeps_the_version_it_read() {
     run(|| async {
@@ -1255,8 +1368,8 @@ fn a_start_meeting_a_define_keeps_the_version_it_read() {
         };
         for n in 1..=races() {
             let task = create(&ring.store, "race").await;
-            let (start, define) = (Act::Start(task.clone()), Act::Define(pr()));
-            let seen = ring.once(start, define).await;
+            let writes = sent((Act::Start(task.clone()), Act::Define(pr())));
+            let seen = ring.once(&writes, [Sending::Racing; 2]).await;
             assert_eq!(seen, (Seen::Won(1), Seen::Won(1)), "run {n}");
             assert_eq!(stored_run(&ring, &task).await.version, n);
         }
@@ -1273,4 +1386,15 @@ fn the_order_names_who_came_first_and_the_skew() {
     assert_eq!(order(&Seen::Won(1), &Seen::Won(1)), Order::Skew);
     let busy = Seen::GaveUp(GaveUp::Busy, 4);
     assert_eq!(order(&busy, &Seen::Won(1)), Order::Unjudged);
+    assert_eq!(order(&Seen::Won(1), &busy), Order::Unjudged);
+    let late = Seen::GaveUp(GaveUp::TimedOut, 1);
+    assert_eq!(order(&late, &busy), Order::Unjudged);
+}
+
+/// Busy means a conflict, and a conflict means the other committed.
+#[test]
+#[should_panic(expected = "no order gives these answers")]
+fn busy_beside_no_commit_is_no_answer() {
+    let busy = Seen::GaveUp(GaveUp::Busy, 4);
+    let _ = order(&busy, &busy);
 }
