@@ -4898,6 +4898,22 @@ mod tests {
         assert_eq!((calm.key('e'), calm.on()), (Step::Stay, On::Overview));
     }
 
+    /// The graph reader is asked for the graphs of the tasks at a gate too: the server lists them
+    /// as neither ready nor claimed, and the reader has no definition to tell them by.
+    #[test]
+    fn the_graph_reader_is_asked_for_the_tasks_at_a_gate() {
+        let world = include_str!("../../tests/fixtures/procedures.json");
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(world).expect("a snapshot");
+        let at_ci: muster_core::TaskId = "mus-93".parse().expect("an id");
+        assert!(!view.snapshot.ready.contains(&at_ci), "mus-93 waits at ci");
+        let (ask, asked) = std::sync::mpsc::channel();
+        view.graph.ask = Some(ask);
+        view.key('2');
+        let (_, roots) = asked.try_recv().expect("the graph is asked for");
+        assert!(roots.contains(&at_ci), "{roots:?}");
+    }
+
     /// Whatever is on the screen, each key it shows does something there: the key rows are
     /// built from the table the keys act by, and so must be every other mention of one.
     #[test]
