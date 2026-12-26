@@ -59,8 +59,8 @@ fn lead(line: &str) -> usize {
 }
 
 /// The bytes of the YAML front matter `text` begins with, or 0: a rule, a `key:` right after it,
-/// and a closing rule with no blank line before it. The parser's own option for it takes any two rules of a plan for one, and
-/// the section between them with it.
+/// and a closing rule with no blank line before it. The parser's own option for it takes any two
+/// rules of a plan for one, and the section between them with it.
 fn front_matter(text: &str) -> usize {
     let mut lines = text.split_inclusive('\n');
     let mut end = match lines.next() {

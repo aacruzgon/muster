@@ -1,6 +1,7 @@
 //! `POST /v1/import` of a Beads file and of a Markdown plan, through the router.
 
 use axum::http::StatusCode;
+use futures_util::FutureExt as _;
 use muster_api::Method;
 use muster_core::ExitCode;
 use serde_json::{Value, json};
@@ -537,6 +538,7 @@ async fn a_section_between_two_rules_keeps_its_tasks() {
     // The same at the top of the file.
     for text in [
         "---\n## B\n- [ ] b\n\n---\n",
+        "---\n## B\n- [ ] b\n---\n",
         "---\nNote: soon\n\n- [ ] b\n\n---\n",
     ] {
         let (found, _) = plan(text).await;
@@ -804,6 +806,17 @@ async fn one_file_is_converted_at_a_time() {
     import(&app, "?from=markdown&project=p", PLAN)
         .await
         .expect(StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conversion_holds_its_turn_until_it_ends() {
+    let app = App::new();
+    let gate = app.state.conversions();
+    let free = || gate.turn().now_or_never().is_some_and(|turn| turn.is_ok());
+    assert!(free());
+    let during = gate.convert(|| Ok(free())).await.unwrap();
+    assert!(!during, "another file could be converted meanwhile");
+    assert!(free());
 }
 
 /// Each of these takes many times its size in memory, so it is refused as it is read: the line

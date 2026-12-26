@@ -73,16 +73,20 @@ pub(super) async fn import<S: Store + 'static>(
         (ImportFormat::Beads, Some(project)) => {
             let Write { ctx, body } =
                 extract_write(request, &state, MAX_IMPORT_BYTES, whole).await?;
-            let _turn = state.conversions().turn().await?;
-            let lines = beads::read(&body)?;
-            let made = beads::convert(lines, &ctx.agent, Draft::new(project, ctx.now))?;
+            let convert = || {
+                let lines = beads::read(&body)?;
+                beads::convert(lines, &ctx.agent, Draft::new(project, ctx.now))
+            };
+            let made = state.conversions().convert(convert).await?;
             (ctx, made.file, made.left_out)
         }
         (ImportFormat::Markdown, Some(project)) => {
             let Write { ctx, body } = extract_write(request, &state, MAX_PLAN_BYTES, whole).await?;
-            let _turn = state.conversions().turn().await?;
-            let plan = markdown::read(&body)?;
-            let made = markdown::convert(plan, Draft::new(project, ctx.now))?;
+            let convert = || {
+                let plan = markdown::read(&body)?;
+                markdown::convert(plan, Draft::new(project, ctx.now))
+            };
+            let made = state.conversions().convert(convert).await?;
             (ctx, made.file, made.left_out)
         }
     };
@@ -129,8 +133,13 @@ impl Default for ConversionGate {
 }
 
 impl ConversionGate {
-    /// A turn, held until the file is converted and what it took is freed. The import's
-    /// transaction runs without it.
+    /// Runs `convert` in a turn of its own, held until the file is converted and what reading it
+    /// took is freed. The import's transaction runs without it.
+    pub(super) async fn convert<T>(&self, convert: impl FnOnce() -> ApiResult<T>) -> ApiResult<T> {
+        let _turn = self.turn().await?;
+        convert()
+    }
+
     pub(super) async fn turn(&self) -> ApiResult<SemaphorePermit<'_>> {
         let busy = "too many files to import at once: try again";
         turn(&self.0, CONVERSION_WAIT, busy).await
