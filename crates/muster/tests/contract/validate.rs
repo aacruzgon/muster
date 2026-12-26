@@ -94,7 +94,9 @@ fn lint(document: &Value, schema: &Value, at: &str) -> Result<(), String> {
                     return fail(&format!("the validator doesn't know the format {value}"));
                 }
             }
-            "minLength" | "maxLength" | "minItems" | "maxProperties" => need(value.is_u64())?,
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "maxProperties" => {
+                need(value.is_u64())?;
+            }
             "minimum" | "maximum" => need(value.is_number())?,
             "uniqueItems" => need(value.is_boolean())?,
             "properties" => {
@@ -196,7 +198,7 @@ fn check(document: &Value, schema: &Value, instance: &Value, at: &str) -> Result
                     object_keyword(document, schema, keyword, value, object, at)?;
                 }
             }
-            "items" | "minItems" | "uniqueItems" => {
+            "items" | "minItems" | "maxItems" | "uniqueItems" => {
                 if let Some(items) = instance.as_array() {
                     array_keyword(document, keyword, value, items, at)?;
                 }
@@ -335,6 +337,12 @@ fn array_keyword(
             let bound = value.as_u64().ok_or("a minItems that isn't a number")?;
             if u64::try_from(items.len()).unwrap_or(u64::MAX) < bound {
                 return Err(format!("{at}: fewer than {bound} items"));
+            }
+        }
+        "maxItems" => {
+            let bound = value.as_u64().ok_or("a maxItems that isn't a number")?;
+            if u64::try_from(items.len()).unwrap_or(u64::MAX) > bound {
+                return Err(format!("{at}: more than {bound} items"));
             }
         }
         _ => {
@@ -644,7 +652,7 @@ mod tests {
                 "id": {"$ref": "#/components/schemas/Id"},
                 "n": {"type": ["integer", "null"], "minimum": 0, "maximum": 4},
                 "t": {"type": "string", "format": "date-time"},
-                "l": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "minItems": 1}
+                "l": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "minItems": 1, "maxItems": 2}
             }
         });
         let ok = json!({"id": "ab", "n": null, "t": "2026-01-01T00:00:00Z", "l": ["x"]});
@@ -658,6 +666,7 @@ mod tests {
             json!({"id": "ab", "t": "yesterday"}),
             json!({"id": "ab", "l": []}),
             json!({"id": "ab", "l": ["x", "x"]}),
+            json!({"id": "ab", "l": ["x", "y", "z"]}),
             json!([]),
         ] {
             assert!(validate(&doc, &schema, &bad).is_err(), "{bad}");

@@ -1,0 +1,15 @@
+{
+  "left_out": [
+    "1 agent, role and message records",
+    "1 deleted issues",
+    "1 ephemeral issues",
+    "1 memories",
+    "line 1: rl-9x2's blocks dependency on rl-gone, which isn't among the imported issues",
+    "line 6: rl-9x2 as another parent of rl-ice: the tasks are linked as related"
+  ],
+  "links": 8,
+  "notes": 1,
+  "procedures": 0,
+  "skipped_links": [],
+  "tasks": 10
+}

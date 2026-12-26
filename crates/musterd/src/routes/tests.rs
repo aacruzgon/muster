@@ -28,6 +28,7 @@ mod compression;
 mod errors;
 mod idempotency;
 mod import;
+mod import_files;
 mod indexed;
 mod reads;
 mod validation;

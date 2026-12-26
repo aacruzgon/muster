@@ -48,10 +48,13 @@ what to do and links to them.
   enforces ([Procedures](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md)):
   `muster procedure`, `muster step`, `muster decision`. A CLI or server from before them refuses
   the commands; check `muster procedure --help` and `muster procedure list --project P`.
-- **Not built yet.**
-  `muster import` takes only Muster's own export (`--from beads` isn't built). Check `muster --help` and the
-  [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
-  these; the docs describe them as designed.
+- **Starting a project from a plan:** `muster import plan.md --from markdown --project KEY` makes
+  a new project of a Markdown plan's checklists or numbered steps, and `--from beads` of a Beads
+  `issues.jsonl`
+  ([formats](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#importing-from-beads-or-a-plan)).
+- **The docs may describe what isn't built yet.** Check `muster --help` and the
+  [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration)
+  before relying on a command you haven't used.
 
 ## Rules for every agent
 

@@ -732,7 +732,12 @@ rex-agent spawn --account work [--require-quota] ...
   that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
 - **Workers can't kill by pattern.** A worker-only `PreToolUse` hook (`rex-agent hook guard`)
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
-  the worker to `kill <pid>` a pid it recorded. Added after `pkill -f '<pat>' -n` (on macOS
+  the worker to `kill <pid>` a pid it recorded. It reads the command as a shell would, so it sees
+  them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc into a shell, and behind
+  `timeout`, `env`, `nice`, `xargs` and the like; a command that only mentions one, in a quoted
+  string, a comment or a heredoc written to a file, passes. It still misses a kill inside a script
+  or `python3 -c`, through a variable, or in text piped into a shell. A command too large to read,
+  or one it can't read within 60 s, is refused. Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
 - **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a
