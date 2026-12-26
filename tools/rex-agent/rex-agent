@@ -3746,6 +3746,7 @@ _MAIN = {"main", "master"}
 _WRAPPERS = {  # commands, and shell words, that run the command after them
     "sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "xargs", "parallel",
     "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
+    "gtimeout", "taskpolicy", "arch", "systemd-run",
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
@@ -3759,17 +3760,34 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
     "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
     "caffeinate": {"-t", "-w"},
-    "xargs": {"-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s", "--max-args", "--max-procs",
-              "--delimiter", "--arg-file", "--max-chars"},
+    "gtimeout": {"-s", "--signal", "-k", "--kill-after"},
+    "taskpolicy": {"-c", "-d", "-g", "-l", "-p", "-t"},
+    "arch": {"-arch", "-d", "-e"},
+    "systemd-run": {
+        "-u", "--unit", "-p", "--property", "-E", "--setenv", "-H", "--host", "-M", "--machine",
+        "--description", "--slice", "--uid", "--gid", "--nice", "--working-directory",
+        "--service-type", "--on-active", "--on-boot", "--on-startup", "--on-unit-active",
+        "--on-unit-inactive", "--on-calendar", "--timer-property"},
+    "xargs": {"-I", "-J", "-n", "-P", "-R", "-S", "-L", "-d", "-a", "-E", "-s", "--max-args",
+              "--max-procs", "--delimiter", "--arg-file", "--max-chars"},
     "parallel": {"-j", "--jobs", "-I"},
     "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
            "--directory"},
 }
-_WRAPPER_ARGS = {"timeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # their own arguments first
+_WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh"}
+_KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
+_TEST_END = re.compile(r"\s\]\](?![^\s;&|()<>])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(\[\w*\])?\+?=")
 _REDIRECT = re.compile(r"<<<|<<-|<<|<>|<&|<|&>>|&>|>>|>&|>\||>")
-_HEREDOC_WORD = re.compile(r"[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\2")
+# A heredoc's closing word: 'any text', "any text" or a plain name, maybe after a backslash.
+_HEREDOC_WORD = re.compile(r"[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\\?)([A-Za-z_][\w.-]*))")
+# Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out lets
+# the command run, so past this many commands, or characters of text that another command runs,
+# the guard refuses it.
+_MOST_COMMANDS = 20000
+_MOST_TEXT = 2000000
+_unwrapped = _text_read = 0
 _ANSI_QUOTED = re.compile(r"((?:[^'\\]|\\.)*)'", re.S)  # the rest of $'...'
 
 
@@ -3806,14 +3824,28 @@ def _read_shell(t, i, closer, out, data=False):
     returns the index after the closer. With `data` (an array's words) only those run."""
     cmd, word, redirect, depth = _Command(), None, None, 0
     line, heredocs = [], []  # this line's commands, and the heredocs that start after it
+    cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
+    # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
+    ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
+
+    def begins(words):
+        return all(w in _KEYWORDS for w in words)
 
     def end_word():
-        nonlocal word, redirect
+        nonlocal cmd, word, redirect, cases, pattern, test
         if word is not None:
             if redirect == "<<<":
                 cmd.here.append(word)
             elif redirect is None:  # else a redirection's target
                 cmd.words.append(word)
+                if word == "]]":
+                    test = False
+                elif word == "[[" and begins(cmd.words[:-1]) and _TEST_END.search(t, i):
+                    test = True
+                elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(cmd.words[:-3]):
+                    cases, pattern, cmd = cases + 1, True, _Command()
+                elif word == "esac" and cases and begins(cmd.words[:-1]):
+                    cases, pattern = cases - 1, False
             word = redirect = None
 
     def end_command():
@@ -3837,9 +3869,20 @@ def _read_shell(t, i, closer, out, data=False):
 
     while i < len(t):
         c = t[i]
-        if c == closer and (c == "`" or not depth):
-            i += 1
-            break
+        if c == closer:
+            end_word()  # a closing esac counts
+            if c == "`" or not (depth or pattern or test):
+                i += 1
+                break
+        if pattern and c in "(|)\n":
+            end_word()  # an esac just before it ends the case: then it's an operator again
+            if pattern and c == ")":  # the pattern's end: its words ran nothing
+                cmd, pattern = _Command(), False
+                i += 1
+                continue
+            if pattern and not (c == "\n" and heredocs):  # a separator between a pattern's words
+                i += 1
+                continue
         if c == "\\":
             if t[i + 1:i + 2] != "\n":  # a continuation joins the lines
                 add(t[i + 1:i + 2])
@@ -3859,8 +3902,11 @@ def _read_shell(t, i, closer, out, data=False):
             j = substitute(t, i, 1 if c == "`" else 2, "`" if c == "`" else ")")
             add(t[i:j])
             i = j
-        elif c in " \t\r":
+        elif c in " \t\r" or (test and c == "\n"):
             end_word()
+            i += 1
+        elif test and c in ";&|()<>" and word != "]]":
+            add(c)
             i += 1
         elif c == "#" and word is None:  # a comment, up to the end of its line
             end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
@@ -3874,9 +3920,10 @@ def _read_shell(t, i, closer, out, data=False):
             end_word()
             i += len(op)
             m = _HEREDOC_WORD.match(t, i) if op in ("<<", "<<-") else None
+            delim = m and (m[1] or m[2] or m[4])
             # Only with its closing line: `$((1<<n))` isn't a heredoc.
-            if m and re.compile(r"(?m)^\t*%s(?=[ \t]*$|\))" % re.escape(m[3])).search(t, m.end()):
-                heredocs.append((m[3], bool(m[1] or m[2]), op == "<<-"))
+            if m and re.compile(r"(?m)^\t*%s%s" % (re.escape(delim), ends)).search(t, m.end()):
+                heredocs.append((delim, not m[4] or bool(m[3]), op == "<<-"))
                 i = m.end()
             else:
                 redirect = op
@@ -3884,8 +3931,8 @@ def _read_shell(t, i, closer, out, data=False):
             end_command()
             i += 1
             for delim, quoted, tabs in heredocs:
-                end = re.compile(r"(?m)^%s%s(?=[ \t]*$|\))" % (r"\t*" if tabs else "",
-                                                              re.escape(delim))).search(t, i)
+                end = re.compile(r"(?m)^%s%s%s" % (r"\t*" if tabs else "", re.escape(delim),
+                                                   ends)).search(t, i)
                 body = t[i:end.start() if end else len(t)]
                 i = end.end() if end else len(t)
                 if any(_reads_stdin_as_script(c) for c in _unwrap_all(line)):
@@ -3897,6 +3944,10 @@ def _read_shell(t, i, closer, out, data=False):
             if not data:
                 out.extend(line)
             line = []
+        elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
+            end_command()
+            pattern = True
+            i += 3 if t.startswith(";;&", i) else 2
         elif c in ";&|()":
             if c == "(":
                 depth += 1
@@ -3914,11 +3965,15 @@ def _read_shell(t, i, closer, out, data=False):
 
 
 def _ssh_command(words):
-    """The words after the host of an `ssh`: what a shell there runs."""
-    rest = words[1:]
-    while rest and rest[0].startswith("-"):
-        rest = rest[2 if _takes_next(rest[0], {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}) else 1:]
-    return rest[1:]
+    """The words after the host of an `ssh`, and after the options that may follow it: what a
+    shell there runs."""
+    def options_skipped(rest):
+        while rest and rest[0].startswith("-"):
+            takes = _takes_next(rest[0], {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"})
+            rest = rest[2 if takes else 1:]
+        return rest
+
+    return options_skipped(options_skipped(words[1:])[1:])
 
 
 def _reads_stdin_as_script(cmd):
@@ -3956,6 +4011,10 @@ def _unwrap(cmd, wrappers=()):
     """The commands one simple command really runs: without the wrappers (sudo, env, timeout, ...)
     and their arguments, `uv run`, `function NAME` and VAR=value assignments, and, for the text a
     shell, eval, ssh and the like run, the commands in that text."""
+    global _unwrapped
+    _unwrapped += 1
+    if _unwrapped > _MOST_COMMANDS:
+        raise RecursionError("too many commands to read")
     seg, wrapped, own, seen = cmd.words, None, 0, set(wrappers)
     while seg:
         word = seg[0]
@@ -3977,7 +4036,7 @@ def _unwrap(cmd, wrappers=()):
             return []  # `command -v NAME` only looks NAME up
         elif wrapped == "flock" and word in ("-c", "--command"):
             return _commands(" ".join(seg[1:2]), seen)
-        elif _takes_next(word, _WRAPPER_VALUES.get(wrapped, ())):
+        elif _takes_next(word, _WRAPPER_VALUES.get(wrapped, ())) and word != "-arm64e":
             seg = seg[2:]
         elif _ASSIGNMENT.match(word) or word.startswith("-"):
             seg = seg[1:]
@@ -4011,10 +4070,14 @@ def _unwrap(cmd, wrappers=()):
     if prog == "ssh":
         out += _commands(" ".join(_ssh_command(seg)), seen)
     elif prog == "find":
-        for k, word in enumerate(seg):
-            if word in ("-exec", "-execdir", "-ok", "-okdir"):
+        k = 1
+        while k < len(seg):
+            if seg[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                # It takes every word up to ; or +, a further -exec among them included.
                 end = next((j for j in range(k + 1, len(seg)) if seg[j] in (";", "+")), len(seg))
                 out += _unwrap(_Command(seg[k + 1:end], cmd.subs), seen | {"find"})
+                k = end
+            k += 1
     elif prog == "rex" and "--" in seg and "run" in seg[:seg.index("--")]:
         out += _unwrap(_Command(seg[seg.index("--") + 1:], cmd.subs), seen)
     if _reads_stdin_as_script(me):
@@ -4026,8 +4089,16 @@ def _unwrap_all(commands, wrappers=()):
     return [c for cmd in commands for c in _unwrap(cmd, wrappers)]
 
 
-def _commands(command, wrappers=()):
-    """The simple commands a shell command line runs, unwrapped: see _unwrap."""
+def _commands(command, wrappers=None):
+    """The simple commands a shell command line runs, unwrapped: see _unwrap, which passes its
+    WRAPPERS for the text a command runs."""
+    global _unwrapped, _text_read
+    if wrappers is None:
+        _unwrapped, _text_read, wrappers = 0, 0, ()
+    else:
+        _text_read += len(command or "")
+        if _text_read > _MOST_TEXT:
+            raise RecursionError("too much text to read")
     out = []
     _read_shell(command or "", 0, None, out)
     return _unwrap_all(out, wrappers)

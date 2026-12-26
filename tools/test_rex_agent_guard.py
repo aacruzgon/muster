@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 import test_rex_agent_codex_launch as launch
@@ -35,6 +36,17 @@ WRAPPED = (
     "bash <<'EOF'\n{}\nEOF", "cat <<EOF | sh -s\n{}\nEOF", "bash <<-EOF\n\t{}\n\tEOF",
     "bash <<< '{}'", "ssh pc '{}'", 'ssh -i key pc "cd /r; {}"', "ssh pc <<'EOF'\n{}\nEOF",
     "rex run --focus=false -- {}",
+    "gtimeout 5 {}", "taskpolicy -b {}", "taskpolicy -c utility {}", "arch -x86_64 {}",
+    "arch -arm64e {}", "arch -arch arm64 {}", "systemd-run --user --scope -p Nice=19 {}",
+    "systemd-run --user --unit x --collect {}", "echo 1 | xargs -J % {}", "ssh pc -p 22 '{}'",
+    "parallel -P 4 {}", 'echo "$(case x in a) {};; esac)"', "echo $(case x in a) {};; esac)",
+    'echo "$(case x in (a|b) : ;; *) {} ;; esac)"', 'echo "$(case x in\na) :\n;;\nesac)"; {}',
+    "case x in a) :;& b) {};;& esac", "[[ -n $x ]] && {}", "[[ a < b || (c) ]]; {}",
+    "cat <<'END OF FILE'\nit's\nEND OF FILE\n{}", 'cat <<"!"\nit\'s\n!\n{}',
+    "x=`cat <<EOF\nit's\nEOF`\n{}",
+    "case x in a) cat <<EOF ;;\nsay \"\nEOF\nesac\n{}", 'echo "$([[ a =~ (b) ]] && {})"',
+    "case x in a) :;; esac\n{}", "case x in a) :;;\nesac\n{}", "case x in\nesac\n{}",
+    "case x in a) :;; esac|{}", 'echo "$( (case x in a) :;; esac) )"; {}',
     "cargo test # it's done\n{}", "echo a#b; {}", ">log {}", "2>/dev/null {}", "{} 2>&1 | tail",
     "git status && \\\n{}", "echo $((1<<2))\n{}", "cat <<EOF\ntext\nEOF\n{}",
     "cat <<EOF && {}\ntext\nEOF", 'git commit -m "$(cat <<\'EOF\'\n)"\nEOF\n)"; {}',
@@ -77,6 +89,12 @@ ORDINARY = (
     "kill -1 1234", "kill %1", "sleep 5 & kill $!", "ps -p 123 -o command=", "pgrep -af x",
     "pgrep x | xargs -r ps -o pid=", "lsof -t -i :80 | xargs ls", "echo $((1<<2))",
     "cat <<EOF > f\n$(pgrep x)\nEOF\nkill 123",
+    "x=`cat <<'EOF'\npkill y\nEOF`",
+    "[[ $x =~ ^(pkill|killall)$ ]] && ls", "[[ $x == a || $x =~ (pkill) ]]",
+    "case $c in pkill) ls;; esac", "case $c in\n  ls) ;;\n  pkill|killall) ls ;;\nesac",
+    "case $c in (pkill) ls;; a | killall) ;; esac", "cat <<'END OF FILE'\npkill x\nEND OF FILE",
+    "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",
+    "ssh pc -p 22 'grep pkill f'", "echo case x in; ls", "echo '[[' ; ls",
     'echo "it\'s"; ls', "echo 'unterminated",
 )
 
@@ -121,7 +139,7 @@ class GuardShellTest(launch.Base):
         # One of each rule, in every place. Under xargs or find, any kill is "xargs kill".
         for what, command in cases()({k: v[:1] for k, v in KILLS.items()}):
             found = self.ra.kill_rule(command)
-            under_search = command.startswith(("xargs", "echo 1 | xargs", "find "))
+            under_search = command.startswith(("xargs", "echo 1 | xargs", "parallel ", "find "))
             self.assertIn(found, (what, "xargs kill") if under_search else (what,), command)
 
     def test_pkill_and_killall_are_caught_in_every_place(self):
@@ -143,6 +161,37 @@ class GuardShellTest(launch.Base):
 
     def test_a_command_too_deep_to_read_is_refused(self):
         self.assertIn("too deeply", self.ra.guard_reason("eval " * 3000 + "ls", self.tmp.name))
+
+    def test_a_command_too_long_to_read_is_refused_in_time(self):
+        long = "echo " + "a " * 50000
+        for before, inner, after, why in (
+                ('eval "$(', "ls", ')"', "too deeply"), ('sh -c "$(', "ls", ')"', "too deeply"),
+                ('eval "$(', long, ')"', "too deeply"),  # few commands, much text
+                ("find . -exec ", "ls", "", "pkill/killall")):  # read once per level
+            depth = 12 if inner == long else 40
+            command = before * depth + inner + after * depth + "; pkill x"
+            start = time.monotonic()
+            self.assertIn(why, self.ra.guard_reason(command, self.tmp.name), before)
+            self.assertLess(time.monotonic() - start, 10, before)
+
+    def test_a_command_of_too_many_commands_is_refused(self):
+        self.assertIn("too deeply", self.ra.guard_reason("a;" * 20001, self.tmp.name))
+        self.assertIsNone(self.ra.guard_reason("a;" * 2000, self.tmp.name))
+
+    def test_a_heredoc_ends_only_at_its_own_line(self):
+        for line in ("EOF ", "EOF) x", "EOFx", " EOF"):
+            self.assertIsNone(self.ra.kill_rule("cat > f <<'EOF'\n%s\npkill x\nEOF" % line), line)
+            self.assertEqual(self.ra.kill_rule("cat <<'EOF'\n%s\nsay \"hi\nEOF\npkill x" % line),
+                             "pkill/killall", line)
+        self.assertEqual(self.ra.kill_rule("x=$(cat <<'EOF'\nit's\nEOF)\npkill x"), "pkill/killall")
+        self.assertEqual(self.ra.kill_rule("x=`cat <<'EOF'\nsay \"hi\nEOF`\npkill x"), "pkill/killall")
+
+    def test_places_only_one_line_of_the_reader_sees(self):
+        for command in ('echo "$( (ls); pkill x)"', "PATH+=:/x pkill x", "ssh -i key pc pkill x",
+                        "cat <<-EOF\n\tit's\n\tEOF\npkill x"):
+            self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
+        for command in ("ls # a; pkill x", "# don't; pkill x\nls # isn't"):
+            self.assertIsNone(self.ra.kill_rule(command), command)
 
     def test_only_a_rename_that_runs_is_refused(self):
         for command in ("rex session rename x", "rex -S pc session rename x",
