@@ -48,7 +48,9 @@ WRAPPED = (
     "coproc N {{ {}; }}", "coproc N while :; do {}; done", "[[ -n $x ]]>f\n{}",
     "[[ -n $x ]]; {}", "( [[ -n $x ]])\n{}", 'echo "$([[ -n $x ]])"; {}', "case x in(a) :;; esac\n{}",
     "[[(-n $x) ]]\n{}", "[[\n-n $x ]]\n{}",
-    "echo [[; {}; echo ]]", "echo case x in; {}",
+    "echo [[; {}; echo ]]", "echo case x in; {}", "echo $#; {}",
+    "coproc {}", "coproc N while {}; do :; done", 'echo "$(case x in(a) :;; esac)"; {}',
+    "cat <<a\nx\na\n((1<<a))\n{}",
     'echo "$(case x in a) echo esac\n;; b) {};; esac)"',
     "cat <<'END OF FILE'\nit's\nEND OF FILE\n{}", 'cat <<"!"\nit\'s\n!\n{}',
     "x=`cat <<EOF\nit's\nEOF`\n{}",
@@ -217,6 +219,7 @@ class GuardShellTest(launch.Base):
         flags = "ssh " + "-t " * 2000 + "pc x " + "<<a " * 140 + "\n" + "a\n" * 140
         for command in ('eval "$(' * 5 + flags + ')"' * 5,  # the second audit's: minutes
                         "cat " + "<<a " * 25000,
+                        "ssh " + "-t " * 66000 + "pc x",
                         "".join("cat <<a%d\nx\na%d\n" % (i, i) for i in range(5000)),
                         "echo " + "a" * 1000000):
             start = time.monotonic()
