@@ -2543,6 +2543,49 @@ async fn exercise_list_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorde
     .await;
 }
 
+/// A Beads file and a Markdown plan, each into a project of its own on the real database, and
+/// each line of the first against the schema `openapi.yaml` gives it.
+async fn check_converted_imports(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    let beads = include_str!("../../../tests/fixtures/import/beads.jsonl");
+    let plan = include_str!("../../../tests/fixtures/import/plan.md");
+    let line =
+        "/paths/~1v1~1import/post/requestBody/content/application~1x-beads-ndjson/itemSchema";
+    for issue in beads.lines().filter(|line| !line.contains("\"memory\"")) {
+        let issue: Value = serde_json::from_str(issue).unwrap();
+        validate_json(CONTRACT.validator(line), &issue, "a Beads issue").unwrap();
+    }
+    for (query, media, body, tasks, links) in [
+        (
+            "from=beads&project=frombeads",
+            "application/x-beads-ndjson",
+            beads,
+            10,
+            8,
+        ),
+        (
+            "from=markdown&project=fromplan",
+            "text/markdown",
+            plan,
+            10,
+            11,
+        ),
+    ] {
+        let request = Req::post(format!("/v1/import?{query}"))
+            .key(srv.fresh_key())
+            .header("content-type", media)
+            .raw(body);
+        let reply = srv
+            .check("importTasks", request, StatusCode::OK, Some(rec))
+            .await
+            .json();
+        assert_eq!(
+            (&reply["tasks"], &reply["links"]),
+            (&json!(tasks), &json!(links))
+        );
+        assert!(!reply["left_out"].as_array().unwrap().is_empty(), "{reply}");
+    }
+}
+
 async fn exercise_unimplemented_error_paths(
     srv: &LiveServer,
     rec: &mut CoverageRecorder,
@@ -2610,6 +2653,7 @@ async fn exercise_unimplemented_error_paths(
         Some(rec),
     )
     .await;
+    check_converted_imports(srv, rec).await;
 
     // The remaining stubs still validate authentication and their Problem responses.
     for (op_id, status, _) in UNIMPLEMENTED_SUCCESS {

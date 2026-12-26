@@ -2014,10 +2014,12 @@ impl Store for SurrealStore {
 
     async fn check_gate(
         &self,
+        agent: &muster_core::AgentId,
+        launcher: Option<&str>,
         task: &TaskId,
         step: &str,
     ) -> StoreResult<Result<(), muster_core::GateError>> {
-        crate::run::check_step_gate(self, task, step).await
+        crate::run::check_step_gate(self, agent, launcher, task, step).await
     }
 
     async fn raise_decision(
@@ -3314,7 +3316,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:18 SET name = '0018_future', applied_at = time::now()",
+                "CREATE schema_migration:19 SET name = '0019_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -3325,14 +3327,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(18),
-                        binary: crate::SchemaVersion(17),
+                        database: crate::SchemaVersion(19),
+                        binary: crate::SchemaVersion(18),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:18; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:19; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3869,7 +3871,8 @@ pub(crate) mod tests {
                     "0014_search_index_cap",
                     "0015_notice_detail",
                     "0016_claim_lease",
-                    "0017_background_by_time"
+                    "0017_background_by_time",
+                    "0018_task_created_by"
                 ]
             );
             let denied = conn

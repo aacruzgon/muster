@@ -1275,10 +1275,13 @@ pub trait Store: Send + Sync {
         procedure::pending("report_step")
     }
 
-    /// Whether the run is at `step` with every earlier gate passed for its current head
-    /// ([`muster_core::check_gate`]), and why not. It reads one snapshot and writes nothing.
+    /// Whether the run is at `step` with every earlier gate passed for its current head, and
+    /// `agent`, started by `launcher` if any, may report it ([`muster_core::check_gate`]), and
+    /// why not. It reads one snapshot and writes nothing.
     fn check_gate(
         &self,
+        _agent: &AgentId,
+        _launcher: Option<&str>,
         _task: &TaskId,
         _step: &str,
     ) -> impl Future<Output = StoreResult<Result<(), GateError>>> + Send {

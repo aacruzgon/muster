@@ -647,6 +647,7 @@ pub struct AppState<S> {
     reports: Arc<routes::Reports>,
     searches: Arc<routes::SearchGate>,
     pages: Arc<routes::PageGate>,
+    conversions: Arc<routes::ConversionGate>,
     search: Arc<search_index::Indexer>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -666,6 +667,7 @@ impl<S> Clone for AppState<S> {
             reports: Arc::clone(&self.reports),
             searches: Arc::clone(&self.searches),
             pages: Arc::clone(&self.pages),
+            conversions: Arc::clone(&self.conversions),
             search: Arc::clone(&self.search),
             stopping: Arc::clone(&self.stopping),
         }
@@ -698,6 +700,7 @@ impl<S> AppState<S> {
             reports: Arc::default(),
             searches: Arc::default(),
             pages: Arc::default(),
+            conversions: Arc::default(),
             search,
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
@@ -781,6 +784,11 @@ impl<S> AppState<S> {
     /// The shared cap on task lists and task histories.
     pub(crate) fn pages(&self) -> &routes::PageGate {
         &self.pages
+    }
+
+    /// The turn a file takes to be converted for an import.
+    pub(crate) fn conversions(&self) -> &routes::ConversionGate {
+        &self.conversions
     }
 
     /// The shared vitals.

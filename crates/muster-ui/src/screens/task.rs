@@ -211,6 +211,11 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
             Pen::bold(Ink::Fg).on(Ink::WarnBg),
         ));
     }
+    // Last, so that a narrow pane drops it before the verdict: the chain's `created` step names
+    // the creator too, for an imported task as well.
+    if let Some(by) = &t.created_by {
+        items.push((format!("created by {by}"), Pen::new(Ink::Fg2)));
+    }
     chips(c, x + 2, y + 1, w.saturating_sub(2), &items);
     if let Some(why) = &p.failure {
         c.text_in(
@@ -566,14 +571,14 @@ fn step(m: &Model<'_>, c: &mut Canvas, s: &Step, x: u16, y: u16, w: u16) {
         Pen::new(s.source.ink()),
     );
     let detail_w = u16::try_from(width(&s.detail)).unwrap_or(0).min(w / 3);
-    c.text_in(
+    let at = c.text_in(
         x + 3,
         y,
         &s.what,
         w.saturating_sub(detail_w + 5),
         Pen::bold(s.ink),
     );
-    right(c, x + 3, x + w, y, &s.detail, Pen::new(Ink::Fg3));
+    right(c, at + 1, x + w, y, &s.detail, Pen::new(Ink::Fg3));
     let who = if s.who.is_empty() {
         m.clock(s.at)
     } else {
@@ -821,7 +826,8 @@ fn lane(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) -
             let at = from + span * i / 4;
             let cell =
                 lx + u16::try_from(share_cell(f64::from(i) / 4.0, usize::from(lw))).unwrap_or(0);
-            let words = m.clock(at);
+            // The lane is drawn to the end of the minute, which isn't yet.
+            let words = m.clock(at.min(m.now));
             let ww = u16::try_from(width(&words)).unwrap_or(0);
             let start = if i == 4 {
                 cell.saturating_sub(ww)
@@ -920,6 +926,9 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
             Pen::new(Ink::Fg2),
         ),
     ]);
+    if let Some(by) = &t.created_by {
+        l.text(format!("created by {by}"), Pen::new(Ink::Fg2));
+    }
     let mut ladder = vec![("evidence ".to_owned(), Pen::new(Ink::Fg2))];
     ladder.extend(text_runs(
         &Graphic::Ladder { rungs: p.rungs },
@@ -1119,7 +1128,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
     l.add(&lane);
     if let (Some(from), Some(to)) = (p.lane.from, p.lane.to) {
         l.text(
-            format!("{} → {}", m.clock(from), m.clock(to)),
+            format!("{} → {}", m.clock(from), m.clock(to.min(m.now))),
             Pen::new(Ink::Fg3),
         );
     }

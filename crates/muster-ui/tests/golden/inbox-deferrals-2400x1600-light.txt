@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  12:42:08
+  ◆ 2 need you    interrupts this hour 0 of 4 · queued 2 · shelving: not built    push: rex
+
+ SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION tiers not applied ────────────────────────────────────────    YOUR ATTENTION BUDGET default ─────────────────────────
+                                                                                                                   interrupts
+                                                                                                                   per hour    0 used of 4 · ISA-18.2 manageable ≈ 6/h
+
+                                                                                                                   mix, unread high                                 0%   0
+ ?                          2                          2                          0                                            medium                             100%   2
+ events                     notices                    queued                     interrupts                                   low                                  0%   0
+ Muster recorded            written to you             tier · not applied         tier · not applied                           bar = actual · tick = target (EEMUA 191: …
+ notices to every inbox: not available yet
+                                                                                                                   floods      none · over 10 in 10 min is shown as one …
+                                                                                                                   chatter     none · a check changing 3× in 10 min is h…
+
+ RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built ────────────────────────────────────────────  │ EVERY INBOX muster_inbox_unread ───────────────────────
+ kind                    first to*      reaches you when             you respond       shelve*    tier           │ not available: /metrics has no unread count
+ ◆ blocked on person     orchestrator   it can't decide it (names y… answer, unblock   no         QUEUE          │ push target and last push per agent: not available yet
+ ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │ · the API keeps them the agent's own (DESIGN.md §8,
+ ▲ health warn           orchestrator   still warn at your next look schedule          yes        QUEUE          │ item 6)
+ ✕ expired               orchestrator   twice in 6 h, same task      look at the work… yes        QUEUE          │
+ ● orchestrator silent   UI rule        10 m silent with work waiti… open its pane     no         INTERRUPT      │ SHELVED AND SCHEDULED ─────────────────────────────────
+ ● can't vouch           UI rule        30 s without an answer       muster doctor     no         SCREEN         │ ◷ mus-133 deferred work 1         Dec 10 18:30 deferral
+ · health ok · blocked   orchestrator   never: a recovery, a task's… —                 —          RECORD         │ ◷ mus-132 deferred work 0     2027-01-07 12:42 deferral
+ · lease_expiring etc.   the holder     never: the holder's own      —                 —          RECORD         │ ◷ uwb-150 field test, lab B         2027-02-01 deferral
+ · ready/claimed/closed  orchestrator   never: debrief only          —                 —          RECORD         │ ◷ mus-97 Gate 3 dry run             2027-06-30 deferral
+ ◆ ask · later           orchestrator   escalated, or due in < 30 m  answer            no         QUEUE          │ not available yet · shelving, which expires and record…
+ ◆ close gate · later    orchestrator   evidence short after 2 tries approve, reopen   no         QUEUE          │
+ ▲ no_progress · later   orchestrator   second time for a claim      look              yes        AMBIENT        │
+ tiers, not applied: INTERRUPT would push now · QUEUE would wait for your next look                              │
+ * Design, not built: shelving, and the routing in gray under first to (a holder's own notices do go to it       │
+ alone). musterd pushes each notice by your push target's own settings, whatever its tier; a webhook's quiet     │
+ hours hold a health fail unless it sets quiet_allow_health_fail. Gray rows are kinds /v1 doesn't write yet.     │
+ Every item needs a response, or it is not sent: the design's rule. AMBIENT strips and vitals · RECORD debrief   │
+ only.                                                                                                           │
+                                                                                                                 │
+ YOUR INBOX 2 unread as 2 items · read to #40 · ✓ reads to there ────────────────────────────────── ✓ all read   │
+ ◆ #42 11:38 blocked   uwb-142 · Need measured heights of anchors 3 and 4; the…  queue · still blocked on you ✓  │
+ ◆ #41 12:16 blocked   mus-61 · read_password: strip every trailing newline (D…  queue · still blocked on you ✓  │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+  j k  move    ↵  open    n  next unread    m  read to here    M  all read    t  text form    r  read now    q  quit                                             at @inbox

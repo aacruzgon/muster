@@ -390,6 +390,12 @@ async fn every_procedure_operation_answers_as_its_schema_says() {
         .await;
     assert_eq!(answered["answered_by"], json!(PERSON));
     assert_eq!(gate("merge").await, json!({"allowed": true}));
+    let path = "/tasks/uwb-1/procedure/gate/merge";
+    let authors = rig.call(WORKER, "checkGate", path, None, 200).await;
+    assert_eq!(
+        authors,
+        json!({"allowed": false, "reason": "an author can't give this verdict"})
+    );
 
     let merged = rig.report(ORCH, "uwb-1", "merge", green, 200).await;
     assert_eq!(
@@ -418,6 +424,39 @@ async fn every_procedure_operation_answers_as_its_schema_says() {
         .await;
     assert_eq!(detached["procedure"]["ended"], json!("detached"));
     assert_eq!(rig.show("uwb-3").await["status"], json!("open"));
+}
+
+/// The gate takes its caller from the request, as a report does: its name, and its launcher, so
+/// one that calls itself `human` from a launcher is no person there either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_only_a_person_passes_is_shut_to_a_launched_caller() {
+    let Some(rig) = rig().await else {
+        return;
+    };
+    let signed = json!({"name": "signed", "step": [
+        {"name": "go", "kind": "work", "next": "sign"},
+        {"name": "sign", "kind": "record", "by": "person"}
+    ]});
+    let procedures = "/projects/uwb/procedures";
+    rig.call(ORCH, "defineProcedure", procedures, Some(signed), 200)
+        .await;
+    let task = json!({"project": "uwb", "title": "x", "procedure": "signed"});
+    rig.call(ORCH, "createTask", "/tasks", Some(task), 201)
+        .await;
+    let done = json!({"outcome": "pass", "report": "done", "force": true});
+    rig.report(ORCH, "uwb-1", "go", done, 200).await;
+    let shut = json!({"allowed": false, "reason": "the caller may not report this step"});
+    for (who, launcher, answer) in [
+        (PERSON, None, json!({"allowed": true})),
+        (PERSON, Some("rex-agent"), shut.clone()),
+        (ORCH, None, shut),
+    ] {
+        let path = "/tasks/uwb-1/procedure/gate/sign";
+        let asked = rig
+            .call_from(who, launcher, "checkGate", path, None, 200)
+            .await;
+        assert_eq!(asked, answer, "{who} {launcher:?}");
+    }
 }
 
 /// A pass of a `task` step the run isn't at, without the token of that step's task, is refused

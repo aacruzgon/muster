@@ -286,6 +286,7 @@ fn a_create_numbers_from_the_project_and_records_a_created_event() {
         assert_eq!(task.status(), Status::Open);
         assert_eq!(task.claim(), None);
         assert_eq!(task.last_claim(), None);
+        assert_eq!(task.created_by, Some(AGENT.parse().unwrap()));
         assert_eq!(task.rev.get(), 1);
         assert_eq!(next_number(&server, &uwb).await, 2);
 
@@ -313,6 +314,35 @@ fn a_create_numbers_from_the_project_and_records_a_created_event() {
             assert_eq!(t.id.number.get(), n);
         }
         assert_eq!(next_number(&server, &uwb).await, 12);
+    });
+}
+
+/// The creator is whoever sent the create, and another agent's edit leaves it alone.
+#[test]
+fn a_task_keeps_its_creator_through_another_agents_edit() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let uwb = seed_project(&server, "uwb").await;
+        let made = store
+            .create_task(&ctx_as("debian:opener"), new_task(&uwb, "relay"), &response)
+            .await;
+        let id = fresh(made.unwrap()).id;
+        let patch = TaskPatch {
+            priority: Some(Priority::URGENT),
+            ..TaskPatch::default()
+        };
+        let edited = store
+            .edit_task(&ctx(), &id, patch, EditGuard::RespectClaim, &response)
+            .await;
+        let opener = Some("debian:opener".parse().unwrap());
+        assert_eq!(fresh(edited.unwrap()).created_by, opener);
+        assert_eq!(store.task(&id).await.unwrap().created_by, opener);
+        // The schema refuses a change of it.
+        let forged = format!("UPDATE {} SET created_by = 'mac:forger'", record(&id));
+        assert!(server.sql(&forged).await.is_err());
+        assert_eq!(store.task(&id).await.unwrap().created_by, opener);
     });
 }
 

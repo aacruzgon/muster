@@ -185,6 +185,27 @@ An event too large for the archive job, saved by hand
 `archive-event-<ID>.json.age` with `archive-event-<ID>.manifest.json`, which gives its `file` and
 `sha256`, all that the copy to the P7 needs.
 
+Monthly table compaction receipt (`compaction.json`, written by `archive-events` after
+`ALTER TABLE task COMPACT; ALTER TABLE note COMPACT;`, read by `muster doctor`):
+
+```json
+{
+  "duration_seconds": 62.14,
+  "tables": ["task", "note"],
+  "time": "2026-12-09T02:01:02Z"
+}
+```
+
+When an attempt fails, is skipped or is stopped by a signal, `archive-events` preserves any
+earlier successful `time`, `duration_seconds` and `tables` (or writes `"time": null` if no run
+has succeeded yet) and adds `last_attempt` (`time`, `status`, `detail`) so `muster doctor`
+warns immediately; the next successful compaction clears `last_attempt`. `archive-events` and `muster-backup` share
+`.backup.lock` in `MUSTER_EXPORT_DIR` to serialize compaction with the hourly export
+(`archive-events` retries the lock every 5 s for up to 10 minutes before skipping; if compaction
+exceeds `MUSTER_COMPACT_TIMEOUT` or is stopped, SurrealDB finishes its in-flight compaction in
+the background after the lock is released). Neither file is copied to the P7 or pruned by
+retention.
+
 ## Tests
 
 ```sh

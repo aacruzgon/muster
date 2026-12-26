@@ -13,7 +13,7 @@ python3 -I tools/backlog-to-muster --issues issues.json ...    # or reads `gh is
 
 ### What it writes
 
-The file is Muster's export format, one `ExportLine` per line ([CLI and API](../docs/cli-and-api.md#the-http-api)), which `muster import --from muster` will read once it is built (Phase 4): a `project` line, then `task` lines, then `link` lines, sorted, with sorted keys and no spaces.
+The file is Muster's export format, one `ExportLine` per line ([CLI and API](../docs/cli-and-api.md#the-http-api)), which `muster import` reads: a `project` line, then `task` lines, then `link` lines, sorted, with sorted keys and no spaces.
 
 | Source | Becomes |
 | --- | --- |
@@ -61,7 +61,7 @@ The output has no clock in it: a row's `created_at` is `--stamp` (default `2026-
 
 ## `load-backlog`
 
-`muster import` isn't built (roadmap Phase 4): today it exits 1, and `POST /v1/import` answers that it isn't built. `load-backlog` stands in for it for this one file, with `muster project add`, `muster create` and `muster link`, against the server the CLI's `config.toml` names ([Configuration](../docs/operations.md#configuration)). From the repository's checkout:
+`muster import` only creates new projects. `load-backlog` adds this one file to a project that may already be there, with `muster project add`, `muster create` and `muster link`, against the server the CLI's `config.toml` names ([Configuration](../docs/operations.md#configuration)). From the repository's checkout:
 
 ```sh
 python3 -I tools/backlog-to-muster -o backlog.jsonl
@@ -77,9 +77,20 @@ muster ready
 - `created_at` is the time of the load; the format's own times are kept only by `import`.
 - `--muster PATH` (or `MUSTER_BIN`) names the CLI.
 
+## `merge-pr`
+
+The orchestrator's merge of a task that follows [the `pr` procedure](../docs/procedures.md#the-pr-lifecycle), once [the merge rule](../docs/development/pull-requests.md#the-merge-rule) holds. From the repository's checkout:
+
+```sh
+tools/merge-pr muster-9 --dry-run      # asks the gate and GitHub, merges nothing
+tools/merge-pr muster-9                # --agent NAME where MUSTER_AGENT isn't set
+```
+
+It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. Once GitHub says that the pull request is merged and the task's issue closed, it records that too, the run's last step, which closes the task. It closes no issue: if the merge left the issue open, close it and run the script again. Run it again too if it stopped anywhere after the merge: it only does what is left, and says so when nothing is. A task with no run is refused, and is merged with `gh pr merge` as before. It refuses a worker (`MUSTER_LAUNCHER`, `REX_AGENT_RUN` or `MUSTER_TASK` is set) before it merges, whatever kind of agent it is; `musterd`'s gate refuses an author of the change, by its machine and name; and `rex-agent`'s guard hook refuses the command, as it does `gh pr merge`.
+
 ## `rex-agent`
 
-Runs Claude Code, Codex and agy workers in Rex tabs and starts them on Muster tasks (`spawn --task`). Unlike the scripts above, it is for every user of Muster with Rex, not only this repository: [`rex-agent/`](rex-agent/README.md) holds the script, its skill, its settings and an installer.
+Runs Claude Code, Codex and agy workers in Rex tabs and starts them on Muster tasks (`spawn --task`). Unlike the scripts above, it is for every user of Muster with Rex, not only this repository: [`rex-agent/`](rex-agent/README.md) holds the script, its skill, its settings and an installer. [`rex-agent/compat/`](rex-agent/compat/README.md) checks a Rex build against what it relies on, before Rex is upgraded; [`test_rex_compat.py`](test_rex_compat.py) covers what of that needs no Rex.
 
 ## Tests
 

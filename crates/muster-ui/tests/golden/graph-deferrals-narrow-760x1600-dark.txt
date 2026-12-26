@@ -1,0 +1,57 @@
+ muster 2 Graph   ◆ 2 need you
+
+ showing 32 of 495 tasks
+ claimed, ready, on you, ±2 hops
+
+ CRITICAL PATH
+  mus-88 ◑ → mus-94 ◌ → mus-100 ◌ → mus-101 ◌ →
+  mus-102 ◌ → mus-103 ◌
+  estimate not available yet
+
+ MOST LEVERAGE
+  mus-88     unblocks 7
+  mus-91     unblocks 5
+  mus-93     unblocks 5
+  mus-94     unblocks 5
+
+ gfs-200 Walk and timing · 1/4 closed
+  ✓ gfs-207 walk speed table
+  ◑ gfs-208 walk timing: STEP_DIRECTION off by one t…
+      debian:gfs-walk-timing · after gfs-207
+  ○ gfs-209 diagonal steps
+  ◌ gfs-211 run animation sync
+      after gfs-208
+
+ mus-60 Phase 1 · stragglers · 1/3 closed
+  ✓ mus-59 D2: password files
+  ◆ mus-61 D3: the reaper, cleanup, cloc…  unblocks 1
+      after mus-59
+  ◌ mus-63 audit PR #61 (D5)
+      after mus-61
+
+ mus-70 Phase 3 · notices · 2/11 closed
+  ✓ mus-74 K11: the notices contract
+  ✓ mus-80 audit PR #66
+  ◑ mus-88 R4: notifier, inbox and push …  unblocks 7
+      mac:r4-notifier · after mus-74, mus-80
+  ○ mus-93 O3: health timer  unblocks 5
+      after mus-74
+  ◌ mus-94 R5: task column, dedupe  unblocks 5
+      after mus-88
+  ◷ mus-97 Gate 3 dry run  unblocks 5
+      after mus-88 · until 2027-06-30
+  ◌ mus-100 Gate 3  unblocks 4
+      after mus-91, mus-93, mus-94, mus-97
+  ◌ mus-101 Phase 4: budgets  unblocks 3
+      after mus-100
+  +3 waiting · further off
+
+ mus-71 Outside this setup · 1/6 closed
+  ✓ mus-90 K13: problems 413 and 415
+  ◑ mus-91 K12: neutral agent names (lau…  unblocks 5
+      debian:k12-agents
+  ◑ mus-92 D6: peer-check modes (tailscale, local, t…
+      debian:d6-peer-modes · quiet 34m
+  ◑ mus-95 C4: muster run (claim, renew, exit mappin…
+ ↓ +31 more · j
+  +   -   e   1   3   4   5   6   t   r   q    @graph

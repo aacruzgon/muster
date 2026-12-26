@@ -26,7 +26,7 @@ use crate::attention::{
 use crate::canvas::{Canvas, Pen, Target, fit, width};
 use crate::graphic::{Graphic, Tone};
 use crate::keys::{self, Does, On, Want, may, must, tab};
-use crate::model::{Model, Yours};
+use crate::model::{DeferralForm, Model, Yours};
 use crate::theme::Ink;
 use crate::words::{counted, counted_rounded, noun};
 
@@ -1065,18 +1065,22 @@ fn shelved(m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16,
         if row + 2 >= bottom {
             break;
         }
-        let at_text = at
-            .to_zoned_datetime(m.tz.clone())
-            .strftime("%b %d %H:%M")
-            .to_string();
         let x2 = c.text(x, row, "◷ ", Pen::new(Ink::Fg3));
-        let x2 = c.text(x2, row, &id.to_string(), Pen::new(Ink::Fg));
-        let end = c.text_right(
-            x + w,
-            row,
-            &format!("{at_text} deferral"),
-            Pen::new(Ink::Fg3),
-        );
+        let id_text = id.to_string();
+        // The end is never cut: where it is long, the word after it goes first, then the
+        // title, then the id.
+        let until = m.deferral_end(*at, DeferralForm::Full);
+        let long = format!("{until} deferral");
+        let room = usize::from((x + w).saturating_sub(x2 + 1));
+        let until = if width(&id_text) + width(&long) <= room {
+            long
+        } else {
+            until
+        };
+        let taken = u16::try_from(width(&until)).unwrap_or(u16::MAX);
+        let id_room = (x + w).saturating_sub(x2.saturating_add(taken).saturating_add(1));
+        let x2 = c.text_in(x2, row, &id_text, id_room, Pen::new(Ink::Fg));
+        let end = c.text_right(x + w, row, &until, Pen::new(Ink::Fg3));
         c.text_in(
             x2 + 1,
             row,

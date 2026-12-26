@@ -123,7 +123,7 @@ rex-agent config                                              # the settings in 
   Haiku workers follow stray instructions more readily: one renamed the Rex session from Rex's
   SessionStart note (now blocked by the guard hook), so give them tight, explicit briefs. For
   a Codex worker, `--model` and `--effort` map to `-m` and `model_reasoning_effort` (up to
-  `xhigh`); `--role` is Claude-only.
+  `xhigh`); the presets are Claude models, so another kind ignores `--role` and says so.
 - **`--lean`** skips the user's MCP servers; **`--autocompact 200k`** keeps a worker's context small.
 - **wait** returns when each named worker has finished a turn (`done`) or needs a person
   (`blocked`), or when its pane is gone (`exited`). It prints each worker's state and its
@@ -422,17 +422,18 @@ them; its README says what each needs).
   `OSC7577_TOKEN`, removes the token from the environment and execs the worker. After a Rex
   server restart, Rex reopens the pane with `rex-agent resume NAME`, trusted by the rule
   `resume.trust.rex-agent` (in `agents.lua`, or your own `init.lua`; `rex config check` lists it). `resume` points
-  `meta.json` at the new pane (`rex whoami`), restarts trust-watch and the Codex watcher,
+  `meta.json` at its pane (`rex whoami`), restarts trust-watch and the Codex watcher,
   reports itself again and execs `claude … --resume <id>` / `codex resume <thread>` with the
   original `meta.launch` (hooks, model, env). Why a wrapper: Claude's own record is
   `claude --resume <id>` under Rex's built-in rule, which drops `REX_AGENT_RUN` and with it
   every worker hook. Check a worker's record: `rex block call -s S -b B program_resume_records`
   (`"trusted": true, "rule": "rex-agent"`). Workers spawned before this change have no record:
   `revive` them. Tested with a Codex worker: record trusted, killed by pid, revived through
-  `resume`, recalled its first reply. A real server restart was not yet tested.
+  `resume`, recalled its first reply. Real server restarts (a stop, a kill, an upgrade, a rollback)
+  are tested with stand-ins for the agents' programs (#1008).
 - **`rex-agent revive [NAME...] [-n]`:** the fallback when Rex didn't restore a worker (an
-  older worker, a closed tab, a rejected record). It closes a tab that came back as a plain
-  shell and opens a new one running `rex-agent resume NAME` (above). Without names it revives
+  older worker, a closed tab, a rejected record). It opens a new tab running
+  `rex-agent resume NAME` (above), then closes the worker's old pane if only a shell runs in it. Without names it revives
   only what a restart leaves behind: workers that were `working`/`blocked`, or whose tab came
   back as a plain shell; name a worker to revive an older one. `-n` shows what it would do.
 - **Events instead of polling:** `wait` follows `rex events -s SESSION --json` and wakes when
@@ -463,6 +464,7 @@ never handed out). This replaces claiming by hand (`MUSTER_AGENT=<worker> muster
 rex-agent spawn --task muster-14 --name m-r1 -w --role build                # brief from the task
 rex-agent spawn --task muster-14 --name m-r1 -w --role build - < extra.md   # plus your own lines
 rex-agent spawn --next --project muster --name m-next -w --role build
+rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an audit a procedure's run made
 ```
 
 - **The claim is the worker's.** It claims as `MUSTER_AGENT=<worker name>`, so the holder is
@@ -550,6 +552,18 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   person --reason ...`). A CLI older than `--brief` gets the same text from rex-agent's own copy
   of the template (`render_brief`, built from `show --json --notes`). The positional brief, if
   given, is appended under "## From the orchestrator".
+- **Audits of a procedure's run (#546).** A task labelled `audit` that `serves` a run gets its
+  worktree at the pull request's head with no `--base`: rex-agent reads the branch from the run and
+  fetches it, for `--task` and `--next` alike. The auditor's push grant is read from the run when
+  you typed the `--base`; with the base taken from the run, `gh pr view` must confirm it. Such an
+  auditor's `git push` to that branch is reported as the run's new head (`muster step head`, by a
+  `PostToolUse` hook, logged in `events.log`), and the worker is told. Any kind of worker can take an
+  audit; only Claude Code has that hook, so a Codex or agy auditor runs the command itself, as its
+  brief says. Which agent you want for audits is your own choice (`--agent`), not rex-agent's; it
+  refuses only a worker that couldn't run `muster` (a Codex worker that is read-only, has no network
+  or has no worktree of its own), since the audit would then end with no verdict. A
+  Muster without procedures has no `serves`, and nothing changes there. `close NAME --done` is refused by Muster while the task's run is live
+  (the message says where it is): close without `--done` once the worker has passed its `work` step.
 - **Who the worker is (K12, R5, #205):** every worker runs with `MUSTER_AGENT_KIND` (`claude`,
   `codex` or `agy`), `MUSTER_LAUNCHER=rex-agent` and `MUSTER_RUN=<name>`, and so does every
   `muster` call rex-agent makes as it (the claim, renewals, hooks, the keeper), never the spawning
@@ -727,9 +741,11 @@ rex-agent spawn --account work [--require-quota] ...
   hook blocks `rex … session rename`. Rex's SessionStart note tells every session to name
   itself, and workers obeyed it over the prompt.
 - **Pull-request-only repositories:** in a repo with a `.rex-agent-pr-only` file at its root
-  (Muster has one), the guard refuses a worker's `gh pr merge`, a merge through `gh api`, and
+  (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a merge through `gh api`, and
   a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
   number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+- **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
+  addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't
@@ -861,7 +877,7 @@ left out, not refused: `rex-agent config` lists it under `ignored`. Accounts sta
   has the history, and `hook-*.json` holds the last input each hook received.
 - A worker stuck at `working` with no progress: capture its pane to see what it's doing.
 - `exited`: the pane or `claude` is gone. Its last report, if any, is still in `result.md`.
-- After a Rex restart, tabs come back as plain shells with new IDs. `close` then finds a worker's
-  tab by its name, and says so; it closes nothing if two tabs share the name. A reopened split
-  pane loses its label, so `close` reports it as gone and you close it in Rex.
+- After a Rex restart a pane keeps its ID, and a worker Rex didn't resume is a plain shell in it:
+  `rex-agent revive` brings it back. If a worker's recorded tab is gone, `close` looks for one with
+  its name, and says so; it closes nothing if two tabs share the name.
 - A finished run's name can't be reused. Pick a new name, or delete its run folder.

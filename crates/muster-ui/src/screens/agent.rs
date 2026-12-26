@@ -144,7 +144,7 @@ fn head(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) 
             &format!("of {}", length.words()),
             Pen::new(Ink::Fg3),
         );
-        c.mark(Rect::new(ring_x, y, 4, 2), length.ring(left, tone));
+        c.mark(Rect::new(ring_x, y, 4, 2), m.ring(length, left, tone));
     }
     let mut items: Vec<(String, Pen)> = Vec::new();
     let quiet = Pen::new(Ink::Fg2);
@@ -431,7 +431,7 @@ fn heartbeat(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: 
         return y + 2;
     };
     let span = HEARTBEAT.as_secs_f64() / 60.0;
-    let ago = |at: jiff::Timestamp| m.now.duration_since(at).as_secs_f64() / 60.0;
+    let ago = |at: jiff::Timestamp| m.drawn_age(m.now.duration_since(at)).as_secs_f64() / 60.0;
     let claimed = t.claim.as_ref().map(|cl| ago(cl.claimed_at));
     let notes: Vec<f64> = d
         .notes
@@ -499,6 +499,7 @@ fn heartbeat(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: 
 /// One bullet of supervision in `area` (two rows): a label on two rows, the bar, and
 /// its words under it.
 fn bullet(
+    m: &Model<'_>,
     c: &mut Canvas,
     area: Rect,
     label: [&str; 2],
@@ -510,13 +511,13 @@ fn bullet(
     let lw = 16;
     c.text(x, y, label[0], Pen::new(Ink::Fg2));
     c.text(x, y + 1, label[1], Pen::new(Ink::Fg2));
-    let mins = since.as_secs_f64() / 60.0;
+    let mins = m.drawn_age(since).as_secs_f64() / 60.0;
     let tol = tolerance.map(|t| t.as_secs_f64() / 60.0);
     let max = tol
         .map_or(mins * 1.25, |t| t * 1.5)
         .max(mins * 1.1)
         .max(60.0);
-    let tone = if tol.is_some_and(|t| mins > t) {
+    let tone = if tolerance.is_some_and(|t| since > t) {
         Tone::Warn
     } else {
         Tone::Calm
@@ -561,6 +562,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
     }
     let tolerance = t.tolerance.map(|(d, _)| d);
     bullet(
+        m,
         c,
         Rect::new(x, y + 1, w, 2),
         ["since you", "touched it"],
@@ -569,6 +571,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         &tolerance_words(t),
     );
     bullet(
+        m,
         c,
         Rect::new(x, y + 3, w, 2),
         ["since the", "orchestrator"],
@@ -881,7 +884,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
     }
     if let Some((left, length, tone)) = lease(m, d) {
         let mut runs = vec![("lease ".to_owned(), Pen::new(Ink::Fg2))];
-        runs.extend(text_runs(&length.ring(left, tone), 4));
+        runs.extend(text_runs(&m.ring(length, left, tone), 4));
         runs.push((
             format!(" {} left of {}", short(left), length.words()),
             Pen::new(tone.ink()),

@@ -355,6 +355,8 @@ pub(crate) fn last_claim_value(last: Option<&LastClaim>) -> Result<Value, Fail> 
 pub(crate) struct Commit {
     actor: String,
     machine: String,
+    /// The requesting agent; none for a commit `musterd` makes itself.
+    pub(crate) agent: Option<AgentId>,
     pub(crate) now: Timestamp,
     pub(crate) at: Datetime,
 }
@@ -365,6 +367,7 @@ impl Commit {
         Ok(Self {
             actor: ctx.agent.to_string(),
             machine: ctx.agent.machine().to_string(),
+            agent: Some(ctx.agent.clone()),
             now: ctx.now,
             at: to_datetime(ctx.now)?,
         })
@@ -378,6 +381,7 @@ impl Commit {
         Ok(Self {
             actor,
             machine: SERVER_MACHINE.to_owned(),
+            agent: None,
             now,
             at: to_datetime(now)?,
         })

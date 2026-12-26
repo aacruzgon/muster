@@ -19,7 +19,7 @@ use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
 use crate::frontier::{Band, Frontier, HOPS, Node, RECENTLY_CLOSED, frontier};
 use crate::graphic::{Dot, Edge, Graphic, Tone};
 use crate::keys::{Does, On, may, must, tab};
-use crate::model::{Attention, Display, Model, Strip};
+use crate::model::{Attention, DeferralForm, Display, Model, Strip};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
 use crate::words::{counted, span};
@@ -230,6 +230,9 @@ fn strip<'m>(m: &'m Model<'_>, id: &TaskId) -> Option<&'m Strip> {
     m.strips.iter().find(|s| s.task == *id)
 }
 
+/// What a deferred task's note says before when it ends, and drops where there's no room.
+const UNTIL: &str = "until ";
+
 /// What a task says beside its id: a quiet or ending claim, when a deferral ends, or that it
 /// may be ready past the server's list.
 fn aside(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>) -> Option<(String, Ink)> {
@@ -237,15 +240,8 @@ fn aside(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>) -> Option<(String, In
         return Some(("ready?".to_owned(), Ink::Fg3));
     }
     if node.display == Display::Deferred {
-        let until = node.task.defer_until?;
-        let local = until.to_zoned_datetime(m.tz.clone());
-        let today = m.now.to_zoned_datetime(m.tz.clone()).date();
-        let words = if local.date() == today {
-            format!("until {}", m.clock(until))
-        } else {
-            format!("until {}", local.strftime("%b %-d"))
-        };
-        return Some((words, Ink::Fg3));
+        let until = m.deferral_end(node.task.defer_until?, DeferralForm::Day);
+        return Some((format!("{UNTIL}{until}"), Ink::Fg3));
     }
     let s = strip(m, &node.task.id)?;
     match s.attention {
@@ -746,6 +742,8 @@ fn draw_node(
             c.text_in(x, y, &text, right.saturating_sub(x), Pen::new(Ink::Fg2));
         }
     }
+    // A deferral's end that the id's row had no room for.
+    let mut below = None;
     if let Some(y) = window.at(row) {
         c.panel(Rect::new(x, y, across, 1), bg);
         let head = format!("{} {id}", node.display.glyph());
@@ -760,13 +758,22 @@ fn draw_node(
                 Attention::None | Attention::Waiting => Tone::Calm,
             };
             right = x + across - 3;
-            c.mark(Rect::new(right, y, 2, 1), s.lease.ring(left, tone));
+            c.mark(Rect::new(right, y, 2, 1), m.ring(s.lease, left, tone));
             right -= 1;
         }
         if let Some((text, ink)) = &beside {
             // Left of the ring, when it leaves the id clear.
-            if right.saturating_sub(to_u16(width(text))) > at {
+            let clear = |text: &str| right.saturating_sub(to_u16(width(text))) > at;
+            let end = text.strip_prefix(UNTIL);
+            if let Some(text) = [Some(text.as_str()), end]
+                .into_iter()
+                .flatten()
+                .find(|t| clear(t))
+            {
                 c.text_right(right, y, text, Pen::new(*ink).on(bg));
+            } else {
+                // When a deferral ends is never left out: it goes beside the title.
+                below = end.map(|end| (end, *ink));
             }
         }
         if let Some((mark, ink)) = edge {
@@ -781,11 +788,16 @@ fn draw_node(
         } else {
             Ink::Fg2
         };
+        let mut title_room = across - 2;
+        if let Some((end, ink)) = below {
+            let at = c.text_right(x + across - 1, y, end, Pen::new(ink).on(bg));
+            title_room = at.saturating_sub(x + 2);
+        }
         c.text_in(
             x + 1,
             y,
             node.task.title.as_str(),
-            across - 2,
+            title_room,
             Pen::new(title_ink).on(bg),
         );
         if let Some((mark, ink)) = edge {
@@ -1150,13 +1162,19 @@ fn text_node(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>, room: u16, out: &
     if let Some(claim) = &node.task.claim {
         about.push((claim.agent.to_string(), Ink::Fg2));
     }
+    let beside = aside(m, f, node);
     if !node.blockers.is_empty() && node.display != Display::Closed {
         let ids: Vec<String> = node.blockers.iter().map(ToString::to_string).collect();
-        about.push((format!("after {}", ids.join(", ")), Ink::Fg3));
+        let mut after = format!("after {}", ids.join(", "));
+        if node.display == Display::Deferred
+            && let Some((words, _)) = &beside
+        {
+            // The indent, and the dot between.
+            after = fit(&after, room.saturating_sub(to_u16(width(words)) + 8));
+        }
+        about.push((after, Ink::Fg3));
     }
-    if let Some((note, ink)) = aside(m, f, node) {
-        about.push((note, ink));
-    }
+    about.extend(beside);
     if !about.is_empty() {
         let mut spans = vec![("     ".to_owned(), Pen::new(Ink::Fg2))];
         for (i, (text, ink)) in about.into_iter().enumerate() {

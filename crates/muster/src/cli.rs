@@ -174,9 +174,10 @@ pub enum Command {
     /// This machine's load, reported to the server, and every machine's.
     #[command(subcommand)]
     Host(HostCommand),
-    /// Create projects from one Muster JSONL export (up to 16 MiB and 10,000 tasks).
+    /// Create projects from a Muster JSONL export, or one from a Beads file or a Markdown plan
+    /// (up to 16 MiB, a plan 1 MiB, and 10,000 tasks).
     #[command(defer(|cmd| cmd.mut_arg("project", |arg| {
-        arg.help("Refused because the file names the projects")
+        arg.help("The project to create, required with --from beads or markdown. Refused for a Muster export because the file names the projects")
     })))]
     Import(ImportArgs),
     /// Export the whole database as JSONL, or with --project one project, to import elsewhere.
@@ -339,8 +340,8 @@ pub enum ProcedureCommand {
     Start(ProcedureStartArgs),
     /// End a task's live run as detached, and leave the task as it is.
     Detach(ProcedureDetachArgs),
-    /// Exit 0 if the task's run could pass STEP now, every earlier gate passed for its head;
-    /// exit 1 with the reason otherwise. It writes nothing.
+    /// Exit 0 if you could pass STEP of the task's run now, every earlier gate passed for its
+    /// head; exit 1 with the reason otherwise. It writes nothing.
     Gate(ProcedureGateArgs),
 }
 
@@ -1060,6 +1061,10 @@ pub enum NoticeArg {
     /// A server check of `muster doctor` changed level, whatever the subscription's
     /// project. Only when named.
     Health,
+    /// A task's procedure run moved or ended. Only when named.
+    Step,
+    /// A decision addressed to `person` waits for its answer. Only when named.
+    Decision,
 }
 
 /// An edge's kind.
@@ -1082,8 +1087,10 @@ pub enum LinkKindArg {
 pub enum ImportFormat {
     /// Muster's own export.
     Muster,
-    /// A Beads `issues.jsonl` (planned).
+    /// A Beads `issues.jsonl`, from `bd export`.
     Beads,
+    /// A plan in Markdown: checklists, or numbered steps, under headings.
+    Markdown,
 }
 
 impl Cli {
@@ -1253,7 +1260,8 @@ mod tests {
         let text = help.to_string();
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            words.contains("--project <PROJECT> Refused because the file names the projects"),
+            words.contains("--project <PROJECT> The project to create, required with --from beads")
+                && words.contains("Refused for a Muster export because the file names"),
             "{text}"
         );
     }

@@ -232,6 +232,16 @@ class PasswordAndConfigTests(unittest.TestCase):
         with self.assertRaises(mb.BackupError):
             mb.load_config({**base_env, "MUSTER_SURREAL_ENDPOINT": "ws://127.0.0.1:8000"})
 
+        # A password written into the endpoint is refused and never repeated.
+        for scheme in ("http", "ws"):
+            for secret in ("url-secret-789", "p@url-secret-789", "p/url-secret-789", "p?url-secret-789"):
+                with self.subTest(scheme=scheme, secret=secret):
+                    endpoint = f"{scheme}://backup:{secret}@127.0.0.1:8000"
+                    with self.assertRaises(mb.BackupError) as refused:
+                        mb.load_config({**base_env, "MUSTER_SURREAL_ENDPOINT": endpoint})
+                    self.assertNotIn("url-secret-789", str(refused.exception))
+                    self.assertIn(f"{scheme}://<redacted>@127.0.0.1:8000", str(refused.exception))
+
         # Private key in recipient is refused.
         with self.assertRaises(mb.BackupError):
             mb.load_config({**base_env, "MUSTER_AGE_RECIPIENT": "AGE-SECRET-KEY-1QQQQQQQQ"})
@@ -1002,7 +1012,10 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertIsNone(manifest["file"])
         self.assertIsNone(manifest["sha256"])
         self.assertTrue(manifest["error"].startswith(error_start), manifest["error"])
-        self.assertEqual([p.name for p in self.export_dir.iterdir()], [self.manifest.name])
+        self.assertEqual(
+            [p.name for p in self.export_dir.iterdir() if p.name != mb.BACKUP_LOCK_FILENAME],
+            [self.manifest.name],
+        )
         # No plaintext is left behind.
         self.assertEqual(list(self.work.iterdir()), [])
 
@@ -1065,7 +1078,10 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertNotIn(recipient, stderr)
         # Nothing was exported.
         self.assertFalse(self.exports.exists())
-        self.assertEqual(list(self.export_dir.iterdir()), [])
+        self.assertEqual(
+            [p.name for p in self.export_dir.iterdir() if p.name != mb.BACKUP_LOCK_FILENAME],
+            [],
+        )
         self.assertEqual(list(self.work.iterdir()), [])
 
     def test_every_stop_signal_at_every_step_records_the_hour_and_leaves_no_plaintext(self) -> None:
@@ -1417,7 +1433,10 @@ class UnfinishedRunTests(unittest.TestCase):
                 manifest_path = export_dir / "muster-20261209T180000Z.manifest.json"
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 self.assertEqual(manifest["restore_test"], "not_run")
-                self.assertEqual([p.name for p in export_dir.iterdir()], [manifest_path.name])
+                self.assertEqual(
+                    [p.name for p in export_dir.iterdir() if p.name != mb.BACKUP_LOCK_FILENAME],
+                    [manifest_path.name],
+                )
                 self.assertEqual(list(work_dir.iterdir()), [])
 
     def test_a_run_stopped_after_the_hourly_export_keeps_its_passed_manifest(self) -> None:
@@ -1525,7 +1544,10 @@ class UnfinishedRunTests(unittest.TestCase):
                 self.assertIsNone(manifest["file"])
                 self.assertIsNone(manifest["sha256"])
                 self.assertTrue(manifest["error"].startswith(f"stopped by {signum.name}"))
-                self.assertEqual([p.name for p in export_dir.iterdir()], [manifest_path.name])
+                self.assertEqual(
+                    [p.name for p in export_dir.iterdir() if p.name != mb.BACKUP_LOCK_FILENAME],
+                    [manifest_path.name],
+                )
                 self.assertEqual(list(work_dir.iterdir()), [])
                 self.assertEqual(mb._stop_deferred, 0)
                 self.assertIsNone(mb._stop_pending)

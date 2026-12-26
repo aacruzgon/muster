@@ -157,7 +157,8 @@ impl PageGate {
     }
 }
 
-async fn turn<'a>(
+/// A turn at `gate`, held until the permit is dropped; `busy` if none comes free in `wait`.
+pub(super) async fn turn<'a>(
     gate: &'a Semaphore,
     wait: Duration,
     busy: &'static str,

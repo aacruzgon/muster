@@ -464,25 +464,17 @@ impl Snapshot {
     pub fn fetch(client: &Client, now: Timestamp, previous: &Self) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
-        // The most a page holds, so the whole list takes the fewest requests. `/v1/ready` has
-        // no second page: a ready task past the first is shown as waiting, and the screens
-        // say that there may be some ([`Snapshot::ready_cut`]).
+        let tasks = every_task(client)?;
+        // `/v1/ready` has no second page: a ready task past the first is shown as waiting, and
+        // the screens say that there may be some ([`Snapshot::ready_cut`]).
         let limit = MAX_TASKS.to_string();
         let limit = limit.as_str();
-        let mut tasks: TaskList = client.read("/tasks", &[("limit", limit)])?;
-        while let Some(after) = tasks.next.take() {
-            let after = after.to_string();
-            let page: TaskList =
-                client.read("/tasks", &[("limit", limit), ("after", after.as_str())])?;
-            tasks.tasks.extend(page.tasks);
-            tasks.next = page.next;
-        }
         let ready: TaskList = client.read("/ready", &[("limit", limit)])?;
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();
         let mut busy_notes = BTreeMap::new();
         let mut busy = false;
-        for task in tasks.tasks.iter().filter(|t| watched(t)) {
+        for task in tasks.iter().filter(|t| watched(t)) {
             if !busy {
                 match client.task_detail(&task.id, true, false) {
                     Ok(detail) => {
@@ -521,7 +513,7 @@ impl Snapshot {
             failure: None,
             status: Some(status),
             projects: projects.projects,
-            tasks: tasks.tasks,
+            tasks,
             ready: ready.tasks.into_iter().map(|t| t.id).collect(),
             details,
             busy_notes,
@@ -606,6 +598,24 @@ impl Snapshot {
                 .map(|(u, l)| u / l),
         }
     }
+}
+
+/// `GET /v1/tasks`: every task, every page followed.
+///
+/// # Errors
+/// As [`Client::read`], for any of the pages.
+pub(crate) fn every_task(client: &Client) -> Result<Vec<TaskView>, ClientError> {
+    // The most a page holds, so the whole list takes the fewest requests.
+    let limit = MAX_TASKS.to_string();
+    let limit = limit.as_str();
+    let mut list: TaskList = client.read("/tasks", &[("limit", limit)])?;
+    let mut tasks = list.tasks;
+    while let Some(after) = list.next.take() {
+        let after = after.to_string();
+        list = client.read("/tasks", &[("limit", limit), ("after", after.as_str())])?;
+        tasks.append(&mut list.tasks);
+    }
+    Ok(tasks)
 }
 
 /// Whether the screens need a task's notes and links: it is claimed, or it waits on a

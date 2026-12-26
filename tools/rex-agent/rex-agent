@@ -896,18 +896,24 @@ def worktree_prompt(branch, pr_branch=None):
     return text
 
 
-def audit_branch(labels, title, base, repo, pr_head=None):
+def audit_branch(labels, title, base, repo, pr_head=None, run=None):
     """The branch an auditor may push to, or None (the plain prompt). All must hold: the task
     carries the label `audit`, its title starts `Audit PR #N:`, the worker was spawned with
     `--base origin/<branch>`, and (gh answering) <branch> is pull request N's head branch, in
     this repository rather than a fork (the push goes to origin, so a fork's branch of the same
     name isn't the pull request's). What the orchestrator typed (the base) names the branch,
     not the task's text; an unreadable label, title or answer from gh grants nothing. PR_HEAD
-    replaces the gh call (tests)."""
+    replaces the gh call (tests). RUN (audited_run) replaces it too: the pull request and the
+    branch the audited task's procedure run records must be the title's and the base's. The run
+    holds what the change's worker reported, so it is only ever checked against a base that was
+    typed: with a base taken from the run itself, the caller passes no RUN and gh is asked."""
     m = AUDIT_TITLE.match(title or "")
     b = AUDIT_BASE.fullmatch(base or "")
     if "audit" not in labels or not m or not b:
         return None
+    if run:
+        same = (run["pr"], run["branch"]) == (int(m.group(1)), b.group(1))
+        return b.group(1) if same else None
     if pr_head is None:
         pr_head = pr_head_branch(m.group(1), repo)
     return b.group(1) if pr_head == b.group(1) else None
@@ -1065,11 +1071,38 @@ def report_resume(argv, cwd=None):
     return True
 
 
+RESUME_JUDGED_SECONDS = 3  # how long exec_worker waits for Rex to judge its resume record
+
+
+def wait_resume_judged():
+    """Wait until Rex has judged the resume record this process just reported. Rex checks once, a
+    moment after the report, that the reporting pid runs the program the record names. A worker
+    that had exec'd by then got `program_differs` or `launch_unreadable`, and Rex didn't resume
+    it after a restart (#1008). With no answer the worker starts all the same."""
+    block, end = os.environ.get("REX_BLOCK"), time.time() + RESUME_JUDGED_SECONDS
+    while block and time.time() < end:
+        try:
+            p = rex("block", "call", "-b", block, "program_resume_records", check=False,
+                    timeout=max(0.1, end - time.time()))
+            if any((r.get("owner") or {}).get("pid") == os.getpid()
+                   and (r.get("trusted") or r.get("untrusted_reason"))
+                   for r in json.loads(p.stdout).get("records") or []):
+                return
+        except OSError:  # no rex to ask
+            return
+        except (ValueError, AttributeError, TypeError):  # not JSON, or not of a shape we know
+            pass
+        time.sleep(0.05)
+
+
 def exec_worker(name, cmd, cwd=None):
     """Become the worker program: report `rex-agent resume NAME` as this pane's resume command,
     then exec cmd without the token, so claude or codex can't replace the record with their own
     (Rex's built-in rules would restart them without the worker's --settings hooks and env)."""
-    report_resume([SELF, "resume", name], cwd)
+    with contextlib.suppress(OSError):
+        write_atomic(os.path.join(run_dir(name), STARTED_MARK), "%d\n" % time.time())
+    if report_resume([SELF, "resume", name], cwd):
+        wait_resume_judged()
     env = dict(os.environ)
     env.pop("OSC7577_TOKEN", None)
     env.update(muster_worker_env(run_dir(name)))
@@ -1255,9 +1288,31 @@ def git(*args, cwd=None):
 REX_NOT_FOUND = 3  # rex's exit status for a pane or session that doesn't exist
 
 
+STARTED_MARK = "started"  # in a run dir once `rex-agent run` or `resume` has run in the pane
+START_SECONDS = 300       # how long a pane may stay a login shell before the worker's first start
+
+
+def worker_starting(meta):
+    """Whether a worker just spawned hasn't started yet: Rex runs a pane's command from a login
+    shell, so the pane is a plain shell until that is ready, however long it takes. The worker's
+    own mark ends it (exec_worker), or START_SECONDS if it never comes, as when Rex restarted
+    meanwhile. Ask before looking at the pane: a worker that has started is never a shell again."""
+    d = run_dir(str(meta.get("name")))
+    if os.path.exists(os.path.join(d, STARTED_MARK)):
+        return False
+    try:  # written just before the pane is opened
+        return time.time() - os.path.getmtime(os.path.join(d, "first-launch.json")) < START_SECONDS
+    except OSError:
+        return False
+
+
 def pane_alive(meta):
     """True while the worker's pane exists and its program is running, False when Rex says it
-    doesn't, and None when Rex couldn't say (no server, a timeout): not alive, but no death."""
+    doesn't, and None when Rex couldn't say (no server, a timeout): not alive, but no death.
+    A pane that runs only a shell isn't running the worker: Rex restores a pane under its old ID,
+    as a shell when it doesn't resume the worker (#1008). A worker that is still starting is
+    alive (worker_starting)."""
+    starting = worker_starting(meta)
     p = rex("block", "call", "-s", meta["session"], "-b", meta["block"], "process", check=False)
     if p.returncode != 0:
         return False if p.returncode == REX_NOT_FOUND else None
@@ -1266,7 +1321,7 @@ def pane_alive(meta):
     except ValueError:
         return True
     # A running pane reports its child process; an exited one reports last_exit instead.
-    return info.get("child") is not None
+    return info.get("child") is not None and (starting or not is_plain_shell(info))
 
 
 PANE_GRACE = 2.0  # seconds a gone pane gets before a worker counts as gone (pane_gone)
@@ -1280,15 +1335,17 @@ def pane_gone(d, meta, grace=None):
     A pane that looks gone gets PANE_GRACE seconds, re-reading meta.json: just after `revive`
     (or a Rex restart) meta.json still names the old, dead pane until the new tab's `rex-agent
     resume` records its own (0.1-0.3 s), and a tell or status then mustn't end the worker and
-    report its held messages as undelivered (#242). A new pane is checked until the period
-    ends, not once: its first check may fail while Rex is slow to answer. A check Rex couldn't
-    answer doesn't count: it is made again, and a pane Rex never answered for isn't gone. No
-    pane recorded: not gone. Once a whole grace period has passed without an answer (REX_SILENT),
-    a check Rex can't answer is made once, until it answers again."""
+    report its held messages as undelivered (#242). After a Rex restart the pane keeps its ID and
+    is a shell until that `resume`, which its `resumed_at` tells (#1008). So the pane is checked
+    until the period ends, not once. A check Rex couldn't answer doesn't count: it is made again,
+    and a pane Rex never answered for isn't gone. No pane recorded: not gone. Once a whole grace
+    period has passed without an answer (REX_SILENT), a check Rex can't answer is made once, until
+    it answers again."""
     global REX_SILENT
     if not meta.get("block"):
         return False, meta
-    first, alive = meta.get("block"), pane_alive(meta)
+    pane = lambda m: (m.get("block"), m.get("resumed_at"))
+    alive = pane_alive(meta)
     if alive is not None:
         REX_SILENT = False
     if alive or (alive is None and REX_SILENT):
@@ -1297,12 +1354,11 @@ def pane_gone(d, meta, grace=None):
     while time.time() < deadline:
         time.sleep(0.2)
         fresh = read_json(os.path.join(d, "meta.json"), {}) or {}
-        if fresh.get("block") and fresh.get("block") != meta.get("block"):
+        if fresh.get("block") and pane(fresh) != pane(meta):
             meta = fresh
-        if meta.get("block") != first or alive is None:
-            alive = pane_alive(meta)
-            if alive:
-                return False, meta
+        alive = pane_alive(meta)
+        if alive:
+            return False, meta
     REX_SILENT = alive is None
     return alive is False, meta
 
@@ -2846,6 +2902,7 @@ def worker_liveness(name, meta):
     record its new pane). A tab back as a plain shell is dead until `revive` reopens it. The
     session counts as gone only when Rex lists its sessions and it isn't among them."""
     session = meta.get("session")
+    starting = worker_starting(meta)
     layout = session_layout(session) if session else None
     if layout is None:
         return "dead" if session and rex_session_listed(session) is False else "unknown"
@@ -2854,7 +2911,7 @@ def worker_liveness(name, meta):
         info = pane_process(session, meta["block"])
         if info is None:
             return "unknown"
-        if info.get("child") is not None:
+        if info.get("child") is not None and (starting or not is_plain_shell(info)):
             return "alive"
     for w in windows:
         if w.get("label") != name:
@@ -3145,6 +3202,47 @@ def muster_labels_title(task_id, agent):
         return set(), ""
 
 
+def muster_task(task_id, agent, timeout=120):
+    """The task as `muster show ID --json` gives it; {} if it can't be read."""
+    p = muster(["--json", "show", task_id], agent=agent, timeout=timeout)
+    try:
+        task = json.loads(p.stdout)["task"] if p.returncode == 0 else {}
+    except (ValueError, KeyError, TypeError):
+        return {}
+    return task if isinstance(task, dict) else {}
+
+
+def audited_run(task_id, agent):
+    """The pull request the audit TASK_ID is of, as the procedure run it serves records it:
+    {"task": the audited task, "pr": its number, "branch": its branch}. None when the task serves
+    no run, which is every task of a Muster without procedures (`serves` and `procedure` are then
+    absent), when its round is void, or when no one step recorded both fields."""
+    try:
+        served = muster_task(task_id, agent)["serves"]["task"]
+        run = muster_task(served, agent)["procedure"]
+        if run.get("ended") or run.get("awaits") != task_id:
+            return None
+        named = [e["fields"] for e in run["evidence"].values()
+                 if "pr" in e["fields"] and "branch" in e["fields"]]
+        if len(named) != 1:
+            return None
+        pr, branch = named[0]["pr"], named[0]["branch"]
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if type(pr) is not int or not isinstance(branch, str) or branch.lower() in _MAIN \
+            or not AUDIT_BASE.fullmatch("origin/" + branch):
+        return None
+    return {"task": served, "pr": pr, "branch": branch}
+
+
+def audit_base(run, cwd):
+    """`origin/<branch>` of the pull request RUN names, fetched, so an auditor's worktree starts
+    at its head: what `spawn` uses when an audit is given no --base."""
+    ref = "refs/remotes/origin/" + run["branch"]
+    git("fetch", "--quiet", "origin", "+refs/heads/%s:%s" % (run["branch"], ref), cwd=cwd)
+    return "origin/" + run["branch"]
+
+
 def muster_brief(task_id, agent):
     """The task's brief: `muster show ID --brief`, or the same text built here from `show
     --json` when the installed CLI predates --brief (it refuses the flag with exit 1)."""
@@ -3263,7 +3361,9 @@ def cmd_spawn(a):
     if agent == "agy" and not agy_bin():
         die("agy isn't installed (or not on PATH)")
     if a.role and agent != "claude":
-        die("--role picks a Claude model; for a %s worker pass --model and --effort" % agent)
+        print("rex-agent: --role %s ignored: the presets are Claude models; pick a %s worker's with "
+              "--model and --effort" % (a.role, agent), file=sys.stderr)
+        a.role = None
     role = roles().get(a.role) if a.role else {}
     model = a.model or role.get("model")
     effort = a.effort or role.get("effort") or (default_effort(model) if agent == "claude" else None)
@@ -3318,8 +3418,11 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
     """cmd_spawn once the spawn is checked (and its task claimed, if it is from Muster)."""
     labels, title = set(), ""
     audit = None  # the audited pull request's branch, once the worktree's base is known
+    run = None  # the procedure run the task audits, if it does (audited_run)
     if claim:
         labels, title = muster_labels_title(claim["task"], name)
+        if "audit" in labels:
+            run = audited_run(claim["task"], name)
         brief = muster_brief(claim["task"], name)
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),
@@ -3356,7 +3459,13 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         share = None
     prompt = WORKER_PROMPT
     if a.worktree:
+        typed = bool(a.base)
+        if run and not typed:
+            a.base = audit_base(run, cwd)
         repo, root, wt, branch, base = worktree_plan(a, cwd, name)
+        if claim and agent == "codex":
+            own = git("ls-tree", "--name-only", base, "--", ".codex", cwd=repo).strip()
+            mute_audit_refusal(claim, meta, a.codex_arg, not own)
         if root:
             os.makedirs(os.path.dirname(wt), exist_ok=True)
         git("worktree", "add", "-b", branch, wt, base, cwd=repo)
@@ -3376,9 +3485,14 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             meta["seeded_from"] = src
             print(note, file=sys.stderr)
         cwd = wt
-        audit = audit_branch(labels, title, base, repo)
+        audit = audit_branch(labels, title, base, repo, run=run if typed else None)
         meta["audit_branch"] = audit
+        if run and audit:
+            # What the `pushed` hook reports the auditor's pushes on (audit_push).
+            meta["audit_run"] = dict(run, seen=git("rev-parse", base, cwd=repo))
         prompt += "\n\n" + worktree_prompt(branch, audit)
+    elif claim and agent == "codex":
+        mute_audit_refusal(claim, meta, a.codex_arg, False)
 
     os.makedirs(d, exist_ok=True)
     if claim:
@@ -3412,7 +3526,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         prompt += "\n\n" + MESSAGING_PROMPT.format(orch_line=orch_line, share=share_text)
         if claim:
             prompt += "\n\n" + CLAUDE_MUSTER_PROMPT
-        settings = worker_settings()
+        settings = worker_settings(audit=bool(meta.get("audit_run")))
         cmd = ["claude", "-n", name]
         if share:
             # --add-dir takes several values: keep a flag after it, or it eats the prompt.
@@ -3619,19 +3733,43 @@ RENAME_RULE = re.compile(r"\brex\b[^;&|\n]*\bsession\s+rename\b")
 # A repository with this file at its root takes changes by pull request only, merged by the
 # orchestrator: its workers may push their own branch and open a PR, never merge or push main.
 PR_ONLY_FILE = ".rex-agent-pr-only"
-_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
-_WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "xargs", "builtin"}
+_HEREDOC = re.compile(r"(?m:^)([^\n]*?)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\2([^\n]*)\n((?:.*?\n)??)[ \t]*\3"
+                      r"[ \t]*(?=\n|$)", re.S)
+_WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "xargs", "builtin",
+             "timeout", "setsid", "stdbuf", "ionice",
+             "!", "{", "if", "then", "elif", "else", "while", "until", "do"}  # shell words before one
+_WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "sudo": {"-u", "--user", "-g", "--group"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s"},
+    "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
+           "--directory"},
+}
+_SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh"}
 _MAIN = {"main", "master"}
 
 
 def _segments(command):
     """The simple commands in a shell command line, as token lists: backslash continuations joined,
     heredoc bodies dropped (they are data), split on ; & | ( ) ` and newlines. Quoted text stays
-    one token, so a commit message or --body that mentions a merge is never a command."""
-    text = _HEREDOC.sub("", (command or "").replace("\\\n", " "))
+    one token, so a commit message or --body that mentions a merge is never a command, unless a
+    shell runs it (`sh -c TEXT`, `eval TEXT`, `alias X=TEXT`, a heredoc into `bash`): then its own
+    commands take its place."""
+    scripts = []
+
+    def heredoc(m):
+        line = m.group(1) + " " + m.group(4)
+        if any(os.path.basename(seg[0]) in _SHELL_PROGRAMS and not _positionals(seg[1:])
+               for seg in _segments(line)):
+            scripts.append(m.group(5))
+        return line
+
+    text = _HEREDOC.sub(heredoc, (command or "").replace("\\\n", " "))
     lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()`\n")
     lex.whitespace = " \t\r"
     lex.commenters = "#"
+    lex.wordchars += "${}:+@%,"  # `A=$B`, `HEAD:main` and `{}` are one word each
     segs, cur = [], []
     try:
         for tok in lex:
@@ -3645,14 +3783,41 @@ def _segments(command):
         return [text.split()]
     if cur:
         segs.append(cur)
-    out = []
+    out = [seg for script in scripts for seg in _segments(script)]
     for seg in segs:
-        # Drop what runs the command rather than being it: wrappers (sudo, env, ...) and their
-        # flags, VAR=value assignments, and the $ of a $( substitution.
-        while seg and (seg[0] in _WRAPPERS or seg[0] == "$" or re.match(r"^[A-Za-z_]\w*=", seg[0])
-                       or (seg[0].startswith("-") and seg[0] != "-")):
-            seg = seg[1:]
-        if seg:
+        # Drop what runs the command rather than being it: wrappers (sudo, env, ...) with their
+        # flags and numbers (`timeout 60`, `nice -n 19`), `uv run`, `function NAME`, VAR=value
+        # assignments, and the $ of a $( substitution.
+        wrapped = None
+        while seg:
+            if os.path.basename(seg[0]) in _WRAPPERS:
+                wrapped, seg = os.path.basename(seg[0]), seg[1:]
+            elif seg[:2] == ["uv", "run"]:
+                wrapped, seg = "uv", seg[2:]
+            elif seg[0] == "function":
+                seg = seg[2:]
+            elif wrapped == "env" and seg[0] in ("-S", "--split-string"):
+                out += _segments(" ".join(seg[1:]))
+                seg = []
+            elif seg[0] in _WRAPPER_VALUES.get(wrapped, ()):
+                seg = seg[2:]
+            elif (seg[0] == "$" or re.match(r"^[A-Za-z_]\w*=", seg[0])
+                  or (seg[0].startswith("-") and seg[0] != "-")
+                  or (wrapped and re.fullmatch(r"[0-9.]+[smhd]?", seg[0]))):
+                seg = seg[1:]
+            else:
+                break
+        if not seg:
+            continue
+        prog = os.path.basename(seg[0])
+        i = next((k for k, x in enumerate(seg) if re.fullmatch(r"-[a-z]*c", x)), None)
+        if prog in _SHELL_PROGRAMS and i and seg[i + 1:]:
+            out += _segments(seg[i + 1])
+        elif prog == "eval":
+            out += _segments(" ".join(seg[1:]))
+        elif prog == "alias":
+            out += [s for x in seg[1:] for s in _segments(x.partition("=")[2])]
+        else:
             out.append(seg)
     return out
 
@@ -3670,11 +3835,30 @@ def _positionals(tokens, takes_value=()):
     return out
 
 
+def push_specs(seg):
+    """The refspecs a simple command pushes, if it is a `git push`, else None."""
+    if os.path.basename(seg[0]) != "git":
+        return None
+    pos = _positionals(seg[1:], {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "-o",
+                                 "--push-option", "--receive-pack", "--exec", "--repo"})
+    return pos[2:] if pos[:1] == ["push"] else None  # pos[1] is the remote
+
+
+def push_destination(spec):
+    """The branch (or other ref) a refspec pushes to."""
+    dst = spec.split(":")[-1].lstrip("+")
+    return dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
+
+
 def merge_rule(command):
     """What a command does that a pull-request-only repository forbids a worker, or None."""
     for seg in _segments(command):
         prog = os.path.basename(seg[0])
         args = seg[1:]
+        if re.match(r"python[0-9.]*$", prog):
+            prog = os.path.basename((_positionals(args, {"-X", "-W"}) or [""])[0])
+        if prog == "merge-pr":  # Muster's tools/merge-pr, which runs `gh pr merge`
+            return "merge-pr"
         if prog == "gh":
             pos = _positionals(args, {"-R", "--repo", "-H", "--hostname"})
             if pos[:2] == ["pr", "merge"]:
@@ -3683,19 +3867,38 @@ def merge_rule(command):
                     re.search(r"/pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|"
                               r"enablePullRequestAutoMerge|mergeBranch", a) for a in args):
                 return "a merge through gh api"
-        elif prog == "git":
-            pos = _positionals(args, {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
-                                      "-o", "--push-option", "--receive-pack", "--exec",
-                                      "--repo"})
-            if pos[:1] != ["push"]:
+        specs = push_specs(seg)
+        if specs is None:
+            continue
+        if any(a in ("--all", "--mirror", "--branches") for a in args):
+            return "git push of every branch"
+        for dst in map(push_destination, specs):
+            if dst.lower() in _MAIN:
+                return "git push to " + dst
+    return None
+
+
+def persons_decision(command):
+    """The `muster decision answer` in COMMAND that answers a decision addressed to `person`, as
+    `ID N`, or None. One whose addressee can't be read counts as the person's. The CLI refuses it
+    too, but only while the worker's MUSTER_TASK or MUSTER_TOKEN is set (docs/procedures.md,
+    "Security"), so `muster` is looked for anywhere in a simple command, after `env -u ...` too."""
+    for seg in _segments(command):
+        for i, word in enumerate(seg):
+            if os.path.basename(word) != "muster":
                 continue
-            if any(a in ("--all", "--mirror", "--branches") for a in args):
-                return "git push of every branch"
-            for spec in pos[2:]:  # pos[1] is the remote
-                dst = spec.split(":")[-1].lstrip("+")
-                dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
-                if dst.lower() in _MAIN:
-                    return "git push to " + dst
+            pos = _positionals(seg[i + 1:], {"--agent", "--project", "--answer"})
+            if pos[:2] != ["decision", "answer"]:
+                continue
+            task, n = (pos[2:4] + ["", ""])[:2]
+            run = os.environ.get("REX_AGENT_RUN")
+            agent = os.path.basename(run) if run else None
+            task = os.path.expandvars(task)  # "$MUSTER_TASK", which the hook has too
+            decisions = muster_task(task, agent, timeout=15).get("decisions") if task else None
+            to = [d.get("to") for d in decisions or [] if str(d.get("n")) == n]
+            if to and isinstance(to[0], str) and to[0] != "person":
+                continue
+            return ("%s %s" % (task, n)).strip() or "a decision"
     return None
 
 
@@ -3747,6 +3950,13 @@ def guard_reason(command, cwd):
                     "with `gh pr create`, report its number and stop (%s, docs/development/"
                     "pull-requests.md). If the command only mentions a merge in text, pass the text "
                     "with -F/--body-file." % (what, root, PR_ONLY_FILE))
+    what = persons_decision(command)
+    if what:
+        return ("rex-agent blocked this command (decision %s): only the user answers a decision "
+                "addressed to `person`, from their own shell, and this one is, or its addressee "
+                "couldn't be read. Leave it open and say in your report what it waits for; if you "
+                "can't go on without the answer, `muster block \"$MUSTER_TASK\" --on person "
+                "--reason \"<why>\"`." % what)
     if RENAME_RULE.search(command or ""):
         return ("rex-agent blocked this command: you are a worker running as a tab in the "
                 "orchestrator's Rex session, so the session's name is the orchestrator's. Don't "
@@ -3770,6 +3980,80 @@ def guard(data):
     if reason:
         sys.stderr.write(reason + "\n")
         sys.exit(2)
+
+
+def pushes_to(command, branch):
+    return any(branch in map(push_destination, push_specs(seg) or []) for seg in _segments(command))
+
+
+PUSH_BEFORE = "push-before.json"  # {"call", "ref"}: what audit_push_before saw
+
+
+def audit_push_before(d, data):
+    """PreToolUse for Bash in the same auditor: before a push to the audited branch, keeps the
+    commit the remote-tracking branch is at, so that audit_push can tell what the push moved."""
+    command = (data.get("tool_input") or {}).get("command", "")
+    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+    run = meta.get("audit_run")
+    if data.get("tool_name") != "Bash" or not run or not pushes_to(command, run["branch"]):
+        return
+    p = subprocess.run(["git", "rev-parse", "--verify", "refs/remotes/origin/" + run["branch"]],
+                       cwd=meta["repo"], capture_output=True, text=True, timeout=30)
+    write_json(os.path.join(d, PUSH_BEFORE), {"call": data.get("tool_use_id"),
+                                              "ref": p.stdout.strip()})
+
+
+def audit_push(d, command, call=None):
+    """PostToolUse for Bash in an auditor whose task serves a procedure run: a push to the audited
+    pull request's branch is reported as the run's new head, with the audit's claim, which makes
+    the auditor an author of it (docs/procedures.md, "Heads and authors"). Returns what to tell
+    the worker, or None when the command pushed nothing there. CALL is the tool call's id.
+
+    What was pushed is read from the remote-tracking branch, which git moves only on a push that
+    landed: its newest reflog entry must be a push, of the commit the worktree is at, and the
+    branch must have been elsewhere before the command (audit_push_before). Another worktree's
+    push moves the same ref, so a push of ours that was refused, or that had nothing to send,
+    could otherwise name its author's commit as ours, and an author can't give the audit's
+    verdict."""
+    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+    run = meta.get("audit_run")
+    if not run or not pushes_to(command, run["branch"]):
+        return None
+    before = read_json(os.path.join(d, PUSH_BEFORE), {}) or {}
+    ask = lambda cwd, *args: subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                                            text=True, timeout=30).stdout.strip()
+    try:
+        head, _, how = ask(meta["repo"], "log", "-g", "-1", "--format=%H %gs",
+                           "refs/remotes/origin/" + run["branch"], "--").partition(" ")
+        ours = ask(meta["worktree"], "rev-parse", "HEAD")
+    except (OSError, KeyError, subprocess.TimeoutExpired):
+        head = how = ours = ""
+    if head and (head == run.get("seen") or (head == ours and how != "update by push")):
+        return None  # nothing of ours landed: at most a commit we fetched
+    by_hand = ("report the head yourself, once your push has landed: `muster step head %s --head "
+               "\"$(git rev-parse HEAD)\"`" % run["task"])
+    if not head or head != ours:
+        return ("[rex-agent] couldn't tell which commit you pushed to %s: %s."
+                % (run["branch"], by_hand))
+    if before.get("call") != call or before.get("ref") in (None, "", head):
+        return ("[rex-agent] reported nothing: %s was at %s before this command, or rex-agent "
+                "couldn't tell. If you wrote that commit and haven't reported it, %s."
+                % (run["branch"], head, by_hand))
+    # The claim as spawned: a void round's token still names the author of a push.
+    claim = read_json(os.path.join(d, "muster.json")) or {}
+    if not claim.get("token"):
+        return None
+    p = muster_as(claim, ["--json", "step", "head", run["task"], "--head", head], timeout=30)
+    claim_log(d, "%s: head %s of %s %s" % (claim["task"], head, run["task"], "reported"
+              if p.returncode == 0 else "not reported: " + muster_problem(p)))
+    if p.returncode != 0:
+        return ("[rex-agent] couldn't report your push to %s as the new head of %s's run (%s): %s."
+                % (run["branch"], run["task"], muster_problem(p), by_hand))
+    meta["audit_run"] = dict(run, seen=head)
+    write_json(os.path.join(d, "meta.json"), meta)
+    return ("[rex-agent] reported your push to %s as the new head of %s's run (%s). You are an "
+            "author of it now, so give no verdict on it and set no `audit` success: a fresh "
+            "auditor takes the next round." % (run["branch"], run["task"], head))
 
 
 # ---------------------------------------------------------------- Antigravity (agy) helpers
@@ -3902,12 +4186,13 @@ def agy_mode_args(permission_mode, agy_args):
 # The Muster CLI's subcommands a worker may run outside its sandbox (#326): those that only
 # call musterd. Never `muster run`, which runs a program of the caller's choosing: under
 # `muster *`, `muster run --task T -- CMD` ran CMD outside Claude Code's sandbox. Nor `import`
-# (it reads any file it is given), `export`, `project`, `host`, `doctor` or `schema`, which a
-# worker has no need of. One rule per subcommand, so the subcommand comes first and options
+# (it reads any file it is given), `procedure` (so does its `define`), `export`, `project`,
+# `host`, `doctor` or `schema`, which a worker has no need of. One rule per subcommand, so the subcommand comes first and options
 # after it: `muster show ID --json`.
 MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "status", "create",
                       "edit", "link", "unlink", "claim", "renew", "release", "close", "block",
-                      "unblock", "reopen", "defer", "note", "watch", "inbox", "push")
+                      "unblock", "reopen", "defer", "note", "watch", "inbox", "push", "step",
+                      "decision")
 
 # Commands an agy worker may run without a prompt, outside its terminal sandbox too: the Muster
 # CLI's calls to its server, which its sandbox can't reach (#326). An agy rule `command(X)`
@@ -4680,8 +4965,9 @@ def claude_has_stop_failure():
     return found
 
 
-def worker_settings():
-    """The --settings a Claude worker runs with: rex-agent's hooks, for workers only."""
+def worker_settings(audit=False):
+    """The --settings a Claude worker runs with: rex-agent's hooks, for workers only. AUDIT, for
+    an auditor whose task serves a procedure run, adds the hook that reports its pushes."""
     hook = lambda ev: {"hooks": [{"type": "command",
                                   "command": "%s hook %s" % (shlex.quote(SELF), ev)}]}
     return {"hooks": {"Stop": [hook("stop")],
@@ -4696,7 +4982,8 @@ def worker_settings():
                       # subagent's hand-back, TaskStop, or its stop. Claude Code 2.1.348 fires no
                       # SubagentStop for a web-fetch subagent or for one TaskStop stopped (#555).
                       "PostToolUse": [dict(matcher="Agent|Task|SubagentHandback|TaskStop",
-                                           **hook("subagent-done"))],
+                                           **hook("subagent-done"))]
+                      + ([dict(matcher="Bash", **hook("pushed"))] if audit else []),
                       "PostToolUseFailure": [dict(matcher="Agent|Task", **hook("subagent-done"))],
                       "SubagentStop": [hook("subagent-stop")],
                       **({"StopFailure": [hook("stop-failure")]} if claude_has_stop_failure() else {})},
@@ -4863,9 +5150,22 @@ def cmd_hook(a):
         return  # not a rex-agent worker: do nothing
     if a.event == "guard":
         try:
-            guard(json.loads(sys.stdin.read() or "{}"))
+            data = json.loads(sys.stdin.read() or "{}")
+            guard(data)
+            audit_push_before(d, data)
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+            pass  # no record of the branch: audit_push then has the auditor report by hand
+        return
+    if a.event == "pushed":
+        try:
+            data = json.loads(sys.stdin.read() or "{}")
         except ValueError:
-            pass
+            return
+        said = audit_push(d, (data.get("tool_input") or {}).get("command", ""),
+                          data.get("tool_use_id"))
+        if said:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                     "additionalContext": said}}))
         return
     if a.event == "agy-guard":
         try:
@@ -5618,6 +5918,20 @@ def codex_muster_fallback(args, roots_ok):
                 "(MUSTER_TASK, MUSTER_TOKEN) without the .codex/config.toml rex-agent writes only "
                 "in a worktree of its own")
     return None
+
+
+def mute_audit_refusal(claim, meta, codex_arg, roots_ok):
+    """Dies when CLAIM's task serves a step of a procedure's run and this Codex worker couldn't run
+    `muster` (codex_muster_fallback): only its claim can give the step's verdict, and the `DONE`
+    it would end with instead closes the task without one, which leaves the run waiting. ROOTS_OK:
+    whether its worktree can take rex-agent's .codex/config.toml (codex_extra_roots)."""
+    cargs = list(codex_arg or [])
+    args = codex_remote_args(meta, cargs) + codex_default_args(cargs) + cargs
+    why = codex_muster_fallback(args, roots_ok and not any(x in CODEX_BYPASS for x in cargs))
+    if why and muster_task(claim["task"], claim["agent"]).get("serves"):
+        die("%s waits for a verdict that only its worker can report, with `muster step`, and this "
+            "one couldn't run it: %s. Spawn it with `-w` and a sandbox that has the network"
+            % (claim["task"], why))
 
 
 def codex_config_is_ours(wt):
@@ -6907,9 +7221,9 @@ def session_layout(session):
 
 def close_worker_pane(meta, name):
     """Close the worker's tab or pane; return a note for close's message ("" when all went as
-    recorded). When Rex restarts it reopens every tab as a plain shell with new window and block
-    IDs, so the IDs in meta.json no longer match; the tab keeps its label, the worker's name, so a
-    tab is then found by name. A pane reopened in a split loses its label and isn't guessed at."""
+    recorded). Rex keeps a pane's ID across a server restart (#1008). Where meta.json names a tab
+    that is gone all the same (the worker was moved or reopened by hand), one labelled with the
+    worker's name is taken for it; a split pane has no such tab and isn't guessed at."""
     session = meta["session"]
     layout = session_layout(session)
     if layout is None:
@@ -6933,7 +7247,7 @@ def close_worker_pane(meta, name):
                  if w.get("label") == name and w.get("window_id") != own_window]
         if len(found) == 1:
             rex("window", "close", "-s", session, found[0], check=False)
-            return " (its tab had a new ID, as after a Rex restart; closed the tab named %s)" % name
+            return " (its recorded tab is gone; closed the one named %s)" % name
         if not found:
             return " (no tab named %s is open)" % name
         return " (%d tabs are named %s, so none was closed; close the right one in Rex)" % (
@@ -6941,8 +7255,7 @@ def close_worker_pane(meta, name):
     if meta.get("block") in block_ids:
         rex("block", "close", "-s", session, meta["block"], check=False)
         return ""
-    return " (its pane %s is gone; if Rex restarted, a reopened pane may be left: close it in Rex)" % (
-        meta.get("block"))
+    return " (its pane %s is gone)" % meta.get("block")
 
 
 SHELLS = {"zsh", "bash", "sh", "fish", "dash", "-zsh", "-bash", "login"}
@@ -7025,14 +7338,14 @@ def revive_command(name, d, meta):
     if not sid:
         return None, "its Claude session id was never recorded (it never finished a prompt)"
     if not launch:
-        settings = worker_settings()
+        settings = worker_settings(audit=bool(meta.get("audit_run")))
         launch = ["env", "REX_AGENT_RUN=" + d,
                   shutil.which("claude") or os.path.expanduser("~/.local/bin/claude"),
                   "-n", name, "--settings", json.dumps(settings)]
-    return fresh_worker_settings(launch) + ["--resume", sid], None
+    return fresh_worker_settings(launch, bool(meta.get("audit_run"))) + ["--resume", sid], None
 
 
-def fresh_worker_settings(launch):
+def fresh_worker_settings(launch, audit=False):
     """A Claude worker's launch command with its rex-agent hooks brought up to date: one
     spawned by an older rex-agent lacks the SessionStart hook that hands a resumed worker its
     held messages (#242)."""
@@ -7045,7 +7358,7 @@ def fresh_worker_settings(launch):
         except ValueError:
             continue
         if isinstance(old, dict) and "hooks" in old:
-            out[i + 1] = json.dumps(dict(old, **worker_settings()))
+            out[i + 1] = json.dumps(dict(old, **worker_settings(audit)))
     return out
 
 
@@ -7060,6 +7373,23 @@ def revive_release(name, d, a):
 
 
 REVIVE_SETTLE = 5  # seconds `revive` holds a worker's pool place for its new pane to record itself
+
+
+def close_restored_shell(name, meta, windows, blocks):
+    """Close the shell Rex restored in place of the worker, now that the worker runs in a new tab:
+    the worker's own pane, never another one in its tab, which is the user's. WINDOWS and BLOCKS
+    are the session's from before the new tab. A Rex that gave the restored tab new IDs leaves
+    only its label to go by: then a tab of that name, if a shell is all it holds."""
+    session, own = meta["session"], os.environ.get("REX_BLOCK")
+    panes = [b["block_id"] for b in blocks if b.get("block_id") == meta.get("block")]
+    if not panes and meta.get("window") not in {w.get("window_id") for w in windows}:
+        for w in windows:
+            inside = [b["block_id"] for b in blocks if b.get("window_id") == w.get("window_id")]
+            if w.get("label") == name and len(inside) == 1:
+                panes += inside
+    for block in panes:
+        if block != own and is_plain_shell(pane_process(session, block)):
+            rex("block", "close", "-s", session, block, check=False)
 
 
 def cmd_revive(a):
@@ -7113,17 +7443,6 @@ def cmd_revive(a):
                           % (name, revive_release(name, d, a)))
                     continue
             windows, blocks = layout
-            # After a restart Rex reopens the worker's tab as a plain shell with new IDs and the
-            # same label: close it, but only if all it runs is a shell.
-            own = os.environ.get("REX_BLOCK")
-            for w in windows:
-                if w.get("label") != name or w.get("window_id") == meta.get("window") and pane_alive(meta):
-                    continue
-                wblocks = [b for b in blocks if b.get("window_id") == w.get("window_id")]
-                if any(b.get("block_id") == own for b in wblocks):
-                    continue
-                if all(is_plain_shell(pane_process(session, b["block_id"])) for b in wblocks):
-                    rex("window", "close", "-s", session, w["window_id"], check=False)
             if a.dry_run:
                 print("%s: would run in a new tab: %s" % (name, " ".join(shlex.quote(x) for x in cmd)))
                 continue
@@ -7134,6 +7453,8 @@ def cmd_revive(a):
             out = rex("window", "new", "-s", session, name, "-c", meta["cwd"], "--focus=false",
                       "--json", "--", SELF, "resume", name)
             res = json.loads(out.stdout)
+            # Only now that the new tab is open: a dry run, or a tab Rex refused, closes nothing.
+            close_restored_shell(name, meta, windows, blocks)
             print("%s: revived in tab %s (%s)" % (name, res.get("window_id"), meta.get("agent", "claude")))
             did += 1
             revived.append({"name": name, "agent": meta.get("agent"), "model": meta.get("model") or "",
@@ -8760,7 +9081,7 @@ def main():
     ho.add_argument("name")
     ho.set_defaults(fn=cmd_handover)
     h.add_argument("event", choices=["stop", "stop-failure", "notify", "prompt", "session-start",
-                                     "guard", "subagent",
+                                     "guard", "pushed", "subagent",
                                      "subagent-done", "subagent-stop", "agy-start", "agy-pre-invocation",
                                      "agy-stop", "agy-guard", "agy-subagent", "agy-post-tool"])
     h.set_defaults(fn=cmd_hook)

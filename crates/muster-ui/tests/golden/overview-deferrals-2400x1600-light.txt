@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 0 s  17:00:00
+  ◆ 2 need you   ● silent    7 working ready 8 claimed 7 blocked 2 (2 on you) deferred 3 closed today 36 health ok · 2 warn  1st mac:alancruz-ad · quiet 4h18m
+
+ NEEDS YOU 2 ────────────────────────────────── │ AGENTS 7 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · quiet 4h18m     │ now    ◆ 2 need you
+ │ ◆ BLOCKED ON YOU  uwb-142            5h21m │ │                                                                │          answer, or they wait
+ │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                  -4h15m     │ 18:00  ○ mus-133 deferral ends
+ │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          deferred work 1
+ │ debian:uwb-anchor-cal blocked --on person: │ │ ▌                  lease expired 4h15m …                       │ 19:00  ○ mus-132 deferral ends
+ │ “Need measured heights of anchors 3 and 4; │ │ ▌   4h19m progress lease_expiring seen; checking the pane      │          deferred work 0
+ │ the CAD file and the survey differ by 40   │ │ ▌   5h15m progress signing key loaded from the keychain        │ projections not available yet · ready queue run-out
+ │ cm.”                                       │ │ ─────────────────────────────────────────────────────────────  │
+ │ why you   blocked on a person              │ │ ▌ ◑ mac:pr71-audit                                  -4h08m     │ VITALS gray = within normal · dashed = limit ──────────
+ │ holding   uwb-143, uwb-147 · 2 tasks       │ │ ▌   mus-96  audit PR #71 (D7: compression both ways)           │ read p95
+ │ $ muster show uwb-142 --notes              │ │ ▌                  lease expired 4h08m …                       │ 18 ms ≤ 50
+ └────────────────────────────────────────────┘ │ ▌   4h23m finding zstd window over 8 MiB answered 413          │
+                                                │ ▌   4h31m finding request bodies capped at 4 MiB decompressed  │
+ ┌────────────────────────────────────────────┐ │ ─────────────────────────────────────────────────────────────  │
+ │ ◆ BLOCKED ON YOU  mus-61             4h43m │ │ ▌ ◑ debian:gfs-walk-timing  waiting 4h+ · PR #214   -4h07m     │
+ │ D3: the reaper, cleanup, clock guard, rea… │ │ ▌   gfs-208  walk timing: STEP_DIRECTION off by one tick       │
+ │                                            │ │ ▌                  lease expired 4h07m …                       │ write p95
+ │ debian:pr59-audit-2 blocked --on person:   │ │ ▌   4h18m report PR #214 ready for audit: CI green at 8e41d07  │ 38 ms ≤ 100
+ │ “read_password: strip every trailing       │ │ ▌   4h57m progress golden test for STEP_DIRECTION diagonal…    │
+ │ newline (D3), or drop one \n and refuse    │ │ ─────────────────────────────────────────────────────────────  │
+ │ more (D5)? The docs don't say; #59 and #61 │ │ ▌ ◑ mac:r4-notifier                                 -4h06m     │
+ │ must agree.”                               │ │ ▌   mus-88  R4: notifier, inbox and push adapters              │
+ │ why you   blocked on a person              │ │ ▌                  lease expired 4h06m …                       │
+ │ holding   mus-63 · 1 task                  │ │ ▌   4h20m progress batches per recipient; 41/41 notifier       │ memory
+ │ $ muster show mus-61 --notes               │ │ ▌                  tests pass                                  │ 48 % of N9
+ └────────────────────────────────────────────┘ │ ▌   4h41m progress holder notices worked out from the claim    │
+                                                │ ─────────────────────────────────────────────────────────────  │
+                                                │ ▌ ◑ debian:codex-c4-run  reported 4h+ ago           -4h05m     │
+ RECORDED · LAST 2 H 0 ──────────────────────── │ ▌   mus-95  C4: muster run (claim, renew, exit mapping)        │
+ nothing closed, claimed or blocked             │ ▌                  lease expired 4h05m …                       │
+ earlier · last 24 h · 45                       │ ▌   4h29m report exit mapping rows 1-3 done; SIGTERM           │ last export
+ 4h37m  closed   uwb-2                          │ ▌                pass-through next                             │ 4h39m ≤ 2 h
+ 4h37m  closed   gfs-301                        │ ▌   4h44m progress claim before the command starts             │
+ 4h39m  claimed  mus-96 by mac:pr71-audit       │ ─────────────────────────────────────────────────────────────  │ 30 checks: 28 ok · 2 warn → 5 Health
+ 4h43m  blocked  mus-61 on a person             │ ▌ ◑ debian:k12-agents  waiting 4h+ · PR #72         -4h04m     │
+ 4h56m  claimed  mus-95 by debian:codex-c4-run  │ ▌   mus-91  K12: neutral agent names (launcher, run)           │ WATCHING FOR YOU as mac:human ─────────────────────────
+ 4h57m  closed   mus-74                         │ ▌                  lease expired 4h04m …                       │ answers  ● polled 0 s ago · stream later
+ 5h05m  claimed  mus-91 by debian:k12-agents    │ ▌   4h26m report opened PR #72; migration 0003 checked on      │ push     ✓ rex
+ 5h14m  closed   uwb-3                          │ ▌                4.0.1                                         │ health   ✓ mac:human watches health until 19:00
+ 5h14m  closed   gfs-302                        │ ▌   4h48m progress migration 0005 written; rows checked on…    │ inbox    2 unread
+ 5h14m  claimed  gfs-208 by debian:gfs-walk-ti… │ ─────────────────────────────────────────────────────────────  │ 1st      mac:alancruz-ad · claude · quiet 4h18m
+ handled for you  not available yet             │ ▌ ◑ debian:d6-peer-modes                            -4h03m     │
+                                                │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)     │ CHECKS 28 of 30 ok ────────────────────────────────────
+ BOARD ──────────────────────────────────────── │ ▌                  lease expired 4h03m …                       │ ▲ clock skew          4h17m between this host and must…
+ gfs  142/164 closed                            │ ▌   4h51m progress local mode's socket dir: mode 700 check     │ ▲ tailscale keys      node keys expire 2027-04-04 (117…
+      1 claimed · 1 ready · 20 waiting          │ ▌                  written                                     │ ✓ reachable           musterd 0.9.0, API v1
+ mus  69/130 closed                             │ ─────────────────────────────────────────────────────────────  │ ✓ database            SurrealDB 4.0.1 answered a read …
+      1 on you · 5 claimed · 5 ready · 48 wait… │  ready queue 8 · idle workers 0                                │ ✓ schema              schema version 3, expected 3
+ uwb  161/206 closed                            │  ○ mus-76  ready work 0                                    p2  │ ✓ schema definitions  ok
+      1 on you · 1 claimed · 2 ready · 40 wait… │  ○ mus-77  ready work 1                                    p2  │ ✓ stale claims        ok
+ ■ closed  ■ claimed  ■ ready  ■ waiting        │  ○ mus-78  ready work 2                                    p2  │ ✓ hourly export       newest export 22 min old
+ ■ on you                                       │  +5 more · muster ready                                        │ +22 more → 5 Health
+  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview

@@ -360,7 +360,7 @@ impl Provenance {
             .sum();
         let lapsed = gaps.iter().map(|(a, b)| b.duration_since(*a)).sum();
         let steps = steps(m, &task, &events, &notes, pr, &audits, &links);
-        let lane = lane(&task, &events, &claims, &gaps, closed_at, m.now);
+        let lane = lane(&task, &events, &claims, &gaps, closed_at, m.drawn_at.to);
         let criteria = task
             .acceptance
             .iter()
@@ -765,6 +765,25 @@ fn actor(e: &HistoryView) -> String {
     }
 }
 
+/// Who created the task, or nothing when that wasn't recorded.
+fn creator(task: &TaskView) -> String {
+    task.created_by
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// Whether `e` is the `created` event an import wrote: its actor is the importer, who isn't
+/// the task's creator.
+fn imported(e: &HistoryView) -> bool {
+    e.verb.known() == Some(&EventVerb::Created)
+        && e.after
+            .as_ref()
+            .and_then(|a| a.get("imported"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
 /// An event as a step: what happened, at the right its detail, and its ink. Notes are
 /// left to the notes' own steps, and edits and links to the lane.
 fn event_step(task: &TaskView, e: &HistoryView) -> Option<(String, String, Ink)> {
@@ -860,12 +879,17 @@ fn steps(
                 "the task's record".to_owned(),
                 Ink::Fg,
             ),
-            String::new(),
+            creator(task),
         ));
     }
     for e in events {
-        if let Some(words) = event_step(task, e) {
-            out.push(muster(e.at, words, actor(e)));
+        if let Some((what, detail, ink)) = event_step(task, e) {
+            let (detail, who) = if imported(e) {
+                (format!("imported by {}", actor(e)), creator(task))
+            } else {
+                (detail, actor(e))
+            };
+            out.push(muster(e.at, (what, detail, ink), who));
         }
     }
     for n in notes {
@@ -972,8 +996,9 @@ fn audit_steps(m: &Model<'_>, a: &Audit, newest: bool) -> Vec<Step> {
     out
 }
 
-/// The task's lane: its events between its creation and its close (or now), its claims
-/// as bars, its lapses as dashes, and a mark for each event that changes its course.
+/// The task's lane: its events between its creation and its close (or `now`, as the
+/// graphics draw it), its claims as bars, its lapses as dashes, and a mark for each event
+/// that changes its course.
 fn lane(
     task: &TaskView,
     events: &[HistoryView],

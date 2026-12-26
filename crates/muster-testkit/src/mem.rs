@@ -1962,6 +1962,7 @@ impl Store for MemStore {
                 claim_epoch: ClaimEpoch::NEVER,
                 defer_until: None,
                 rev: Revision::FIRST,
+                created_by: Some(ctx.agent.clone()),
                 created_at: tx.now,
                 updated_at: tx.now,
             })?);

@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use muster_core::{
     AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, DisplayStatus, InboxWait, Lease,
-    NoticeNumber, PushTarget, RenewMode, Repeat, SearchField, SearchText, Status, TaskId, TaskKind,
-    Title,
+    NoticeNumber, ProjectKey, PushTarget, RenewMode, Repeat, SearchField, SearchText, Status,
+    TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -170,7 +170,7 @@ pub struct EventsParams {
 }
 
 /// `POST /v1/import`'s query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ImportParams {
@@ -178,6 +178,11 @@ pub struct ImportParams {
     #[serde(default)]
     #[param(value_type = Option<ImportFormat>, inline)]
     pub from: ImportFormat,
+    /// The project to create from a `beads` or `markdown` file, which names none: required
+    /// for these, and refused for `muster`, whose file names its projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
+    pub project: Option<ProjectKey>,
 }
 
 /// `DELETE /v1/subscriptions`'s query: which of the calling agent's subscriptions to
@@ -353,7 +358,7 @@ pub struct GraphTask {
 pub struct ProjectGraph {
     /// The project.
     #[schema(schema_with = schema::project_key)]
-    pub project: muster_core::ProjectKey,
+    pub project: ProjectKey,
     /// The tasks, in id order: at most 2048, the open ones first, then the parents, then the
     /// closed, the nearest and then the latest changed first.
     pub tasks: Vec<ProjectGraphTask>,
@@ -538,6 +543,10 @@ pub struct ImportReport {
     /// Links left out because a task in another project hasn't been imported yet.
     #[serde(default)]
     pub skipped_links: Vec<LinkView>,
+    /// What a Beads file or a Markdown plan holds that wasn't imported, in words, each with
+    /// its line where it has one. Absent when there is nothing, as for a Muster export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 /// One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
@@ -718,6 +727,10 @@ pub enum DoctorCheck {
     /// Machines whose samples show CPU, memory, disk or GPU memory strained for the last
     /// 10 minutes (`muster_core::assess_machine`; docs/operations.md, "Machines").
     MachinePressure,
+    /// Age of the last monthly full-text table compaction (`ALTER TABLE task/note COMPACT`),
+    /// from `compaction.json` in the export directory (docs/operations.md, "Health and
+    /// observability").
+    Compaction,
 }
 
 impl DoctorCheck {
@@ -754,6 +767,7 @@ impl DoctorCheck {
             Self::PendingPushes => "pending_pushes",
             Self::HealthWatch => "health_watch",
             Self::MachinePressure => "machine_pressure",
+            Self::Compaction => "compaction",
         }
     }
 }

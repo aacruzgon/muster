@@ -126,6 +126,29 @@ mod tests {
     }
 
     #[test]
+    fn shows_who_created_the_task() {
+        let rig = rig_with_task();
+        rig.run(&["--agent", "opener", "--project", "uwb", "create", "Theirs"])
+            .out();
+        let d: TaskDetail = rig.run(&["--json", "show", "uwb-2"]).json();
+        assert_eq!(d.task.created_by, Some("mac:opener".parse().unwrap()));
+        let shown = rig.run(&["show", "uwb-2"]);
+        let line = format!("\n  created   {} by mac:opener\n", d.task.created_at);
+        assert!(shown.out().contains(&line), "{}", shown.out());
+
+        // A task from before creators were recorded names none.
+        let mut old = d;
+        old.task.created_by = None;
+        let mut text = Vec::new();
+        crate::commands::shared::format::detail(&mut text, &old).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let line = format!("\n  created   {}\n", old.task.created_at);
+        assert!(text.contains(&line), "{text}");
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json["task"].get("created_by").is_none(), "{json}");
+    }
+
+    #[test]
     fn links_notes_and_events_come_when_asked_for() {
         let rig = rig_with_task();
         rig.create("uwb", "second");

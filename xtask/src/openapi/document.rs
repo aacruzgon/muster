@@ -45,6 +45,10 @@ const LAST_EVENT_ID: &str = "Last-Event-ID";
 const JSON: &str = "application/json";
 /// A body that is one JSON value per line.
 const NDJSON: &str = "application/x-ndjson";
+/// A Beads file to import.
+const BEADS_NDJSON: &str = "application/x-beads-ndjson";
+/// A plan to import.
+const MARKDOWN: &str = "text/markdown";
 /// A server-sent event stream.
 const EVENT_STREAM: &str = "text/event-stream";
 /// The path every operation is under (`/v1` only grows: docs/versioning.md).
@@ -64,6 +68,14 @@ const CREATES: [&str; 4] = ["createTask", "linkTask", "addNote", "addProject"];
 
 /// The operations that resume a stream with [`LAST_EVENT_ID`].
 const RESUMES: [&str; 1] = ["streamEvents"];
+
+/// The operation whose body depends on a parameter: a file in the format `from` names.
+const IMPORT: &str = "importTasks";
+/// What the document says of that body.
+const IMPORT_BODY: &str = "The file, in the format `from` names: `ExportLine`s for `muster`, \
+     `BeadsIssue`s for `beads` (a line whose `_type` is `memory` is passed over), and the text \
+     of a plan for `markdown`. `from` alone decides how it is read, and not its media type. At \
+     most 16 MiB, and 1 MiB for `markdown`.";
 
 /// The webhook `musterd` calls for a `muster` webhook: one recipient's notices
 /// (docs/notices.md, "Webhook formats").
@@ -194,12 +206,16 @@ fn operation(op: &Operation, components: &Components) -> anyhow::Result<PathOper
         } else {
             Required::True
         };
-        built = built.request_body(Some(
-            RequestBodyBuilder::new()
-                .content(media, content)
-                .required(Some(required))
-                .build(),
-        ));
+        let mut body = RequestBodyBuilder::new()
+            .content(media, content)
+            .required(Some(required));
+        if op.id == IMPORT {
+            for (media, content) in more_import_bodies(components)? {
+                body = body.content(media, content);
+            }
+            body = body.description(Some(IMPORT_BODY));
+        }
+        built = built.request_body(Some(body.build()));
     }
 
     let (status, answer) = success(op, components)?;
@@ -311,6 +327,20 @@ fn content(components: &Components, name: &str) -> anyhow::Result<(&'static str,
         }
         _ => (JSON, Content::new(Some(schema))),
     })
+}
+
+/// The bodies `importTasks` takes besides an export's lines. A media type has one schema, so
+/// each format has a type of its own.
+fn more_import_bodies(components: &Components) -> anyhow::Result<[(&'static str, Content); 2]> {
+    let name = "BeadsIssue";
+    ensure!(
+        components.schemas.contains_key(name),
+        "muster-api declares no schema {name}"
+    );
+    let issue = Ref::from_schema_name(name);
+    let issues = ContentBuilder::new().item_schema(Some(issue)).build();
+    let plan = ObjectBuilder::new().schema_type(Type::String);
+    Ok([(BEADS_NDJSON, issues), (MARKDOWN, Content::new(Some(plan)))])
 }
 
 /// The schema `muster-api` gives `field` of its schema `name`.

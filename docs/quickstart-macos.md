@@ -99,6 +99,7 @@ To keep a claim alive without `muster run`, for a Claude Code session you starte
 muster-ui                                              # the live view, in Rex or any kitty-graphics terminal
 muster-ui --images off                                 # text only, in any terminal
 muster-ui render overview --size 1600x1000 --out overview.png   # a PNG, no terminal needed
+muster-ui needs-you                                    # left in a pane: what needs you, as Rex's notifications
 ```
 
 It is read-only: what needs you, who holds what, the board, the checks ([The UI app](ui/README.md)).

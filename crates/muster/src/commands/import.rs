@@ -1,15 +1,16 @@
-//! `muster import FILE` creates the projects in one Muster export.
+//! `muster import FILE` creates the projects in one Muster export, or one project from a Beads
+//! file or a Markdown plan, which `musterd` converts.
 
 use std::fs::File;
 use std::io::Read as _;
 use std::path::PathBuf;
 
-use muster_api::{ExportLine, MAX_IMPORT_BYTES};
-use muster_core::ExitCode;
+use muster_api::{ExportLine, ImportFormat, MAX_IMPORT_BYTES, MAX_PLAN_BYTES};
+use muster_core::{ExitCode, ProjectKey};
 
 use super::Context;
 use super::shared::{self, Host, repo};
-use crate::cli::{ImportArgs, ImportFormat};
+use crate::cli::{self, ImportArgs};
 use crate::client::{ClientError, ImportFailed, VersionError};
 use crate::error::CliError;
 
@@ -17,10 +18,15 @@ use crate::error::CliError;
 enum ImportFailure {
     #[error("import creates all projects named in the file. Leave out --project")]
     ExplicitProject,
+    #[error(
+        "the file names no Muster project. Name the one to create with --project; the \
+         repository's mapping and MUSTER_PROJECT aren't used"
+    )]
+    NoProject,
     #[error("couldn't read {0}")]
     Read(PathBuf, #[source] std::io::Error),
-    #[error("the file is over {MAX_IMPORT_BYTES} bytes")]
-    TooLarge,
+    #[error("the file is over {0} bytes")]
+    TooLarge(usize),
     #[error("the import may have committed ({why}). {check}")]
     Uncertain { why: String, check: String },
     #[error(
@@ -40,7 +46,8 @@ enum ImportFailure {
 /// Imports a JSONL file and reports the counts and every omitted link.
 ///
 /// # Errors
-/// An explicit `--project` is bad input (exit 1). Reading the file or sending the
+/// An explicit `--project` is bad input (exit 1) with a Muster export, and its absence is with
+/// any other file. Reading the file or sending the
 /// request can also fail, and the server can refuse the file.
 pub fn run(ctx: &Context, args: &ImportArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
@@ -51,33 +58,42 @@ pub(super) fn execute(
     args: &ImportArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
-    if ctx.project.is_some() {
-        return Err(CliError::command(
-            ExitCode::BadInput,
-            ImportFailure::ExplicitProject,
-        ));
+    let format = match args.from {
+        cli::ImportFormat::Muster => ImportFormat::Muster,
+        cli::ImportFormat::Beads => ImportFormat::Beads,
+        cli::ImportFormat::Markdown => ImportFormat::Markdown,
+    };
+    let refused = match (format, &ctx.project) {
+        (ImportFormat::Muster, Some(_)) => Some(ImportFailure::ExplicitProject),
+        (ImportFormat::Beads | ImportFormat::Markdown, None) => Some(ImportFailure::NoProject),
+        _ => None,
+    };
+    if let Some(why) = refused {
+        return Err(CliError::command(ExitCode::BadInput, why));
     }
-    if args.from == ImportFormat::Beads {
-        return Err(CliError::NotBuilt {
-            command: "import --from beads",
-        });
-    }
+    let most = match format {
+        ImportFormat::Markdown => MAX_PLAN_BYTES,
+        ImportFormat::Muster | ImportFormat::Beads => MAX_IMPORT_BYTES,
+    };
     let mut bytes = Vec::new();
     let path = host.dir.join(&args.file);
     File::open(&path)
         .and_then(|f| {
-            f.take(u64::try_from(MAX_IMPORT_BYTES).expect("16 MiB fits u64") + 1)
+            f.take(u64::try_from(most).expect("16 MiB fits u64") + 1)
                 .read_to_end(&mut bytes)
         })
         .map_err(|e| CliError::command(ExitCode::Internal, ImportFailure::Read(path, e)))?;
-    if bytes.len() > MAX_IMPORT_BYTES {
+    if bytes.len() > most {
         return Err(CliError::command(
             ExitCode::BadInput,
-            ImportFailure::TooLarge,
+            ImportFailure::TooLarge(most),
         ));
     }
-    let check = recovery(&bytes);
-    let result = ctx.client.import(bytes);
+    let check = match &ctx.project {
+        Some(project) => recovery_of(Some(project)),
+        None => recovery(&bytes),
+    };
+    let result = ctx.client.import(format, ctx.project.as_ref(), bytes);
     // A lost response may also have changed repository mappings.
     repo::forget(ctx, host);
     let report = result.map_err(|failed| failure(failed, check))?;
@@ -93,6 +109,9 @@ pub(super) fn execute(
                 "Skipped {} {} {} (missing task in another project).",
                 link.from, link.kind, link.to
             )?;
+        }
+        for what in &report.left_out {
+            writeln!(out, "Left out {what}.")?;
         }
         Ok(())
     })
@@ -167,14 +186,16 @@ fn why(error: &ClientError) -> String {
     why
 }
 
+const RETRY: &str = "If unsure, retry the file. Only one import can create its projects.";
+
+/// How to tell whether a Muster export landed.
 fn recovery(bytes: &[u8]) -> String {
     let mut project = None;
-    let retry = "If unsure, retry the file. Only one import can create its projects.";
     for raw in bytes.split_inclusive(|b| *b == b'\n') {
         match serde_json::from_slice::<ExportLine>(raw) {
             Ok(ExportLine::Task(t)) => {
                 return format!(
-                    "Run `muster show {}`. A new task with the file's title means the whole file landed. {retry}",
+                    "Run `muster show {}`. A new task with the file's title means the whole file landed. {RETRY}",
                     t.id
                 );
             }
@@ -182,8 +203,13 @@ fn recovery(bytes: &[u8]) -> String {
             _ => (),
         }
     }
-    project.map_or_else(|| retry.into(), |p| format!(
-        "Run `muster project list`. If {p} is new, the whole file landed. An existing project would refuse the file. {retry}"))
+    recovery_of(project.as_ref())
+}
+
+/// How to tell whether a file landed that creates `project`.
+fn recovery_of(project: Option<&ProjectKey>) -> String {
+    project.map_or_else(|| RETRY.into(), |p| format!(
+        "Run `muster project list`. If {p} is new, the whole file landed. An existing project would refuse the file. {RETRY}"))
 }
 
 #[cfg(test)]
@@ -196,6 +222,9 @@ mod tests {
 
     use super::*;
     use crate::commands::shared::testing::{Env, Rig};
+
+    const BEADS: &str = include_str!("../../../../tests/fixtures/import/beads.jsonl");
+    const PLAN: &str = include_str!("../../../../tests/fixtures/import/plan.md");
 
     #[test]
     fn explicit_project_refuses_import_before_contacting_the_server() {
@@ -213,7 +242,6 @@ mod tests {
             &["import", "tasks.jsonl", "--project", "uwb"],
             &["--json", "import", "tasks.jsonl", "--project=uwb"],
             &["import", "missing.jsonl", "--project=web"],
-            &["import", "tasks.jsonl", "--from", "beads", "--project=web"],
         ] {
             let run = rig.run(args);
             assert_eq!(run.code(), ExitCode::BadInput, "{args:?}");
@@ -223,6 +251,95 @@ mod tests {
             assert_eq!(run.stdout, "");
         }
         assert_eq!(rig.proxy().connections(), 0);
+    }
+
+    #[test]
+    fn a_file_that_names_no_project_needs_the_flag_and_only_the_flag_gives_it() {
+        let rig = Rig::behind_proxy();
+        rig.init_repo(None);
+        std::fs::write(rig.work().join("plan.md"), PLAN).unwrap();
+        let env = Env {
+            project: Some("web".to_owned()),
+            ..Env::default()
+        };
+        for from in ["beads", "markdown"] {
+            let run = rig.run_in(&["import", "plan.md", "--from", from], "", &env);
+            assert_eq!(run.code(), ExitCode::BadInput, "{from}");
+            let problem = run.problem();
+            assert!(problem.detail().contains("--project"), "{problem:?}");
+            assert_eq!(run.stdout, "");
+        }
+        assert_eq!(rig.proxy().connections(), 0);
+    }
+
+    #[test]
+    fn import_a_beads_file_and_a_plan_into_the_projects_named() {
+        let rig = Rig::new();
+        std::fs::write(rig.work().join("issues.jsonl"), BEADS).unwrap();
+        std::fs::write(rig.work().join("plan.md"), PLAN).unwrap();
+        let args = ["--project", "relay", "import", "issues.jsonl", "--from"];
+        let run = rig.run(&[&args[..], &["beads"]].concat());
+        let out = run.out();
+        assert!(
+            out.starts_with("Imported 10 tasks, 8 links, 1 notes and 0 procedure definitions.\n"),
+            "{out}"
+        );
+        assert!(out.contains("\nLeft out 1 memories.\n"), "{out}");
+        assert!(
+            out.contains("\nLeft out line 1: rl-9x2's blocks dependency on rl-gone, which"),
+            "{out}"
+        );
+        let bug = rig.task(&"relay-3".parse().unwrap());
+        assert_eq!(bug.title.as_str(), "Relay drops frames under load");
+
+        let args = ["import", "plan.md", "--from", "markdown", "--project=plan"];
+        assert!(
+            rig.run(&args)
+                .out()
+                .starts_with("Imported 10 tasks, 11 links,")
+        );
+        let again = rig.run(&args);
+        assert_eq!(again.code(), ExitCode::BadInput);
+        let detail = again.problem().detail().to_owned();
+        assert!(detail.contains("project plan already exists"), "{detail}");
+
+        // Read as the wrong format, a file is refused at its line.
+        let args = ["import", "plan.md", "--from", "beads", "--project", "other"];
+        let wrong = rig.run(&args);
+        assert_eq!(wrong.code(), ExitCode::BadInput);
+        let detail = wrong.problem().detail().to_owned();
+        assert!(detail.contains("line 1: expected value"), "{detail}");
+    }
+
+    #[test]
+    fn a_plan_over_its_limit_is_refused_before_contacting_the_server() {
+        let rig = Rig::behind_proxy();
+        std::fs::write(rig.work().join("plan.md"), "x".repeat(MAX_PLAN_BYTES + 1)).unwrap();
+        let run = rig.run(&["import", "plan.md", "--from", "markdown", "--project=p"]);
+        assert_eq!(run.code(), ExitCode::BadInput);
+        assert!(run.problem().detail().contains("the file is over"));
+        assert_eq!(rig.proxy().connections(), 0);
+    }
+
+    #[test]
+    fn an_uncertain_import_of_a_plan_names_the_project_to_look_for() {
+        let rig = Rig::new();
+        std::fs::write(rig.work().join("plan.md"), PLAN).unwrap();
+        rig.point_at(stand_in(answer(502, "", "oops")));
+        let args = [
+            "import",
+            "plan.md",
+            "--from",
+            "markdown",
+            "--project",
+            "relay",
+        ];
+        let detail = rig.run(&args).problem().detail().to_owned();
+        assert!(detail.contains("the import may have committed"), "{detail}");
+        assert!(
+            detail.contains("muster project list") && detail.contains("If relay is new"),
+            "{detail}"
+        );
     }
 
     #[test]

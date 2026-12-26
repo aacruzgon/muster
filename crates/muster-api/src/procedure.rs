@@ -547,7 +547,7 @@ impl From<&muster_core::Serves> for ServesView {
 /// Read-only verdict for a gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GateView {
-    /// Whether the earlier gates have passed and this gate is current.
+    /// Whether the earlier gates have passed, this gate is current and the caller may pass it.
     pub allowed: bool,
     /// Reason the gate is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]

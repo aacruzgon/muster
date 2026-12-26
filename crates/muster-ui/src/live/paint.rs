@@ -5,7 +5,9 @@
 //! their files take a few tenths of a second, and the loop, which answers the keys, must
 //! not wait for a disk (GitHub #824).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
@@ -29,12 +31,34 @@ pub(crate) struct Job {
     pub(crate) size: (u16, u16),
     pub(crate) cell: CellSize,
     pub(crate) medium: Medium,
+    /// The hash of the pixels its slot shows and keeps until this is placed, if any: if
+    /// they come out the same, nothing is packed or sent.
+    pub(crate) shown: Option<u64>,
+}
+
+impl Job {
+    const fn wants(&self) -> Wants {
+        Wants {
+            medium: self.medium,
+            shown: self.shown,
+        }
+    }
+}
+
+/// What an image must be to serve a [`Job`], beside its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wants {
+    medium: Medium,
+    shown: Option<u64>,
 }
 
 /// An image made, ready to be placed.
 #[derive(Debug)]
 pub(crate) struct Image {
-    pub(crate) packed: Packed,
+    /// Its bytes for the terminal; none when its slot shows these very pixels.
+    pub(crate) packed: Option<Packed>,
+    /// The hash of its pixels.
+    pub(crate) pixels: u64,
     /// Its size in pixels.
     pub(crate) size: (u16, u16),
     /// How long its pixels took; nothing when they were kept from before.
@@ -43,11 +67,21 @@ pub(crate) struct Image {
     pub(crate) pack: Duration,
 }
 
+impl Image {
+    /// Whether it is what is wanted: packed for that medium, or not packed because its
+    /// slot shows its pixels, which it must still do.
+    fn serves(&self, wants: Wants) -> bool {
+        match &self.packed {
+            Some(packed) => packed.medium() == wants.medium,
+            None => wants.shown == Some(self.pixels),
+        }
+    }
+}
+
 /// What the thread sends back for one [`Job`].
 #[derive(Debug)]
 struct Done {
     key: Key,
-    medium: Medium,
     image: io::Result<Image>,
 }
 
@@ -57,8 +91,8 @@ pub(crate) struct Painter {
     files: Files,
     /// The thread's two ends, once there has been an image to make.
     thread: Option<(Sender<Batch>, Receiver<Done>)>,
-    /// What is being made, and by which medium.
-    making: HashMap<Key, Medium>,
+    /// What is being made.
+    making: HashMap<Key, Wants>,
     /// Since when there has been something being made.
     since: Instant,
     ready: HashMap<Key, Image>,
@@ -90,17 +124,18 @@ impl Painter {
     /// Asks for `jobs`, and for nothing else any more: what was asked for before and isn't
     /// among them is given up, begun or not.
     pub(crate) fn want(&mut self, jobs: Vec<Job>) {
-        let wanted: HashMap<Key, Medium> = jobs.iter().map(|j| (j.key, j.medium)).collect();
+        let wanted: HashMap<Key, Wants> = jobs.iter().map(|j| (j.key, j.wants())).collect();
         let (kept, gone): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.ready)
             .into_iter()
-            .partition(|(key, image)| wanted.get(key) == Some(&image.packed.medium()));
+            .partition(|(key, image)| wanted.get(key).is_some_and(|w| image.serves(*w)));
         self.ready = kept;
-        self.unused.extend(gone.into_values().map(|i| i.packed));
+        self.unused
+            .extend(gone.into_values().filter_map(|i| i.packed));
         let missing: Vec<Job> = jobs
             .into_iter()
             .filter(|j| !self.ready.contains_key(&j.key))
             .collect();
-        let making: HashMap<Key, Medium> = missing.iter().map(|j| (j.key, j.medium)).collect();
+        let making: HashMap<Key, Wants> = missing.iter().map(|j| (j.key, j.wants())).collect();
         // The same as it is at already: it goes on, rather than from the first again.
         if making == self.making {
             return;
@@ -146,7 +181,7 @@ impl Painter {
                 Ok(next) => Ok(next),
                 Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
             };
-            let Done { key, medium, image } = match next {
+            let Done { key, image } = match next {
                 Ok(next) => next,
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -154,12 +189,12 @@ impl Painter {
                 }
             };
             let image = image?;
-            if self.making.get(&key) == Some(&medium) {
+            if self.making.get(&key).is_some_and(|w| image.serves(*w)) {
                 self.making.remove(&key);
                 self.ready.insert(key, image);
             } else {
                 // Of a frame no longer shown.
-                self.unused.push(image.packed);
+                self.unused.extend(image.packed);
             }
         }
         Ok(())
@@ -182,7 +217,7 @@ fn start(files: Files) -> (Sender<Batch>, Receiver<Done>) {
     thread::spawn(move || {
         // The pixels of this batch and the one before: an image that only moved (a
         // resize, a highlight that came and went) isn't drawn again.
-        let mut pixels: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut pixels: HashMap<u64, Pixels> = HashMap::new();
         let mut before: HashSet<u64> = HashSet::new();
         while let Ok(mut batch) = asked.recv() {
             let mut at = 0;
@@ -202,12 +237,15 @@ fn start(files: Files) -> (Sender<Batch>, Receiver<Done>) {
                 let image = make(job, &mut pixels, &files);
                 let made = Done {
                     key: job.key,
-                    medium: job.medium,
                     image,
                 };
                 if let Err(unsent) = tx.send(made) {
-                    if let Ok(image) = unsent.0.image {
-                        files.discard(image.packed);
+                    if let Ok(Image {
+                        packed: Some(packed),
+                        ..
+                    }) = unsent.0.image
+                    {
+                        files.discard(packed);
                     }
                     return;
                 }
@@ -220,16 +258,37 @@ fn start(files: Files) -> (Sender<Batch>, Receiver<Done>) {
     (ask, done)
 }
 
-fn make(job: &Job, pixels: &mut HashMap<u64, Vec<u8>>, files: &Files) -> io::Result<Image> {
-    let (w, h) = job.size;
+/// An image's pixels and their hash.
+struct Pixels {
+    rgba: Vec<u8>,
+    hash: u64,
+}
+
+impl Pixels {
+    fn draw(job: &Job) -> Self {
+        let (w, h) = job.size;
+        let rgba = graphic::render(job.theme, &job.graphic, job.bg, w, h, job.cell);
+        let mut hasher = DefaultHasher::new();
+        (job.size, &rgba).hash(&mut hasher);
+        Self {
+            hash: hasher.finish(),
+            rgba,
+        }
+    }
+}
+
+fn make(job: &Job, pixels: &mut HashMap<u64, Pixels>, files: &Files) -> io::Result<Image> {
     let began = Instant::now();
-    let rgba = pixels
-        .entry(job.key.1)
-        .or_insert_with(|| graphic::render(job.theme, &job.graphic, job.bg, w, h, job.cell));
+    let drawn = pixels.entry(job.key.1).or_insert_with(|| Pixels::draw(job));
     let rendered = Instant::now();
-    let packed = files.pack(job.medium, rgba)?;
+    let packed = if job.shown == Some(drawn.hash) {
+        None
+    } else {
+        Some(files.pack(job.medium, &drawn.rgba)?)
+    };
     Ok(Image {
         packed,
+        pixels: drawn.hash,
         size: job.size,
         render: rendered.duration_since(began),
         pack: rendered.elapsed(),
@@ -259,6 +318,7 @@ mod tests {
             size: (28, 28),
             cell: CellSize::RETINA,
             medium,
+            shown: None,
         }
     }
 
@@ -266,10 +326,10 @@ mod tests {
         Instant::now() + Duration::from_secs(20)
     }
 
-    fn file(packed: &Packed) -> std::path::PathBuf {
+    fn file(packed: Option<&Packed>) -> std::path::PathBuf {
         match packed {
-            Packed::File(path) => path.clone(),
-            Packed::Inline(_) => panic!("not a file"),
+            Some(Packed::File(path)) => path.clone(),
+            Some(Packed::Inline(_)) | None => panic!("not a file"),
         }
     }
 
@@ -301,7 +361,7 @@ mod tests {
         let made = painter.take();
         assert_eq!(made.len(), 1);
         assert_eq!(made[0].0.1, 3);
-        let kept = file(&made[0].1.packed);
+        let kept = file(made[0].1.packed.as_ref());
         assert!(kept.exists());
         // The one given up last goes with the next that is asked for.
         painter.want(vec![job(0, 4, Medium::Inline)]);
@@ -331,9 +391,42 @@ mod tests {
             painter.collect(soon()).expect("made");
             let made = painter.take();
             assert_eq!(made.len(), 1);
-            assert!(matches!(made[0].1.packed, Packed::Inline(_)), "{taken_in}");
+            assert!(
+                matches!(made[0].1.packed, Some(Packed::Inline(_))),
+                "{taken_in}"
+            );
             files.remove_all();
         }
+    }
+
+    /// Pixels the slot shows already are neither packed nor sent, but only while it shows
+    /// them: once it doesn't, the same content is made again in full.
+    #[test]
+    fn pixels_already_shown_are_not_packed_unless_they_are_gone_by_then() {
+        let files = Files::default();
+        let mut painter = Painter::new(files.clone());
+        painter.want(vec![job(0, 1, Medium::TempFile)]);
+        painter.collect(soon()).expect("made");
+        let first = painter.take().remove(0).1;
+        assert!(first.packed.is_some());
+        // Another content, by its hash, that comes out the same.
+        let again = |shown| Job {
+            shown,
+            ..job(0, 2, Medium::TempFile)
+        };
+        painter.want(vec![again(Some(first.pixels))]);
+        painter.collect(soon()).expect("made");
+        assert_eq!(files.held().len(), 1, "a file was written for it");
+        painter.want(vec![again(None)]);
+        painter.collect(soon()).expect("made");
+        let made = painter.take();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].1.pixels, first.pixels);
+        assert!(made[0].1.packed.is_some(), "its slot is left empty");
+        painter.want(vec![again(Some(first.pixels))]);
+        painter.collect(soon()).expect("made");
+        assert!(painter.take().remove(0).1.packed.is_none());
+        files.remove_all();
     }
 
     #[test]

@@ -26,8 +26,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use muster_core::{
-    EventVerb, Link, LinkKind, Outcome, Revision, Serves, Status, Task, TaskId, TaskNumber,
-    decide_edit,
+    AgentId, EventVerb, Link, LinkKind, Outcome, Revision, Serves, Status, Task, TaskId,
+    TaskNumber, decide_edit,
 };
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
@@ -62,6 +62,7 @@ const BEFORE_FIELDS: Param = Param::new("before_fields");
 const AFTER_FIELDS: Param = Param::new("after_fields");
 const AT: Param = Param::new("at");
 const SERVES: Param = Param::new("serves");
+const CREATED_BY: Param = Param::new("created_by");
 
 /// The create's one query: the project's counter is read, issued and incremented, and the task
 /// created under the number issued, the value **before** the increment. Sent as one request,
@@ -73,7 +74,8 @@ const NUMBER_AND_CREATE: &str = "\
     LET $n = (UPDATE ONLY $project SET next_number += 1 RETURN BEFORE).next_number; \
     CREATE ONLY type::record('task', [$key, <int> $n]) SET project = $project, \
         title = $title, body = $body, kind = $kind, priority = $priority, labels = $labels, \
-        acceptance = $acceptance, files = $files, serves = $serves RETURN NONE; \
+        acceptance = $acceptance, files = $files, serves = $serves, \
+        created_by = $created_by RETURN NONE; \
     RETURN $n;";
 
 /// [`crate::Store::create_task`]: numbers the task from its project, creates it, records a
@@ -178,7 +180,7 @@ pub(crate) async fn create_with_links<'c>(
     if found.is_none() {
         return Err(StoreError::NotFound(Missing::Project(new.project.clone())).into());
     }
-    let id = insert(tx, new, None).await?;
+    let id = insert(tx, new, None, Some(&ctx.agent)).await?;
 
     let mut commit = Commit::new(ctx)?;
     commit.created(&id);
@@ -206,13 +208,16 @@ pub(crate) fn serves_value(serves: &Serves) -> Value {
     Value::Object(o)
 }
 
-/// Numbers the task from its project and creates it, serving `serves` if a run spawned it.
+/// Numbers the task from its project and creates it as `by`, serving `serves` if a run spawned
+/// it.
 pub(crate) async fn insert(
     tx: &Tx,
     new: &NewTask,
     serves: Option<&Serves>,
+    by: Option<&AgentId>,
 ) -> Result<TaskId, Fail> {
     let serves = serves.map_or(Value::None, serves_value);
+    let by = by.map_or(Value::None, |agent| agent.to_string().into_value());
     let mut res = tx
         .run(
             Stmt::new(NUMBER_AND_CREATE)
@@ -225,7 +230,8 @@ pub(crate) async fn insert(
                 .bind(LABELS, new.labels.iter().cloned().collect::<Vec<_>>())
                 .bind(ACCEPTANCE, new.acceptance.clone())
                 .bind(FILES, new.files.clone())
-                .bind(SERVES, serves),
+                .bind(SERVES, serves)
+                .bind(CREATED_BY, by),
         )
         .await?;
     let issued: Option<i64> = res.take(2)?;

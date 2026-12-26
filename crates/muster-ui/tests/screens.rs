@@ -7,7 +7,7 @@ use jiff::tz::TimeZone;
 use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels, Target};
 use muster_ui::graphic::{Graphic, Tone};
-use muster_ui::model::{Attention, Freshness, Model};
+use muster_ui::model::{Attention, DrawnAt, Freshness, Model, STALE_AFTER, Yours};
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Ink, Mode, Style, Theme};
@@ -1684,6 +1684,28 @@ fn only_the_strained_figure_is_in_the_warn_colour() {
     assert_eq!(cell_of(&f, "disk 94%").fg, warn);
     assert_ne!(cell_of(&f, "0.25").fg, warn);
     assert_ne!(cell_of(&f, "swap 70%").fg, warn);
+}
+
+/// A live view's machine charts move on with the clock's minute, not each second.
+#[test]
+fn a_live_machines_chart_steps_once_a_minute() {
+    let mut s = with_machines(Vec::new());
+    let samples = machine_samples(&s, "mac", 20, 4.0);
+    s.machines = with_machines(vec![samples]).machines;
+    let minute = DrawnAt::minute_of(s.taken_at).to;
+    let places = |second| {
+        let now = minute + jiff::SignedDuration::from_secs(second);
+        let drawn_at = DrawnAt::minute_of(now);
+        let m = Model::drawn(&s, now, drawn_at, TimeZone::UTC, STALE_AFTER);
+        match m.machines {
+            Yours::Known(rows) => rows[0].at.clone(),
+            other => panic!("no machines: {other:?}"),
+        }
+    };
+    let first = places(0);
+    assert_eq!(first.len(), 20);
+    assert_eq!(places(59), first);
+    assert_ne!(places(60), first);
 }
 
 #[test]
