@@ -66,7 +66,7 @@ pub(crate) use {export::lines as export_lines, import::decode as decode_import};
 #[cfg(test)]
 mod tests;
 
-pub(crate) use import::ConversionGate;
+pub(crate) use import::ImportGate;
 pub(crate) use machines::Reports;
 pub(crate) use tasks::{PageGate, SearchGate};
 

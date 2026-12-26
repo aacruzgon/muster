@@ -1,7 +1,6 @@
 //! `POST /v1/import` of a Beads file and of a Markdown plan, through the router.
 
 use axum::http::StatusCode;
-use futures_util::FutureExt as _;
 use muster_api::Method;
 use muster_core::ExitCode;
 use serde_json::{Value, json};
@@ -777,46 +776,6 @@ async fn a_plans_tasks_have_no_creator() {
     for task in &lines[1..] {
         assert_eq!(task.get("created_by"), None, "{task}");
     }
-}
-
-/// Reading a file takes many times its size, so files are read one after another.
-#[tokio::test(start_paused = true)]
-async fn one_file_is_converted_at_a_time() {
-    let app = App::new();
-    let turn = app.state.conversions().turn().await.unwrap();
-    for (query, body) in [
-        ("?from=beads&project=b", BEADS),
-        ("?from=markdown&project=p", PLAN),
-    ] {
-        let refused = import(&app, query, body).await;
-        let detail = refused.expect_problem(ExitCode::Busy).detail().to_owned();
-        assert!(detail.contains("too many files to import"), "{detail}");
-    }
-    assert_eq!(exported(&app).await, Vec::<Value>::new());
-    // An export is only decoded.
-    let export = include_str!("../../../../../tests/golden/export.jsonl");
-    import(&app, "", export).await.expect(StatusCode::OK);
-    // One that waits goes on when the turn comes free, and its own is free after it.
-    let waiting = import(&app, "?from=beads&project=b", BEADS);
-    let (reply, ()) = tokio::join!(waiting, async {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        drop(turn);
-    });
-    reply.expect(StatusCode::OK);
-    import(&app, "?from=markdown&project=p", PLAN)
-        .await
-        .expect(StatusCode::OK);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_conversion_holds_its_turn_until_it_ends() {
-    let app = App::new();
-    let gate = app.state.conversions();
-    let free = || gate.turn().now_or_never().is_some_and(|turn| turn.is_ok());
-    assert!(free());
-    let during = gate.convert(|| Ok(free())).await.unwrap();
-    assert!(!during, "another file could be converted meanwhile");
-    assert!(free());
 }
 
 /// Each of these takes many times its size in memory, so it is refused as it is read: the line

@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use muster_core::{
-    Closure, DecisionError, EventVerb, Link, LinkKind, Note, Outcome, ProcedureDef, ProcedureError,
-    Project, ProjectKey, Run, RunError, Serves, Status, Task, TaskId, TaskState, check_decisions,
+    Closure, DecisionError, EventVerb, Evidence, EvidenceValue, Link, LinkKind, Note, Outcome,
+    ProcedureDef, ProcedureError, Project, ProjectKey, Run, RunError, Serves, Status, Task, TaskId,
+    TaskState, check_decisions,
 };
 use serde_json::json;
 use surrealdb::types::{Object, SurrealValue, Value};
@@ -550,6 +551,73 @@ fn cyclic(edges: &[(usize, &Link)]) -> bool {
 const ROWS: Param = Param::new("rows");
 const BATCH: usize = 256;
 
+/// About the most bytes of memory a batch's tasks take, unless it is one task. Their rows take
+/// several times that until the database has them.
+const BATCH_BYTES: usize = 1 << 20;
+
+/// What an entry of a list takes beside its text: a string and its allocation.
+const ENTRY: usize = 64;
+
+/// The tasks in order, in batches bounded by number and by memory.
+fn batches(mut rest: &[(usize, Task)]) -> impl Iterator<Item = &[(usize, Task)]> {
+    std::iter::from_fn(move || {
+        let mut held = 0;
+        let fits = |(_, task): &&(usize, Task)| {
+            let first = held == 0;
+            held += weight(task);
+            first || held <= BATCH_BYTES
+        };
+        let most = rest.iter().take(BATCH).take_while(fits).count();
+        let (batch, after) = rest.split_at_checked(most)?;
+        rest = after;
+        (!batch.is_empty()).then_some(batch)
+    })
+}
+
+/// About how many bytes `task` takes: its text, and the entries of its lists and maps.
+fn weight(task: &Task) -> usize {
+    let state = task.state();
+    let report = state.closure().and_then(|c| c.report.as_ref());
+    let said = state.blocked().map(|b| &b.reason).into_iter().chain(report);
+    let lists = task
+        .labels
+        .iter()
+        .chain(&task.acceptance)
+        .chain(&task.files);
+    let decisions = task.decisions.iter().map(|d| {
+        let answer = d.answer.iter();
+        strings(d.options.iter().chain([&d.question]).chain(answer))
+    });
+    ENTRY
+        + task.title.as_str().len()
+        + task.body.len()
+        + strings(said.chain(lists))
+        + decisions.sum::<usize>()
+        + task.procedure.as_deref().map_or(0, run_weight)
+}
+
+fn run_weight(run: &Run) -> usize {
+    let fields = |given: &Evidence| -> usize {
+        let text = |value: &EvidenceValue| match value {
+            EvidenceValue::Text(text) => text.len(),
+            EvidenceValue::Int(_) => 0,
+        };
+        given.values().map(|value| ENTRY + text(value)).sum()
+    };
+    let steps = run
+        .evidence
+        .values()
+        .map(|step| ENTRY + fields(&step.fields));
+    strings(run.rounds.keys().chain(&run.heads).chain(&run.report))
+        + run.authors.len() * ENTRY
+        + fields(&run.start)
+        + steps.sum::<usize>()
+}
+
+fn strings<'a>(all: impl Iterator<Item = &'a String>) -> usize {
+    all.map(|text| ENTRY + text.len()).sum()
+}
+
 /// All transaction-dependent checks run again on a retry. Bulk inserts keep round
 /// trips proportional to pages, not tasks. They still run every schema guard.
 pub(crate) async fn apply(
@@ -651,7 +719,7 @@ impl History {
         file: &ImportFile,
         plan: &ImportPlan<'_>,
     ) -> Result<(), Fail> {
-        for batch in file.tasks.chunks(BATCH) {
+        for batch in batches(&file.tasks) {
             let mut rows = Vec::new();
             let mut events = Vec::new();
             for (line, task) in batch {

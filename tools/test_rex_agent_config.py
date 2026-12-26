@@ -184,6 +184,9 @@ effort = "max"
         cases = [
             ({"seed_builds": "yes"}, "seed_builds must be a boolean"),
             ({"worktree_root": 3}, "worktree_root must be a string"),
+            ({"max_windows": 0}, "max_windows must be a number"),
+            ({"max_windows": "64"}, "max_windows must be a number"),
+            ({"max_windows": True}, "max_windows must be a number"),
             ({"build_dir_roots": "~/src"}, "build_dir_roots must be a list"),
             ({"model_effort": {"haiku": "extreme"}}, "model_effort"),
             ({"roles": {"fast": {"model": "haiku"}}}, "roles.fast is a new preset"),

@@ -38,6 +38,27 @@ WRAPPED = (
     "bash <<'EOF'\n{}\nEOF", "cat <<EOF | sh -s\n{}\nEOF", "bash <<-EOF\n\t{}\n\tEOF",
     "bash <<< '{}'", "ssh pc '{}'", 'ssh -i key pc "cd /r; {}"', "ssh pc <<'EOF'\n{}\nEOF",
     "rex run --focus=false -- {}",
+    "orb {}", "orb -m vm bash -c '{}'", "orb -m vm -u root {}", "orb run --machine vm {}",
+    "orbctl exec -w /x {}", "/usr/local/bin/orbctl run {}", "orb -s '{}'", "orb -sm vm '{}'",
+    "orb run -s -m vm '{}'", "orb --shell '{}'", "orb --shell=true '{}'", "orb -m vm --shell=1 '{}'",
+    "orb -ps '{}'", "orb -s=true '{}'", "orb -smvm '{}'", "orb -s 'A=1 {}'", "orb -s cd /x '&&' {}",
+    "orbctl shell -p {}", "orb <<'EOF'\n{}\nEOF", "orb run -m vm <<'EOF'\n{}\nEOF",
+    "orbctl shell -s -m vm <<'EOF'\n{}\nEOF", "orb -m vm <<< '{}'", "orb -s -m vm <<< '{}'",
+    # An assignment before orb is orb's own: it still starts a shell that reads what it is fed.
+    "A=1 orb <<'EOF'\n{}\nEOF", "env A=1 orb -m vm <<< '{}'", "A=1 timeout 5 orb <<< '{}'",
+    "ssh pc 'A=1 orb' <<< '{}'", "orb A=1 <<< '{}'",
+    # A here-string reaches a shell that another command runs, as a heredoc does.
+    "ssh pc bash <<< '{}'", "ssh pc 'bash -s' <<< '{}'", "ssh pc sudo bash <<< '{}'",
+    "sh -c bash <<< '{}'", "eval bash <<< '{}'", "env -S bash <<< '{}'", "orb -s bash <<< '{}'",
+    "flock /tmp/l -c bash <<< '{}'", "rex run -- bash <<< '{}'",
+    # A shell's flags that take a value, and the other names of its input.
+    "bash -euo pipefail <<'EOF'\n{}\nEOF", "bash -euo pipefail <<< '{}'", "bash --rcfile x <<< '{}'",
+    "bash -es -- a <<< '{}'", "bash /dev/stdin <<< '{}'", "source /dev/stdin <<'EOF'\n{}\nEOF",
+    ". /dev/fd/0 <<< '{}'", "command . /dev/stdin <<< '{}'",
+    # With no command, these run what they are fed too.
+    "sudo -s <<'EOF'\n{}\nEOF", "sudo -i -u root <<< '{}'", "A=1 sudo -s <<< '{}'", "sudo A=1 -s <<< '{}'", "doas -s <<< '{}'",
+    "su <<'EOF'\n{}\nEOF", "sudo su - <<< '{}'", "parallel -j 4 <<< '{}'",
+    "systemd-run --user --shell <<'EOF'\n{}\nEOF", "systemd-run -S <<< '{}'",
     "gtimeout 5 {}", "taskpolicy -b {}", "taskpolicy -c utility {}", "arch -x86_64 {}",
     "arch -arm64e {}", "arch -arch arm64 {}", "systemd-run --user --scope -p Nice=19 {}",
     "systemd-run --user --unit x --collect {}", "echo 1 | xargs -J % {}", "ssh pc -p 22 '{}'",
@@ -70,6 +91,58 @@ KILLS = {
     "kill $(pgrep ...)": ("kill $(pgrep x)", "kill -9 `pidof x`", 'kill "$(lsof -t -i :80)"',
                           "kill $(ps aux | grep x | awk '{print $2}')",
                           "kill $(sudo lsof -t x)", "kill $(echo $(pgrep x))"),
+    "kill of a pgrep result": (
+        "pid=$(pgrep x); kill $pid", "for p in $(pgrep x); do kill $p; done",
+        'P=`pidof x`\nkill -9 "$P"', 'P="$(pgrep -f x | head -1)"; [ -n "$P" ] && kill "${P}"',
+        "pid=$(lsof -ti :80); kill $pid", "local p=$(pgrep x) q=1; kill $p",
+        "P=$(ps aux | grep x | awk '{print $2}'); kill $P", "P=$(sudo pgrep x); kill $P",
+        "P=$(ssh pc 'pgrep x'); ssh pc \"kill $P\"", "P=$(sh -c 'ps aux | grep x'); kill $P",
+        'p=(1 $(pgrep x)); kill "${p[@]}"', "p=; p+=$(pgrep x); kill $p", "p=(); p[0]=`pgrep x`; kill $p",
+        "for n in a b; do all=\"$all $(pgrep $n)\"; done; kill $all",
+        "P=$(pgrep x); for q in $P; do kill $q; done", "P=$(pgrep x); Q=$(echo $P | cut -c1-9); kill $Q",
+        "P=$(pgrep x); kill $(echo $P)", "P=$(pgrep x); C=$(pgrep -P $P); kill $C",
+        "P=$(pgrep x); C=$(ps -o ppid= -p $P); kill $C", "P=$(pgrep x); for q in ${=P}; do kill $q; done",
+        "pgrep x | while read p; do kill $p; done", "pgrep x | while read; do kill $REPLY; done",
+        "pgrep x |\n sort | while IFS= read -r p\ndo kill $p; done",
+        "ps aux | awk '/x/ {print $2}' | { read p; kill $p; }", "(pgrep x) | while read p; do kill $p; done",
+        "for n in a b; do pgrep $n; done | while read p; do kill $p; done",
+        "{ pgrep x; } | while read p; do kill $p; done", "pgrep x |& (read p; kill $p)",
+        "while read p; do kill $p; done < <(pgrep x)", "while read p; do kill $p; done <<< \"$(pgrep x)\"",
+        "P=$(pgrep x); while read p; do kill $p; done <<< \"$P\"",
+        "P=$(pgrep x); while read P; do kill $P; done <<< $P",
+        "P=$(pgrep x); echo $P | while read p; do kill $p; done", "read p < <(pgrep x); kill $p",
+        "mapfile -t p < <(pgrep x); kill ${p[0]}", "readarray p < <(pgrep x); kill ${p[@]}",
+        "pgrep x | bash -c 'read p; kill $p'", "set -- $(pgrep x); kill $1",
+        "set -- $(pgrep x); for p; do kill $p; done", "P=$(pgrep x); echo \"$(kill $P 2>&1)\"",
+        "P=$(pgrep x); trap 'kill $P' EXIT", "P=$(pgrep x); bash <<EOF\nkill $P\nEOF",
+        # Another value that it may not have, or that isn't the kill's.
+        "P=$(pgrep x); [ -n \"$P\" ] || P=$(cat f); kill $P", "P=$(pgrep x); a && P=1; kill $P",
+        "P=$(pgrep x); if a; then P=1; fi; kill $P", "if a; then P=1; else P=$(pgrep x); fi; kill $P",
+        "if a; then P=$(pgrep x); else P=1; fi; kill $P", "P=1; P=$(pgrep x); kill $P",
+        "P=$(pgrep x); case $a in b) P=1;; c) kill $P;; esac", "P=$(pgrep x); case $a in b) P=1;; esac; kill $P",
+        "P=$(pgrep x); for i in 1 2; do P=1; done; kill $P", "P=$(pgrep x); a || b && P=1; kill $P",
+        "P=$(pgrep x); a || P=1 && kill $P", "P=$(pgrep x); P+=1; kill $P",
+        "P=$(pgrep x); kill -0 $P && kill $P", "P=$(pgrep x); kill -s TERM $P",
+        "P=$(pgrep x); a && P=1 || kill $P", "P=$(pgrep x); a &&\nP=1\nkill $P",
+        "P=$(pgrep x); if a; then P=1; else kill $P; fi", "P=$(pgrep x); if a; then { b; }; P=1; fi; kill $P",
+        "P=$(pgrep x); if a; then echo fi; P=1; fi; kill $P",
+        "P=$(pgrep x); if a; then for P in 1; do b; done; fi; kill $P",
+        "P=$(pgrep x); read p <<< $P; kill $p", "P=$(pgrep x); Q=$(cat <<< $P); kill $Q",
+        "P=$(pgrep x); cat <<< $P | while read p; do kill $p; done",
+        # What another shell assigns ends with it.
+        "P=$(pgrep x); (P=1); kill $P", "P=$(pgrep x); (cd d; (P=1); a); kill $P",
+        "P=$(pgrep x); q=$(P=1; echo a); kill $P", "P=$(pgrep x); echo \"`P=1`\"; kill $P",
+        "P=$(pgrep x); sh -c 'P=1'; kill $P", "P=$(pgrep x); ssh pc 'P=1'; kill $P",
+        "P=$(pgrep x); bash <<EOF\nP=1\nEOF\nkill $P", "P=$(pgrep x); cat <<EOF\n$(P=1)\nEOF\nkill $P",
+        "P=$(pgrep x); (a); b && P=1; kill $P", "P=$(pgrep x); sh -c 'P=1'; sh -c 'kill $P'",
+        # A search is a search, whatever recorded pid it starts from.
+        "C=$(pgrep -P $PID); kill $C", "for c in $(pgrep -P $PID); do kill $c; done",
+        'c=($(pgrep -P 123)); kill "${c[@]}"', "pgrep -P $PID | while read c; do kill $c; done",
+        "while read c; do kill $c; done < <(pgrep --parent $PID)", "C=$(pgrep -F run/x.pid); kill $C",
+        "P=$(ps -o ppid= -p $!); kill $P", "P=$(ps -o pid= --ppid $PID); kill $P",
+        "G=$(ps -o pgid= -p $PID); kill -- -$G", "P=$(ps 123); kill $P", "P=$(lsof -t -p $PID); kill $P",
+        "for p in $(ps -axo pid,ppid | awk '$2==57517{print $1}'); do kill $p; done",
+        "P=$(ps -u $USER -o pid=); kill $P"),
     "kill -1 / kill 0": ("kill -1", "kill 0", "kill -9 -1", "kill -- -1",
                          "kill -TERM 0 2>/dev/null", "trap 'kill 0' EXIT"),
 }
@@ -99,11 +172,40 @@ ORDINARY = (
     "kill -1 1234", "kill %1", "sleep 5 & kill $!", "ps -p 123 -o command=", "pgrep -af x",
     "pgrep x | xargs -r ps -o pid=", "lsof -t -i :80 | xargs ls", "echo $((1<<2))",
     "cat <<EOF > f\n$(pgrep x)\nEOF\nkill 123",
+    # A recorded pid's kill beside a search, or in a variable that held one's result.
+    "./srv & pid=$!; pgrep -f srv; kill $pid", 'pid=$(cat run/x.pid); pgrep x; kill "$pid"',
+    'read -r pid < run/x.pid; pgrep x; kill $pid', "for p in $(cat pids); do kill $p; done; pgrep x",
+    "while read p; do pgrep -P $p; kill $p; done < pids", "kill $pid; sleep 1; pid=$(pgrep x); echo $pid",
+    "pid=$(pgrep x); echo $pid; ./srv & pid=$!; kill $pid", "P=$(pgrep x); P=; kill $P",
+    "pid=$(pgrep x); cd d && pid=$(cat f) && kill $pid", "pid=$(pgrep x); if a; then pid=1; kill $pid; fi",
+    "if a; then P=$(pgrep x); else P=1; kill $P; fi", "P=$(pgrep x); if a; then b; else P=1; kill $P; fi",
+    "P=$(pgrep x); case $a in b) P=1; kill $P;; esac", "P=$(pgrep x); for P in 1 2; do kill $P; done",
+    "P=$(pgrep x); while read P; do kill $P; done < pids", "P=$(pgrep x); for i in 1; do P=1; kill $P; done",
+    "P=$(pgrep x); P=1; if a; then kill $P; fi", "P=$(pgrep x); a &&\n P=1 &&\n kill $P",
+    "P=$(pgrep x); P=1; echo \"$(kill $P)\"", "P=$(pgrep x); P=1; sh -c \"kill $P\"",
+    "set -- $(pgrep x); set -- 1; kill $1", "names=(x $(ls)); pgrep $names; kill $!",
+    "P=$(pgrep x); echo ${#P}; kill 123", "P=$(pgrep x); kill -0 $P; kill -s 0 $P",
+    "if pgrep x >/dev/null; then kill $PID; fi", "pgrep x && kill $PID", "pgrep x; read p; kill $p",
+    "state=$(ps -o stat= -p $pid); [ $state = Z ] || kill $pid",
+    "P=$(pgrep x); Q=$P; P=2; if a; then Q=1; kill $(echo $P $Q); fi",
+    "P=$(pgrep x); Q=$P; if a; then P=1; b && Q=1 && kill $(echo $P $Q); fi",
+    "P=$(pgrep x); (P=1; kill $P)", "P=$(pgrep x); a && (b)\nP=1\nkill $P", "P=$(pgrep x); (a); P=1; kill $P",
+    "P=$(pgrep x); sh -c 'P=1; kill $P'", "P=$(pgrep x); q=(a $(b)); P=1; kill $P",
+    "pgrep x; P=$(cat f | head -1); kill $P", "pgrep x | wc -l; read P < f; kill $P",
+    "P=$(pgrep x); if a; then P=1; cat <<EOF\n$(kill $P)\nEOF\nfi",
+    "local p=$(pgrep x) q=1; kill $q", "P=$(pgrep x); if a; then P=1; echo \"$(kill $P)\"; fi",
+    "P=$(pgrep x); if a; then P=1; bash <<EOF\nkill $P\nEOF\nfi",
+    "eval 'kill $(eval \"find . -exec a {} + -exec b {} +\")'",
     "x=`cat <<'EOF'\npkill y\nEOF`",
     "[[ $x =~ ^(pkill|killall)$ ]] && ls", "[[ $x == a || $x =~ (pkill) ]]",
     "[[ $x == a ||\n  killall == $x ]]", "cat <<\\EOF\n$(pkill x)\nEOF",
     "case $c in pkill) ls;; esac", "case $c in\n  ls) ;;\n  pkill|killall) ls ;;\nesac",
     "case $c in (pkill) ls;; a | killall) ;; esac", "cat <<'END OF FILE'\npkill x\nEND OF FILE",
+    "orb list", "orb -m vm cat <<'EOF'\npkill x\nEOF", "orb -s 'grep pkill f'", "orb -ms ls",
+    "A=1 orb -m vm cat <<< 'pkill x'", "bash run.sh -s <<< 'pkill x'", "bash -euo pipefail run.sh <<< 'pkill x'",
+    "sh -c cat <<< 'pkill x'", "ssh pc 'cat > f' <<< 'pkill x'", "su -c ls <<< 'pkill x'",
+    "sudo -u root cat <<< 'pkill x'", "source env.sh <<< 'pkill x'", "systemd-run --user <<< 'pkill x'",
+    "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
     "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",
     "ssh pc -p 22 'grep pkill f'", "echo case x in; ls", "echo '[[' ; ls",
     'echo "it\'s"; ls', "echo 'unterminated",
@@ -112,7 +214,7 @@ ORDINARY = (
 MERGES = {
     "gh pr merge": ("gh pr merge 1",),
     "git push to main": ("git push origin HEAD:main", 'git push origin "$(git rev-parse HEAD)":main'),
-    "merge-pr": ("tools/merge-pr muster-9",),
+    "merge-pr": ("tools/merge-pr muster-9", "python3 -I -B tools/merge-pr muster-9"),
 }
 
 NOT_MERGES = (
@@ -251,6 +353,42 @@ class GuardShellTest(launch.Base):
             self.assertEqual(self.ra.kill_rule(quoted + " a ; pkill x ]]"), "pkill/killall", quoted)
         for command in ("ls # a; pkill x", "# don't; pkill x\nls # isn't"):
             self.assertIsNone(self.ra.kill_rule(command), command)
+
+    def test_a_spawn_is_refused_through_an_interpreter_and_osascript(self):
+        script = 'do shell script "rex-agent spawn x"'
+        for command in (
+                "rex-agent spawn x", "python3 /x/bin/rex-agent spawn x",
+                "python3 -I -B ~/.local/bin/rex-agent spawn x",
+                "/usr/bin/python3.12 -X utf8 -W ignore -- rex-agent spawn x",
+                "python -uW ignore rex-agent --host pc spawn x",
+                "env -u REX_AGENT_RUN python3 rex-agent spawn x",
+                "sh -c 'uv run python rex-agent spawn x'",
+                "osascript -e '%s'" % script,
+                "/usr/bin/osascript -l AppleScript -e '%s'" % script,
+                '''osascript -e "do shell script \\"rex-agent spawn x\\""''',
+                """osascript -e 'do shell script "cd /r && python3 rex-agent spawn x" with x'""",
+                """osascript -e 'tell app "Terminal" to do script "rex-agent spawn x"'""",
+                """osascript -l JavaScript -e 'app.doShellScript("rex-agent spawn x")'""",
+                '''osascript -l JavaScript -e "app.doShellScript('rex-agent spawn x')"''',
+                "osascript <<'EOF'\n%s\nEOF" % script, "cat <<EOF | osascript\n%s\nEOF" % script,
+                "ssh mac osascript <<'EOF'\n%s\nEOF" % script, "osascript <<< '%s'" % script,
+                "sh -c osascript <<< '%s'" % script,
+                # AppleScript's escapes are undone before the shell reads the literal.
+                r"""osascript -e 'do shell script "sh -c \"rex-agent spawn x\""'""",
+                r"""osascript -e 'do shell script "cd /r\nrex-agent spawn x"'"""):
+            reason = self.ra.guard_reason(command, self.tmp.name)
+            self.assertIn("start other workers", reason or "", command)
+        for command in (
+                "python3 rex-agent list", "python3 test.py rex-agent spawn",
+                "python3 -c 'x' rex-agent spawn", "python3 -m unittest rex-agent spawn",
+                "python3 - rex-agent spawn", "python3 -cpass rex-agent spawn",
+                "python3 -Imtimeit rex-agent spawn",
+                """osascript -e 'display dialog "rex-agent spawn x"'""",
+                "cat > f <<'EOF'\n%s\nEOF" % script, "echo '%s'" % script,
+                "git commit -m '%s'" % script):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        self.assertEqual(self.ra.kill_rule("""osascript -e 'do shell script "pkill x"'"""),
+                         "pkill/killall")
 
     def test_only_a_rename_that_runs_is_refused(self):
         for command in ("rex session rename x", "rex -S pc session rename x",

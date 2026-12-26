@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 use std::time::Duration;
 
-use super::super::import::MAX_PROCEDURE_LINE;
+use super::super::import::{MAX_PROCEDURE_LINE, MAX_PROJECTS};
 use super::{App, Req, agent, config, id};
 use axum::http::StatusCode;
 use muster_api::Method;
@@ -261,6 +261,34 @@ async fn import_caps_the_number_of_tasks_before_writing() {
     let refused = app.send(request(&app, &file)).await;
     let problem = refused.expect_problem(ExitCode::BadInput);
     assert!(problem.detail().contains("line 10001:"), "{problem:?}");
+}
+
+/// As many as the limit are imported, and one more is refused at its line, before the store
+/// writes any.
+#[tokio::test]
+async fn import_caps_the_number_of_projects_before_writing() {
+    let app = App::new();
+    let mut project: Value = serde_json::from_str(EXPORT.lines().next().unwrap()).unwrap();
+    project["repos"] = json!([]);
+    let mut projects = |count: usize| -> String {
+        let line = |n: usize| {
+            project["key"] = json!(format!("p{n}"));
+            format!("{project}\n")
+        };
+        (1..=count).map(line).collect()
+    };
+    let over = projects(MAX_PROJECTS + 1);
+    let refused = app.send(request(&app, &over)).await;
+    let problem = refused.expect_problem(ExitCode::BadInput);
+    let says = format!(
+        "line {}: an import takes at most {MAX_PROJECTS} projects",
+        MAX_PROJECTS + 1
+    );
+    assert_eq!(problem.detail(), says);
+    assert_eq!(app.store.projects().await.unwrap(), []);
+    let full = projects(MAX_PROJECTS);
+    app.send(request(&app, &full)).await.expect(StatusCode::OK);
+    assert_eq!(app.store.projects().await.unwrap().len(), MAX_PROJECTS);
 }
 
 #[tokio::test]

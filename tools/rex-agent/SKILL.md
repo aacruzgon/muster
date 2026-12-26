@@ -40,6 +40,8 @@ rex-agent spawn [--name N] [-w [--in-repo]] [--split] [--cwd DIR] [--role deep|b
                 [--model M] [--effort E] [--permission-mode MODE] \
                 [--autocompact 200k] [--lean] [--no-push] "<brief>"   # '-' reads the brief from stdin
 rex-agent spawn --task ID | --next [--project P] [--lease 15m] [opts] ["<extra>"]  # from a Muster task (see Muster)
+rex-agent fanout --project P [--max 2] [spawn's opts] ["<extra>"]   # keep N workers busy (see Fan-out)
+rex-agent fanout --status | --stop [--name N]
 rex-agent models                                              # which model + effort for which work
 rex-agent spawn --agent codex [--codex-arg=ARG ...] [--model M] ... "<brief>"   # auto mode by default
 rex-agent spawn --agent agy [--agy-arg=ARG ...] [--model M] [--effort E] ... "<brief>"
@@ -610,6 +612,33 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   server is the CLI's own (`$XDG_CONFIG_HOME/muster/config.toml`). A `muster` wrapper first on
   `PATH` that sets `XDG_CONFIG_HOME` also works, and reaches the worker's own calls too.
 
+## Fan-out: keep N workers busy from the ready queue (#264)
+
+```sh
+rex-agent fanout --project uwb --max 2 --role build -w --base origin/main "extra lines for every brief"
+rex-agent fanout --project uwb --label audit --role deep -w    # a second one, for procedures' audits
+rex-agent fanout --status                                      # each fanout and what it is doing
+rex-agent fanout --stop --name uwb                             # its workers go on
+```
+
+Each worker is an ordinary `spawn --task`, named `fan-<fanout>-<task number>` (`fan-uwb-17`,
+`fan-uwb-audit-17`), and reports to you as any does. The loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again to take up
+its workers. The whole design is in Muster's `docs/rex-agent-integration.md`, "Fan-out"; what you
+need to run one:
+
+- **Only start it when the user asked for unattended work on that queue:** any agent can create a
+  ready task. Look at `muster ready` first, and start small (`--max 2`).
+- **You free the slots.** A worker that leaves its task open for your merge keeps its slot until you
+  `rex-agent close NAME --done`. A worker that closed its own task has its tab closed for it
+  (`--keep-tabs` leaves it); its worktree and branch stay for you to merge and remove.
+- **A blocked worker** frees its slot and keeps its tab. Put the answer on the task (a note, or its
+  body), then `muster unblock` it: a new worker gets it. As many blocked workers as slots pause it.
+- **Skipped:** tasks labelled `decision` or `audit` (`--label`, `--skip-label`), and tasks that came
+  back: it tells you, and hands one out again only when you run it anew.
+- **It pauses itself** on a used-up account (90%), a full session (`max_windows`), three failed
+  spawns in a row, and tells you why. It also pauses while your session is gone, which only
+  `--status` and its tab say: nobody would hear it.
+
 ## Quota: each account's capacity, and "available again" messages (2026-12-10)
 
 rex-agent tracks how much of each provider account is used and tells you when an exhausted one
@@ -696,7 +725,8 @@ rex-agent spawn --account work [--require-quota] ...
   and for a folder in a git repository it says that yes trusts **the whole repository**. Its
   `--add-dir` prompt (a share folder outside the worktree, as with the generic defaults) offers
   "Yes, add it", for that session only.
-  rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
+  Since 2.1.358 the question is "Trust this repository?" (or "folder?"), with the repository's
+  path first and the worktree after "Opened from". rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
   `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a
   prompt only for the worker's **own** folders (its worktree, its `--cwd` and its share
   folder, joined across wrapped lines) and only when the repository it names is the one the
@@ -739,11 +769,19 @@ rex-agent spawn --account work [--require-quota] ...
   that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
 - **Workers can't kill by pattern.** A worker-only `PreToolUse` hook (`rex-agent hook guard`)
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
-  the worker to `kill <pid>` a pid it recorded. It reads the command as a shell would, so it sees
-  them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc into a shell, and behind
-  `timeout`, `env`, `nice`, `xargs` and the like; a command that only mentions one, in a quoted
-  string, a comment or a heredoc written to a file, passes. It still misses a kill inside a script
-  or `python3 -c`, through a variable, or in text piped into a shell. A command too large to read,
+  the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
+  earlier in the same command is refused too, through a variable, an array, a `for` or a `read`
+  (`p=$(pgrep x); kill $p`). That holds whatever pid the search starts from: a recorded pid's
+  children (`pgrep -P "$pid"`) and its process group (`ps -o pgid= -p "$pid"`) are found, not
+  recorded, so record the pid of each process you may have to stop. A variable set since from `$!`
+  or a pid file, and a `kill -0`, pass. It reads the command as a shell would, so it sees
+  them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc or here-string into a shell
+  (one that `orb` or `sudo -s` starts with no command included), and behind `timeout`, `env`,
+  `nice`, `xargs`, `orb` and the like, a script that `python3` runs, and the command in
+  `osascript`'s `do shell script "…"`; a command that only mentions one, in a quoted
+  string, a comment or a heredoc written to a file, passes. It still misses some, such as a kill inside a script
+  or `python3 -c`, one named by a variable (`$K 1`), one whose pids went through a file, and one in
+  text piped into a shell. A command too large to read,
   or one it can't read within 60 s, is refused. Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
@@ -761,7 +799,7 @@ rex-agent spawn --account work [--require-quota] ...
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't
-  spawn more workers; the guard blocks `rex-agent spawn` (local or `--host`) in a worker.
+  spawn more workers; the guard blocks `rex-agent spawn` and `fanout` (local or `--host`) in a worker.
 - **Workers may use one subagent at a time** (the Agent tool), for example to read web pages or
   search widely. A worker-only `PreToolUse` hook on `Agent|Task`
   refuses a second while the first runs, and refuses the `Workflow` tool outright. The first
@@ -839,6 +877,7 @@ another file (a spawn passes it on to the worker).
 | `pools` | `{}` | `[pools.NAME]` with `agent` (`codex` or `agy`), `match` (model-name prefixes; none: every model) and `max` (default 1): at most `max` live workers in the pool per account across this machine and every host in `hosts`, else the spawn exits naming the live workers and their hosts |
 | `self`, `hosts` | hostname, none | other machines (see above) |
 | `agents_session` | `"agents"` | the Rex session an SSH spawn opens its worker in |
+| `max_windows` | `64` | `fanout` claims nothing while its Rex session has this many tabs open |
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
 
 The Codex and agy rules are enforced by `spawn`, not left to the orchestrator's memory.
