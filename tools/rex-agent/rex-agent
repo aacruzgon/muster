@@ -3946,7 +3946,7 @@ _MAIN = {"main", "master"}
 _WRAPPERS = {  # commands, and shell words, that run the command after them
     "sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "xargs", "parallel",
     "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
-    "gtimeout", "taskpolicy", "arch", "systemd-run", "orb", "orbctl",
+    "gtimeout", "taskpolicy", "arch", "systemd-run", "orb", "orbctl", "sshpass",
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
@@ -3972,20 +3972,27 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
               "--max-procs", "--delimiter", "--arg-file", "--max-chars"},
     "parallel": {"-j", "--jobs", "-I"},
     "orb": {"-m", "--machine", "-u", "--user", "-w", "--workdir"},
+    "sshpass": {"-p", "-f", "-d", "-P"},
     "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
            "--directory"},
 }
 _WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
-_SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh"}
+_SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "$SHELL", "${SHELL}"}
 _SHELL_VALUES = re.compile(r"[-+][a-zA-Z]*[oO]|--rcfile|--init-file")  # their flags with a value
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
+# The flags of sudo and doas that start a shell: -s and -i, alone or in a cluster, before any flag
+# whose value is the rest of the word. `sudo -v` and `-k` start none.
+_SUDO_SHELL = re.compile(r"--(?:shell|login)\Z|-[^-aCcDghpRrTtUu]*[si]")
+_ONLY_ASKS = {"--help", "--version", "-h", "-V"}  # `parallel` and `orb` then run nothing
 _PYTHON = re.compile(r"(?i)(python|pypy)[\d.]*t?")
 _PYTHON_FLAGS = r"-[bBdEhiIOPqRsSuvVx]*"  # those without a value, before one that takes one
 # The literal that AppleScript, or JavaScript for Automation, hands to a shell or a terminal.
+# AppleScript's line may go on after a U+00AC.
 _APPLESCRIPT_SHELL = re.compile(
-    r"""(?:\bdo(?:\s+shell)?\s+script|\bdo(?:Shell)?Script)\s*(?:\(\s*)?"""
-    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')""", re.S | re.I)
+    r"""(?:\bdo(?:[\s\u00ac]+shell)?[\s\u00ac]+script|\bdo(?:Shell)?Script)"""
+    r"""[\s\u00ac]*(?:\([\s\u00ac]*)?"""
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`)""", re.S | re.I)
 _PLAIN = re.compile(r"[^\\'\"$`<> \t\r\n(;&|)]+")  # characters that are only part of a word
 _TEST_END = re.compile(r"\s\]\](?![^\s;&|()<>])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(\[\w*\])?\+?=")
@@ -4208,12 +4215,11 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                                                    ends)).search(t, i)
                 body = t[i:end.start() if end else len(t)]
                 i = end.end() if end else len(t)
-                if fed:
-                    _read_shell(body, 0, None, out, branch=(branch,))
-                    continue
                 for script in _applescript_shell(body) if scripted else ():
                     _read_shell(script, 0, None, out, branch=(branch,))
-                if not quoted:  # its substitutions run, as no later command's words
+                if fed:  # as shell too: `osascript <<EOF | sh`
+                    _read_shell(body, 0, None, out, branch=(branch,))
+                elif not quoted:  # its substitutions run, as no later command's words
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
                                  _read_shell(text, start + skip, close, out, branch=(branch,)))
             heredocs, line = [], []
@@ -4264,26 +4270,42 @@ def _reads_stdin_as_script(cmd):
     prog, stdin = os.path.basename(cmd.words[0]), ("/dev/stdin", "/dev/fd/0")
     if prog == "ssh":
         return not _ssh_command(cmd.words)
-    if prog == "su":
-        return not any(w == "-c" or w.startswith("--command") for w in cmd.words)
+    if prog in ("su", "at", "batch"):  # _unwrap reads `su -c TEXT`
+        return True
     if prog in (".", "source"):
         return cmd.words[1:2] in [[x] for x in stdin]
     if prog not in _SHELL_PROGRAMS:
         return False
     k = 1
     while k < len(cmd.words) and cmd.words[k][:1] in ("-", "+"):
-        if re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*", cmd.words[k]):
+        if cmd.words[k] in ("-", "--"):  # the end of its flags
+            k += 1
+            break
+        if cmd.words[k] in ("--help", "--version"):
+            return False
+        if _short_flags(cmd.words[k], "s"):
             return True
         k += 2 if _SHELL_VALUES.fullmatch(cmd.words[k]) else 1
     return k >= len(cmd.words) or cmd.words[k] in stdin  # else a script file
 
 
+def _short_flags(word, flag):
+    """Whether WORD is a cluster of a shell's one-letter flags with FLAG among them. A regex with
+    a run of letters on each side of FLAG takes the square of the word's length."""
+    return flag in word and bool(re.fullmatch(r"-[a-zA-Z]+", word))
+
+
 def _shell_script(words):
     """The TEXT of `sh -c TEXT`, or None."""
     for k in range(1, len(words)):
-        if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", words[k]):
+        if words[k] in ("-", "--"):
+            return None  # the end of its flags: what follows is a script file
+        if _short_flags(words[k], "c"):
             rest = words[k + 1:]
             while rest and rest[0][:1] in ("-", "+"):
+                if rest[0] in ("-", "--"):
+                    rest = rest[1:]
+                    break
                 rest = rest[2 if _SHELL_VALUES.fullmatch(rest[0]) else 1:]
             return rest[0] if rest else None
         if not words[k].startswith(("-", "+")) and not _SHELL_VALUES.fullmatch(words[k - 1]):
@@ -4295,6 +4317,8 @@ def _python_script(words):
     """`python FLAGS SCRIPT ARGS...` from SCRIPT on; [] for -c, -m and stdin."""
     k = 1
     while k < len(words) and words[k].startswith("-"):
+        if words[k] == "--":
+            return words[k + 1:]
         if words[k] == "-" or re.fullmatch(_PYTHON_FLAGS + r"[cm].*", words[k], re.S):
             return []
         takes_next = re.fullmatch(_PYTHON_FLAGS + r"[WX]|--check-hash-based-pycs", words[k])
@@ -4305,7 +4329,7 @@ def _python_script(words):
 def _applescript_shell(script):
     """The shell commands that osascript's SCRIPT runs, where they are written as one literal."""
     escapes = {"n": "\n", "r": "\n", "t": "\t"}
-    return [re.sub(r"\\(.)", lambda e: escapes.get(e[1], e[1]), m[1] or m[2] or "")
+    return [re.sub(r"\\(.)", lambda e: escapes.get(e[1], e[1]), m[1] or m[2] or m[3] or "")
             for m in _APPLESCRIPT_SHELL.finditer(script)]
 
 
@@ -4326,9 +4350,14 @@ def _unwrap(cmd, wrappers=()):
         raise RecursionError("too many commands to read")
     seg, wrapped, own, seen, assigned = cmd.words, None, 0, set(wrappers), []
     as_text = False  # after `orb -s`: a shell there reads the words that follow its flags
+    sudo_shell = only_asks = False
     while seg:
         word = seg[0]
         name = os.path.basename(word)
+        if wrapped in ("sudo", "doas") and _SUDO_SHELL.match(word):
+            sudo_shell = True
+        elif wrapped in ("parallel", "orb") and word in _ONLY_ASKS:
+            only_asks = True
         if as_text and not word.startswith("-"):
             return _commands(" ".join(seg), seen)
         if name in ("orb", "orbctl"):  # runs a command in an OrbStack machine
@@ -4370,8 +4399,9 @@ def _unwrap(cmd, wrappers=()):
     if not seg:  # assignments alone, given as the command that does the same
         out = [_Command(["declare"] + assigned, cmd.subs, seen)] if assigned else []
         # With no command, these start a shell, and `parallel` runs the lines it is fed.
-        if wrapped in ("orb", "sudo", "doas", "parallel") or (
-                wrapped == "systemd-run" and {"-S", "--shell"} & set(cmd.words)):
+        if (wrapped in ("orb", "parallel") and not only_asks
+                or wrapped in ("sudo", "doas") and sudo_shell
+                or wrapped == "systemd-run" and {"-S", "--shell"} & set(cmd.words)):
             out += _unwrap(_Command(["sh"], cmd.subs), seen)
         return out
     prog = os.path.basename(seg[0])
@@ -4379,6 +4409,12 @@ def _unwrap(cmd, wrappers=()):
         script = _shell_script(seg)
         if script is not None:
             return _commands(script, seen)
+    elif prog == "su":
+        for k, word in enumerate(seg):
+            if re.fullmatch(r"-[a-zA-Z]*c|--(?:session-)?command", word):
+                return _commands(" ".join(seg[k + 1:k + 2]), seen)
+            if word.startswith(("--command=", "--session-command=")):
+                return _commands(word.partition("=")[2], seen)
     elif prog == "eval":
         return _commands(" ".join(seg[1:]), seen)
     elif prog == "trap":
