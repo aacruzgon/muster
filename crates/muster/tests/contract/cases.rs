@@ -91,6 +91,12 @@ cases! {
         let path = golden::dir().canonicalize().unwrap().join("export.jsonl");
         r.run(&["--json", "import", path.to_str().unwrap()])
     }
+    import_beads: "import-beads", "import", 0, |r| {
+        let path = golden::dir().canonicalize().unwrap().join("../fixtures/import/beads.jsonl");
+        r.run(&[
+            "--json", "--project", "relay", "import", "--from", "beads", path.to_str().unwrap(),
+        ])
+    }
     ready: "ready", "ready", 0, |r| {
         // No `--project`, and no repo: every project's ready tasks.
         two_tasks(r);

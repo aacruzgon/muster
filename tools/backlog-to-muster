@@ -4,7 +4,7 @@
 The backlog is the repository's open GitHub issues plus the roadmap's rows that are not
 done, from Phase 3 on (docs/roadmap.md). The output is Muster's own export format, one
 `ExportLine` per line (`muster-api`: `project`, `task`, `link`, `note`), for the project
-`muster`. `muster import` isn't built yet (roadmap Phase 4), so `load-backlog` beside this
+`muster`. `muster import` only creates new projects, so `load-backlog` beside this
 file loads it:
 
   * one task per open issue, with the id `muster-<N>` for GitHub issue N, so `muster-134`

@@ -358,6 +358,8 @@ pub enum ImportFormat {
     /// Muster's own export lines ([`crate::ExportLine`]).
     #[default]
     Muster,
-    /// A Beads `issues.jsonl`.
+    /// A Beads `issues.jsonl` ([`crate::BeadsIssue`]), as one new project.
     Beads,
+    /// A plan written in Markdown, as one new project (docs/cli-and-api.md, "Markdown plans").
+    Markdown,
 }
