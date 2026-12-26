@@ -819,3 +819,26 @@ fn links_that_go_round_end_and_count_no_task_as_holding_itself_up() {
     let held: Vec<usize> = graph.tasks.iter().map(|t| t.downstream_open).collect();
     assert_eq!(held, [2, 1, 1]);
 }
+
+/// Time that runs out before the links to closed tasks are read is said, though no open work
+/// near is missing: an open task that only a closed one leads to is.
+#[test]
+fn closed_work_there_was_no_time_to_read_is_said_to_be_missing_alone() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .task("p-2", Closed)
+        .task("p-3", Waiting);
+    board.blocks("p-2", "p-1").blocks("p-2", "p-3");
+    let whole = board.asked(&[Ready], 2, WHOLE);
+    assert_eq!(ids(&whole), ["p-1", "p-2", "p-3"]);
+    assert!(!whole.truncated && !whole.closed_truncated);
+    // The links to open tasks take two reads, one each way, and those to closed ones two more.
+    // Time for three leaves none to look for open work past the closed task found.
+    for (reads, tasks, open_cut) in [(2, vec!["p-1"], false), (3, vec!["p-1", "p-2"], true)] {
+        board.time_for = Some(reads);
+        let graph = board.asked(&[Ready], 2, WHOLE);
+        assert_eq!(ids(&graph), tasks);
+        assert_eq!((graph.truncated, graph.closed_truncated), (open_cut, true));
+    }
+}

@@ -124,6 +124,58 @@ fn neighbours_come_one_tasks_after_anothers() {
     });
 }
 
+/// The same of the links that leave, whose tasks are at the other end.
+#[test]
+fn neighbours_that_leave_come_one_tasks_after_anothers() {
+    run(|| async {
+        let store = mem_store().await;
+        // `uwb-1` and `uwb-2` each block `web-1` to `web-4`, two of them closed.
+        raw(&store)
+            .run_text(
+                "CREATE project:uwb SET name = 'uwb', next_number = 3;
+                 CREATE project:web SET name = 'web', next_number = 5;
+                 FOR $n IN 1..5 {
+                    CREATE type::record('task', ['web', $n]) SET project = project:web,
+                        title = 'near', status = IF $n <= 2 { 'closed' } ELSE { 'open' },
+                        outcome = IF $n <= 2 { 'done' } ELSE { NONE };
+                 };
+                 FOR $n IN 1..3 {
+                    LET $task = type::record('task', ['uwb', $n]);
+                    CREATE $task SET project = project:uwb, title = 'blocks';
+                    FOR $m IN 1..5 {
+                        RELATE $task->blocks->(type::record('task', ['web', $m]));
+                    };
+                 };",
+            )
+            .await
+            .unwrap();
+        let project = &"uwb".parse().unwrap();
+        let blocking = &["uwb-1", "uwb-2"].map(|id| id.parse().unwrap()).into();
+        let (open, closed) = store
+            .read(|tx| async move {
+                let reads = ProjectReads {
+                    tx: &tx,
+                    project,
+                    now: Timestamp::UNIX_EPOCH,
+                    links_until: Instant::now(),
+                };
+                let open = reads.open_neighbours(blocking, Direction::Leaving, 3).await;
+                let closed = reads
+                    .closed_neighbours(blocking, Direction::Leaving, 3)
+                    .await;
+                let found = open.and_then(|open| Ok((open, closed?)));
+                (tx, found)
+            })
+            .await
+            .unwrap();
+        let said = |link: &Link| format!("{} {}", link.from(), link.to());
+        let open: Vec<String> = open.iter().map(said).collect();
+        assert_eq!(open, ["uwb-1 web-3", "uwb-1 web-4", "uwb-2 web-3"]);
+        let closed: Vec<String> = closed.iter().map(|(link, _)| said(link)).collect();
+        assert_eq!(closed, ["uwb-1 web-1", "uwb-1 web-2", "uwb-2 web-1"]);
+    });
+}
+
 /// With no time for any link the frontier is answered all the same, and said to be cut short.
 #[test]
 fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
