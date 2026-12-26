@@ -473,3 +473,31 @@ fn a_pipe_gets_the_lines_alone() {
     assert!(sent.contains(news), "{sent:?}");
     assert_eq!(sent.matches("\u{1b}]7501;").count(), 7, "{sent:?}");
 }
+
+/// What the pane tells of is what the overview's queue has: one rule, whatever the board.
+#[test]
+fn the_pane_and_the_queue_have_the_same_tasks() {
+    let fixture = include_str!("../../tests/fixtures/procedures.json");
+    let mut s: crate::snapshot::Snapshot = serde_json::from_str(fixture).expect("the fixture");
+    let ask = |to: &str, answer| json!({"decisions": [question(1, to, "Which?", answer)]});
+    let mut closed = ask("person", None);
+    closed["status"] = json!("closed");
+    closed["outcome"] = json!("done");
+    s.tasks.extend([
+        task(1, &closed),
+        task(2, &ask("person", Some("this"))),
+        task(3, &ask("mac:w-1", None)),
+        blocked(4, "person", "a tape measure"),
+        blocked(5, "external", "a parcel"),
+    ]);
+    let model = crate::model::Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut queue: Vec<_> = model.needs_you.iter().map(|n| n.id.to_string()).collect();
+    let mut pane: Vec<_> = super::waiting(&s.tasks)
+        .into_iter()
+        .map(|r| r.subject)
+        .collect();
+    queue.sort();
+    pane.sort();
+    assert_eq!(queue, pane);
+    assert_eq!(pane.len(), 6, "{pane:?}");
+}
