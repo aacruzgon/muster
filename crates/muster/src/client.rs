@@ -3369,6 +3369,40 @@ mod tests {
         }
     }
 
+    /// Only a busy write is told so, and the problem still names its task.
+    #[test]
+    fn only_a_busy_write_is_told_of_its_unanswered_attempt() {
+        let refused = |code| {
+            let task = "uwb-17".parse().unwrap();
+            let problem = Problem::new(code, "no").unwrap().with_task(task);
+            Act::Answer {
+                status: problem.status(),
+                headers: vec![("Content-Type", "application/problem+json".into())],
+                body: serde_json::to_string(&problem).unwrap(),
+            }
+        };
+        for (code, read, says) in [
+            (ExitCode::Busy, false, true),
+            (ExitCode::Busy, true, false),
+            (ExitCode::BadInput, false, false),
+        ] {
+            let server = TestServer::start(vec![Act::Hang, refused(code)]);
+            let c = client(&server).with_busy_retries(0);
+            let answer = if read {
+                c.read::<serde_json::Value>("/tasks", &[])
+            } else {
+                c.write(Method::Post, "/tasks", &serde_json::json!({}))
+            };
+            let ClientError::Server(problem) = answer.unwrap_err() else {
+                panic!("{code:?} wasn't the server's answer");
+            };
+            assert_eq!(problem.code(), code);
+            assert_eq!(problem.detail() != "no", says, "{}", problem.detail());
+            let task = problem.task().map(ToString::to_string);
+            assert_eq!(task.as_deref(), Some("uwb-17"));
+        }
+    }
+
     #[test]
     fn a_busy_write_is_the_callers_to_repeat_not_retried_here() {
         // docs/concurrency.md: `musterd` has already retried its conflict, and exit 5
