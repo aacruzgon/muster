@@ -205,6 +205,14 @@ class GuardShellTest(launch.Base):
         self.assertIsNone(self.ra.guard_reason("ls", self.tmp.name))
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
+    def test_agy_waits_for_the_guards_time_limit(self):
+        with mock.patch.object(self.ra, "agy_hooks_dir", lambda name: self.tmp.name + "/h/" + name):
+            hooks = self.ra.write_agy_hooks("w")
+        with open(os.path.join(hooks, ".agents", "hooks.json")) as f:
+            groups = json.load(f)["rex-agent"]["PreToolUse"]
+        [guard] = [h for g in groups for h in g["hooks"] if h["command"].endswith(" agy-guard")]
+        self.assertGreater(guard["timeout"], self.ra._MOST_SECONDS)  # agy's default is 30
+
     def test_what_once_took_the_square_of_its_length_is_read_at_once(self):
         flags = "ssh " + "-t " * 2000 + "pc x " + "<<a " * 140 + "\n" + "a\n" * 140
         for command in ('eval "$(' * 5 + flags + ')"' * 5,  # the second audit's: minutes

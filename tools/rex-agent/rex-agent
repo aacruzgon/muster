@@ -4431,7 +4431,10 @@ def write_agy_hooks(name, pin_home=False):
             "PreInvocation": [hook("agy-pre-invocation")],
             "Stop": [hook("agy-stop")],
             "PreToolUse": [
-                {"matcher": "run_command", "hooks": [hook("agy-guard")]},
+                # agy stops a hook after 30 s by default and runs the command, before the guard's
+                # own limit refuses it.
+                {"matcher": "run_command",
+                 "hooks": [dict(hook("agy-guard"), timeout=_MOST_SECONDS + 30)]},
                 {"matcher": "run_workflow|swarm", "hooks": [hook("agy-subagent")]},
             ],
             "PostToolUse": [
