@@ -42,6 +42,12 @@ WRAPPED = (
     "parallel -P 4 {}", 'echo "$(case x in a) {};; esac)"', "echo $(case x in a) {};; esac)",
     'echo "$(case x in (a|b) : ;; *) {} ;; esac)"', 'echo "$(case x in\na) :\n;;\nesac)"; {}',
     "case x in a) :;& b) {};;& esac", "[[ -n $x ]] && {}", "[[ a < b || (c) ]]; {}",
+    "[[ -n $x ]]\n{}", "[[ -n $x &&\n -n $y ]]\n{}", "if [[ -n $x ]]\nthen {}; fi",
+    "coproc N {{ {}; }}", "coproc N while :; do {}; done", "[[ -n $x ]]>f\n{}",
+    "[[ -n $x ]]; {}", "( [[ -n $x ]])\n{}", 'echo "$([[ -n $x ]])"; {}', "case x in(a) :;; esac\n{}",
+    "[[(-n $x) ]]\n{}", "[[\n-n $x ]]\n{}",
+    "echo [[; {}; echo ]]", "echo case x in; {}",
+    'echo "$(case x in a) echo esac\n;; b) {};; esac)"',
     "cat <<'END OF FILE'\nit's\nEND OF FILE\n{}", 'cat <<"!"\nit\'s\n!\n{}',
     "x=`cat <<EOF\nit's\nEOF`\n{}",
     "case x in a) cat <<EOF ;;\nsay \"\nEOF\nesac\n{}", 'echo "$([[ a =~ (b) ]] && {})"',
@@ -91,6 +97,7 @@ ORDINARY = (
     "cat <<EOF > f\n$(pgrep x)\nEOF\nkill 123",
     "x=`cat <<'EOF'\npkill y\nEOF`",
     "[[ $x =~ ^(pkill|killall)$ ]] && ls", "[[ $x == a || $x =~ (pkill) ]]",
+    "[[ $x == a ||\n  killall == $x ]]", "cat <<\\EOF\n$(pkill x)\nEOF",
     "case $c in pkill) ls;; esac", "case $c in\n  ls) ;;\n  pkill|killall) ls ;;\nesac",
     "case $c in (pkill) ls;; a | killall) ;; esac", "cat <<'END OF FILE'\npkill x\nEND OF FILE",
     "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",
@@ -183,21 +190,27 @@ class GuardShellTest(launch.Base):
             self.assertIsNone(self.ra.kill_rule("cat > f <<'EOF'\n%s\npkill x\nEOF" % line), line)
             self.assertEqual(self.ra.kill_rule("cat <<'EOF'\n%s\nsay \"hi\nEOF\npkill x" % line),
                              "pkill/killall", line)
-        self.assertEqual(self.ra.kill_rule("x=$(cat <<'EOF'\nit's\nEOF)\npkill x"), "pkill/killall")
+        self.assertEqual(self.ra.kill_rule("x=$(cat <<'EOF'\nsay \"hi\nEOF)\npkill x"),
+                         "pkill/killall")
         self.assertEqual(self.ra.kill_rule("x=`cat <<'EOF'\nsay \"hi\nEOF`\npkill x"), "pkill/killall")
 
     def test_places_only_one_line_of_the_reader_sees(self):
         for command in ('echo "$( (ls); pkill x)"', "PATH+=:/x pkill x", "ssh -i key pc pkill x",
                         "cat <<-EOF\n\tit's\n\tEOF\npkill x"):
             self.assertEqual(self.ra.kill_rule(command), "pkill/killall", command)
+        self.assertEqual(self.ra.kill_rule("[[ a; pkill x"), "pkill/killall")  # it has no ]]
+        for quoted in ('"[["', "'[['", "\\[["):  # a command of that name, not the keyword
+            self.assertEqual(self.ra.kill_rule(quoted + " a ; pkill x ]]"), "pkill/killall", quoted)
         for command in ("ls # a; pkill x", "# don't; pkill x\nls # isn't"):
             self.assertIsNone(self.ra.kill_rule(command), command)
 
     def test_only_a_rename_that_runs_is_refused(self):
         for command in ("rex session rename x", "rex -S pc session rename x",
+                        "/x/bin/rex session rename x",
                         "sh -c 'rex session rename x'", "true && rex 'session' rename x"):
             self.assertIn("rename", self.ra.guard_reason(command, self.tmp.name) or "", command)
         for command in ("git commit -m 'never rex session rename'", "rg 'rex session rename' docs",
+                        "echo session rename x",
                         "cat > f <<'EOF'\nrex session rename x\nEOF", "rex session list"):
             self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
 

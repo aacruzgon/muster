@@ -3840,7 +3840,8 @@ def _read_shell(t, i, closer, out, data=False):
                 cmd.words.append(word)
                 if word == "]]":
                     test = False
-                elif word == "[[" and begins(cmd.words[:-1]) and _TEST_END.search(t, i):
+                elif (word == "[[" and t.endswith("[[", 0, i) and not t.endswith("\\[[", 0, i)
+                      and begins(cmd.words[:-1]) and _TEST_END.search(t, i)):
                     test = True
                 elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(cmd.words[:-3]):
                     cases, pattern, cmd = cases + 1, True, _Command()
@@ -3869,14 +3870,16 @@ def _read_shell(t, i, closer, out, data=False):
 
     while i < len(t):
         c = t[i]
-        if c == closer:
-            end_word()  # a closing esac counts
-            if c == "`" or not (depth or pattern or test):
-                i += 1
-                break
+        # End the word first, then ask about the state it leaves: `esac` ends a case and `]]` a
+        # test. A `(` after `=`, and a `<` or `>` after a descriptor, still belong to the word.
+        if word is not None and (c in " \t\r\n;&|)" or c == "(" and not word.endswith("=")
+                                 or c in "<>" and word == "]]"):
+            end_word()
+        if c == closer and (c == "`" or not (depth or pattern or test)):
+            i += 1
+            break
         if pattern and c in "(|)\n":
-            end_word()  # an esac just before it ends the case: then it's an operator again
-            if pattern and c == ")":  # the pattern's end: its words ran nothing
+            if c == ")":  # the pattern's end: its words ran nothing
                 cmd, pattern = _Command(), False
                 i += 1
                 continue
@@ -3903,9 +3906,8 @@ def _read_shell(t, i, closer, out, data=False):
             add(t[i:j])
             i = j
         elif c in " \t\r" or (test and c == "\n"):
-            end_word()
             i += 1
-        elif test and c in ";&|()<>" and word != "]]":
+        elif test and c in ";&|()<>":
             add(c)
             i += 1
         elif c == "#" and word is None:  # a comment, up to the end of its line
@@ -4032,6 +4034,8 @@ def _unwrap(cmd, wrappers=()):
             if not text and rest:
                 text, rest = rest[0], rest[1:]
             return _commands(" ".join([text] + [shlex.quote(x) for x in rest]), seen)
+        elif wrapped == "coproc" and seg[1:2] and seg[1] in _KEYWORDS:  # its NAME
+            seg = seg[1:]
         elif wrapped == "command" and re.fullmatch(r"-p*[vV][pvV]*", word):
             return []  # `command -v NAME` only looks NAME up
         elif wrapped == "flock" and word in ("-c", "--command"):
