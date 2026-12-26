@@ -7,16 +7,15 @@ use std::ops::Range;
 use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
-use super::overview::{answer, quoted, show};
+use super::overview::{answer, show};
 use super::sheet::{self, Lines};
 use super::{NARROW_BELOW, Screen, calm_head, own_row, tab_row, too_narrow};
 use crate::canvas::{Canvas, Pen, Target};
 use crate::focus::Focus;
 use crate::keys::{Does, On, Want, may, must};
-use crate::markdown;
+use crate::markdown::{self, Line};
 use crate::model::{Model, NeedsYou};
-use crate::runs;
-use crate::theme::Ink;
+use crate::theme::{Ink, Style};
 
 /// Its own keys, before the common ones; the last two only when it is longer than its pane.
 const KEYS: [Want; 4] = [
@@ -51,7 +50,7 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, text: bool, scroll: u16
             l.blank();
         }
         let first = l.lines.len();
-        whole(m, &mut l, item);
+        whole(m, &mut l, item, c.theme().style());
         items.push((first..l.lines.len(), &item.id));
     }
     if items.is_empty() {
@@ -72,8 +71,28 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, text: bool, scroll: u16
     most
 }
 
+/// Adds `text` with its Markdown set, a list's items a line each, in quotes: the first hangs
+/// left of it, so that every line starts in one column.
+fn quote(l: &mut Lines, text: &str, style: Style) {
+    let pen = Pen::new(Ink::Fg);
+    let mut lines = markdown::render(text, l.room.saturating_sub(5).max(8), style);
+    if lines.is_empty() {
+        lines.push(Line::blank());
+    }
+    if let Some(last) = lines.last_mut() {
+        last.spans.push(("”".to_owned(), pen));
+    }
+    for (i, mut line) in lines.into_iter().enumerate() {
+        if i == 0 {
+            line.spans.insert(0, ("“".to_owned(), pen));
+            line.fill = line.fill.map(|(from, ink)| (from + 1, ink));
+        }
+        l.lines.push(line.indented(if i == 0 { 3 } else { 4 }));
+    }
+}
+
 /// An item with nothing left out: each of its questions, its block, and what waits on it.
-fn whole(m: &Model<'_>, l: &mut Lines, item: &NeedsYou) {
+fn whole(m: &Model<'_>, l: &mut Lines, item: &NeedsYou, style: Style) {
     let what = match &item.step {
         Some(step) => format!(" asks you at {}", step.badge()),
         None if item.questions.is_empty() => " blocked on you".to_owned(),
@@ -93,7 +112,7 @@ fn whole(m: &Model<'_>, l: &mut Lines, item: &NeedsYou) {
             (q.by.to_string(), Pen::new(Ink::Agent)),
             (format!(" · {}", m.ago(q.at)), Pen::new(Ink::Fg2)),
         ]);
-        l.text(format!("    {}", quoted(&q.question)), Pen::new(Ink::Fg));
+        quote(l, &q.question, style);
         for option in &q.options {
             let option = format!("    · {}", markdown::flat(option));
             l.text(option, Pen::new(Ink::Fg2));
@@ -102,15 +121,19 @@ fn whole(m: &Model<'_>, l: &mut Lines, item: &NeedsYou) {
             l.text(format!("    {row}"), Pen::new(Ink::Fg2));
         }
     }
-    let task = m.snapshot.tasks.iter().find(|t| t.id == item.id);
-    let block = task.filter(|t| runs::blocked_on_you(t));
-    if let Some(block) = block.and_then(|t| t.blocked.as_ref()) {
-        let since = m.ago(block.since);
-        l.text(
-            format!("  blocked --on person · {since}"),
-            Pen::new(Ink::Fg2),
-        );
-        l.text(format!("    {}", quoted(&block.reason)), Pen::new(Ink::Fg));
+    if let Some(block) = &item.block {
+        let who = block.by.as_ref().map(|by| format!("{by} "));
+        l.add(&[
+            (
+                format!("  {}", who.unwrap_or_default()),
+                Pen::new(Ink::Agent),
+            ),
+            (
+                format!("blocked --on person · {}", m.ago(block.since)),
+                Pen::new(Ink::Fg2),
+            ),
+        ]);
+        quote(l, &block.reason, style);
         l.text(format!("    {}", show(&item.id)), Pen::new(Ink::Fg2));
     }
     let holding = m.holding_words(item, "no open task");
