@@ -11,6 +11,8 @@ end of every turn, so the orchestrator waits on a file instead of reading the sc
   rex-agent spawn --task ID | --next [--project P] [--lease 8h] [opts] [EXTRA]
                                   (claim a Muster task for the worker; its brief is built
                                   from the task, EXTRA appended)
+  rex-agent fanout --project P [--max N] [opts] | --status | --stop
+                                  (keep N workers busy with a project's ready Muster tasks)
   rex-agent wait  [--any] [--timeout S] [NAME...]
   rex-agent send  NAME TEXT
   rex-agent tell  TARGET TEXT     (a worker, Claude session, Codex thread, or Antigravity session)
@@ -37,7 +39,7 @@ to get around usage limits).
 import argparse
 import contextlib
 import errno
-
+import io
 import json
 import os
 import re
@@ -119,6 +121,7 @@ CONFIG_DEFAULTS = {
     "seed_builds": False,    # copy a sibling worktree's build output into a new one (Worktrunk)
     "model_effort": {},      # {"haiku": "xhigh", ...}: the effort when --effort isn't given
     "roles": {},             # {"NAME": {"model", "effort", "use"}}: presets added or changed
+    "max_windows": 64,       # tabs in a Rex session `fanout` stays under (Rex's --max-windows)
     "agents_session": "agents",  # the Rex session a spawn over SSH opens its worker in
     "build_dirs": "",        # `rex-agent build-dirs`: Cargo's build-dir folder
     "build_dir_roots": [],   # ... and the folders whose Cargo projects use it
@@ -152,6 +155,8 @@ def _config_errors(raw):
     for k, t in kinds.items():
         if k in raw and not isinstance(raw[k], t):
             errs.append("%s must be a %s" % (k, "boolean" if t is bool else "string"))
+    if type(raw.get("max_windows", 1)) is not int or raw.get("max_windows", 1) < 1:
+        errs.append("max_windows must be a number from 1")
     roots = raw.get("build_dir_roots", [])
     if not (isinstance(roots, list) and all(isinstance(r, str) for r in roots)):
         errs.append("build_dir_roots must be a list of strings")
@@ -4296,6 +4301,10 @@ def _broken_rule(command, cwd):
         return ("rex-agent blocked this command: workers don't start other workers; only the "
                 "orchestrator does. Use one subagent if you need help, or say what you need in "
                 "your report.")
+    if any(os.path.basename(seg[0]) == "rex-agent" and _positionals(seg[1:], {"--host"})[:1]
+           in (["fanout"], ["fanout-run"]) for seg in _segments(command)):
+        return ("rex-agent blocked this command: fanout starts workers, and only the orchestrator "
+                "does that.")
     what = merge_rule(command)
     if what:
         root = worker_pr_only_repo(cwd)
@@ -9188,6 +9197,652 @@ def cmd_quota(a):
 
 # ---------------------------------------------------------------- cli
 
+# ---------------------------------------------------------------- fanout (GitHub #264)
+#
+# `rex-agent fanout --project uwb --max 4 --role build` keeps up to 4 workers busy: each time one
+# closes or gives back its task, it picks the next ready task and runs `rex-agent spawn --task`
+# for it. It is a loop in a Rex tab of its own (`fanout-run NAME`), so any kind of orchestrator
+# can use it; `--status` and `--stop` control it, and stopping it leaves its workers alone. All it
+# knows is in fanouts/<name>/state.json and in its workers' run folders, so running the same
+# command again takes up the workers it had. It never restarts itself.
+#
+# It picks the task itself from `muster ready` and claims it by id, never `claim` with no id: it
+# passes over the labels below, a task a restore took from a worker that may still be running
+# (fanout_restored), one a live worker of this machine still holds, and one that came back.
+
+FANOUTS = os.path.join(HOME, "fanouts")
+FANOUT_SKIP_LABELS = ("decision", "audit")  # not taken unless --label names them; --skip-label
+FANOUT_POLL_SECONDS = 30
+FANOUT_SETTLE_SECONDS = 30  # a finished worker's tab stays this long, so its last hook can end
+FANOUT_SPAWN_GRACE = 900  # a spawn takes no longer; one without a run folder by then failed
+FANOUT_SPAWN_FAILURES = 3  # this many failed spawns in a row pause it ...
+FANOUT_RETRY_SECONDS = 1800  # ... this long, and a task whose spawn failed is left as long
+FANOUT_TELL_AGAIN = 3600  # the orchestrator hears of one kind of pause at most this often
+FANOUT_READY_LIMIT = 200
+FANOUT_NAME_MAX = 40  # its Muster name is `fanout-<name>`, of at most 48 characters
+# What the loop's tab needs of the environment `fanout` ran in: which settings, `muster` and
+# server, and the orchestrator's own Muster name. Never a claim's MUSTER_TASK or MUSTER_TOKEN.
+FANOUT_ENV = ("PATH", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "REX_AGENT_CONFIG", "REX_AGENT_ACCOUNTS",
+              "REX_AGENT_MUSTER", "REX_AGENT_SHARE", "REX_AGENT_WORKTREE_ROOT",
+              "REX_AGENT_AUTO_TRUST", "REX_AGENT_NO_QUOTA_WATCH", "MUSTER_AGENT") + MUSTER_IDENT
+FANOUT_SPAWN_VALUES = ("role", "model", "effort", "agent", "account", "permission_mode",
+                       "autocompact", "lease", "seed_from")  # spawn's options, passed on
+FANOUT_SPAWN_FLAGS = ("worktree", "in_repo", "no_seed", "lean")
+
+
+def fanout_dir(name):
+    return os.path.join(FANOUTS, name)
+
+
+def fanout_load(name):
+    f = read_json(os.path.join(fanout_dir(name), "state.json"))
+    return f if isinstance(f, dict) else None
+
+
+def fanout_save(f):
+    write_json(os.path.join(fanout_dir(f["name"]), "state.json"), f)
+
+
+def fanout_log(f, text):
+    """One line in the fanout's events.log and on its tab (which may be gone)."""
+    line = "%s %s" % (time.strftime("%H:%M:%S"), text)
+    with contextlib.suppress(OSError):
+        with open(os.path.join(fanout_dir(f["name"]), "events.log"), "a") as out:
+            out.write(line + "\n")
+    with contextlib.suppress(OSError, ValueError):
+        print(line, file=sys.stderr, flush=True)
+
+
+def fanout_tell(f, key, text):
+    """Tell the orchestrator, once for KEY in FANOUT_TELL_AGAIN seconds: each message costs it a
+    turn. Its workers' reports reach it from their own hooks, as any worker's do."""
+    fanout_log(f, text)
+    now = time.time()
+    if now - f["told"].get(key, 0) < FANOUT_TELL_AGAIN:
+        return
+    f["told"][key] = now
+    push_to_orchestrator(fanout_dir(f["name"]), {"orchestrator": f.get("orchestrator")},
+                         "[rex-agent] fanout %s %s" % (f["name"], text))
+
+
+def fanout_state(f, key, text):
+    """Records what the fanout is doing, for --status; logged when it changes."""
+    if (f.get("status") or {}).get("key") != key:
+        fanout_log(f, text)
+        f["status"] = {"key": key, "since": time.time()}
+    f["status"]["text"] = text
+    fanout_save(f)
+
+
+@contextlib.contextmanager
+def fanout_lock(name):
+    """Holds the fanout's lock, as its loop does for as long as it lives; yields False when
+    another process has it. The system drops it with its holder, so it can't go stale, and the pid
+    beside it is the holder's."""
+    import fcntl
+    with open(os.path.join(fanout_dir(name), "lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def fanout_running(name):
+    if not os.path.isdir(fanout_dir(name)):
+        return False
+    with fanout_lock(name) as free:
+        return not free
+
+
+def fanout_agent(f):
+    """Who the fanout's own reads are: an agent rex-agent launched, never `<machine>:human` or
+    the orchestrator, whose record would then look alive for as long as the loop runs."""
+    me = "fanout-" + f["name"]
+    _IDENT[me] = worker_ident(me, "fanout", orchestrator=f.get("orchestrator_muster"))
+    return me
+
+
+def fanout_worker(w):
+    """(what the fanout's worker W is now, its state). `busy` (it holds its task, or its turn
+    still runs), `missing` (its spawn never opened a pane), `over` (its claim has ended), or
+    `closed`. The look itself gives a dead worker's claim back, as `status` does."""
+    d = run_dir(w["name"])
+    if not os.path.isfile(os.path.join(d, "meta.json")):
+        # A spawn outlives a fanout that is stopped under it.
+        return ("busy" if time.time() - w["at"] < FANOUT_SPAWN_GRACE else "missing"), "starting"
+    state = snapshot(w["name"])["state"]
+    if state == "closed":
+        return "closed", state
+    if live_claim(d) or state in ACTIVE:
+        return "busy", state
+    return "over", state
+
+
+def fanout_close(f, name):
+    """Closes a worker's tab; its worktree, branch and run folder stay."""
+    p = subprocess.run([sys.executable, SELF, "close", name], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True)
+    fanout_log(f, (p.stdout or p.stderr).strip() or "couldn't close %s" % name)
+
+
+def fanout_settle(f):
+    """Looks at each worker and drops those it is done with: ([busy], [waiting on a person]). A
+    worker whose task's status can't be read counts as busy, so an unreachable server never frees
+    a slot."""
+    me, keep, busy, waiting, ready = fanout_agent(f), [], [], [], None
+    for w in f["workers"]:
+        what, state = fanout_worker(w)
+        if what == "missing":
+            fanout_log(f, "%s never started" % w["name"])
+            continue
+        if what == "busy":
+            keep.append(w)
+            busy.append(w)
+            continue
+        status = muster_task(w["task"], me, timeout=30).get("status")
+        if not status:
+            keep.append(w)
+            busy.append(w)
+        elif status == "closed":
+            d = run_dir(w["name"])
+            ended = ((read_json(os.path.join(d, "muster.json")) or {}).get("ended") or {}).get("at")
+            since = max(load_status(d).get("updated") or 0, ended or 0)
+            if what == "closed" or f["options"]["keep_tabs"]:
+                fanout_log(f, "%s finished %s" % (w["name"], w["task"]))
+            elif time.time() - since < FANOUT_SETTLE_SECONDS:
+                keep.append(w)
+            else:
+                fanout_close(f, w["name"])
+        elif what == "closed" or state in ENDED or not w.get("blocked") and status != "blocked":
+            # Given back, by the worker, by `close` or because it died. Only a task that is ready
+            # again came back: one that waits on its procedure's run may be handed out later,
+            # and so may one that was blocked and answered.
+            if status != "open" or w.get("blocked"):
+                continue
+            ready = fanout_ready(f) if ready is None else ready
+            if ready is None:
+                keep.append(w)
+                busy.append(w)
+            elif w["task"] in [t["id"] for t in ready]:
+                f["skip"][w["task"]] = "came back from %s" % w["name"]
+                text = ("%s came back from %s and is ready again; this fanout won't hand it out a "
+                        "second time" % (w["task"], w["name"]))
+                if what == "closed":  # the orchestrator closed it, so it knows
+                    fanout_log(f, text)
+                else:
+                    fanout_tell(f, "back:%s" % w["name"], text)
+        else:
+            # Blocked: its tab stays for the answer. Once the task is unblocked it no longer
+            # waits, and the task goes to a new worker, whose spawn closes this tab.
+            w["blocked"] = True
+            keep.append(w)
+            if status == "blocked":
+                waiting.append(w)
+    f["workers"] = keep
+    fanout_save(f)
+    return busy, waiting
+
+
+def fanout_ready(f):
+    """The project's ready tasks, in Muster's order; None when Muster gives no list."""
+    args = ["--json", "--project", f["project"], "ready", "--limit", str(FANOUT_READY_LIMIT)]
+    for label in f["options"]["label"]:
+        args += ["--label", label]
+    p = muster(args, agent=fanout_agent(f), timeout=60)
+    try:
+        tasks = json.loads(p.stdout)["tasks"] if p.returncode == 0 else None
+        return None if tasks is None else [t for t in tasks if isinstance(t["id"], str)]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def fanout_restored(f, task):
+    """When the lease a restore cut short would have ended (epoch seconds), 0 when none was, None
+    when the task's history can't be read. `musterd admin expire-all` reopens every held task,
+    and a holder that is still running takes its claim back at its next renewal: until its lease
+    would have ended, handing the task to another worker would do the work twice."""
+    if (task.get("last_claim") or {}).get("ended") != "expired":
+        return 0
+    p = muster(["--json", "show", task["id"], "--events"], agent=fanout_agent(f), timeout=30)
+    try:
+        if p.returncode != 0:
+            return None
+        ends = [e for e in json.loads(p.stdout)["events"] if e.get("verb") in
+                ("claimed", "revived", "released", "expired", "closed", "blocked")]
+        if not ends or ends[-1]["verb"] != "expired" or ends[-1]["actor"].get("system") != "admin":
+            return 0
+        return iso_epoch(ends[-1]["before"]["claim"]["lease_until"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def fanout_next(f, passed=()):
+    """(the next task to hand out, None), or (None, why not): `empty` when no ready task may be
+    taken, `server` when Muster gives no list."""
+    ready = fanout_ready(f)
+    if ready is None:
+        return None, "server"
+    o, now = f["options"], time.time()
+    skip = set(o["skip_label"]) - set(o["label"])
+    held = {}  # the tasks this machine's workers hold: a lease that lapsed while it slept
+    for n in all_runs():
+        if load_status(run_dir(n)).get("state") not in ENDED:
+            held[(live_claim(run_dir(n)) or {}).get("task")] = n
+    for w in f["workers"]:
+        if fanout_worker(w)[0] == "busy":  # one answered in its tab may take its task again
+            held[w["task"]] = w["name"]
+    for t in ready:
+        labels = set(t.get("labels") or [])
+        if labels & skip or t["id"] in passed or t["id"] in f["skip"] or t["id"] in held \
+                or now - f["failed"].get(t["id"], 0) < FANOUT_RETRY_SECONDS:
+            continue
+        if "audit" in labels and not ("--worktree" in o["spawn"]
+                                      and audited_run(t["id"], fanout_agent(f))):
+            continue  # only a procedure's run says which branch an audit starts from
+        until = fanout_restored(f, t)
+        if until is None or until > now:
+            continue
+        return t, None
+    return None, "empty"
+
+
+def fanout_hold(f):
+    """Why the fanout may claim nothing now, as (key, text, whether to tell the orchestrator), or
+    None. Checked before each claim."""
+    now, o, orch = time.time(), f["options"], f.get("orchestrator") or {}
+    if now < f.get("paused_until", 0):
+        return "failing", ("is paused: %d spawns in a row failed, the last with: %s. It tries one "
+                           "again at %s" % (f["fails"], f["why"], fmt_when(f["paused_until"], now))), True
+    if orch and not orch.get("host"):  # one on another host can't be looked up from here
+        here = agy_session(name=orch["name"]) if orch.get("agent") == "agy" else \
+            claude_session(pid=orch.get("pid")) or claude_session(name=orch["name"])
+        if not here:
+            return "alone", ("claims nothing while its orchestrator %s is gone: reports would "
+                             "reach nobody" % orch["name"]), False
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):  # die() prints what the state says anyway
+            quota_guard(o["agent"], find_account(o["agent"], o["account"]), o["model"], True)
+    except SystemExit:
+        return "quota", "is paused: %s" % _last_die[0], True
+    if o["agent"] in ("codex", "agy"):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                path, why, _ = try_reserve_pool(o["agent"], o["model"], o["account"],
+                                                "fanout-" + f["name"])
+        except SystemExit:
+            path, why = None, _last_die[0]
+        release_pool(path)
+        if why:
+            return "pool", "waits: %s" % why, False
+    layout, limit = session_layout(f["session"]), config()["max_windows"]
+    if layout is None:
+        return "rex", "waits: Rex can't be asked which tabs are open", False
+    if len(layout[0]) >= limit:
+        return "tabs", ("is paused: its Rex session has %d tabs open, and max_windows allows %d; "
+                        "close some" % (len(layout[0]), limit)), True
+    return None
+
+
+def fanout_worker_name(f, task):
+    """`fan-<task>`, or `fan-<task>-2` and so on once a run or a branch has that name. The same
+    until a spawn gets as far as either, so a spawn that got exit 6 finds the claim it made."""
+    n = 1
+    while True:
+        name = "fan-" + task + ("-%d" % n if n > 1 else "")
+        if not os.path.exists(os.path.join(run_dir(name), "meta.json")) and not (
+                "--worktree" in f["options"]["spawn"] and subprocess.run(
+                    ["git", "rev-parse", "--verify", "--quiet", "refs/heads/agent/" + name],
+                    cwd=f["cwd"], capture_output=True).returncode == 0):
+            return name
+        n += 1
+
+
+def fanout_spawn(f, task):
+    """Spawns a worker for TASK with `rex-agent spawn --task`: its exit status. The worker is
+    written down first, so a fanout that dies meanwhile finds it when it is run again."""
+    o, orch = f["options"], f.get("orchestrator") or {}
+    w = {"name": fanout_worker_name(f, task["id"]), "task": task["id"], "at": time.time()}
+    argv = [sys.executable, SELF, "spawn", "--task", w["task"], "--name", w["name"],
+            "--session", f["session"]] + o["spawn"]
+    if o["base"] and "audit" not in (task.get("labels") or []):  # an audit starts at its run's
+        if o["base"].startswith("origin/"):
+            p = subprocess.run(["git", "fetch", "--quiet", "origin", o["base"][len("origin/"):]],
+                               cwd=f["cwd"], capture_output=True, text=True)
+            if p.returncode != 0:
+                fanout_log(f, "couldn't fetch %s: %s" % (o["base"], p.stderr.strip()))
+        argv.append("--base=" + o["base"])
+    if orch:
+        argv += ["--orchestrator", "%s:%s" % (orch["host"], orch["name"]) if orch.get("host")
+                 else orch["name"], "--orchestrator-agent", orch["agent"]]
+        if orch.get("pid"):
+            argv += ["--orchestrator-pid", str(orch["pid"])]
+        if f.get("orchestrator_muster"):
+            argv += ["--orchestrator-muster", f["orchestrator_muster"]]
+    if o["brief"]:
+        argv.append("-")
+    f["workers"].append(w)
+    fanout_save(f)
+    try:
+        # A session of its own: Ctrl-C in the tab stops the loop, not a spawn half done.
+        p = subprocess.run(argv, cwd=f["cwd"], input=o["brief"], capture_output=True, text=True,
+                           timeout=FANOUT_SPAWN_GRACE, start_new_session=True)
+        code, said = p.returncode, (p.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        code, said = 1, "the spawn took over %d s" % FANOUT_SPAWN_GRACE
+    if code == 0:
+        f["fails"] = 0
+        fanout_log(f, "%s started on %s" % (w["name"], w["task"]))
+        for old in [x for x in f["workers"] if x["task"] == w["task"] and x is not w]:
+            f["workers"].remove(old)  # it blocked the task, which is answered and handed on
+            if not o["keep_tabs"]:
+                fanout_close(f, old["name"])
+    else:
+        if not os.path.isfile(os.path.join(run_dir(w["name"]), "meta.json")):
+            f["workers"].remove(w)  # else its pane opened: it is a worker like the others
+        # The refusal, not the lines about the claim around it.
+        lines = [x for x in said.splitlines() if x.strip() and not re.match(
+            r"rex-agent: (claimed|released|couldn't release|muster|warning)\b", x)]
+        f["why"] = (lines or ["exit %d" % code])[-1][:300]
+        fanout_log(f, "%s not started on %s (exit %d): %s" % (w["name"], w["task"], code, f["why"]))
+        if code not in (5, 6) and "couldn't claim" not in f["why"]:  # else busy, down or taken
+            f["fails"] += 1
+            f["failed"][w["task"]] = time.time()
+            if f["fails"] >= FANOUT_SPAWN_FAILURES:
+                f["paused_until"] = time.time() + FANOUT_RETRY_SECONDS
+    fanout_save(f)
+    return code
+
+
+def fanout_pass(f, stop=()):
+    """One look at the workers and the queue, filling the free slots. True when the fanout is
+    done (--until-empty)."""
+    o, passed = f["options"], set()
+    while not stop:
+        busy, waiting = fanout_settle(f)
+        n, most = len(busy), o["max"]
+        if n + (len(waiting) if o["blocked_holds_slot"] else 0) >= most:
+            fanout_state(f, "full", "%d of %d slots are taken" % (n, most))
+            return False
+        if len(waiting) >= most:
+            text = "is paused: %s wait for a person" % ", ".join(
+                "%s (%s)" % (w["name"], w["task"]) for w in waiting)
+            fanout_state(f, "waiting", text)
+            fanout_tell(f, "waiting", text)
+            return False
+        hold = fanout_hold(f)
+        if hold:
+            fanout_state(f, hold[0], hold[1])
+            if hold[2]:
+                fanout_tell(f, hold[0], hold[1])
+            return False
+        task, why = fanout_next(f, passed)
+        if why == "server":
+            fanout_state(f, "server", "waits: Muster gives no list of ready tasks")
+            return False
+        if why:
+            fanout_state(f, "empty", "no ready task to hand out; %d at work" % n)
+            return o["until_empty"] and not n
+        passed.add(task["id"])
+        if fanout_spawn(f, task) in (5, 6):
+            fanout_state(f, "server", "waits: Muster is busy or unreachable")
+            return False
+    return False
+
+
+def cmd_fanout_run(a):
+    """The loop, in the tab `fanout` opened (or in the terminal, with --foreground)."""
+    f = fanout_load(a.name)
+    if not f:
+        die("no fanout named %r" % a.name)
+    for k in FANOUT_ENV:
+        os.environ.pop(k, None)
+    os.environ.update(f["env"])
+    for k in ("REX_AGENT_RUN", "MUSTER_TASK", "MUSTER_TOKEN", "OSC7577_TOKEN",
+              "CLAUDE_CODE_MESSAGING_SOCKET", "ANTIGRAVITY_AGENT"):
+        os.environ.pop(k, None)  # every spawn is told who the orchestrator is
+    d, stop = fanout_dir(a.name), []
+    with fanout_lock(a.name) as mine:
+        if not mine:
+            die("the fanout %s already runs" % a.name)
+        write_atomic(os.path.join(d, "pid"), "%d\n" % os.getpid())
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # HUP: its tab was closed
+            signal.signal(s, lambda *_: stop.append(True))
+        fanout_log(f, "fanout %s: up to %d workers on %s" % (a.name, f["options"]["max"], f["project"]))
+        done = False
+        while not stop and not done:
+            try:
+                done = fanout_pass(f, stop)
+            except (Exception, SystemExit) as e:  # one bad look mustn't end the loop
+                import traceback
+                fanout_log(f, "this look failed: %s" % (
+                    _last_die[0] if isinstance(e, SystemExit) and _last_die
+                    else traceback.format_exc().rstrip()))
+            for _ in range(0 if done else FANOUT_POLL_SECONDS):
+                if stop:
+                    break
+                time.sleep(1)
+        left = ", ".join(w["name"] for w in f["workers"]) or "none"
+        text = "stopped%s; its workers go on: %s" % (": nothing it may hand out is ready" if done else "", left)
+        fanout_state(f, "stopped", text)
+        if not os.path.exists(os.path.join(d, "stop-asked")):  # whoever ran --stop knows
+            f["told"].pop("stopped", None)
+            fanout_tell(f, "stopped", text)
+        fanout_save(f)
+
+
+def fanout_find(a):
+    """The name --status or --stop is about: --name, else the project's, else the only one."""
+    if a.name or a.project:
+        name = a.name or fanout_name(a.project, a.label)
+        if not fanout_load(name):
+            die("no fanout named %r (see: rex-agent fanout --status)" % name)
+        return name
+    running = [n for n in fanout_names() if fanout_running(n)]
+    if len(running) != 1:
+        die("%s fanouts run; name one with --name" % (len(running) or "no"))
+    return running[0]
+
+
+def fanout_names():
+    try:
+        return sorted(n for n in os.listdir(FANOUTS) if fanout_load(n))
+    except OSError:
+        return []
+
+
+def fanout_name(project, labels):
+    return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join([project] + (labels or [])))[:FANOUT_NAME_MAX]
+
+
+def fanout_show(a):
+    names = [fanout_find(a)] if a.name or a.project else fanout_names()
+    rows = []
+    for n in names:
+        f = fanout_load(n)
+        rows.append({"name": n, "running": fanout_running(n), "project": f["project"],
+                     "max": f["options"]["max"], "doing": (f.get("status") or {}).get("text"),
+                     "workers": [{k: w.get(k) for k in ("name", "task")} for w in f["workers"]],
+                     "not_retried": f["skip"], "log": os.path.join(fanout_dir(n), "events.log")})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return
+    for r in rows:
+        print("%s: %s, up to %d on %s; %s" % (r["name"], "running" if r["running"] else "not running",
+                                              r["max"], r["project"], r["doing"] or "-"))
+        for w in r["workers"]:
+            print("  %s %s" % (w["name"], w["task"]))
+        for t, why in sorted(r["not_retried"].items()):
+            print("  not handed out again: %s (%s)" % (t, why))
+    if not rows:
+        print("no fanouts")
+
+
+def fanout_stop(a, wait=FANOUT_SPAWN_GRACE):
+    name = fanout_find(a)
+    d = fanout_dir(name)
+    if not fanout_running(name):
+        print("the fanout %s isn't running" % name)
+        return
+    write_atomic(os.path.join(d, "stop-asked"), "%d\n" % time.time())
+    with open(os.path.join(d, "pid")) as pid:
+        os.kill(int(pid.read()), signal.SIGTERM)  # the lock's holder
+    end = time.time() + wait
+    while fanout_running(name):  # it ends the spawn it is in first
+        if time.time() > end:
+            die("the fanout %s was told to stop and is still running" % name)
+        time.sleep(0.5)
+    print("stopped the fanout %s; its workers go on" % name)
+
+
+def cmd_fanout(a):
+    if os.environ.get("REX_AGENT_RUN"):
+        die("a worker can't run fanout: workers don't start other workers; only the orchestrator "
+            "does")
+    if a.status:
+        return fanout_show(a)
+    if a.stop:
+        return fanout_stop(a)
+    if not a.project:
+        die("fanout needs --project")
+    if a.max < 1:
+        die("--max must be at least 1")
+    if a.role and a.role not in roles():
+        die("--role must be one of %s (see `rex-agent models`)" % ", ".join(sorted(roles())))
+    name = a.name or fanout_name(a.project, a.label)
+    if not NAME_RE.match(name) or len(name) > FANOUT_NAME_MAX:
+        die("name must be letters, digits, '.', '_' or '-' (max %d)" % FANOUT_NAME_MAX)
+    label = a.account or "default"
+    if not find_account(a.agent, label):
+        die("no %s account %r (see `rex-agent quota`)" % (a.agent, label))
+    if a.base and not a.worktree:
+        die("--base goes with --worktree")
+    if "audit" in a.label and not a.worktree:
+        die("audits need --worktree: each starts at its pull request's head")
+    model = a.model
+    if a.agent == "codex":
+        model = codex_policy(a.model, a.effort, a.codex_arg)[0]
+    elif a.agent == "agy":
+        model = agy_policy(a.model, a.agy_arg)
+    session = a.session or os.environ.get("REX_SESSION")
+    if not session and os.environ.get("REX_BLOCK"):
+        with contextlib.suppress(ValueError):
+            session = json.loads(rex("whoami", "--json", check=False).stdout).get("session_id")
+    session = session or default_session()
+    if a.orchestrator:  # from another host (`--host`)
+        host, on = split_host(a.orchestrator)
+        orch = {"name": on, "pid": a.orchestrator_pid, "agent": a.orchestrator_agent or "claude"}
+        if host:
+            orch["host"] = host
+    else:
+        me, agy = own_claude_session(), own_agy_session()
+        orch = {"name": me["name"], "pid": me.get("pid"), "agent": "claude"} if me and me.get("name") \
+            else {"name": agy["name"], "agent": "agy"} if agy and not me else None
+    if a.brief == "-":
+        a.brief = sys.stdin.read()
+    spawn = ["--%s=%s" % (k.replace("_", "-"), getattr(a, k)) for k in FANOUT_SPAWN_VALUES
+             if getattr(a, k)]
+    spawn += ["--" + k.replace("_", "-") for k in FANOUT_SPAWN_FLAGS if getattr(a, k)]
+    spawn += ["--codex-arg=" + x for x in a.codex_arg or []]
+    spawn += ["--agy-arg=" + x for x in a.agy_arg or []]
+    skip = FANOUT_SKIP_LABELS if a.skip_label is None else [x for x in a.skip_label if x]
+    f = {"name": name, "project": a.project, "session": session,
+         "cwd": os.path.realpath(a.cwd or os.getcwd()), "orchestrator": orch,
+         "orchestrator_muster": orchestrator_id(a), "started": time.time(),
+         "env": {k: os.environ[k] for k in FANOUT_ENV if os.environ.get(k)},
+         "options": {"max": a.max, "label": a.label, "skip_label": list(skip),
+                     "keep_tabs": a.keep_tabs, "blocked_holds_slot": a.blocked_holds_slot,
+                     "until_empty": a.until_empty, "agent": a.agent, "account": label,
+                     "model": model, "spawn": spawn, "base": a.base,
+                     "brief": (a.brief or "").strip() or None},
+         # A new start hands out again what came back or failed before; the workers it takes up.
+         "workers": [], "skip": {}, "failed": {}, "fails": 0, "told": {}}
+    d = fanout_dir(name)
+    os.makedirs(d, exist_ok=True)
+    with fanout_lock(name) as free:
+        if not free:
+            die("the fanout %s already runs (rex-agent fanout --status); a second one needs a "
+                "--name of its own" % name)
+        f["workers"] = (fanout_load(name) or {}).get("workers") or []
+        if fanout_ready(f) is None:
+            die("Muster gives no list of %s's ready tasks (is the project there, and the server "
+                "up?)" % a.project)
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(d, "stop-asked"))
+        fanout_save(f)
+    if not orch:
+        print("rex-agent: no orchestrating session found: the workers' reports wait in "
+              "`rex-agent wait` and `result`", file=sys.stderr)
+    if a.foreground:
+        a.name = name
+        return cmd_fanout_run(a)
+    run = [SELF, "fanout-run", name]
+    if os.environ.get("REX_AGENT_HOME"):  # read before the state is
+        run = ["env", "REX_AGENT_HOME=" + HOME] + run
+    rex("window", "new", "-s", session, "fanout-" + name, "-c", f["cwd"], "--focus=false",
+        "--json", "--", *run)
+    end = time.time() + 15
+    while not fanout_running(name):
+        if time.time() > end:
+            die("the fanout %s didn't start in its tab: see %s" % (
+                name, os.path.join(d, "events.log")))
+        time.sleep(0.2)
+    print(json.dumps({"name": name, "project": a.project, "max": a.max, "tab": "fanout-" + name,
+                      "skips": sorted(set(skip) - set(a.label)),
+                      "takes_up": [w["name"] for w in f["workers"]],
+                      "stop": "rex-agent fanout --stop --name " + name,
+                      "log": os.path.join(d, "events.log")}, indent=2))
+
+
+def add_fanout(sub):
+    """The `fanout` command's arguments; the ones it only passes on are spawn's."""
+    p = sub.add_parser("fanout", help="keep up to --max workers busy with a project's ready Muster "
+                                      "tasks")
+    p.add_argument("brief", nargs="?", help="text added to every worker's brief ('-': stdin)")
+    p.add_argument("--project", metavar="KEY", help="the project whose ready tasks it hands out")
+    p.add_argument("--max", type=int, default=2, help="workers at once (default 2)")
+    p.add_argument("--name", "-n", help="the fanout's name (default: the project, and the labels)")
+    p.add_argument("--status", action="store_true", help="show the fanouts and what each does")
+    p.add_argument("--stop", action="store_true", help="stop one; its workers go on")
+    p.add_argument("--json", action="store_true", help="with --status")
+    p.add_argument("--label", action="append", default=[], metavar="L",
+                   help="only tasks with this label (repeat: all of them); takes it out of the "
+                        "skipped ones")
+    p.add_argument("--skip-label", action="append", metavar="L",
+                   help="never tasks with this label (repeat), in place of the default, %s; '' "
+                        "skips none" % " and ".join(FANOUT_SKIP_LABELS))
+    p.add_argument("--keep-tabs", action="store_true",
+                   help="leave the tab of a worker that closed its task open")
+    p.add_argument("--blocked-holds-slot", action="store_true",
+                   help="a worker waiting for a person keeps its slot")
+    p.add_argument("--until-empty", action="store_true",
+                   help="stop once nothing is ready and no worker is busy")
+    p.add_argument("--foreground", action="store_true", help="run here, not in a tab of its own")
+    p.add_argument("--worktree", "-w", action="store_true", help="each worker in a new worktree")
+    p.add_argument("--base", help="commit to branch from; origin/BRANCH is fetched before each "
+                                  "spawn (default HEAD)")
+    p.add_argument("--agent", choices=["claude", "codex", "agy"], default="claude")
+    p.add_argument("--effort", choices=list(EFFORTS))
+    p.add_argument("--session", "-s", help="Rex session (default $REX_SESSION)")
+    p.add_argument("--cwd", "-c", help="the workers' working directory (default: current)")
+    for k in FANOUT_SPAWN_VALUES:
+        if k not in ("agent", "effort"):
+            p.add_argument("--" + k.replace("_", "-"), help="as for spawn")
+    for k in FANOUT_SPAWN_FLAGS:
+        if k != "worktree":
+            p.add_argument("--" + k.replace("_", "-"), action="store_true", help="as for spawn")
+    for k in ("codex-arg", "agy-arg"):
+        p.add_argument("--" + k, action="append", metavar="ARG", help="as for spawn")
+    for k in ("orchestrator", "orchestrator-agent", "orchestrator-muster"):  # set by --host
+        p.add_argument("--" + k, help=argparse.SUPPRESS)
+    p.add_argument("--orchestrator-pid", type=int, help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_fanout)
+    r = sub.add_parser("fanout-run", help=argparse.SUPPRESS)  # the loop, in the fanout's tab
+    r.add_argument("name")
+    r.set_defaults(fn=cmd_fanout_run)
+
+
 def forward_to_host(host, args):
     """`rex-agent --host HOST CMD ...`: run CMD there, stdin and output passed through. A
     worker spawned this way pushes its reports back to this session."""
@@ -9195,12 +9850,12 @@ def forward_to_host(host, args):
         die("--host HOST needs a command")
     # Right after `spawn`, not at the end: after a `--` they would be read as more of the brief.
     extra = []
-    if args[0] == "spawn" and not any(x.startswith("--orchestrator-muster") for x in args):
+    if args[0] in ("spawn", "fanout") and not any(x.startswith("--orchestrator-muster") for x in args):
         # With --no-push too: who orchestrates the worker is no matter of who gets its reports.
         me_muster = orchestrator_id()
         if me_muster:
             extra += ["--orchestrator-muster", me_muster]
-    if args[0] == "spawn" and "--no-push" not in args and \
+    if args[0] in ("spawn", "fanout") and "--no-push" not in args and \
             not any(x.split("=")[0] == "--orchestrator" for x in args):
         me = own_claude_session()
         if me:
@@ -9295,6 +9950,8 @@ def main():
     s.add_argument("--orchestrator-agent", help=argparse.SUPPRESS)
     s.add_argument("--orchestrator-muster", help=argparse.SUPPRESS)  # its Muster id, MACHINE:NAME
     s.set_defaults(fn=cmd_spawn)
+
+    add_fanout(sub)
 
     w = sub.add_parser("wait", help="wait until workers finish a turn or get blocked")
     w.add_argument("names", nargs="*", help="default: every active worker")

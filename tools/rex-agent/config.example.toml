@@ -28,6 +28,10 @@ seed_builds = false
 # label; created if missing.
 agents_session = "agents"
 
+# `rex-agent fanout` claims no task while its Rex session has this many tabs open. Rex refuses a
+# new one past its own `rex server run --max-windows`, 64 by default, which no command tells.
+max_windows = 64
+
 # This machine's name in HOST:NAME addresses. "" (the default): hosts.json's "self", else the
 # hostname's first part.
 self = ""

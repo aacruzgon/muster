@@ -1,0 +1,611 @@
+"""Tests of `rex-agent fanout` (GitHub #264), which keeps workers busy with a project's ready Muster
+tasks: which task it hands out and which it passes over, when a worker's slot is free, what pauses
+it, and what stopping and running it again leave alone. Muster, Rex and `spawn` are faked: a fake
+spawn writes the run folder a real one would, so no worker ever starts."""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+import test_rex_agent_codex_launch as launch
+
+CLEAR = ("REX_AGENT_RUN", "REX_SESSION", "REX_BLOCK", "CLAUDE_CODE_MESSAGING_SOCKET",
+         "ANTIGRAVITY_AGENT", "XDG_CONFIG_HOME")
+ORCH = {"name": "orch", "pid": 7, "agent": "claude"}
+
+
+def stamp(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+class Base(launch.Base):
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in [k for k in os.environ if k in CLEAR or k.startswith("MUSTER_")]:
+            del os.environ[k]
+        self.tasks, self.events, self.down = {}, {}, False  # the fake Muster
+        self.spawned, self.closed, self.told, self.muster_agents = [], [], [], set()
+        self.refuse = {}  # task: (exit status, stderr) of its spawn
+        self.tabs, self.session, self.quota = 1, {"name": "orch", "pid": 7}, None
+        for name, fake in {
+                "muster": self.fake_muster, "session_layout": self.layout,
+                "snapshot": lambda n: {"state": self.ra.load_status(self.ra.run_dir(n))["state"]},
+                "claude_session": lambda **k: self.session,
+                "quota_guard": self.quota_guard,
+                "push_to_orchestrator": lambda d, meta, text: self.told.append(text)}.items():
+            self.patch(name, fake)
+        self.real_run = subprocess.run
+        p = mock.patch.object(self.ra.subprocess, "run", self.run_command)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def patch(self, name, fake):
+        p = mock.patch.object(self.ra, name, fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    # ---- the fakes
+
+    def layout(self, session):
+        return None if self.tabs is None else ([{"window_id": str(i)} for i in range(self.tabs)], [])
+
+    def quota_guard(self, agent, acct, model, require):
+        self.assertTrue(require)
+        if self.quota:
+            self.ra.die(self.quota)
+
+    def fake_muster(self, args, agent=None, **kw):
+        self.muster_agents.add(agent)
+        words = [x for x in args if x != "--json"]
+        answer = lambda obj: subprocess.CompletedProcess(args, 0, json.dumps(obj), "")
+        if self.down:
+            return subprocess.CompletedProcess(args, 6, "", "unreachable")
+        if words[0] == "show":
+            t = self.tasks[words[1]]
+            if "--events" in words:
+                return answer({"task": t, "events": self.events.get(words[1], [])})
+            return answer({"task": t})
+        self.assertEqual(words[:3], ["--project", "p", "ready"])
+        want = [words[i + 1] for i, x in enumerate(words) if x == "--label"]
+        return answer({"tasks": [t for t in self.tasks.values() if t["status"] == "open"
+                                 and set(want) <= set(t["labels"])]})
+
+    def run_command(self, argv, **kw):
+        if argv[:2] != [sys.executable, self.ra.SELF]:
+            return self.real_run(argv, **kw)
+        if argv[2] == "close":
+            self.closed.append(argv[3])
+            self.ra.set_status(self.ra.run_dir(argv[3]), "closed")
+            return subprocess.CompletedProcess(argv, 0, "closed %s" % argv[3], "")
+        self.assertEqual(argv[2], "spawn")
+        task, name = argv[argv.index("--task") + 1], argv[argv.index("--name") + 1]
+        self.spawned.append((name, task))
+        self.argv, self.stdin = argv, kw["input"]
+        if task in self.refuse:
+            return subprocess.CompletedProcess(argv, self.refuse[task][0], "", self.refuse[task][1])
+        self.tasks[task]["status"] = "in_progress"
+        d, _ = self.run_dir(name, agent="claude")
+        self.ra.write_claim(d, {"task": task, "token": "t", "agent": name})
+        self.ra.set_status(d, "working")
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    # ---- what the tests set up and do
+
+    def task(self, *ids, **fields):
+        for i in ids:
+            self.tasks[i] = dict({"id": i, "status": "open", "labels": []}, **fields)
+
+    def ends(self, name, status, state="done"):
+        """The worker's turn ended, and its claim with it: its task is now STATUS."""
+        d = self.ra.run_dir(name)
+        claim = self.ra.live_claim(d)
+        self.ra.end_claim(d, claim, "lost", state=(status, True))
+        self.tasks[claim["task"]]["status"] = status
+        self.ra.set_status(d, state)
+
+    def later(self, seconds):
+        """Moves the clock on."""
+        now = time.time() + seconds
+        p = mock.patch.object(self.ra.time, "time", lambda: now)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fanout(self, *argv, save=True):
+        """The state `rex-agent fanout --project p ARGV` writes, its tab not opened."""
+        opened = []
+
+        def rex(*args, **kw):
+            opened.append(args)
+            return subprocess.CompletedProcess(args, 0, "{}", "")
+
+        with mock.patch.object(self.ra, "own_claude_session", lambda: self.session), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                mock.patch.object(self.ra, "rex", rex), \
+                mock.patch.object(self.ra, "fanout_running", lambda name: True), \
+                mock.patch.object(sys, "argv", ["rex-agent", "fanout", "--project", "p", "-s",
+                                                "session:s"] + list(argv)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.main()
+        self.opened = opened
+        name = argv[argv.index("--name") + 1] if "--name" in argv else None
+        return self.ra.fanout_load(name or self.ra.fanout_names()[0])
+
+    def look(self, f):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return self.ra.fanout_pass(f)
+
+    def names(self):
+        return [t for _, t in self.spawned]
+
+
+class HandOutTest(Base):
+    def test_it_fills_its_slots_in_musters_order_and_no_more(self):
+        self.task("p-3", "p-1", "p-2")
+        f = self.fanout("--max", "2")
+        self.look(f)
+        self.look(f)
+        self.assertEqual(self.spawned, [("fan-p-3", "p-3"), ("fan-p-1", "p-1")])
+        self.assertEqual(f["status"]["key"], "full")
+
+    def test_a_slot_is_free_once_its_worker_closed_its_task(self):
+        self.task("p-1", "p-2", "p-3")
+        f = self.fanout("--max", "2")
+        self.look(f)
+        self.ends("fan-p-1", "closed")
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1", "p-2", "p-3"])
+
+    def test_a_worker_whose_task_is_open_or_whose_turn_runs_keeps_its_slot(self):
+        self.task("p-1", "p-2")
+        f = self.fanout("--max", "1")
+        self.look(f)
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "done")  # its pull request waits for the merge
+        self.look(f)
+        self.ends("fan-p-1", "closed", state="working")  # closed its task, still writing its report
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"])
+
+    def test_labels_it_skips_by_default_and_how_to_change_them(self):
+        self.task("p-1", labels=["decision"])
+        self.task("p-2", labels=["audit"])
+        self.task("p-3", labels=["docs"])
+        for argv, want in (((), ["p-3"]),
+                           (("--label", "decision"), ["p-1"]),
+                           (("--skip-label", "docs", "--skip-label", "audit"), ["p-1"]),
+                           (("--skip-label", ""), ["p-1", "p-3"])):  # p-2 serves no run
+            f = self.fanout("--max", "9", "--name", "f%d" % len(argv), *argv)
+            got = []
+            while True:
+                t, _ = self.ra.fanout_next(f, got)
+                if not t:
+                    break
+                got.append(t["id"])
+            self.assertEqual(got, want, argv)
+
+    def test_an_audit_is_taken_only_for_a_procedures_run_and_starts_at_its_branch(self):
+        self.task("p-1", "p-2", labels=["audit"])
+        self.patch("audited_run", lambda task, agent: {"pr": 1} if task == "p-2" else None)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.fanout("--label", "audit")
+        f = self.fanout("--label", "audit", "-w", "--base", "HEAD", "--max", "2")
+        self.look(f)
+        self.assertEqual(self.names(), ["p-2"])
+        self.assertFalse([x for x in self.argv if x.startswith("--base")])
+
+    def test_what_the_spawn_is_given(self):
+        self.task("p-1")
+        os.environ["MUSTER_TOKEN"] = "secret-token"
+        os.makedirs(os.path.join(self.tmp.name, ".config", "muster"))
+        with open(os.path.join(self.tmp.name, ".config", "muster", "config.toml"), "w") as c:
+            c.write('machine = "pc"\n')
+        f = self.fanout("--role", "quick", "-w", "--base", "main", "--lean", "be brief")
+        self.look(f)
+        for x in ("--role=quick", "--worktree", "--lean", "--base=main", "-"):
+            self.assertIn(x, self.argv)
+        said = dict(zip(self.argv, self.argv[1:]))
+        self.assertEqual([said["--orchestrator" + k] for k in ("", "-pid", "-agent", "-muster")],
+                         ["orch", "7", "claude", "pc:orch"])
+        self.assertEqual(self.stdin, "be brief")
+        self.assertNotIn("secret-token", json.dumps(f))
+
+    def test_its_own_reads_are_neither_the_persons_nor_the_orchestrators(self):
+        self.task("p-1")
+        self.look(self.fanout())
+        self.assertEqual(self.muster_agents, {"fanout-p"})
+        self.assertEqual(self.ra.agent_ident("fanout-p")["MUSTER_LAUNCHER"], "rex-agent")
+
+
+class HeldBackTest(Base):
+    def restored(self, ends_in, actor="admin"):
+        self.task("p-1", last_claim={"agent": "mac:w", "epoch": 1, "ended": "expired"})
+        self.events["p-1"] = [
+            {"verb": "claimed", "actor": {"agent": "mac:w"}},
+            {"verb": "expired", "actor": {"system": actor},
+             "before": {"claim": {"lease_until": stamp(time.time() + ends_in)}}},
+            {"verb": "note_added", "actor": {"agent": "mac:w"}}]
+
+    def test_a_task_a_restore_took_waits_until_its_lease_would_have_ended(self):
+        self.restored(600)
+        self.task("p-2")
+        f = self.fanout("--max", "2")
+        self.look(f)
+        self.assertEqual(self.names(), ["p-2"])
+        self.later(601)
+        self.look(f)
+        self.assertEqual(self.names(), ["p-2", "p-1"])
+
+    def test_one_whose_lease_ran_out_is_handed_out(self):
+        self.restored(600, actor="reaper")
+        self.look(self.fanout())
+        self.assertEqual(self.names(), ["p-1"])
+
+    def test_one_whose_history_cant_be_read_is_left(self):
+        self.restored(-600)
+        self.events["p-1"][1]["before"] = {}
+        self.look(self.fanout())
+        self.assertEqual(self.names(), [])
+
+    def test_a_task_a_live_worker_here_still_holds_is_left(self):
+        # The Mac slept past the lease: the task is ready, and its worker about to renew.
+        self.task("p-1")
+        d, _ = self.run_dir("by-hand", agent="claude")
+        self.ra.write_claim(d, {"task": "p-1", "token": "t", "agent": "by-hand"})
+        self.ra.set_status(d, "done")
+        f = self.fanout()
+        self.look(f)
+        self.assertEqual(self.names(), [])
+        self.ra.set_status(d, "closed")
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"])
+
+
+class EndedWorkerTest(Base):
+    def test_a_finished_workers_tab_is_closed_once_its_hooks_had_time(self):
+        self.task("p-1")
+        f = self.fanout()
+        self.look(f)
+        self.ends("fan-p-1", "closed")
+        self.look(f)
+        self.assertEqual(self.closed, [])
+        self.later(self.ra.FANOUT_SETTLE_SECONDS + 1)
+        self.look(f)
+        self.assertEqual((self.closed, f["workers"]), (["fan-p-1"], []))
+
+    def test_keep_tabs_leaves_it(self):
+        self.task("p-1")
+        f = self.fanout("--keep-tabs")
+        self.look(f)
+        self.ends("fan-p-1", "closed")
+        self.later(999)
+        self.look(f)
+        self.assertEqual((self.closed, f["workers"]), ([], []))
+
+    def test_a_task_that_came_back_isnt_handed_out_again_and_is_told_once(self):
+        self.task("p-1")
+        f = self.fanout()
+        self.look(f)
+        self.ends("fan-p-1", "open", state="exited")
+        self.look(f)
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"])
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("p-1 came back from fan-p-1", self.told[0])
+        # Run again, it is a new fanout: the person who ran it wants the task tried.
+        self.look(self.fanout())
+        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+
+    def test_one_given_back_to_its_procedures_run_may_be_handed_out_when_ready(self):
+        self.task("p-1")
+        f = self.fanout()
+        self.look(f)
+        self.ends("fan-p-1", "open", state="closed")
+        self.tasks["p-1"]["status"] = "waits"  # open, but not ready: the run is past its work step
+        real = self.ra.muster_task
+        self.patch("muster_task", lambda *a, **k: dict(real(*a, **k), status="open"))
+        self.look(f)
+        self.tasks["p-1"]["status"] = "open"  # sent back
+        self.look(f)
+        self.assertEqual((self.names(), self.told), (["p-1", "p-1"], []))
+
+    def test_a_blocked_worker_frees_its_slot_and_keeps_its_tab(self):
+        self.task("p-1", "p-2", "p-3")
+        f = self.fanout("--max", "2")
+        self.look(f)
+        self.ends("fan-p-1", "blocked")
+        self.later(999)
+        self.look(f)
+        self.assertEqual((self.names(), self.closed), (["p-1", "p-2", "p-3"], []))
+
+    def test_blocked_holds_slot_keeps_it(self):
+        self.task("p-1", "p-2")
+        f = self.fanout("--max", "1", "--blocked-holds-slot")
+        self.look(f)
+        self.ends("fan-p-1", "blocked")
+        self.look(f)
+        self.assertEqual((self.names(), f["status"]["key"]), (["p-1"], "full"))
+
+    def test_as_many_blocked_workers_as_slots_pause_it(self):
+        self.task("p-1", "p-2")
+        f = self.fanout("--max", "1")
+        self.look(f)
+        self.ends("fan-p-1", "blocked")
+        self.look(f)
+        self.look(f)
+        self.assertEqual((self.names(), f["status"]["key"]), (["p-1"], "waiting"))
+        self.assertEqual(len(self.told), 1)
+
+    def test_an_answered_task_goes_to_a_new_worker_and_the_old_tab_closes(self):
+        self.task("p-1")
+        f = self.fanout()
+        self.look(f)
+        self.ends("fan-p-1", "blocked")
+        self.look(f)
+        self.tasks["p-1"]["status"] = "open"
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "working")  # answered in its tab
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"], "left to the worker that was answered")
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "done")
+        self.look(f)
+        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual((self.closed, len(f["workers"])), (["fan-p-1"], 1))
+
+    def test_so_does_one_whose_old_tab_has_died_since(self):
+        self.task("p-1")
+        f = self.fanout()
+        self.look(f)
+        self.ends("fan-p-1", "blocked")
+        self.look(f)
+        self.tasks["p-1"]["status"] = "open"
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "exited")
+        self.look(f)
+        self.assertEqual((self.names(), self.told), (["p-1", "p-1"], []))
+
+
+class PauseTest(Base):
+    def paused(self, key, told, *argv):
+        self.task("p-1")
+        f = self.fanout(*argv)
+        self.look(f)
+        self.look(f)
+        self.assertEqual((self.names(), f["status"]["key"], len(self.told)), ([], key, told))
+        return f
+
+    def test_a_used_up_account(self):
+        self.quota = "claude account default: weekly at 95%"
+        f = self.paused("quota", 1)
+        self.assertIn("weekly at 95%", self.told[0])
+        self.quota = None
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"])
+
+    def test_a_session_full_of_tabs(self):
+        self.tabs = self.ra.config()["max_windows"]
+        f = self.paused("tabs", 1)
+        self.tabs -= 1
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"])
+
+    def test_rex_that_cant_be_asked(self):
+        self.tabs = None
+        self.paused("rex", 0)
+
+    def test_an_orchestrator_that_is_gone(self):
+        self.task("p-1")
+        f = self.fanout()
+        self.session = None
+        self.look(f)
+        self.assertEqual((self.names(), f["status"]["key"]), ([], "alone"))
+        self.session = {"name": "orch"}
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1"])
+
+    def test_a_server_that_doesnt_answer_frees_no_slot(self):
+        self.task("p-1", "p-2")
+        f = self.fanout("--max", "1")
+        self.look(f)
+        self.ends("fan-p-1", "closed")
+        self.down = True
+        self.look(f)
+        self.assertEqual([w["name"] for w in f["workers"]], ["fan-p-1"])
+        self.assertEqual((self.names(), self.told, f["status"]["key"]), (["p-1"], [], "full"))
+
+    def test_a_full_pool_waits_without_a_failed_spawn(self):
+        self.patch("codex_policy", lambda m, e, c: ("sol", e))
+        self.patch("try_reserve_pool", lambda *a: (None, "the codex pool allows 1", False))
+        self.paused("pool", 0, "--agent", "codex")
+
+    def test_three_failed_spawns_in_a_row_pause_it_and_one_is_tried_later(self):
+        self.task("p-1", "p-2", "p-3", "p-4")
+        for t in self.tasks:
+            self.refuse[t] = (1, "rex-agent: claimed %s as x\nrex-agent: rex window failed: no\n"
+                                 "rex-agent: released %s" % (t, t))
+        f = self.fanout("--max", "4")
+        self.look(f)
+        self.look(f)
+        self.assertEqual((self.names(), f["workers"]), (["p-1", "p-2", "p-3"], []))
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("rex window failed: no", self.told[0])
+        self.later(self.ra.FANOUT_RETRY_SECONDS + 1)
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1", "p-2", "p-3", "p-1"])
+
+    def test_a_task_taken_meanwhile_is_no_failure(self):
+        self.task("p-1", "p-2", "p-3", "p-4")
+        for t in ("p-1", "p-2", "p-3"):
+            self.refuse[t] = (3, "rex-agent: couldn't claim %s: held (exit 3, x)" % t)
+        f = self.fanout("--max", "4")
+        self.look(f)
+        self.assertEqual((self.names()[-1], f["fails"], f["status"]["key"]), ("p-4", 0, "empty"))
+
+    def test_a_bad_command_line_is_one_though_its_exit_is_2_too(self):
+        self.task("p-1")
+        self.refuse["p-1"] = (2, "usage: rex-agent\nrex-agent spawn: error: no such option")
+        f = self.fanout()
+        self.look(f)
+        self.assertEqual(f["fails"], 1)
+
+    def test_a_claim_with_no_answer_is_tried_again_under_the_same_name(self):
+        self.task("p-1", "p-2")
+        self.refuse["p-1"] = (6, "rex-agent: couldn't claim p-1: no answer (exit 6, x)")
+        f = self.fanout()
+        self.look(f)
+        self.look(f)
+        self.assertEqual(self.spawned, [("fan-p-1", "p-1")] * 2)
+        self.assertEqual((f["fails"], f["status"]["key"]), (0, "server"))
+
+
+class LoopTest(Base):
+    def test_a_worker_cant_run_it(self):
+        os.environ["REX_AGENT_RUN"] = self.tmp.name
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.fanout()
+        self.assertIn("only the orchestrator", err.getvalue())
+
+    def test_the_guard_refuses_it_in_a_worker_and_leaves_text_that_names_it(self):
+        for c in ("rex-agent fanout --project p", "rex-agent --host pc fanout --status",
+                  "bash -c '~/.local/bin/rex-agent fanout-run p'"):
+            self.assertIn("fanout", self.ra.guard_reason(c, self.tmp.name) or "", c)
+        self.assertIsNone(self.ra.guard_reason("git commit -m 'rex-agent fanout'", self.tmp.name))
+        self.assertIsNone(self.ra.guard_reason("rex-agent tell orch fanout", self.tmp.name))
+
+    def test_it_opens_a_tab_of_its_own_with_no_secret_and_no_brief_on_its_command_line(self):
+        self.fanout("a brief")
+        args = self.opened[0]
+        self.assertEqual(args[:5], ("window", "new", "-s", "session:s", "fanout-p"))
+        self.assertIn("--focus=false", args)
+        self.assertEqual(args[-2:], ("fanout-run", "p"))
+        self.assertNotIn("a brief", args)
+
+    def loop(self, f):
+        a = argparse.Namespace(name=f["name"])
+        signals = {}
+        with mock.patch.object(self.ra.signal, "signal", lambda s, h: signals.update({s: h})), \
+                contextlib.redirect_stderr(io.StringIO()):
+            yield signals
+            self.ra.cmd_fanout_run(a)
+
+    def run_loop(self, f, sleep):
+        """Runs the loop to its end; SLEEP(signals) is called each second it waits."""
+        it = self.loop(f)
+        signals = next(it)
+        with mock.patch.object(self.ra.time, "sleep", lambda s: sleep(signals)):
+            next(it, None)
+        return self.ra.fanout_load(f["name"])
+
+    def test_until_empty_stops_once_nothing_is_ready_or_at_work(self):
+        self.task("p-1")
+        f = self.fanout("--until-empty")
+        sleeps = []
+
+        def sleep(signals):
+            sleeps.append(1)
+            if len(sleeps) == 1:
+                self.assertEqual(self.names(), ["p-1"])
+                self.ends("fan-p-1", "closed")
+
+        self.assertEqual(self.run_loop(f, sleep)["status"]["key"], "stopped")
+        self.assertIn("nothing it may hand out is ready", self.told[-1])
+
+    def test_until_empty_waits_for_a_busy_worker_whose_task_may_free_others(self):
+        self.task("p-1")
+        f = self.fanout("--until-empty", "--max", "2")
+        self.assertFalse(self.look(f))
+        self.assertEqual(f["status"]["key"], "empty")
+        self.ends("fan-p-1", "closed")
+        self.task("p-2")
+        self.assertFalse(self.look(f))
+        self.assertEqual(self.names(), ["p-1", "p-2"])
+
+    def test_a_signal_stops_it_and_its_workers_go_on(self):
+        self.task("p-1", "p-2")
+        f = self.fanout("--max", "1")
+        f = self.run_loop(f, lambda signals: signals[self.ra.signal.SIGHUP]())
+        self.assertEqual(f["status"]["key"], "stopped")
+        self.assertIn("fan-p-1", self.told[-1])
+        self.assertEqual((self.closed, self.ra.load_status(self.ra.run_dir("fan-p-1"))["state"]),
+                         ([], "working"))
+        # Run again, it takes the worker up instead of starting another.
+        self.look(self.fanout("--max", "1"))
+        self.assertEqual(self.names(), ["p-1"])
+
+    def test_a_look_that_fails_doesnt_end_it(self):
+        f, looks = self.fanout(), []
+
+        def bad(f, stop):
+            looks.append(1)
+            if len(looks) == 1:
+                raise ValueError("boom")
+            return True
+
+        self.patch("fanout_pass", bad)
+        self.run_loop(f, lambda signals: None)
+        self.assertEqual(len(looks), 2)
+        with open(os.path.join(self.ra.fanout_dir("p"), "events.log")) as log:
+            self.assertIn("boom", log.read())
+
+    def test_one_of_a_name_runs_at_a_time(self):
+        f = self.fanout()
+        with self.ra.fanout_lock("p") as mine:
+            self.assertTrue(mine)
+            self.assertTrue(self.ra.fanout_running("p"))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                self.fanout()
+            self.assertIn("already runs", err.getvalue())
+        self.assertFalse(self.ra.fanout_running("p"))
+
+    def test_stop_signals_only_the_locks_holder_and_waits_for_it(self):
+        self.fanout()
+        d = self.ra.fanout_dir("p")
+        code = ("import fcntl, os, sys, time\nf = open(sys.argv[1] + '/lock', 'a')\n"
+                "fcntl.flock(f, fcntl.LOCK_EX)\nopen(sys.argv[1] + '/pid', 'w').write(str(os.getpid()))\n"
+                "print('up', flush=True)\ntime.sleep(60)")
+        p = subprocess.Popen([sys.executable, "-c", code, d], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline(), "up\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.ra.fanout_stop(argparse.Namespace(name="p", project=None, label=[]), wait=20)
+        self.assertEqual(p.wait(20), -15)
+        self.assertIn("stopped", out.getvalue())
+        with contextlib.redirect_stdout(out):  # its pid is stale now, and nobody is signalled
+            with mock.patch.object(self.ra.os, "kill", lambda *a: self.fail("signalled")):
+                self.ra.fanout_stop(argparse.Namespace(name="p", project=None, label=[]))
+        self.assertIn("isn't running", out.getvalue())
+
+    def test_status_shows_each_one(self):
+        self.task("p-1")
+        self.look(self.fanout())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.ra.fanout_show(argparse.Namespace(name=None, project=None, label=[], json=True))
+        got = json.loads(out.getvalue())[0]
+        self.assertEqual((got["name"], got["running"], got["workers"]),
+                         ("p", False, [{"name": "fan-p-1", "task": "p-1"}]))
+
+    def test_host_passes_on_who_orchestrates(self):
+        with mock.patch.object(self.ra, "ssh_argv", lambda h, args: args), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: self.session), \
+                mock.patch.object(self.ra, "orchestrator_id", lambda a=None: "mac:orch"), \
+                mock.patch.object(self.ra.os, "execvp") as run:
+            self.ra.forward_to_host("pc", ["fanout", "--project", "p"])
+        args = run.call_args[0][1]
+        self.assertEqual(args[:3], ["fanout", "--orchestrator-muster", "mac:orch"])
+        self.assertIn("--orchestrator-pid", args)
+
+
+if __name__ == "__main__":
+    unittest.main()
