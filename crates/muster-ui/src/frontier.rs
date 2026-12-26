@@ -209,13 +209,26 @@ pub fn read(
     snapshot: &Snapshot,
     previous: Option<&GraphRead>,
 ) -> Answer<GraphRead> {
-    Answer::of(read_with(
+    read_of(
         |id, depth| {
             client.read(
                 &format!("/tasks/{id}/graph"),
                 &[("depth", &depth.to_string())],
             )
         },
+        snapshot,
+        previous,
+    )
+}
+
+/// [`read_with`] for `snapshot`'s tasks, those at a gate among them.
+fn read_of(
+    get: impl FnMut(&TaskId, u32) -> Result<Graph, ClientError>,
+    snapshot: &Snapshot,
+    previous: Option<&GraphRead>,
+) -> Answer<GraphRead> {
+    Answer::of(read_with(
+        get,
         &snapshot.tasks,
         &snapshot.unblocked(),
         snapshot.taken_at,
@@ -1067,7 +1080,7 @@ mod tests {
     use muster_core::{ExitCode, TaskId};
     use serde_json::json;
 
-    use super::{Edges, GraphRead, downstream, frontier, or_kept, read_with};
+    use super::{Edges, GraphRead, downstream, frontier, or_kept, read_of, read_with, unread_now};
     use crate::model::Model;
     use crate::snapshot::{Answer, Snapshot};
 
@@ -1210,6 +1223,28 @@ mod tests {
         assert_eq!(kept.failure.as_deref(), Some("busy"));
         let roots: BTreeSet<_> = kept.roots.iter().map(|r| r.root.clone()).collect();
         assert_eq!(roots, BTreeSet::from([id("mus-9")]));
+    }
+
+    /// The server lists a task at a gate as neither ready nor claimed. Its graph is read all the
+    /// same, and then nothing is missing: without it, the count would say that its links are.
+    #[test]
+    fn the_graph_of_a_task_at_a_gate_is_read_and_counted_as_read() {
+        let world = include_str!("../tests/fixtures/procedures.json");
+        let mut s: Snapshot = serde_json::from_str(world).expect("a snapshot");
+        s.graph = None;
+        // The file was read in one go: no poll since the graphs.
+        s.answered_at = Some(s.taken_at);
+        let at_ci = id("mus-93");
+        assert!(!s.ready.contains(&at_ci), "mus-93 waits at ci");
+        let alone = |root: &TaskId, _: u32| Ok(graph(&root.to_string(), &[]));
+        let Answer::Answered(all) = read_of(alone, &s, None) else {
+            panic!("every graph was read");
+        };
+        assert!(all.roots.iter().any(|r| r.root == at_ci), "{:?}", all.roots);
+        let mut without = all.clone();
+        without.roots.retain(|r| r.root != at_ci);
+        let (all, without) = (unread_now(&s, &all), unread_now(&s, &without));
+        assert_eq!(without, all + 1);
     }
 
     /// Of a closed epic's graph, the links with one of its own tasks at either end are kept:

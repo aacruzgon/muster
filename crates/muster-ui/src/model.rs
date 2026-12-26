@@ -132,6 +132,17 @@ pub enum Freshness {
     },
 }
 
+/// A task's block on you.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// The agent that held the task last, which blocked it, when the record says.
+    pub by: Option<AgentId>,
+    /// Its reason, in the agent's words.
+    pub reason: String,
+    /// Since when.
+    pub since: Timestamp,
+}
+
 /// A task waiting on the human: one item however many questions it has, as the status pane has
 /// one record for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +156,8 @@ pub struct NeedsYou {
     pub question: String,
     /// Its open questions for you, the oldest first; none when it is only blocked.
     pub questions: Vec<DecisionView>,
-    /// Whether it is blocked on a person.
-    pub blocked: bool,
+    /// Its block, when it is blocked on a person.
+    pub block: Option<Block>,
     /// The `decision` step its run waits at for your answer, if it is at one.
     pub step: Option<At>,
     /// Who asked: the question's asker, else the agent that held the task last, which blocked
@@ -165,23 +176,28 @@ impl NeedsYou {
     fn of(snapshot: &Snapshot, task: &TaskView, holding: Option<Vec<TaskId>>) -> Option<Self> {
         let questions: Vec<DecisionView> = runs::asked_of_you(task).cloned().collect();
         let block = task.blocked.as_ref().filter(|_| runs::blocked_on_you(task));
+        let block = block.map(|b| Block {
+            by: task.last_claim.as_ref().map(|c| c.agent.clone()),
+            reason: b.reason.clone(),
+            since: b.since,
+        });
         let since = questions
             .iter()
             .map(|q| q.at)
-            .chain(block.map(|b| b.since))
+            .chain(block.as_ref().map(|b| b.since))
             .min()?;
         let first = questions.first();
         Some(Self {
             id: task.id.clone(),
             title: task.title.as_str().to_owned(),
             question: first.map_or_else(
-                || block.map(|b| b.reason.clone()).unwrap_or_default(),
+                || block.as_ref().map(|b| b.reason.clone()).unwrap_or_default(),
                 |q| q.question.clone(),
             ),
             asked_by: first
                 .map(|q| q.by.clone())
-                .or_else(|| task.last_claim.as_ref().map(|c| c.agent.clone())),
-            blocked: block.is_some(),
+                .or_else(|| block.as_ref()?.by.clone()),
+            block,
             step: runs::asks_at(snapshot, task),
             questions,
             since,

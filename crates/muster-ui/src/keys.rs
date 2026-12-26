@@ -86,6 +86,18 @@ pub(crate) enum Does {
     Down,
     /// Scrolls or selects up.
     Up,
+    /// `f` and `b` as one label.
+    Pages,
+    /// Scrolls down a page.
+    PageDown,
+    /// Scrolls up a page.
+    PageUp,
+    /// `g` and `G` as one label.
+    Ends,
+    /// Scrolls to the first line.
+    First,
+    /// Scrolls to the last line.
+    Last,
     /// Opens what is selected; answers the question with a yes.
     Open,
     /// Shows what is folded, or folds it again; on the overview, everything that needs you.
@@ -181,7 +193,7 @@ const ALWAYS: &[On] = &[
 ];
 
 /// Every key but the views' own, which are [`TABS`]'s. A key has one meaning in one place.
-const KEYS: [Key; 26] = [
+const KEYS: [Key; 32] = [
     key("t", &['t'], Does::TextForm, "text form", EVERY),
     key("r", &['r'], Does::ReadNow, "read now", EVERY),
     key("q", &[QUIT], Does::Quit, "quit", ALWAYS),
@@ -196,6 +208,12 @@ const KEYS: [Key; 26] = [
         "down",
         &[On::Task, On::Agent, On::Brief, On::Queue],
     ),
+    key("f b", &[], Does::Pages, "page", &[On::Queue]),
+    key("f", &['f'], Does::PageDown, "page down", &[On::Queue]),
+    key("b", &['b'], Does::PageUp, "page up", &[On::Queue]),
+    key("g G", &[], Does::Ends, "top end", &[On::Queue]),
+    key("g", &['g'], Does::First, "top", &[On::Queue]),
+    key("G", &['G'], Does::Last, "end", &[On::Queue]),
     key(
         "↵",
         &['↵', '\r'],
@@ -238,6 +256,11 @@ pub(crate) fn does(on: On, typed: char) -> Option<Does> {
         .iter()
         .find(|k| k.on.contains(&on) && k.typed.contains(&typed))?;
     Some(key.does)
+}
+
+/// Whether some key `does` that `on` what the keys act on.
+pub(crate) fn acts(on: On, does: Does) -> bool {
+    KEYS.iter().any(|k| k.does == does && k.on.contains(&on))
 }
 
 /// A key of a row that fits its pane, and what it does.

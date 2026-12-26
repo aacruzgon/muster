@@ -157,7 +157,7 @@ fn the_queue_has_one_item_for_each_task_that_asks_you_something() {
     assert_eq!(first.since, now() - SignedDuration::from_mins(33));
     // A question asked while the run is at its work holds no gate.
     let working = &m.needs_you[3];
-    assert_eq!((working.step.as_ref(), working.blocked), (None, false));
+    assert!(working.step.is_none() && working.block.is_none());
 }
 
 /// The rule of the status pane (`muster-ui needs-you`): any open question for a person counts,
@@ -183,7 +183,7 @@ fn only_an_open_question_for_a_person_is_on_you() {
     assert!(has(ask("mac:alancruz-ad", None), "mus-90").is_none());
     // Beside a block, the question has the words, and the older of the two the age.
     let both = has(ask("person", None), "mus-61").unwrap();
-    assert!(both.blocked);
+    assert!(both.block.is_some());
     assert_eq!(both.question, "Which?");
     assert_eq!(both.since, now() - SignedDuration::from_mins(200));
 }
@@ -1225,4 +1225,88 @@ fn only_a_task_with_no_run_can_miss_its_audit() {
         provenance(&s, "mus-74").missed_audit
     };
     assert_eq!((missed(false), missed(true)), (true, false));
+}
+
+/// A task blocked on something outside, with a question for you, asks you the question: the
+/// queue in full gives no block on you for it.
+#[test]
+fn the_whole_queue_gives_only_a_block_on_you() {
+    let s = world(|v| {
+        let t = task(v, "mus-93");
+        t["status"] = json!("blocked");
+        t["blocked"] =
+            json!({"on": "external", "reason": "the vendor's API is down", "since": ago(5)});
+        t["decisions"] = json!([{"n": 1, "question": "Wait for it?", "options": [], "to": "person",
+                                 "by": "mac:w-1", "at": ago(5)}]);
+    });
+    let text = queue(&s, 171, 57)
+        .iter()
+        .map(text_of)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("“Wait for it?”"), "{text}");
+    assert!(!text.contains("the vendor's API is down"), "{text}");
+}
+
+/// A question's Markdown is set as its writer wrote it: a list's items a line each, in the
+/// column the question starts in. A block says who blocked the task.
+#[test]
+fn the_whole_queue_sets_markdown_and_says_who_blocked() {
+    let s = world(|v| {
+        let t = task(v, "mus-93");
+        t["decisions"] = json!([{"n": 1, "question": "Which of:\n\n- keep `a`\n- drop it",
+                                 "options": [], "to": "person", "by": "mac:w-1", "at": ago(5)}]);
+        let t = task(v, "uwb-142");
+        t["blocked"]["reason"] = json!("Either:\n\n1. measure\n2. wait");
+        t["last_claim"]["agent"] = json!("mac:w-9");
+    });
+    for (cols, rows) in [(171, 57), (54, 57)] {
+        let frames = queue(&s, cols, rows);
+        let text = frames.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        for said in [
+            "    “Which of:",
+            "     - keep a",
+            "     - drop it”",
+            "    “Either:",
+            "     1. measure",
+            "     2. wait”",
+        ] {
+            assert!(lines.contains(&said), "{said:?} at {cols}x{rows}: {text}");
+        }
+        assert!(text.contains("mac:w-9 blocked --on person · "), "{text}");
+    }
+}
+
+/// A frame sets again only the items that changed: Markdown is what makes a long queue slow.
+#[test]
+fn the_whole_queue_sets_an_item_again_only_when_it_changes() {
+    let ask = |n: usize, question: &str| {
+        let question = question.to_owned();
+        world(move |v| {
+            for t in v["tasks"].as_array_mut().unwrap().iter_mut().take(30) {
+                t["decisions"] = json!([{"n": 1, "question": "Which?", "options": [],
+                                         "to": "person", "by": "mac:w-1", "at": ago(5)}]);
+            }
+            v["tasks"][n]["decisions"][0]["question"] = json!(question);
+        })
+    };
+    let mut layout = screens::queue::Layout::default();
+    let mut drawn = |s: &Snapshot, cols: u16, scroll: u16| {
+        let mut c = canvas(cols, 57, Pixels::Drawn);
+        let m = model(s);
+        let before = layout.builds();
+        screens::queue::draw_with(&m, &mut c, Screen::Overview, false, scroll, &mut layout);
+        let kept = text_of(&c.finish());
+        let mut c = canvas(cols, 57, Pixels::Drawn);
+        screens::queue::draw(&m, &mut c, Screen::Overview, false, scroll);
+        assert_eq!(kept, text_of(&c.finish()), "as laid out afresh");
+        (layout.builds() - before, m.needs_you.len())
+    };
+    let first = ask(3, "Which?");
+    let (set, all) = drawn(&first, 171, 0);
+    assert_eq!(set, all as u64);
+    assert_eq!(drawn(&first, 171, 9).0, 0, "a scroll sets nothing");
+    assert_eq!(drawn(&ask(3, "What now?"), 171, 9).0, 1);
+    assert_eq!(drawn(&ask(3, "What now?"), 54, 9).0, all as u64);
 }

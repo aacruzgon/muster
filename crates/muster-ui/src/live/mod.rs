@@ -328,6 +328,8 @@ struct View {
     agents: Option<List>,
     /// The opened task's lines as last laid out.
     layout: screens::detail::Layout,
+    /// What needs you, in full, as last laid out.
+    queue: screens::queue::Layout,
     /// Where the style is kept.
     config: Option<PathBuf>,
     /// When each agent was last read here.
@@ -661,6 +663,7 @@ impl View {
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
+            queue: screens::queue::Layout::default(),
             config: options.config,
             reads: Kept::open(options.reads),
             images: Images::new(medium, files.clone()),
@@ -947,6 +950,10 @@ impl View {
             Input::Key(k) => self.key(k),
             Input::Up => self.scroll(-1),
             Input::Down => self.scroll(1),
+            Input::PageUp => self.named(Does::PageUp),
+            Input::PageDown => self.named(Does::PageDown),
+            Input::Home => self.named(Does::First),
+            Input::End => self.named(Does::Last),
             Input::Graphics {
                 ok: false,
                 id,
@@ -1318,6 +1325,12 @@ impl View {
         let _ = (self.write)(&out);
     }
 
+    /// The lines a page is: what a sheet shows between its head and its key row, less the
+    /// last line or two, which stay in sight.
+    fn page(&self) -> i32 {
+        i32::from(self.size.rows.saturating_sub(5).max(1))
+    }
+
     /// What the keys act on: what is on top.
     fn on(&self) -> On {
         if self.inbox.options.asks.is_some() {
@@ -1336,10 +1349,24 @@ impl View {
 
     /// Acts on a key, as the table the key rows are built from says ([`keys::does`]).
     fn key(&mut self, k: char) -> Step {
+        match keys::does(self.on(), k) {
+            Some(does) => self.act(does),
+            None => Step::Stay,
+        }
+    }
+
+    /// Acts on a key with a name of its own, Page Down say: where a letter does the same.
+    fn named(&mut self, does: Does) -> Step {
+        if keys::acts(self.on(), does) {
+            self.act(does)
+        } else {
+            Step::Stay
+        }
+    }
+
+    /// Does what a key here `does`.
+    fn act(&mut self, does: Does) -> Step {
         let on = self.on();
-        let Some(does) = keys::does(on, k) else {
-            return Step::Stay;
-        };
         if let Some(through) = self.inbox.options.asks {
             return self.answer(does, through);
         }
@@ -1348,6 +1375,11 @@ impl View {
             Does::Back => return self.back(),
             Does::Down => return self.scroll(1),
             Does::Up => return self.scroll(-1),
+            Does::PageDown => return self.scroll(self.page()),
+            Does::PageUp => return self.scroll(-self.page()),
+            // As far as there is: the frame stops at the last line.
+            Does::Last => return self.scroll(i32::MAX),
+            Does::First => return self.scroll(i32::MIN),
             Does::Brief | Does::ItsAgent | Does::ItsTask => return self.detail_key(does),
             // Only the task view shows the style, so only there does a key change it.
             Does::Style => return self.toggle_style(),
@@ -1386,8 +1418,8 @@ impl View {
                 self.text_form = !self.text_form;
                 return Step::Redraw;
             }
-            // A label of two keys, and the question's answers, which it takes above.
-            Does::Move | Does::Yes | Does::No => return Step::Stay,
+            // Labels of two keys, and the question's answers, which it takes above.
+            Does::Move | Does::Pages | Does::Ends | Does::Yes | Does::No => return Step::Stay,
         }
         // A view's key leaves the task and the details a click opened.
         self.opened = None;
@@ -1782,9 +1814,14 @@ impl View {
                     self.text_form,
                     *scroll,
                 ),
-                Focus::NeedsYou => {
-                    screens::queue::draw(&model, &mut canvas, self.screen, self.text_form, *scroll)
-                }
+                Focus::NeedsYou => screens::queue::draw_with(
+                    &model,
+                    &mut canvas,
+                    self.screen,
+                    self.text_form,
+                    *scroll,
+                    &mut self.queue,
+                ),
             };
             *scroll = (*scroll).min(most);
         } else if screen.view() == Screen::Graph {
@@ -2725,6 +2762,7 @@ mod tests {
             agents_from: 0,
             agents: None,
             layout: screens::detail::Layout::default(),
+            queue: screens::queue::Layout::default(),
             config,
             reads: super::Kept::default(),
             images: Images::new(Medium::Inline, super::Files::default()),
@@ -4884,6 +4922,42 @@ mod tests {
         }
     }
 
+    /// A long queue goes by pages and to its ends: by letter, by the keys named for it, and by a
+    /// click on either half of their labels. Elsewhere those keys do nothing.
+    #[test]
+    fn a_long_queue_goes_by_pages_and_to_its_ends() {
+        use super::Input;
+        let at = |view: &View| view.details.last().map_or(0, |(_, scroll)| *scroll);
+        for size in [(171, 57), (54, 24)] {
+            let mut view = asked(size);
+            assert_eq!(view.input(Input::End).expect("handled"), Step::Stay);
+            press(&mut view, 'e');
+            for way in 0..3 {
+                let mut go = |letter: char, named: Input| {
+                    match way {
+                        0 => press(&mut view, letter),
+                        1 => click(&mut view, &Target::Key(letter)),
+                        _ => {
+                            let step = view.input(named).expect("handled");
+                            view.compose().expect("a frame");
+                            step
+                        }
+                    };
+                    at(&view)
+                };
+                let page = go('f', Input::PageDown);
+                // What was last in sight still is.
+                assert!(page > 9 && page < size.1 - 3, "{size:?}: {page}");
+                assert_eq!(go('f', Input::PageDown), 2 * page, "{size:?}, {way}");
+                assert_eq!(go('b', Input::PageUp), page, "{size:?}, {way}");
+                let last = go('G', Input::End);
+                assert!(last > 2 * page, "{size:?}, {way}");
+                assert_eq!(go('f', Input::PageDown), last, "{size:?}, {way}");
+                assert_eq!(go('g', Input::Home), 0, "{size:?}, {way}");
+            }
+        }
+    }
+
     /// The queue asks the server for nothing the poll doesn't have, and there is none to open
     /// when nothing needs you.
     #[test]
@@ -4896,6 +4970,22 @@ mod tests {
         assert!(asked.try_recv().is_err(), "nothing more is read");
         let mut calm = still(None, None);
         assert_eq!((calm.key('e'), calm.on()), (Step::Stay, On::Overview));
+    }
+
+    /// The graph reader is asked for the graphs of the tasks at a gate too: the server lists them
+    /// as neither ready nor claimed, and the reader has no definition to tell them by.
+    #[test]
+    fn the_graph_reader_is_asked_for_the_tasks_at_a_gate() {
+        let world = include_str!("../../tests/fixtures/procedures.json");
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(world).expect("a snapshot");
+        let at_ci: muster_core::TaskId = "mus-93".parse().expect("an id");
+        assert!(!view.snapshot.ready.contains(&at_ci), "mus-93 waits at ci");
+        let (ask, asked) = std::sync::mpsc::channel();
+        view.graph.ask = Some(ask);
+        view.key('2');
+        let (_, roots) = asked.try_recv().expect("the graph is asked for");
+        assert!(roots.contains(&at_ci), "{roots:?}");
     }
 
     /// Whatever is on the screen, each key it shows does something there: the key rows are
