@@ -2114,6 +2114,12 @@ MUSTER_AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,
 MUSTER_HISTORY_TRIES = 3  # reads of a task's history that musterd answers busy (#464) ...
 MUSTER_BUSY_PAUSE = 1  # ... this many seconds apart; each read is one `muster show`
 MUSTER_INBOX_TIMEOUT = 15  # seconds for a hook's `muster inbox`: a prompt hook holds the prompt
+# What a hook that waits for `muster`, Rex or another machine gets, as Claude Code gives most hooks;
+# agy's default, and Claude Code's for UserPromptSubmit, is 30 s. A hook stopped at its limit loses
+# what it was about to say. Slowest: a stop hook's outbox (OUTBOX_SECONDS and one more delivery),
+# its report (30 s) and a renewal that finds the claim lost (30 s, 92 s to ask why, 30 s to tell).
+HOOK_SECONDS = 600
+OUTBOX_SECONDS = 60  # after this long a hook starts no other delivery from an agy worker's outbox
 NOTICES_KEPT = 2000  # notice numbers remembered per agent for dropping repeats
 NOTICES_LOCK_WAIT = 5  # seconds a hook or a tell waits for the notice log; then it goes on without
 NOTICE_SUMMARY_MAX = 300  # characters of a notice's summary put in a worker's context
@@ -3743,7 +3749,8 @@ def last_reply(transcript):
 # pattern also matches other workers' briefs. Stop processes by a recorded pid instead.
 def kill_rule(command):
     """The name of the rule a shell command breaks, or None."""
-    for cmd in _commands(command):
+    commands = _commands(command)
+    for cmd in commands:
         prog = os.path.basename(cmd.words[0])
         if prog in ("pkill", "killall"):
             return "pkill/killall"
@@ -3751,12 +3758,89 @@ def kill_rule(command):
             continue
         if cmd.wrappers & {"xargs", "parallel", "find"}:  # the pids come from a search
             return "xargs kill"
-        if any(os.path.basename(c.words[0]) in ("pgrep", "pidof", "lsof", "ps")
-               for c in _unwrap_all(cmd.subs)):
+        if any(os.path.basename(c.words[0]) in _SEARCHES for c in _unwrap_all(cmd.subs)):
             return "kill $(pgrep ...)"
         if len(cmd.words) > 1 and cmd.words[-1] in ("-1", "0"):
             return "kill -1 / kill 0"
-    return None
+    return "kill of a pgrep result" if _kills_search_result(commands) else None
+
+
+_VARIABLE = re.compile(r"\$(?:\{(?:\([^)]*\))?[!=^~]*)?([A-Za-z_]\w*|[@*0-9])")  # not ${#x}, a count
+_ASSIGNED = re.compile(r"([A-Za-z_]\w*)(\[\w*\]\+?|\+)?=(.*)", re.S)
+# They find pids. What they print for a recorded pid is found too, not recorded: its children
+# (`pgrep -P "$pid"`), its process group (`ps -o pgid= -p "$pid"`).
+_SEARCHES = ("pgrep", "pidof", "lsof", "ps")
+
+
+def _kills_search_result(commands):
+    """Whether a `kill` among COMMANDS (from _commands, in the order they run) takes its pids from
+    a process search earlier in the same command line, through a variable, an array, a `for` or a
+    `read`. A variable given another value since (`$!`, a pid file) is no longer the search's,
+    in the branch that gave it one and, unless that was conditional, after it.
+
+    Not followed, among other rare forms: a file (`pgrep x > f; kill $(cat f)`), a function's
+    arguments or output, a function or trap written before the search it kills, `printf -v`,
+    `${q:=$p}`, `$((p))`, `p=$(pgrep x) sh -c 'kill $p'`, `> >(while read p; ...)`, a heredoc's
+    `$(pgrep x)` that a `read` gets, a group whose last command isn't the search
+    (`{ pgrep x; echo; } | ...`), what one turn of a loop leaves for the next, and a variable that
+    keeps the search's result although it looks set since: by a `for` over nothing, by an
+    assignment that a `&` or a `|` ends (`p=1 & kill $p`), or in bash by what ends a pipe."""
+    if not any(os.path.basename(c.words[0]) == "kill" for c in commands):
+        return False
+    held = {}  # a variable with a search's result -> the branches that gave it another value since
+
+    def holds(text, branch):
+        for name in _VARIABLE.findall(text) if held else ():
+            given = held.get(name if name[0].isalpha() or name[0] == "_" else "@")
+            if given is not None:
+                at = branch
+                while at is not None and not any(at is b for b in given):
+                    at = at[0]
+                if at is None:
+                    return True
+        return False
+
+    def assign(name, found, branch, adds=False):
+        if found:
+            held[name] = []
+        elif name in held and not adds:
+            if branch is None:
+                del held[name]
+            else:
+                held[name].append(branch)
+
+    for _ in range(2):  # twice: the `done < <(pgrep x)` that feeds a `read` comes after it
+        held.clear()
+        for c in commands:
+            raw, words, prog = c.raw, c.words, os.path.basename(c.words[0])
+            branch, subs = raw.branch, any(s.found for s in c.subs)
+            fed = subs or any(holds(text, branch) for text in raw.here)
+            used = subs or any(holds(w, branch) for w in words)
+            if prog == "kill":
+                if used and words[1:2] not in (["-0"], ["-l"], ["-L"]) and words[1:3] != ["-s", "0"]:
+                    return True
+            elif prog in ("declare", "typeset", "local", "export", "readonly"):
+                for m in filter(None, map(_ASSIGNED.match, words[1:])):
+                    assign(m[1], holds(m[3], branch) or subs and re.search(r"\$\(|`", m[3]), branch,
+                           bool(m[2]))
+            elif prog in ("for", "select") and len(words) > 1:
+                assign(words[1], used or not words[2:] and holds("$@", branch), branch)
+            elif prog == "set" and any(not w.startswith("-") for w in words[1:]):
+                assign("@", used, branch)
+            elif prog in ("read", "mapfile", "readarray"):
+                above = raw  # what feeds it, or the loop or the `sh -c` it is in
+                while above and not fed:
+                    fed = (above.source and above.source.found) or above.end and (
+                        above.end.fed or any(holds(text, above.branch) for text in above.end.here))
+                    above = above.outer
+                names = [w for w in words[1:] if re.fullmatch(r"[A-Za-z_]\w*", w)]
+                for name in names or ["REPLY", "MAPFILE"]:
+                    assign(name, fed, branch)
+            raw.fed = raw.fed or fed
+            if used or fed or prog in _SEARCHES or raw.source and raw.source.found:
+                while raw and not raw.found:  # what it prints, a command around it prints too
+                    raw.found, raw = True, raw.outer
+    return False
 
 
 # Workers run as tabs in the orchestrator's Rex session, and Rex's SessionStart hook tells
@@ -3780,7 +3864,7 @@ _MAIN = {"main", "master"}
 _WRAPPERS = {  # commands, and shell words, that run the command after them
     "sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "xargs", "parallel",
     "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
-    "gtimeout", "taskpolicy", "arch", "systemd-run",
+    "gtimeout", "taskpolicy", "arch", "systemd-run", "orb", "orbctl",
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
@@ -3805,6 +3889,7 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "xargs": {"-I", "-J", "-n", "-P", "-R", "-S", "-L", "-d", "-a", "-E", "-s", "--max-args",
               "--max-procs", "--delimiter", "--arg-file", "--max-chars"},
     "parallel": {"-j", "--jobs", "-I"},
+    "orb": {"-m", "--machine", "-u", "--user", "-w", "--workdir"},
     "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
            "--directory"},
 }
@@ -3834,11 +3919,18 @@ class _OutOfTime(BaseException):
 
 class _Command:
     """One simple command: its words, the commands its $( ) and backticks run, its here-strings,
-    and the wrappers that run it."""
+    and the wrappers that run it.
+
+    The rest is for _kills_search_result. As read: `source`, the command piped into it; `end`, the
+    `done` of the loop it opens; `branch`, None or (the branch around it,), which what always runs
+    after it shares or is inside. _unwrap_all sets `raw`, the command as it was read, on what it
+    really runs, and `outer` on the raw commands of a text: the command that runs the text."""
 
     def __init__(self, words=None, subs=None, wrappers=()):
         self.words, self.subs, self.here = words or [], subs or [], []
         self.wrappers = set(wrappers)
+        self.source = self.end = self.branch = self.raw = self.outer = None
+        self.found = self.fed = False  # it prints, or its input is, a process search's result
 
 
 def _read_quoted(t, i, close, substitute):
@@ -3859,14 +3951,19 @@ def _read_quoted(t, i, close, substitute):
     return "".join(out), i + 1
 
 
-def _read_shell(t, i, closer, out, data=False):
+def _read_shell(t, i, closer, out, data=False, branch=None):
     """Reads shell text from t[i] up to `closer` (None: the end; ")" or "`": a substitution), adds
-    to out each simple command, those of its substitutions and of a heredoc into a shell, and
-    returns the index after the closer. With `data` (an array's words) only those run."""
+    to out, in the order they run, each simple command, those of its substitutions and of a heredoc
+    into a shell, and returns the index after the closer. With `data` (an array's words) only those
+    run. BRANCH is the one the text is in."""
     cmd, word, redirect, depth = _Command(), None, None, 0
     line, heredocs = [], []  # this line's commands, and the heredocs that start after it
     closing = {}  # a heredoc's closing word -> where its next closing line starts, or None
     cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
+    last = source = None  # the command before, and the one whose output the next one reads
+    base, either = branch, False  # the branch of this list's first command; whether it has a ||
+    blocks = []  # the open if, loop and case: (base, branch, the command that opens it)
+    groups = []  # the base around each open ( ), whose assignments end with it, as a branch's do
     # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
     ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
 
@@ -3874,7 +3971,7 @@ def _read_shell(t, i, closer, out, data=False):
         return all(cmd.words[k] in _KEYWORDS for k in range(n))
 
     def end_word():
-        nonlocal cmd, word, redirect, cases, pattern, test
+        nonlocal cmd, word, redirect, cases, pattern, test, base, branch
         if word is not None:
             if redirect == "<<<":
                 cmd.here.append(word)
@@ -3887,21 +3984,51 @@ def _read_shell(t, i, closer, out, data=False):
                     test = True
                 elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(len(cmd.words) - 3):
                     cases, pattern, cmd = cases + 1, True, _Command()
+                    blocks.append((base, branch, None))
                 elif word == "esac" and cases and begins(len(cmd.words) - 1):
                     cases, pattern = cases - 1, False
+                    if blocks:
+                        base, branch, _ = blocks.pop()
             word = redirect = None
 
     def end_command():
-        nonlocal cmd, redirect
+        """Whether there was one."""
+        nonlocal cmd, redirect, last, source, base, branch
         end_word()
         redirect = None
-        if cmd.words or cmd.here:
-            line.append(cmd)
-        cmd = _Command()
+        ended, cmd = cmd, _Command()
+        if not (ended.words or ended.here):
+            return False
+        ended.source, source = source, None
+        opened = False
+        for w in ended.words:
+            if w in ("then", "else", "elif", "do") and blocks:
+                base = branch = (blocks[-1][1],)
+            elif w in ("if", "while", "until", "for", "select"):
+                if not opened:
+                    ended.branch, opened = branch, True
+                blocks.append((base, branch, ended))
+                base = branch = (branch,)
+            elif w in ("fi", "done", "}"):
+                ended.source = last  # what it prints, for a pipe: the last command's, at least
+                if w != "}" and blocks:
+                    base, branch, opener = blocks.pop()
+                    if opener:
+                        opener.end = ended
+            if w not in _KEYWORDS:
+                break
+        if not opened:
+            ended.branch = branch
+        last = ended
+        line.append(ended)
+        if not data:
+            out.append(ended)
+        return True
 
-    def substitute(text, start, skip, close):
+    def substitute(text, start, skip, close, data=False):
         inner = []
-        end = _read_shell(text, start + skip, close, inner)
+        # What a substitution assigns ends with it.
+        end = _read_shell(text, start + skip, close, inner, data, (branch,))
         out.extend(inner)
         cmd.subs.extend(inner)
         return end
@@ -3923,6 +4050,8 @@ def _read_shell(t, i, closer, out, data=False):
         if pattern and c in "(|)\n":
             if c == ")":  # the pattern's end: its words ran nothing
                 cmd, pattern = _Command(), False
+                if blocks:
+                    base = branch = (blocks[-1][1],)
                 i += 1
                 continue
             if not (c == "\n" and heredocs):  # a separator between a pattern's words
@@ -3956,7 +4085,9 @@ def _read_shell(t, i, closer, out, data=False):
             end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
             i = end.start() if end else len(t)
         elif c == "(" and word and word.endswith("="):  # NAME=( ... )
-            i = _read_shell(t, i + 1, ")", out, data=True)
+            j = substitute(t, i, 1, ")", data=True)
+            add(t[i:j])
+            i = j
         elif c in "<>" or t.startswith("&>", i):
             op = _REDIRECT.match(t, i)[0]
             if word is not None and word.isdigit():
@@ -3976,7 +4107,8 @@ def _read_shell(t, i, closer, out, data=False):
             else:
                 redirect = op
         elif c == "\n":
-            end_command()
+            if end_command():  # else the list goes on, after a && or a |
+                branch, either = base, False
             i += 1
             # Asked once for the line, however many heredocs it opens.
             fed = heredocs and any(_reads_stdin_as_script(c) for c in _unwrap_all(line))
@@ -3986,32 +4118,39 @@ def _read_shell(t, i, closer, out, data=False):
                 body = t[i:end.start() if end else len(t)]
                 i = end.end() if end else len(t)
                 if fed:
-                    _read_shell(body, 0, None, out)
+                    _read_shell(body, 0, None, out, branch=(branch,))
                 elif not quoted:  # its substitutions run, as no later command's words
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
-                                 _read_shell(text, start + skip, close, out))
-            heredocs = []
-            if not data:
-                out.extend(line)
-            line = []
+                                 _read_shell(text, start + skip, close, out, branch=(branch,)))
+            heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
             end_command()
             pattern = True
             i += 3 if t.startswith(";;&", i) else 2
         elif c in ";&|()":
+            closes = c == ")" and depth
+            end_command()
             if c == "(":
                 depth += 1
-            elif c == ")" and depth:
+                groups.append(base)
+                base = branch = (branch,)
+            elif closes:
                 depth -= 1
-            end_command()
-            i += 1
+                base = groups.pop()
+            if t.startswith("&&", i):
+                branch = (base if either else branch,)
+            elif t.startswith("||", i):
+                branch, either = (base,), True
+            elif c == "|":
+                source = last
+            elif c != "(":
+                branch, either = base, False
+            i += 2 if t.startswith(("&&", "||", "|&"), i) else 1
         else:  # a run of plain characters at once: a word built one by one is copied each time
             plain = _PLAIN.match(t, i)
             add(plain[0] if plain else c)
             i += len(plain[0]) if plain else 1
     end_command()
-    if not data:
-        out.extend(line)
     return i
 
 
@@ -4065,11 +4204,20 @@ def _unwrap(cmd, wrappers=()):
     _unwrapped += 1
     if _unwrapped > _MOST_COMMANDS:
         raise RecursionError("too many commands to read")
-    seg, wrapped, own, seen = cmd.words, None, 0, set(wrappers)
+    seg, wrapped, own, seen, assigned = cmd.words, None, 0, set(wrappers), []
+    as_text = False  # after `orb -s`: a shell there reads the words that follow its flags
     while seg:
         word = seg[0]
         name = os.path.basename(word)
-        if name in _WRAPPERS:
+        if as_text and not word.startswith("-"):
+            return _commands(" ".join(seg), seen)
+        if name in ("orb", "orbctl"):  # runs a command in an OrbStack machine
+            wrapped, seg = "orb", seg[2 if seg[1:2] and seg[1] in ("run", "exec", "shell") else 1:]
+            seen.add("orb")
+        elif wrapped == "orb" and re.fullmatch(r"--shell(=(?i:true|t|1))?|-p*s.*", word):
+            as_text, more = True, "" if word[1] == "-" else word[1:].replace("s", "", 1)
+            seg = (["-" + more] if more else []) + seg[1:]  # -sm NAME is -s -m NAME
+        elif name in _WRAPPERS:
             wrapped, own, seg = name, _WRAPPER_ARGS.get(name, 0), seg[1:]
             seen.add(name)
         elif seg[:2] == ["uv", "run"]:
@@ -4091,6 +4239,7 @@ def _unwrap(cmd, wrappers=()):
         elif _takes_next(word, _WRAPPER_VALUES.get(wrapped, ())) and word != "-arm64e":
             seg = seg[2:]
         elif _ASSIGNMENT.match(word) or word.startswith("-"):
+            assigned += [word] if word[0] != "-" else []
             seg = seg[1:]
         elif own:
             own, seg = own - 1, seg[1:]
@@ -4098,8 +4247,12 @@ def _unwrap(cmd, wrappers=()):
             seg = seg[1:]
         else:
             break
-    if not seg:
-        return []
+    if wrapped == "orb" and not seg and not assigned:  # it starts a shell there
+        shell = _Command(["sh"], cmd.subs)
+        shell.here = cmd.here
+        return _unwrap(shell, seen)
+    if not seg:  # assignments alone, given as the command that does the same
+        return [_Command(["declare"] + assigned, cmd.subs, seen)] if assigned else []
     prog = os.path.basename(seg[0])
     if prog in _SHELL_PROGRAMS:
         script = _shell_script(seg)
@@ -4138,21 +4291,35 @@ def _unwrap(cmd, wrappers=()):
 
 
 def _unwrap_all(commands, wrappers=()):
-    return [c for cmd in commands for c in _unwrap(cmd, wrappers)]
+    out = []
+    for cmd in commands:
+        for c in _unwrap(cmd, wrappers):
+            if c.raw is None:
+                c.raw = cmd
+            else:  # from a text that cmd runs
+                top = c.raw
+                while top.outer and top is not cmd:
+                    top = top.outer
+                if top is not cmd:
+                    top.outer = cmd
+            out.append(c)
+    return out
 
 
 def _commands(command, wrappers=None):
     """The simple commands a shell command line runs, unwrapped: see _unwrap, which passes its
     WRAPPERS for the text a command runs."""
     global _unwrapped, _text_read
+    branch = None
     if wrappers is None:
         _unwrapped, _text_read, wrappers = 0, 0, ()
     else:
+        branch = [None]  # what another shell (`sh -c`, ssh) assigns ends with it
         _text_read += len(command or "")
         if _text_read > _MOST_TEXT:
             raise RecursionError("too much text to read")
     out = []
-    _read_shell(command or "", 0, None, out)
+    _read_shell(command or "", 0, None, out, branch=branch)
     return _unwrap_all(out, wrappers)
 
 
@@ -4461,8 +4628,8 @@ def write_agy_hooks(name, pin_home=False):
     cfg = {
         "rex-agent": {
             "SessionStart": [hook("agy-start")],
-            "PreInvocation": [hook("agy-pre-invocation")],
-            "Stop": [hook("agy-stop")],
+            "PreInvocation": [dict(hook("agy-pre-invocation"), timeout=HOOK_SECONDS)],
+            "Stop": [dict(hook("agy-stop"), timeout=HOOK_SECONDS)],
             "PreToolUse": [
                 # agy stops a hook after 30 s by default and runs the command, before the guard's
                 # own limit refuses it.
@@ -4471,7 +4638,8 @@ def write_agy_hooks(name, pin_home=False):
                 {"matcher": "run_workflow|swarm", "hooks": [hook("agy-subagent")]},
             ],
             "PostToolUse": [
-                {"matcher": "run_command", "hooks": [hook("agy-post-tool")]},
+                {"matcher": "run_command",
+                 "hooks": [dict(hook("agy-post-tool"), timeout=HOOK_SECONDS)]},
             ],
         }
     }
@@ -4770,40 +4938,63 @@ def agy_last_reply(transcript):
     return "\n\n".join(t for t in buf if t.strip()).strip()
 
 
+@contextlib.contextmanager
+def _jsonl_locked(path, mode):
+    """The file, open and locked. _jsonl_drain may have put another in its place while this
+    waited for the lock, and what is written to the old one is lost: then the new one is opened."""
+    import fcntl
+    while True:
+        with open(path, mode) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # until it is closed
+            try:
+                current = os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+            except FileNotFoundError:
+                current = False
+            if current:
+                yield f
+                return
+
+
 def _jsonl_push(path, obj):
-    import fcntl
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            f.write(json.dumps(obj) + "\n")
-            f.flush()
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+    with _jsonl_locked(path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
 
 
-def _jsonl_drain(path):
-    import fcntl
+def _jsonl_drain(path, most=None):
+    """The file's records, which leave it; with MOST, only that many from the front. They leave in
+    one step, so a hook stopped on the way loses none of the rest."""
+    import tempfile
     if not os.path.isfile(path):
         return []
     items = []
     try:
-        with open(path, "r+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            try:
-                for line in f:
-                    try:
-                        rec = json.loads(line)
-                        if isinstance(rec, dict):
-                            items.append(rec)
-                    except ValueError:
-                        pass
-                if items:
-                    f.seek(0)
-                    f.truncate()
-                    f.flush()
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+        with _jsonl_locked(path, "r+") as f:
+            rest = []
+            for line in f:
+                if most is not None and len(items) >= most:
+                    rest.append(line)
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        items.append(rec)
+                except ValueError:
+                    pass
+            if items and rest:
+                # A new name each time: a worker can write its outbox's folder, and a link it put
+                # at a name it can guess would be written through.
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".outbox-")
+                try:
+                    with os.fdopen(fd, "w") as new:
+                        new.writelines(rest)
+                    os.replace(tmp, path)
+                except OSError:
+                    os.unlink(tmp)
+                    raise
+            elif items:
+                f.seek(0)
+                f.truncate()
     except OSError:
         return []
     return items
@@ -5034,32 +5225,66 @@ def agy_outbox_push(hooks_dir, target, text, sender, allow_paste=True):
     })
 
 
+def _jsonl_first(path):
+    """The file's first record, which stays in it, or None."""
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    return rec
+    except OSError:
+        pass
+    return None
+
+
 def agy_flush_outbox(d, hooks_dir):
-    """Host-side (outside sandbox): deliver any queued outbound `tell` messages from a worker."""
-    if not hooks_dir:
-        return []
-    items = _jsonl_drain(agy_outbox_path(hooks_dir))
-    if not items:
+    """Host-side (outside sandbox): deliver any queued outbound `tell` messages from a worker. A
+    message leaves the outbox once it is delivered or refused, so a hook stopped on the way loses
+    none (the one it was delivering may go again with the next hook), and what is left after
+    OUTBOX_SECONDS waits for the next hook."""
+    import fcntl
+    path = agy_outbox_path(hooks_dir) if hooks_dir else ""
+    if not os.path.isfile(path):
         return []
     results = []
-    for item in items:
-        target = item.get("target") or ""
-        text = item.get("text") or ""
-        sender = item.get("sender") or os.path.basename(d.rstrip("/"))
-        allow_paste = item.get("allow_paste", True)
+    until = time.monotonic() + OUTBOX_SECONDS
+    # In the run dir, which the worker can't write.
+    with open(os.path.join(d, "outbox.lock"), "a") as lock:
         try:
-            note = deliver(target, text, sender=sender, allow_paste=allow_paste,
-                           raise_on_error=True, allow_outbox=False)
-            results.append((target, True, note))
-            status_line = "delivered (%s)" % note
-        except DeliverError as e:
-            results.append((target, False, str(e)))
-            status_line = "FAILED (%s)" % e
-        try:
-            with open(os.path.join(d, "events.log"), "a") as f:
-                f.write("%s outbox -> %s: %s\n" % (time.strftime("%H:%M:%S"), target, status_line))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            pass
+            return []  # another hook is delivering them
+        for name in os.listdir(hooks_dir):  # a hook stopped inside _jsonl_drain left its new file
+            if name.startswith(".outbox-"):
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(hooks_dir, name))
+        while time.monotonic() < until:
+            item = _jsonl_first(path)
+            if item is None:
+                break
+            target = item.get("target") or ""
+            sender = item.get("sender") or os.path.basename(d.rstrip("/"))
+            try:
+                note = deliver(target, item.get("text") or "", sender=sender,
+                               allow_paste=item.get("allow_paste", True),
+                               raise_on_error=True, allow_outbox=False)
+                results.append((target, True, note))
+                status_line = "delivered (%s)" % note
+            except (SystemExit, Exception) as e:  # DeliverError, or a die() on the way
+                results.append((target, False, str(e)))
+                status_line = "FAILED (%s)" % e
+            taken = _jsonl_drain(path, 1)
+            try:
+                with open(os.path.join(d, "events.log"), "a") as f:
+                    f.write("%s outbox -> %s: %s\n" % (time.strftime("%H:%M:%S"), target, status_line))
+            except OSError:
+                pass
+            if not taken:  # it can't be taken out: don't send it again and again
+                break
     return results
 
 
@@ -5326,11 +5551,11 @@ def claude_has_stop_failure():
 def worker_settings(audit=False):
     """The --settings a Claude worker runs with: rex-agent's hooks, for workers only. AUDIT, for
     an auditor whose task serves a procedure run, adds the hook that reports its pushes."""
-    hook = lambda ev: {"hooks": [{"type": "command",
-                                  "command": "%s hook %s" % (shlex.quote(SELF), ev)}]}
+    hook = lambda ev, **more: {"hooks": [dict(
+        more, type="command", command="%s hook %s" % (shlex.quote(SELF), ev))]}
     return {"hooks": {"Stop": [hook("stop")],
                       "Notification": [hook("notify")],
-                      "UserPromptSubmit": [hook("prompt")],
+                      "UserPromptSubmit": [hook("prompt", timeout=HOOK_SECONDS)],
                       # Fires once the pane is past its trust prompts: a resumed worker's
                       # held messages are handed over then (#242).
                       "SessionStart": [hook("session-start")],
@@ -5612,13 +5837,10 @@ def cmd_hook(a):
                 set_status(d, "working")
             muster_renew(d, "prompt")
             ensure_lease_keeper(d, os.path.basename(d))
-            queued = agy_inbox_drain(d)
-            notice = lost_notice(d)
-            if notice:
-                queued.append(notice)
             inbox = inbox_text(muster_inbox(d, "prompt"))
-            if inbox:
-                queued.append(inbox)
+            # The held messages are taken last, with nothing left to wait for: a hook stopped at
+            # its time limit leaves them for the next one.
+            queued = agy_inbox_drain(d) + [x for x in (lost_notice(d), inbox) if x]
             if queued:
                 print(json.dumps({"injectSteps": [{"userMessage": "\n\n".join(queued)}]}))
             else:
@@ -5638,9 +5860,15 @@ def cmd_hook(a):
                 if data.get("error") else ""
             write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
             st = set_status(d, "done", bump_turn=True)
-            muster_turn_report(d, text)
+            # The orchestrator first: a slow muster mustn't hold the report up.
             push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta, st.get("turn"), text) + note)
-            print("{}")
+            muster_turn_report(d, text)
+            queued = agy_inbox_drain(d)  # what came for a turn that still looked like running
+            if queued:
+                set_status(d, "working")
+                print(json.dumps({"decision": "continue", "reason": "\n\n".join(queued)}))
+            else:
+                print("{}")
             return
     sid = data.get("session_id")
     if sid:  # what `revive` resumes after a Rex restart (claude --resume <id>)
@@ -5657,17 +5885,14 @@ def cmd_hook(a):
         # Renew the claim, and tell a worker that lost it to stop (stdout joins its context).
         muster_renew(d, "prompt")
         ensure_lease_keeper(d, os.path.basename(d))
-        notice = lost_notice(d)
-        if notice:
-            print(notice)
-        held = held_messages(d)
-        if held:
-            print(held)
         # The worker's unread Muster notices join its context, as docs/notices.md's recipe for
         # Claude Code in any terminal does; one whose push already reached it is dropped.
         inbox = inbox_text(muster_inbox(d, "prompt"))
-        if inbox:
-            print(inbox)
+        # The held messages are taken last, with nothing left to wait for: a hook stopped at its
+        # time limit leaves them for the next one.
+        for said in (lost_notice(d), held_messages(d), inbox):
+            if said:
+                print(said)
     elif a.event == "session-start":
         # A resumed worker takes no first prompt: hand its held messages to its inbox from
         # outside the hook (Claude Code may register the inbox after this hook runs).
