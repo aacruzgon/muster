@@ -636,7 +636,8 @@ need to run one:
 - **Skipped:** tasks labelled `decision` or `audit` (`--label`, `--skip-label`), and tasks that came
   back: it tells you, and hands one out again only when you run it anew.
 - **It pauses itself** on a used-up account (90%), a full session (`max_windows`), three failed
-  spawns in a row, or when your session is gone, and tells you why.
+  spawns in a row, and tells you why. It also pauses while your session is gone, which only
+  `--status` and its tab say: nobody would hear it.
 
 ## Quota: each account's capacity, and "available again" messages (2026-12-10)
 

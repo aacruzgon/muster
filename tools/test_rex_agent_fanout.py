@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -37,6 +38,8 @@ class Base(launch.Base):
         self.spawned, self.closed, self.told, self.muster_agents = [], [], [], set()
         self.refuse = {}  # task: (exit status, stderr) of its spawn
         self.stuck_closes = 0  # how many `close`s fail
+        self.lost = {}  # task: (exit status, stderr) of its next spawn, whose claim goes through
+        self.claims, self.released, self.stuck_releases = [], [], 0
         self.prompts = {}  # worker: what Rex says it waits on, which its status doesn't say yet
         self.tabs, self.session, self.quota = 1, {"name": "orch", "pid": 7}, None
         for name, fake in {
@@ -84,6 +87,23 @@ class Base(launch.Base):
             if "--events" in words:
                 return answer({"task": t, "events": self.events.get(words[1], [])})
             return answer({"task": t})
+        if words[2:3] == ["claim"]:
+            t = self.tasks[words[3]]
+            self.claims.append(agent)
+            mine = {"agent": "mac:" + agent}
+            if t["status"] != "open" and t.get("claim") != mine:
+                return subprocess.CompletedProcess(args, 3, "", "held")
+            t.update(status="in_progress", claim=mine)
+            return answer({"task": words[3], "token": "tok-" + agent, "repeat": "already_yours"})
+        if words[0] == "release":
+            t = self.tasks[words[1]]
+            self.assertEqual((t["claim"], kw["token"]), ({"agent": "mac:" + agent}, "tok-" + agent))
+            if self.stuck_releases:
+                self.stuck_releases -= 1
+                return subprocess.CompletedProcess(args, 6, "", "unreachable")
+            t.update(status="open", claim=None)
+            self.released.append((agent, words[1]))
+            return answer({})
         self.assertEqual(words[:3], ["--project", "p", "ready"])
         want = [words[i + 1] for i, x in enumerate(words) if x == "--label"]
         return answer({"tasks": [t for t in self.tasks.values() if t["status"] == "open"
@@ -103,6 +123,12 @@ class Base(launch.Base):
         task, name = argv[argv.index("--task") + 1], argv[argv.index("--name") + 1]
         self.spawned.append((name, task))
         self.argv, self.stdin = argv, kw["input"]
+        if task in self.lost:
+            self.tasks[task].update(status="in_progress", claim={"agent": "mac:" + name})
+            code, said = self.lost.pop(task)
+            if code is None:
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            return subprocess.CompletedProcess(argv, code, "", said)
         if task in self.refuse:
             return subprocess.CompletedProcess(argv, self.refuse[task][0], "", self.refuse[task][1])
         self.tasks[task]["status"] = "in_progress"
@@ -528,9 +554,174 @@ class PauseTest(Base):
         self.look(f)
         self.assertEqual(self.spawned, [("fan-p-1", "p-1")] * 2)
         self.assertEqual((f["fails"], f["status"]["key"]), (0, "server"))
+        self.assertEqual(self.told, [])
+
+    def test_exit_6_is_no_failure_whatever_it_says(self):
+        self.task("p-1", "p-2")
+        self.refuse["p-1"] = (6, "rex-agent: couldn't list the tasks it holds")
+        f = self.fanout("--max", "2")
+        self.look(f)
+        self.assertEqual((self.names(), f["fails"], f["failed"]), (["p-1"], 0, {}))
+
+    def test_a_task_whose_spawn_failed_is_left_for_half_an_hour(self):
+        self.task("p-1", "p-2")
+        self.refuse["p-1"] = (1, "rex-agent: rex window failed: no")
+        f = self.fanout("--max", "2")
+        self.look(f)
+        self.look(f)
+        self.assertEqual((self.names(), f["fails"]), (["p-1", "p-2"], 0))
+        self.later(self.ra.FANOUT_RETRY_SECONDS + 1)
+        self.look(f)
+        self.assertEqual(self.names(), ["p-1", "p-2", "p-1"])
+
+
+class LostClaimTest(Base):
+    """A spawn that failed after its claim went through: the task is in progress, held by
+    fan-<task>, and no longer ready, with no worker."""
+
+    def lose(self, code, said="", *argv):
+        self.task("p-1", "p-2")
+        self.lost["p-1"] = (code, said)
+        f = self.fanout("--max", "1", *argv)
+        self.look(f)
+        return f
+
+    def test_its_next_look_gives_the_claim_back_and_starts_the_worker(self):
+        for code in (6, None):  # no answer; killed after 15 minutes
+            self.spawned.clear()
+            self.released.clear()
+            f = self.lose(code, "rex-agent: couldn't claim p-1: no answer; a claim may have committed",
+                          "--name", "f%s" % code)
+            self.assertEqual(self.spawned, [("fan-p-1", "p-1")], "no other task takes the slot")
+            self.look(f)
+            self.assertEqual(self.spawned[1:], [("fan-p-1", "p-1")])
+            self.assertEqual((self.released, f["unsure"]), ([("fan-p-1", "p-1")], {}))
+            self.look(f)  # the worker's own claim, under that same name, is no lost one
+            self.assertEqual(len(self.released), 1)
+            self.ends("fan-p-1", "closed")
+            self.ra.set_status(self.ra.run_dir("fan-p-1"), "closed")
+            os.unlink(os.path.join(self.ra.run_dir("fan-p-1"), "meta.json"))
+
+    def test_one_whose_answer_was_no_json_or_that_couldnt_release_it_is_given_back_too(self):
+        for code in (9, 1):
+            self.spawned.clear()
+            self.released.clear()
+            f = self.lose(code, "rex-agent: whatever it says", "--name", "f%d" % code)
+            self.assertEqual(self.released, [("fan-p-1", "p-1")])
+            self.assertEqual((self.names(), f["fails"]), (["p-1", "p-2"], 0))
+            self.ra.set_status(self.ra.run_dir("fan-p-2"), "closed")
+            os.unlink(os.path.join(self.ra.run_dir("fan-p-2"), "meta.json"))
+
+    def test_a_worktree_it_left_doesnt_keep_the_task(self):
+        # The branch agent/fan-p-1 exists, so a spawn under that name would be refused.
+        f = self.lose(None)
+        f["options"]["spawn"] = ["--worktree"]
+        real = self.real_run
+        self.real_run = lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 0 if argv[-1].endswith("/fan-p-1") else 1, "", "")
+        self.addCleanup(setattr, self, "real_run", real)
+        self.look(f)
+        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+
+    def test_it_is_given_back_while_the_fanout_is_paused(self):
+        f = self.lose(None)
+        self.quota = "weekly at 95%"
+        self.look(f)
+        self.assertEqual((self.tasks["p-1"]["status"], f["status"]["key"]), ("open", "quota"))
+
+    def test_it_tries_until_muster_answers(self):
+        f = self.lose(6, "no answer")
+        self.down = True
+        self.look(f)
+        self.down, self.stuck_releases = False, 1
+        self.quota = "weekly at 95%"
+        self.look(f)
+        self.assertEqual((self.released, f["unsure"]), ([], {"p-1": "fan-p-1"}))
+        self.look(f)
+        self.assertEqual((self.released, f["unsure"]), ([("fan-p-1", "p-1")], {}))
+
+    def test_a_fanout_run_again_takes_it_up(self):
+        self.lose(6, "no answer")
+        self.look(self.fanout("--max", "1"))
+        self.assertEqual(self.released, [("fan-p-1", "p-1")])
+
+    def test_so_does_one_that_died_under_its_spawn(self):
+        self.task("p-1", "p-2")
+        f = self.fanout("--max", "1")
+        f["workers"].append({"name": "fan-p-1", "task": "p-1", "at": time.time()})
+        self.tasks["p-1"].update(status="in_progress", claim={"agent": "mac:fan-p-1"})
+        self.look(f)
+        self.assertEqual((self.released, self.names()), ([], []), "that spawn may still run")
+        self.later(self.ra.FANOUT_SPAWN_GRACE + 1)
+        self.look(f)
+        self.look(f)
+        self.assertEqual(self.released, [("fan-p-1", "p-1")])
+
+    def test_somebody_elses_claim_is_left_alone(self):
+        for holder in ("mac:other", "pc:fan-p-1"):
+            f = self.lose(6, "no answer", "--name", "f%d" % len(holder))
+            self.tasks["p-1"]["claim"] = {"agent": holder}
+            self.look(f)
+            self.assertEqual((self.released, f["unsure"]), ([], {}))
+            self.assertEqual(self.tasks["p-1"]["claim"], {"agent": holder})
+        self.assertEqual(self.claims, ["fan-p-1"], "it asks only for a claim in the worker's name")
+
+    def test_a_worker_that_runs_under_that_name_by_now_keeps_its_claim(self):
+        f = self.lose(6, "no answer")
+        self.run_dir("fan-p-1", agent="claude")  # spawned by hand meanwhile
+        self.look(f)
+        self.assertEqual((self.released, f["unsure"]), ([], {}))
 
 
 class LoopTest(Base):
+    def test_a_worker_cant_run_the_loop_either(self):
+        f = self.fanout()
+        os.environ["REX_AGENT_RUN"] = self.tmp.name
+        self.patch("fanout_pass", lambda *a: True)  # done at once, had it run
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.ra.cmd_fanout_run(argparse.Namespace(name=f["name"]))
+        self.assertIn("only the orchestrator", err.getvalue())
+
+    def test_its_spawns_get_no_claim_of_the_shell_it_was_started_from(self):
+        f = self.fanout()
+        os.environ.update(MUSTER_TASK="p-9", MUSTER_TOKEN="secret-token")
+        seen = []
+        self.patch("fanout_pass", lambda f, stop: seen.append(
+            [k for k in ("MUSTER_TASK", "MUSTER_TOKEN") if k in os.environ]) or True)
+        self.run_loop(f, lambda signals: None)
+        self.assertEqual(seen, [[]])
+
+    def test_a_loop_that_stops_gives_back_a_lost_claim(self):
+        self.task("p-1")
+        self.lost["p-1"] = (6, "no answer")
+        self.run_loop(self.fanout(), lambda signals: signals[self.ra.signal.SIGTERM]())
+        self.assertEqual(self.released, [("fan-p-1", "p-1")])
+
+    def test_looks_at_whether_it_runs_neither_stop_it_starting_nor_see_each_other(self):
+        self.fanout()
+        done, seen = [], []
+
+        def probe():
+            while not done:
+                seen.append(self.ra.fanout_running("p"))
+
+        probes = [threading.Thread(target=probe) for _ in range(2)]
+        for t in probes:
+            t.start()
+        lost = 0
+        try:
+            time.sleep(0.2)
+            self.assertEqual(set(seen), {False}, "a look took another for the loop")
+            for _ in range(200):
+                with self.ra.fanout_lock("p") as mine:
+                    lost += not mine
+        finally:
+            done.append(True)
+            for t in probes:
+                t.join()
+        self.assertEqual(lost, 0)
+
     def test_a_worker_cant_run_it(self):
         os.environ["REX_AGENT_RUN"] = self.tmp.name
         err = io.StringIO()
@@ -598,6 +789,16 @@ class LoopTest(Base):
         self.assertFalse(self.look(f))
         self.assertEqual(self.names(), ["p-1", "p-2"])
 
+    def test_until_empty_waits_for_a_once_blocked_worker_at_work_again(self):
+        self.task("p-1")
+        f = self.fanout("--until-empty", "--max", "2")
+        self.look(f)
+        self.ends("fan-p-1", "blocked")
+        self.assertTrue(self.look(f), "only one that waits for a person is left")
+        self.tasks["p-1"]["status"] = "open"
+        self.ra.set_status(self.ra.run_dir("fan-p-1"), "working")  # answered in its tab
+        self.assertFalse(self.look(f))
+
     def test_a_signal_stops_it_and_its_workers_go_on(self):
         self.task("p-1", "p-2")
         f = self.fanout("--max", "1")
@@ -639,23 +840,58 @@ class LoopTest(Base):
     def test_stop_signals_only_the_locks_holder_and_waits_for_it(self):
         self.fanout()
         d = self.ra.fanout_dir("p")
-        code = ("import fcntl, os, sys, time\nf = open(sys.argv[1] + '/lock', 'a')\n"
-                "fcntl.flock(f, fcntl.LOCK_EX)\nopen(sys.argv[1] + '/pid', 'w').write(str(os.getpid()))\n"
-                "print('up', flush=True)\ntime.sleep(60)")
+        code = ("import fcntl, sys, time\nf = open(sys.argv[1] + '/lock', 'a')\n"
+                "fcntl.flock(f, fcntl.LOCK_EX)\nprint('up', flush=True)\ntime.sleep(60)")
         p = subprocess.Popen([sys.executable, "-c", code, d], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         self.assertEqual(p.stdout.readline(), "up\n")
+        # An earlier loop's file names a pid that another process has by now: this one.
+        self.write_pid(d, os.getpid(), "Mon Jan  1 00:00:00 2024")
+        sleeps = []
+
+        def sleep(s):
+            sleeps.append(s)
+            self.write_pid(d, p.pid, self.ra.proc_start(p.pid))  # the new loop gets to write its own
+
+        real = os.kill
+        with mock.patch.object(self.ra.os, "kill", lambda pid, s: real(pid, s) if pid == p.pid
+                               else self.fail("signalled %d" % pid)):
+            with mock.patch.object(self.ra.time, "sleep", sleep), \
+                    mock.patch.object(self.ra, "fanout_running", lambda n: p.poll() is None):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.ra.fanout_stop(argparse.Namespace(name="p", project=None, label=[]), wait=20)
+        self.assertTrue(sleeps)
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.ra.fanout_stop(argparse.Namespace(name="p", project=None, label=[]), wait=20)
         self.assertEqual(p.wait(20), -15)
-        self.assertIn("stopped", out.getvalue())
         with contextlib.redirect_stdout(out):  # its pid is stale now, and nobody is signalled
             with mock.patch.object(self.ra.os, "kill", lambda *a: self.fail("signalled")):
                 self.ra.fanout_stop(argparse.Namespace(name="p", project=None, label=[]))
         self.assertIn("isn't running", out.getvalue())
+
+    def write_pid(self, d, pid, start):
+        with open(os.path.join(d, "pid"), "w") as f:
+            f.write("%d %s\n" % (pid, start))
+
+    def test_stop_signals_nobody_when_the_pid_isnt_the_loops(self):
+        self.fanout()
+        self.write_pid(self.ra.fanout_dir("p"), os.getpid(), "Mon Jan  1 00:00:00 2024")
+        clock = iter(range(0, 10 ** 6, 5))
+        err = io.StringIO()
+        with self.ra.fanout_lock("p"), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.ra.time, "time", lambda: next(clock)), \
+                mock.patch.object(self.ra.time, "sleep", lambda s: None), \
+                mock.patch.object(self.ra.os, "kill", lambda *a: self.fail("signalled")), \
+                self.assertRaises(SystemExit):
+            self.ra.fanout_stop(argparse.Namespace(name="p", project=None, label=[]))
+        self.assertIn("nothing was signalled", err.getvalue())
+
+    def test_the_loop_writes_who_it_is(self):
+        f, seen = self.fanout(), []
+        self.patch("fanout_pass", lambda f, stop: seen.append(self.ra.fanout_pid("p")) or True)
+        self.run_loop(f, lambda signals: None)
+        self.assertEqual(seen, [os.getpid()])
 
     def test_status_shows_each_one(self):
         self.task("p-1")
