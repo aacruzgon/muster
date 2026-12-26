@@ -17,6 +17,9 @@ struct Board {
     parents: BTreeMap<TaskId, TaskId>,
     /// How many reads of links there is time for; no end of them for none.
     time_for: Option<usize>,
+    /// How many levels of subtasks there is time to count; no end of them for none.
+    levels_for: Option<usize>,
+    levels: AtomicUsize,
     /// The reads of links made, and of how many tasks' in all.
     reads: AtomicUsize,
     looked_at: AtomicUsize,
@@ -107,6 +110,7 @@ impl Board {
             .unwrap();
         self.reads.store(0, Relaxed);
         self.looked_at.store(0, Relaxed);
+        self.levels.store(0, Relaxed);
         let Ok(graph) = runtime.block_on(within(self, &query, limits));
         graph
     }
@@ -146,6 +150,11 @@ impl ProjectGraphReads for Board {
         self.time_for.is_some_and(|n| self.reads.load(Relaxed) >= n)
     }
 
+    fn counting_time_is_up(&self) -> bool {
+        self.levels_for
+            .is_some_and(|n| self.levels.load(Relaxed) >= n)
+    }
+
     async fn open_neighbours(
         &self,
         ids: &BTreeSet<TaskId>,
@@ -180,6 +189,7 @@ impl ProjectGraphReads for Board {
         &self,
         ids: &BTreeSet<TaskId>,
     ) -> Result<Vec<(TaskId, usize)>, Infallible> {
+        self.levels.fetch_add(1, Relaxed);
         let mut totals = BTreeMap::new();
         for parent in self.parents.values().filter(|p| ids.contains(p)) {
             *totals.entry(parent.clone()).or_default() += 1;
@@ -819,6 +829,26 @@ fn an_epic_too_large_to_count_has_no_counts_and_costs_the_others_none() {
     let graph = board.asked(&[Waiting], 0, limits(23));
     assert_eq!(of(&graph, "p-1").subtasks, None);
     assert_eq!(of(&graph, "p-2").subtasks, Some(small));
+}
+
+/// An epic whose subtasks nest deeper than there is time to count has no counts, and costs one
+/// counted by then none.
+#[test]
+fn an_epic_there_is_no_time_to_count_has_no_counts() {
+    let mut board = Board::default();
+    board.epic("p-1", Waiting).epic("p-2", Waiting);
+    board.task("p-3", Closed).parent("p-1", "p-3");
+    board.task("p-4", Closed).parent("p-3", "p-4");
+    board.task("p-5", Closed).parent("p-4", "p-5");
+    // The level under the last subtask is read too, to find that it is empty.
+    for (levels, deep) in [(0, None), (1, None), (3, None), (4, Some(3))] {
+        board.levels_for = Some(levels);
+        let graph = board.asked(&[Waiting], 0, WHOLE);
+        assert_eq!(of(&graph, "p-1").subtasks.map(|s| s.total), deep);
+        let empty = of(&graph, "p-2").subtasks.map(|s| s.total);
+        assert_eq!(empty, (levels > 0).then_some(0));
+        assert!(board.levels.load(Relaxed) <= levels);
+    }
 }
 
 #[test]

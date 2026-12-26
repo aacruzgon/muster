@@ -135,7 +135,7 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
     }
     for t in graph.tasks.iter().filter(|t| is_epic(t)) {
         let done = t.subtasks.map_or_else(
-            || "too many tasks to count".to_owned(),
+            || "not counted".to_owned(),
             |s| format!("{} of {} closed", s.closed, s.total),
         );
         writeln!(out, "{}  epic, {done}  {}", t.id, t.title.as_str())?;

@@ -94,7 +94,7 @@ pub struct ProjectRead {
     /// Its `blocks` and `parent_of` edges.
     pub links: Vec<LinkView>,
     /// Of each epic in it, how many of its tasks are closed, and how many it has; none for
-    /// one with too many for the server to count.
+    /// one that the server didn't count: too many, or no time.
     pub epics: BTreeMap<TaskId, (u32, u32)>,
     /// The project's open tasks that the server left out to keep the answer small.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

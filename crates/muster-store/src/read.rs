@@ -1325,10 +1325,11 @@ pub(crate) async fn project_graph(
     now: Timestamp,
 ) -> StoreResult<crate::ProjectGraph> {
     // The rest of the call's time is for the links being read then, and for the reads of the
-    // graph's own tasks: half of it for the statuses of what blocks them.
+    // graph's own tasks: a quarter of it for the statuses of what blocks them and for the
+    // epics' subtasks, since a read begun just before then can take long.
     let time = store.transaction_timeout();
     let links_until = Instant::now() + time / 2;
-    let tasks_until = links_until + time / 4;
+    let tasks_until = links_until + time / 8;
     store
         .read(|tx| async move {
             let result = async {
@@ -1356,7 +1357,7 @@ struct ProjectReads<'a> {
     /// When to read no more links, nor what blocks the project's tasks, so that a graph too
     /// large to read in time is cut short rather than refused.
     links_until: Instant,
-    /// When to read no more of what blocks the graph's other tasks.
+    /// When to read no more of what blocks the graph's other tasks, nor of its epics' subtasks.
     tasks_until: Instant,
 }
 
@@ -1475,6 +1476,10 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
 
     fn time_is_up(&self) -> bool {
         Instant::now() >= self.links_until
+    }
+
+    fn counting_time_is_up(&self) -> bool {
+        Instant::now() >= self.tasks_until
     }
 
     async fn link_counts(

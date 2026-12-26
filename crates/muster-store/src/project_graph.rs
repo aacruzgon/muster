@@ -58,7 +58,7 @@ pub struct ProjectGraphTask {
     /// 0 for a closed one.
     pub downstream_open: usize,
     /// Of an epic, its subtasks; `None` for another task, and for an epic with too many to
-    /// count.
+    /// count, or more than there was time to.
     pub subtasks: Option<SubtaskCounts>,
 }
 
@@ -148,6 +148,10 @@ pub trait ProjectGraphReads: Sync {
     /// Whether the graph has taken as long as its links may. No more of them are read then, and
     /// it says what it left out.
     fn time_is_up(&self) -> bool;
+
+    /// Whether it has taken as long as counting its epics' subtasks may. No more of them are
+    /// read then.
+    fn counting_time_is_up(&self) -> bool;
 
     /// How many `blocks` links each of `ids` has; one that isn't in the answer has none.
     fn link_counts(
@@ -803,7 +807,8 @@ fn downstream<'a>(
 }
 
 /// How much of each of `epics` is closed, reading at most `most` subtasks in all: the smallest
-/// epics first, and one that doesn't fit is left out.
+/// epics first, and one that doesn't fit, or that there is no time to count to its end, is left
+/// out.
 async fn subtask_counts<R: ProjectGraphReads>(
     reads: &R,
     epics: BTreeSet<TaskId>,
@@ -819,6 +824,10 @@ async fn subtask_counts<R: ProjectGraphReads>(
         epics.into_iter().map(|epic| (epic.clone(), epic)).collect();
     for round in 0.. {
         if parents.is_empty() {
+            break;
+        }
+        if reads.counting_time_is_up() {
+            counts.retain(|epic, _| !parents.values().any(|of| of == epic));
             break;
         }
         let mut totals = reads

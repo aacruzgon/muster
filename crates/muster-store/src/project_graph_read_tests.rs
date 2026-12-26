@@ -179,17 +179,20 @@ fn neighbours_that_leave_come_one_tasks_after_anothers() {
     });
 }
 
-/// With no time for any link the frontier is answered all the same, and said to be cut short.
+/// With no time for any link the frontier and its epics are answered all the same, the epics
+/// without counts, and said to be cut short.
 #[test]
 fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
     run(|| async {
         let store = mem_store().await;
         raw(&store)
             .run_text(
-                "CREATE project:uwb SET name = 'uwb', next_number = 3;
+                "CREATE project:uwb SET name = 'uwb', next_number = 4;
                  CREATE task:['uwb', 1] SET project = project:uwb, title = 'first';
                  CREATE task:['uwb', 2] SET project = project:uwb, title = 'next';
-                 RELATE task:['uwb', 1]->blocks->task:['uwb', 2];",
+                 CREATE task:['uwb', 3] SET project = project:uwb, title = 'all', kind = 'epic';
+                 RELATE task:['uwb', 1]->blocks->task:['uwb', 2];
+                 RELATE task:['uwb', 3]->parent_of->task:['uwb', 1];",
             )
             .await
             .unwrap();
@@ -200,7 +203,8 @@ fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
         };
         let now = Timestamp::UNIX_EPOCH;
         let whole = project_graph(&store, &query, now).await.unwrap();
-        assert_eq!((whole.tasks.len(), whole.truncated), (2, false));
+        assert_eq!((whole.tasks.len(), whole.truncated), (3, false));
+        assert!(whole.tasks[2].subtasks.is_some());
         let query = &query;
         let graph = store
             .read(|tx| async move {
@@ -217,7 +221,8 @@ fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
             .await
             .unwrap();
         let held: Vec<_> = graph.tasks.iter().map(|t| t.downstream_open).collect();
-        assert_eq!(held, [0]);
+        assert_eq!(held, [0, 0]);
+        assert_eq!(graph.tasks[1].subtasks, None);
         assert!(graph.truncated && graph.closed_truncated);
     });
 }
