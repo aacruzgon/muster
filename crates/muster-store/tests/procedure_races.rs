@@ -561,10 +561,16 @@ async fn the_stores_races<S>(
         tally.count(gave_up).await;
         let order = order(&seen.0, &seen.1);
         assert_ne!(order, Order::Skew, "{name}, run {n}: {seen:?}");
-        if ring.send_again(writes, &seen).await
-            && let Err(why) = kept(ring, &scene, Judge::Store).await
-        {
-            panic!("{name}, run {n}, {order:?}, {seen:?}: {why}");
+        if ring.send_again(writes, &seen).await {
+            if let Err(why) = kept(ring, &scene, Judge::Store).await {
+                panic!("{name}, run {n}, {order:?}, {seen:?}: {why}");
+            }
+        } else {
+            let late = |s: &Seen| matches!(s, Seen::GaveUp(GaveUp::TimedOut, _));
+            assert!(
+                late(&seen.0) || late(&seen.1),
+                "{name}, run {n}, not judged: {seen:?}"
+            );
         }
         if counted {
             *orders.entry(order).or_default() += 1;
