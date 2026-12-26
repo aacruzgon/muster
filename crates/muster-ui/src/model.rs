@@ -182,9 +182,7 @@ impl NeedsYou {
                 .map(|q| q.by.clone())
                 .or_else(|| task.last_claim.as_ref().map(|c| c.agent.clone())),
             blocked: block.is_some(),
-            step: runs::held_by_you(snapshot, task)
-                .then(|| runs::at(task))
-                .flatten(),
+            step: runs::asks_at(snapshot, task),
             questions,
             since,
             holding,

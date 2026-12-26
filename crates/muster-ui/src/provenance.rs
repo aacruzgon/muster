@@ -257,6 +257,8 @@ pub struct Provenance {
     pub maybe_ready: bool,
     /// Where its run waits for something other than the task's own work.
     pub gate: Option<At>,
+    /// The `decision` step its run waits at for your answer, if it is at one.
+    pub asks: Option<At>,
     /// How much of its story was read.
     pub story: Story,
     /// A full read's failure, in words.
@@ -390,6 +392,7 @@ impl Provenance {
             display,
             maybe_ready: read.links && maybe_ready(m, &task, display, &links),
             gate: runs::gate(s, &task),
+            asks: runs::asks_at(s, &task),
             story,
             failure,
             rungs,

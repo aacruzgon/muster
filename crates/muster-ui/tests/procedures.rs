@@ -921,6 +921,26 @@ fn a_track_record_takes_the_runs_word_for_its_audit() {
     );
 }
 
+/// Blocked on you while its run waits for CI, a task is blocked: the run asks you nothing there.
+#[test]
+fn a_task_blocked_on_you_at_another_gate_is_not_said_to_wait_for_an_answer_there() {
+    let s = world(|v| {
+        let t = task(v, "mus-93");
+        t["status"] = json!("blocked");
+        t["blocked"] = json!({"on": "person", "reason": "which key?", "since": ago(5)});
+    });
+    for cols in [171, 54] {
+        let text = detail(&s, "mus-93", cols, 57);
+        assert!(text.contains("blocked on you"), "{text}");
+        assert!(!text.contains("waits for your answer"), "{text}");
+    }
+    let asked = detail(&fixture("procedures"), "mus-95", 171, 57);
+    assert!(
+        asked.contains("waits for your answer at decisions 1"),
+        "{asked}"
+    );
+}
+
 /// Of a breached task's `step` notices, only the breach's waits in the inbox: it is the run's
 /// last, and the moves before it are records.
 #[test]

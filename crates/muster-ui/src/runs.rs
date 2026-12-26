@@ -146,6 +146,11 @@ pub fn held_by_you(s: &Snapshot, task: &TaskView) -> bool {
         && asked_of_you(task).next().is_some()
 }
 
+/// The `decision` step at which `task`'s run waits for your answer, if it is at one.
+pub fn asks_at(s: &Snapshot, task: &TaskView) -> Option<At> {
+    held_by_you(s, task).then(|| at(task)).flatten()
+}
+
 /// The questions that wait on each agent, by the task they are on, in id order.
 pub fn asked_of_agents(tasks: &[TaskView]) -> BTreeMap<AgentId, Vec<TaskId>> {
     let mut out: BTreeMap<AgentId, Vec<TaskId>> = BTreeMap::new();

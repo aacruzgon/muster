@@ -130,7 +130,7 @@ fn status_words(p: &Provenance) -> String {
             Some(c) => format!("claimed · {}", c.agent),
             None => "claimed".to_owned(),
         },
-        Display::OnYou => match &p.gate {
+        Display::OnYou => match &p.asks {
             Some(at) => format!("waits for your answer at {}", at.badge()),
             None => "blocked on you".to_owned(),
         },
