@@ -7,6 +7,7 @@ other machine, which can't know it. Neither Muster, Rex nor SSH is called."""
 import argparse
 import json
 import os
+import re
 import sys
 import unittest
 from unittest import mock
@@ -73,8 +74,13 @@ class OrchestratorIdTest(Base):
             self.session(claude={"name": bad, "pid": 7})
             self.assertIsNone(self.ra.orchestrator_id(), bad)
         self.session(claude={"name": "fine", "pid": 7})
-        self.machine(None)  # no machine name in Muster
-        self.assertIsNone(self.ra.orchestrator_id())
+
+    def test_none_without_this_machines_name_in_muster(self):
+        self.session(claude={"name": "fine", "pid": 7})
+        self.machine(None)
+        # Not left to the pattern, which refuses "None:fine" only for its capital.
+        with mock.patch.object(self.ra, "MUSTER_AGENT_ID", re.compile(".+")):
+            self.assertIsNone(self.ra.orchestrator_id())
 
     def test_a_spawn_over_host_names_the_one_that_was_passed(self):
         self.session(claude={"name": "someone-here", "pid": 7})
@@ -186,12 +192,27 @@ class HostTest(Base):
         self.machine("mac")
         self.session(claude={"name": "alancruz-5e", "pid": 7})
         got = self.forwarded("spawn", "--task", "p-1")
-        self.assertEqual(got[3:], ["--orchestrator-muster", "mac:alancruz-5e",
-                                   "--orchestrator", "macbook:alancruz-5e",
-                                   "--orchestrator-pid", "7", "--orchestrator-agent", "claude"])
+        self.assertEqual(got, ["spawn", "--orchestrator-muster", "mac:alancruz-5e",
+                               "--orchestrator", "macbook:alancruz-5e",
+                               "--orchestrator-pid", "7", "--orchestrator-agent", "claude",
+                               "--task", "p-1"])
         # Who gets the reports doesn't change who orchestrates it.
         got = self.forwarded("spawn", "--task", "p-1", "--no-push")
-        self.assertEqual(got[4:], ["--orchestrator-muster", "mac:alancruz-5e"])
+        self.assertEqual(got, ["spawn", "--orchestrator-muster", "mac:alancruz-5e",
+                               "--task", "p-1", "--no-push"])
+
+    def test_a_brief_after_a_separator_still_parses_on_the_other_machine(self):
+        self.machine("mac")
+        for session in ({"claude": {"name": "o", "pid": 7}}, {"agy": {"name": "o"}}):
+            self.session(**session)
+            seen = []
+            with mock.patch.object(sys, "argv", ["rex-agent"] + self.forwarded(
+                    "spawn", "--task", "p-1", "--", "-brief")), \
+                    mock.patch.object(self.ra, "cmd_spawn", seen.append):
+                self.ra.main()
+            a, = seen
+            self.assertEqual((a.task_id, a.task, a.orchestrator_muster, a.orchestrator),
+                             ("p-1", "-brief", "mac:o", "macbook:o"))
 
     def test_nothing_is_added_from_a_plain_shell_or_to_another_command(self):
         self.assertEqual(self.forwarded("spawn", "--task", "p-1"), ["spawn", "--task", "p-1"])

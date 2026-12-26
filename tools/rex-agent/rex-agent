@@ -2152,16 +2152,17 @@ def orchestrator_id(a=None):
     """The Muster id (machine:name) of the agent that spawns a worker, or None (#522): what
     `--host` passed (A's orchestrator_muster), as only the spawning machine knows its own name in
     Muster; else this machine's and the name orchestrator_agent uses, MUSTER_AGENT or the
-    Claude or Antigravity session's. None for a spawn from a plain shell, one over an older
-    rex-agent's `--host`, or a name Muster wouldn't take: the CLI refuses a bad one, which would
-    fail every call the worker makes."""
+    Claude or Antigravity session's. None for a spawn from a plain shell, on a machine
+    with no name in Muster or over an older rex-agent's `--host`, and for a name Muster wouldn't
+    take: the CLI refuses a bad one, which would fail every call the worker makes."""
     given = getattr(a, "orchestrator_muster", None)
     if not given and getattr(a, "orchestrator", None):
         return None
     if not given:
         name = os.environ.get("MUSTER_AGENT") or \
             (own_claude_session() or own_agy_session() or {}).get("name")
-        given = "%s:%s" % (muster_machine(), name) if name else ""
+        machine = muster_machine()
+        given = "%s:%s" % (machine, name) if machine and name else ""
     return given if MUSTER_AGENT_ID.fullmatch(given) else None
 
 
@@ -8867,23 +8868,25 @@ def forward_to_host(host, args):
     worker spawned this way pushes its reports back to this session."""
     if not args:
         die("--host HOST needs a command")
+    # Right after `spawn`, not at the end: after a `--` they would be read as more of the brief.
+    extra = []
     if args[0] == "spawn" and not any(x.startswith("--orchestrator-muster") for x in args):
         # With --no-push too: who orchestrates the worker is no matter of who gets its reports.
         me_muster = orchestrator_id()
         if me_muster:
-            args = args + ["--orchestrator-muster", me_muster]
+            extra += ["--orchestrator-muster", me_muster]
     if args[0] == "spawn" and "--no-push" not in args and \
             not any(x.split("=")[0] == "--orchestrator" for x in args):
         me = own_claude_session()
         if me:
-            args = args + ["--orchestrator", qualified(me.get("name") or "claude-%s" % me["pid"]),
-                           "--orchestrator-pid", str(me["pid"]), "--orchestrator-agent", "claude"]
+            extra += ["--orchestrator", qualified(me.get("name") or "claude-%s" % me["pid"]),
+                      "--orchestrator-pid", str(me["pid"]), "--orchestrator-agent", "claude"]
         else:
             me_agy = own_agy_session()
             if me_agy:
-                args = args + ["--orchestrator", qualified(me_agy["name"]),
-                               "--orchestrator-agent", "agy"]
-    argv = ssh_argv(host, args)
+                extra += ["--orchestrator", qualified(me_agy["name"]),
+                          "--orchestrator-agent", "agy"]
+    argv = ssh_argv(host, args[:1] + extra + args[1:])
     os.execvp(argv[0], argv)
 
 
