@@ -843,6 +843,8 @@ class LoopTest(Base):
         del self.tasks["p-1"]  # a restore from before it was created
         self.assertTrue(self.look(f))
         self.assertEqual((f["unsure"], self.claims, self.names()), ({}, [], ["p-1"]))
+        with open(os.path.join(self.ra.fanout_dir("p"), "events.log")) as log:
+            self.assertIn("p-1, which fan-p-1 may have claimed, doesn't exist any more", log.read())
 
     def test_so_it_does_when_a_workers_task_is_gone(self):
         for state, told in (("done", 1), ("closed", 0)):  # its tab open, or closed by hand
