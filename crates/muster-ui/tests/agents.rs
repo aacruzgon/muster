@@ -452,12 +452,13 @@ fn the_skills_loop_lists_what_is_watched_before_it_watches() {
     let watch = commands.find("muster watch --project").expect("the watch");
     assert!(show < watch, "{commands}");
     assert!(step.contains("replaces a subscription's kinds"), "{step}");
-    // A subscription to `health` alone is no orchestrator's: watched again, `health`
-    // and the end date kept.
-    assert!(commands.contains("listed for `health` only"), "{commands}");
-    for flag in ["--notice ready", "--notice health", "--until"] {
-        assert!(commands.contains(flag), "{flag}: {commands}");
-    }
+    // A subscription to `health` alone is no orchestrator's: added to, which keeps `health`
+    // and the end date.
+    let add = commands
+        .lines()
+        .find(|line| line.contains("listed for `health` only"))
+        .expect("the health-only watch");
+    assert!(add.contains("muster watch --project <p> --add"), "{add}");
 }
 
 /// The left column's text: what is left of the rule between the columns.
