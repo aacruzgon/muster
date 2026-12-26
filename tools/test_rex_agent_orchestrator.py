@@ -13,9 +13,7 @@ from unittest import mock
 
 import test_rex_agent_codex_launch as launch
 
-CLEAR = ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT", "MUSTER_AGENT_KIND",
-         "MUSTER_LAUNCHER", "MUSTER_RUN", "MUSTER_ORCHESTRATOR", "XDG_CONFIG_HOME",
-         "REX_AGENT_RUN", "CLAUDE_CODE_MESSAGING_SOCKET", "ANTIGRAVITY_AGENT")
+CLEAR = ("XDG_CONFIG_HOME", "REX_AGENT_RUN", "CLAUDE_CODE_MESSAGING_SOCKET", "ANTIGRAVITY_AGENT")
 
 
 class Stop(Exception):
@@ -28,8 +26,9 @@ class Base(launch.Base):
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
-        for k in CLEAR:
-            os.environ.pop(k, None)
+        # Every MUSTER_* setting too: CI has its own for the Rust tests (MUSTER_SURREAL_BIN).
+        for k in [k for k in os.environ if k in CLEAR or k.startswith("MUSTER_")]:
+            del os.environ[k]
         self.machine("pc")
         self.session()
 
