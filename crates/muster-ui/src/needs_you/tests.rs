@@ -249,6 +249,34 @@ fn an_answer_is_no_news() {
     assert_eq!(read(renamed), is("waits app-1: blue?"));
 }
 
+/// Each question of each task is news by itself, one addressed to an agent and a block on something
+/// else are none, and a server that was away and is back asks nothing again.
+#[test]
+fn only_what_is_newly_asked_of_you_is_news() {
+    let mut rig = Rig::new();
+    let mut read = |tasks: Result<&[TaskView], &str>| {
+        let tasks = tasks.map(<[TaskView]>::to_vec).map_err(str::to_owned);
+        let changes = rig.needs_you.read(tasks, Ok(doctor(&[])), rig.start);
+        overall(&changes)
+    };
+    let is = |text: &str| Some(text.to_owned());
+    let ask = |n: usize, all: &[Value]| task(n, &json!({ "decisions": all }));
+    let first = question(1, "person", "red?", None);
+    let mut board = vec![
+        ask(1, &[question(1, "mac:orch", "ok?", None)]),
+        blocked(2, "external", "CI"),
+    ];
+    assert_eq!(read(Ok(&board)), None, "not asked of you");
+    board[0] = ask(1, slice::from_ref(&first));
+    assert_eq!(read(Ok(&board)), is("!waits app-1: red?"));
+    board[0] = ask(1, &[first.clone(), question(2, "person", "blue?", None)]);
+    assert_eq!(read(Ok(&board)), is("!waits app-1: (2 questions) red?"));
+    board[1] = ask(2, &[first]);
+    assert_eq!(read(Ok(&board)), is("!waits 2 need you: app-1, app-2"));
+    assert_eq!(read(Err("away")), None);
+    assert_eq!(read(Ok(&board)), None, "back, with nothing new");
+}
+
 /// Past the limit a new task is news though it has no record of its own, and one that gets its
 /// own when another is over is not.
 #[test]
