@@ -734,8 +734,10 @@ rex-agent spawn --account work [--require-quota] ...
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
   earlier in the same command is refused too, through a variable, an array, a `for` or a `read`
-  (`p=$(pgrep x); kill $p`); a variable set since from `$!` or a pid file, a `kill -0`, and in a
-  variable or a loop the children of a recorded pid (`pgrep -P "$pid"`) pass. It reads the command as a shell would, so it sees
+  (`p=$(pgrep x); kill $p`). That holds whatever pid the search starts from: a recorded pid's
+  children (`pgrep -P "$pid"`) and its process group (`ps -o pgid= -p "$pid"`) are found, not
+  recorded, so record the pid of each process you may have to stop. A variable set since from `$!`
+  or a pid file, and a `kill -0`, pass. It reads the command as a shell would, so it sees
   them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc into a shell, and behind
   `timeout`, `env`, `nice`, `xargs` and the like; a command that only mentions one, in a quoted
   string, a comment or a heredoc written to a file, passes. It still misses a kill inside a script

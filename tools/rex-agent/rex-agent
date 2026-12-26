@@ -3725,8 +3725,7 @@ def kill_rule(command):
             continue
         if cmd.wrappers & {"xargs", "parallel", "find"}:  # the pids come from a search
             return "xargs kill"
-        if any(os.path.basename(c.words[0]) in ("pgrep", "pidof", "lsof", "ps")
-               for c in _unwrap_all(cmd.subs)):
+        if any(os.path.basename(c.words[0]) in _SEARCHES for c in _unwrap_all(cmd.subs)):
             return "kill $(pgrep ...)"
         if len(cmd.words) > 1 and cmd.words[-1] in ("-1", "0"):
             return "kill -1 / kill 0"
@@ -3735,41 +3734,9 @@ def kill_rule(command):
 
 _VARIABLE = re.compile(r"\$(?:\{(?:\([^)]*\))?[!=^~]*)?([A-Za-z_]\w*|[@*0-9])")  # not ${#x}, a count
 _ASSIGNED = re.compile(r"([A-Za-z_]\w*)(\[\w*\]\+?|\+)?=(.*)", re.S)
-_BY_PID = {  # the flags that pick processes by a pid the command already has, not by a search
-    "pgrep": re.compile(r"-[a-zA-Z]*[PFgs]\d*|--(parent|pidfile|pgroup|session)(=.*)?"),
-    "ps": re.compile(r"-[a-zA-Z]*p|-p.+|--p?pid(=.*)?"),
-    "lsof": re.compile(r"-[a-zA-Z]*p|-p\d.*|-p\$.*"),
-}
-
-
-_PS_VALUES = r"-\w*[CGNOUgostu]|[OUot]|--.*"  # ps's flags whose value is the next word
-
-
-def _searches(words):
-    """Whether a command looks processes up by name, pattern, port or the like."""
-    prog = os.path.basename(words[0])
-    if prog == "pgrep" and re.search(r" (-[a-zA-Z]*P ?|--parent[ =])1( |$)", " ".join(words) + " "):
-        return True  # every orphan, not a recorded process's children
-    if prog == "ps" and any(re.fullmatch(r"\d+|\$.*", w) and not re.fullmatch(_PS_VALUES, before)
-                            for before, w in zip(words, words[1:])):
-        return False  # `ps -o ppid= 123`
-    return prog == "pidof" or prog in _BY_PID and not any(map(_BY_PID[prog].fullmatch, words[1:]))
-
-
-def _picks_by_pid(words, source):
-    """Whether a command is the awk of `ps -o pid,ppid | awk '$2==123 {print $1}'`: it keeps only
-    the processes whose pid, parent or group is one the command already has."""
-    if not re.fullmatch(r"[gmn]?awk", os.path.basename(words[0])) or not source \
-            or not source.words or os.path.basename(source.words[0]) != "ps":
-        return False
-    columns = [name.partition("=")[0] for w in source.words
-               if re.fullmatch(r"[a-z]+=?(,[a-z]+=?)+", w) for name in w.split(",")]
-    program = re.sub(r"\$\{(\w+)\}", r"$\1", next((w for w in words[1:] if "==" in w), ""))
-    rule = re.fullmatch(r"([^{}!]*)(\{[^{}]*\}\s*)?", program)  # one rule, with no negation
-    tests = [re.search(r"\$(\d+) *== *\"?(?![01]\b)\$?\w", x) for x in rule[1].split("||")] \
-        if rule else [None]
-    return all(m and columns[int(m[1]) - 1:int(m[1])] and
-               columns[int(m[1]) - 1] in ("pid", "ppid", "pgid") for m in tests)
+# They find pids. What they print for a recorded pid is found too, not recorded: its children
+# (`pgrep -P "$pid"`), its process group (`ps -o pgid= -p "$pid"`).
+_SEARCHES = ("pgrep", "pidof", "lsof", "ps")
 
 
 def _kills_search_result(commands):
@@ -3808,7 +3775,7 @@ def _kills_search_result(commands):
         held.clear()
         for c in commands:
             raw, words, prog = c.raw, c.words, os.path.basename(c.words[0])
-            branch, subs = raw.branch, any(s.found and not s.piped for s in c.subs)
+            branch, subs = raw.branch, any(s.found for s in c.subs)
             fed = subs or any(holds(text, branch) for text in raw.here)
             used = subs or any(holds(w, branch) for w in words)
             if prog == "kill":
@@ -3832,10 +3799,9 @@ def _kills_search_result(commands):
                 for name in names or ["REPLY", "MAPFILE"]:
                     assign(name, fed, branch)
             raw.fed = raw.fed or fed
-            if used or fed or _searches(words) or (raw.source and raw.source.found
-                                                   and not _picks_by_pid(words, raw.source)):
+            if used or fed or prog in _SEARCHES or raw.source and raw.source.found:
                 while raw and not raw.found:  # what it prints, a command around it prints too
-                    raw.found, raw = True, None if raw.piped else raw.outer
+                    raw.found, raw = True, raw.outer
     return False
 
 
@@ -3925,7 +3891,6 @@ class _Command:
         self.words, self.subs, self.here = words or [], subs or [], []
         self.wrappers = set(wrappers)
         self.source = self.end = self.branch = self.raw = self.outer = None
-        self.piped = False  # into another command
         self.found = self.fed = False  # it prints, or its input is, a process search's result
 
 
@@ -4131,8 +4096,8 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 branch = (base if either else branch,)
             elif t.startswith("||", i):
                 branch, either = (base,), True
-            elif c == "|" and last:
-                source, last.piped = last, True
+            elif c == "|":
+                source = last
             elif c != "(":
                 branch, either = base, False
             i += 2 if t.startswith(("&&", "||", "|&"), i) else 1
