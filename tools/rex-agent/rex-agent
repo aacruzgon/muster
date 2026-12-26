@@ -3716,7 +3716,8 @@ def last_reply(transcript):
 # pattern also matches other workers' briefs. Stop processes by a recorded pid instead.
 def kill_rule(command):
     """The name of the rule a shell command breaks, or None."""
-    for cmd in _commands(command):
+    commands = _commands(command)
+    for cmd in commands:
         prog = os.path.basename(cmd.words[0])
         if prog in ("pkill", "killall"):
             return "pkill/killall"
@@ -3729,7 +3730,113 @@ def kill_rule(command):
             return "kill $(pgrep ...)"
         if len(cmd.words) > 1 and cmd.words[-1] in ("-1", "0"):
             return "kill -1 / kill 0"
-    return None
+    return "kill of a pgrep result" if _kills_search_result(commands) else None
+
+
+_VARIABLE = re.compile(r"\$(?:\{(?:\([^)]*\))?[!=^~]*)?([A-Za-z_]\w*|[@*0-9])")  # not ${#x}, a count
+_ASSIGNED = re.compile(r"([A-Za-z_]\w*)(\[\w*\]\+?|\+)?=(.*)", re.S)
+_BY_PID = {  # the flags that pick processes by a pid the command already has, not by a search
+    "pgrep": re.compile(r"-[a-zA-Z]*[PFgs]\d*|--(parent|pidfile|pgroup|session)(=.*)?"),
+    "ps": re.compile(r"-[a-zA-Z]*p|-p.+|--p?pid(=.*)?"),
+    "lsof": re.compile(r"-[a-zA-Z]*p|-p\d.*|-p\$.*"),
+}
+
+
+_PS_VALUES = r"-\w*[CGNOUgostu]|[OUot]|--.*"  # ps's flags whose value is the next word
+
+
+def _searches(words):
+    """Whether a command looks processes up by name, pattern, port or the like."""
+    prog = os.path.basename(words[0])
+    if prog == "pgrep" and re.search(r" (-[a-zA-Z]*P ?|--parent[ =])1( |$)", " ".join(words) + " "):
+        return True  # every orphan, not a recorded process's children
+    if prog == "ps" and any(re.fullmatch(r"\d+|\$.*", w) and not re.fullmatch(_PS_VALUES, before)
+                            for before, w in zip(words, words[1:])):
+        return False  # `ps -o ppid= 123`
+    return prog == "pidof" or prog in _BY_PID and not any(map(_BY_PID[prog].fullmatch, words[1:]))
+
+
+def _picks_by_pid(words, source):
+    """Whether a command is the awk of `ps -o pid,ppid | awk '$2==123 {print $1}'`: it keeps only
+    the processes whose pid, parent or group is one the command already has."""
+    if not re.fullmatch(r"[gmn]?awk", os.path.basename(words[0])) or not source \
+            or not source.words or os.path.basename(source.words[0]) != "ps":
+        return False
+    columns = [name.partition("=")[0] for w in source.words
+               if re.fullmatch(r"[a-z]+=?(,[a-z]+=?)+", w) for name in w.split(",")]
+    program = re.sub(r"\$\{(\w+)\}", r"$\1", next((w for w in words[1:] if "==" in w), ""))
+    rule = re.fullmatch(r"([^{}!]*)(\{[^{}]*\}\s*)?", program)  # one rule, with no negation
+    tests = [re.search(r"\$(\d+) *== *\"?(?![01]\b)\$?\w", x) for x in rule[1].split("||")] \
+        if rule else [None]
+    return all(m and columns[int(m[1]) - 1:int(m[1])] and
+               columns[int(m[1]) - 1] in ("pid", "ppid", "pgid") for m in tests)
+
+
+def _kills_search_result(commands):
+    """Whether a `kill` among COMMANDS (from _commands, in the order they run) takes its pids from
+    a process search earlier in the same command line, through a variable, an array, a `for` or a
+    `read`. A variable given another value since (`$!`, a pid file) is no longer the search's,
+    in the branch that gave it one and, unless that was conditional, after it.
+
+    Not followed: a file (`pgrep x > f; kill $(cat f)`), a function's arguments, and what one turn
+    of a loop leaves for the next."""
+    if not any(os.path.basename(c.words[0]) == "kill" for c in commands):
+        return False
+    held = {}  # a variable with a search's result -> the branches that gave it another value since
+
+    def holds(text, branch):
+        for name in _VARIABLE.findall(text) if held else ():
+            given = held.get(name if name[0].isalpha() or name[0] == "_" else "@")
+            if given is not None:
+                at = branch
+                while at is not None and not any(at is b for b in given):
+                    at = at[0]
+                if at is None:
+                    return True
+        return False
+
+    def assign(name, found, branch, adds=False):
+        if found:
+            held[name] = []
+        elif name in held and not adds:
+            if branch is None:
+                del held[name]
+            else:
+                held[name].append(branch)
+
+    for _ in range(2):  # twice: the `done < <(pgrep x)` that feeds a `read` comes after it
+        held.clear()
+        for c in commands:
+            raw, words, prog = c.raw, c.words, os.path.basename(c.words[0])
+            branch, subs = raw.branch, any(s.found and not s.piped for s in c.subs)
+            fed = subs or any(holds(text, branch) for text in raw.here)
+            used = subs or any(holds(w, branch) for w in words)
+            if prog == "kill":
+                if used and words[1:2] not in (["-0"], ["-l"], ["-L"]) and words[1:3] != ["-s", "0"]:
+                    return True
+            elif prog in ("declare", "typeset", "local", "export", "readonly"):
+                for m in filter(None, map(_ASSIGNED.match, words[1:])):
+                    assign(m[1], holds(m[3], branch) or subs and re.search(r"\$\(|`", m[3]), branch,
+                           bool(m[2]))
+            elif prog in ("for", "select") and len(words) > 1:
+                assign(words[1], used or not words[2:] and holds("$@", branch), branch)
+            elif prog == "set" and any(not w.startswith("-") for w in words[1:]):
+                assign("@", used, branch)
+            elif prog in ("read", "mapfile", "readarray"):
+                above = raw  # what feeds it, or the loop or the `sh -c` it is in
+                while above and not fed:
+                    fed = (above.source and above.source.found) or above.end and (
+                        above.end.fed or any(holds(text, above.branch) for text in above.end.here))
+                    above = above.outer
+                names = [w for w in words[1:] if re.fullmatch(r"[A-Za-z_]\w*", w)]
+                for name in names or ["REPLY", "MAPFILE"]:
+                    assign(name, fed, branch)
+            raw.fed = raw.fed or fed
+            if used or fed or _searches(words) or (raw.source and raw.source.found
+                                                   and not _picks_by_pid(words, raw.source)):
+                while raw and not raw.found:  # what it prints, a command around it prints too
+                    raw.found, raw = True, None if raw.piped else raw.outer
+    return False
 
 
 # Workers run as tabs in the orchestrator's Rex session, and Rex's SessionStart hook tells
@@ -3807,11 +3914,19 @@ class _OutOfTime(BaseException):
 
 class _Command:
     """One simple command: its words, the commands its $( ) and backticks run, its here-strings,
-    and the wrappers that run it."""
+    and the wrappers that run it.
+
+    The rest is for _kills_search_result. As read: `source`, the command piped into it; `end`, the
+    `done` of the loop it opens; `branch`, None or (the branch around it,), which what always runs
+    after it shares or is inside. _unwrap_all sets `raw`, the command as it was read, on what it
+    really runs, and `outer` on the raw commands of a text: the command that runs the text."""
 
     def __init__(self, words=None, subs=None, wrappers=()):
         self.words, self.subs, self.here = words or [], subs or [], []
         self.wrappers = set(wrappers)
+        self.source = self.end = self.branch = self.raw = self.outer = None
+        self.piped = False  # into another command
+        self.found = self.fed = False  # it prints, or its input is, a process search's result
 
 
 def _read_quoted(t, i, close, substitute):
@@ -3832,14 +3947,18 @@ def _read_quoted(t, i, close, substitute):
     return "".join(out), i + 1
 
 
-def _read_shell(t, i, closer, out, data=False):
+def _read_shell(t, i, closer, out, data=False, branch=None):
     """Reads shell text from t[i] up to `closer` (None: the end; ")" or "`": a substitution), adds
-    to out each simple command, those of its substitutions and of a heredoc into a shell, and
-    returns the index after the closer. With `data` (an array's words) only those run."""
+    to out, in the order they run, each simple command, those of its substitutions and of a heredoc
+    into a shell, and returns the index after the closer. With `data` (an array's words) only those
+    run. BRANCH is the one the text is in."""
     cmd, word, redirect, depth = _Command(), None, None, 0
     line, heredocs = [], []  # this line's commands, and the heredocs that start after it
     closing = {}  # a heredoc's closing word -> where its next closing line starts, or None
     cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
+    last = source = None  # the command before, and the one whose output the next one reads
+    base, either = branch, False  # the branch of this list's first command; whether it has a ||
+    blocks = []  # the open if, loop and case: (base, branch, the command that opens it)
     # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
     ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
 
@@ -3847,7 +3966,7 @@ def _read_shell(t, i, closer, out, data=False):
         return all(cmd.words[k] in _KEYWORDS for k in range(n))
 
     def end_word():
-        nonlocal cmd, word, redirect, cases, pattern, test
+        nonlocal cmd, word, redirect, cases, pattern, test, base, branch
         if word is not None:
             if redirect == "<<<":
                 cmd.here.append(word)
@@ -3860,21 +3979,50 @@ def _read_shell(t, i, closer, out, data=False):
                     test = True
                 elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(len(cmd.words) - 3):
                     cases, pattern, cmd = cases + 1, True, _Command()
+                    blocks.append((base, branch, None))
                 elif word == "esac" and cases and begins(len(cmd.words) - 1):
                     cases, pattern = cases - 1, False
+                    if blocks:
+                        base, branch, _ = blocks.pop()
             word = redirect = None
 
     def end_command():
-        nonlocal cmd, redirect
+        """Whether there was one."""
+        nonlocal cmd, redirect, last, source, base, branch
         end_word()
         redirect = None
-        if cmd.words or cmd.here:
-            line.append(cmd)
-        cmd = _Command()
+        ended, cmd = cmd, _Command()
+        if not (ended.words or ended.here):
+            return False
+        ended.source, source = source, None
+        opened = False
+        for w in ended.words:
+            if w in ("then", "else", "elif", "do") and blocks:
+                base = branch = (blocks[-1][1],)
+            elif w in ("if", "while", "until", "for", "select"):
+                if not opened:
+                    ended.branch, opened = branch, True
+                blocks.append((base, branch, ended))
+                base = branch = (branch,)
+            elif w in ("fi", "done", "}"):
+                ended.source = last  # what it prints, for a pipe: the last command's, at least
+                if w != "}" and blocks:
+                    base, branch, opener = blocks.pop()
+                    if opener:
+                        opener.end = ended
+            if w not in _KEYWORDS:
+                break
+        if not opened:
+            ended.branch = branch
+        last = ended
+        line.append(ended)
+        if not data:
+            out.append(ended)
+        return True
 
-    def substitute(text, start, skip, close):
+    def substitute(text, start, skip, close, data=False):
         inner = []
-        end = _read_shell(text, start + skip, close, inner)
+        end = _read_shell(text, start + skip, close, inner, data, branch)
         out.extend(inner)
         cmd.subs.extend(inner)
         return end
@@ -3896,6 +4044,8 @@ def _read_shell(t, i, closer, out, data=False):
         if pattern and c in "(|)\n":
             if c == ")":  # the pattern's end: its words ran nothing
                 cmd, pattern = _Command(), False
+                if blocks:
+                    base = branch = (blocks[-1][1],)
                 i += 1
                 continue
             if not (c == "\n" and heredocs):  # a separator between a pattern's words
@@ -3929,7 +4079,9 @@ def _read_shell(t, i, closer, out, data=False):
             end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
             i = end.start() if end else len(t)
         elif c == "(" and word and word.endswith("="):  # NAME=( ... )
-            i = _read_shell(t, i + 1, ")", out, data=True)
+            j = substitute(t, i, 1, ")", data=True)
+            add(t[i:j])
+            i = j
         elif c in "<>" or t.startswith("&>", i):
             op = _REDIRECT.match(t, i)[0]
             if word is not None and word.isdigit():
@@ -3949,7 +4101,8 @@ def _read_shell(t, i, closer, out, data=False):
             else:
                 redirect = op
         elif c == "\n":
-            end_command()
+            if end_command():  # else the list goes on, after a && or a |
+                branch, either = base, False
             i += 1
             # Asked once for the line, however many heredocs it opens.
             fed = heredocs and any(_reads_stdin_as_script(c) for c in _unwrap_all(line))
@@ -3959,14 +4112,11 @@ def _read_shell(t, i, closer, out, data=False):
                 body = t[i:end.start() if end else len(t)]
                 i = end.end() if end else len(t)
                 if fed:
-                    _read_shell(body, 0, None, out)
+                    _read_shell(body, 0, None, out, branch=branch)
                 elif not quoted:  # its substitutions run, as no later command's words
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
-                                 _read_shell(text, start + skip, close, out))
-            heredocs = []
-            if not data:
-                out.extend(line)
-            line = []
+                                 _read_shell(text, start + skip, close, out, branch=branch))
+            heredocs, line = [], []
         elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
             end_command()
             pattern = True
@@ -3977,14 +4127,20 @@ def _read_shell(t, i, closer, out, data=False):
             elif c == ")" and depth:
                 depth -= 1
             end_command()
-            i += 1
+            if t.startswith("&&", i):
+                branch = (base if either else branch,)
+            elif t.startswith("||", i):
+                branch, either = (base,), True
+            elif c == "|" and last:
+                source, last.piped = last, True
+            elif c != "(":
+                branch, either = base, False
+            i += 2 if t.startswith(("&&", "||", "|&"), i) else 1
         else:  # a run of plain characters at once: a word built one by one is copied each time
             plain = _PLAIN.match(t, i)
             add(plain[0] if plain else c)
             i += len(plain[0]) if plain else 1
     end_command()
-    if not data:
-        out.extend(line)
     return i
 
 
@@ -4038,7 +4194,7 @@ def _unwrap(cmd, wrappers=()):
     _unwrapped += 1
     if _unwrapped > _MOST_COMMANDS:
         raise RecursionError("too many commands to read")
-    seg, wrapped, own, seen = cmd.words, None, 0, set(wrappers)
+    seg, wrapped, own, seen, assigned = cmd.words, None, 0, set(wrappers), []
     while seg:
         word = seg[0]
         name = os.path.basename(word)
@@ -4064,6 +4220,7 @@ def _unwrap(cmd, wrappers=()):
         elif _takes_next(word, _WRAPPER_VALUES.get(wrapped, ())) and word != "-arm64e":
             seg = seg[2:]
         elif _ASSIGNMENT.match(word) or word.startswith("-"):
+            assigned += [word] if word[0] != "-" else []
             seg = seg[1:]
         elif own:
             own, seg = own - 1, seg[1:]
@@ -4071,8 +4228,8 @@ def _unwrap(cmd, wrappers=()):
             seg = seg[1:]
         else:
             break
-    if not seg:
-        return []
+    if not seg:  # assignments alone, given as the command that does the same
+        return [_Command(["declare"] + assigned, cmd.subs, seen)] if assigned else []
     prog = os.path.basename(seg[0])
     if prog in _SHELL_PROGRAMS:
         script = _shell_script(seg)
@@ -4111,7 +4268,19 @@ def _unwrap(cmd, wrappers=()):
 
 
 def _unwrap_all(commands, wrappers=()):
-    return [c for cmd in commands for c in _unwrap(cmd, wrappers)]
+    out = []
+    for cmd in commands:
+        for c in _unwrap(cmd, wrappers):
+            if c.raw is None:
+                c.raw = cmd
+            else:  # from a text that cmd runs
+                top = c.raw
+                while top.outer and top is not cmd:
+                    top = top.outer
+                if top is not cmd:
+                    top.outer = cmd
+            out.append(c)
+    return out
 
 
 def _commands(command, wrappers=None):
