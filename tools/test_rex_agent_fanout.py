@@ -856,6 +856,18 @@ class LoopTest(Base):
                 self.assertTrue(self.look(f))
                 self.assertEqual((f["workers"], self.closed, len(self.told)), ([], [], told))
 
+    def test_the_lock_is_one_names_alone(self):
+        with self.ra.spawn_lock("fan-p-1") as one, self.ra.spawn_lock("fan-p-2") as other:
+            self.assertEqual((one, other), (True, True))
+
+    def test_whoever_stopped_it_isnt_told_when_nothing_is_left_claimed(self):
+        def stop(signals):
+            open(os.path.join(self.ra.fanout_dir("p"), "stop-asked"), "w").close()
+            signals[self.ra.signal.SIGTERM]()
+
+        self.run_loop(self.fanout(), stop)
+        self.assertEqual(self.told, [])
+
     def test_looks_at_whether_it_runs_neither_stop_it_starting_nor_see_each_other(self):
         self.fanout()
         done, seen = [], []
