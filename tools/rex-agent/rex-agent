@@ -4063,6 +4063,15 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
     # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
     ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
 
+    test_end = -1  # where the next `]]` is, len(t) if there is none: one search serves every `[[`
+
+    def test_ends():
+        nonlocal test_end
+        if test_end < i:
+            found = _TEST_END.search(t, i)
+            test_end = found.start() if found else len(t)
+        return test_end < len(t)
+
     def begins(n):  # whether the first n words are all keywords
         return all(cmd.words[k] in _KEYWORDS for k in range(n))
 
@@ -4076,7 +4085,7 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 if word == "]]":
                     test = False
                 elif (word == "[[" and t.endswith("[[", 0, i) and not t.endswith("\\[[", 0, i)
-                      and begins(len(cmd.words) - 1) and _TEST_END.search(t, i)):
+                      and begins(len(cmd.words) - 1) and test_ends()):
                     test = True
                 elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(len(cmd.words) - 3):
                     cases, pattern, cmd = cases + 1, True, _Command()
@@ -4265,12 +4274,23 @@ def _ssh_command(words):
     return words[options_skipped(options_skipped(1) + 1):]
 
 
+def _program(word):
+    """The name of the program WORD runs; $SHELL for `${SHELL:-/bin/sh}`."""
+    return "$SHELL" if re.match(r"\$\{SHELL:?[-=]", word) else os.path.basename(word)
+
+
 def _reads_stdin_as_script(cmd):
     """Whether this (unwrapped) command is a shell, here or over ssh, that runs what it is fed."""
-    prog, stdin = os.path.basename(cmd.words[0]), ("/dev/stdin", "/dev/fd/0")
+    prog, stdin = _program(cmd.words[0]), ("/dev/stdin", "/dev/fd/0")
     if prog == "ssh":
         return not _ssh_command(cmd.words)
-    if prog in ("su", "at", "batch"):  # _unwrap reads `su -c TEXT`
+    if prog == "su":  # _unwrap reads `su -c TEXT`
+        return True
+    if prog in ("at", "batch"):  # unless it lists, removes or prints jobs, or reads a file
+        for k, word in enumerate(cmd.words[1:], 2):
+            flag = re.match(r"-[bmMvk]*([cdflrV])(.*)", word)
+            if flag:  # `-f /dev/stdin` reads what it is fed all the same
+                return flag[1] == "f" and (flag[2] or " ".join(cmd.words[k:k + 1])) in stdin
         return True
     if prog in (".", "source"):
         return cmd.words[1:2] in [[x] for x in stdin]
@@ -4297,20 +4317,14 @@ def _short_flags(word, flag):
 
 def _shell_script(words):
     """The TEXT of `sh -c TEXT`, or None."""
-    for k in range(1, len(words)):
-        if words[k] in ("-", "--"):
-            return None  # the end of its flags: what follows is a script file
-        if _short_flags(words[k], "c"):
-            rest = words[k + 1:]
-            while rest and rest[0][:1] in ("-", "+"):
-                if rest[0] in ("-", "--"):
-                    rest = rest[1:]
-                    break
-                rest = rest[2 if _SHELL_VALUES.fullmatch(rest[0]) else 1:]
-            return rest[0] if rest else None
-        if not words[k].startswith(("-", "+")) and not _SHELL_VALUES.fullmatch(words[k - 1]):
-            return None  # a script file: what follows are its arguments
-    return None
+    k, asked = 1, False
+    while k < len(words) and words[k][:1] in ("-", "+"):
+        if words[k] in ("-", "--"):  # the end of its flags
+            k += 1
+            break
+        asked = asked or _short_flags(words[k], "c")
+        k += 2 if _SHELL_VALUES.fullmatch(words[k]) else 1
+    return words[k] if asked and k < len(words) else None  # else a script file, or stdin
 
 
 def _python_script(words):
@@ -4348,54 +4362,59 @@ def _unwrap(cmd, wrappers=()):
     _unwrapped += 1
     if _unwrapped > _MOST_COMMANDS:
         raise RecursionError("too many commands to read")
-    seg, wrapped, own, seen, assigned = cmd.words, None, 0, set(wrappers), []
+    wrapped, own, seen, assigned = None, 0, set(wrappers), []
+    words, i = list(cmd.words), 0  # an index: a copy at each word takes the square of their number
     as_text = False  # after `orb -s`: a shell there reads the words that follow its flags
     sudo_shell = only_asks = False
-    while seg:
-        word = seg[0]
+    while i < len(words):
+        word, after = words[i], words[i + 1:i + 2]
         name = os.path.basename(word)
         if wrapped in ("sudo", "doas") and _SUDO_SHELL.match(word):
             sudo_shell = True
         elif wrapped in ("parallel", "orb") and word in _ONLY_ASKS:
             only_asks = True
         if as_text and not word.startswith("-"):
-            return _commands(" ".join(seg), seen)
+            return _commands(" ".join(words[i:]), seen)
         if name in ("orb", "orbctl"):  # runs a command in an OrbStack machine
-            wrapped, seg = "orb", seg[2 if seg[1:2] and seg[1] in ("run", "exec", "shell") else 1:]
+            wrapped, i = "orb", i + (2 if after and after[0] in ("run", "exec", "shell") else 1)
             seen.add("orb")
         elif wrapped == "orb" and re.fullmatch(r"--shell(=(?i:true|t|1))?|-p*s.*", word):
-            as_text, more = True, "" if word[1] == "-" else word[1:].replace("s", "", 1)
-            seg = (["-" + more] if more else []) + seg[1:]  # -sm NAME is -s -m NAME
+            as_text, more = True, "" if word[1] == "-" else word[1:].lstrip("ps")
+            if more:  # -sm NAME is -s -m NAME
+                words[i] = "-" + more
+            else:
+                i += 1
         elif name in _WRAPPERS:
-            wrapped, own, seg = name, _WRAPPER_ARGS.get(name, 0), seg[1:]
+            wrapped, own, i = name, _WRAPPER_ARGS.get(name, 0), i + 1
             seen.add(name)
-        elif seg[:2] == ["uv", "run"]:
-            wrapped, own, seg = "uv", 0, seg[2:]
+        elif word == "uv" and after == ["run"]:
+            wrapped, own, i = "uv", 0, i + 2
         elif word == "function":
-            seg = seg[2:]
+            i += 2
         elif wrapped == "env" and re.match(r"--split-string|-[iv0]*S", word):
             text = word.partition("=" if word.startswith("--") else "S")[2]
-            rest = seg[1:]
+            rest = words[i + 1:]
             if not text and rest:
                 text, rest = rest[0], rest[1:]
             return _commands(" ".join([text] + [shlex.quote(x) for x in rest]), seen)
-        elif wrapped == "coproc" and seg[1:2] and seg[1] in _KEYWORDS:  # its NAME
-            seg = seg[1:]
+        elif wrapped == "coproc" and after and after[0] in _KEYWORDS:  # its NAME
+            i += 1
         elif wrapped == "command" and re.fullmatch(r"-p*[vV][pvV]*", word):
             return []  # `command -v NAME` only looks NAME up
         elif wrapped == "flock" and word in ("-c", "--command"):
-            return _commands(" ".join(seg[1:2]), seen)
+            return _commands(" ".join(after), seen)
         elif _takes_next(word, _WRAPPER_VALUES.get(wrapped, ())) and word != "-arm64e":
-            seg = seg[2:]
+            i += 2
         elif _ASSIGNMENT.match(word) or word.startswith("-"):
             assigned += [word] if word[0] != "-" else []
-            seg = seg[1:]
+            i += 1
         elif own:
-            own, seg = own - 1, seg[1:]
+            own, i = own - 1, i + 1
         elif wrapped and re.fullmatch(r"[0-9.]+[smhd]?", word) and word != ".":
-            seg = seg[1:]
+            i += 1
         else:
             break
+    seg = words[i:]
     if not seg:  # assignments alone, given as the command that does the same
         out = [_Command(["declare"] + assigned, cmd.subs, seen)] if assigned else []
         # With no command, these start a shell, and `parallel` runs the lines it is fed.
@@ -4404,7 +4423,7 @@ def _unwrap(cmd, wrappers=()):
                 or wrapped == "systemd-run" and {"-S", "--shell"} & set(cmd.words)):
             out += _unwrap(_Command(["sh"], cmd.subs), seen)
         return out
-    prog = os.path.basename(seg[0])
+    prog = _program(seg[0])
     if prog in _SHELL_PROGRAMS:
         script = _shell_script(seg)
         if script is not None:
@@ -4413,8 +4432,9 @@ def _unwrap(cmd, wrappers=()):
         for k, word in enumerate(seg):
             if re.fullmatch(r"-[a-zA-Z]*c|--(?:session-)?command", word):
                 return _commands(" ".join(seg[k + 1:k + 2]), seen)
-            if word.startswith(("--command=", "--session-command=")):
-                return _commands(word.partition("=")[2], seen)
+            glued = re.match(r"-[flmpP]*c|--(?:session-)?command=", word)  # `su -c'TEXT'`
+            if glued:
+                return _commands(word[glued.end():], seen)
     elif prog == "eval":
         return _commands(" ".join(seg[1:]), seen)
     elif prog == "trap":
@@ -4423,10 +4443,10 @@ def _unwrap(cmd, wrappers=()):
     elif prog == "alias":
         return [c for x in seg[1:] for c in _commands(x.partition("=")[2], seen)]
     elif prog == "watch":  # runs its words through a shell
-        rest = seg[1:]
-        while rest and rest[0].startswith("-"):
-            rest = rest[2 if rest[0] in ("-n", "--interval", "-q", "--equexit") else 1:]
-        return _commands(" ".join(rest), seen)
+        k = 1
+        while k < len(seg) and seg[k].startswith("-"):
+            k += 2 if seg[k] in ("-n", "--interval", "-q", "--equexit") else 1
+        return _commands(" ".join(seg[k:]), seen)
     me = _Command(seg, cmd.subs, seen)
     out = [me]
     if prog == "ssh":
