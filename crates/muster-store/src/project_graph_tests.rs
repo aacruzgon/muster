@@ -510,6 +510,32 @@ fn a_task_whose_links_were_cut_short_is_read_again() {
 }
 
 #[test]
+fn chains_cut_in_the_project_and_elsewhere_at_once_are_both_said() {
+    let mut board = Board::default();
+    board.task("p-100", Ready);
+    for n in 101..=200 {
+        board.task(&format!("p-{n}"), Waiting);
+        board.task(&format!("q-{n}"), Waiting);
+        board.blocks(&format!("p-{}", n - 1), &format!("p-{n}"));
+        let before = if n == 101 { "p" } else { "q" };
+        board.blocks(&format!("{before}-{}", n - 1), &format!("q-{n}"));
+    }
+    // More links than one read holds, so the project's own chain is followed a link at a time.
+    for from in 1..=20 {
+        board.task(&format!("p-{from}"), Waiting);
+        for to in from + 1..=20 {
+            board.blocks(&format!("p-{from}"), &format!("p-{to}"));
+        }
+    }
+    let limits = Limits {
+        tasks: 300,
+        links: 50,
+    };
+    let graph = board.asked(&[Ready], 0, limits);
+    assert!(graph.truncated && graph.chains_truncated);
+}
+
+#[test]
 fn what_is_held_up_past_the_graph_is_followed_for_as_many_tasks_as_it_may_hold() {
     let mut board = Board::default();
     board.task("p-1", Ready);
