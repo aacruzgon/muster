@@ -112,10 +112,10 @@ impl SearchGate {
     }
 }
 
-/// One pool for `list`, `show` with notes or events, and a project's graph. At 32 clients these pages can take
-/// `musterd` to its 368M limit even with the 4 MiB cut (GitHub #464). The store measures a
-/// page inside the snapshot that reads it, so the route treats any such page as potentially
-/// large, even with a limit of one. A plain `show` reads no page and takes no turn.
+/// One pool for `list`, `show` with notes or events, and a project's graph. At 32 clients these
+/// pages can take `musterd` to its 368M limit even with the 4 MiB cut (GitHub #464). The store
+/// measures a page inside the snapshot that reads it, so the route treats any such page as
+/// potentially large, even with a limit of one. A plain `show` reads no page and takes no turn.
 #[derive(Debug)]
 pub(crate) struct PageGate(Semaphore);
 

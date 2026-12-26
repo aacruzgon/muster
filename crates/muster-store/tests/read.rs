@@ -2072,8 +2072,8 @@ fn a_project_graph_is_bounded_in_size_and_time() {
         };
         project(&server, "big").await;
         // 2,100 open tasks and 2,400 closed ones, each blocking the next few; an epic over 60
-        // and one over 2,399. The last 11 open ones are deferred, and the most urgent. 80 tasks are blocked for 1 MiB of reason each: 80 MiB, past
-        // what one reply may hold.
+        // and one over 2,399. The last 11 open ones are deferred, and the most urgent. 80 tasks
+        // are blocked for 1 MiB of reason each: 80 MiB, past what one reply may hold.
         for (from, to) in [(1, 1500), (1500, 3000), (3000, 4501)] {
             server
                 .sql(&format!(
