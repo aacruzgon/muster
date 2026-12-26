@@ -28,7 +28,7 @@
  ◌ openapi.yaml regenerated · claimed, report only
  claimed = the worker's report says so; verified = an
  audit, test or check outside the worker: not
- recorded per criterion until procedures
+ recorded per criterion
 
  PROVENANCE  ● Muster saw it · ◌ an agent says so
  11:02 ● created · mac:alancruz-ad

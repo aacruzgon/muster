@@ -11,7 +11,7 @@ use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::focus::Focus;
 use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
-use muster_ui::screens::{Screen, inbox};
+use muster_ui::screens::{Screen, graph, inbox};
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png, render_png_with};
@@ -781,5 +781,91 @@ fn overview_deferral_dates_on_the_horizon() {
         ),
     ] {
         check_snapshot(name, &s, &in_new_york(screen, size, Mode::Light));
+    }
+}
+
+/// Procedures (docs/procedures.md, "The UI"): the queue with what a run waits for first, the
+/// orchestrator's band with a question for it, strips with their runs' ladders, and a run on
+/// the horizon that sat at a step.
+#[test]
+fn overview_procedures() {
+    for (name, size, mode) in [
+        (
+            "overview-procedures-2400x1600-light",
+            (2400, 1600),
+            Mode::Light,
+        ),
+        ("narrow-procedures-760x1600-dark", (760, 1600), Mode::Dark),
+    ] {
+        check(name, "procedures", Screen::Overview, size, mode);
+    }
+}
+
+/// The graph's badges, the answer a run waits for on you, and an audit beside the task it
+/// serves.
+#[test]
+fn graph_procedures() {
+    for (name, size, mode) in [
+        ("graph-procedures-2400x1600-dark", (2400, 1600), Mode::Dark),
+        (
+            "graph-procedures-narrow-760x1600-light",
+            (760, 1600),
+            Mode::Light,
+        ),
+    ] {
+        check(name, "procedures", Screen::Graph, size, mode);
+    }
+}
+
+/// The runs by step (`g`), a column a step, and their text form.
+#[test]
+fn graph_by_step() {
+    let s = fixture("procedures");
+    let options = graph::Options {
+        laid_out: graph::LaidOut::Steps,
+        ..graph::Options::default()
+    };
+    for (name, size, mode) in [
+        ("graph-by-step-2400x1600-light", (2400, 1600), Mode::Light),
+        ("graph-by-step-1820x1400-dark", (1820, 1400), Mode::Dark),
+        (
+            "graph-by-step-narrow-760x1600-light",
+            (760, 1600),
+            Mode::Light,
+        ),
+    ] {
+        let r = render(Screen::Graph, size, mode);
+        check_drawn(name, &s, &r, |model, canvas| {
+            graph::draw_with(model, canvas, Screen::Graph, &options);
+        });
+    }
+}
+
+/// A task's ladder from its run: in its second audit, and one whose merge broke the run.
+#[test]
+fn task_detail_procedures() {
+    for (name, task, size, mode) in [
+        (
+            "task-run-2400x1600-dark",
+            "mus-91",
+            (2400, 1600),
+            Mode::Dark,
+        ),
+        (
+            "task-run-narrow-760x1600-light",
+            "mus-91",
+            (760, 1600),
+            Mode::Light,
+        ),
+        (
+            "task-run-breached-1820x1400-light",
+            "uwb-148",
+            (1820, 1400),
+            Mode::Light,
+        ),
+    ] {
+        let mut r = render(Screen::Overview, size, mode);
+        r.focus = Some(Focus::Task(task.parse().unwrap()));
+        check_render(name, "procedures", &r);
     }
 }

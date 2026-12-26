@@ -13,15 +13,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    AgentList, DoctorReport, HistoryView, InboxPage, MAX_TASKS, MachineList, NoticeView,
-    ProjectList, ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
+    AgentList, DefinitionView, DoctorReport, HistoryView, InboxPage, MAX_TASKS, MachineList,
+    NoticeView, ProcedureView, ProjectList, ProjectView, PushView, ServerStatus, TaskDetail,
+    TaskList, TaskView,
 };
 use muster_core::doctor::MACHINES_HEARD_WITHIN;
-use muster_core::{AgentId, ExitCode, NoticeNumber, Revision, Status, TaskId};
+use muster_core::{AgentId, ExitCode, NoticeNumber, ProjectKey, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::frontier::GraphRead;
 use crate::metrics::Scrape;
+use crate::runs;
 
 /// The snapshot file's shape version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -54,8 +56,13 @@ pub struct Snapshot {
     pub tasks: Vec<TaskView>,
     /// `GET /v1/ready`: the tasks the server's readiness rule finds ready.
     pub ready: Vec<TaskId>,
-    /// `GET /v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a
-    /// person: their links and notes.
+    /// The definitions that the tasks' runs pinned, `GET
+    /// /v1/projects/{key}/procedures/{name}?version=N`: the order of a run's steps, and what
+    /// each waits for. A version never changes, so each is read once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procedures: Vec<ProcedureView>,
+    /// `GET /v1/tasks/{id}?notes=true` for each claimed task and each one that needs you
+    /// ([`runs::needs_you`]): their links and notes.
     pub details: Vec<TaskDetail>,
     /// The tasks among those whose notes and links this poll didn't read, as they stayed
     /// busy, each with when the ones in `details` were read; none when `details` has none.
@@ -436,6 +443,7 @@ impl Snapshot {
             projects: Vec::new(),
             tasks: Vec::new(),
             ready: Vec::new(),
+            procedures: Vec::new(),
             details: Vec::new(),
             busy_notes: BTreeMap::new(),
             doctor: None,
@@ -507,6 +515,7 @@ impl Snapshot {
             }
             busy_notes.insert(task.id.clone(), read_at);
         }
+        let procedures = definitions(client, &tasks.tasks, &previous.procedures);
         let metrics = client.read_metrics().ok();
         let agents = Answer::of(client.read("/agents", &[]));
         let since = now
@@ -523,6 +532,7 @@ impl Snapshot {
             projects: projects.projects,
             tasks: tasks.tasks,
             ready: ready.tasks.into_iter().map(|t| t.id).collect(),
+            procedures,
             details,
             busy_notes,
             doctor: Some(doctor),
@@ -537,6 +547,30 @@ impl Snapshot {
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
+    }
+
+    /// Version `version` of `project`'s procedure `name`, when it was read.
+    pub fn definition(
+        &self,
+        project: &ProjectKey,
+        name: &str,
+        version: u32,
+    ) -> Option<&DefinitionView> {
+        self.procedures
+            .iter()
+            .find(|p| p.version == version && p.name == name && p.project == *project)
+            .map(|p| &p.definition)
+    }
+
+    /// The tasks that wait on no other as far as the server says: those it lists as ready, and
+    /// those that aren't only because their run waits at a gate ([`runs::gate`]).
+    pub fn unblocked(&self) -> Vec<TaskId> {
+        let gated = self
+            .tasks
+            .iter()
+            .filter(|t| t.status.known() == Some(&Status::Open) && runs::gate(self, t).is_some())
+            .map(|t| t.id.clone());
+        self.ready.iter().cloned().chain(gated).collect()
     }
 
     /// Whether the server's ready list may have been cut: it gives [`MAX_TASKS`] at most, ends
@@ -608,17 +642,45 @@ impl Snapshot {
     }
 }
 
-/// Whether the screens need a task's notes and links: it is claimed, or it waits on a
-/// person.
+/// Whether the screens need a task's notes and links: it is claimed, or it needs you.
 fn watched(task: &TaskView) -> bool {
-    match task.status.known() {
-        Some(Status::InProgress) => true,
-        Some(Status::Blocked) => task
-            .blocked
-            .as_ref()
-            .is_some_and(|b| b.on == muster_core::BlockedOn::Person),
-        _ => false,
+    task.status.known() == Some(&Status::InProgress) || runs::needs_you(task)
+}
+
+/// The most definitions read in one poll: a request each, the first time. The live runs' come
+/// first, and the rest follow with the next polls.
+const DEFINITIONS: usize = 8;
+
+/// The definitions that the runs of `tasks` pinned: those of `held`, and what is missing read
+/// from `client`. One that can't be read is asked for again by the next poll, and the screens
+/// say meanwhile that its steps aren't known, so it never costs the poll its other answers.
+fn definitions(client: &Client, tasks: &[TaskView], held: &[ProcedureView]) -> Vec<ProcedureView> {
+    let mut out = held.to_vec();
+    let mut missing: Vec<(bool, &ProjectKey, &str, u32)> = tasks
+        .iter()
+        .filter_map(|t| {
+            let run = t.procedure.as_ref()?;
+            let project = &t.id.project;
+            let known = held
+                .iter()
+                .any(|p| p.version == run.version && p.name == run.name && p.project == *project);
+            let ended = runs::live(t).is_none();
+            (!known).then_some((ended, project, run.name.as_str(), run.version))
+        })
+        .collect();
+    missing.sort_unstable();
+    let mut asked = BTreeSet::new();
+    missing.retain(|(_, project, name, version)| asked.insert((*project, *name, *version)));
+    for (_, project, name, version) in missing.into_iter().take(DEFINITIONS) {
+        let path = format!("/projects/{project}/procedures/{name}");
+        match client.read(&path, &[("version", version.to_string().as_str())]) {
+            Ok(definition) => out.push(definition),
+            // No turn for this one is none for the next.
+            Err(e) if is_busy(&e) => break,
+            Err(_) => {}
+        }
     }
+    out
 }
 
 #[cfg(test)]

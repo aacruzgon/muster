@@ -20,7 +20,8 @@
 //!   without a person's touch: learned from the lane's history, as DESIGN.md P10 asks.
 //! - **Track record**: the tasks held (now or last) by agents of its kind and model in its
 //!   role, over 30 days ([`crate::focus::record`]): closed done, released, expired, taken
-//!   back, and for work, the audits its closes were due. A close is audited when an audit
+//!   back, and for work, the audits its closes were due. A close that followed a procedure is
+//!   audited when its run says so ([`runs::audited`]). Any other is audited when an audit
 //!   task links to it ([`focus::linked_audits`]); one that names its pull request in its
 //!   holders' notes, with none linked, is a **missed audit**, counted as a failure; one
 //!   whose work went up before audit tasks began ([`focus::before_audit_tasks`]) has no
@@ -36,6 +37,7 @@ use crate::focus::{self, Make, Role};
 use crate::markdown;
 use crate::metrics::Scrape;
 use crate::model::{Model, Yours};
+use crate::runs;
 use crate::snapshot::Snapshot;
 
 /// How far back the heartbeat looks.
@@ -487,6 +489,19 @@ fn audits(
     notes: &[NoteView],
     began: Option<Timestamp>,
 ) {
+    // A run says itself whether its audit passed: that one isn't linked, and the merge gate
+    // asked for it.
+    if let Some(passed) = runs::audited(&s.tasks, t) {
+        r.judged += 1;
+        r.due += 1;
+        if passed {
+            r.audited += 1;
+            r.passed += 1;
+        } else {
+            r.missed += 1;
+        }
+        return;
+    }
     let Some(links) = focus::links_of(s, &t.id) else {
         r.unjudged += 1;
         return;

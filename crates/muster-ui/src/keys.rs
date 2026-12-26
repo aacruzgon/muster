@@ -95,6 +95,8 @@ pub(crate) enum Does {
     ReadAll,
     /// Groups the agents another way.
     Group,
+    /// Lays the runs out by the step they are at, or shows the graph again.
+    ByStep,
     /// Draws the graph a hop further.
     MoreHops,
     /// Draws it a hop less far.
@@ -174,7 +176,7 @@ const ALWAYS: &[On] = &[
 ];
 
 /// Every key but the views' own, which are [`TABS`]'s. A key has one meaning in one place.
-const KEYS: [Key; 24] = [
+const KEYS: [Key; 25] = [
     key("t", &['t'], Does::TextForm, "text form", EVERY),
     key("r", &['r'], Does::ReadNow, "read now", EVERY),
     key("q", &[QUIT], Does::Quit, "quit", ALWAYS),
@@ -207,6 +209,7 @@ const KEYS: [Key; 24] = [
     key("m", &['m'], Does::ReadToHere, "read to here", &[On::Inbox]),
     key("M", &['M'], Does::ReadAll, "all read", &[On::Inbox]),
     key("g", &['g'], Does::Group, "group", &[On::Agents]),
+    key("g", &['g'], Does::ByStep, "by step", &[On::Graph]),
     key("+", &['+', '='], Does::MoreHops, "more hops", &[On::Graph]),
     key("-", &['-'], Does::FewerHops, "fewer", &[On::Graph]),
     key("c", &['c'], Does::Critical, "critical path", &[On::Graph]),

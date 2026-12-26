@@ -1006,6 +1006,9 @@ fn lease_words(m: &Model<'_>, s: &Strip) -> (String, Ink, Option<Tone>) {
             Ink::Warn,
             Some(Tone::Warn),
         ),
+        Attention::Waiting if let Some(gate) = &s.gate => {
+            (format!("at {}", gate.badge()), Ink::Fg2, None)
+        }
         Attention::Waiting => (waits(false), Ink::Fg2, None),
         Attention::None => (short(left), Ink::Fg2, Some(Tone::Calm)),
     }

@@ -305,6 +305,11 @@ fn body_of(first: &str, fixture: &Value, tasks: &[Value]) -> Option<Value> {
         "/tasks" => Some(json!({ "tasks": tasks })),
         "/ready" => Some(json!({ "tasks": [] })),
         "/doctor" => Some(fixture["doctor"].clone()),
+        "/projects/mus/procedures/pr" if query == "version=3" => {
+            let world: Value =
+                serde_json::from_str(include_str!("fixtures/procedures.json")).ok()?;
+            Some(world["procedures"][0].clone())
+        }
         other => {
             let id = other.strip_prefix("/tasks/")?;
             let task = tasks.iter().find(|t| t["id"] == id)?;
@@ -437,4 +442,50 @@ fn a_detail_read_that_fails_says_up_to_when_what_it_keeps_is() {
     server.left.store(0, Ordering::SeqCst);
     let fourth = focus::read(&client, &focus, &changed, Some(&third), at(400));
     assert!(fourth.as_of.is_empty() && fourth.failure.is_none());
+}
+
+/// A run on each of `server`'s tasks, both following `mus`'s `pr` v3.
+fn follow_a_procedure(server: &BusyServer) {
+    let world: Value = serde_json::from_str(include_str!("fixtures/procedures.json")).unwrap();
+    let mut tasks = world["tasks"].as_array().expect("tasks").iter();
+    let run = &tasks.find(|t| t["id"] == "mus-91").expect("mus-91")["procedure"];
+    for (task, id) in (server.tasks.lock().expect("the tasks").iter_mut()).zip(["mus-1", "mus-2"]) {
+        task["id"] = json!(id);
+        task["procedure"] = run.clone();
+    }
+}
+
+/// The definition that runs pinned is read once, at the version they pinned, and kept: it never
+/// changes.
+#[test]
+fn a_pinned_definition_is_read_once() {
+    let server = BusyServer::start("/procedures/", 0);
+    follow_a_procedure(&server);
+    let client = server.client();
+    let now = jiff::Timestamp::now();
+    let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
+    assert_eq!(first.procedures.len(), 1, "one for the two runs");
+    let project = "mus".parse().expect("a project");
+    assert!(first.definition(&project, "pr", 3).is_some());
+    assert!(first.definition(&project, "pr", 2).is_none());
+    server.left.store(usize::MAX, Ordering::SeqCst);
+    let second = Snapshot::fetch(&client, now, &first).expect("a snapshot");
+    assert_eq!(second.procedures, first.procedures);
+    assert_eq!(server.answered.load(Ordering::SeqCst), 0, "not asked again");
+}
+
+/// One that can't be read costs the poll nothing else, and the next poll asks again.
+#[test]
+fn a_definition_that_stays_busy_keeps_the_polls_other_reads() {
+    let server = BusyServer::start("/procedures/", usize::MAX);
+    follow_a_procedure(&server);
+    let client = server.client();
+    let now = jiff::Timestamp::now();
+    let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
+    assert!(server.answered.load(Ordering::SeqCst) > 0);
+    assert_eq!((first.tasks.len(), first.details.len()), (2, 2));
+    assert!(first.procedures.is_empty() && first.failure.is_none());
+    server.left.store(0, Ordering::SeqCst);
+    let second = Snapshot::fetch(&client, now, &first).expect("a snapshot");
+    assert_eq!(second.procedures.len(), 1);
 }

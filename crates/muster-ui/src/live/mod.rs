@@ -1347,7 +1347,7 @@ impl View {
             Does::Brief | Does::ItsAgent | Does::ItsTask => return self.detail_key(does),
             // Only the task view shows the style, so only there does a key change it.
             Does::Style => return self.toggle_style(),
-            Does::MoreHops | Does::FewerHops | Does::Critical | Does::Panel => {
+            Does::ByStep | Does::MoreHops | Does::FewerHops | Does::Critical | Does::Panel => {
                 return self.graph_key(does);
             }
             Does::Expand if on == On::Graph => return self.graph_key(does),
@@ -1526,13 +1526,28 @@ impl View {
         Step::Redraw
     }
 
-    /// The graph's own keys: the hops drawn, the critical path, the panel where it isn't
+    /// The graph's own keys: the runs by step in its place, the hops drawn, the critical path, the panel where it isn't
     /// always there, closed work.
     fn graph_key(&mut self, does: Does) -> Step {
+        use screens::graph::LaidOut;
+
         if does == Does::Panel && !screens::graph::panel_toggles(self.size.cols, self.pixels()) {
             return Step::Stay;
         }
         let options = &mut self.graph.options;
+        if does == Does::ByStep {
+            options.laid_out = match options.laid_out {
+                LaidOut::Links => LaidOut::Steps,
+                LaidOut::Steps => LaidOut::Links,
+            };
+            // The rows are others now: from the top.
+            options.from = 0;
+            return Step::Redraw;
+        }
+        // The rest change the graph, which the runs by step stand in for.
+        if options.laid_out == LaidOut::Steps {
+            return Step::Stay;
+        }
         let hops = options.hops;
         match does {
             Does::MoreHops => options.hops = hops.saturating_add(1).min(MOST_HOPS),
@@ -1553,7 +1568,7 @@ impl View {
         if self.screen.view() == Screen::Graph && self.snapshot.answered_at.is_some() {
             let tasks = self.snapshot.tasks.clone();
             // The reader is gone only when the loop is ending.
-            let _ = tx.send((tasks, self.snapshot.ready.clone()));
+            let _ = tx.send((tasks, self.snapshot.unblocked()));
         }
     }
 
@@ -2289,7 +2304,8 @@ fn spawn_focus(client: Client) -> (mpsc::Sender<FocusAsk>, Receiver<Dossiers>) {
     (ask_tx, rx)
 }
 
-/// What the graph reader is asked: the tasks and the ready ones, as last listed.
+/// What the graph reader is asked: the tasks and those that wait on no other
+/// ([`Snapshot::unblocked`]), as last listed.
 type GraphAsk = (Vec<TaskView>, Vec<TaskId>);
 
 /// Starts the graph reader on its own thread: it reads, as the viewer, the graphs of the
@@ -2855,6 +2871,26 @@ mod tests {
             view.input(super::Input::Interrupt).expect("handled"),
             Step::Quit
         );
+    }
+
+    /// `g` lays the runs out by step and back, each from the top; what changes the graph alone
+    /// does nothing while it isn't shown.
+    #[test]
+    fn g_on_the_graph_lays_the_runs_out_by_step_and_back() {
+        use crate::screens::graph::LaidOut;
+        let mut view = still(None, None);
+        view.key('2');
+        view.graph.options.from = 7;
+        assert_eq!(view.key('g'), Step::Redraw);
+        assert_eq!(view.graph.options.laid_out, LaidOut::Steps);
+        assert_eq!(view.graph.options.from, 0);
+        let before = view.graph.options.clone();
+        for key in ['+', '-', 'c', 'e', 'p'] {
+            assert_eq!(view.key(key), Step::Stay, "{key}");
+        }
+        assert_eq!(view.graph.options, before);
+        assert_eq!(view.key('g'), Step::Redraw);
+        assert_eq!(view.graph.options.laid_out, LaidOut::Links);
     }
 
     #[test]

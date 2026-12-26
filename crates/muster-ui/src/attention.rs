@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, INBOX_UNREAD_OTHER_LABEL, InboxPage, NoticeView, TaskView};
-use muster_core::{AgentId, BlockedOn, NoticeKind, NoticeNumber, ProjectKey, Status, TaskId};
+use muster_core::{AgentId, NoticeKind, NoticeNumber, ProjectKey, RunEnd, Status, TaskId};
 
 use crate::debrief::Debrief;
 use crate::metrics::Scrape;
 use crate::model::{Model, SEEN_WITHIN, Yours, check_name};
+use crate::runs;
 use crate::snapshot::Answer;
 use crate::words::span;
 
@@ -122,6 +123,24 @@ pub fn rules(stale_after: SignedDuration) -> Vec<Rule> {
             Tier::Queue,
         ),
         rule(
+            "question for you",
+            '◆',
+            "you",
+            "at once: only you may answer",
+            "decision answer",
+            "no",
+            Tier::Queue,
+        ),
+        rule(
+            "run breached",
+            '◆',
+            "orchestrator",
+            "a gate was gone around",
+            "look, then close",
+            "no",
+            Tier::Queue,
+        ),
+        rule(
             "health fail",
             '●',
             "both",
@@ -168,6 +187,16 @@ pub fn rules(stale_after: SignedDuration) -> Vec<Rule> {
             "no",
             Tier::Screen,
         ),
+    ]
+    .into_iter()
+    .chain(records())
+    .chain(later())
+    .collect()
+}
+
+/// The kinds that never reach the human: the debrief alone has them.
+fn records() -> [Rule; 3] {
+    [
         rule(
             "health ok · blocked",
             '·',
@@ -196,51 +225,22 @@ pub fn rules(stale_after: SignedDuration) -> Vec<Rule> {
             Tier::Record,
         ),
     ]
-    .into_iter()
-    .chain(later())
-    .collect()
 }
 
 /// The kinds `/v1` doesn't write yet, drawn in gray: design, not built.
-fn later() -> [Rule; 3] {
-    [
-        Rule {
-            later: true,
-            ..rule(
-                "ask · later",
-                '◆',
-                "orchestrator",
-                "escalated, or due in < 30 m",
-                "answer",
-                "no",
-                Tier::Queue,
-            )
-        },
-        Rule {
-            later: true,
-            ..rule(
-                "close gate · later",
-                '◆',
-                "orchestrator",
-                "evidence short after 2 tries",
-                "approve, reopen",
-                "no",
-                Tier::Queue,
-            )
-        },
-        Rule {
-            later: true,
-            ..rule(
-                "no_progress · later",
-                '▲',
-                "orchestrator",
-                "second time for a claim",
-                "look",
-                "yes",
-                Tier::Ambient,
-            )
-        },
-    ]
+fn later() -> [Rule; 1] {
+    [Rule {
+        later: true,
+        ..rule(
+            "no_progress · later",
+            '▲',
+            "orchestrator",
+            "second time for a claim",
+            "look",
+            "yes",
+            Tier::Ambient,
+        )
+    }]
 }
 
 /// How many interrupts an hour the human is willing to take: one per 15 minutes,
@@ -553,12 +553,10 @@ pub(crate) fn quiet_projects(m: &Model<'_>) -> Vec<(ProjectKey, String)> {
         .collect()
 }
 
-fn on_you(task: &TaskView) -> bool {
-    task.status == Status::Blocked
-        && task
-            .blocked
-            .as_ref()
-            .is_some_and(|b| b.on == BlockedOn::Person)
+/// Whether `task`'s run was breached, and nobody has closed the task since.
+fn breached(task: &TaskView) -> bool {
+    let ended = task.procedure.as_ref().and_then(|run| run.ended.as_ref());
+    ended.and_then(|end| end.known()) == Some(&RunEnd::Breached) && task.status != Status::Closed
 }
 
 /// A notice's tier by its rule, and why, given the notices before and after it.
@@ -570,10 +568,20 @@ fn tier_of(
 ) -> (Tier, String) {
     let task = n.task.as_ref().and_then(|t| tasks.get(t));
     match n.kind.known() {
-        Some(NoticeKind::Blocked) if task.is_some_and(|t| on_you(t)) => {
+        Some(NoticeKind::Blocked) if task.is_some_and(|t| runs::blocked_on_you(t)) => {
             (Tier::Queue, "still blocked on you".to_owned())
         }
         Some(NoticeKind::Blocked) => (Tier::Record, "no longer on you".to_owned()),
+        Some(NoticeKind::Decision) => {
+            if task.is_some_and(|t| runs::asked_of_you(t).next().is_some()) {
+                (Tier::Queue, "still open for you".to_owned())
+            } else {
+                (Tier::Record, "answered".to_owned())
+            }
+        }
+        Some(NoticeKind::Step) if task.is_some_and(|t| breached(t)) => {
+            (Tier::Queue, "its run was breached".to_owned())
+        }
         Some(NoticeKind::Health) => match n.health.as_ref().map(|h| h.level) {
             Some(CheckLevel::Fail) => (Tier::Interrupt, "a health fail".to_owned()),
             Some(CheckLevel::Warn) => {
@@ -896,7 +904,7 @@ const fn level_word(level: CheckLevel) -> &'static str {
 /// A notice's mark: ◆ on you, ● interrupt, ▲ warn, ✕ expired, · a record.
 fn glyph(n: &NoticeView, tier: Tier) -> char {
     match (n.kind.known(), tier) {
-        (Some(NoticeKind::Blocked), Tier::Queue) => '◆',
+        (Some(NoticeKind::Blocked | NoticeKind::Decision | NoticeKind::Step), Tier::Queue) => '◆',
         (_, Tier::Interrupt) => '●',
         (Some(NoticeKind::Health), Tier::Queue) => '▲',
         (Some(NoticeKind::Expired), _) => '✕',

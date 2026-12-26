@@ -30,6 +30,7 @@ pub mod metrics;
 pub mod model;
 pub mod provenance;
 pub mod raster;
+pub mod runs;
 pub mod screens;
 pub mod snapshot;
 pub mod state;

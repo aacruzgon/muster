@@ -14,6 +14,7 @@ mod machines;
 mod narrow;
 mod overview;
 mod sheet;
+mod steps;
 pub mod task;
 mod team;
 

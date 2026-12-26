@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{
-    AgentView, CheckLevel, ClaimView, DoctorCheck, Growing, LinkView, MachineSampleView, NoteView,
-    TaskDetail, TaskView,
+    AgentView, CheckLevel, ClaimView, DecisionView, DoctorCheck, Growing, LinkView,
+    MachineSampleView, NoteView, TaskDetail, TaskView,
 };
 use muster_core::doctor::CLOCK_SKEW_TOLERANCE;
 use muster_core::{
@@ -20,6 +20,7 @@ use muster_core::{
 
 use crate::graphic::{Axis, Graphic, Tone};
 use crate::metrics::Scrape;
+use crate::runs::{self, At};
 use crate::snapshot::{Answer, MACHINES_SINCE, Snapshot, VitalSample};
 
 /// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2), polling as
@@ -42,6 +43,10 @@ pub const LEASE: SignedDuration = LeasePolicy::DEFAULT_LEASE;
 
 /// How long a claim may go without a note before its strip is tinted as quiet.
 pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
+
+/// How long a run may sit at one step before the horizon has it: as long as a holder may wait
+/// after its report.
+pub const STEP_AT_MOST: SignedDuration = WAITING_AT_MOST;
 
 /// How long a holder may wait after its report before the wait is news: past it, with
 /// no new note, its strip is quiet again (`waiting 4h+`), the ochre edge and all.
@@ -77,7 +82,8 @@ pub enum Display {
     Deferred,
     /// Blocked on a task or something external.
     Blocked,
-    /// Blocked on a person: waits on the human.
+    /// Blocked on a person, or its run waits at a `decision` step for your answer: waits on
+    /// the human.
     OnYou,
 }
 
@@ -126,22 +132,74 @@ pub enum Freshness {
     },
 }
 
-/// A task waiting on the human.
+/// A task waiting on the human: one item however many questions it has, as the status pane has
+/// one record for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeedsYou {
     /// The task.
     pub id: TaskId,
     /// Its title.
     pub title: String,
-    /// The block's reason: the question, in the agent's words.
+    /// What is asked, in the agent's words: its oldest question for you, else the block's
+    /// reason. A block beside a question is most often the worker that waits for its answer.
     pub question: String,
-    /// The agent that held it last, which blocked it, when the record says.
+    /// Its open questions for you, the oldest first; none when it is only blocked.
+    pub questions: Vec<DecisionView>,
+    /// Whether it is blocked on a person.
+    pub blocked: bool,
+    /// The `decision` step its run waits at for your answer, if it is at one.
+    pub step: Option<At>,
+    /// Who asked: the question's asker, else the agent that held the task last, which blocked
+    /// it, when the record says.
     pub asked_by: Option<AgentId>,
-    /// Since when.
+    /// Since when: its oldest question, or the block.
     pub since: Timestamp,
     /// The open tasks it blocks; none when its links were never read, which says
     /// nothing about what it holds ([`Model::holding_words`]).
     pub holding: Option<Vec<TaskId>>,
+}
+
+impl NeedsYou {
+    /// What `task` asks of you, if anything, by the status pane's rule: a block on a person or an
+    /// open question for you, on whatever task.
+    fn of(snapshot: &Snapshot, task: &TaskView, holding: Option<Vec<TaskId>>) -> Option<Self> {
+        let questions: Vec<DecisionView> = runs::asked_of_you(task).cloned().collect();
+        let block = task.blocked.as_ref().filter(|_| runs::blocked_on_you(task));
+        let since = questions
+            .iter()
+            .map(|q| q.at)
+            .chain(block.map(|b| b.since))
+            .min()?;
+        let first = questions.first();
+        Some(Self {
+            id: task.id.clone(),
+            title: task.title.as_str().to_owned(),
+            question: first.map_or_else(
+                || block.map(|b| b.reason.clone()).unwrap_or_default(),
+                |q| q.question.clone(),
+            ),
+            asked_by: first
+                .map(|q| q.by.clone())
+                .or_else(|| task.last_claim.as_ref().map(|c| c.agent.clone())),
+            blocked: block.is_some(),
+            step: runs::held_by_you(snapshot, task)
+                .then(|| runs::at(task))
+                .flatten(),
+            questions,
+            since,
+            holding,
+        })
+    }
+
+    /// The question on one line, with how many there are when there are more:
+    /// `(2 questions) Merge now?`.
+    pub fn asked(&self) -> String {
+        let question = crate::markdown::flat(&self.question);
+        match self.questions.len() {
+            0 | 1 => question,
+            n => format!("({n} questions) {question}"),
+        }
+    }
 }
 
 /// One agent's flight strip: its claim and what it has said.
@@ -169,6 +227,9 @@ pub struct Strip {
     pub attention: Attention,
     /// Since when the holder waits, and on what, when its newest note is a report.
     pub waiting: Option<Waiting>,
+    /// Where the task's run waits, when that is for something other than its holder's work: then
+    /// nothing is expected of the holder, and its silence isn't news.
+    pub gate: Option<At>,
     /// Whether its newest note is newer than the human last read it (the UI's own
     /// read positions, [`Model::mark_unread`]).
     pub unread: bool,
@@ -285,6 +346,21 @@ impl Waiting {
 }
 
 impl Strip {
+    /// What the holder waits for, in the longest wording that fits `room` cells: the gate its
+    /// task's run is at, else [`Waiting`]'s; none while it works.
+    pub fn waits_in(&self, room: usize) -> Option<String> {
+        match (&self.gate, self.waiting) {
+            (Some(gate), _) => Some(gate.waiting_in(room)),
+            (None, waiting) => waiting.map(|w| w.words_in(room)),
+        }
+    }
+
+    /// Whether its silence counts: not while its task's run waits at a gate, nor within the
+    /// limit of a wait after its report.
+    pub fn silence_counts(&self) -> bool {
+        self.gate.is_none() && self.waiting.is_none_or(|w| w.long)
+    }
+
     /// How long the holder had written nothing, as far as its notes were read: none when
     /// they never were.
     pub fn silence(&self) -> Option<SignedDuration> {
@@ -307,7 +383,8 @@ pub enum Attention {
     Quiet,
     /// Nothing.
     None,
-    /// The holder's turn has ended with a report ([`Waiting`]): calm, and last.
+    /// The holder's turn has ended with a report ([`Waiting`]), or its task's run waits at a
+    /// gate: calm, and last.
     Waiting,
 }
 
@@ -439,8 +516,10 @@ pub struct Counts {
     pub claimed: usize,
     /// Blocked tasks, on a person or not.
     pub blocked: usize,
-    /// Blocked on a person.
+    /// Waiting on the human ([`Display::OnYou`]).
     pub on_you: usize,
+    /// Those of them that are blocked on a person.
+    pub blocked_on_you: usize,
     /// Deferred tasks.
     pub deferred: usize,
     /// Closed today, in the screen's time zone.
@@ -510,8 +589,10 @@ pub struct Model<'a> {
     /// The projects that may have more ready tasks than are counted: the server's list was
     /// cut ([`Snapshot::ready_cut`]), and they have open work that isn't on it.
     pub ready_short: BTreeSet<ProjectKey>,
-    /// What waits on the human, most holding first.
+    /// What waits on the human: the answers a run waits for first, then the most holding.
     pub needs_you: Vec<NeedsYou>,
+    /// The questions that wait on each agent, by the task they are on.
+    pub asked: BTreeMap<AgentId, Vec<TaskId>>,
     /// The agents' strips, the ones needing a look first.
     pub strips: Vec<Strip>,
     /// What will happen in the next [`HORIZON`].
@@ -555,7 +636,7 @@ impl<'a> Model<'a> {
         stale_after: SignedDuration,
     ) -> Self {
         let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
-        let display = |t: &TaskView| display(t, &ready, now);
+        let display = |t: &TaskView| display(snapshot, t, &ready, now);
         let details: BTreeMap<&TaskId, &TaskDetail> =
             snapshot.details.iter().map(|d| (&d.task.id, d)).collect();
         let open: BTreeSet<&TaskId> = snapshot
@@ -568,23 +649,23 @@ impl<'a> Model<'a> {
         let mut needs_you: Vec<NeedsYou> = snapshot
             .tasks
             .iter()
-            .filter(|t| display(t) == Display::OnYou)
             .filter_map(|t| {
-                let blocked = t.blocked.as_ref()?;
-                let holding = details.get(&t.id).map(|d| holds(&d.links, &t.id, &open));
-                Some(NeedsYou {
-                    id: t.id.clone(),
-                    title: t.title.as_str().to_owned(),
-                    question: blocked.reason.clone(),
-                    asked_by: t.last_claim.as_ref().map(|c| c.agent.clone()),
-                    since: blocked.since,
-                    holding,
-                })
+                let holding = || details.get(&t.id).map(|d| holds(&d.links, &t.id, &open));
+                runs::needs_you(t)
+                    .then(|| NeedsYou::of(snapshot, t, holding()))
+                    .flatten()
             })
             .collect();
+        // An answer that a run waits for goes first (docs/procedures.md, "The UI").
         // One whose links weren't read may hold the most: it goes first, not last.
         let held = |n: &NeedsYou| n.holding.as_ref().map_or(usize::MAX, Vec::len);
-        needs_you.sort_by(|a, b| held(b).cmp(&held(a)).then(a.since.cmp(&b.since)));
+        needs_you.sort_by(|a, b| {
+            let waits = |n: &NeedsYou| n.step.is_some();
+            waits(b)
+                .cmp(&waits(a))
+                .then(held(b).cmp(&held(a)))
+                .then(a.since.cmp(&b.since))
+        });
 
         let lease_warn = lease_warn(snapshot);
         let strips = strips(snapshot, &details, now, lease_warn);
@@ -602,9 +683,13 @@ impl<'a> Model<'a> {
             match display(t) {
                 Display::Ready => counts.ready += 1,
                 Display::Claimed => counts.claimed += 1,
+                // By its answer awaited, whatever its status: it may be claimed, or open.
                 Display::OnYou => {
                     counts.on_you += 1;
-                    counts.blocked += 1;
+                    let status = t.status.known();
+                    counts.blocked += usize::from(status == Some(&Status::Blocked));
+                    counts.claimed += usize::from(status == Some(&Status::InProgress));
+                    counts.blocked_on_you += usize::from(runs::blocked_on_you(t));
                 }
                 Display::Blocked => counts.blocked += 1,
                 Display::Deferred => counts.deferred += 1,
@@ -640,6 +725,7 @@ impl<'a> Model<'a> {
             counts,
             ready_short: ready_short(snapshot, display),
             needs_you,
+            asked: runs::asked_of_agents(&snapshot.tasks),
             strips,
             horizon,
             board,
@@ -847,7 +933,7 @@ impl<'a> Model<'a> {
             .snapshot
             .tasks
             .iter()
-            .filter(|t| display(t, &ready, self.now) == Display::Ready)
+            .filter(|t| display(self.snapshot, t, &ready, self.now) == Display::Ready)
             .map(|t| (&t.id, t))
             .collect();
         let listed = self.snapshot.ready.iter();
@@ -857,7 +943,7 @@ impl<'a> Model<'a> {
     /// The task's display status.
     pub fn display_of(&self, task: &TaskView) -> Display {
         let ready: BTreeSet<&TaskId> = self.snapshot.ready.iter().collect();
-        display(task, &ready, self.now)
+        display(self.snapshot, task, &ready, self.now)
     }
 }
 
@@ -1105,7 +1191,7 @@ pub struct ProjectTeam {
     pub finished: Vec<Past>,
     /// Ready tasks.
     pub ready: usize,
-    /// Tasks blocked on the human.
+    /// Tasks waiting on the human.
     pub on_you: Vec<TaskId>,
     /// Whether it has a task that isn't closed.
     pub open: bool,
@@ -1367,7 +1453,7 @@ fn project_teams(snapshot: &Snapshot, now: Timestamp) -> BTreeMap<ProjectKey, Pr
         let project = projects
             .entry(task.id.project.clone())
             .or_insert_with(|| new(&task.id.project));
-        match display(task, &ready, now) {
+        match display(snapshot, task, &ready, now) {
             Display::Closed => continue,
             Display::Ready => project.ready += 1,
             Display::OnYou => project.on_you.push(task.id.clone()),
@@ -1583,12 +1669,13 @@ fn strips(
                 .last()
                 .map_or(claim.claimed_at, |n| n.created_at.max(claim.claimed_at));
             let waiting = seen_until.and_then(|until| waiting(&notes, until));
+            let gate = runs::gate(snapshot, t);
             let quiet = seen_until.is_some_and(|until| until.duration_since(last) >= QUIET_AFTER);
             let attention = if claim.lease_until <= now {
                 Attention::Expired
             } else if claim.lease_until.duration_since(now) < lease_warn {
                 Attention::LeaseEnding
-            } else if waiting.is_some_and(|w| !w.long) {
+            } else if gate.is_some() || waiting.is_some_and(|w| !w.long) {
                 Attention::Waiting
             } else if waiting.is_some() || quiet {
                 Attention::Quiet
@@ -1606,6 +1693,7 @@ fn strips(
                 seen_until,
                 attention,
                 waiting,
+                gate,
                 unread: false,
             })
         })
@@ -1684,6 +1772,7 @@ fn ready_short(
         .iter()
         .filter(open)
         .filter(|t| t.kind.known() != Some(&TaskKind::Epic))
+        .filter(|t| runs::gate(snapshot, t).is_none())
         .map(|t| t.id.project.clone())
         .collect()
 }
@@ -1692,22 +1781,26 @@ fn ready_short(
 /// the ready was cut.
 pub(crate) const PAST_THE_LIST: &str = "may be ready, past those the server lists";
 
-/// A task's display status.
-pub fn display(task: &TaskView, ready: &BTreeSet<&TaskId>, now: Timestamp) -> Display {
+/// The display status of a task of `snapshot`.
+pub fn display(
+    snapshot: &Snapshot,
+    task: &TaskView,
+    ready: &BTreeSet<&TaskId>,
+    now: Timestamp,
+) -> Display {
+    if runs::held_by_you(snapshot, task) {
+        return Display::OnYou;
+    }
+    display_alone(task, ready, now)
+}
+
+/// A task's display status by its own record, whatever its run waits for.
+pub(crate) fn display_alone(task: &TaskView, ready: &BTreeSet<&TaskId>, now: Timestamp) -> Display {
     match task.status.known() {
         Some(Status::Closed) => Display::Closed,
+        _ if runs::blocked_on_you(task) => Display::OnYou,
         Some(Status::InProgress) => Display::Claimed,
-        Some(Status::Blocked) => {
-            if task
-                .blocked
-                .as_ref()
-                .is_some_and(|b| b.on == BlockedOn::Person)
-            {
-                Display::OnYou
-            } else {
-                Display::Blocked
-            }
-        }
+        Some(Status::Blocked) => Display::Blocked,
         Some(Status::Open) if task.defer_until.is_some_and(|d| d > now) => Display::Deferred,
         Some(Status::Open) if ready.contains(&task.id) => Display::Ready,
         // An open task the server doesn't call ready waits on something; a status this
@@ -1786,6 +1879,7 @@ fn horizon(
                 kind: ComingKind::Warn,
             });
         }
+        out.extend(sitting(snapshot, t, now));
         if t.status == Status::Open
             && let Some(d) = t.defer_until
             && d > now
@@ -1801,6 +1895,28 @@ fn horizon(
     }
     out.sort_by_key(|c| c.at);
     out
+}
+
+/// `task`'s run, when it has sat at one step for [`STEP_AT_MOST`]. Its work sits only when the run
+/// was sent back to it and nobody holds it: a holder's strip says how that goes, and a task not
+/// begun is the backlog's. Nor does one that waits on you: the queue has it, with its age.
+fn sitting(snapshot: &Snapshot, task: &TaskView, now: Timestamp) -> Option<Coming> {
+    let at = runs::at(task)?;
+    let gated = runs::gate(snapshot, task).is_some();
+    let long = now.duration_since(at.since);
+    if long < STEP_AT_MOST
+        || (!gated && (task.claim.is_some() || at.round == 1))
+        || runs::held_by_you(snapshot, task)
+        || task.defer_until.is_some_and(|until| until > now)
+    {
+        return None;
+    }
+    Some(Coming {
+        at: now,
+        what: format!("{} at {} for {}", task.id, at.badge(), short(long)),
+        detail: task.title.as_str().to_owned(),
+        kind: ComingKind::Warn,
+    })
 }
 
 fn board(snapshot: &Snapshot, display: impl Fn(&TaskView) -> Display) -> Vec<BoardRow> {

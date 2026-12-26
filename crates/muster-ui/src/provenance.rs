@@ -2,12 +2,15 @@
 //! marked by who says so, claimed versus verified acceptance, the provenance chain, the
 //! claims, the task's lane and who was told, worked out from what a task records today.
 //!
-//! Muster records events (it saw them), notes and reports (an agent's own word) and
-//! tasks (an audit is a task labelled `audit`, linked `relates_to` to the task it audits,
-//! as the audit procedure links it). It records no CI result, no merge
-//! and no audited head yet: those come with procedures' close gates ([ADR 0010]), so the
-//! ladder draws CI and merge as not recorded, and nothing here calls GitHub. Every rule is
-//! fixed and stated where it is applied; none is a model.
+//! A task that follows a procedure ([ADR 0010]) has its run for a ladder: a rung a step, each
+//! enforced by `musterd` or reported by an agent ([`crate::runs::Ladder`]). Nothing about it is
+//! worked out here: the audited head is the merged one because the `merge` gate says so.
+//!
+//! For any other task, Muster records events (it saw them), notes and reports (an agent's own
+//! word) and tasks (an audit is a task labelled `audit`, linked `relates_to` to the task it
+//! audits, as the audit procedure links it). It has no CI result, no merge and no audited head
+//! for one, so its ladder draws CI and merge as not recorded, and nothing here calls GitHub.
+//! Every rule is fixed and stated where it is applied; none is a model.
 //!
 //! [ADR 0010]: ../../../docs/decisions/0010-procedures.md
 
@@ -24,6 +27,7 @@ use crate::focus::{self, Role};
 use crate::graphic::{Rung, SpanKind};
 use crate::markdown;
 use crate::model::{Display, Model};
+use crate::runs::{self, At, Ladder, Served};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
 
@@ -32,8 +36,7 @@ use crate::theme::Ink;
 pub enum Source {
     /// Muster saw it: an event, a task's record.
     Muster,
-    /// Evidence the orchestrator recorded and Muster shape-checked: none until close
-    /// gates (procedures) land.
+    /// Evidence an agent reported to a gate of the task's run, and Muster shape-checked.
     Recorded,
     /// An agent's own word: its report, its notes.
     Said,
@@ -160,7 +163,8 @@ impl Audit {
 /// One of the task's edges, seen from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkRow {
-    /// `parent`, `child`, `blocks`, `blocked by`, `relates`, `duplicates`.
+    /// `parent`, `child`, `blocks`, `blocked by`, `relates`, `duplicates`; `awaits` a task its
+    /// run's step created, or `serves` the one whose run created it.
     pub kind: String,
     /// The task at its other end.
     pub other: TaskId,
@@ -229,7 +233,7 @@ impl Reading {
     }
 
     /// Takes "not yet" off each rung whose evidence wasn't read, and names them.
-    fn mask(&self, rungs: &mut [Rung; 7]) -> Vec<&'static str> {
+    fn mask(&self, rungs: &mut [Rung]) -> Vec<&'static str> {
         let mut unread = Vec::new();
         for (i, read) in [(1, self.notes), (2, self.notes), (4, self.links)] {
             if !read && rungs[i] == Rung::Todo {
@@ -251,12 +255,19 @@ pub struct Provenance {
     /// It is shown as waiting, but may be ready past the end of the server's list, which was
     /// cut: no link of its says what it waits for.
     pub maybe_ready: bool,
+    /// Where its run waits for something other than the task's own work.
+    pub gate: Option<At>,
     /// How much of its story was read.
     pub story: Story,
     /// A full read's failure, in words.
     pub failure: Option<String>,
-    /// The evidence ladder: claim, work, PR, CI, audit, merge, close.
-    pub rungs: [Rung; 7],
+    /// The evidence ladder: its run's steps, or for a task that follows none claim, work, PR,
+    /// CI, audit, merge, close.
+    pub rungs: Vec<Rung>,
+    /// The run it follows, or followed last, as its ladder.
+    pub run: Option<Ladder>,
+    /// The tasks that the run's steps created, each round's.
+    pub served: Vec<Served>,
     /// The pull request its holders say is theirs ([`focus::worker_pr`]), and when it
     /// was first named.
     pub pr: Option<(u64, Timestamp)>,
@@ -322,13 +333,19 @@ impl Provenance {
             },
             |d| d.links.clone(),
         );
-        let audits: Vec<Audit> = focus::linked_audits(&s.tasks, id, &read_links)
+        let run = Ladder::of(m, &task);
+        let served = runs::served(m, id);
+        // A run says itself which audit counts, and of which head.
+        let mut linked = focus::linked_audits(&s.tasks, id, &read_links);
+        linked.retain(|_| run.is_none());
+        let audits: Vec<Audit> = linked
             .into_iter()
             .map(|a| audit_of(m, a, &notes, &holders, closed_at))
             .collect();
         let done = task.outcome == Some(Growing::Known(Outcome::Done));
         let read = Reading::of(m, id, full);
         let before_audits = done
+            && run.is_none()
             && read.links
             && audits.is_empty()
             && closed_at.is_some_and(|closed| {
@@ -336,6 +353,7 @@ impl Provenance {
                 focus::before_audit_tasks(named, closed, focus::audits_began(&s.tasks))
             });
         let missed_audit = done
+            && run.is_none()
             && read.links
             && audits.is_empty()
             && !before_audits
@@ -351,7 +369,11 @@ impl Provenance {
             audits.last(),
             before_audits,
         );
-        let unread_rungs = read.mask(&mut rungs);
+        let mut unread_rungs = read.mask(&mut rungs);
+        if run.is_some() {
+            unread_rungs.clear();
+        }
+        let rungs = run.as_ref().map_or_else(|| rungs.to_vec(), Ladder::rungs);
         let links = links(m, &task, read_links);
         let end = closed_at.unwrap_or(m.now);
         let held = claims
@@ -359,28 +381,25 @@ impl Provenance {
             .map(|c| c.to.unwrap_or(end).duration_since(c.from))
             .sum();
         let lapsed = gaps.iter().map(|(a, b)| b.duration_since(*a)).sum();
-        let steps = steps(m, &task, &events, &notes, pr, &audits, &links);
+        let mut steps = steps(m, &task, &events, &notes, pr, &audits, &links);
+        steps.extend(served.iter().map(served_step));
+        steps.sort_by_key(|s| s.at);
         let lane = lane(&task, &events, &claims, &gaps, closed_at, m.now);
-        let criteria = task
-            .acceptance
-            .iter()
-            .map(|a| Criterion {
-                text: markdown::flat(a),
-                claimed: done && task.report.as_deref().is_some_and(|r| !r.trim().is_empty()),
-            })
-            .collect();
         Some(Self {
             told: told(m, id),
             display,
             maybe_ready: read.links && maybe_ready(m, &task, display, &links),
+            gate: runs::gate(s, &task),
             story,
             failure,
             rungs,
+            run,
+            served,
             pr,
             audits,
             missed_audit,
             before_audits,
-            criteria,
+            criteria: criteria(&task, done),
             notes,
             read,
             unread_rungs,
@@ -407,7 +426,15 @@ impl Provenance {
             .count()
     }
 
-    /// The rungs Muster can't record yet.
+    /// Each rung's name.
+    pub fn names(&self) -> Vec<&str> {
+        self.run.as_ref().map_or_else(
+            || RUNGS.to_vec(),
+            |run| run.steps.iter().map(|s| s.name.as_str()).collect(),
+        )
+    }
+
+    /// The rungs Muster has no record of.
     pub fn unrecorded(&self) -> usize {
         self.rungs
             .iter()
@@ -421,8 +448,8 @@ impl Provenance {
     pub fn unrecorded_names(&self) -> String {
         RUNGS
             .iter()
-            .zip(self.rungs)
-            .filter(|(name, r)| *r == Rung::Unrecorded && !self.unread_rungs.contains(name))
+            .zip(&self.rungs)
+            .filter(|(name, r)| **r == Rung::Unrecorded && !self.unread_rungs.contains(name))
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(", ")
@@ -435,6 +462,28 @@ impl Provenance {
 
     /// The evidence count's line: how many rungs each source stands for.
     pub fn counts(&self) -> String {
+        if let Some(run) = &self.run {
+            let of = |source| {
+                run.steps
+                    .iter()
+                    .filter(|s| s.source == Some(source))
+                    .count()
+            };
+            let mut counts = format!(
+                "{} · {} enforced · {} reported",
+                run.procedure,
+                of(Source::Muster),
+                of(Source::Recorded)
+            );
+            if !run.folded.is_empty() {
+                counts.push_str(" · earlier rounds: ");
+                counts.push_str(&run.folded);
+            }
+            if !run.known {
+                counts.push_str(" · the steps after it aren't read yet");
+            }
+            return counts;
+        }
         let mut counts = format!(
             "{} Muster saw · {} an agent's word · {} not recorded ({})",
             self.evidence(),
@@ -453,6 +502,16 @@ impl Provenance {
     pub fn holder(&self) -> Option<&AgentId> {
         crate::focus::holder(&self.task)
     }
+}
+
+/// The acceptance criteria of `task`, each claimed by its report once it closed `done`.
+fn criteria(task: &TaskView, done: bool) -> Vec<Criterion> {
+    let reported = task.report.as_deref().is_some_and(|r| !r.trim().is_empty());
+    let criterion = |text: &String| Criterion {
+        text: markdown::flat(text),
+        claimed: done && reported,
+    };
+    task.acceptance.iter().map(criterion).collect()
 }
 
 /// The names of the ladder's rungs.
@@ -709,6 +768,7 @@ fn maybe_ready(m: &Model<'_>, task: &TaskView, display: Display, links: &[LinkRo
         _ => false,
     });
     m.snapshot.ready_cut()
+        && runs::gate(m.snapshot, task).is_none()
         && display == Display::Waiting
         && task.status.known() == Some(&Status::Open)
         && task.kind.known() != Some(&TaskKind::Epic)
@@ -742,8 +802,29 @@ fn links(m: &Model<'_>, task: &TaskView, links: Vec<LinkView>) -> Vec<LinkRow> {
             }
         })
         .collect();
+    // What a run's step created, and the run it was created for, aren't links: the tasks'
+    // own records say them.
+    let mut beside = |kind: &str, t: &TaskView| {
+        rows.push(LinkRow {
+            kind: kind.to_owned(),
+            other: t.id.clone(),
+            display: Some(m.display_of(t)),
+            title: t.title.as_str().to_owned(),
+        });
+    };
+    for t in &m.snapshot.tasks {
+        if task.serves.as_ref().is_some_and(|s| s.task == t.id) {
+            beside("serves", t);
+        } else if task
+            .procedure
+            .as_ref()
+            .is_some_and(|r| r.awaits.as_ref() == Some(&t.id))
+        {
+            beside("awaits", t);
+        }
+    }
     let order = |k: &str| match k {
-        "parent" => 0,
+        "serves" | "awaits" | "parent" => 0,
         "blocked by" => 1,
         "blocks" => 2,
         "child" => 3,
@@ -843,8 +924,93 @@ fn event_step(task: &TaskView, e: &HistoryView) -> Option<(String, String, Ink)>
         EventVerb::Edited | EventVerb::Linked | EventVerb::Unlinked | EventVerb::NoteAdded => {
             return None;
         }
+        verb if verb.records_run() => return run_step(verb, e),
+        EventVerb::DecisionRaised | EventVerb::DecisionAnswered => {
+            return decision_step(verb, e);
+        }
         _ => (growing_words(&e.verb), String::new(), Ink::Fg),
     })
+}
+
+/// A key of an event's `before` or `after`, as text.
+fn field<'e>(side: Option<&'e serde_json::Value>, key: &str) -> Option<&'e str> {
+    side?.get(key)?.as_str()
+}
+
+/// An event of the task's run as a step: `ci passed → audit`, with the reason it was sent back.
+fn run_step(verb: EventVerb, e: &HistoryView) -> Option<(String, String, Ink)> {
+    let (before, after) = (e.before.as_ref(), e.after.as_ref());
+    let to = field(after, "step")?;
+    let from = field(before, "step").unwrap_or(to);
+    let round = after
+        .and_then(|a| a.get("round"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    let head = field(after, "head").map(|head| format!("head {}", runs::short_head(head)));
+    let reason = field(after, "reason").map_or_else(String::new, |why| {
+        format!(": {}", markdown::first_sentence(why))
+    });
+    let done = field(after, "ended").is_some();
+    let (what, ink) = match verb {
+        EventVerb::ProcedureStarted => {
+            let name = field(after, "name").unwrap_or("a procedure");
+            (format!("{name} started at {to}"), Ink::Fg)
+        }
+        EventVerb::StepReported => ("a new head reported".to_owned(), Ink::Fg),
+        EventVerb::StepPassed if done => (format!("{from} passed → done"), Ink::Fg),
+        EventVerb::StepPassed => (format!("{from} passed → {to} {round}"), Ink::Fg),
+        EventVerb::StepFailed => (format!("{from} failed → {to} {round}{reason}"), Ink::Warn),
+        EventVerb::StepReset if from == to => (format!("{to} restarted, round {round}"), Ink::Fg),
+        EventVerb::StepReset => (format!("{from} reset → {to} {round}"), Ink::Fg),
+        EventVerb::StepBreached => (format!("run breached at {to}"), Ink::Alarm),
+        EventVerb::ProcedureDetached => (format!("run detached at {to}{reason}"), Ink::Warn),
+        EventVerb::ProcedureEnded => (format!("run abandoned at {to}"), Ink::Fg),
+        _ => (growing_words(&e.verb), Ink::Fg),
+    };
+    Some((what, head.unwrap_or_default(), ink))
+}
+
+/// The decision an event raises or answers, and whether it is one for a person.
+fn decision_of(e: &HistoryView) -> Option<(&serde_json::Value, bool)> {
+    let decision = e.after.as_ref()?.get("decision")?;
+    Some((decision, field(Some(decision), "to") == Some("person")))
+}
+
+/// A question raised on the task, or its answer, as a step.
+fn decision_step(verb: EventVerb, e: &HistoryView) -> Option<(String, String, Ink)> {
+    let (decision, to_you) = decision_of(e)?;
+    let n = decision.get("n").and_then(serde_json::Value::as_u64)?;
+    let text = |key| field(Some(decision), key).map_or_else(String::new, markdown::first_sentence);
+    let to = field(Some(decision), "to").unwrap_or("an agent");
+    let to = if to_you { "you" } else { to };
+    Some(if verb == EventVerb::DecisionRaised {
+        let ink = if to_you { Ink::You } else { Ink::Fg };
+        let what = format!("question {n} to {to}: {}", text("question"));
+        (what, "a question".to_owned(), ink)
+    } else {
+        let what = format!("question {n} answered: {}", text("answer"));
+        (what, "an answer".to_owned(), Ink::Fg)
+    })
+}
+
+/// A task that a step of the run created, and how it stands.
+fn served_step(s: &Served) -> Step {
+    let state = s
+        .outcome
+        .as_ref()
+        .map_or_else(|| s.display.name().to_owned(), |o| format!("closed {o}"));
+    Step {
+        at: s.at,
+        what: format!("{} {}: {} {state}", s.step, s.round, s.task),
+        who: s
+            .holder
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        detail: "the run's task".to_owned(),
+        source: Source::Muster,
+        ink: Ink::Fg,
+    }
 }
 
 /// The provenance chain, oldest first: the events, the notes that are findings,
@@ -1023,6 +1189,11 @@ fn lane(
             EventVerb::Expired => (LaneMark::Expired, "expired".to_owned()),
             EventVerb::Revived => (LaneMark::Revived, "revived".to_owned()),
             EventVerb::Blocked if blocked_on_person(e) => (LaneMark::OnYou, "on you".to_owned()),
+            EventVerb::DecisionRaised if decision_of(e).is_some_and(|(_, to_you)| to_you) => {
+                (LaneMark::OnYou, "asks you".to_owned())
+            }
+            EventVerb::StepBreached => (LaneMark::Expired, "breached".to_owned()),
+            EventVerb::StepFailed => (LaneMark::Note, "sent back".to_owned()),
             EventVerb::Claimed => (LaneMark::Note, "claimed".to_owned()),
             EventVerb::Created => (LaneMark::Note, "created".to_owned()),
             _ => continue,
