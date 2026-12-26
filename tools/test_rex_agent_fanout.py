@@ -855,6 +855,8 @@ class LoopTest(Base):
                 del self.tasks["p-1"]
                 self.assertTrue(self.look(f))
                 self.assertEqual((f["workers"], self.closed, len(self.told)), ([], [], told))
+                if told:
+                    self.assertIn("its tab is still open", self.told[0])
 
     def test_the_lock_is_one_names_alone(self):
         with self.ra.spawn_lock("fan-p-1") as one, self.ra.spawn_lock("fan-p-2") as other:
