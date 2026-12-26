@@ -9725,8 +9725,9 @@ def fanout_settle(f):
                 w["name"], w["task"])
             if what == "closed":
                 fanout_log(f, text)
-            else:  # its tab stays, for the orchestrator to close
-                fanout_tell(f, "gone:%s" % w["name"], text + "; its tab is still open")
+            else:  # a tab that is there stays, for the orchestrator to close
+                fanout_tell(f, "gone:%s" % w["name"],
+                            text + ("" if state in ENDED else "; its tab is still open"))
             continue
         status = task.get("status")
         if not status:

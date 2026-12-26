@@ -847,7 +847,8 @@ class LoopTest(Base):
             self.assertIn("p-1, which fan-p-1 may have claimed, doesn't exist any more", log.read())
 
     def test_so_it_does_when_a_workers_task_is_gone(self):
-        for state, told in (("done", 1), ("closed", 0)):  # its tab open, or closed by hand
+        # Its tab open, its pane gone, or closed by hand.
+        for state, told in (("done", 1), ("exited", 1), ("closed", 0)):
             with self.subTest(state):
                 name, self.told = "f-" + state, []
                 self.task("p-1")
@@ -858,7 +859,8 @@ class LoopTest(Base):
                 self.assertTrue(self.look(f))
                 self.assertEqual((f["workers"], self.closed, len(self.told)), ([], [], told))
                 if told:
-                    self.assertIn("its tab is still open", self.told[0])
+                    self.assertIn("its task p-1 doesn't exist any more", self.told[0])
+                    self.assertEqual("its tab is still open" in self.told[0], state == "done")
 
     def test_the_lock_is_one_names_alone(self):
         with self.ra.spawn_lock("fan-p-1") as one, self.ra.spawn_lock("fan-p-2") as other:
