@@ -7,10 +7,12 @@ Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_guard.py'
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 import test_rex_agent_codex_launch as launch
 
@@ -180,6 +182,41 @@ class GuardShellTest(launch.Base):
             start = time.monotonic()
             self.assertIn(why, self.ra.guard_reason(command, self.tmp.name), before)
             self.assertLess(time.monotonic() - start, 10, before)
+
+    def test_a_command_that_takes_too_long_to_read_is_refused(self):
+        self.ra._MOST_SECONDS = 0.2
+
+        swallowed = []
+
+        def slow(command, cwd):
+            try:
+                time.sleep(10)
+            except Exception:  # nothing on the way up may take the timer's signal for its own
+                swallowed.append(True)
+            except BaseException:  # the first signal lost, as in a __del__: another follows
+                pass
+            time.sleep(10)
+
+        start = time.monotonic()
+        with mock.patch.object(self.ra, "_broken_rule", slow):
+            self.assertIn("too long", self.ra.guard_reason("ls", self.tmp.name))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(swallowed, [])
+        self.assertIsNone(self.ra.guard_reason("ls", self.tmp.name))
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_what_once_took_the_square_of_its_length_is_read_at_once(self):
+        flags = "ssh " + "-t " * 2000 + "pc x " + "<<a " * 140 + "\n" + "a\n" * 140
+        for command in ('eval "$(' * 5 + flags + ')"' * 5,  # the second audit's: minutes
+                        "cat " + "<<a " * 25000,
+                        "".join("cat <<a%d\nx\na%d\n" % (i, i) for i in range(5000)),
+                        "echo " + "a" * 1000000):
+            start = time.monotonic()
+            self.assertEqual(self.ra.kill_rule(command + "\npkill x"), "pkill/killall")
+            self.assertLess(time.monotonic() - start, 5, command[:40])
+        start = time.monotonic()  # one closing line, for the first: what follows is data
+        self.assertIsNone(self.ra.kill_rule("cat " + "<<a " * 25000 + "\nb\na\nx"))
+        self.assertLess(time.monotonic() - start, 5)
 
     def test_a_command_of_too_many_commands_is_refused(self):
         self.assertIn("too deeply", self.ra.guard_reason("a;" * 20001, self.tmp.name))
