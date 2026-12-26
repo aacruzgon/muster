@@ -16,16 +16,16 @@
 //! - It starts with `support::Seen`: the agent is recorded (`touch_agent`), unless the
 //!   request is a passive read (`Muster-Agent-Passive`, a `GET` only).
 //! - A read parses its parameters into `muster_api`'s parameter types and calls the store.
-//! - A write is a `support::Write`: the `Idempotency-Key` (a quoted string), a SHA-256 of
-//!   the request's method, path, query, agent and body, and the body parsed into its
-//!   `muster_api` type (the hash covers that type written back, so requests that mean the
-//!   same thing hash the same), whose fields are `muster-core` types, so a bad lease, project
-//!   name or note kind is refused as bad input before the store sees it. The agent in the
-//!   store's `WriteContext` is the caller's `Muster-Agent`, whose machine is the token's;
-//!   nothing in a body names an actor. The store keeps the response it is given with the
-//!   write, so a repeat of the same key and request gets the first answer back unchanged
-//!   (docs/concurrency.md, "Retries and timeouts"); the same key with another request is
-//!   refused (422, exit 1).
+//! - A write is a `support::Write`: room for its body (`bodies`), the `Idempotency-Key` (a
+//!   quoted string), a SHA-256 of the request's method, path, query, agent and body, and the
+//!   body parsed into its `muster_api` type (the hash covers that type written back, so
+//!   requests that mean the same thing hash the same), whose fields are `muster-core` types, so
+//!   a bad lease, project name or note kind is refused as bad input before the store sees it.
+//!   The agent in the store's `WriteContext` is the caller's `Muster-Agent`, whose machine is
+//!   the token's; nothing in a body names an actor. The store keeps the response it is given
+//!   with the write, so a repeat of the same key and request gets the first answer back
+//!   unchanged (docs/concurrency.md, "Retries and timeouts"); the same key with another request
+//!   is refused (422, exit 1).
 //! - Every store error becomes its problem and exit code ([`crate::error::ApiError`]); a
 //!   busy answer carries `Retry-After`.
 //!
@@ -37,6 +37,7 @@
 
 use axum::Router;
 use axum::handler::Handler;
+use axum::middleware;
 use axum::routing::{MethodRouter, delete, get, patch, post};
 use muster_api::{Method, OPERATIONS, Operation};
 use muster_store::Store;
@@ -45,6 +46,7 @@ use crate::AppState;
 use crate::error::ApiError;
 
 mod agents;
+mod bodies;
 mod claims;
 mod export;
 mod import;
@@ -66,6 +68,7 @@ pub(crate) use {export::lines as export_lines, import::decode as decode_import};
 #[cfg(test)]
 mod tests;
 
+pub(crate) use bodies::WriteGate;
 pub(crate) use import::ImportGate;
 pub(crate) use machines::Reports;
 pub(crate) use tasks::{PageGate, SearchGate};
@@ -84,6 +87,7 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
         .fold(Router::new(), |router, op| {
             router.route(&format!("/v1{}", op.path), handler::<S>(op))
         })
+        .layer(middleware::from_fn(bodies::keep_room))
 }
 
 /// What serves an operation: its handler, on its method.
