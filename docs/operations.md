@@ -352,6 +352,24 @@ Measured again on 2026-12-13, with `list` paged (at most 500 tasks a page, [#233
   - **The turns decide the memory.** With notes and task bodies of 3.9 MB, near the body cap, a page holds about twice as much: four turns peaked at 302 MiB with no swap and 16 to 24 of 32 busy; six reached 370 MiB, and eight 372 MiB with up to 213 MiB swapped (six and eight with the 1 s wait).
   - Small pages wait too. With 256-byte bodies and notes and 32 clients of three first pages each (PC load 26 to 27), none was busy, and the median rose from 89 to 198 ms for `show` and from 47 to 71 ms for `list`.
   - A turn covers the read and the JSON encoding. Compressing and sending an answer can outlast it.
+- **All imports together have room for two large files** ([issue #1056](https://github.com/aacruzgon/muster/issues/1056), measured on 2026-12-25 and 26 on scratch servers under `1536M` and `368M`, with no swap for `musterd`, a new database for each row and the PC at load 20 to 55). An import takes its [room](cli-and-api.md#commands) before `musterd` reads the file and keeps it until the transaction ends. The entries of an export's lists are counted before a line is parsed. Peaks are the cgroup's, in MiB; every file is near 16 MiB but the plans, which are near 1 MiB:
+
+  | At once | Before | Now | Imported before, now |
+  | --- | --- | --- | --- |
+  | 1 export of 10 tasks with 410,000 one-letter criteria each | killed (1,030 with a 2 GiB limit) | 39 | refused |
+  | 8 exports of one task | 367 | 201 | 8, 8 |
+  | 8 Beads files of one issue | killed | 201 | 0, 8 |
+  | 12 Beads files of one issue | killed | 230 | 0, 10 |
+  | 8 ordinary exports | 278 | 82 | 2, 2 |
+  | 12 ordinary exports | killed | 107 | 0, 2 |
+  | 8 exports with 40,000 notes each | 290 | 84 | 0, 2 |
+  | 8 ordinary Beads files | 323 | 127 | 0, 2 |
+  | 12 ordinary Beads files | killed | 119 | 0, 2 |
+  | 16 plans of 9,900 tasks | 221 | 48 | 0, 2 |
+
+  - **What isn't imported is told so sooner.** Before, those not killed ran past the store's 60 s together. Now the first two finish in 11 to 33 s and the others are answered busy after 5 s. 8 ordinary exports, sent again while busy, were all in after 53 s, at 180 MiB.
+  - **At the limits on entries** (100,000 on a line and 500,000 in a file, beside up to 16 MiB of text), two or three files at once peaked at 144 to 183 MiB.
+  - **Two and not three, for SurrealDB's sake.** `musterd` held three in up to 290 MiB. But each ordinary file with many notes adds about 500 MiB to SurrealDB's `anon`: 788 for one, 1,170 for two, and with three it was killed at its `1536M`, the PC's swap being full. Several such files in a row still do that, even one at a time ([issue #1067](https://github.com/aacruzgon/muster/issues/1067)).
 - **At N4's scale N9's 2 GB still holds only with SurrealDB a little on swap**: with no limit, SurrealDB's working set (up to 1,767 MiB) and `musterd`'s peak (up to 338 MiB) come to about 2.1 GiB. The [memory check](#health-and-observability) would fail for SurrealDB under this load, since its working set sits at its limit. The S7 spike is what brings down search's memory, and lets a search across every project answer at all at this scale (none did, at any limit).
 - **N3 under this split wants a clean run.** On the loaded PC, a claim's p95 was 104 to 111 ms with or without limits, past N3's 100 ms, and 2.5 to 9% of searches in one project missed the 2-second deadline, no limit included; Phase 4's load test measures it on a quiet PC.
 
