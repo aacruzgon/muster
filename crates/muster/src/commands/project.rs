@@ -149,16 +149,19 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
         writeln!(out, "no tasks")?;
     }
     if graph.truncated {
-        writeln!(out, "Open work was left out at the server's limits.")?;
+        writeln!(out, "Open work may be left out at the server's limits.")?;
     }
     if graph.chains_truncated {
         writeln!(
             out,
-            "A chain through other projects was too long to follow, so a task may hold up more."
+            "A chain through other projects wasn't followed to its end, so a task may hold up more."
         )?;
     }
     if graph.closed_truncated {
-        writeln!(out, "Closed work may be left out at the server's limits.")?;
+        writeln!(
+            out,
+            "Closed work, and open work past it, may be left out at the server's limits."
+        )?;
     }
     Ok(())
 }
@@ -258,9 +261,10 @@ mod tests {
             super::lines(&mut out, &serde_json::from_value(graph).unwrap()).unwrap();
             String::from_utf8(out).unwrap()
         };
-        let size = "Open work was left out at the server's limits.\n";
-        let chain =
-            "A chain through other projects was too long to follow, so a task may hold up more.\n";
+        let size = "Open work may be left out at the server's limits.\n";
+        let chain = "A chain through other projects wasn't followed to its end, so a task may hold up more.\n";
+        let closed =
+            "Closed work, and open work past it, may be left out at the server's limits.\n";
         assert_eq!(said(&[]), "uwb-1  ready  holds up 2  Relay\n");
         let low = "uwb-1  ready  holds up 2+  Relay\n";
         assert_eq!(said(&["truncated"]), format!("{low}{size}"));
@@ -268,6 +272,11 @@ mod tests {
         assert_eq!(
             said(&["truncated", "chains_truncated"]),
             format!("{low}{size}{chain}")
+        );
+        // No count is low for it.
+        assert_eq!(
+            said(&["closed_truncated"]),
+            format!("uwb-1  ready  holds up 2  Relay\n{closed}")
         );
     }
 
