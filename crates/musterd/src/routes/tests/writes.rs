@@ -525,6 +525,84 @@ async fn a_push_target_set_if_unset_never_replaces_one_and_answers_the_one_in_fo
 }
 
 #[tokio::test]
+async fn a_subscription_with_add_keeps_what_it_had_and_answers_the_whole() {
+    let app = &App::new();
+    app.project().await;
+    let subscribe = |body: Value, key: String| async move {
+        app.send(
+            Req::write(Method::Post, "/subscriptions", &body)
+                .agent("mac:orch")
+                .key(&key),
+        )
+        .await
+    };
+    let read = || async {
+        app.send(Req::get("/subscriptions").agent("mac:orch"))
+            .await
+            .json()["subscriptions"]
+            .clone()
+    };
+    let end = "2026-11-25T00:00:00Z";
+    subscribe(
+        json!({"project": "uwb", "notices": ["health"], "expires_at": end}),
+        app.fresh_key(),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let add = json!({"project": "uwb", "notices": ["ready", "step"], "add": true});
+    let key = app.fresh_key();
+    let added = subscribe(add.clone(), key.clone()).await;
+    added.expect(StatusCode::OK);
+    let whole = json!({"agent": "mac:orch", "project": "uwb",
+                       "notices": ["ready", "health", "step"], "expires_at": end});
+    assert_eq!(added.json(), whole);
+    assert_eq!(read().await, json!([whole]));
+    // Another project's, here every project's, is a subscription of its own, made with the
+    // default kinds when none are named.
+    let every = subscribe(json!({"add": true}), app.fresh_key()).await;
+    every.expect(StatusCode::OK);
+    let every = every.json();
+    assert_eq!(
+        every,
+        json!({"agent": "mac:orch", "notices": ["ready", "blocked", "closed", "expired"]})
+    );
+    // `add: false` is a plain subscription, which replaces.
+    let plain = json!({"project": "uwb", "notices": ["closed"], "add": false});
+    let replaced = subscribe(plain, app.fresh_key()).await;
+    replaced.expect(StatusCode::OK);
+    assert_eq!(replaced.json()["notices"], json!(["closed"]));
+    // A replay answers what the first answered, and adds nothing again.
+    assert_eq!(subscribe(add, key).await.json(), whole);
+    assert_eq!(read().await, json!([every, replaced.json()]));
+    // One that has lapsed is none: neither its kinds nor its end come back.
+    let short = json!({"project": "uwb", "notices": ["health"], "expires_at": end});
+    subscribe(short, app.fresh_key())
+        .await
+        .expect(StatusCode::OK);
+    app.advance(SignedDuration::from_hours(25));
+    let afresh = json!({"project": "uwb", "notices": ["ready"], "add": true});
+    let afresh = subscribe(afresh, app.fresh_key()).await;
+    afresh.expect(StatusCode::OK);
+    assert_eq!(
+        afresh.json(),
+        json!({"agent": "mac:orch", "project": "uwb", "notices": ["ready"]})
+    );
+    // A project that doesn't exist, and an end, which adding would leave unused.
+    subscribe(json!({"project": "nope", "add": true}), app.fresh_key())
+        .await
+        .expect_problem(ExitCode::NotFound);
+    let ended = subscribe(json!({"add": true, "expires_at": end}), app.fresh_key()).await;
+    ended.expect_problem(ExitCode::BadInput);
+    assert!(
+        ended
+            .problem_detail()
+            .is_some_and(|d| d.contains("expires_at")),
+        "{}",
+        ended.text()
+    );
+}
+
+#[tokio::test]
 async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     let app = App::new();
     app.project().await;
@@ -575,9 +653,18 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
         "{}",
         holder.text()
     );
-    app.post("/subscriptions", &json!({"address": "mac:other"}))
-        .await
-        .expect_problem(ExitCode::BadInput);
+    let other = app
+        .post("/subscriptions", &json!({"address": "mac:other"}))
+        .await;
+    other.expect_problem(ExitCode::BadInput);
+    // `rex-agent` tells by this text that a server is older than a field, such as `add`.
+    assert!(
+        other
+            .problem_detail()
+            .is_some_and(|d| d.contains("unknown field `address`")),
+        "{}",
+        other.text()
+    );
     // Another agent's removal removes its own subscription, not this one.
     app.send(
         Req::delete("/subscriptions?project=uwb")

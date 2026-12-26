@@ -136,15 +136,14 @@ project you run that the list doesn't name, or names for `health` alone:
 ```sh
 muster watch --show                 # with --agent <name> where MUSTER_AGENT isn't set
 muster watch --project <p>          # a project not listed; the same --agent
-# a project listed for `health` only: name every kind, health kept, and its end date
-muster watch --project <p> --notice ready --notice blocked --notice closed --notice expired \
-  --notice health --until <its until>
+muster watch --project <p> --add    # a project listed for `health` only: adds the default kinds
 ```
 
-`muster watch` replaces a subscription's kinds and `--until`, so leave a project listed for any
-other kind as it is. One listed for `health` alone doesn't make you its orchestrator, since
-Muster doesn't count `health` there: watch it again with the last command, and leave `--until`
-out when the list shows none.
+`muster watch` replaces a subscription's kinds and `--until`; with `--add` the server adds the
+kinds to what is there and keeps the rest. Leave a project listed for any other kind as it is. One
+listed for `health` alone doesn't make you its orchestrator, since Muster doesn't count `health`
+there: watch it again with the last command. A CLI or server older than `--add` refuses it (exit
+1) and changes nothing: name every kind instead, health too, with the `--until` the list shows.
 
 `muster-ui`'s Agents tab knows an orchestrator, and which projects it answers for, by its live
 subscriptions. `rex-agent spawn --task` makes one only for a spawn with a task, with a push,
@@ -201,8 +200,8 @@ you look like a worker of it.
 In this repository that is `pr`, a code task from claim to merge
 ([the PR lifecycle](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md#the-pr-lifecycle)).
 Each step passes on evidence that you or a worker reports. `musterd` never asks GitHub, so report
-only what you have looked at. Send `step` notices to yourself (`muster watch`, with every other
-kind you want kept, plus `--notice step`), and see every live run with
+only what you have looked at. Send `step` notices to yourself (`muster watch --project <p> --add
+--notice step`, which keeps the kinds you have), and see every live run with
 `muster procedure list --runs`.
 
 | The run is at | You |

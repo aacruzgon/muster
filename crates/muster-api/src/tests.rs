@@ -2002,6 +2002,28 @@ fn a_push_body_takes_rex_or_a_named_webhook_and_its_view_reads_a_newer_adapter()
 }
 
 #[test]
+fn a_subscriptions_add_is_optional_and_written_only_when_true() {
+    // So a plain subscription reads, and hashes for its idempotency key, as it did before
+    // `add` existed.
+    let plain: SubscribeBody = serde_json::from_value(json!({"project": "uwb"})).unwrap();
+    assert!(!plain.add);
+    assert!(serde_json::to_value(&plain).unwrap().get("add").is_none());
+    let adding: SubscribeBody = serde_json::from_value(json!({"add": true})).unwrap();
+    assert!(adding.add);
+    assert_eq!(serde_json::to_value(&adding).unwrap()["add"], true);
+    assert!(serde_json::from_value::<SubscribeBody>(json!({"add": "yes"})).is_err());
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let body = &doc["components"]["schemas"]["SubscribeBody"];
+    assert_eq!(body["properties"]["add"]["type"], "boolean");
+    assert!(
+        !body["required"]
+            .as_array()
+            .is_some_and(|r| r.contains(&json!("add"))),
+        "{body}"
+    );
+}
+
+#[test]
 fn a_subscription_names_no_address_its_agent_is_the_caller() {
     assert!(
         serde_json::from_value::<SubscribeBody>(json!({"address": "mac:alancruz-ad"})).is_err()

@@ -1,6 +1,8 @@
-//! `muster watch [--notice K] [--until DATE]` / `--off` / `--show`: subscribe the calling
-//! agent to a project's notices, or to every project's, remove that subscription, or show
-//! the agent's subscriptions (docs/notices.md, "Who is told").
+//! `muster watch [--notice K] [--until DATE | --add]` / `--off` / `--show`: subscribe the
+//! calling agent to a project's notices, or to every project's, remove that subscription, or
+//! show the agent's subscriptions (docs/notices.md, "Who is told"). A subscription replaces
+//! the one there is; with `--add` the server adds the kinds to it, in one transaction, and
+//! answers the whole of it.
 //!
 //! The project is found as for `ready`: with none given and no repository mapped, the
 //! subscription is for every project. `--until` is read as `defer`'s. `--show` lists every
@@ -98,6 +100,7 @@ pub(super) fn execute(
         project,
         notices: args.notice.iter().copied().map(kind).collect(),
         expires_at,
+        add: args.add,
     };
     let view: SubscriptionView = shared::post(ctx, "/subscriptions", &body)?;
     host.emit(ctx.output, &view, |out| describe(out, &view))
@@ -156,6 +159,29 @@ mod tests {
             out.out(),
             "watching every project for claimed, health until 2027-01-01T00:00:00Z\n"
         );
+    }
+
+    #[test]
+    fn add_keeps_the_kinds_and_the_end_there_are_and_shows_the_whole() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        let watch = |args: &[&str]| {
+            let mut all = vec!["--agent", "orch", "--project", "uwb", "watch"];
+            all.extend_from_slice(args);
+            rig.run(&all).out().to_owned()
+        };
+        // With none to add to, it makes one: the default kinds, or those named.
+        assert_eq!(
+            watch(&["--add"]),
+            "watching uwb for ready, blocked, closed, expired\n"
+        );
+        watch(&["--notice", "health", "--until", "2027-01-01"]);
+        assert_eq!(
+            watch(&["--add", "--notice", "step", "--notice", "ready"]),
+            "watching uwb for ready, health, step until 2027-01-01T00:00:00Z\n"
+        );
+        // Without it, a subscription is replaced.
+        assert_eq!(watch(&["--notice", "step"]), "watching uwb for step\n");
     }
 
     #[test]

@@ -303,8 +303,8 @@ pub struct MapRepoBody {
 }
 
 /// `POST /v1/subscriptions`: adds or replaces the calling agent's subscription to a
-/// project, or to every project. The agent is the caller (`Muster-Agent`), never one the
-/// body names.
+/// project, or to every project, or, with `add`, adds notices to it. The agent is the
+/// caller (`Muster-Agent`), never one the body names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubscribeBody {
@@ -322,6 +322,15 @@ pub struct SubscribeBody {
     #[serde(default)]
     #[schema(schema_with = schema::timestamp_or_null, required = false)]
     pub expires_at: Option<Timestamp>,
+    /// Add `notices` to the subscription the agent has, in one transaction, instead of
+    /// replacing it: the kinds it had and when it lapses are kept, even those another
+    /// request sets at the same moment (`muster watch --add`). One the agent doesn't have,
+    /// or that has lapsed, is made, with no end. The answer is the whole subscription
+    /// afterwards. Refused with `expires_at` (exit 1), which it would leave unused. Absent is
+    /// `false`, and the CLI sends it only when `true`, so a server older than it reads every
+    /// other request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add: bool,
 }
 
 /// `POST /v1/inbox/read`: advances the calling agent's read position through a notice.

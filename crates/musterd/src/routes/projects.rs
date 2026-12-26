@@ -54,24 +54,37 @@ pub(super) async fn map_repo<S: Store + 'static>(
 }
 
 /// `POST /v1/subscriptions`: adds or replaces the calling agent's subscription to the
-/// project. No notices asked for means the default four; a holder's kind is refused.
+/// project, or, with `add`, adds the notices to it in the store's transaction and answers
+/// the whole of it. No notices asked for means the default four; a holder's kind is refused.
 pub(super) async fn subscribe<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     Write { ctx, body }: Write<SubscribeBody>,
 ) -> ApiResult<Response> {
     let notices = Subscription::wanted(body.notices).map_err(|e| bad_input(e.to_string()))?;
-    let subscription = Subscription {
-        agent: ctx.agent.clone(),
-        project: body.project,
-        notices,
-        expires_at: body.expires_at,
-    };
+    if body.add && body.expires_at.is_some() {
+        return Err(bad_input(
+            "add keeps when the subscription lapses, so it takes no expires_at",
+        ));
+    }
     let respond = stored(StatusCode::OK, |s: &Subscription| SubscriptionView::from(s));
-    let written = state
-        .store()
-        .subscribe(&ctx, subscription, &respond)
-        .await?;
+    let written = if body.add {
+        state
+            .store()
+            .extend_subscription(&ctx, body.project.as_ref(), notices, &respond)
+            .await?
+    } else {
+        let subscription = Subscription {
+            agent: ctx.agent.clone(),
+            project: body.project,
+            notices,
+            expires_at: body.expires_at,
+        };
+        state
+            .store()
+            .subscribe(&ctx, subscription, &respond)
+            .await?
+    };
     Ok(reply(written, &respond))
 }
 

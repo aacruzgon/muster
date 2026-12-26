@@ -88,7 +88,7 @@ Everyone else's writes:
 | `muster step pass\|fail ID STEP ...` / `step head ID --head SHA` / `step retry ID STEP` | Report an outside fact (CI, a merge, a closed issue) or a push / enter the current step again, as for a lost audit |
 | `muster procedure define FILE` / `detach ID --reason TEXT` | Define a procedure's next version / end a run and leave the task as it is |
 | `muster decision raise ID --question TEXT [--to MACHINE:NAME] [--option T]` / `answer ID N --answer TEXT [--send-back]` | Ask the user (the default) or an agent, on any task / answer, as the addressee or a person |
-| `muster watch [--notice K] [--until DATE]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), remove that subscription, or list yours |
+| `muster watch [--notice K] [--until DATE \| --add]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), replacing the subscription there is (with `--add`, adding to it), remove it, or list yours |
 | `muster inbox [--wait 30s] [--peek]` | Read your unread notices, oldest first; then they count as read (`--peek` leaves them unread) |
 | `muster push rex\|webhook:NAME [--if-unset]` / `--off` / `--show` | Set where your notices are pushed (only if none is set, with `--if-unset`), clear it, or show it |
 
