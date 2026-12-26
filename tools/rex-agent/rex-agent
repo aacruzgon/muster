@@ -3369,6 +3369,36 @@ def worktree_refusal(a, cwd, name):
         die("--base %s isn't a commit" % base)
 
 
+SPAWN_NAME_SECONDS = 10  # how long a spawn waits for another one that holds its name
+
+
+@contextlib.contextmanager
+def held_lock(path, wait=0.0, shared=False):
+    """Holds the lock file PATH; yields False when another process still has it after WAIT
+    seconds. The system drops it with its holder, so it can't go stale."""
+    import fcntl
+    kind, end = fcntl.LOCK_SH if shared else fcntl.LOCK_EX, time.monotonic() + wait
+    with open(path, "a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, kind | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    yield False
+                    return
+                time.sleep(0.02)
+        yield True
+
+
+def spawn_lock(name, wait=0.0):
+    """held_lock on the worker name NAME: a spawn from Muster has it from before its claim until its
+    meta.json is written, the time in which its claim looks like one that no worker has."""
+    d = os.path.join(HOME, "spawning")
+    os.makedirs(d, exist_ok=True)
+    return held_lock(os.path.join(d, name), wait)
+
+
 def cmd_spawn(a):
     # --role is checked here, not by argparse: choices built from the config would make every
     # command read it, so a broken file would stop the worker guard hook too (exit 1, which
@@ -3452,6 +3482,22 @@ def cmd_spawn(a):
         die("--split needs a pane to split beside: run inside Rex or pass --block")
     if from_muster and a.worktree:
         worktree_refusal(a, cwd, name)
+    checked = (a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort)
+    if not from_muster:
+        return _claim_and_spawn(*checked)
+    # Two spawns under one name would share one claim (`already_yours`), and one that failed would
+    # release it under the other.
+    with spawn_lock(name, wait=SPAWN_NAME_SECONDS) as mine:
+        if not mine or os.path.exists(os.path.join(d, "meta.json")):
+            die("couldn't claim as %s: another spawn of that name is starting, or has just started"
+                % name, code=3)
+        return _claim_and_spawn(*checked)
+
+
+def _claim_and_spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort):
+    """cmd_spawn once the spawn is checked: its place in a pool, its claim if it is from Muster, and
+    the worker."""
+    from_muster = bool(a.task_id or a.next_task)
     reservation = reserve_pool(agent, model, label, name) if agent in ("codex", "agy") else None
     claim = None
     # The claim and every call as the worker carry it: the first request records the agent.
@@ -3461,7 +3507,7 @@ def cmd_spawn(a):
         # Only a spawn from Muster asks it: another spawn makes no Muster call of its own.
         _IDENT[name] = worker_ident(name, agent, "agy", orchestrator)
     if from_muster:
-        # Everything that can refuse the spawn is checked above: from here a failure releases.
+        # Everything that can refuse the spawn is checked by now: from here a failure releases.
         got = muster_claim(name, a.task_id, a.project, a.lease or MUSTER_LEASE)
         claim = {"task": got["task"], "token": got["token"], "agent": name,
                  "project": got["task"].rsplit("-", 1)[0], "epoch": got.get("epoch"),
@@ -9251,7 +9297,7 @@ FANOUT_RETRY_SECONDS = 1800  # ... this long, and a task whose spawn failed is l
 FANOUT_PROMPT_SECONDS = 60  # a prompt gets this long, since rex-agent answers trust prompts itself
 FANOUT_TELL_AGAIN = 3600  # the orchestrator hears of one kind of pause at most this often
 FANOUT_READY_LIMIT = 200
-FANOUT_NAME_MAX = 40  # its Muster name is `fanout-<name>`, of at most 48 characters
+FANOUT_NAME_MAX = 36  # `fan-<name>-<number>`, its workers' names, have at most 48 characters
 # What the loop's tab needs of the environment `fanout` ran in: which settings, `muster` and
 # server, and the orchestrator's own Muster name. Never a claim's MUSTER_TASK or MUSTER_TOKEN.
 FANOUT_ENV = ("PATH", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "REX_AGENT_CONFIG", "REX_AGENT_ACCOUNTS",
@@ -9307,25 +9353,11 @@ def fanout_state(f, key, text):
     fanout_save(f)
 
 
-@contextlib.contextmanager
 def fanout_lock(name, wait=2.0, shared=False):
-    """Holds the fanout's lock, as its loop does for as long as it lives; yields False when
-    another process still has it after WAIT seconds, since a look at whether the loop runs
-    (fanout_running) has it for an instant. The system drops it with its holder, so it can't go
-    stale, and the pid beside it is the holder's."""
-    import fcntl
-    kind, end = fcntl.LOCK_SH if shared else fcntl.LOCK_EX, time.monotonic() + wait
-    with open(os.path.join(fanout_dir(name), "lock"), "a") as lock:
-        while True:
-            try:
-                fcntl.flock(lock, kind | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= end:
-                    yield False
-                    return
-                time.sleep(0.02)
-        yield True
+    """held_lock on the fanout NAME, which its loop has for as long as it lives. It waits, since a
+    look at whether the loop runs (fanout_running) has it for an instant. The pid beside it is the
+    loop's."""
+    return held_lock(os.path.join(fanout_dir(name), "lock"), wait, shared)
 
 
 def fanout_running(name):
@@ -9461,28 +9493,35 @@ def fanout_give_back(f):
     Not by running that spawn again: one that got as far as its worktree would be refused its
     name before the claim, and a spent quota or a full session would keep it from running."""
     for task, name in list(f["unsure"].items()):
-        if not os.path.exists(os.path.join(run_dir(name), "meta.json")):
-            t = muster_task(task, fanout_agent(f), timeout=30)
-            if not t:
-                continue  # no answer: at the next look
-            if ((t.get("claim") or {}).get("agent") or "").rpartition(":")[2] == name:
-                _IDENT[name] = worker_ident(name, f["options"]["agent"],
-                                            orchestrator=f.get("orchestrator_muster"))
-                try:
-                    got = muster_claim(name, task, f["project"], MUSTER_LEASE)
-                except SystemExit as e:
-                    if e.code != 3:  # 3: another machine's worker of that name holds it
-                        continue
-                else:
-                    if not muster_release({"task": task, "token": got["token"], "agent": name,
-                                           "lease_until": got.get("lease_until")},
-                                          "it ended without saying whether its claim went through"):
-                        continue
-                    fanout_log(f, "gave back %s, which %s had claimed and never started on"
-                               % (task, name))
-                    f["failed"].pop(task, None)  # it may be handed out again at once
-        del f["unsure"][task]
-        fanout_save(f)
+        with spawn_lock(name) as idle:  # else a spawn of that name runs, and may have the claim
+            if idle and fanout_unclaimed(f, task, name):
+                del f["unsure"][task]
+                fanout_save(f)
+
+
+def fanout_unclaimed(f, task, name):
+    """Whether TASK isn't, or is no longer, claimed by a worker NAME that never started. Called
+    with NAME's spawn_lock held."""
+    if os.path.exists(os.path.join(run_dir(name), "meta.json")):
+        return True  # a worker of that name has started since
+    t = muster_task(task, fanout_agent(f), timeout=30)
+    if not t:
+        return False
+    if ((t.get("claim") or {}).get("agent") or "").rpartition(":")[2] != name:
+        return True
+    _IDENT[name] = worker_ident(name, f["options"]["agent"],
+                                orchestrator=f.get("orchestrator_muster"))
+    try:
+        got = muster_claim(name, task, f["project"], MUSTER_LEASE)
+    except SystemExit as e:
+        return e.code == 3  # another machine's worker of that name holds it
+    if not muster_release({"task": task, "token": got["token"], "agent": name,
+                           "lease_until": got.get("lease_until")},
+                          "it ended without saying whether its claim went through"):
+        return False
+    fanout_log(f, "gave back %s, which %s had claimed and never started on" % (task, name))
+    f["failed"].pop(task, None)  # it may be handed out again at once
+    return True
 
 
 def fanout_ready(f):
@@ -9586,11 +9625,13 @@ def fanout_hold(f):
 
 
 def fanout_worker_name(f, task):
-    """`fan-<task>`, or `fan-<task>-2` and so on once a run or a branch has that name. It says
-    nothing of a claim an earlier spawn left under the name: fanout_give_back sees to that."""
-    n = 1
+    """`fan-<fanout>-<the task's number>`, which is `fan-<task>` for a fanout named after its
+    project, as it is by default; with `-2` and so on once a run or a branch has that name. Two
+    fanouts on one project must not share a name: Muster would take their claims of a task for
+    one. A claim an earlier spawn left under the name is fanout_give_back's to see to."""
+    first, n = "fan-%s-%s" % (f["name"], task.rsplit("-", 1)[-1]), 1
     while True:
-        name = "fan-" + task + ("-%d" % n if n > 1 else "")
+        name = first + ("-%d" % n if n > 1 else "")
         if not os.path.exists(os.path.join(run_dir(name), "meta.json")) and not (
                 "--worktree" in f["options"]["spawn"] and subprocess.run(
                     ["git", "rev-parse", "--verify", "--quiet", "refs/heads/agent/" + name],
@@ -9639,7 +9680,8 @@ def fanout_spawn(f, task):
             if not o["keep_tabs"]:
                 fanout_close(f, old["name"])
     else:
-        if not os.path.isfile(os.path.join(run_dir(w["name"]), "meta.json")):
+        # 3: the task, or the name, is another spawn's, and so is a worker of that name by now.
+        if code == 3 or not os.path.isfile(os.path.join(run_dir(w["name"]), "meta.json")):
             f["workers"].remove(w)  # else its pane opened: it is a worker like the others
             # Whatever it said: a claim it made and didn't give back would have no worker.
             f["unsure"][w["task"]] = w["name"]
@@ -9686,8 +9728,10 @@ def fanout_pass(f, stop=()):
             return False
         if why:
             fanout_state(f, "empty", "no ready task to hand out; %d at work" % n)
-            # Not before a finished worker's tab is closed, either: only blocked ones stay.
-            return o["until_empty"] and not n and all(w.get("blocked") for w in f["workers"])
+            # Not before a finished worker's tab is closed (only blocked ones stay), or while a
+            # task it still has to give back may become ready.
+            return o["until_empty"] and not n and not f["unsure"] and all(
+                w.get("blocked") for w in f["workers"])
         passed.add(task["id"])
         code = fanout_spawn(f, task)
         if code in (5, 6):
@@ -9735,8 +9779,11 @@ def cmd_fanout_run(a):
         fanout_give_back(f)
         left = ", ".join(w["name"] for w in f["workers"]) or "none"
         text = "stopped%s; its workers go on: %s" % (": nothing it may hand out is ready" if done else "", left)
+        if f["unsure"]:
+            text += ("; still claimed, perhaps, with no worker, until the lease ends or this fanout "
+                     "is run again: " + ", ".join("%s (as %s)" % x for x in f["unsure"].items()))
         fanout_state(f, "stopped", text)
-        if not os.path.exists(os.path.join(d, "stop-asked")):  # whoever ran --stop knows
+        if f["unsure"] or not os.path.exists(os.path.join(d, "stop-asked")):  # whoever ran --stop knows
             f["told"].pop("stopped", None)
             fanout_tell(f, "stopped", text)
         fanout_save(f)

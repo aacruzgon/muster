@@ -39,7 +39,7 @@ class Base(launch.Base):
         self.refuse = {}  # task: (exit status, stderr) of its spawn
         self.stuck_closes = 0  # how many `close`s fail
         self.lost = {}  # task: (exit status, stderr) of its next spawn, whose claim goes through
-        self.claims, self.released, self.stuck_releases = [], [], 0
+        self.claims, self.released, self.stuck_releases, self.stuck_claims = [], [], 0, 0
         self.prompts = {}  # worker: what Rex says it waits on, which its status doesn't say yet
         self.tabs, self.session, self.quota = 1, {"name": "orch", "pid": 7}, None
         for name, fake in {
@@ -90,6 +90,9 @@ class Base(launch.Base):
         if words[2:3] == ["claim"]:
             t = self.tasks[words[3]]
             self.claims.append(agent)
+            if self.stuck_claims:
+                self.stuck_claims -= 1
+                return subprocess.CompletedProcess(args, 6, "", "unreachable")
             mine = {"agent": "mac:" + agent}
             if t["status"] != "open" and t.get("claim") != mine:
                 return subprocess.CompletedProcess(args, 3, "", "held")
@@ -320,7 +323,7 @@ class EndedWorkerTest(Base):
         self.assertEqual((self.closed, f["workers"]), (["fan-p-1"], []))
 
     def test_a_close_that_fails_is_tried_three_times(self):
-        for fails, closed in ((2, ["fan-p-1"]), (3, [])):
+        for fails, closed in ((2, ["fan-f2-1"]), (3, [])):
             self.task("p-1")
             f = self.fanout("--name", "f%d" % fails)
             self.look(f)
@@ -576,8 +579,8 @@ class PauseTest(Base):
 
 
 class LostClaimTest(Base):
-    """A spawn that failed after its claim went through: the task is in progress, held by
-    fan-<task>, and no longer ready, with no worker."""
+    """A spawn that failed after its claim went through: the task is in progress, held by the
+    worker's name, and no longer ready, with no worker."""
 
     def lose(self, code, said="", *argv):
         self.task("p-1", "p-2")
@@ -586,31 +589,29 @@ class LostClaimTest(Base):
         self.look(f)
         return f
 
+    def gives_back(self, code):
+        f = self.lose(code, "rex-agent: couldn't claim p-1: no answer; a claim may have committed")
+        self.assertEqual(self.spawned, [("fan-p-1", "p-1")], "no other task takes the slot")
+        self.look(f)
+        self.assertEqual(self.spawned[1:], [("fan-p-1", "p-1")])
+        self.assertEqual((self.released, f["unsure"]), ([("fan-p-1", "p-1")], {}))
+        self.look(f)  # the worker's own claim, under that same name, is no lost one
+        self.assertEqual(len(self.released), 1)
+
     def test_its_next_look_gives_the_claim_back_and_starts_the_worker(self):
-        for code in (6, None):  # no answer; killed after 15 minutes
-            self.spawned.clear()
-            self.released.clear()
-            f = self.lose(code, "rex-agent: couldn't claim p-1: no answer; a claim may have committed",
-                          "--name", "f%s" % code)
-            self.assertEqual(self.spawned, [("fan-p-1", "p-1")], "no other task takes the slot")
-            self.look(f)
-            self.assertEqual(self.spawned[1:], [("fan-p-1", "p-1")])
-            self.assertEqual((self.released, f["unsure"]), ([("fan-p-1", "p-1")], {}))
-            self.look(f)  # the worker's own claim, under that same name, is no lost one
-            self.assertEqual(len(self.released), 1)
-            self.ends("fan-p-1", "closed")
-            self.ra.set_status(self.ra.run_dir("fan-p-1"), "closed")
-            os.unlink(os.path.join(self.ra.run_dir("fan-p-1"), "meta.json"))
+        self.gives_back(6)
+
+    def test_so_it_does_when_the_spawn_was_killed_after_15_minutes(self):
+        self.gives_back(None)
 
     def test_one_whose_answer_was_no_json_or_that_couldnt_release_it_is_given_back_too(self):
-        for code in (9, 1):
+        for code, name in ((9, "p"), (1, "q")):
             self.spawned.clear()
             self.released.clear()
-            f = self.lose(code, "rex-agent: whatever it says", "--name", "f%d" % code)
-            self.assertEqual(self.released, [("fan-p-1", "p-1")])
+            f = self.lose(code, "rex-agent: whatever it says", "--name", name)
+            self.assertEqual(self.released, [("fan-%s-1" % name, "p-1")])
             self.assertEqual((self.names(), f["fails"]), (["p-1", "p-2"], 0))
-            self.ra.set_status(self.ra.run_dir("fan-p-2"), "closed")
-            os.unlink(os.path.join(self.ra.run_dir("fan-p-2"), "meta.json"))
+            self.ra.set_status(self.ra.run_dir("fan-%s-2" % name), "closed")
 
     def test_a_worktree_it_left_doesnt_keep_the_task(self):
         # The branch agent/fan-p-1 exists, so a spawn under that name would be refused.
@@ -640,6 +641,14 @@ class LostClaimTest(Base):
         self.look(f)
         self.assertEqual((self.released, f["unsure"]), ([("fan-p-1", "p-1")], {}))
 
+    def test_it_keeps_one_whose_claim_got_no_answer_this_time_either(self):
+        f = self.lose(6, "no answer")
+        self.quota = "weekly at 95%"
+        self.stuck_claims = self.ra.MUSTER_CLAIM_TRIES
+        with mock.patch.object(self.ra.time, "sleep", lambda s: None):
+            self.look(f)
+        self.assertEqual((self.released, f["unsure"]), ([], {"p-1": "fan-p-1"}))
+
     def test_a_fanout_run_again_takes_it_up(self):
         self.lose(6, "no answer")
         self.look(self.fanout("--max", "1"))
@@ -659,8 +668,10 @@ class LostClaimTest(Base):
 
     def test_somebody_elses_claim_is_left_alone(self):
         for holder in ("mac:other", "pc:fan-p-1"):
-            f = self.lose(6, "no answer", "--name", "f%d" % len(holder))
+            self.quota = None
+            f = self.lose(6, "no answer")
             self.tasks["p-1"]["claim"] = {"agent": holder}
+            self.quota = "weekly at 95%"  # so that the look only gives back
             self.look(f)
             self.assertEqual((self.released, f["unsure"]), ([], {}))
             self.assertEqual(self.tasks["p-1"]["claim"], {"agent": holder})
@@ -671,6 +682,95 @@ class LostClaimTest(Base):
         self.run_dir("fan-p-1", agent="claude")  # spawned by hand meanwhile
         self.look(f)
         self.assertEqual((self.released, f["unsure"]), ([], {}))
+
+
+class SameNameTest(Base):
+    """A spawn claims before its run folder says it has a worker, and Muster gives an agent that
+    claims its own task again the same claim: two spawns of one name must not run at once."""
+
+    def spawn(self, during, *argv):
+        """The real `spawn` of p-1 as fan-p-1 but for the worker: DURING runs where its worktree,
+        seed copy and tab are made, after the claim and before meta.json."""
+        def slow(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort,
+                 claim, started):
+            during()
+            started.append(True)
+
+        argv = ["rex-agent", "spawn", "--name", "fan-p-1", "--session", "s", "--require-quota"] + (
+            list(argv) or ["--task", "p-1", "--project", "p"])
+        with mock.patch.object(self.ra, "_spawn", slow), mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                self.ra.main()
+            except SystemExit as e:
+                return e.code, err.getvalue()
+        return 0, ""
+
+    def test_a_lost_claim_isnt_given_back_under_a_spawn_that_has_it(self):
+        self.task("p-1")
+        self.lost["p-1"] = (6, "no answer")
+        f = self.fanout()
+        self.look(f)
+        self.tasks["p-1"].update(status="open", claim=None)
+        self.spawn(lambda: self.ra.fanout_give_back(f))
+        self.assertEqual((self.tasks["p-1"]["status"], self.released), ("in_progress", []))
+        self.assertEqual(f["unsure"], {"p-1": "fan-p-1"}, "it looks again")
+
+    def test_a_second_spawn_is_refused_before_it_claims(self):
+        self.task("p-1")
+        self.ra.SPAWN_NAME_SECONDS = 0
+        got = []
+        self.spawn(lambda: got.append(self.spawn(lambda: self.fail("it started a worker"))))
+        self.assertEqual((got[0][0], self.claims, self.released), (3, ["fan-p-1"], []))
+        self.assertIn("another spawn of that name", got[0][1])
+
+    def test_one_that_waited_for_the_first_is_refused_once_that_has_its_worker(self):
+        self.task("p-1")
+        real = self.ra.spawn_lock
+
+        @contextlib.contextmanager
+        def lock(name, wait):
+            with real(name, wait) as mine:  # the first one is done by the time this one gets it
+                self.run_dir(name, agent="claude")
+                yield mine
+
+        self.patch("spawn_lock", lock)
+        self.assertEqual((self.spawn(lambda: self.fail("it started a worker"))[0], self.claims),
+                         (3, []))
+
+    def test_one_that_failed_leaves_the_name_free(self):
+        self.task("p-1")
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                self.spawn(lambda: int("no worker"))
+        self.assertEqual(self.released, [("fan-p-1", "p-1")] * 2)
+
+    def test_a_spawn_without_muster_takes_no_lock(self):
+        with self.ra.spawn_lock("fan-p-1") as mine:
+            self.assertTrue(mine)
+            self.assertEqual(self.spawn(lambda: None, "a brief"), (0, ""))
+
+    def test_two_fanouts_give_a_task_two_names(self):
+        self.task("p-1")
+        names = [self.ra.fanout_worker_name(self.fanout(*argv), "p-1") for argv in (
+            (), ("--name", "p-audit"), ("--name", "x" * self.ra.FANOUT_NAME_MAX))]
+        self.assertEqual(names[:2], ["fan-p-1", "fan-p-audit-1"])
+        self.assertRegex(names[2] + "2345-2", self.ra.NAME_RE)  # task 12345, for the second time
+
+    def test_a_worker_another_spawn_started_under_the_name_isnt_its_own(self):
+        self.task("p-1")
+        self.refuse["p-1"] = (3, "rex-agent: couldn't claim as fan-p-1: another spawn of that name")
+        f, real = self.fanout(), self.ra.fanout_save
+
+        def save(f):  # written down, and about to spawn
+            real(f)
+            if f["workers"]:
+                self.run_dir("fan-p-1", agent="claude")
+
+        self.patch("fanout_save", save)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.ra.fanout_spawn(f, self.tasks["p-1"])
+        self.assertEqual((f["workers"], f["fails"], f["failed"]), ([], 0, {}))
 
 
 class LoopTest(Base):
@@ -697,6 +797,34 @@ class LoopTest(Base):
         self.lost["p-1"] = (6, "no answer")
         self.run_loop(self.fanout(), lambda signals: signals[self.ra.signal.SIGTERM]())
         self.assertEqual(self.released, [("fan-p-1", "p-1")])
+        self.assertNotIn("still claimed", self.told[-1])
+
+    def test_one_it_couldnt_give_back_is_told_even_to_whoever_stopped_it(self):
+        self.task("p-1")
+        self.lost["p-1"] = (6, "no answer")
+        f = self.fanout()
+
+        def stop(signals):
+            open(os.path.join(self.ra.fanout_dir("p"), "stop-asked"), "w").close()
+            self.stuck_releases = 1
+            signals[self.ra.signal.SIGTERM]()
+
+        f = self.run_loop(f, stop)
+        self.assertIn("still claimed, perhaps, with no worker", self.told[-1])
+        self.assertIn("p-1 (as fan-p-1)", self.told[-1])
+        with open(os.path.join(self.ra.fanout_dir("p"), "events.log")) as log:
+            self.assertIn("p-1 (as fan-p-1)", log.read())
+        self.assertEqual(f["unsure"], {"p-1": "fan-p-1"})
+
+    def test_until_empty_waits_for_a_task_it_has_still_to_give_back(self):
+        self.task("p-1")
+        self.lost["p-1"] = (6, "no answer")
+        f = self.fanout("--until-empty")
+        self.look(f)
+        self.stuck_releases = 1
+        self.assertFalse(self.look(f), "done, though p-1 is about to be ready again")
+        self.assertFalse(self.look(f))
+        self.assertEqual(self.names(), ["p-1", "p-1"])
 
     def test_looks_at_whether_it_runs_neither_stop_it_starting_nor_see_each_other(self):
         self.fanout()

@@ -621,8 +621,8 @@ rex-agent fanout --status                                      # each fanout and
 rex-agent fanout --stop --name uwb                             # its workers go on
 ```
 
-Each worker is an ordinary `spawn --task`, named `fan-<task>`, and reports to you as any does. The
-loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again to take up
+Each worker is an ordinary `spawn --task`, named `fan-<fanout>-<task number>` (`fan-uwb-17`,
+`fan-uwb-audit-17`), and reports to you as any does. The loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again to take up
 its workers. The whole design is in Muster's `docs/rex-agent-integration.md`, "Fan-out"; what you
 need to run one:
 
