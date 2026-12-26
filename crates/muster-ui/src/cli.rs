@@ -47,6 +47,13 @@ pub enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Tell this terminal what needs you, one Program Status record (OSC 7501) for each task
+    /// that waits on a person and each failed check, until it is ended: leave it in a pane.
+    NeedsYou {
+        /// How often to read the server, as humantime text.
+        #[arg(long, default_value = "30s")]
+        every: String,
+    },
 }
 
 /// `muster-ui render`.

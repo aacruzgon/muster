@@ -5,6 +5,7 @@
 //!   parses `/metrics`.
 //! - [`model`] works out what the screens show; [`screens`] lays them out on a
 //!   [`canvas`]: terminal cells, and [`graphic`] marks where position carries meaning.
+//! - [`needs_you`] tells the terminal what waits on you, with no screen of its own.
 //! - [`raster`] draws a frame as a PNG; `live` draws it in a pane with kitty images.
 //!
 //! It reads the server with the CLI's own client and configuration (`muster::client`,
@@ -28,6 +29,7 @@ pub mod live;
 pub mod markdown;
 pub mod metrics;
 pub mod model;
+pub mod needs_you;
 pub mod provenance;
 pub mod raster;
 pub mod runs;
@@ -140,8 +142,24 @@ pub fn run() -> anyhow::Result<()> {
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_out(out, json.as_bytes())
         }
+        Some(Command::NeedsYou { every }) => {
+            let every = poll_every(every)?;
+            let (client, _) = clients()?;
+            needs_you::run(&client, every)
+        }
         None => live(&cli),
     }
+}
+
+/// `--every`: at least a second.
+fn poll_every(text: &str) -> anyhow::Result<Duration> {
+    let every: SignedDuration = text
+        .parse()
+        .with_context(|| format!("--every {text} isn't a duration such as 10s"))?;
+    Duration::try_from(every)
+        .ok()
+        .filter(|d| *d >= Duration::from_secs(1))
+        .context("--every is at least 1s")
 }
 
 /// The name the view reads under: `<machine>:muster-ui`, its own agent, so its polling
@@ -306,14 +324,7 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
 }
 
 fn live(cli: &Cli) -> anyhow::Result<()> {
-    let every: SignedDuration = cli
-        .every
-        .parse()
-        .with_context(|| format!("--every {} isn't a duration such as 10s", cli.every))?;
-    let every = Duration::try_from(every)
-        .ok()
-        .filter(|d| *d >= Duration::from_secs(1))
-        .context("--every is at least 1s")?;
+    let every = poll_every(&cli.every)?;
     let source = if let Some(path) = &cli.snapshot {
         live::Source::File(Box::new(read_snapshot(path)?))
     } else {

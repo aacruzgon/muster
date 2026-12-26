@@ -3590,6 +3590,34 @@ mod tests {
         assert_eq!(trace.matches("background 0.98").count(), 1, "{trace}");
     }
 
+    /// Rex reports the size (mode 2048) for every size its app asks for, the same one too,
+    /// which its Mac app before 1.0.2 did each time a tab was shown again. The pane still
+    /// holds the last frame then, so nothing is drawn (GitHub #1002).
+    #[test]
+    fn a_report_of_the_size_it_has_draws_nothing() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("trace");
+        let mut view = still(None, None);
+        // The size read counts before the one reported, where the test has a terminal.
+        view.size = super::term::size().unwrap_or(PaneSize {
+            cols: 171,
+            rows: 57,
+            width_px: 2394,
+            height_px: 1596,
+        });
+        view.compose().expect("composed");
+        view.trace = Some(std::fs::File::create(&path).expect("created"));
+        for _ in 0..3 {
+            let same = super::Input::Resized(Some(view.size));
+            assert_eq!(view.input(same).expect("handled"), Step::Stay);
+        }
+        assert!(view.settled(), "no resize waits to settle");
+        let next = view.compose().expect("composed");
+        assert_eq!(next.full, None, "the next frame isn't a whole one");
+        let trace = std::fs::read_to_string(&path).expect("the trace");
+        assert_eq!(trace, "", "no size line");
+    }
+
     #[test]
     fn the_trace_names_only_the_terminals_four_variables_without_controls() {
         let env = |name: &str| match name {
