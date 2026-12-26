@@ -740,7 +740,7 @@ rex-agent spawn --account work [--require-quota] ...
   or a pid file, and a `kill -0`, pass. It reads the command as a shell would, so it sees
   them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc into a shell, and behind
   `timeout`, `env`, `nice`, `xargs`, `orb` and the like; a command that only mentions one, in a quoted
-  string, a comment or a heredoc written to a file, passes. It still misses a kill inside a script
+  string, a comment or a heredoc written to a file, passes. It still misses some, such as a kill inside a script
   or `python3 -c`, one named by a variable (`$K 1`), one whose pids went through a file, and one in
   text piped into a shell. A command too large to read,
   or one it can't read within 60 s, is refused. Added after `pkill -f '<pat>' -n` (on macOS

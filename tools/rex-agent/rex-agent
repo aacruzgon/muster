@@ -3745,11 +3745,13 @@ def _kills_search_result(commands):
     `read`. A variable given another value since (`$!`, a pid file) is no longer the search's,
     in the branch that gave it one and, unless that was conditional, after it.
 
-    Not followed: a file (`pgrep x > f; kill $(cat f)`), a function's arguments or output, a
-    function or trap written before the search it kills, `printf -v`, `$((p))`, a group whose last
-    command isn't the search (`{ pgrep x; echo; } | ...`), what one turn of a loop leaves for the
-    next, and a variable that a `for` over nothing, or in bash a loop at a pipe's end, left as it
-    was."""
+    Not followed, among other rare forms: a file (`pgrep x > f; kill $(cat f)`), a function's
+    arguments or output, a function or trap written before the search it kills, `printf -v`,
+    `${q:=$p}`, `$((p))`, `p=$(pgrep x) sh -c 'kill $p'`, `> >(while read p; ...)`, a heredoc's
+    `$(pgrep x)` that a `read` gets, a group whose last command isn't the search
+    (`{ pgrep x; echo; } | ...`), what one turn of a loop leaves for the next, and a variable that
+    keeps the search's result although it looks set since: by a `for` over nothing, by an
+    assignment that a `&` or a `|` ends (`p=1 & kill $p`), or in bash by what ends a pipe."""
     if not any(os.path.basename(c.words[0]) == "kill" for c in commands):
         return False
     held = {}  # a variable with a search's result -> the branches that gave it another value since
@@ -4170,15 +4172,18 @@ def _unwrap(cmd, wrappers=()):
     if _unwrapped > _MOST_COMMANDS:
         raise RecursionError("too many commands to read")
     seg, wrapped, own, seen, assigned = cmd.words, None, 0, set(wrappers), []
+    as_text = False  # after `orb -s`: a shell there reads the words that follow its flags
     while seg:
         word = seg[0]
         name = os.path.basename(word)
+        if as_text and not word.startswith("-"):
+            return _commands(" ".join(seg), seen)
         if name in ("orb", "orbctl"):  # runs a command in an OrbStack machine
             wrapped, seg = "orb", seg[2 if seg[1:2] and seg[1] in ("run", "exec", "shell") else 1:]
             seen.add("orb")
-        elif wrapped == "orb" and re.fullmatch(r"--shell|-p*s[a-z]*", word):  # through a shell there
-            more = "" if word == "--shell" else word.replace("s", "", 1).strip("-")
-            return _commands(" ".join(["orb"] + ["-" + more] * bool(more) + seg[1:]), seen)
+        elif wrapped == "orb" and re.fullmatch(r"--shell(=(?i:true|t|1))?|-p*s.*", word):
+            as_text, more = True, "" if word[1] == "-" else word[1:].replace("s", "", 1)
+            seg = (["-" + more] if more else []) + seg[1:]  # -sm NAME is -s -m NAME
         elif name in _WRAPPERS:
             wrapped, own, seg = name, _WRAPPER_ARGS.get(name, 0), seg[1:]
             seen.add(name)
@@ -4209,6 +4214,10 @@ def _unwrap(cmd, wrappers=()):
             seg = seg[1:]
         else:
             break
+    if wrapped == "orb" and not seg and not assigned:  # it starts a shell there
+        shell = _Command(["sh"], cmd.subs)
+        shell.here = cmd.here
+        return _unwrap(shell, seen)
     if not seg:  # assignments alone, given as the command that does the same
         return [_Command(["declare"] + assigned, cmd.subs, seen)] if assigned else []
     prog = os.path.basename(seg[0])
