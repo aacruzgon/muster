@@ -51,6 +51,46 @@ fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
 }
 
+/// The rows of a batch take several times its tasks' memory, so a batch ends at about a
+/// mebibyte. One task always fits, and none is lost.
+#[test]
+fn a_batch_of_tasks_is_bounded_by_its_memory() {
+    let sizes = |file: &ImportFile| -> Vec<usize> {
+        let split: Vec<_> = batches(&file.tasks).collect();
+        let joined: Vec<_> = split.concat();
+        assert_eq!(joined, file.tasks);
+        split.iter().map(|batch| batch.len()).collect()
+    };
+    assert_eq!(sizes(&file("a", 0)), [0; 0]);
+    assert_eq!(sizes(&file("a", 600)), [256, 256, 88]);
+
+    let run = |rounds: usize| {
+        let rounds: serde_json::Map<_, _> =
+            (0..rounds).map(|n| (n.to_string(), json!(1))).collect();
+        json!({"name": "p", "version": 1, "step": "p", "since": Timestamp::now(), "round": 1,
+            "rounds": rounds, "heads": [], "start": {}, "evidence": {}, "authors": [],
+            "breaches": 0})
+    };
+    let half: [fn(&mut Task, usize); 3] = [
+        |task, half| task.body = "x".repeat(half),
+        |task, half| task.acceptance = vec!["a".to_owned(); half / 64],
+        |task, half| task.labels = (0..half / 64).map(|n| n.to_string()).collect(),
+    ];
+    for fill in half {
+        let mut heavy = file("a", 5);
+        for (_, task) in &mut heavy.tasks {
+            fill(task, 400 << 10);
+        }
+        fill(&mut heavy.tasks[2].1, 3 << 20);
+        assert_eq!(sizes(&heavy), [2, 1, 2]);
+    }
+    let mut heavy = file("a", 3);
+    for (_, task) in &mut heavy.tasks {
+        task.procedure = Some(Box::new(serde_json::from_value(run(10_000)).unwrap()));
+    }
+    assert_eq!(sizes(&heavy), [1, 1, 1]);
+}
+
 /// Hold commit requests from this store until the test releases them. Its ordinary calls'
 /// deadline is far under an import's 60 seconds, which a test's own equals: an import bounded
 /// by the ordinary one must not pass for one with its own.
