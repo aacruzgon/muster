@@ -984,3 +984,71 @@ fn the_steps_before_a_breach_do_not_wait_in_the_inbox() {
     notices(&mut v, &|all| all.retain(|n| n["number"] != 51));
     assert_eq!(tier(&v, 49), Tier::Record);
 }
+
+/// A step's name may be longer than a task's box on the graph: it is cut to it, its round kept.
+#[test]
+fn a_long_step_name_stays_in_its_tasks_box() {
+    let name = "acceptance-testing-on-device";
+    let s = world(|v| {
+        let t = task(v, "mus-93");
+        t["procedure"]["step"] = json!(name);
+        t["procedure"]["rounds"] = json!({"build": 1, name: 1});
+    });
+    for cols in [100_u16, 120, 134, 171, 240] {
+        let options = Options::default();
+        let frame = graph(&s, cols, 57, &options);
+        let of = Target::Task(id("mus-93"));
+        let (area, _) = frame.hot.iter().find(|(_, t)| *t == of).unwrap();
+        let row = area.y + 1;
+        let text = |from: u16, to: u16| -> String {
+            (from..to).map(|x| frame.cells[(x, row)].symbol()).collect()
+        };
+        let inside = text(area.x, area.right());
+        assert!(inside.trim_end().ends_with(" 1"), "{cols}: {inside:?}");
+        assert!(inside.contains("accept"), "{cols}: {inside:?}");
+        let before = text(area.x.saturating_sub(4), area.x);
+        assert!(before.trim().is_empty(), "{cols}: {before:?}");
+    }
+}
+
+/// A deferral's end that goes beside the step has its place kept: the name gives way to it, and
+/// neither leaves the box.
+#[test]
+fn a_long_step_name_leaves_room_for_when_a_deferral_ends() {
+    let name = "acceptance-testing-on-device";
+    // An id with no room beside it for the date.
+    let long = "fieldinstrument-15000000";
+    let end = now() + SignedDuration::from_hours(24 * 40);
+    let s = world(|v| {
+        let named = v.to_string().replace("\"mus-93\"", &format!("\"{long}\""));
+        *v = serde_json::from_str(&named).unwrap();
+        let mut definition = v["procedures"][0].clone();
+        definition["project"] = json!("fieldinstrument");
+        v["procedures"].as_array_mut().unwrap().push(definition);
+        let t = task(v, long);
+        t["defer_until"] = json!(end.to_string());
+        t["procedure"]["step"] = json!(name);
+        t["procedure"]["rounds"] = json!({"build": 1, name: 1});
+    });
+    let mut beside = 0;
+    for cols in 100_u16..=240 {
+        let frame = graph(&s, cols, 57, &Options::default());
+        let of = Target::Task(id(long));
+        let (area, _) = frame.hot.iter().find(|(_, t)| *t == of).unwrap();
+        let text = |row: u16, from: u16, to: u16| -> String {
+            (from..to).map(|x| frame.cells[(x, row)].symbol()).collect()
+        };
+        let row = area.y + 1;
+        let inside = text(row, area.x, area.right());
+        assert!(inside.trim_end().ends_with(" 1"), "{cols}: {inside:?}");
+        let before = text(row, area.x.saturating_sub(4), area.x);
+        assert!(before.trim().is_empty(), "{cols}: {before:?}");
+        let above = text(area.y, area.x, area.right());
+        assert!(
+            above.contains("01-17") != inside.contains("01-17"),
+            "{cols}: {above:?} {inside:?}"
+        );
+        beside += usize::from(inside.contains("01-17"));
+    }
+    assert!(beside > 0, "no width puts it beside the step");
+}

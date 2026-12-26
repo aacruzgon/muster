@@ -812,7 +812,10 @@ fn node_title(
         } else {
             Ink::Fg
         };
-        right = c.text_right(right, y, &step.badge(), Pen::bold(ink).on(bg));
+        // A deferral's end keeps its place before it, and the name gives way.
+        let end = below.map_or(0, |(end, _)| to_u16(width(end)) + 1);
+        let badge = step.badge_in(title_room.saturating_sub(end));
+        right = c.text_right(right, y, &badge, Pen::bold(ink).on(bg));
         title_room = right.saturating_sub(x + 2);
         right = right.saturating_sub(1);
     }

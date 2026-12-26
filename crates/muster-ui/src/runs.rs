@@ -63,6 +63,14 @@ impl At {
         format!("{} {}", self.step, self.round)
     }
 
+    /// [`At::badge`] in at most `room` cells: the step's name is cut, never its round.
+    pub fn badge_in(&self, room: u16) -> String {
+        let round = format!(" {}", self.round);
+        let taken = u16::try_from(round.len()).unwrap_or(u16::MAX);
+        let step = crate::canvas::fit(&self.step, room.saturating_sub(taken));
+        format!("{step}{round}")
+    }
+
     /// `waiting at audit 2`, or the longest shorter wording that fits `room` cells.
     pub fn waiting_in(&self, room: usize) -> String {
         let badge = self.badge();
