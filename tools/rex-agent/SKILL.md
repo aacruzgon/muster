@@ -739,7 +739,7 @@ rex-agent spawn --account work [--require-quota] ...
   recorded, so record the pid of each process you may have to stop. A variable set since from `$!`
   or a pid file, and a `kill -0`, pass. It reads the command as a shell would, so it sees
   them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc into a shell, and behind
-  `timeout`, `env`, `nice`, `xargs` and the like; a command that only mentions one, in a quoted
+  `timeout`, `env`, `nice`, `xargs`, `orb` and the like; a command that only mentions one, in a quoted
   string, a comment or a heredoc written to a file, passes. It still misses a kill inside a script
   or `python3 -c`, one named by a variable (`$K 1`), one whose pids went through a file, and one in
   text piped into a shell. A command too large to read,

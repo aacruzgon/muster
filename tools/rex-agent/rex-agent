@@ -3829,7 +3829,7 @@ _MAIN = {"main", "master"}
 _WRAPPERS = {  # commands, and shell words, that run the command after them
     "sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "xargs", "parallel",
     "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
-    "gtimeout", "taskpolicy", "arch", "systemd-run",
+    "gtimeout", "taskpolicy", "arch", "systemd-run", "orb", "orbctl",
     "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
@@ -3854,6 +3854,7 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
     "xargs": {"-I", "-J", "-n", "-P", "-R", "-S", "-L", "-d", "-a", "-E", "-s", "--max-args",
               "--max-procs", "--delimiter", "--arg-file", "--max-chars"},
     "parallel": {"-j", "--jobs", "-I"},
+    "orb": {"-m", "--machine", "-u", "--user", "-w", "--workdir"},
     "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
            "--directory"},
 }
@@ -4172,7 +4173,13 @@ def _unwrap(cmd, wrappers=()):
     while seg:
         word = seg[0]
         name = os.path.basename(word)
-        if name in _WRAPPERS:
+        if name in ("orb", "orbctl"):  # runs a command in an OrbStack machine
+            wrapped, seg = "orb", seg[2 if seg[1:2] and seg[1] in ("run", "exec", "shell") else 1:]
+            seen.add("orb")
+        elif wrapped == "orb" and re.fullmatch(r"--shell|-p*s[a-z]*", word):  # through a shell there
+            more = "" if word == "--shell" else word.replace("s", "", 1).strip("-")
+            return _commands(" ".join(["orb"] + ["-" + more] * bool(more) + seg[1:]), seen)
+        elif name in _WRAPPERS:
             wrapped, own, seg = name, _WRAPPER_ARGS.get(name, 0), seg[1:]
             seen.add(name)
         elif seg[:2] == ["uv", "run"]:
