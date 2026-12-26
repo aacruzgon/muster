@@ -767,6 +767,41 @@ fn work_that_went_up_before_audit_tasks_began_is_not_a_miss_wherever_it_is_drawn
     assert_eq!((r.due, r.missed, r.before_audits), (4, 0, 2));
 }
 
+/// A track record takes a run's word for its audit over what is linked: a task whose run's audit
+/// passed wasn't missed, though no audit is linked to it, and one whose run was closed around its
+/// audit was, though one is.
+#[test]
+fn a_track_record_counts_the_audit_a_run_asked_for() {
+    let runs = fixture("procedures");
+    let run = task_json(&runs, "mus-90")["procedure"].clone();
+    let counted = |task: &str, passed: bool| {
+        let mut s = fixture("agent-detail");
+        let mut t = task_json(&s, task);
+        t["procedure"] = run.clone();
+        if !passed {
+            let evidence = t["procedure"]["evidence"].as_object_mut().unwrap();
+            evidence.remove("audit").expect("the audit's evidence");
+        }
+        put_task(&mut s, t);
+        // The audit that the run created.
+        let mut audit = task_json(&s, "mus-21");
+        audit["id"] = serde_json::json!("mus-1021");
+        audit["serves"] = serde_json::json!({"task": task, "step": "audit", "round": 1});
+        s.tasks.push(serde_json::from_value(audit).unwrap());
+        let r = agent(&s, "mac:r4-notifier").record;
+        (r.due, r.audited, r.missed)
+    };
+    let r = agent(&fixture("agent-detail"), "mac:r4-notifier").record;
+    assert_eq!((r.due, r.audited, r.missed), (5, 4, 1));
+    let s = fixture("agent-detail");
+    let missed = ["mus-19", "mus-63"]
+        .into_iter()
+        .find(|t| provenance(&s, t).missed_audit)
+        .expect("the missed one");
+    assert_eq!(counted(missed, true), (5, 5, 0));
+    assert_eq!(counted("mus-60", false), (5, 3, 2));
+}
+
 /// Notes a failed read left as they were say as of when, on both details in both forms, and
 /// no silence is told of the time since (GitHub #533).
 #[test]

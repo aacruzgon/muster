@@ -654,6 +654,54 @@ fn a_task_at_a_gate_is_on_the_frontier_and_waits_for_no_link() {
     assert!(!provenance(&cut, "mus-93").maybe_ready);
 }
 
+/// With a full list of the ready, a task at a gate isn't what the list may have left out: not in
+/// its detail, its links read and none holding it, nor in its project's count. The same task
+/// with no run is.
+#[test]
+fn a_task_at_a_gate_is_not_one_past_the_ready_list() {
+    let cut = |run: bool| {
+        let s = world(|v| {
+            let ready: Vec<Value> = (0..500).map(|n| json!(format!("cut-{}", n + 1))).collect();
+            let listed = v["ready"].as_array_mut().unwrap();
+            listed.extend(ready);
+            let listed = listed.clone();
+            if !run {
+                task(v, "mus-93")["procedure"] = Value::Null;
+            }
+            // Of mus's open work, only this task is on no list.
+            v["tasks"].as_array_mut().unwrap().retain(|t| {
+                let other = t["id"].as_str().unwrap().starts_with("mus-") && t["id"] != "mus-93";
+                !other || t["status"] != "open" || listed.contains(&t["id"])
+            });
+            let read = json!({"task": task(v, "mus-93").clone(), "links": [], "notes": []});
+            v["details"].as_array_mut().unwrap().push(read);
+        });
+        assert!(s.ready_cut());
+        let short = model(&s).ready_short.contains(&id("mus-93").project);
+        (provenance(&s, "mus-93").maybe_ready, short)
+    };
+    assert_eq!(cut(true), (false, false));
+    assert_eq!(cut(false), (true, true));
+}
+
+/// A spawned task goes in the column of the one it serves wherever that is, not in the first.
+#[test]
+fn a_spawned_task_is_in_the_column_of_the_one_it_serves() {
+    let s = world(|v| {
+        for root in v["graph"]["answered"]["roots"].as_array_mut().unwrap() {
+            if ["mus-88", "mus-91"].contains(&root["root"].as_str().unwrap()) {
+                let after = json!({"kind": "blocks", "from": "mus-88", "to": "mus-91"});
+                root["links"].as_array_mut().unwrap().push(after);
+            }
+        }
+    });
+    let m = model(&s);
+    let f = frontier(&m, 2, true);
+    let layer = |task: &str| f.nodes[&id(task)].layer;
+    assert!(layer("mus-91") > layer("mus-88"));
+    assert_eq!(layer("mus-141"), layer("mus-91"));
+}
+
 /// The audit that a run awaits is beside its task: in its band and column, right under it, with
 /// a mark that no `blocks` edge has. An earlier round's isn't.
 #[test]
@@ -1112,4 +1160,69 @@ fn a_long_step_name_leaves_room_for_when_a_deferral_ends() {
         beside += usize::from(inside.contains("01-17"));
     }
     assert!(beside > 0, "no width puts it beside the step");
+}
+
+/// Every row of a run opens its task on a click, in the columns and in the list.
+#[test]
+fn a_click_on_any_row_of_a_run_opens_its_task() {
+    let s = fixture("procedures");
+    for (cols, rows) in [(171, 3), (54, 2)] {
+        let frame = graph(&s, cols, 57, &by_step());
+        for run in ["mus-88", "mus-91", "mus-93", "mus-95", "gfs-209"] {
+            let opens = Target::Task(id(run));
+            let hot = frame.hot.iter().filter(|(_, t)| *t == opens).count();
+            assert_eq!(hot, rows, "{run} at {cols}");
+        }
+    }
+}
+
+/// A run put off with its task is meant to sit.
+#[test]
+fn the_horizon_leaves_out_a_run_whose_task_is_deferred() {
+    let s = world(|v| task(v, "mus-93")["defer_until"] = ago(-600));
+    let m = model(&s);
+    let sits = m.horizon.iter().any(|c| c.what.contains("at ci 1 for"));
+    assert!(!sits, "{:?}", m.horizon);
+}
+
+/// "You can leave for" counts to what is coming, not to a run that sits now.
+#[test]
+fn the_all_clear_counts_to_what_is_coming_past_a_run_that_sits() {
+    let mut v = serde_json::to_value(fixture("all-clear")).unwrap();
+    let from = serde_json::to_value(fixture("procedures")).unwrap();
+    let runs = from["tasks"].as_array().unwrap().iter();
+    let sits = runs.clone().find(|t| t["id"] == "mus-93").unwrap().clone();
+    v["procedures"] = from["procedures"].clone();
+    let tasks = v["tasks"].as_array_mut().unwrap();
+    tasks.retain(|t| t["id"] != "mus-93");
+    tasks.push(sits);
+    let s: Snapshot = serde_json::from_value(v).unwrap();
+    let wide = screen(&s, Screen::Overview, 171, 57);
+    let next = wide.lines().find(|l| l.contains("next known")).unwrap();
+    assert!(!next.contains("mus-93"), "{next}");
+}
+
+/// A closed task that followed a run has no missed audit, though its notes name a pull request
+/// and no audit is linked to it; the same task without its run has one.
+#[test]
+fn only_a_task_with_no_run_can_miss_its_audit() {
+    let from = serde_json::to_value(fixture("procedures")).unwrap();
+    let tasks = from["tasks"].as_array().unwrap();
+    let done = tasks.iter().find(|t| t["id"] == "mus-90").unwrap();
+    let missed = |run: bool| {
+        let mut v = serde_json::to_value(fixture("task-detail")).unwrap();
+        let details = v["dossiers"]["details"].as_array_mut().unwrap();
+        let read = details.iter_mut().find(|d| d["task"]["id"] == "mus-74");
+        let read = read.expect("mus-74 in full");
+        let links = read["links"].as_array_mut().unwrap();
+        links.retain(|l| l["from"] != "mus-80");
+        if run {
+            read["task"]["procedure"] = done["procedure"].clone();
+        }
+        let listed = read["task"].clone();
+        *task(&mut v, "mus-74") = listed;
+        let s: Snapshot = serde_json::from_value(v).unwrap();
+        provenance(&s, "mus-74").missed_audit
+    };
+    assert_eq!((missed(false), missed(true)), (true, false));
 }

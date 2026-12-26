@@ -305,10 +305,13 @@ fn body_of(first: &str, fixture: &Value, tasks: &[Value]) -> Option<Value> {
         "/tasks" => Some(json!({ "tasks": tasks })),
         "/ready" => Some(json!({ "tasks": [] })),
         "/doctor" => Some(fixture["doctor"].clone()),
-        "/projects/mus/procedures/pr" if query == "version=3" => {
+        "/projects/mus/procedures/pr" => {
+            let version: u32 = query.strip_prefix("version=")?.parse().ok()?;
             let world: Value =
                 serde_json::from_str(include_str!("fixtures/procedures.json")).ok()?;
-            Some(world["procedures"][0].clone())
+            let mut definition = world["procedures"][0].clone();
+            definition["version"] = json!(version);
+            Some(definition)
         }
         other => {
             let id = other.strip_prefix("/tasks/")?;
@@ -472,6 +475,63 @@ fn a_pinned_definition_is_read_once() {
     let second = Snapshot::fetch(&client, now, &first).expect("a snapshot");
     assert_eq!(second.procedures, first.procedures);
     assert_eq!(server.answered.load(Ordering::SeqCst), 0, "not asked again");
+}
+
+/// `server`'s tasks, one for each of `runs`: the version of `pr` it follows, and whether its run
+/// is live.
+fn follow_versions(server: &BusyServer, runs: &[(u32, bool)]) {
+    follow_a_procedure(server);
+    let mut tasks = server.tasks.lock().expect("the tasks");
+    let one = tasks[0].clone();
+    *tasks = (1..)
+        .zip(runs)
+        .map(|(n, (version, live))| {
+            let mut task = one.clone();
+            task["id"] = json!(format!("mus-{n}"));
+            task["procedure"]["version"] = json!(version);
+            if !live {
+                task["procedure"]["ended"] = json!("done");
+            }
+            task
+        })
+        .collect();
+}
+
+fn versions(s: &Snapshot) -> Vec<u32> {
+    let mut read: Vec<u32> = s.procedures.iter().map(|p| p.version).collect();
+    read.sort_unstable();
+    read
+}
+
+/// With more definitions missing than one poll reads, those of live runs are read first, and the
+/// next poll reads the rest.
+#[test]
+fn the_definitions_of_live_runs_are_read_first() {
+    let server = BusyServer::start("/procedures/", 0);
+    let ended = (1..=9).map(|version| (version, false));
+    follow_versions(&server, &ended.chain([(12, true)]).collect::<Vec<_>>());
+    let client = server.client();
+    let now = jiff::Timestamp::now();
+    let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
+    assert_eq!(versions(&first), [1, 2, 3, 4, 5, 6, 7, 12]);
+    let second = Snapshot::fetch(&client, now, &first).expect("a snapshot");
+    assert_eq!(versions(&second), [1, 2, 3, 4, 5, 6, 7, 8, 9, 12]);
+}
+
+/// A server too busy for one definition isn't asked for the next in the same poll: each would
+/// wait as long.
+#[test]
+fn a_busy_definition_ends_the_reads_of_the_others() {
+    let server = BusyServer::start("version=1", usize::MAX);
+    follow_versions(&server, &[(1, true), (2, true), (3, true)]);
+    let client = server.client();
+    let now = jiff::Timestamp::now();
+    let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
+    assert!(server.answered.load(Ordering::SeqCst) > 0);
+    assert_eq!(versions(&first), Vec::<u32>::new());
+    server.left.store(0, Ordering::SeqCst);
+    let second = Snapshot::fetch(&client, now, &first).expect("a snapshot");
+    assert_eq!(versions(&second), [1, 2, 3]);
 }
 
 /// One that can't be read costs the poll nothing else, and the next poll asks again.
