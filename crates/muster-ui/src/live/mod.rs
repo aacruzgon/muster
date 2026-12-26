@@ -3441,6 +3441,26 @@ mod tests {
         assert!(sent(&mut view, minute) > 0, "their places are empty");
     }
 
+    /// A snapshot file is shown at the very second it was taken: neither the clock nor its
+    /// minute moves its graphics or its words.
+    #[test]
+    fn a_snapshot_view_is_drawn_at_its_exact_time() {
+        use jiff::SignedDuration;
+
+        let (mut view, _) = idle(include_str!("../../tests/fixtures/needs-you.json"), 200);
+        view.fresh = None;
+        let taken_at = view.snapshot.taken_at;
+        assert!(sent_at(&mut view, taken_at) > 0);
+        let shown = view.shown.clone();
+        let later = taken_at + SignedDuration::from_hours(3);
+        assert_eq!(sent_at(&mut view, later), 0, "it follows the clock");
+        assert_eq!(view.shown, shown, "its words follow the clock");
+        // One taken half a minute on, in the same minute, has its rings further on.
+        view.snapshot.taken_at += SignedDuration::from_secs(30);
+        let taken_at = view.snapshot.taken_at;
+        assert!(sent_at(&mut view, taken_at) > 0, "drawn at the minute");
+    }
+
     /// `r` draws everything again, so images the terminal dropped by itself come back at
     /// once.
     #[test]
