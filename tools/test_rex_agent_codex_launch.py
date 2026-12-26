@@ -177,6 +177,9 @@ class ExtraRootsTest(Base):
         self.assertIn("\nnetwork_access = false\n", self.config(wt))
 
     def test_a_codex_folder_of_the_repos_own_is_left_alone(self):
+        # The module keeps the first case's REX_AGENT_HOME, so the later cases write into that
+        # folder again after cleanup() has removed it.
+        self.addCleanup(shutil.rmtree, self.tmp.name, True)
         for files in ({"config.toml": "model = \"x\"\n"}, {"prompts.md": "hi\n"},
                       {".gitignore": "secrets\n"}):
             _, wt = self.worktree()

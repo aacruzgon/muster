@@ -18,6 +18,7 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+use jiff::Timestamp;
 use muster_api::{HEADER_IDEMPOTENCY_KEY, Method as ApiMethod, OPERATIONS, PROBLEM_JSON};
 use muster_core::{Agent, AgentId, AgentKind, ExitCode, IdempotencyKey, Link, LinkKind, TaskId};
 use muster_store::{AgentReport, RequestHash, Store, StoredResponse, WriteContext, Written};
@@ -474,40 +475,92 @@ where
     }
 }
 
-/// The JSON and NDJSON extractors differ only in their size limit and decoder.
-pub(super) async fn extract_write<S: Store + 'static, B>(
+/// Reads a write whose body `decode` parses, giving what the request hash covers of it too.
+async fn extract_write<S: Store + 'static, B>(
     request: Request,
     state: &AppState<S>,
     limit: usize,
     decode: impl FnOnce(&[u8]) -> ApiResult<(B, Value)> + Send,
 ) -> ApiResult<Write<B>> {
-    // The clock guard (docs/concurrency.md, "Commit order, visibility and the clock"):
-    // while the clock is behind the change feed, no write is accepted.
-    if state.vitals().clock() == ClockState::BehindFeed {
-        return Err(ApiError::new(
-            ExitCode::Busy,
-            "the clock is behind the change feed; writes are refused",
-        ));
-    }
-    let (parts, body) = request.into_parts();
-    let agent = parts
-        .extensions
-        .get::<Caller>()
-        .and_then(|caller| caller.agent.clone())
-        .ok_or_else(|| ApiError::internal(NO_AGENT))?;
-    let idempotency = idempotency_key(&parts.headers)?;
-    let bytes = read_body(&parts.headers, body, limit).await?;
+    let unread = Unread::new(request, state)?;
+    let (head, bytes) = unread.read(limit).await?;
     let (body, typed) = decode(&bytes)?;
-    let request_hash = request_hash(&parts.method, &parts.uri, &agent, &typed);
-    Ok(Write {
-        ctx: WriteContext {
+    let ctx = head.context(&typed, state.now());
+    Ok(Write { ctx, body })
+}
+
+/// A write that may be made, whose body is still with its client.
+#[derive(Debug)]
+pub(super) struct Unread {
+    head: Head,
+    body: Body,
+}
+
+/// All of a write but its body.
+#[derive(Debug)]
+pub(super) struct Head {
+    parts: Parts,
+    agent: AgentId,
+    idempotency: IdempotencyKey,
+}
+
+impl Unread {
+    /// # Errors
+    /// Busy while the clock guard refuses writes, and bad input for a missing or bad
+    /// idempotency key.
+    pub(super) fn new<S: Store + 'static>(
+        request: Request,
+        state: &AppState<S>,
+    ) -> ApiResult<Self> {
+        // The clock guard (docs/concurrency.md, "Commit order, visibility and the clock"):
+        // while the clock is behind the change feed, no write is accepted.
+        if state.vitals().clock() == ClockState::BehindFeed {
+            return Err(ApiError::new(
+                ExitCode::Busy,
+                "the clock is behind the change feed; writes are refused",
+            ));
+        }
+        let (parts, body) = request.into_parts();
+        let agent = parts
+            .extensions
+            .get::<Caller>()
+            .and_then(|caller| caller.agent.clone())
+            .ok_or_else(|| ApiError::internal(NO_AGENT))?;
+        let idempotency = idempotency_key(&parts.headers)?;
+        let head = Head {
+            parts,
             agent,
             idempotency,
+        };
+        Ok(Self { head, body })
+    }
+
+    /// The body, of at most `limit` bytes ([`read_body`]).
+    pub(super) async fn read(self, limit: usize) -> ApiResult<(Head, Bytes)> {
+        let bytes = read_body(&self.head.parts.headers, self.body, limit).await?;
+        Ok((self.head, bytes))
+    }
+
+    /// Takes the body from the client and drops it as it comes, up to `limit` bytes. A client
+    /// reads no answer until it has sent its request, and loses one that closes the connection
+    /// on it.
+    pub(super) async fn discard(self, limit: usize) {
+        let mut body = Limited::new(self.body, limit);
+        while let Some(Ok(_)) = body.frame().await {}
+    }
+}
+
+impl Head {
+    /// What the store needs of the request, made at `now`, whose body means `typed`.
+    pub(super) fn context(self, typed: &Value, now: Timestamp) -> WriteContext {
+        let request_hash = request_hash(&self.parts.method, &self.parts.uri, &self.agent, typed);
+        WriteContext {
+            agent: self.agent,
+            idempotency: self.idempotency,
             request_hash,
-            now: state.now(),
-        },
-        body,
-    })
+            now,
+        }
+    }
 }
 
 /// A write's body, decompressed as its `Content-Encoding` says, and at most `limit`

@@ -29,6 +29,7 @@ mod errors;
 mod idempotency;
 mod import;
 mod import_files;
+mod import_memory;
 mod indexed;
 mod reads;
 mod validation;
@@ -69,6 +70,20 @@ fn t0() -> Timestamp {
     "2026-11-24T00:00:00Z".parse().unwrap()
 }
 
+/// The machines `mac` and `debian`, each at its peer's address and with its token.
+fn auth(config: &Config) -> Arc<Auth<FixedPeers>> {
+    Arc::new(Auth::for_config(
+        FixedPeers::new()
+            .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
+            .with(IpAddr::V4(MAC), "alans-macbook-pro", Some(OWNER)),
+        config,
+        Arc::new(MachineTokens::new([
+            ("mac".parse().unwrap(), TokenHash::of("mac-token")),
+            ("debian".parse().unwrap(), TokenHash::of("debian-token")),
+        ])),
+    ))
+}
+
 /// A server over a [`MemStore`] and a clock the test moves.
 struct App {
     routes: Router,
@@ -86,16 +101,7 @@ impl App {
     fn with_config(config: Config) -> Self {
         let clock = MemClock::new(t0());
         let store = Arc::new(MemStore::new(clock.clone()));
-        let auth = Arc::new(Auth::for_config(
-            FixedPeers::new()
-                .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
-                .with(IpAddr::V4(MAC), "alans-macbook-pro", Some(OWNER)),
-            &config,
-            Arc::new(MachineTokens::new([
-                ("mac".parse().unwrap(), TokenHash::of("mac-token")),
-                ("debian".parse().unwrap(), TokenHash::of("debian-token")),
-            ])),
-        ));
+        let auth = auth(&config);
         let shared = clock.clone();
         let state =
             AppState::new(Arc::clone(&store), config).with_clock(Arc::new(move || shared.now()));
@@ -115,7 +121,13 @@ impl App {
 
     /// Sends a request, after moving the clock on by 10 ms: on a stopped `MemClock` the
     /// clock guard would report the clock behind right after a write (#29's audit).
-    async fn send(&self, req: Req) -> Reply {
+    async fn send(&self, mut req: Req) -> Reply {
+        let body = req.body.take().map_or_else(Body::empty, Body::from);
+        self.send_body(req, body).await
+    }
+
+    /// [`Self::send`], with `body` in place of the request's own.
+    async fn send_body(&self, req: Req, body: Body) -> Reply {
         self.advance(SignedDuration::from_millis(10));
         let mut builder = Request::builder()
             .method(req.method)
@@ -132,7 +144,6 @@ impl App {
         for (name, value) in &req.headers {
             builder = builder.header(*name, value);
         }
-        let body = req.body.map_or_else(Body::empty, Body::from);
         let mut request = builder.body(body).unwrap();
         request
             .extensions_mut()

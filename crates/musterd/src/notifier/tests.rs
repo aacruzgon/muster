@@ -101,6 +101,8 @@ pub(crate) struct Hooked {
     /// When set, a build's read of a project's page after its first waits for a permit of
     /// this, once: the build has read the project's tasks, and a test writes behind it.
     pub(crate) build_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// What runs in an import's transaction, before it writes.
+    pub(crate) during_import: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Whether a build's read is waiting at the gate.
     pub(crate) build_held: std::sync::atomic::AtomicBool,
     /// How many of the next reads of tasks' text (`task_texts`) fail, as SurrealDB past its
@@ -195,6 +197,7 @@ impl Hooked {
             feed_start: Mutex::new(None),
             imported: Mutex::new(BTreeSet::new()),
             build_gate: Mutex::new(None),
+            during_import: Mutex::new(None),
             build_held: std::sync::atomic::AtomicBool::new(false),
             failing_texts: Mutex::new(0),
             failing_feed_start: std::sync::atomic::AtomicBool::new(false),
@@ -398,6 +401,13 @@ impl Store for Hooked {
         file: &muster_store::ImportFile,
         respond: Respond<'_, muster_store::Imported>,
     ) -> StoreResult<Written<muster_store::Imported>> {
+        if let Some(look) = &*self
+            .during_import
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            look();
+        }
         self.inner.import(ctx, file, respond).await
     }
     async fn create_task(
