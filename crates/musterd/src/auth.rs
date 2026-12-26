@@ -43,8 +43,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use muster_api::{
     HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL,
-    HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_MODEL_LEN,
-    MAX_AGENT_RUN_LEN,
+    HEADER_AGENT_ORCHESTRATOR, HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, MAX_AGENT_LAUNCHER_LEN,
+    MAX_AGENT_MODEL_LEN, MAX_AGENT_RUN_LEN,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, Machine};
 use serde::{Deserialize, Serialize};
@@ -752,6 +752,8 @@ pub struct Caller {
     pub launcher: Option<String>,
     /// `Muster-Agent-Run`, the launcher's id for the agent's run.
     pub run: Option<String>,
+    /// `Muster-Agent-Orchestrator`, the agent that orchestrates this one; on any machine.
+    pub orchestrator: Option<AgentId>,
     /// `Muster-Agent-Passive: true` on a read: the agent isn't recorded, so its record,
     /// `last_seen` included, stays as it was. Only a `GET` or `HEAD` may be passive.
     pub passive: bool,
@@ -928,6 +930,12 @@ fn caller(
                 .map_err(|_| AuthError::MalformedHeader(HEADER_AGENT_KIND))
         })
         .transpose()?;
+    let orchestrator = text(HEADER_AGENT_ORCHESTRATOR)?
+        .map(|text| {
+            text.parse()
+                .map_err(|_| AuthError::MalformedHeader(HEADER_AGENT_ORCHESTRATOR))
+        })
+        .transpose()?;
     Ok(Caller {
         machine: Some(machine.clone()),
         agent,
@@ -935,6 +943,7 @@ fn caller(
         model: bounded(HEADER_AGENT_MODEL, MAX_AGENT_MODEL_LEN)?,
         launcher: bounded(HEADER_AGENT_LAUNCHER, MAX_AGENT_LAUNCHER_LEN)?,
         run: bounded(HEADER_AGENT_RUN, MAX_AGENT_RUN_LEN)?,
+        orchestrator,
         passive: false,
     })
 }
@@ -989,6 +998,7 @@ pub async fn authenticate<W: WhoIs + 'static>(
                 model: None,
                 launcher: None,
                 run: None,
+                orchestrator: None,
                 passive: false,
             });
         }
@@ -1362,6 +1372,7 @@ mod tests {
                 ("muster-agent-model", "opus"),
                 ("muster-agent-launcher", "rex-agent"),
                 ("muster-agent-run", "d1"),
+                ("muster-agent-orchestrator", "debian:orch"),
             ]),
             &mac,
             true,
@@ -1372,6 +1383,8 @@ mod tests {
         assert_eq!(ok.model.as_deref(), Some("opus"));
         assert_eq!(ok.launcher.as_deref(), Some("rex-agent"));
         assert_eq!(ok.run.as_deref(), Some("d1"));
+        // The orchestrator may be on another machine than the token's.
+        assert_eq!(ok.orchestrator, Some("debian:orch".parse().unwrap()));
         assert_eq!(ok.machine, Some(mac.clone()));
 
         let err = caller(&headers(&[("muster-agent", "debian:w1")]), &mac, true).unwrap_err();
@@ -1408,6 +1421,19 @@ mod tests {
             matches!(err, AuthError::MalformedHeader("Muster-Agent-Kind")),
             "{err:?}"
         );
+        // An orchestrator is an agent's whole id, never a bare name.
+        for bad in ["orch", "mac:", "mac:o rch", "Mac:orch", ""] {
+            let sent = headers(&[
+                ("muster-agent", "mac:w1"),
+                ("muster-agent-orchestrator", bad),
+            ]);
+            let err = caller(&sent, &mac, true).unwrap_err();
+            assert!(
+                matches!(err, AuthError::MalformedHeader("Muster-Agent-Orchestrator")),
+                "{bad:?}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), ExitCode::BadInput);
+        }
     }
 
     #[test]

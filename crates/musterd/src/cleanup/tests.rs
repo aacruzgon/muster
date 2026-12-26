@@ -90,6 +90,7 @@ impl Fixture {
             model: None,
             launcher: None,
             run: None,
+            orchestrator: None,
         };
         self.store
             .touch_agent(report, self.clock.now())

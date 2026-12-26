@@ -251,16 +251,20 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
 }
 
 /// What `touch_agent` answers for `id` at `minutes`, reporting `model-<model>` and a
-/// launcher and run when `model` isn't 0.
+/// launcher, run and orchestrator when `model` isn't 0.
 async fn touch<S: Store>(store: &S, id: &str, minutes: i64, model: u8) -> String {
     let id: AgentId = id.parse().unwrap();
     let model = (model > 0).then(|| format!("model-{model}"));
+    let orchestrator: Option<AgentId> = model
+        .as_ref()
+        .map(|m| format!("debian:{m}").parse().unwrap());
     let report = AgentReport {
         agent: &id,
         kind: AgentKind::Claude,
         model: model.as_deref(),
         launcher: model.as_ref().map(|_| "rex-agent"),
         run: model.as_deref(),
+        orchestrator: orchestrator.as_ref(),
     };
     format!(
         "{:?}",
@@ -293,7 +297,7 @@ async fn surreal_agents(server: &ScratchServer) -> Vec<String> {
     let rows = server
         .sql(
             "SELECT VALUE [record::id(id)[0], record::id(id)[1], kind, model, launcher, run, \
-             first_seen, last_seen, retired_at != NONE] FROM agent;",
+             first_seen, last_seen, retired_at != NONE, orchestrator] FROM agent;",
         )
         .await
         .unwrap()
@@ -306,14 +310,15 @@ async fn surreal_agents(server: &ScratchServer) -> Vec<String> {
             let id = format!("{}:{}", r[0].as_str().unwrap(), r[1].as_str().unwrap());
             let time = |v: &serde_json::Value| v.as_str().unwrap().parse::<Timestamp>().unwrap();
             format!(
-                "{id} {} {:?} {:?} {:?} {} {} {}",
+                "{id} {} {:?} {:?} {:?} {} {} {} {:?}",
                 r[2].as_str().unwrap(),
                 r[3].as_str(),
                 r[4].as_str(),
                 r[5].as_str(),
                 time(&r[6]),
                 time(&r[7]),
-                r[8].as_bool().unwrap()
+                r[8].as_bool().unwrap(),
+                r[9].as_str()
             )
         })
         .collect();
@@ -327,7 +332,7 @@ fn mem_agents(mem: &MemStore) -> Vec<String> {
         .filter_map(|id| mem.agent(&id.parse().unwrap()))
         .map(|a| {
             format!(
-                "{} {} {:?} {:?} {:?} {} {} {}",
+                "{} {} {:?} {:?} {:?} {} {} {} {:?}",
                 a.id,
                 serde_json::to_value(a.kind).unwrap().as_str().unwrap(),
                 a.model.as_deref(),
@@ -335,7 +340,8 @@ fn mem_agents(mem: &MemStore) -> Vec<String> {
                 a.run.as_deref(),
                 a.first_seen,
                 a.last_seen,
-                a.retired_at.is_some()
+                a.retired_at.is_some(),
+                a.orchestrator.as_ref().map(ToString::to_string).as_deref()
             )
         })
         .collect();

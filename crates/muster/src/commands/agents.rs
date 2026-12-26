@@ -44,9 +44,10 @@ pub(super) fn execute(
     })
 }
 
-/// `mac:w-3  claude · opus  rex-agent w-3  seen <time>  watches app, ops  holds uwb-17`: the
-/// agent padded to `width`, what it is, what started it, when it was last seen, what it
-/// watches, and what it holds; `retired <time>` for one marked retired.
+/// `mac:w-3  claude · opus  rex-agent w-3  orchestrated by mac:o  seen <time>  watches app, ops
+/// holds uwb-17`: the agent padded to `width`, what it is, what started it, which agent
+/// orchestrates it, when it was last seen, what it watches, and what it holds;
+/// `retired <time>` for one marked retired.
 fn line(out: &mut dyn Write, a: &AgentView, width: usize) -> io::Result<()> {
     write!(out, "{:<width$}  {}", a.agent.to_string(), a.kind)?;
     if let Some(model) = &a.model {
@@ -57,6 +58,9 @@ fn line(out: &mut dyn Write, a: &AgentView, width: usize) -> io::Result<()> {
         (Some(launcher), None) => write!(out, "  {launcher}")?,
         (None, Some(run)) => write!(out, "  run {run}")?,
         (None, None) => {}
+    }
+    if let Some(orchestrator) = &a.orchestrator {
+        write!(out, "  orchestrated by {orchestrator}")?;
     }
     write!(out, "  seen {}", a.last_seen)?;
     if let Some(at) = a.retired_at {
@@ -95,7 +99,7 @@ mod tests {
 
     use muster_api::AgentList;
 
-    use super::line;
+    use super::{AgentView, line};
     use crate::commands::shared::testing::Rig;
 
     #[test]
@@ -129,6 +133,29 @@ mod tests {
         );
         let all: AgentList = rig.run(&["--json", "agents", "--retired"]).json();
         assert_eq!(all, list);
+    }
+
+    #[test]
+    fn names_the_orchestrator_of_a_worker_that_reported_one() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        let list: AgentList = rig.run(&["--json", "agents"]).json();
+        let mut view = list.agents[0].clone();
+        let text = |view: &AgentView| {
+            let mut out = Vec::<u8>::new();
+            line(&mut out, view, 9).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(!text(&view).contains("orchestrated"), "{}", text(&view));
+
+        view.launcher = Some("rex-agent".to_owned());
+        view.run = Some("w-1".to_owned());
+        view.orchestrator = Some("debian:orch".parse().unwrap());
+        assert!(
+            text(&view).contains("  rex-agent w-1  orchestrated by debian:orch  seen "),
+            "{}",
+            text(&view)
+        );
     }
 
     #[test]

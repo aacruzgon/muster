@@ -20,7 +20,7 @@ mod common;
 #[expect(dead_code, reason = "tests/overview.rs uses the rest")]
 mod worlds;
 
-use common::{fixture, three_machines, with_more_agents};
+use common::{fixture, orchestrated_by, three_machines, with_more_agents};
 use worlds::{one, two};
 
 /// The largest difference in one channel that counts as the same pixel.
@@ -468,6 +468,19 @@ fn agent_detail_two_columns_dark() {
     let mut r = render(Screen::Overview, (1820, 1400), Mode::Dark);
     r.focus = Some(Focus::Agent("mac:r4-notifier".parse().unwrap()));
     check_render("agent-detail-1820x1400-dark", "agent-detail", &r);
+}
+
+/// The same with its orchestrator recorded: the bullet names it and counts from its own last
+/// act, though a worker started by hand acted later.
+#[test]
+fn agent_detail_recorded_orchestrator_dark() {
+    let mut r = render(Screen::Overview, (1820, 1400), Mode::Dark);
+    r.focus = Some(Focus::Agent("mac:r4-notifier".parse().unwrap()));
+    check_snapshot(
+        "agent-detail-orchestrator-1820x1400-dark",
+        &orchestrated_by(Some("mac:alancruz-ad")),
+        &r,
+    );
 }
 
 /// An agent's detail in its narrow text form.

@@ -3132,6 +3132,7 @@ async fn unread_notices_are_counted_up_to_a_limit() {
                 model: None,
                 launcher: None,
                 run: None,
+                orchestrator: None,
             },
             Timestamp::UNIX_EPOCH,
         )
@@ -3668,9 +3669,11 @@ async fn push_backlog_counts_each_recipient_and_takes_the_latest_time_within_the
 async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen() {
     let fx = Fx::new().await;
     let a = agent("mac:a");
+    let orchestrator = agent("debian:orch");
     let touch = |at: Timestamp, model: Option<&'static str>| {
         let store = &fx.store;
         let a = a.clone();
+        let orchestrator = orchestrator.clone();
         async move {
             store
                 .touch_agent(
@@ -3680,6 +3683,7 @@ async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen(
                         model,
                         launcher: Some("rex-agent"),
                         run: Some("run-1"),
+                        orchestrator: model.map(|_| &orchestrator),
                     },
                     at,
                 )
@@ -3693,6 +3697,7 @@ async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen(
     assert_eq!(first.model.as_deref(), Some("opus"));
     assert_eq!(first.launcher.as_deref(), Some("rex-agent"));
     assert_eq!(first.run.as_deref(), Some("run-1"));
+    assert_eq!(first.orchestrator.as_ref(), Some(&orchestrator));
     touch(t0() + secs(30), Some("sonnet")).await;
     assert_eq!(
         fx.store.agent(&a).unwrap().last_seen,
@@ -3704,6 +3709,7 @@ async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen(
     assert_eq!(refreshed.last_seen, t0() + secs(60));
     assert_eq!(refreshed.first_seen, t0());
     assert_eq!(refreshed.model.as_deref(), Some("sonnet"));
+    assert_eq!(refreshed.orchestrator.as_ref(), Some(&orchestrator));
     touch(t0() + secs(70), None).await;
     // Retire: unseen since before the cutoff, once.
     fx.clock.set(t0() + secs(1000));
@@ -3720,7 +3726,9 @@ async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen(
     );
     // Seen again, it is back.
     touch(t0() + secs(2000), None).await;
-    assert_eq!(fx.store.agent(&a).unwrap().retired_at, None);
+    let back = fx.store.agent(&a).unwrap();
+    assert_eq!(back.retired_at, None);
+    assert_eq!(back.orchestrator, None, "it reports none now");
 }
 
 #[tokio::test]

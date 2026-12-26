@@ -2256,6 +2256,7 @@ mod crew {
                 model: None,
                 launcher: launcher.map(str::to_owned),
                 run: None,
+                orchestrator: None,
                 first_seen: now() - SignedDuration::from_hours(48),
                 last_seen: now() - seen,
                 retired_at: None,

@@ -109,6 +109,7 @@ async fn seen(store: &SurrealStore, who: &str) {
                 model: None,
                 launcher: None,
                 run: None,
+                orchestrator: None,
             },
             Timestamp::now(),
         )

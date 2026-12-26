@@ -277,6 +277,13 @@ pub(crate) fn agent_id() -> Object {
         Some(AGENT_ID),
     )
 }
+pub(crate) fn orchestrator() -> Object {
+    text(
+        "The agent that orchestrates it, on any machine, as its launcher reported it. Absent \
+         when none was reported",
+        Some(AGENT_ID),
+    )
+}
 pub(crate) fn created_by() -> Object {
     text(
         "The agent that created the task, or whose report made a procedure step create it. \
