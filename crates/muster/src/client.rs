@@ -594,12 +594,18 @@ impl Client {
             Method::Get => self.policy.busy_retries,
             _ => 0,
         };
+        let mut cut_off = false;
         loop {
-            let reply = self.exchange(&request, &mut false)?.decompressed()?;
+            let reply = self.exchange(&request, &mut cut_off)?.decompressed()?;
             match interpret(&reply) {
                 Err(e) if retries > 0 && e.exit_code() == ExitCode::Busy => {
                     retries -= 1;
                     std::thread::sleep(self.policy.busy_pause);
+                }
+                Err(ClientError::Server(p))
+                    if cut_off && method != Method::Get && p.code() == ExitCode::Busy =>
+                {
+                    return Err(ClientError::Server(may_have_committed(p)));
                 }
                 answer => return answer,
             }
@@ -1319,6 +1325,22 @@ fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
         .map_err(|e| ResponseError::Unreadable(e).into());
     }
     error_reply(reply)
+}
+
+/// A busy answer to a write one of whose attempts got no answer: it refused only the last one.
+fn may_have_committed(busy: Problem) -> Problem {
+    let detail = format!(
+        "{}. An earlier attempt of this command got no answer and may have committed: check \
+         before sending it again",
+        busy.detail()
+    );
+    let Ok(problem) = Problem::new(ExitCode::Busy, detail) else {
+        return busy;
+    };
+    match busy.task() {
+        Some(task) => problem.with_task(task.clone()),
+        None => problem,
+    }
 }
 
 fn error_reply<T>(reply: &Reply) -> Result<T, ClientError> {
@@ -3324,6 +3346,27 @@ mod tests {
         let e = c.read::<serde_json::Value>("/tasks", &[]).unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
         assert_eq!(server.seen().len(), 1);
+    }
+
+    /// The attempt that was refused wrote nothing, but an earlier one with no answer may have.
+    #[test]
+    fn a_busy_write_after_an_unanswered_attempt_says_it_may_have_committed() {
+        for (script, says) in [
+            (vec![answered_busy()], false),
+            (vec![Act::Hang, answered_busy()], true),
+        ] {
+            let server = TestServer::start(script);
+            let e = client(&server)
+                .write::<_, serde_json::Value>(Method::Post, "/tasks", &serde_json::json!({}))
+                .unwrap_err();
+            let ClientError::Server(problem) = e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(problem.code(), ExitCode::Busy);
+            let detail = problem.detail();
+            assert!(detail.starts_with("busy"), "{detail}");
+            assert_eq!(detail.contains("may have committed"), says, "{detail}");
+        }
     }
 
     #[test]
