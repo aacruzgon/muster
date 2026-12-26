@@ -12,14 +12,19 @@ use super::sheet::{self, Lines};
 use super::{NARROW_BELOW, Screen, calm_head, own_row, tab_row, too_narrow};
 use crate::canvas::{Canvas, Pen, Target};
 use crate::focus::Focus;
-use crate::keys::{Does, On, Want, must};
+use crate::keys::{Does, On, Want, may, must};
 use crate::markdown;
 use crate::model::{Model, NeedsYou};
 use crate::runs;
 use crate::theme::Ink;
 
-/// Its own keys, before the common ones.
-const KEYS: [Want; 2] = [must(Does::Back), must(Does::Move).saying("scroll")];
+/// Its own keys, before the common ones; the last two only when it is longer than its pane.
+const KEYS: [Want; 4] = [
+    must(Does::Back),
+    must(Does::Move).saying("scroll"),
+    may(Does::Pages),
+    may(Does::Ends),
+];
 
 /// The widest line: past it, words are hard to follow.
 const WIDEST: u16 = 100;
@@ -62,7 +67,8 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, text: bool, scroll: u16
             c.hot(Rect::new(0, y, c.width(), 1), Target::Task((*id).clone()));
         }
     }
-    own_row(c, On::Queue, &KEYS, &Focus::NeedsYou.address());
+    let keys = if most > 0 { &KEYS[..] } else { &KEYS[..2] };
+    own_row(c, On::Queue, keys, &Focus::NeedsYou.address());
     most
 }
 

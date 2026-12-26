@@ -380,6 +380,14 @@ impl Quit {
 pub(crate) enum Input {
     /// A key, as its character.
     Key(char),
+    /// Page Up.
+    PageUp,
+    /// Page Down.
+    PageDown,
+    /// Home.
+    Home,
+    /// End.
+    End,
     /// Escape on its own.
     Escape,
     /// Ctrl-C.
@@ -769,6 +777,16 @@ fn csi(body: &[u8], last: u8) -> Option<Input> {
         (b'c', Some(b'?')) => Some(Input::Attributes),
         (b'A', None) => Some(Input::Up),
         (b'B', None) => Some(Input::Down),
+        (b'H', None) => Some(Input::Home),
+        (b'F', None) => Some(Input::End),
+        // The numbered forms: which a pane sends for Home and End is its own choice.
+        (b'~', _) => match numbers(body)[..] {
+            [1 | 7] => Some(Input::Home),
+            [4 | 8] => Some(Input::End),
+            [5] => Some(Input::PageUp),
+            [6] => Some(Input::PageDown),
+            _ => None,
+        },
         (b'I', None) => Some(Input::Focus(true)),
         (b'O', None) => Some(Input::Focus(false)),
         (b'M' | b'm', Some(b'<')) => match numbers(&body[1..])[..] {
@@ -1441,6 +1459,17 @@ mod tests {
         assert!(matches!(inputs[4], Input::Background(l) if l < 0.2));
         assert_eq!(inputs[5], Input::Key('q'));
         assert_eq!(inputs[6], Input::Escape);
+    }
+
+    #[test]
+    fn the_page_keys_are_read_in_each_form_a_pane_sends() {
+        let bytes = b"\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b[1~\x1b[4~\x1b[7~\x1b[8~\x1b[3~";
+        let (inputs, used) = parse(bytes, true);
+        assert_eq!(used, bytes.len());
+        let (home, end) = (Input::Home, Input::End);
+        let ends = [&home, &end, &home, &end, &home, &end].map(Clone::clone);
+        assert_eq!(inputs[..2], [Input::PageUp, Input::PageDown]);
+        assert_eq!(inputs[2..], ends);
     }
 
     #[test]
