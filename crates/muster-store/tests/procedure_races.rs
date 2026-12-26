@@ -1404,3 +1404,11 @@ fn busy_beside_no_commit_is_no_answer() {
     let busy = Seen::GaveUp(GaveUp::Busy, 4);
     let _ = order(&busy, &busy);
 }
+
+/// Nor beside a commit that itself met another's: whatever that lost to was the busy one's.
+#[test]
+#[should_panic(expected = "no order gives these answers")]
+fn busy_beside_a_retried_commit_is_no_answer() {
+    let busy = Seen::GaveUp(GaveUp::Busy, 4);
+    let _ = order(&busy, &Seen::Won(2));
+}
