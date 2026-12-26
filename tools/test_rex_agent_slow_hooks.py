@@ -156,7 +156,19 @@ class OutboxTest(Base):
         return [r["text"] for r in self.ra._jsonl_drain(self.ra.agy_outbox_path(self.hooks))]
 
     def flush(self, deliver):
-        with mock.patch.object(self.ra, "deliver", deliver):
+        class TooMany(BaseException):  # not an Exception, which the flush would log and go on from
+            pass
+
+        calls = []
+
+        def capped(*args, **kwargs):
+            """Each delivery writes a line to events.log: a flush that never ends must not fill the disk."""
+            calls.append(None)
+            if len(calls) > 10:
+                raise TooMany("more than 10 deliveries of 3 messages")
+            return deliver(*args, **kwargs)
+
+        with mock.patch.object(self.ra, "deliver", capped):
             return self.ra.agy_flush_outbox(self.d, self.hooks)
 
     def test_a_hook_stopped_in_a_delivery_leaves_it_and_the_rest_queued(self):
@@ -234,14 +246,16 @@ class OutboxTest(Base):
         self.assertEqual(self.left(), [])
 
     def test_two_hooks_at_once_deliver_a_message_once(self):
-        sent = []
+        sent, second = [], []
 
         def deliver(target, text, **_):
             sent.append(text)
-            self.assertEqual(self.ra.agy_flush_outbox(self.d, self.hooks), [])
+            if len(sent) == 1:  # once: without the lock, the second hook's deliveries come here too
+                second.extend(self.ra.agy_flush_outbox(self.d, self.hooks))
             return "ok"
 
         self.flush(deliver)
+        self.assertEqual(second, [])
         self.assertEqual(sent, ["one", "two", "three"])
 
     def test_an_outbox_it_cannot_change_is_not_sent_over_and_over(self):
