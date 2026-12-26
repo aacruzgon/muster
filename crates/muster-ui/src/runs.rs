@@ -313,13 +313,22 @@ fn text_field<'a>(evidence: &'a EvidenceView, field: &str) -> Option<&'a str> {
     }
 }
 
-/// The step whose report broke the run: the last accepted, since a breach ends it.
-fn breached(run: &RunView) -> Option<&String> {
+/// The step whose report broke the run, and the report: the last accepted, since a breach ends it.
+fn breach(run: &RunView) -> Option<(&String, &EvidenceView)> {
     if run.ended != Some(Growing::Known(RunEnd::Breached)) {
         return None;
     }
-    let last = run.evidence.iter().max_by_key(|(_, evidence)| evidence.at);
-    last.map(|(name, _)| name)
+    run.evidence.iter().max_by_key(|(_, evidence)| evidence.at)
+}
+
+fn breached(run: &RunView) -> Option<&String> {
+    breach(run).map(|(step, _)| step)
+}
+
+/// When a report broke `task`'s run, if one did.
+pub fn breached_at(task: &TaskView) -> Option<Timestamp> {
+    let (_, evidence) = breach(task.procedure.as_ref()?)?;
+    Some(evidence.at)
 }
 
 fn rung(

@@ -920,3 +920,47 @@ fn a_track_record_takes_the_runs_word_for_its_audit() {
         None
     );
 }
+
+/// Of a breached task's `step` notices, only the breach's waits in the inbox: it is the run's
+/// last, and the moves before it are records.
+#[test]
+fn the_steps_before_a_breach_do_not_wait_in_the_inbox() {
+    let mut v = serde_json::to_value(fixture("procedures")).unwrap();
+    let notices = v["you"]["inbox"]["answered"]["notices"]
+        .as_array_mut()
+        .unwrap();
+    let mut before = notices.iter().find(|n| n["number"] == 51).unwrap().clone();
+    before["number"] = json!(49);
+    before["created_at"] = ago(78);
+    before["summary"] = json!("uwb-148: pr: ci → audit (head c51d2e0)");
+    notices.push(before);
+    notices.sort_by_key(|n| n["number"].as_u64());
+    let tier = |v: &Value, number: u64| {
+        let s: Snapshot = serde_json::from_value(v.clone()).unwrap();
+        let m = model(&s);
+        let Yours::Known(inbox) = Inbox::new(&m) else {
+            panic!("the inbox was read");
+        };
+        let item = inbox.items.iter().find(|i| i.number.get() == number);
+        item.map(|i| i.tier).expect("the notice")
+    };
+    assert_eq!(tier(&v, 49), Tier::Record);
+    assert_eq!(tier(&v, 51), Tier::Queue);
+    // A move the server told of late, after the report that broke the run, is still no breach.
+    let notices = |v: &mut Value, change: &dyn Fn(&mut Vec<Value>)| {
+        change(
+            v["you"]["inbox"]["answered"]["notices"]
+                .as_array_mut()
+                .unwrap(),
+        );
+    };
+    let mut late = v.clone();
+    notices(&mut late, &|all| {
+        let told = all.iter_mut().find(|n| n["number"] == 49).unwrap();
+        told["created_at"] = ago(41);
+    });
+    assert_eq!(tier(&late, 49), Tier::Record);
+    // Nor is the last of a page that ends before the breach's.
+    notices(&mut v, &|all| all.retain(|n| n["number"] != 51));
+    assert_eq!(tier(&v, 49), Tier::Record);
+}

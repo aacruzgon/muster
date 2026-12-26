@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, INBOX_UNREAD_OTHER_LABEL, InboxPage, NoticeView, TaskView};
-use muster_core::{AgentId, NoticeKind, NoticeNumber, ProjectKey, RunEnd, Status, TaskId};
+use muster_core::{AgentId, NoticeKind, NoticeNumber, ProjectKey, Status, TaskId};
 
 use crate::debrief::Debrief;
 use crate::metrics::Scrape;
@@ -553,10 +553,15 @@ pub(crate) fn quiet_projects(m: &Model<'_>) -> Vec<(ProjectKey, String)> {
         .collect()
 }
 
-/// Whether `task`'s run was breached, and nobody has closed the task since.
-fn breached(task: &TaskView) -> bool {
-    let ended = task.procedure.as_ref().and_then(|run| run.ended.as_ref());
-    ended.and_then(|end| end.known()) == Some(&RunEnd::Breached) && task.status != Status::Closed
+/// Whether `notice`, a `step` one with those `after` it, is of the breach that ended `task`'s
+/// run, and nobody has closed the task since. A breach is a run's last event, so its notice is
+/// the task's last of a step; and none from before the report that broke the run is it, which a
+/// page of the inbox that ends too soon could have last.
+fn is_breach(notice: &NoticeView, after: &[&NoticeView], task: &TaskView) -> bool {
+    let of_a_step = |n: &&&NoticeView| n.kind == NoticeKind::Step && n.task == notice.task;
+    task.status != Status::Closed
+        && runs::breached_at(task).is_some_and(|at| notice.created_at >= at)
+        && !after.iter().any(|n| of_a_step(&n))
 }
 
 /// A notice's tier by its rule, and why, given the notices before and after it.
@@ -579,7 +584,7 @@ fn tier_of(
                 (Tier::Record, "answered".to_owned())
             }
         }
-        Some(NoticeKind::Step) if task.is_some_and(|t| breached(t)) => {
+        Some(NoticeKind::Step) if task.is_some_and(|t| is_breach(n, after, t)) => {
             (Tier::Queue, "its run was breached".to_owned())
         }
         Some(NoticeKind::Health) => match n.health.as_ref().map(|h| h.level) {
