@@ -11,8 +11,8 @@ use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
     Screen, Silent, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
-    more_marker, not_yet, push_words, responder_words, section, silent_lines, team, unread_words,
-    window,
+    more_marker, more_need_you, not_yet, push_words, responder_words, section, silent_lines, team,
+    unread_words, window,
 };
 use crate::canvas::{Canvas, List, Pen, Pixels, Target};
 use crate::graphic::{Axis, Graphic, Tone};
@@ -173,7 +173,16 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     let n = m.needs_you.len().to_string();
     section(c, x, y, room, "NEEDS YOU", &[(&n, Pen::new(Ink::You))]);
     let mut y = y + 1;
-    for item in &m.needs_you {
+    // Three rows each and a blank between; where they don't all fit, the first and those that
+    // leave a row to count the rest.
+    let rows = usize::from((col.last + 1).saturating_sub(y));
+    let total = m.needs_you.len();
+    let shown = if total * 4 - 1 <= rows {
+        total
+    } else {
+        (rows.saturating_sub(1) / 4).clamp(1, total)
+    };
+    for item in &m.needs_you[..shown] {
         let at = c.spans(
             x,
             y,
@@ -204,6 +213,10 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         c.text_in(x + 2, y + 2, &holds, room - 2, Pen::new(Ink::Fg2));
         c.hot(Rect::new(x, y, room, 3), Target::Task(item.id.clone()));
         y += 4;
+    }
+    if shown < total {
+        more_need_you(c, x, y, room, total - shown);
+        y += 2;
     }
     y
 }

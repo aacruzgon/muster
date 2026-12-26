@@ -46,6 +46,8 @@ pub(crate) enum On {
     Agent,
     /// A task as `muster show` prints it.
     Brief,
+    /// Everything that needs you.
+    Queue,
     /// The question before every notice listed is marked read.
     Question,
 }
@@ -86,7 +88,7 @@ pub(crate) enum Does {
     Up,
     /// Opens what is selected; answers the question with a yes.
     Open,
-    /// Shows what is folded, or folds it again.
+    /// Shows what is folded, or folds it again; on the overview, everything that needs you.
     Expand,
     /// Selects the next notice to read.
     NextUnread,
@@ -160,6 +162,7 @@ const EVERY: &[On] = &[
     On::Task,
     On::Agent,
     On::Brief,
+    On::Queue,
 ];
 
 /// Everywhere, a question too.
@@ -173,11 +176,12 @@ const ALWAYS: &[On] = &[
     On::Task,
     On::Agent,
     On::Brief,
+    On::Queue,
     On::Question,
 ];
 
 /// Every key but the views' own, which are [`TABS`]'s. A key has one meaning in one place.
-const KEYS: [Key; 25] = [
+const KEYS: [Key; 26] = [
     key("t", &['t'], Does::TextForm, "text form", EVERY),
     key("r", &['r'], Does::ReadNow, "read now", EVERY),
     key("q", &[QUIT], Does::Quit, "quit", ALWAYS),
@@ -190,7 +194,7 @@ const KEYS: [Key; 25] = [
         &[' '],
         Does::Down,
         "down",
-        &[On::Task, On::Agent, On::Brief],
+        &[On::Task, On::Agent, On::Brief, On::Queue],
     ),
     key(
         "↵",
@@ -206,6 +210,7 @@ const KEYS: [Key; 25] = [
         "expand",
         &[On::Graph, On::Agents, On::Inbox],
     ),
+    key("e", &['e'], Does::Expand, "all of them", &[On::Overview]),
     key("n", &['n'], Does::NextUnread, "next unread", &[On::Inbox]),
     key("m", &['m'], Does::ReadToHere, "read to here", &[On::Inbox]),
     key("M", &['M'], Does::ReadAll, "all read", &[On::Inbox]),

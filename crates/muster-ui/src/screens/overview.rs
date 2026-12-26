@@ -19,17 +19,17 @@
 )]
 
 use muster_api::{CheckLevel, DoctorCheck};
-use muster_core::AgentId;
 use muster_core::doctor::{
     BACKUP_FAIL_AGE, BACKUP_WARN_AGE, MEMORY_WARN_PERCENT, READ_LATENCY_P95, WRITE_LATENCY_P95,
 };
+use muster_core::{AgentId, TaskId};
 use ratatui_core::layout::Rect;
 
 use super::machines::{self, Form as MachineForm};
 use super::{
     Screen, TOO_OLD, calm_head, check_mark, failing_lines, idle_words, key_row, more_marker,
-    not_yet, push_words, responder_words, section, silent_lines, tab_row, team, unread_words,
-    window, wrap,
+    more_need_you, not_yet, push_words, responder_words, section, silent_lines, tab_row, team,
+    unread_words, window, wrap,
 };
 use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
@@ -284,17 +284,21 @@ fn queued(m: &Model<'_>, c: &mut Canvas, items: &[NeedsYou], x: u16, y: u16, w: 
     }
     let more = items.len() - fits;
     if more > 0 {
-        let words = format!("+{more} more need you");
-        c.text_in(x, y, &words, w, Pen::new(Ink::You));
+        more_need_you(c, x, y, w, more);
         y += 1;
     }
     y
 }
 
-/// What a card asks, in the agent's words: each open question with its options, or the block's
-/// reason; at most `most` rows, the rest of the questions counted.
+/// `text` on one line, in quotes.
+pub(super) fn quoted(text: &str) -> String {
+    format!("“{}”", markdown::flat(text))
+}
+
+/// What a card asks, in the agent's words, in at most `most` rows: the block's reason, or its
+/// oldest open question with its options, then a line that has the second, or counts the rest
+/// ([`super::queue`] has them all).
 fn asks(item: &NeedsYou, room: u16, most: usize) -> Vec<(String, Pen)> {
-    let quoted = |text: &str| format!("“{}”", markdown::flat(text));
     let Some((first, others)) = item.questions.split_first() else {
         let lines = wrap(&quoted(&item.question), room).into_iter().take(most);
         return lines.map(|l| (l, Pen::new(Ink::Fg))).collect();
@@ -322,13 +326,23 @@ fn asks(item: &NeedsYou, room: u16, most: usize) -> Vec<(String, Pen)> {
     out
 }
 
-/// The command that answers `item`'s question, or shows its task: on two rows, as a shell takes
-/// it, where one has no room for the whole of it.
+/// The command that answers `item`'s oldest question, or shows its task.
 fn command(item: &NeedsYou, room: u16) -> Vec<String> {
-    let Some(q) = item.questions.first() else {
-        return vec![format!("$ muster show {} --notes", item.id)];
-    };
-    let head = format!("$ muster decision answer {} {}", item.id, q.n);
+    match item.questions.first() {
+        Some(q) => answer(&item.id, q.n, room),
+        None => vec![show(&item.id)],
+    }
+}
+
+/// The command that shows a blocked task.
+pub(super) fn show(id: &TaskId) -> String {
+    format!("$ muster show {id} --notes")
+}
+
+/// The command that answers question `n` of task `id`: on two rows, as a shell takes it, where
+/// one has no room for the whole of it.
+pub(super) fn answer(id: &TaskId, n: u32, room: u16) -> Vec<String> {
+    let head = format!("$ muster decision answer {id} {n}");
     let whole = format!("{head} --answer -");
     if crate::canvas::width(&whole) <= usize::from(room) {
         vec![whole]

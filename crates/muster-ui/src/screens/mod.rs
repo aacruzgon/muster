@@ -13,6 +13,7 @@ pub mod inbox;
 mod machines;
 mod narrow;
 mod overview;
+pub mod queue;
 mod sheet;
 mod steps;
 pub mod task;
@@ -212,6 +213,19 @@ fn marker(c: &mut Canvas, area: Rect, hidden: usize, text: &str, target: Target)
     let end = c.text_in(area.x, area.y, text, area.width, Pen::new(Ink::Fg2));
     let drawn = end.saturating_sub(area.x);
     c.hot(Rect::new(area.x, area.y, drawn, 1), target);
+}
+
+/// `+3 more need you`, which a pane has no room for, with the key that shows the whole queue
+/// ([`queue`]); a click does what the key does.
+fn more_need_you(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize) {
+    let end = c.text_in(
+        x,
+        y,
+        &format!("+{hidden} more need you · e"),
+        w,
+        Pen::new(Ink::You),
+    );
+    c.hot(Rect::new(x, y, end.saturating_sub(x), 1), Target::Key('e'));
 }
 
 /// The tab row: the views, the answers' liveness and the clock.

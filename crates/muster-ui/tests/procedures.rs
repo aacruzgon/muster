@@ -228,8 +228,9 @@ fn a_queue_longer_than_its_pane_says_what_it_leaves_out() {
     });
     let m = model(&s);
     let total = m.needs_you.len();
-    for rows in [30_u16, 45, 57] {
-        let mut c = canvas(171, rows, Pixels::Drawn);
+    let sizes = [171_u16, 120, 54].map(|cols| [24_u16, 30, 45, 57].map(|rows| (cols, rows)));
+    for (cols, rows) in sizes.into_iter().flatten() {
+        let mut c = canvas(cols, rows, Pixels::Drawn);
         screens::draw(Screen::Overview, &m, &mut c);
         let frame = c.finish();
         let text = text_of(&frame);
@@ -240,9 +241,69 @@ fn a_queue_longer_than_its_pane_says_what_it_leaves_out() {
         };
         let shown = m.needs_you.iter().filter(|n| opened(n)).count();
         assert!(shown >= 1 && shown < total, "{rows} rows: {text}");
-        let more = format!("+{} more need you", total - shown);
+        let more = format!("+{} more need you · e", total - shown);
         assert!(text.contains(&more), "{rows} rows, {more}: {text}");
+        // A click on the count does what its key does.
+        let row = text.lines().position(|l| l.contains(&more)).unwrap();
+        let (_, target) = frame.target_at(1, u16::try_from(row).unwrap()).unwrap();
+        assert_eq!(*target, Target::Key('e'), "{cols}x{rows}");
     }
+}
+
+/// The queue in full, wide and narrow, scrolled to its end.
+fn queue(s: &Snapshot, cols: u16, rows: u16) -> Vec<Frame> {
+    let m = model(s);
+    let at = |scroll: u16| {
+        let mut c = canvas(cols, rows, Pixels::Drawn);
+        let most = screens::queue::draw(&m, &mut c, Screen::Overview, false, scroll);
+        (most, c.finish())
+    };
+    let (most, first) = at(0);
+    let step = usize::from(rows - 5);
+    let rest = (0..most).step_by(step).skip(1).chain([most]);
+    std::iter::once(first)
+        .chain(rest.map(|scroll| at(scroll).1))
+        .collect()
+}
+
+/// The queue in full leaves nothing out: every task, every question with its options and what
+/// answers it, a block's reason beside them, and each row opens its task.
+#[test]
+fn the_whole_queue_has_every_question_of_every_task() {
+    let s = world(|v| {
+        for t in v["tasks"].as_array_mut().unwrap().iter_mut().take(30) {
+            t["decisions"] = json!([1, 2, 3].map(|n| {
+                json!({"n": n, "question": format!("Which {n}?"), "options": [format!("pick {n}")],
+                       "to": "person", "by": "mac:w-1", "at": ago(5 * n)})
+            }));
+        }
+        let t = task(v, "mus-93");
+        t["status"] = json!("blocked");
+        t["blocked"] = json!({"on": "person", "reason": "which key?", "since": ago(5)});
+        t["decisions"] = json!([{"n": 7, "question": "Whose?", "options": [], "to": "person",
+                                 "by": "mac:w-1", "at": ago(5)}]);
+    });
+    let m = model(&s);
+    for (cols, rows) in [(171, 57), (100, 24), (54, 40)] {
+        let frames = queue(&s, cols, rows);
+        let text = frames.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        for item in &m.needs_you {
+            let of = Target::Task(item.id.clone());
+            let hot = |f: &Frame| f.hot.iter().any(|(_, t)| *t == of);
+            assert!(frames.iter().any(hot), "{} at {cols}x{rows}", item.id);
+            for q in &item.questions {
+                let answer = format!("$ muster decision answer {} {} ", item.id, q.n);
+                assert!(text.contains(&answer), "{answer} at {cols}x{rows}: {text}");
+            }
+        }
+        for said in ["“Which 3?”", "· pick 3", "“Whose?”", "“which key?”"] {
+            assert!(text.contains(said), "{said} at {cols}x{rows}: {text}");
+        }
+        assert!(text.contains("@needs-you"), "{text}");
+    }
+    // Answered while it was open, it says so.
+    let clear = text_of(&queue(&fixture("all-clear"), 171, 57)[0]);
+    assert!(clear.contains("Nothing needs you"), "{clear}");
 }
 
 #[test]

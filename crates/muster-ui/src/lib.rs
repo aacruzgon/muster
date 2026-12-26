@@ -93,6 +93,9 @@ pub fn draw(r: &Render, model: &Model<'_>, canvas: &mut Canvas) {
         (Some(Focus::Agent(agent)), _) => {
             screens::agent::draw(model, canvas, r.screen, agent, false, 0);
         }
+        (Some(Focus::NeedsYou), _) => {
+            screens::queue::draw(model, canvas, r.screen, false, 0);
+        }
         (None, Some(id)) => {
             screens::detail::draw(model, canvas, r.screen, id, 0);
         }
@@ -241,7 +244,9 @@ fn write_out(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 const fn screen(arg: ScreenArg) -> Screen {
     match arg {
         // A detail screen is drawn over the overview's tab row.
-        ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent => Screen::Overview,
+        ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent | ScreenArg::NeedsYou => {
+            Screen::Overview
+        }
         ScreenArg::Graph => Screen::Graph,
         ScreenArg::Agents => Screen::Agents,
         ScreenArg::Health => Screen::Health,
@@ -293,6 +298,7 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
                 .parse()
                 .context("--agent")?,
         )),
+        ScreenArg::NeedsYou => Some(Focus::NeedsYou),
         _ => None,
     };
     let snapshot = match &args.snapshot {

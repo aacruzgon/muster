@@ -841,6 +841,23 @@ fn graph_by_step() {
     }
 }
 
+/// Everything that needs you, each question whole: wide, and its narrow form.
+#[test]
+fn needs_you_in_full() {
+    for (name, size, mode) in [
+        ("needs-you-in-full-2400x1600-dark", (2400, 1600), Mode::Dark),
+        (
+            "needs-you-in-full-narrow-760x1600-light",
+            (760, 1600),
+            Mode::Light,
+        ),
+    ] {
+        let mut r = render(Screen::Overview, size, mode);
+        r.focus = Some(Focus::NeedsYou);
+        check_render(name, "procedures", &r);
+    }
+}
+
 /// A task's ladder from its run: in its second audit, and one whose merge broke the run.
 #[test]
 fn task_detail_procedures() {

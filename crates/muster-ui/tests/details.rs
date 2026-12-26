@@ -793,7 +793,7 @@ fn notes_kept_from_an_older_read_say_as_of_when() {
         assert!(!text(&s, focus.clone(), 171).contains("notes as of"));
         let shown = match &focus {
             Focus::Task(task) => task.clone(),
-            Focus::Agent(_) => id("mus-88"),
+            Focus::Agent(_) | Focus::NeedsYou => id("mus-88"),
         };
         s.dossiers.as_mut().unwrap().as_of.insert(shown, at);
         for cols in [171, 54] {

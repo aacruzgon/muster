@@ -1328,6 +1328,7 @@ impl View {
             match self.details.last() {
                 Some((Focus::Task(_), _)) => On::Task,
                 Some((Focus::Agent(_), _)) => On::Agent,
+                Some((Focus::NeedsYou, _)) => On::Queue,
                 None => On::view(self.screen),
             }
         }
@@ -1354,6 +1355,14 @@ impl View {
                 return self.graph_key(does);
             }
             Does::Expand if on == On::Graph => return self.graph_key(does),
+            Does::Expand if on == On::Overview => {
+                let any = self.snapshot.tasks.iter().any(crate::runs::needs_you);
+                return if any {
+                    self.open(Focus::NeedsYou)
+                } else {
+                    Step::Stay
+                };
+            }
             Does::Group => return self.team_key(does),
             Does::Expand | Does::Open if on == On::Agents => return self.team_key(does),
             Does::Expand | Does::Open | Does::NextUnread | Does::ReadToHere | Does::ReadAll => {
@@ -1403,7 +1412,7 @@ impl View {
             Some(Focus::Agent(agent)) => crate::focus::claims(&self.snapshot, &agent)
                 .first()
                 .map(|t| Focus::Task(t.id.clone())),
-            None => None,
+            Some(Focus::NeedsYou) | None => None,
         };
         next.map_or(Step::Stay, |focus| self.open(focus))
     }
@@ -1594,11 +1603,14 @@ impl View {
     }
 
     /// Asks the focus reader for the detail screen on top: its tasks, each at its
-    /// revision now. Nothing when none is open or there is no server.
+    /// revision now. Nothing when none is open, the poll has all it shows, or there is no server.
     fn ask_focus(&self) {
         let (Some(tx), Some((focus, _))) = (&self.focus_ask, self.details.last()) else {
             return;
         };
+        if *focus == Focus::NeedsYou {
+            return;
+        }
         let wanted = crate::focus::wanted(&self.snapshot, focus, Timestamp::now());
         // The reader is gone only when the loop is ending.
         let _ = tx.send((focus.clone(), wanted));
@@ -1734,6 +1746,7 @@ impl View {
             match focus.clone() {
                 Focus::Task(id) => self.read_task(&id, now),
                 Focus::Agent(agent) => self.read_agent(&agent, now),
+                Focus::NeedsYou => {}
             }
         }
         let tz = self.tz.clone();
@@ -1769,6 +1782,9 @@ impl View {
                     self.text_form,
                     *scroll,
                 ),
+                Focus::NeedsYou => {
+                    screens::queue::draw(&model, &mut canvas, self.screen, self.text_form, *scroll)
+                }
             };
             *scroll = (*scroll).min(most);
         } else if screen.view() == Screen::Graph {
@@ -4800,6 +4816,88 @@ mod tests {
         }
     }
 
+    /// The overview of a world where 30 tasks have a question for you, on a pane of `size`.
+    fn asked((cols, rows): (u16, u16)) -> View {
+        let world = include_str!("../../tests/fixtures/procedures.json");
+        let mut world: serde_json::Value = serde_json::from_str(world).expect("the fixture");
+        let tasks = world["tasks"].as_array_mut().expect("tasks");
+        for t in tasks.iter_mut().take(30) {
+            t["decisions"] = serde_json::json!([{
+                "n": 1, "question": "Which?", "options": [], "to": "person",
+                "by": "mac:w-1", "at": "2026-12-08T17:30:00Z",
+            }]);
+        }
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_value(world).expect("a snapshot");
+        (view.size.cols, view.size.rows) = (cols, rows);
+        view.compose().expect("a frame");
+        view
+    }
+
+    /// `+N more need you` leads to all of them, by its key and by a click, in either form: it
+    /// scrolls by key and by wheel, opens each task and goes back.
+    #[test]
+    fn the_count_of_what_needs_you_opens_the_whole_queue() {
+        let top = |view: &View| view.details.last().map(|(focus, _)| focus.clone());
+        for size in [(171, 57), (120, 40), (54, 57)] {
+            for by_key in [true, false] {
+                let mut view = asked(size);
+                let step = if by_key {
+                    press(&mut view, 'e')
+                } else {
+                    click(&mut view, &Target::Key('e'))
+                };
+                assert_eq!(step, Step::Redraw, "{size:?}");
+                assert_eq!((top(&view), view.on()), (Some(Focus::NeedsYou), On::Queue));
+                let at = |view: &View| view.details.last().map(|(_, scroll)| *scroll);
+                let mut met = std::collections::BTreeSet::new();
+                loop {
+                    let tasks = view.hot.iter().filter_map(|(_, t)| match t {
+                        Target::Task(id) => Some(id.clone()),
+                        _ => None,
+                    });
+                    met.extend(tasks);
+                    let before = at(&view);
+                    press(&mut view, 'j');
+                    if at(&view) == before {
+                        break;
+                    }
+                }
+                let all = view.snapshot.tasks.iter();
+                let all = all.filter(|t| crate::runs::needs_you(t)).count();
+                assert_eq!(met.len(), all, "{size:?}");
+                let last = met.last().expect("a task").clone();
+                let of = Target::Task(last.clone());
+                while !view.hot.iter().any(|(_, t)| *t == of) {
+                    let before = at(&view);
+                    view.mouse(64, 5, 5, true);
+                    view.compose().expect("a frame");
+                    assert!(at(&view) < before, "the wheel goes back up");
+                }
+                click(&mut view, &Target::Task(last.clone()));
+                assert_eq!(top(&view), Some(Focus::Task(last)));
+                click(&mut view, &Target::Back);
+                assert_eq!(top(&view), Some(Focus::NeedsYou));
+                click(&mut view, &Target::Back);
+                assert_eq!((top(&view), view.screen), (None, Screen::Overview));
+            }
+        }
+    }
+
+    /// The queue asks the server for nothing the poll doesn't have, and there is none to open
+    /// when nothing needs you.
+    #[test]
+    fn the_whole_queue_reads_nothing_and_opens_only_when_something_needs_you() {
+        let mut view = asked((171, 57));
+        let (ask, asked) = std::sync::mpsc::channel();
+        view.focus_ask = Some(ask);
+        press(&mut view, 'e');
+        press(&mut view, 'r');
+        assert!(asked.try_recv().is_err(), "nothing more is read");
+        let mut calm = still(None, None);
+        assert_eq!((calm.key('e'), calm.on()), (Step::Stay, On::Overview));
+    }
+
     /// Whatever is on the screen, each key it shows does something there: the key rows are
     /// built from the table the keys act by, and so must be every other mention of one.
     #[test]
@@ -4822,7 +4920,7 @@ mod tests {
                     view.key(tab);
                     view.text_form = text;
                     check(&mut view);
-                    for focus in [task(), agent()] {
+                    for focus in [task(), agent(), Focus::NeedsYou] {
                         view.open(focus);
                         check(&mut view);
                     }
