@@ -229,7 +229,7 @@ other and the orchestrator.
   `git status`. **Its environment too** (#326): the daemon runs the thread's commands with its
   own environment, not the TUI's, so the file's `[shell_environment_policy.set]` gives them the
   worker's `MUSTER_AGENT`, `MUSTER_TASK`, `MUSTER_TOKEN`, `MUSTER_PROJECT`, identity
-  (`MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER`, `MUSTER_RUN`), `REX_AGENT_RUN`,
+  (`MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER`, `MUSTER_RUN`, `MUSTER_ORCHESTRATOR`), `REX_AGENT_RUN`,
   `REX_AGENT_SHARE_DIR` and `PATH`; the file is mode 600 since it holds the claim token. The
   daemon is started without the starter's `MUSTER_*` settings, so no worker inherits an
   orchestrator's identity (a daemon already running keeps the environment it started with). Other sessions' sandboxes don't change, and the worker can't edit the file (its
@@ -571,6 +571,13 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   (`muster push --show`) succeeds first; against an older CLI or server, which refuse `agy`, it is
   `other`, and the run keeps the kind chosen (`muster_kind` in `meta.json`). Muster records an
   agent's kind on its requests.
+- **Who orchestrates it (#522):** each worker also runs with `MUSTER_ORCHESTRATOR`, your Muster id
+  (`mac:alancruz-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
+  Muster, or, for a `--host` spawn, on the machine you ran it on. `muster agents` shows it, and
+  `muster-ui` names you as the worker's orchestrator from it. It is set at spawn and kept in
+  `meta.json` (`muster_orchestrator`), so a session renamed later stays under its old name. A
+  spawn from a plain shell, or under a name Muster wouldn't take, sets none. `--host` passes it as
+  `--orchestrator-muster`, which an older rex-agent there refuses: install the same version on both.
 - **Notices (R5, #204).** A spawn from Muster runs `muster push rex` as the worker, so its holder
   notices (`lease_expiring`, `taken_back`, `expired`, `note_added`) come as `rex-agent tell`
   lines `[muster #N] uwb-17: ...`. For the orchestrator it reads your subscriptions
@@ -732,7 +739,12 @@ rex-agent spawn --account work [--require-quota] ...
   that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
 - **Workers can't kill by pattern.** A worker-only `PreToolUse` hook (`rex-agent hook guard`)
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
-  the worker to `kill <pid>` a pid it recorded. Added after `pkill -f '<pat>' -n` (on macOS
+  the worker to `kill <pid>` a pid it recorded. It reads the command as a shell would, so it sees
+  them inside `sh -c`, `bash -lc`, `eval`, `ssh`, `$(…)` and a heredoc into a shell, and behind
+  `timeout`, `env`, `nice`, `xargs` and the like; a command that only mentions one, in a quoted
+  string, a comment or a heredoc written to a file, passes. It still misses a kill inside a script
+  or `python3 -c`, through a variable, or in text piped into a shell. A command too large to read,
+  or one it can't read within 60 s, is refused. Added after `pkill -f '<pat>' -n` (on macOS
   `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
   `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
 - **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a

@@ -11,12 +11,12 @@
 mod runtime;
 
 use jiff::Timestamp;
-use muster_core::{ClockCheck, IdempotencyKey, Project, ProjectName};
+use muster_core::{AgentKind, ClockCheck, IdempotencyKey, Project, ProjectName};
 use muster_store::migrate::{self, MigrateError, WrongSchemaVersion};
 use muster_store::schema::{Change, DefinitionKind, MIGRATIONS};
 use muster_store::{
-    ConnectOptions, Connection, Credentials, Password, RequestHash, SchemaVersion, Store,
-    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
+    AgentReport, AgentScope, ConnectOptions, Connection, Credentials, Password, RequestHash,
+    SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
@@ -88,30 +88,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            [
-                SchemaVersion(1),
-                SchemaVersion(2),
-                SchemaVersion(3),
-                SchemaVersion(4),
-                SchemaVersion(5),
-                SchemaVersion(6),
-                SchemaVersion(7),
-                SchemaVersion(8),
-                SchemaVersion(9),
-                SchemaVersion(10),
-                SchemaVersion(11),
-                SchemaVersion(12),
-                SchemaVersion(13),
-                SchemaVersion(14),
-                SchemaVersion(15),
-                SchemaVersion(16),
-                SchemaVersion(17),
-                SchemaVersion(18)
-            ]
+            (1..=19).map(SchemaVersion).collect::<Vec<_>>()
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(18)));
+        assert_eq!(report.before, Some(SchemaVersion(19)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -162,7 +143,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0015_notice_detail",
                 "0016_claim_lease",
                 "0017_background_by_time",
-                "0018_task_created_by"
+                "0018_task_created_by",
+                "0019_agent_orchestrator"
             ])
         );
 
@@ -206,7 +188,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:19 SET name = '0019_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:20 SET name = '0020_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -214,8 +196,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(19),
-                    binary: SchemaVersion(18),
+                    database: SchemaVersion(20),
+                    binary: SchemaVersion(19),
                 }
             ),
             "{e:?}"
@@ -232,8 +214,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(19),
-                    binary: SchemaVersion(18)
+                    database: SchemaVersion(20),
+                    binary: SchemaVersion(19)
                 })
             ),
             "{source:?}"
@@ -258,7 +240,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(18)
+                    binary: SchemaVersion(19)
                 })
             ),
             "{source:?}"
@@ -316,7 +298,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:19 SET name = '0019_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:20 SET name = '0020_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -598,6 +580,70 @@ fn the_agents_migration_keeps_each_run_with_its_launcher() {
             server.sql(text).await.unwrap();
         }
         assert_eq!(server.sql(rows).await.unwrap()[0], migrated);
+    });
+}
+
+/// `0019_agent_orchestrator.surql` over an agent recorded before it: its row is unchanged and
+/// names no orchestrator, the file runs again cleanly, and the agent's next recorded request
+/// writes the one it reports.
+#[test]
+fn an_agent_from_before_orchestrators_were_recorded_has_none_until_it_reports_one() {
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let _ = migrate::migrate_with(
+            &admin,
+            &MIGRATIONS[..18],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        server
+            .sql(
+                "CREATE agent:['mac', 'w'] SET kind = 'claude', launcher = 'rex-agent', \
+                   run = 'w', first_seen = d'2026-12-01T00:00:00Z', \
+                   last_seen = d'2026-12-01T00:00:00Z';",
+            )
+            .await
+            .unwrap();
+        let rows = "SELECT * FROM agent";
+        let before = server.sql(rows).await.unwrap()[0].clone();
+        let report = migrate::migrate_with(
+            &admin,
+            &MIGRATIONS[..19],
+            migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.applied, [SchemaVersion(19)]);
+        for text in MIGRATIONS[18].requests() {
+            server.sql(text).await.unwrap();
+        }
+        assert_eq!(server.sql(rows).await.unwrap()[0], before);
+
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let recorded = || async {
+            let agents = store.agents(AgentScope::NotRetired).await.unwrap();
+            agents[0].orchestrator.as_ref().map(ToString::to_string)
+        };
+        assert_eq!(recorded().await, None);
+        let (id, orchestrator) = ("mac:w".parse().unwrap(), "debian:orch".parse().unwrap());
+        let report = AgentReport {
+            agent: &id,
+            kind: AgentKind::Claude,
+            model: None,
+            launcher: Some("rex-agent"),
+            run: Some("w"),
+            orchestrator: Some(&orchestrator),
+        };
+        store
+            .touch_agent(report, "2026-12-02T00:00:00Z".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(recorded().await.as_deref(), Some("debian:orch"));
     });
 }
 

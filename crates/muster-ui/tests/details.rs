@@ -16,13 +16,10 @@ use muster_ui::screens::Screen;
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
 
-/// The fixture `name`.
-fn fixture(name: &str) -> Snapshot {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(format!("{name}.json"));
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
+#[expect(dead_code, reason = "tests/golden.rs uses the rest")]
+mod common;
+
+use common::{fixture, orchestrated_by};
 
 fn id(text: &str) -> TaskId {
     text.parse().unwrap()
@@ -489,6 +486,46 @@ fn supervision_counts_from_the_claim_and_the_orchestrators_last_act() {
     let (tolerance, runs) = t.tolerance.expect("enough runs");
     assert_eq!(runs, 6);
     assert_eq!(tolerance, SignedDuration::from_mins(160));
+}
+
+#[test]
+fn the_recorded_orchestrator_is_named_and_only_its_acts_count() {
+    let touch = |s: &Snapshot| agent(s, "mac:r4-notifier").touch.unwrap();
+    let twin = |s: &Snapshot| text(s, Focus::Agent("mac:r4-notifier".parse().unwrap()), 200);
+    let named = |s: &Snapshot| touch(s).orchestrator.map(|o| o.to_string());
+    // None recorded: the guess, the last non-holder with no launcher to act.
+    let guessed = orchestrated_by(None);
+    assert!(!touch(&guessed).recorded);
+    assert_eq!(named(&guessed).as_deref(), Some("mac:m-ui-polish3"));
+    let text = twin(&guessed);
+    assert!(text.contains("a non-holder with no launcher"), "{text}");
+
+    // Recorded: its own last act, at 15:23, whoever else acted since.
+    let exact = orchestrated_by(Some("mac:alancruz-ad"));
+    let t = touch(&exact);
+    assert!(t.recorded);
+    assert_eq!(named(&exact).as_deref(), Some("mac:alancruz-ad"));
+    assert_eq!(
+        t.orchestrated.map(|at| at.to_string()).as_deref(),
+        Some("2026-12-08T15:23:00Z")
+    );
+    let text = twin(&exact);
+    assert!(text.contains("the one its launcher recorded"), "{text}");
+    assert!(!text.contains("m-ui-polish3 last acted"), "{text}");
+
+    // One that never acted, or isn't in the agents list, is still named, since the claim.
+    let silent = orchestrated_by(Some("debian:orch"));
+    let t = touch(&silent);
+    assert_eq!(t.orchestrated, None);
+    assert_eq!(t.since_orchestrator, SignedDuration::from_mins(161));
+    let text = twin(&silent);
+    assert!(
+        text.contains("debian:orch hasn't acted since the claim"),
+        "{text}"
+    );
+
+    // An agent recorded as its own orchestrator has none: its own notes are no supervision.
+    assert!(!touch(&orchestrated_by(Some("mac:r4-notifier"))).recorded);
 }
 
 #[test]

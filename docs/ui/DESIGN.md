@@ -232,7 +232,7 @@ The options weighed for each question, with what each would need; the one taken 
 | The first responder | **Per project** (taken), the attention line naming the one for what needs you | none beyond the above | P5 per project; the silence rule per project |
 | | One, globally, as today | none | Hides every other orchestrator |
 
-A link from each worker to the orchestrator that spawned it (`Muster-Agent-Parent` from a `MUSTER_PARENT` that `rex-agent` sets) would make "by orchestrator" exact rather than by project; it needs a header, a migration and a field, and nothing in this design depends on it. Not now (decision 5).
+A link from each worker to the orchestrator that spawned it (`Muster-Agent-Parent` from a `MUSTER_PARENT` that `rex-agent` sets) would make "by orchestrator" exact rather than by project; it needs a header, a migration and a field, and nothing in this design depends on it. Not now (decision 5). *(Since recorded, as `orchestrator`: [#522](https://github.com/aacruzgon/muster/issues/522), decided by the user on 2026-12-14. The agent detail's supervision uses it; the grouping here is still by project.)*
 
 **Decisions taken (2026-12-14).** The user decided 1 to 4 and 6 on [the design's pull request](https://github.com/aacruzgon/muster/pull/549); 5 follows the design's recommendation and is taken by default, so the user can still change it at review:
 

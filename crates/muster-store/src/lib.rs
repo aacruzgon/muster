@@ -761,6 +761,8 @@ pub struct AgentReport<'a> {
     pub launcher: Option<&'a str>,
     /// The launcher's id for its run (`Muster-Agent-Run`), if it says.
     pub run: Option<&'a str>,
+    /// The agent that orchestrates it (`Muster-Agent-Orchestrator`), if it says.
+    pub orchestrator: Option<&'a AgentId>,
 }
 
 /// Which agents [`Store::agents`] lists.

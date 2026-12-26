@@ -830,6 +830,7 @@ async fn agents_lists_every_machines_agents_with_their_claims_and_the_retired_wh
         .header("muster-agent-kind", "codex")
         .header("muster-agent-launcher", "rex-agent")
         .header("muster-agent-run", "w9")
+        .header("muster-agent-orchestrator", "mac:orch")
         .key(&app.fresh_key()),
     )
     .await
@@ -857,6 +858,9 @@ async fn agents_lists_every_machines_agents_with_their_claims_and_the_retired_wh
     assert_eq!(w9["kind"], "codex");
     assert_eq!(w9["launcher"], "rex-agent");
     assert_eq!(w9["run"], "w9");
+    // On another machine than its worker's, and shown though it made no request itself.
+    assert_eq!(w9["orchestrator"], "mac:orch");
+    assert!(agents[2].get("orchestrator").is_none(), "{}", agents[2]);
     assert_eq!(w9["claims"], json!([b.to_string()]));
     assert!(w9.get("retired_at").is_none(), "{w9}");
     assert_eq!(agents[2]["claims"], json!([a.to_string(), c.to_string()]));

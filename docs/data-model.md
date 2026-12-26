@@ -6,7 +6,7 @@ The main and support tables and four edge types are all `SCHEMAFULL` in one name
 | --- | --- | --- | --- |
 | `project` | normal | Name, key (which is also the task-id prefix), the repos that map to it (by `origin` remote, or by path on one machine), the next task number | `project:uwb` |
 | `task` | normal | Everything in F2, plus status, claim, last claim (and how it ended), claim epoch, deferral, outcome, report, revision | `task:['uwb', 17]`, shown as `uwb-17` |
-| `agent` | normal | Machine, name, kind (claude, codex, agy, human, other: [below](#the-agy-kind)), model, the launcher that started it and its run there (`rex-agent` and its run, `muster run` and its own), last seen, its push target and its inbox's read position. The sketch's `rex_agent_run` gives way to `launcher` and `run` in a later migration ([below](#the-agents-migration)) | `agent:['mac', 'w-build-3']` |
+| `agent` | normal | Machine, name, kind (claude, codex, agy, human, other: [below](#the-agy-kind)), model, the launcher that started it and its run there (`rex-agent` and its run, `muster run` and its own), the agent that orchestrates it ([below](#the-agent-orchestrator-migration)), last seen, its push target and its inbox's read position. The sketch's `rex_agent_run` gives way to `launcher` and `run` in a later migration ([below](#the-agents-migration)) | `agent:['mac', 'w-build-3']` |
 | `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`): its task, author, kind, body and time | random id |
 | `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `background_change` | normal, `CHANGEFEED 30d` | Normal event mirrors, compact task-update progress and one project marker per import; no imported history or whole tasks | an event's mirror is `['event', at, id]`, by the event's time and id, and a task's pointer `['task', id]`; import markers use random ids |
@@ -330,6 +330,12 @@ The rows the migration meets keep `claim.lease` unset, an `option<>` field needi
 Migration `0018_task_created_by.surql` adds `created_by`, `option<string>` and `READONLY`: the agent that created the task ([#745](https://github.com/aacruzgon/muster/issues/745)), the same agent its `created` event names, except for an imported task: that event names the importer, and the import file may name the creator. It is the caller's identity, as a note's `author` is, never a field of the request; for a task a procedure step spawned, it is the agent whose report made the step spawn it. An import keeps the creator its file gives, and leaves it unset when the file gives none.
 
 The rows the migration meets keep `created_by` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and every task view leaves it out of such a task. Muster doesn't fill it in from the task's `created` event: an imported task's names the importer, and an old one may have been archived. Nothing searches by it, so it has no index.
+
+## The agent orchestrator migration
+
+Migration `0019_agent_orchestrator.surql` adds an agent's `orchestrator`, `option<string>`: the id, `machine:name`, of the agent that orchestrates it ([#522](https://github.com/aacruzgon/muster/issues/522)). A worker's launcher reports it (`Muster-Agent-Orchestrator`, [CLI and API](cli-and-api.md#the-http-api)), as it does the worker's launcher and run, and each request that refreshes the agent's record rewrites it with them, so a request that names none clears it. It is a string and not a record link, since it is only what the launcher said: the orchestrator may be on another machine, and may never have made a request. Nothing is granted by it.
+
+The rows the migration meets keep `orchestrator` unset, an `option<>` field needing no `MIGRATE EXISTING ROWS`, and `GET /v1/agents` leaves it out of such an agent. None is guessed for them; `muster-ui` guesses for those on its own screen ([UI](ui/README.md#agent-detail)). Nothing searches by it, so it has no index.
 
 ## The mirrors by time migration
 

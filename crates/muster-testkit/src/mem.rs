@@ -2834,6 +2834,7 @@ impl Store for MemStore {
                         model: report.model.map(str::to_owned),
                         launcher: report.launcher.map(str::to_owned),
                         run: report.run.map(str::to_owned),
+                        orchestrator: report.orchestrator.cloned(),
                         first_seen: now,
                         last_seen: now,
                         retired_at: None,
@@ -2846,6 +2847,7 @@ impl Store for MemStore {
                 agent.model = report.model.map(str::to_owned);
                 agent.launcher = report.launcher.map(str::to_owned);
                 agent.run = report.run.map(str::to_owned);
+                agent.orchestrator = report.orchestrator.cloned();
                 agent.retired_at = None;
             }
             Some(_) => {}

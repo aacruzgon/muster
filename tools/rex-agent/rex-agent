@@ -43,6 +43,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1106,6 +1107,8 @@ def exec_worker(name, cmd, cwd=None):
     env = dict(os.environ)
     env.pop("OSC7577_TOKEN", None)
     env.update(muster_worker_env(run_dir(name)))
+    for k in MUSTER_IDENT:  # its own, never what this pane's shell happened to have
+        env.pop(k, None)
     meta = read_json(os.path.join(run_dir(name), "meta.json"), {}) or {}
     env.update(run_ident(name, meta))
     try:
@@ -2091,7 +2094,8 @@ def default_session():
 # Notices (R5, docs/notices.md): every worker runs with MUSTER_AGENT_KIND (claude, codex, or
 # agy, once the CLI and the server are seen to take it, else other: #205), MUSTER_LAUNCHER=
 # rex-agent and MUSTER_RUN (its name), and so does every `muster` call rex-agent makes as it
-# (K12). A spawn from Muster sets the worker's push target to `rex`, and for the orchestrator
+# (K12), with MUSTER_ORCHESTRATOR, the Muster id of the agent that spawned it, when it is known
+# (#522). A spawn from Muster sets the worker's push target to `rex`, and for the orchestrator
 # reads its subscriptions (`muster watch --show`) and adds only the default kinds they lack for
 # the task's project, and sets its push target to `rex` only if it has none, in the server's
 # own transaction (`muster push rex --if-unset`: #204). Against an older CLI or server both are
@@ -2104,7 +2108,9 @@ MUSTER_LEASE = "15m"
 MUSTER_RENEW_SECONDS = 300  # the keeper's period: every 5 minutes, or a third of a shorter lease
 MUSTER_CLAIM_TRIES = 3  # the CLI retries under one idempotency key; this repeats it on exit 6
 MUSTER_ENV = ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT")
-MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN")  # K12: who and what ran it
+MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN",  # K12: who and what ran it
+                "MUSTER_ORCHESTRATOR")  # and which agent orchestrates it (#522)
+MUSTER_AGENT_ID = re.compile(r"[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}")
 MUSTER_HISTORY_TRIES = 3  # reads of a task's history that musterd answers busy (#464) ...
 MUSTER_BUSY_PAUSE = 1  # ... this many seconds apart; each read is one `muster show`
 MUSTER_INBOX_TIMEOUT = 15  # seconds for a hook's `muster inbox`: a prompt hook holds the prompt
@@ -2132,17 +2138,41 @@ def agent_kind(agent):
     return agent if agent in ("claude", "codex") else "other"
 
 
-def worker_ident(name, agent, kind=None):
+def worker_ident(name, agent, kind=None, orchestrator=None):
     """The MUSTER_* settings that say what a worker is (K12): its kind (KIND, as the spawn
-    chose it, else the one its agent program always has), rex-agent, its run."""
-    return {"MUSTER_AGENT_KIND": kind or agent_kind(agent or "claude"),
-            "MUSTER_LAUNCHER": "rex-agent", "MUSTER_RUN": name}
+    chose it, else the one its agent program always has), rex-agent, its run, and the
+    ORCHESTRATOR that spawned it (orchestrator_id), left out when there is none to name."""
+    ident = {"MUSTER_AGENT_KIND": kind or agent_kind(agent or "claude"),
+             "MUSTER_LAUNCHER": "rex-agent", "MUSTER_RUN": name}
+    if orchestrator:
+        ident["MUSTER_ORCHESTRATOR"] = orchestrator
+    return ident
+
+
+def orchestrator_id(a=None):
+    """The Muster id (machine:name) of the agent that spawns a worker, or None (#522): what
+    `--host` passed (A's orchestrator_muster), as only the spawning machine knows its own name in
+    Muster; else this machine's and the name orchestrator_agent uses, MUSTER_AGENT or the
+    Claude or Antigravity session's. None for a spawn from a plain shell, on a machine
+    with no name in Muster or over an older rex-agent's `--host`, and for a name Muster wouldn't
+    take: the CLI refuses a bad one, which would fail every call the worker makes."""
+    given = getattr(a, "orchestrator_muster", None)
+    if not given and getattr(a, "orchestrator", None):
+        return None
+    if not given:
+        name = os.environ.get("MUSTER_AGENT") or \
+            (own_claude_session() or own_agy_session() or {}).get("name")
+        machine = muster_machine()
+        given = "%s:%s" % (machine, name) if machine and name else ""
+    return given if MUSTER_AGENT_ID.fullmatch(given) else None
 
 
 def run_ident(name, meta):
     """A run's identity from its meta.json: the kind its spawn chose (muster_kind), or, for a
-    run spawned before #205, the kind its agent program had then."""
-    return worker_ident(name, meta.get("agent"), meta.get("muster_kind"))
+    run spawned before #205, the kind its agent program had then; and its orchestrator, which
+    a run spawned before #522 doesn't name."""
+    return worker_ident(name, meta.get("agent"), meta.get("muster_kind"),
+                        meta.get("muster_orchestrator"))
 
 
 def agent_ident(name):
@@ -2169,8 +2199,9 @@ def muster_takes_agy(agent, ident, bin=None):
 def muster(args, agent=None, task=None, token=None, stdin=None, timeout=120, bin=None, ident=None):
     """Runs `muster ARGS` as AGENT (MUSTER_AGENT), with no claim from this process's own
     environment unless TASK and TOKEN are given (the CLI sends MUSTER_TOKEN only for the task
-    MUSTER_TASK names, so the token stays off the command line). AGENT's kind, launcher and run
-    are IDENT, else a worker's own, so a call made for a worker never carries the caller's."""
+    MUSTER_TASK names, so the token stays off the command line). AGENT's kind, launcher, run and
+    orchestrator are IDENT, else a worker's own, so a call made for a worker never carries the
+    caller's."""
     env = dict(os.environ)
     for k in ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN"):
         env.pop(k, None)
@@ -3387,10 +3418,12 @@ def cmd_spawn(a):
         worktree_refusal(a, cwd, name)
     reservation = reserve_pool(agent, model, label, name) if agent in ("codex", "agy") else None
     claim = None
-    _IDENT[name] = worker_ident(name, agent)  # the claim and every call as the worker carry it
+    # The claim and every call as the worker carry it: the first request records the agent.
+    orchestrator = orchestrator_id(a)
+    _IDENT[name] = worker_ident(name, agent, orchestrator=orchestrator)
     if from_muster and agent == "agy" and muster_takes_agy(name, _IDENT[name]):
         # Only a spawn from Muster asks it: another spawn makes no Muster call of its own.
-        _IDENT[name] = worker_ident(name, agent, "agy")
+        _IDENT[name] = worker_ident(name, agent, "agy", orchestrator)
     if from_muster:
         # Everything that can refuse the spawn is checked above: from here a failure releases.
         got = muster_claim(name, a.task_id, a.project, a.lease or MUSTER_LEASE)
@@ -3429,6 +3462,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             "task": task, "agent": agent, "role": a.role, "model": model, "effort": effort,
             "pidns": pid_namespace(),
             "muster_kind": (_IDENT.get(name) or {}).get("MUSTER_AGENT_KIND"),
+            "muster_orchestrator": (_IDENT.get(name) or {}).get("MUSTER_ORCHESTRATOR"),
             "account": label}
     if acct_env:
         meta["account_env"] = acct_env
@@ -3707,119 +3741,424 @@ def last_reply(transcript):
 # pkill reads options only before the pattern, so `pkill -f 'x' -n` took `-n` as a second
 # pattern and killed every `claude -n <name>` worker at once (2026-11-14). With -f, a
 # pattern also matches other workers' briefs. Stop processes by a recorded pid instead.
-_CMD = r"(?:^|[;&|(`\n]|\$\()\s*(?:(?:sudo|env|command|exec|nohup|time|nice|xargs)(?:\s+-\S+)*\s+)*"
-KILL_RULES = [
-    (re.compile(_CMD + r"(?:\S*/)?(?:pkill|killall)\b"), "pkill/killall"),
-    (re.compile(r"\bxargs\b[^;&|\n]*\bkill\b"), "xargs kill"),
-    (re.compile(r"\bkill\b[^;&|\n]*(?:\$\(|`)[^)`]*\b(?:pgrep|pidof|lsof|ps)\b"), "kill $(pgrep ...)"),
-    (re.compile(_CMD + r"(?:\S*/)?kill(?:\s+-\S+)*\s+(?:--\s+)?(?:-1|0)\s*(?:$|[;&|)])"), "kill -1 / kill 0"),
-]
-
-
 def kill_rule(command):
     """The name of the rule a shell command breaks, or None."""
-    for rx, what in KILL_RULES:
-        if rx.search(command or ""):
-            return what
+    for cmd in _commands(command):
+        prog = os.path.basename(cmd.words[0])
+        if prog in ("pkill", "killall"):
+            return "pkill/killall"
+        if prog != "kill":
+            continue
+        if cmd.wrappers & {"xargs", "parallel", "find"}:  # the pids come from a search
+            return "xargs kill"
+        if any(os.path.basename(c.words[0]) in ("pgrep", "pidof", "lsof", "ps")
+               for c in _unwrap_all(cmd.subs)):
+            return "kill $(pgrep ...)"
+        if len(cmd.words) > 1 and cmd.words[-1] in ("-1", "0"):
+            return "kill -1 / kill 0"
     return None
 
 
 # Workers run as tabs in the orchestrator's Rex session, and Rex's SessionStart hook tells
 # every Claude session to name its session: a worker renamed the orchestrator's session on
 # 2026-11-17 and again on 2026-11-23 (a Haiku worker, despite WORKER_PROMPT saying not to).
-RENAME_RULE = re.compile(r"\brex\b[^;&|\n]*\bsession\s+rename\b")
+def renames_session(command):
+    """Whether a command runs `rex ... session rename`."""
+    return any(os.path.basename(seg[0]) == "rex" and ["session", "rename"] in
+               [seg[i:i + 2] for i in range(1, len(seg))] for seg in _segments(command))
 
 
 # A repository with this file at its root takes changes by pull request only, merged by the
 # orchestrator: its workers may push their own branch and open a PR, never merge or push main.
 PR_ONLY_FILE = ".rex-agent-pr-only"
-_HEREDOC = re.compile(r"(?m:^)([^\n]*?)<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\2([^\n]*)\n((?:.*?\n)??)[ \t]*\3"
-                      r"[ \t]*(?=\n|$)", re.S)
-_WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "xargs", "builtin",
-             "timeout", "setsid", "stdbuf", "ionice",
-             "!", "{", "if", "then", "elif", "else", "while", "until", "do"}  # shell words before one
+_MAIN = {"main", "master"}
+
+# The guard reads a shell command line itself, for both of its rules: _commands gives the simple
+# commands it runs. Quoted text is one word, so a commit message, a --body or a grep pattern is
+# never a command, and nor is a comment or a heredoc body, unless a shell runs it.
+
+_WRAPPERS = {  # commands, and shell words, that run the command after them
+    "sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "xargs", "parallel",
+    "builtin", "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset", "flock", "caffeinate",
+    "gtimeout", "taskpolicy", "arch", "systemd-run",
+    "!", "{", "if", "then", "elif", "else", "while", "until", "do", "coproc"}
 _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
-    "env": {"-u", "--unset", "-C", "--chdir"},
-    "sudo": {"-u", "--user", "-g", "--group"},
+    "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "-h", "-p", "-r", "-t"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"},
+    "exec": {"-a"},
+    "time": {"-o", "--output", "-f", "--format"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "--class", "-n", "--classdata", "-p", "--pid"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
-    "xargs": {"-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s"},
+    "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
+    "caffeinate": {"-t", "-w"},
+    "gtimeout": {"-s", "--signal", "-k", "--kill-after"},
+    "taskpolicy": {"-c", "-d", "-g", "-l", "-p", "-t"},
+    "arch": {"-arch", "-d", "-e"},
+    "systemd-run": {
+        "-u", "--unit", "-p", "--property", "-E", "--setenv", "-H", "--host", "-M", "--machine",
+        "--description", "--slice", "--uid", "--gid", "--nice", "--working-directory",
+        "--service-type", "--on-active", "--on-boot", "--on-startup", "--on-unit-active",
+        "--on-unit-inactive", "--on-calendar", "--timer-property"},
+    "xargs": {"-I", "-J", "-n", "-P", "-R", "-S", "-L", "-d", "-a", "-E", "-s", "--max-args",
+              "--max-procs", "--delimiter", "--arg-file", "--max-chars"},
+    "parallel": {"-j", "--jobs", "-I"},
     "uv": {"--with", "--with-requirements", "-p", "--python", "--extra", "--group", "--project",
            "--directory"},
 }
+_WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh"}
-_MAIN = {"main", "master"}
+_KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
+_SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
+_PLAIN = re.compile(r"[^\\'\"$`<> \t\r\n(;&|)]+")  # characters that are only part of a word
+_TEST_END = re.compile(r"\s\]\](?![^\s;&|()<>])")
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(\[\w*\])?\+?=")
+_REDIRECT = re.compile(r"<<<|<<-|<<|<>|<&|<|&>>|&>|>>|>&|>\||>")
+# A heredoc's closing word: 'any text', "any text" or a plain name, maybe after a backslash.
+_HEREDOC_WORD = re.compile(r"[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\\?)([A-Za-z_][\w.-]*))")
+# Each level of `eval "$(eval "$(...)")"` doubles what is read, and a hook that times out lets
+# the command run, so past this many commands, or characters of text that another command runs,
+# the guard refuses it.
+_MOST_COMMANDS = 20000
+_MOST_TEXT = 2000000
+_MOST_SECONDS = 60  # nor may reading take this long, whatever makes it slow
+_unwrapped = _text_read = 0
+_ANSI_QUOTED = re.compile(r"((?:[^'\\]|\\.)*)'", re.S)  # the rest of $'...'
+
+
+class _OutOfTime(BaseException):
+    """The guard's time is up. Not an Exception, so nothing on the way up takes it for its own."""
+
+
+class _Command:
+    """One simple command: its words, the commands its $( ) and backticks run, its here-strings,
+    and the wrappers that run it."""
+
+    def __init__(self, words=None, subs=None, wrappers=()):
+        self.words, self.subs, self.here = words or [], subs or [], []
+        self.wrappers = set(wrappers)
+
+
+def _read_quoted(t, i, close, substitute):
+    """The text from t[i] up to `close` (None: the end) read as inside double quotes, where only
+    $( ) and backticks run, and the index after `close`."""
+    out = []
+    while i < len(t) and t[i] != close:
+        if t[i] == "\\" and t[i + 1:i + 2] in ("$", "`", '"', "\\", "\n"):
+            out.append(t[i + 1:i + 2].strip("\n"))
+            i += 2
+        elif t.startswith("$(", i) or t[i] == "`":
+            j = substitute(t, i, 1 if t[i] == "`" else 2, "`" if t[i] == "`" else ")")
+            out.append(t[i:j])
+            i = j
+        else:
+            out.append(t[i])
+            i += 1
+    return "".join(out), i + 1
+
+
+def _read_shell(t, i, closer, out, data=False):
+    """Reads shell text from t[i] up to `closer` (None: the end; ")" or "`": a substitution), adds
+    to out each simple command, those of its substitutions and of a heredoc into a shell, and
+    returns the index after the closer. With `data` (an array's words) only those run."""
+    cmd, word, redirect, depth = _Command(), None, None, 0
+    line, heredocs = [], []  # this line's commands, and the heredocs that start after it
+    closing = {}  # a heredoc's closing word -> where its next closing line starts, or None
+    cases, pattern, test = 0, False, False  # open `case`s; in one's pattern; inside [[ ]]
+    # What may follow a heredoc's closing word on its line: the end of a substitution, or nothing.
+    ends = {")": r"(?=$|\))", "`": r"(?=$|`)"}.get(closer, "$")
+
+    def begins(n):  # whether the first n words are all keywords
+        return all(cmd.words[k] in _KEYWORDS for k in range(n))
+
+    def end_word():
+        nonlocal cmd, word, redirect, cases, pattern, test
+        if word is not None:
+            if redirect == "<<<":
+                cmd.here.append(word)
+            elif redirect is None:  # else a redirection's target
+                cmd.words.append(word)
+                if word == "]]":
+                    test = False
+                elif (word == "[[" and t.endswith("[[", 0, i) and not t.endswith("\\[[", 0, i)
+                      and begins(len(cmd.words) - 1) and _TEST_END.search(t, i)):
+                    test = True
+                elif word == "in" and cmd.words[-3:-2] == ["case"] and begins(len(cmd.words) - 3):
+                    cases, pattern, cmd = cases + 1, True, _Command()
+                elif word == "esac" and cases and begins(len(cmd.words) - 1):
+                    cases, pattern = cases - 1, False
+            word = redirect = None
+
+    def end_command():
+        nonlocal cmd, redirect
+        end_word()
+        redirect = None
+        if cmd.words or cmd.here:
+            line.append(cmd)
+        cmd = _Command()
+
+    def substitute(text, start, skip, close):
+        inner = []
+        end = _read_shell(text, start + skip, close, inner)
+        out.extend(inner)
+        cmd.subs.extend(inner)
+        return end
+
+    def add(text):
+        nonlocal word
+        word = (word or "") + text
+
+    while i < len(t):
+        c = t[i]
+        # End the word first, then ask about the state it leaves: `esac` ends a case and `]]` a
+        # test. A `(` after `=`, and a `<` or `>` after a descriptor, still belong to the word.
+        if word is not None and (c in " \t\r\n;&|)" or c == "(" and not word.endswith("=")
+                                 or c in "<>" and word == "]]"):
+            end_word()
+        if c == closer and (c == "`" or not (depth or pattern or test)):
+            i += 1
+            break
+        if pattern and c in "(|)\n":
+            if c == ")":  # the pattern's end: its words ran nothing
+                cmd, pattern = _Command(), False
+                i += 1
+                continue
+            if not (c == "\n" and heredocs):  # a separator between a pattern's words
+                i += 1
+                continue
+        if c == "\\":
+            if t[i + 1:i + 2] != "\n":  # a continuation joins the lines
+                add(t[i + 1:i + 2])
+            i += 2
+        elif c == "'":
+            j = t.find("'", i + 1)
+            add(t[i + 1:j] if j > 0 else c)
+            i = j + 1 if j > 0 else i + 1
+        elif c == '"':
+            text, i = _read_quoted(t, i + 1, '"', substitute)
+            add(text)
+        elif t.startswith("$'", i) and _ANSI_QUOTED.match(t, i + 2):
+            m = _ANSI_QUOTED.match(t, i + 2)
+            add(re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t"}.get(e[1], e[1]), m[1]))
+            i = m.end()
+        elif c == "`" or t.startswith(("$(", "<(", ">("), i):
+            j = substitute(t, i, 1 if c == "`" else 2, "`" if c == "`" else ")")
+            add(t[i:j])
+            i = j
+        elif c in " \t\r" or (test and c == "\n"):
+            i += 1
+        elif test and c in ";&|()<>":
+            add(c)
+            i += 1
+        elif c == "#" and word is None:  # a comment, up to the end of its line
+            end = re.compile(r"\n|`" if closer == "`" else r"\n").search(t, i)
+            i = end.start() if end else len(t)
+        elif c == "(" and word and word.endswith("="):  # NAME=( ... )
+            i = _read_shell(t, i + 1, ")", out, data=True)
+        elif c in "<>" or t.startswith("&>", i):
+            op = _REDIRECT.match(t, i)[0]
+            if word is not None and word.isdigit():
+                word = None  # the descriptor in 2>
+            end_word()
+            i += len(op)
+            m = _HEREDOC_WORD.match(t, i) if op in ("<<", "<<-") else None
+            delim = m and (m[1] or m[2] or m[4])
+            at = closing.get(delim, -1)
+            if m and at is not None and at < m.end():  # one search serves every `<<` before it
+                found = re.compile(r"(?m)^\t*%s%s" % (re.escape(delim), ends)).search(t, m.end())
+                at = closing[delim] = found.start() if found else None
+            # Only with its closing line: `$((1<<n))` isn't a heredoc.
+            if m and at is not None:
+                heredocs.append((delim, not m[4] or bool(m[3]), op == "<<-"))
+                i = m.end()
+            else:
+                redirect = op
+        elif c == "\n":
+            end_command()
+            i += 1
+            # Asked once for the line, however many heredocs it opens.
+            fed = heredocs and any(_reads_stdin_as_script(c) for c in _unwrap_all(line))
+            for delim, quoted, tabs in heredocs:
+                end = re.compile(r"(?m)^%s%s%s" % (r"\t*" if tabs else "", re.escape(delim),
+                                                   ends)).search(t, i)
+                body = t[i:end.start() if end else len(t)]
+                i = end.end() if end else len(t)
+                if fed:
+                    _read_shell(body, 0, None, out)
+                elif not quoted:  # its substitutions run, as no later command's words
+                    _read_quoted(body, 0, None, lambda text, start, skip, close:
+                                 _read_shell(text, start + skip, close, out))
+            heredocs = []
+            if not data:
+                out.extend(line)
+            line = []
+        elif cases and t.startswith((";;", ";&"), i):  # the next pattern follows
+            end_command()
+            pattern = True
+            i += 3 if t.startswith(";;&", i) else 2
+        elif c in ";&|()":
+            if c == "(":
+                depth += 1
+            elif c == ")" and depth:
+                depth -= 1
+            end_command()
+            i += 1
+        else:  # a run of plain characters at once: a word built one by one is copied each time
+            plain = _PLAIN.match(t, i)
+            add(plain[0] if plain else c)
+            i += len(plain[0]) if plain else 1
+    end_command()
+    if not data:
+        out.extend(line)
+    return i
+
+
+def _ssh_command(words):
+    """The words after the host of an `ssh`, and after the options that may follow it: what a
+    shell there runs."""
+    def options_skipped(i):
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if _takes_next(words[i], _SSH_VALUES) else 1
+        return i
+
+    return words[options_skipped(options_skipped(1) + 1):]
+
+
+def _reads_stdin_as_script(cmd):
+    """Whether this (unwrapped) command is a shell, here or over ssh, that runs what it is fed."""
+    prog = os.path.basename(cmd.words[0])
+    if prog == "ssh":
+        return not _ssh_command(cmd.words)
+    if prog not in _SHELL_PROGRAMS:
+        return False
+    return "-s" in cmd.words or not _positionals(cmd.words[1:], {"-o", "+o"})
+
+
+def _shell_script(words):
+    """The TEXT of `sh -c TEXT`, or None."""
+    takes_value = re.compile(r"[-+][a-zA-Z]*[oO]|--rcfile|--init-file")
+    for k in range(1, len(words)):
+        if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", words[k]):
+            rest = words[k + 1:]
+            while rest and rest[0][:1] in ("-", "+"):
+                rest = rest[2 if takes_value.fullmatch(rest[0]) else 1:]
+            return rest[0] if rest else None
+        if not words[k].startswith(("-", "+")) and not takes_value.fullmatch(words[k - 1]):
+            return None  # a script file: what follows are its arguments
+    return None
+
+
+def _takes_next(word, flags):
+    """Whether WORD is one of FLAGS, or a cluster that ends in one (`xargs -rI {}`)."""
+    return word in flags or (len(word) > 2 and word[0] == "-" and word[1] != "-"
+                             and "-" + word[-1] in flags
+                             and not any("-" + x in flags for x in word[1:-1]))
+
+
+def _unwrap(cmd, wrappers=()):
+    """The commands one simple command really runs: without the wrappers (sudo, env, timeout, ...)
+    and their arguments, `uv run`, `function NAME` and VAR=value assignments, and, for the text a
+    shell, eval, ssh and the like run, the commands in that text."""
+    global _unwrapped
+    _unwrapped += 1
+    if _unwrapped > _MOST_COMMANDS:
+        raise RecursionError("too many commands to read")
+    seg, wrapped, own, seen = cmd.words, None, 0, set(wrappers)
+    while seg:
+        word = seg[0]
+        name = os.path.basename(word)
+        if name in _WRAPPERS:
+            wrapped, own, seg = name, _WRAPPER_ARGS.get(name, 0), seg[1:]
+            seen.add(name)
+        elif seg[:2] == ["uv", "run"]:
+            wrapped, own, seg = "uv", 0, seg[2:]
+        elif word == "function":
+            seg = seg[2:]
+        elif wrapped == "env" and re.match(r"--split-string|-[iv0]*S", word):
+            text = word.partition("=" if word.startswith("--") else "S")[2]
+            rest = seg[1:]
+            if not text and rest:
+                text, rest = rest[0], rest[1:]
+            return _commands(" ".join([text] + [shlex.quote(x) for x in rest]), seen)
+        elif wrapped == "coproc" and seg[1:2] and seg[1] in _KEYWORDS:  # its NAME
+            seg = seg[1:]
+        elif wrapped == "command" and re.fullmatch(r"-p*[vV][pvV]*", word):
+            return []  # `command -v NAME` only looks NAME up
+        elif wrapped == "flock" and word in ("-c", "--command"):
+            return _commands(" ".join(seg[1:2]), seen)
+        elif _takes_next(word, _WRAPPER_VALUES.get(wrapped, ())) and word != "-arm64e":
+            seg = seg[2:]
+        elif _ASSIGNMENT.match(word) or word.startswith("-"):
+            seg = seg[1:]
+        elif own:
+            own, seg = own - 1, seg[1:]
+        elif wrapped and re.fullmatch(r"[0-9.]+[smhd]?", word):
+            seg = seg[1:]
+        else:
+            break
+    if not seg:
+        return []
+    prog = os.path.basename(seg[0])
+    if prog in _SHELL_PROGRAMS:
+        script = _shell_script(seg)
+        if script is not None:
+            return _commands(script, seen)
+    elif prog == "eval":
+        return _commands(" ".join(seg[1:]), seen)
+    elif prog == "trap":
+        pos = _positionals(seg[1:])
+        return _commands(pos[0], seen) if len(pos) > 1 else []
+    elif prog == "alias":
+        return [c for x in seg[1:] for c in _commands(x.partition("=")[2], seen)]
+    elif prog == "watch":  # runs its words through a shell
+        rest = seg[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2 if rest[0] in ("-n", "--interval", "-q", "--equexit") else 1:]
+        return _commands(" ".join(rest), seen)
+    me = _Command(seg, cmd.subs, seen)
+    out = [me]
+    if prog == "ssh":
+        out += _commands(" ".join(_ssh_command(seg)), seen)
+    elif prog == "find":
+        k = 1
+        while k < len(seg):
+            if seg[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                # It takes every word up to ; or +, a further -exec among them included.
+                end = next((j for j in range(k + 1, len(seg)) if seg[j] in (";", "+")), len(seg))
+                out += _unwrap(_Command(seg[k + 1:end], cmd.subs), seen | {"find"})
+                k = end
+            k += 1
+    elif prog == "rex" and "--" in seg and "run" in seg[:seg.index("--")]:
+        out += _unwrap(_Command(seg[seg.index("--") + 1:], cmd.subs), seen)
+    if _reads_stdin_as_script(me):
+        out += [c for text in cmd.here for c in _commands(text, seen)]
+    return out
+
+
+def _unwrap_all(commands, wrappers=()):
+    return [c for cmd in commands for c in _unwrap(cmd, wrappers)]
+
+
+def _commands(command, wrappers=None):
+    """The simple commands a shell command line runs, unwrapped: see _unwrap, which passes its
+    WRAPPERS for the text a command runs."""
+    global _unwrapped, _text_read
+    if wrappers is None:
+        _unwrapped, _text_read, wrappers = 0, 0, ()
+    else:
+        _text_read += len(command or "")
+        if _text_read > _MOST_TEXT:
+            raise RecursionError("too much text to read")
+    out = []
+    _read_shell(command or "", 0, None, out)
+    return _unwrap_all(out, wrappers)
 
 
 def _segments(command):
-    """The simple commands in a shell command line, as token lists: backslash continuations joined,
-    heredoc bodies dropped (they are data), split on ; & | ( ) ` and newlines. Quoted text stays
-    one token, so a commit message or --body that mentions a merge is never a command, unless a
-    shell runs it (`sh -c TEXT`, `eval TEXT`, `alias X=TEXT`, a heredoc into `bash`): then its own
-    commands take its place."""
-    scripts = []
-
-    def heredoc(m):
-        line = m.group(1) + " " + m.group(4)
-        if any(os.path.basename(seg[0]) in _SHELL_PROGRAMS and not _positionals(seg[1:])
-               for seg in _segments(line)):
-            scripts.append(m.group(5))
-        return line
-
-    text = _HEREDOC.sub(heredoc, (command or "").replace("\\\n", " "))
-    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()`\n")
-    lex.whitespace = " \t\r"
-    lex.commenters = "#"
-    lex.wordchars += "${}:+@%,"  # `A=$B`, `HEAD:main` and `{}` are one word each
-    segs, cur = [], []
-    try:
-        for tok in lex:
-            if tok and set(tok) <= set(";&|()`\n"):
-                if cur:
-                    segs.append(cur)
-                cur = []
-            else:
-                cur.append(tok)
-    except ValueError:  # unbalanced quotes: fall back to splitting on whitespace
-        return [text.split()]
-    if cur:
-        segs.append(cur)
-    out = [seg for script in scripts for seg in _segments(script)]
-    for seg in segs:
-        # Drop what runs the command rather than being it: wrappers (sudo, env, ...) with their
-        # flags and numbers (`timeout 60`, `nice -n 19`), `uv run`, `function NAME`, VAR=value
-        # assignments, and the $ of a $( substitution.
-        wrapped = None
-        while seg:
-            if os.path.basename(seg[0]) in _WRAPPERS:
-                wrapped, seg = os.path.basename(seg[0]), seg[1:]
-            elif seg[:2] == ["uv", "run"]:
-                wrapped, seg = "uv", seg[2:]
-            elif seg[0] == "function":
-                seg = seg[2:]
-            elif wrapped == "env" and seg[0] in ("-S", "--split-string"):
-                out += _segments(" ".join(seg[1:]))
-                seg = []
-            elif seg[0] in _WRAPPER_VALUES.get(wrapped, ()):
-                seg = seg[2:]
-            elif (seg[0] == "$" or re.match(r"^[A-Za-z_]\w*=", seg[0])
-                  or (seg[0].startswith("-") and seg[0] != "-")
-                  or (wrapped and re.fullmatch(r"[0-9.]+[smhd]?", seg[0]))):
-                seg = seg[1:]
-            else:
-                break
-        if not seg:
-            continue
-        prog = os.path.basename(seg[0])
-        i = next((k for k, x in enumerate(seg) if re.fullmatch(r"-[a-z]*c", x)), None)
-        if prog in _SHELL_PROGRAMS and i and seg[i + 1:]:
-            out += _segments(seg[i + 1])
-        elif prog == "eval":
-            out += _segments(" ".join(seg[1:]))
-        elif prog == "alias":
-            out += [s for x in seg[1:] for s in _segments(x.partition("=")[2])]
-        else:
-            out.append(seg)
-    return out
+    """_commands, as their words."""
+    return [c.words for c in _commands(command)]
 
 
 def _positionals(tokens, takes_value=()):
@@ -3936,6 +4275,22 @@ def worker_pr_only_repo(cwd):
 
 def guard_reason(command, cwd):
     """Reason a worker shell command is blocked, or None."""
+    def out_of_time(*_):
+        raise _OutOfTime()
+
+    before = signal.signal(signal.SIGALRM, out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, _MOST_SECONDS, 1)  # again, should one be lost
+    try:
+        return _broken_rule(command, cwd)
+    except (RecursionError, _OutOfTime):  # a hook that fails or times out lets the command run
+        return ("rex-agent blocked this command: it nests too deeply, or is too long, for the "
+                "guard to read.")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def _broken_rule(command, cwd):
     if any(os.path.basename(seg[0]) == "rex-agent" and "spawn" in _positionals(seg[1:], {"--host"})[:1]
            for seg in _segments(command)):
         return ("rex-agent blocked this command: workers don't start other workers; only the "
@@ -3957,7 +4312,7 @@ def guard_reason(command, cwd):
                 "couldn't be read. Leave it open and say in your report what it waits for; if you "
                 "can't go on without the answer, `muster block \"$MUSTER_TASK\" --on person "
                 "--reason \"<why>\"`." % what)
-    if RENAME_RULE.search(command or ""):
+    if renames_session(command):
         return ("rex-agent blocked this command: you are a worker running as a tab in the "
                 "orchestrator's Rex session, so the session's name is the orchestrator's. Don't "
                 "rename it (ignore the SessionStart note asking you to); carry on with your task.")
@@ -4109,7 +4464,10 @@ def write_agy_hooks(name, pin_home=False):
             "PreInvocation": [hook("agy-pre-invocation")],
             "Stop": [hook("agy-stop")],
             "PreToolUse": [
-                {"matcher": "run_command", "hooks": [hook("agy-guard")]},
+                # agy stops a hook after 30 s by default and runs the command, before the guard's
+                # own limit refuses it.
+                {"matcher": "run_command",
+                 "hooks": [dict(hook("agy-guard"), timeout=_MOST_SECONDS + 30)]},
                 {"matcher": "run_workflow|swarm", "hooks": [hook("agy-subagent")]},
             ],
             "PostToolUse": [
@@ -8835,18 +9193,25 @@ def forward_to_host(host, args):
     worker spawned this way pushes its reports back to this session."""
     if not args:
         die("--host HOST needs a command")
+    # Right after `spawn`, not at the end: after a `--` they would be read as more of the brief.
+    extra = []
+    if args[0] == "spawn" and not any(x.startswith("--orchestrator-muster") for x in args):
+        # With --no-push too: who orchestrates the worker is no matter of who gets its reports.
+        me_muster = orchestrator_id()
+        if me_muster:
+            extra += ["--orchestrator-muster", me_muster]
     if args[0] == "spawn" and "--no-push" not in args and \
-            not any(x.startswith("--orchestrator") for x in args):
+            not any(x.split("=")[0] == "--orchestrator" for x in args):
         me = own_claude_session()
         if me:
-            args = args + ["--orchestrator", qualified(me.get("name") or "claude-%s" % me["pid"]),
-                           "--orchestrator-pid", str(me["pid"]), "--orchestrator-agent", "claude"]
+            extra += ["--orchestrator", qualified(me.get("name") or "claude-%s" % me["pid"]),
+                      "--orchestrator-pid", str(me["pid"]), "--orchestrator-agent", "claude"]
         else:
             me_agy = own_agy_session()
             if me_agy:
-                args = args + ["--orchestrator", qualified(me_agy["name"]),
-                               "--orchestrator-agent", "agy"]
-    argv = ssh_argv(host, args)
+                extra += ["--orchestrator", qualified(me_agy["name"]),
+                          "--orchestrator-agent", "agy"]
+    argv = ssh_argv(host, args[:1] + extra + args[1:])
     os.execvp(argv[0], argv)
 
 
@@ -8928,6 +9293,7 @@ def main():
     s.add_argument("--orchestrator", help=argparse.SUPPRESS)  # HOST:NAME, set by --host spawn
     s.add_argument("--orchestrator-pid", type=int, help=argparse.SUPPRESS)
     s.add_argument("--orchestrator-agent", help=argparse.SUPPRESS)
+    s.add_argument("--orchestrator-muster", help=argparse.SUPPRESS)  # its Muster id, MACHINE:NAME
     s.set_defaults(fn=cmd_spawn)
 
     w = sub.add_parser("wait", help="wait until workers finish a turn or get blocked")

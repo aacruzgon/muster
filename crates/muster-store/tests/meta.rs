@@ -973,6 +973,7 @@ fn report<'a>(
         // A run is a launcher's: these tests' runs are `muster run`'s.
         launcher: run.map(|_| "muster-run"),
         run,
+        orchestrator: None,
     }
 }
 
@@ -981,7 +982,7 @@ async fn record_of(server: &ScratchServer, id: &AgentId) -> Value {
     one(
         server,
         &format!(
-            "SELECT kind, model, launcher, run, first_seen, last_seen, retired_at \
+            "SELECT kind, model, launcher, run, orchestrator, first_seen, last_seen, retired_at \
              FROM ONLY agent:['{}', '{}'];",
             id.machine(),
             id.name()
@@ -1001,10 +1002,14 @@ fn an_agent_is_recorded_on_its_first_request_and_refreshed_at_most_every_minute(
             return;
         };
         let id = agent("mac:w-build-3");
+        let orchestrator = agent("debian:orch");
         let first: Timestamp = "2026-11-24T12:00:00.5Z".parse().unwrap();
         store
             .touch_agent(
-                report(&id, AgentKind::Claude, Some("opus"), Some("s6")),
+                AgentReport {
+                    orchestrator: Some(&orchestrator),
+                    ..report(&id, AgentKind::Claude, Some("opus"), Some("s6"))
+                },
                 first,
             )
             .await
@@ -1014,6 +1019,9 @@ fn an_agent_is_recorded_on_its_first_request_and_refreshed_at_most_every_minute(
         assert_eq!(seen["model"], "opus");
         assert_eq!(seen["launcher"], "muster-run");
         assert_eq!(seen["run"], "s6");
+        assert_eq!(seen["orchestrator"], "debian:orch");
+        let listed = store.agents(AgentScope::NotRetired).await.unwrap();
+        assert_eq!(listed[0].orchestrator, Some(orchestrator));
         assert_eq!(instant(&seen, "first_seen"), first);
         assert_eq!(instant(&seen, "last_seen"), first);
         assert!(seen["retired_at"].is_null(), "{seen}");
@@ -1040,7 +1048,9 @@ fn an_agent_is_recorded_on_its_first_request_and_refreshed_at_most_every_minute(
         let seen = record_of(&server, &id).await;
         assert_eq!(seen["kind"], "codex");
         assert!(
-            seen["model"].is_null() && seen["launcher"].is_null() && seen["run"].is_null(),
+            ["model", "launcher", "run", "orchestrator"]
+                .iter()
+                .all(|field| seen[field].is_null()),
             "{seen}"
         );
         assert_eq!(instant(&seen, "first_seen"), first);
@@ -1104,6 +1114,7 @@ fn agents_are_listed_in_id_order_as_recorded_and_retired_ones_only_when_asked() 
                 model: Some("opus".to_owned()),
                 launcher: Some("muster-run".to_owned()),
                 run: Some("r-2".to_owned()),
+                orchestrator: None,
                 first_seen: cut,
                 last_seen: cut,
                 retired_at: None,
