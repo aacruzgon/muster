@@ -2109,6 +2109,12 @@ MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN")  # K12: wh
 MUSTER_HISTORY_TRIES = 3  # reads of a task's history that musterd answers busy (#464) ...
 MUSTER_BUSY_PAUSE = 1  # ... this many seconds apart; each read is one `muster show`
 MUSTER_INBOX_TIMEOUT = 15  # seconds for a hook's `muster inbox`: a prompt hook holds the prompt
+# What a hook that waits for `muster`, Rex or another machine gets, as Claude Code gives most hooks;
+# agy's default, and Claude Code's for UserPromptSubmit, is 30 s. A hook stopped at its limit loses
+# what it was about to say. Slowest: a stop hook's outbox (OUTBOX_SECONDS and one more delivery),
+# its report (30 s) and a renewal that finds the claim lost (30 s, 92 s to ask why, 30 s to tell).
+HOOK_SECONDS = 600
+OUTBOX_SECONDS = 60  # after this long a hook starts no other delivery from an agy worker's outbox
 NOTICES_KEPT = 2000  # notice numbers remembered per agent for dropping repeats
 NOTICES_LOCK_WAIT = 5  # seconds a hook or a tell waits for the notice log; then it goes on without
 NOTICE_SUMMARY_MAX = 300  # characters of a notice's summary put in a worker's context
@@ -4428,8 +4434,8 @@ def write_agy_hooks(name, pin_home=False):
     cfg = {
         "rex-agent": {
             "SessionStart": [hook("agy-start")],
-            "PreInvocation": [hook("agy-pre-invocation")],
-            "Stop": [hook("agy-stop")],
+            "PreInvocation": [dict(hook("agy-pre-invocation"), timeout=HOOK_SECONDS)],
+            "Stop": [dict(hook("agy-stop"), timeout=HOOK_SECONDS)],
             "PreToolUse": [
                 # agy stops a hook after 30 s by default and runs the command, before the guard's
                 # own limit refuses it.
@@ -4438,7 +4444,8 @@ def write_agy_hooks(name, pin_home=False):
                 {"matcher": "run_workflow|swarm", "hooks": [hook("agy-subagent")]},
             ],
             "PostToolUse": [
-                {"matcher": "run_command", "hooks": [hook("agy-post-tool")]},
+                {"matcher": "run_command",
+                 "hooks": [dict(hook("agy-post-tool"), timeout=HOOK_SECONDS)]},
             ],
         }
     }
@@ -4749,7 +4756,8 @@ def _jsonl_push(path, obj):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def _jsonl_drain(path):
+def _jsonl_drain(path, most=None):
+    """The file's records, which leave it; with MOST, only that many from the front."""
     import fcntl
     if not os.path.isfile(path):
         return []
@@ -4758,7 +4766,11 @@ def _jsonl_drain(path):
         with open(path, "r+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             try:
+                rest = []
                 for line in f:
+                    if most is not None and len(items) >= most:
+                        rest.append(line)
+                        continue
                     try:
                         rec = json.loads(line)
                         if isinstance(rec, dict):
@@ -4768,6 +4780,7 @@ def _jsonl_drain(path):
                 if items:
                     f.seek(0)
                     f.truncate()
+                    f.writelines(rest)
                     f.flush()
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
@@ -5001,32 +5014,61 @@ def agy_outbox_push(hooks_dir, target, text, sender, allow_paste=True):
     })
 
 
+def _jsonl_first(path):
+    """The file's first record, which stays in it, or None."""
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    return rec
+    except OSError:
+        pass
+    return None
+
+
 def agy_flush_outbox(d, hooks_dir):
-    """Host-side (outside sandbox): deliver any queued outbound `tell` messages from a worker."""
-    if not hooks_dir:
-        return []
-    items = _jsonl_drain(agy_outbox_path(hooks_dir))
-    if not items:
+    """Host-side (outside sandbox): deliver any queued outbound `tell` messages from a worker. A
+    message leaves the outbox once it is delivered or refused, so a hook stopped on the way loses
+    none, and what is left after OUTBOX_SECONDS waits for the next hook."""
+    import fcntl
+    path = agy_outbox_path(hooks_dir) if hooks_dir else ""
+    if not os.path.isfile(path):
         return []
     results = []
-    for item in items:
-        target = item.get("target") or ""
-        text = item.get("text") or ""
-        sender = item.get("sender") or os.path.basename(d.rstrip("/"))
-        allow_paste = item.get("allow_paste", True)
+    until = time.monotonic() + OUTBOX_SECONDS
+    # In the run dir, which the worker can't write.
+    with open(os.path.join(d, "outbox.lock"), "a") as lock:
         try:
-            note = deliver(target, text, sender=sender, allow_paste=allow_paste,
-                           raise_on_error=True, allow_outbox=False)
-            results.append((target, True, note))
-            status_line = "delivered (%s)" % note
-        except DeliverError as e:
-            results.append((target, False, str(e)))
-            status_line = "FAILED (%s)" % e
-        try:
-            with open(os.path.join(d, "events.log"), "a") as f:
-                f.write("%s outbox -> %s: %s\n" % (time.strftime("%H:%M:%S"), target, status_line))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            pass
+            return []  # another hook is delivering them
+        while time.monotonic() < until:
+            item = _jsonl_first(path)
+            if item is None:
+                break
+            target = item.get("target") or ""
+            sender = item.get("sender") or os.path.basename(d.rstrip("/"))
+            try:
+                note = deliver(target, item.get("text") or "", sender=sender,
+                               allow_paste=item.get("allow_paste", True),
+                               raise_on_error=True, allow_outbox=False)
+                results.append((target, True, note))
+                status_line = "delivered (%s)" % note
+            except (SystemExit, Exception) as e:  # DeliverError, or a die() on the way
+                results.append((target, False, str(e)))
+                status_line = "FAILED (%s)" % e
+            taken = _jsonl_drain(path, 1)
+            try:
+                with open(os.path.join(d, "events.log"), "a") as f:
+                    f.write("%s outbox -> %s: %s\n" % (time.strftime("%H:%M:%S"), target, status_line))
+            except OSError:
+                pass
+            if not taken:  # it can't be taken out: don't send it again and again
+                break
     return results
 
 
@@ -5293,11 +5335,11 @@ def claude_has_stop_failure():
 def worker_settings(audit=False):
     """The --settings a Claude worker runs with: rex-agent's hooks, for workers only. AUDIT, for
     an auditor whose task serves a procedure run, adds the hook that reports its pushes."""
-    hook = lambda ev: {"hooks": [{"type": "command",
-                                  "command": "%s hook %s" % (shlex.quote(SELF), ev)}]}
+    hook = lambda ev, **more: {"hooks": [dict(
+        more, type="command", command="%s hook %s" % (shlex.quote(SELF), ev))]}
     return {"hooks": {"Stop": [hook("stop")],
                       "Notification": [hook("notify")],
-                      "UserPromptSubmit": [hook("prompt")],
+                      "UserPromptSubmit": [hook("prompt", timeout=HOOK_SECONDS)],
                       # Fires once the pane is past its trust prompts: a resumed worker's
                       # held messages are handed over then (#242).
                       "SessionStart": [hook("session-start")],
@@ -5579,13 +5621,10 @@ def cmd_hook(a):
                 set_status(d, "working")
             muster_renew(d, "prompt")
             ensure_lease_keeper(d, os.path.basename(d))
-            queued = agy_inbox_drain(d)
-            notice = lost_notice(d)
-            if notice:
-                queued.append(notice)
             inbox = inbox_text(muster_inbox(d, "prompt"))
-            if inbox:
-                queued.append(inbox)
+            # The held messages are taken last, with nothing left to wait for: a hook stopped at
+            # its time limit leaves them for the next one.
+            queued = agy_inbox_drain(d) + [x for x in (lost_notice(d), inbox) if x]
             if queued:
                 print(json.dumps({"injectSteps": [{"userMessage": "\n\n".join(queued)}]}))
             else:
@@ -5605,9 +5644,15 @@ def cmd_hook(a):
                 if data.get("error") else ""
             write_atomic(os.path.join(d, "result.md"), (text or "(no reply text)") + "\n")
             st = set_status(d, "done", bump_turn=True)
-            muster_turn_report(d, text)
+            # The orchestrator first: a slow muster mustn't hold the report up.
             push_to_orchestrator(d, meta, report_message(os.path.basename(d), meta, st.get("turn"), text) + note)
-            print("{}")
+            muster_turn_report(d, text)
+            queued = agy_inbox_drain(d)  # what came for a turn that still looked like running
+            if queued:
+                set_status(d, "working")
+                print(json.dumps({"decision": "continue", "reason": "\n\n".join(queued)}))
+            else:
+                print("{}")
             return
     sid = data.get("session_id")
     if sid:  # what `revive` resumes after a Rex restart (claude --resume <id>)
@@ -5624,17 +5669,14 @@ def cmd_hook(a):
         # Renew the claim, and tell a worker that lost it to stop (stdout joins its context).
         muster_renew(d, "prompt")
         ensure_lease_keeper(d, os.path.basename(d))
-        notice = lost_notice(d)
-        if notice:
-            print(notice)
-        held = held_messages(d)
-        if held:
-            print(held)
         # The worker's unread Muster notices join its context, as docs/notices.md's recipe for
         # Claude Code in any terminal does; one whose push already reached it is dropped.
         inbox = inbox_text(muster_inbox(d, "prompt"))
-        if inbox:
-            print(inbox)
+        # The held messages are taken last, with nothing left to wait for: a hook stopped at its
+        # time limit leaves them for the next one.
+        for said in (lost_notice(d), held_messages(d), inbox):
+            if said:
+                print(said)
     elif a.event == "session-start":
         # A resumed worker takes no first prompt: hand its held messages to its inbox from
         # outside the hook (Claude Code may register the inbox after this hook runs).
