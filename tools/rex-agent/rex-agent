@@ -3978,7 +3978,6 @@ _WRAPPER_VALUES = {  # the wrappers' flags whose value is the next word
 }
 _WRAPPER_ARGS = {"timeout": 1, "gtimeout": 1, "flock": 1, "chrt": 1, "taskset": 1}  # theirs first
 _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "$SHELL", "${SHELL}"}
-_SHELL_VALUES = re.compile(r"[-+][a-zA-Z]*[oO]|--rcfile|--init-file")  # their flags with a value
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
 # The flags of sudo and doas that start a shell: -s and -i, alone or in a cluster, before any flag
@@ -4305,7 +4304,7 @@ def _reads_stdin_as_script(cmd):
             return False
         if _short_flags(cmd.words[k], "s"):
             return True
-        k += 2 if _SHELL_VALUES.fullmatch(cmd.words[k]) else 1
+        k = _after_flag(prog, cmd.words, k)
     return k >= len(cmd.words) or cmd.words[k] in stdin  # else a script file
 
 
@@ -4315,15 +4314,35 @@ def _short_flags(word, flag):
     return flag in word and bool(re.fullmatch(r"-[a-zA-Z]+", word))
 
 
+def _after_flag(prog, words, k):
+    """The index after the shell's flag words[k] and the values it takes. bash, sh and dash take a
+    word for each o and O in a cluster (`-eoc pipefail TEXT`); zsh and ksh only for an o that ends
+    it, the rest of the word being the option's name (`-oerrexit`)."""
+    flag = words[k]
+    if flag in ("--rcfile", "--init-file"):
+        return k + 2  # any word, `-` too
+    if flag.startswith("--"):
+        n = 0
+    elif prog in ("zsh", "ksh"):
+        n = int(flag.find("o", 1) == len(flag) - 1)
+    else:
+        n = flag.count("o") + flag.count("O")
+    end = k + 1
+    # A flag is never such a value: `ksh -o -c TEXT` and `zsh -O -c TEXT` run TEXT.
+    while end <= k + n and end < len(words) and words[end][:1] not in ("-", "+"):
+        end += 1
+    return end
+
+
 def _shell_script(words):
     """The TEXT of `sh -c TEXT`, or None."""
-    k, asked = 1, False
+    prog, k, asked = _program(words[0]), 1, False
     while k < len(words) and words[k][:1] in ("-", "+"):
         if words[k] in ("-", "--"):  # the end of its flags
             k += 1
             break
         asked = asked or _short_flags(words[k], "c")
-        k += 2 if _SHELL_VALUES.fullmatch(words[k]) else 1
+        k = _after_flag(prog, words, k)
     return words[k] if asked and k < len(words) else None  # else a script file, or stdin
 
 

@@ -72,6 +72,10 @@ WRAPPED = (
     "sshpass -P pass ssh pc '{}'", "osascript <<'EOF' | sh\n{}\nEOF",
     "[[ a ]]; [[ ; {}",
     "at -f /dev/stdin now <<'EOF'\n{}\nEOF", "at -mf/dev/fd/0 now <<< '{}'", "at -q c now <<< '{}'",
+    "bash -eoc pipefail '{}'", "bash -oc errexit '{}'", "sh -ooc errexit pipefail '{}'",
+    "bash -oe pipefail -c '{}'", "dash -c -eoc errexit '{}'", "bash -Oc extglob '{}'",
+    "bash -eox pipefail <<< '{}'", "\"$SHELL\" -eoc pipefail '{}'", "\"$SHELL\" -opipefail -c '{}'",
+    "zsh -oerrexit -c '{}'", "zsh -O -c '{}'", "zsh -o errexit -c '{}'", "ksh -eo errexit -c '{}'", "zsh -O +e -c '{}'", "ksh -o +o errexit -c '{}'", "ksh -o -c '{}'", "ksh +o -c '{}'",
     "su -c'{}'", "su root -lc'{}'", "${{SHELL:-/bin/sh}} -c '{}'", "\"${{SHELL:-bash}}\" <<< '{}'",
     "bash - <<< '{}'", "sh -e -- <<'EOF'\n{}\nEOF", "parallel -j 2 <<< '{}'",
     "gtimeout 5 {}", "taskpolicy -b {}", "taskpolicy -c utility {}", "arch -x86_64 {}",
@@ -228,6 +232,7 @@ ORDINARY = (
     "orb --help; cat <<'EOF'\npkill x\nEOF", "bash --version && cat > f <<'EOF'\npkill x\nEOF",
     "at -l && cat > f <<'EOF'\npkill x\nEOF", "at -f j now; cat <<'EOF'\npkill x\nEOF",
     "sudo -psimon; cat <<'EOF'\npkill x\nEOF", "sudo -gstaff; cat <<'EOF'\npkill x\nEOF", "parallel -V; cat <<'EOF'\npkill x\nEOF",
+    "bash -eox pipefail run.sh <<< 'pkill x'", "zsh -opipefail run.sh <<< 'pkill x'", "ksh -opipefail run.sh <<< 'pkill x'", "bash --posix run.sh <<< 'pkill x'",
     "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'", "bash +s f <<< 'pkill x'",
     "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
     "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
@@ -446,7 +451,7 @@ class GuardShellTest(launch.Base):
     def test_many_flags_are_read_in_time(self):
         for command in ("orb" + " -s" * 100000 + " ls", "sudo" + " -s" * 100000 + " ls",
                         "sh -c" + " -s" * 100000 + " ls", "watch" + " -t" * 100000 + " ls",
-                        "orb -" + "s" * 100000 + " ls", "[[ ;" * 10000 + "a" * 1000000):
+                        "orb -" + "s" * 100000 + " ls", "sh" + " -" + "o" * 100000 + " x" * 100000, "[[ ;" * 10000 + "a" * 1000000):
             started = time.monotonic()
             self.assertIsNone(self.ra.kill_rule(command))
             self.assertLess(time.monotonic() - started, 5, command[:9])
