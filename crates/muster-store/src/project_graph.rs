@@ -173,8 +173,9 @@ const ROUNDS: usize = 32;
 
 /// How many tasks' links are read at once. A read goes through every link of its tasks, however
 /// few it may give, so with a few tasks at a time little is read past the most links a graph
-/// holds, or past its time. Tests have boards of a few tasks, and read them in parts too.
-const AT_ONCE: usize = if cfg!(test) { 5 } else { 256 };
+/// holds, or past its time: 256 tasks that each block 1,000 are more than one read has time
+/// for. Tests have boards of a few tasks, and read them in parts too.
+const AT_ONCE: usize = if cfg!(test) { 5 } else { 32 };
 
 fn at_once(ids: &BTreeSet<TaskId>) -> Vec<BTreeSet<TaskId>> {
     let ids: Vec<&TaskId> = ids.iter().collect();
