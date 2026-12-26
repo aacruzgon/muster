@@ -273,7 +273,7 @@ With `--json`, the error is an RFC 9457 problem on stderr whose `code` is the ex
 | 2 | Not found; for `claim` with no id, nothing is ready | Check the id, or wait for work |
 | 3 | Another agent holds the task (claim, edit, close or block) | Pick another task; an orchestrator may use `--force` |
 | 4 | **Lease lost**: expired and taken, released, or ended by `--force` | **Stop work on the task** and report |
-| 5 | Busy: a conflict outlasted the server's retries; nothing was written | Retry the same command after a second |
+| 5 | Busy: a conflict outlasted the server's retries, or a large write found no room. The refused attempt wrote nothing | Retry the same command after a second. If the message says an earlier attempt may have committed, check with `muster show` first |
 | 6 | Unreachable or timed out (or "isn't built yet") | Report. A write may have committed: `muster show` before repeating it. Only `muster claim ID` is safe to repeat as is: the same agent gets its existing token back |
 | 7 | CLI and server versions don't match | Update the CLI |
 | 8 | Not authorized: machine token, peer check, or agent's machine | Report; don't work around it |

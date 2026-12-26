@@ -99,8 +99,10 @@ impl WriteGate {
                 Some((_, Ok(plain))) => plain.into(),
                 // It holds more than it seemed to, or can't be read, which the second try says.
                 Some((coding, Err(_))) => {
-                    // It waits with the large ones, so it keeps no small write waiting. What
-                    // it holds meanwhile is no more than a waiting connection's own buffers.
+                    // It waits with the large ones, so it keeps no small write waiting. Its
+                    // 64 KiB at most and its connection's buffers count in neither room
+                    // meanwhile, about 148 KiB in all as measured on macOS: only the number of
+                    // connections bounds them.
                     drop(room);
                     room = self.large_room(MAX_BODY).await?;
                     decompress(coding, &received, MAX_BODY)?.into()
