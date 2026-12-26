@@ -940,6 +940,8 @@ fn a_gate_is_shut_to_a_caller_who_may_not_report_its_step() {
     for (by, caller, launcher, answer) in [
         (StepBy::NotAuthor, WORKER, None, Err(GateError::Author)),
         (StepBy::NotAuthor, REPORTER, None, Ok(())),
+        // An author's namesake on another machine is another agent.
+        (StepBy::NotAuthor, "pc:worker", None, Ok(())),
         (StepBy::Anyone, WORKER, None, Ok(())),
         (StepBy::Person, REPORTER, None, Err(GateError::Reporter)),
         (StepBy::Person, "mac:human", None, Ok(())),
