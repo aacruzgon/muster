@@ -3673,6 +3673,7 @@ dependencies = [
  "muster-testkit",
  "musterd",
  "proptest",
+ "pulldown-cmark",
  "reqwest",
  "rustix",
  "rustls",

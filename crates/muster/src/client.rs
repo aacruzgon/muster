@@ -43,10 +43,10 @@ use std::time::Instant;
 use muster_api::{
     API_VERSION, CliVersion, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER,
     HEADER_AGENT_ORCHESTRATOR, HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION,
-    HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem,
-    TaskDetail, cli_too_old,
+    HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, ImportFormat, Method,
+    Problem, TaskDetail, cli_too_old,
 };
-use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, TaskId};
+use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, ProjectKey, TaskId};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ureq::http;
@@ -522,22 +522,35 @@ impl Client {
         self.send(method, path, query, None)
     }
 
-    /// One Muster JSONL file, with one key across retries. The server gets 60 s for
-    /// the transaction alone, in addition to receiving and decoding the file.
+    /// One file in `format`, with one key across retries, and `project`, the one to create if
+    /// the file names none. The server gets 60 s for the transaction alone, in addition to
+    /// receiving and decoding the file.
     ///
     /// # Errors
     /// Any [`ClientError`], with what [`ImportFailed`] says of whether the import may have
     /// committed, whatever the error says.
-    pub(crate) fn import(&self, body: Vec<u8>) -> Result<muster_api::ImportReport, ImportFailed> {
+    pub(crate) fn import(
+        &self,
+        format: ImportFormat,
+        project: Option<&ProjectKey>,
+        body: Vec<u8>,
+    ) -> Result<muster_api::ImportReport, ImportFailed> {
         let key = new_key().map_err(|e| ImportFailed {
             error: ClientError::Key(e),
             cut_off: false,
             status: None,
         })?;
+        let (from, content_type) = match format {
+            ImportFormat::Muster => ("muster", "application/x-ndjson"),
+            ImportFormat::Beads => ("beads", "application/x-beads-ndjson"),
+            ImportFormat::Markdown => ("markdown", "text/markdown"),
+        };
+        let mut query = vec![("from", from)];
+        query.extend(project.map(|key| ("project", key.as_str())));
         let request = Prepared {
             method: Method::Post,
-            uri: format!("{}/v1/import?from=muster", self.origin()),
-            content_type: "application/x-ndjson",
+            uri: format!("{}/v1/import{}", self.origin(), query_string(&query)),
+            content_type,
             accept: "application/json",
             body: Some(body),
             key: Some(key),
@@ -1908,7 +1921,9 @@ mod tests {
             None,
             patient(),
         );
-        let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+        let failed = client
+            .import(ImportFormat::Muster, None, b"{}\n".to_vec())
+            .unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert!(failed.cut_off, "{:?}", failed.error);
         assert_eq!(failed.status, Some(503));
@@ -2209,7 +2224,9 @@ mod tests {
     fn import_sends_zstd_ndjson_under_the_same_key_on_retry() {
         let server = TestServer::start(vec![Act::Hang, ok(r#"{"tasks":2,"links":1,"notes":1}"#)]);
         let body = include_bytes!("../../../tests/golden/export.jsonl");
-        let report = client(&server).import(body.to_vec()).unwrap();
+        let report = client(&server)
+            .import(ImportFormat::Muster, None, body.to_vec())
+            .unwrap();
         assert_eq!(report.tasks, 2);
         let seen = server.seen();
         assert_eq!(seen.len(), 2);
@@ -2232,12 +2249,16 @@ mod tests {
     fn a_failed_import_says_whether_an_earlier_attempt_was_cut_off() {
         let body = include_bytes!("../../../tests/golden/export.jsonl");
         let server = TestServer::start(vec![answered_busy()]);
-        let failed = client(&server).import(body.to_vec()).unwrap_err();
+        let failed = client(&server)
+            .import(ImportFormat::Muster, None, body.to_vec())
+            .unwrap_err();
         assert_eq!(failed.error.exit_code(), ExitCode::Busy);
         assert!(!failed.cut_off);
 
         let server = TestServer::start(vec![Act::Hang, answered_busy()]);
-        let failed = client(&server).import(body.to_vec()).unwrap_err();
+        let failed = client(&server)
+            .import(ImportFormat::Muster, None, body.to_vec())
+            .unwrap_err();
         assert_eq!(failed.error.exit_code(), ExitCode::Busy);
         assert!(failed.cut_off);
         assert_eq!(server.seen().len(), 2);
@@ -2246,7 +2267,9 @@ mod tests {
 
         // A file small enough to be sent uncompressed.
         let server = TestServer::start(vec![Act::Hang, answered_busy()]);
-        let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
+        let failed = client(&server)
+            .import(ImportFormat::Muster, None, b"{}\n".to_vec())
+            .unwrap_err();
         assert!(failed.cut_off);
     }
 
@@ -2265,7 +2288,9 @@ mod tests {
             (answered_busy(), ExitCode::Busy, 503),
         ] {
             let server = TestServer::start(vec![act.clone()]);
-            let failed = client(&server).import(b"{}\n".to_vec()).unwrap_err();
+            let failed = client(&server)
+                .import(ImportFormat::Muster, None, b"{}\n".to_vec())
+                .unwrap_err();
             assert_eq!(failed.error.exit_code(), code, "{act:?}");
             assert_eq!(failed.status, Some(status), "{act:?}");
             assert!(!failed.cut_off, "{act:?}");
@@ -2622,7 +2647,9 @@ mod tests {
             deadline: Duration::from_millis(400),
             ..Policy::default()
         };
-        let report = client_with(&server, policy).import(b"{}".to_vec()).unwrap();
+        let report = client_with(&server, policy)
+            .import(ImportFormat::Muster, None, b"{}".to_vec())
+            .unwrap();
         assert_eq!(report.tasks, 1);
         assert_eq!(server.seen().len(), 1);
     }
@@ -3012,7 +3039,9 @@ mod tests {
                 fast(),
             );
             let start = Instant::now();
-            let failed = client.import(b"{}\n".to_vec()).unwrap_err();
+            let failed = client
+                .import(ImportFormat::Muster, None, b"{}\n".to_vec())
+                .unwrap_err();
             let took = start.elapsed();
             let error = failed.error;
             assert!(!failed.cut_off, "{server}: {error:?}");

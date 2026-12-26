@@ -13,7 +13,7 @@ python3 -I tools/backlog-to-muster --issues issues.json ...    # or reads `gh is
 
 ### What it writes
 
-The file is Muster's export format, one `ExportLine` per line ([CLI and API](../docs/cli-and-api.md#the-http-api)), which `muster import --from muster` will read once it is built (Phase 4): a `project` line, then `task` lines, then `link` lines, sorted, with sorted keys and no spaces.
+The file is Muster's export format, one `ExportLine` per line ([CLI and API](../docs/cli-and-api.md#the-http-api)), which `muster import` reads: a `project` line, then `task` lines, then `link` lines, sorted, with sorted keys and no spaces.
 
 | Source | Becomes |
 | --- | --- |
@@ -61,7 +61,7 @@ The output has no clock in it: a row's `created_at` is `--stamp` (default `2026-
 
 ## `load-backlog`
 
-`muster import` isn't built (roadmap Phase 4): today it exits 1, and `POST /v1/import` answers that it isn't built. `load-backlog` stands in for it for this one file, with `muster project add`, `muster create` and `muster link`, against the server the CLI's `config.toml` names ([Configuration](../docs/operations.md#configuration)). From the repository's checkout:
+`muster import` only creates new projects. `load-backlog` adds this one file to a project that may already be there, with `muster project add`, `muster create` and `muster link`, against the server the CLI's `config.toml` names ([Configuration](../docs/operations.md#configuration)). From the repository's checkout:
 
 ```sh
 python3 -I tools/backlog-to-muster -o backlog.jsonl

@@ -889,6 +889,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 notes: 1,
                 procedures: 1,
                 skipped_links: vec![link.clone()],
+                left_out: vec!["2 memories".into()],
             }),
             reread::<ImportReport>,
         ),
@@ -1470,7 +1471,11 @@ fn query_parameters_keep_the_core_types_constraints() {
     );
     assert!(!required);
     let (from, required) = param::<ImportParams>("from");
-    assert_eq!(from["enum"], json!(["muster", "beads"]), "{from}");
+    assert_eq!(
+        from["enum"],
+        json!(["muster", "beads", "markdown"]),
+        "{from}"
+    );
     assert!(!required);
     let (after, required) = param::<InboxParams>("after");
     assert_eq!(
@@ -1544,7 +1549,7 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
     );
     assert_eq!(names("unsubscribe"), ["project"]);
     assert_eq!(names("listInbox"), ["after", "wait"]);
-    assert_eq!(names("importTasks"), ["from"]);
+    assert_eq!(names("importTasks"), ["from", "project"]);
     assert_eq!(names("createTask"), Vec::<String>::new());
 }
 

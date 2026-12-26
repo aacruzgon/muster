@@ -212,12 +212,23 @@ fn check_request(doc: &Value, request: &Seen) -> Result<&'static Operation, Stri
         .ok_or_else(|| format!("{} {path} is no operation", request.method))?;
     let at = |e: String| format!("{} ({} {}): {e}", op.id, request.method, request.target);
     match (op.body, request.body.is_empty()) {
+        // An import's body depends on its format, and a plan is any text.
+        (Some("ExportLine"), false) if query.contains("from=markdown") => {}
         (Some("ExportLine"), false) => {
+            let line_schema = if query.contains("from=beads") {
+                "BeadsIssue"
+            } else {
+                "ExportLine"
+            };
             for line in request.body.split_inclusive(|b| *b == b'\n') {
                 let json: Value = serde_json::from_slice(line).map_err(|e| at(e.to_string()))?;
+                // Passed over, so it has no schema.
+                if line_schema == "BeadsIssue" && json["_type"] == "memory" {
+                    continue;
+                }
                 validate(
                     doc,
-                    &json!({"$ref":"#/components/schemas/ExportLine"}),
+                    &json!({"$ref": format!("#/components/schemas/{line_schema}")}),
                     &json,
                 )
                 .map_err(|e| at(format!("{e}\n{json}")))?;
@@ -278,6 +289,18 @@ fn check_request(doc: &Value, request: &Seen) -> Result<&'static Operation, Stri
 /// and left out alike.
 const MORE: &[(&str, Case)] = &[
     ("doctor", |r| r.run(&["--json", "doctor"])),
+    ("import a plan", |r| {
+        let plan = super::golden::dir().join("../fixtures/import/plan.md");
+        let plan = plan.canonicalize().unwrap();
+        r.run(&[
+            "--project",
+            "relay",
+            "import",
+            "--from",
+            "markdown",
+            plan.to_str().unwrap(),
+        ])
+    }),
     ("defer and clear it", |r| {
         r.add_project("uwb");
         r.create("uwb", "Later");

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Load a `backlog-to-muster` file into a Muster server through the `muster` CLI.
 
-`muster import` isn't built yet (roadmap Phase 4), so this does its job for this one file
+`muster import` only creates new projects, so this adds the file to one that may be there
 with `muster project add`, `create` and `link`, against whatever server the CLI's
 `config.toml` names (`XDG_CONFIG_HOME` moves it).
 

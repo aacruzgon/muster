@@ -207,6 +207,17 @@ paths:
           enum:
           - muster
           - beads
+          - markdown
+      - name: project
+        in: query
+        description: |-
+          The project to create from a `beads` or `markdown` file, which names none: required
+          for these, and refused for `muster`, whose file names its projects.
+        required: false
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -216,10 +227,17 @@ paths:
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
       requestBody:
+        description: 'The file, in the format `from` names: `ExportLine`s for `muster`, `BeadsIssue`s for `beads` (a line whose `_type` is `memory` is passed over), and the text of a plan for `markdown`. `from` alone decides how it is read, and not its media type. At most 16 MiB, and 1 MiB for `markdown`.'
         content:
+          application/x-beads-ndjson:
+            itemSchema:
+              $ref: '#/components/schemas/BeadsIssue'
           application/x-ndjson:
             itemSchema:
               $ref: '#/components/schemas/ExportLine'
+          text/markdown:
+            schema:
+              type: string
         required: true
       responses:
         '200':
@@ -2251,6 +2269,165 @@ components:
           type: boolean
           description: Fail the current decision step.
       additionalProperties: false
+    BeadsComment:
+      type: object
+      description: One comment on a [`BeadsIssue`].
+      required:
+      - author
+      - text
+      - created_at
+      properties:
+        author:
+          type: string
+          description: Who wrote it, in Beads' own words.
+        created_at:
+          type: string
+          format: date-time
+          description: When.
+        text:
+          type: string
+          description: The text.
+    BeadsDependency:
+      type: object
+      description: One dependency of a [`BeadsIssue`], which is the end it starts from.
+      required:
+      - depends_on_id
+      - type
+      properties:
+        depends_on_id:
+          type: string
+          description: The issue it depends on, or for some types an outside name.
+        type:
+          type: string
+          description: The type, such as `blocks` or `parent-child`.
+    BeadsIssue:
+      type: object
+      description: |-
+        One line of a Beads `issues.jsonl`: an issue with its labels, dependencies and comments.
+        Beads owns the format and adds to it, so a field that isn't here is passed over, and a
+        status, type or dependency type is any text. A line whose `_type` is `memory` isn't an
+        issue, and is left out of the import.
+      required:
+      - id
+      - title
+      properties:
+        acceptance_criteria:
+          type:
+          - string
+          - 'null'
+          description: 'Acceptance criteria: a list gives one criterion for each item, any other text is one.'
+        assignee:
+          type:
+          - string
+          - 'null'
+          description: Who was working on it. No claim comes across.
+        close_reason:
+          type:
+          - string
+          - 'null'
+          description: Why it was closed.
+        closed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When it was closed.
+        comments:
+          type: array
+          items:
+            $ref: '#/components/schemas/BeadsComment'
+          description: Its comments.
+          maxItems: 10000
+        created_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When it was created. Tasks are numbered in this order.
+        created_by:
+          type:
+          - string
+          - 'null'
+          description: Who created it, as Beads has it. An agent id becomes the task's creator.
+        defer_until:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: Hidden from ready work until then.
+        dependencies:
+          type: array
+          items:
+            $ref: '#/components/schemas/BeadsDependency'
+          description: What it depends on.
+          maxItems: 10000
+        description:
+          type:
+          - string
+          - 'null'
+          description: The description, which starts the task's body.
+        design:
+          type:
+          - string
+          - 'null'
+          description: Design notes, a section of the body.
+        due_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When it should be done.
+        ephemeral:
+          type: boolean
+          description: |-
+            A transient issue (a wisp), which `bd export` leaves out by default, and so does an
+            import.
+        external_ref:
+          type:
+          - string
+          - 'null'
+          description: An id in another tracker, such as `gh-9`.
+        id:
+          type: string
+          description: Its id, such as `bd-a3f8` or `bd-a3f8.1`.
+        is_template:
+          type: boolean
+          description: A template for issues, left out of the import.
+        issue_type:
+          type:
+          - string
+          - 'null'
+          description: The type, such as `task`, `bug` or `epic`; `task` when absent.
+        labels:
+          type: array
+          items:
+            type: string
+          description: Its labels.
+          maxItems: 10000
+        notes:
+          type:
+          - string
+          - 'null'
+          description: More notes, a section of the body.
+        priority:
+          type: integer
+          description: Priority, 0 (urgent) to 4
+          maximum: 4
+          minimum: 0
+        status:
+          type:
+          - string
+          - 'null'
+          description: The status, such as `open`; `open` when absent.
+        title:
+          type: string
+          description: The title.
+        updated_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When it last changed.
     BlockBody:
       type: object
       description: '`POST /v1/tasks/{id}/block`.'
@@ -3085,6 +3262,7 @@ components:
       enum:
       - muster
       - beads
+      - markdown
     ImportReport:
       type: object
       description: '`POST /v1/import`.'
@@ -3093,6 +3271,13 @@ components:
       - links
       - notes
       properties:
+        left_out:
+          type: array
+          items:
+            type: string
+          description: |-
+            What a Beads file or a Markdown plan holds that wasn't imported, in words, each with
+            its line where it has one. Absent when there is nothing, as for a Muster export.
         links:
           type: integer
           description: A count

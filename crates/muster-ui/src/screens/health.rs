@@ -787,7 +787,8 @@ fn backups(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let b = body(a);
     let mut y = b.y;
     if let Some(at) = m.vitals.export_at {
-        let hours = m.now.duration_since(at).as_secs_f64() / 3600.0;
+        let age = m.now.duration_since(at);
+        let hours = m.drawn_age(age).as_secs_f64() / 3600.0;
         c.text(b.x, y, "last export", Pen::new(Ink::Fg2));
         c.mark(
             Rect::new(b.x + 14, y, b.width.saturating_sub(14), 1),
@@ -795,7 +796,7 @@ fn backups(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
                 value: hours,
                 max: BACKUP_FAIL_AGE.as_secs_f64() / 3600.0,
                 marker: Some(BACKUP_WARN_AGE.as_secs_f64() / 3600.0),
-                tone: if hours > BACKUP_WARN_AGE.as_secs_f64() / 3600.0 {
+                tone: if age > BACKUP_WARN_AGE {
                     Tone::Warn
                 } else {
                     Tone::Calm
@@ -807,7 +808,7 @@ fn backups(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
             y + 1,
             &format!(
                 "{} · warn {} h, fail {} h",
-                short(m.now.duration_since(at)),
+                short(age),
                 BACKUP_WARN_AGE.as_hours(),
                 BACKUP_FAIL_AGE.as_hours()
             ),
