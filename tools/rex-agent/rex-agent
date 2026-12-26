@@ -9901,12 +9901,13 @@ def fanout_hold(f):
 
 def fanout_worker_name(f, task):
     """`fan-<fanout>-<the task's number>`, which is `fan-<task>` for a fanout named after its
-    project, as it is by default; with `-2` and so on once a run or a branch has that name. Two
-    fanouts on one project must not share a name: Muster would take their claims of a task for
-    one. A claim an earlier spawn left under the name is fanout_give_back's to see to."""
+    project, as it is by default; with `.2` and so on once a run or a branch has that name. Two
+    fanouts must not share a name: Muster would take their claims of a task for one. They don't,
+    since neither number holds a `-`, so the last `-` of a name ends the fanout's. A claim an
+    earlier spawn left under the name is fanout_give_back's to see to."""
     first, n = "fan-%s-%s" % (f["name"], task.rsplit("-", 1)[-1]), 1
     while True:
-        name = first + ("-%d" % n if n > 1 else "")
+        name = first + (".%d" % n if n > 1 else "")
         if not os.path.exists(os.path.join(run_dir(name), "meta.json")) and not (
                 "--worktree" in f["options"]["spawn"] and subprocess.run(
                     ["git", "rev-parse", "--verify", "--quiet", "refs/heads/agent/" + name],

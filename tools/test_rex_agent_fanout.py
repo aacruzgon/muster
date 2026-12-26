@@ -358,7 +358,7 @@ class EndedWorkerTest(Base):
         self.assertIn("p-1 came back from fan-p-1", self.told[0])
         # Run again, it is a new fanout: the person who ran it wants the task tried.
         self.look(self.fanout())
-        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual(self.spawned[1:], [("fan-p-1.2", "p-1")])
 
     def test_one_given_back_to_its_procedures_run_may_be_handed_out_when_ready(self):
         self.task("p-1")
@@ -412,7 +412,7 @@ class EndedWorkerTest(Base):
         self.assertEqual(self.names(), ["p-1"], "left to the worker that was answered")
         self.ra.set_status(self.ra.run_dir("fan-p-1"), "done")
         self.look(f)
-        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual(self.spawned[1:], [("fan-p-1.2", "p-1")])
         self.assertEqual((self.closed, len(f["workers"])), (["fan-p-1"], 1))
 
     def test_so_does_one_whose_old_tab_has_died_since(self):
@@ -622,7 +622,7 @@ class LostClaimTest(Base):
             argv, 0 if argv[-1].endswith("/fan-p-1") else 1, "", "")
         self.addCleanup(setattr, self, "real_run", real)
         self.look(f)
-        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual(self.spawned[1:], [("fan-p-1.2", "p-1")])
 
     def test_it_is_given_back_while_the_fanout_is_paused(self):
         f = self.lose(None)
@@ -755,7 +755,14 @@ class SameNameTest(Base):
         names = [self.ra.fanout_worker_name(self.fanout(*argv), "p-1") for argv in (
             (), ("--name", "p-audit"), ("--name", "x" * self.ra.FANOUT_NAME_MAX))]
         self.assertEqual(names[:2], ["fan-p-1", "fan-p-audit-1"])
-        self.assertRegex(names[2] + "2345-2", self.ra.NAME_RE)  # task 12345, for the second time
+        self.assertRegex(names[2] + "2345.2", self.ra.NAME_RE)  # task 12345, for the second time
+
+    def test_a_second_try_is_no_other_fanouts_first(self):
+        first = self.fanout()
+        self.run_dir("fan-p-2", agent="claude")  # p's first worker for p-2
+        other = self.fanout("--name", "p-2")
+        self.assertEqual([self.ra.fanout_worker_name(f, "p-2") for f in (first, other)],
+                         ["fan-p-2.2", "fan-p-2-2"])
 
     def test_a_worker_another_spawn_started_under_the_name_isnt_its_own(self):
         self.task("p-1")
