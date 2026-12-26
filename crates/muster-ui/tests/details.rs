@@ -10,7 +10,7 @@ use muster_ui::agent_detail::AgentDetail;
 use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::focus::{self, Focus, Role};
 use muster_ui::graphic::{CellSize, Rung};
-use muster_ui::model::Model;
+use muster_ui::model::{DrawnAt, Model, STALE_AFTER};
 use muster_ui::provenance::Provenance;
 use muster_ui::screens::Screen;
 use muster_ui::snapshot::Snapshot;
@@ -198,6 +198,31 @@ fn the_claims_show_the_lapse_and_the_revival() {
             .iter()
             .any(|(_, _, k)| *k == muster_ui::graphic::SpanKind::Lapsed)
     );
+}
+
+/// A live view draws an open task's lane to the end of the minute, and still names no time
+/// that hasn't come.
+#[test]
+fn a_live_tasks_lane_ends_now_in_words() {
+    let s = fixture("task-detail");
+    let now = s.taken_at;
+    let drawn_at = DrawnAt::minute_of(now);
+    let m = Model::drawn(&s, now, drawn_at, TimeZone::UTC, STALE_AFTER);
+    let p = Provenance::new(&m, &id("mus-88")).expect("in the task list");
+    assert_eq!(p.lane.to, Some(drawn_at.to), "an open task's");
+    assert_eq!(m.clock(drawn_at.to), "17:43");
+    for text_form in [false, true] {
+        let mut c = Canvas::new(182, 60, Theme::new(Mode::Dark), Pixels::TextOnly);
+        let task = id("mus-88");
+        muster_ui::screens::task::draw(&m, &mut c, Screen::Overview, &task, text_form, 0);
+        let cells = c.finish().cells;
+        let mut text = String::new();
+        for cell in cells.content() {
+            text.push_str(cell.symbol());
+        }
+        assert!(text.contains("17:42"), "{text_form}");
+        assert!(!text.contains("17:43"), "{text_form}");
+    }
 }
 
 /// The task `id` of `s`'s list, as JSON, to make a variant from.

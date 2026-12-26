@@ -1058,7 +1058,7 @@ fn holding_row(page: &mut Page<'_, '_>, work: &Work) {
         .put(lease_at, cells(&words), words, Pen::new(ink));
     if let Some(s) = strip {
         let left = s.lease_until.duration_since(m.now);
-        head.ring = ring.map(|tone| s.lease.ring(left, tone));
+        head.ring = ring.map(|tone| m.ring(s.lease, left, tone));
         head.edge = edge(s.attention);
         note.edge = head.edge;
         note = newest_note(m, s, note, cols.agent, w);

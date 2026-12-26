@@ -1011,7 +1011,8 @@ fn lane(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) -
             let at = from + span * i / 4;
             let cell =
                 lx + u16::try_from(share_cell(f64::from(i) / 4.0, usize::from(lw))).unwrap_or(0);
-            let words = m.clock(at);
+            // The lane is drawn to the end of the minute, which isn't yet.
+            let words = m.clock(at.min(m.now));
             let ww = u16::try_from(width(&words)).unwrap_or(0);
             let start = if i == 4 {
                 cell.saturating_sub(ww)
@@ -1371,7 +1372,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
     l.add(&lane);
     if let (Some(from), Some(to)) = (p.lane.from, p.lane.to) {
         l.text(
-            format!("{} → {}", m.clock(from), m.clock(to)),
+            format!("{} → {}", m.clock(from), m.clock(to.min(m.now))),
             Pen::new(Ink::Fg3),
         );
     }

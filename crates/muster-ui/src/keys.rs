@@ -71,7 +71,8 @@ pub(crate) enum Does {
     View(Screen),
     /// Shows the text form, or the one with pixels again.
     TextForm,
-    /// Reads now, without waiting for the next poll.
+    /// Reads now, without waiting for the next poll, and draws everything again, every
+    /// image included: a terminal can drop images by itself.
     ReadNow,
     /// Quits.
     Quit,

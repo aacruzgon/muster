@@ -360,7 +360,7 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
         bar_x.saturating_sub(x + 20).min(9),
         Pen::new(Ink::Fg2),
     );
-    c.mark(Rect::new(bar_x, y, 4, 1), s.lease.ring(left, tone));
+    c.mark(Rect::new(bar_x, y, 4, 1), m.ring(s.lease, left, tone));
     let label = if left.is_negative() {
         format!("-{}", short(left.abs()))
     } else {
