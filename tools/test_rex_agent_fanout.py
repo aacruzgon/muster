@@ -83,6 +83,8 @@ class Base(launch.Base):
         if self.down:
             return subprocess.CompletedProcess(args, 6, "", "unreachable")
         if words[0] == "show":
+            if words[1] not in self.tasks:
+                return subprocess.CompletedProcess(args, 2, "", "not found")
             t = self.tasks[words[1]]
             if "--events" in words:
                 return answer({"task": t, "events": self.events.get(words[1], [])})
@@ -832,6 +834,27 @@ class LoopTest(Base):
         self.assertFalse(self.look(f), "done, though p-1 is about to be ready again")
         self.assertFalse(self.look(f))
         self.assertEqual(self.names(), ["p-1", "p-1"])
+
+    def test_until_empty_ends_when_a_task_it_would_give_back_is_gone(self):
+        self.task("p-1")
+        self.lost["p-1"] = (6, "no answer")
+        f = self.fanout("--until-empty")
+        self.look(f)
+        del self.tasks["p-1"]  # a restore from before it was created
+        self.assertTrue(self.look(f))
+        self.assertEqual((f["unsure"], self.claims, self.names()), ({}, [], ["p-1"]))
+
+    def test_so_it_does_when_a_workers_task_is_gone(self):
+        for state, told in (("done", 1), ("closed", 0)):  # its tab open, or closed by hand
+            with self.subTest(state):
+                name, self.told = "f-" + state, []
+                self.task("p-1")
+                f = self.fanout("--until-empty", "--name", name)
+                self.look(f)
+                self.ends("fan-%s-1" % name, "open", state=state)
+                del self.tasks["p-1"]
+                self.assertTrue(self.look(f))
+                self.assertEqual((f["workers"], self.closed, len(self.told)), ([], [], told))
 
     def test_looks_at_whether_it_runs_neither_stop_it_starting_nor_see_each_other(self):
         self.fanout()

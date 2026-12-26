@@ -215,6 +215,8 @@ PY
   check "a claim a failed spawn left is given back" \
     is "$(picks "$lapsed=fan-$lapsed")" "$restored $lapsed (empty)"
   check "another agent's claim is left alone" is "$(picks "$plain=fan-$plain")" "$restored $lapsed (empty)"
+  check "a claim on a task there is none of is forgotten" \
+    is "$(picks "$key-999=fan-$key-999")" "$restored $lapsed (empty)"
   check "the decision was never handed out" is "$(status_of "$decision")" open
   exit
 fi
