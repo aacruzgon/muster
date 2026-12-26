@@ -51,6 +51,107 @@ fn link(kind: LinkKind, from: &str, to: &str) -> Link {
     Link::new(kind, from.parse().unwrap(), to.parse().unwrap()).unwrap()
 }
 
+/// The rows of a batch take several times its tasks' memory, so a batch ends at about a
+/// mebibyte. One task always fits, and none is lost.
+#[test]
+fn a_batch_of_tasks_is_bounded_by_its_memory() {
+    let sizes = |file: &ImportFile| -> Vec<usize> {
+        let split: Vec<_> = batches(&file.tasks).collect();
+        let joined: Vec<_> = split.concat();
+        assert_eq!(joined, file.tasks);
+        split.iter().map(|batch| batch.len()).collect()
+    };
+    assert_eq!(sizes(&file("a", 0)), [0; 0]);
+    assert_eq!(sizes(&file("a", 600)), [256, 256, 88]);
+
+    // Whatever of a task holds it: text of `size` bytes, or as many entries as take that.
+    let at = Timestamp::now();
+    let many = |size: usize| (0..size / ENTRY).map(|n| n.to_string());
+    let numbers = |size: usize| -> serde_json::Map<_, _> {
+        many(size).map(|name| (name, json!(1))).collect()
+    };
+    let run = |field: &str, value: serde_json::Value| {
+        let mut run = json!({"name": "p", "version": 1, "step": "p", "since": at, "round": 1,
+            "rounds": {}, "heads": [], "start": {}, "evidence": {}, "authors": [],
+            "breaches": 0});
+        run[field] = value;
+        json!({"procedure": run})
+    };
+    let step = |fields| json!({"fields": fields, "by": "mac:a", "at": at, "round": 1});
+    let decision = |field: &str, value: serde_json::Value| {
+        let mut decision = json!({"n": 1, "question": "?", "options": [], "to": "person",
+            "by": "mac:a", "at": at});
+        decision[field] = value;
+        json!({"decisions": [decision]})
+    };
+    let holders: [(&str, &dyn Fn(usize) -> serde_json::Value); 17] = [
+        ("body", &|size| json!({"body": "x".repeat(size)})),
+        (
+            "labels",
+            &|size| json!({"labels": many(size).collect::<Vec<_>>()}),
+        ),
+        (
+            "criteria",
+            &|size| json!({"acceptance": vec!["a"; size / ENTRY]}),
+        ),
+        ("files", &|size| json!({"files": vec!["a"; size / ENTRY]})),
+        ("reason", &|size| {
+            let blocked = json!({"reason": "x".repeat(size), "on": "person", "since": at});
+            json!({"status": "blocked", "blocked": blocked})
+        }),
+        (
+            "report",
+            &|size| json!({"status": "closed", "outcome": "done", "report": "x".repeat(size)}),
+        ),
+        ("question", &|size| {
+            decision("question", json!("x".repeat(size)))
+        }),
+        ("options", &|size| {
+            decision("options", json!(vec!["a"; size / ENTRY]))
+        }),
+        ("answer", &|size| {
+            decision("answer", json!("x".repeat(size)))
+        }),
+        ("rounds", &|size| run("rounds", numbers(size).into())),
+        ("heads", &|size| run("heads", many(size).collect())),
+        ("authors", &|size| {
+            run("authors", many(size).map(|n| format!("mac:a{n}")).collect())
+        }),
+        ("start", &|size| run("start", numbers(size).into())),
+        ("run's report", &|size| {
+            run("report", json!("x".repeat(size)))
+        }),
+        ("steps", &|size| {
+            let steps = many(size).map(|name| (name, step(json!({}))));
+            let steps: serde_json::Map<_, _> = steps.collect();
+            run("evidence", steps.into())
+        }),
+        ("evidence", &|size| {
+            run("evidence", json!({"p": step(numbers(size).into())}))
+        }),
+        ("evidence's text", &|size| {
+            run(
+                "evidence",
+                json!({"p": step(json!({"a": "x".repeat(size)}))}),
+            )
+        }),
+    ];
+    for (name, holder) in holders {
+        let mut heavy = file("a", 5);
+        for (n, (_, task)) in heavy.tasks.iter_mut().enumerate() {
+            let mut record = json!({"id": task.id, "title": "A", "status": "open", "rev": 1,
+                "claim_epoch": 0, "created_at": at, "updated_at": at});
+            let size = if n == 2 { 3 << 20 } else { 400 << 10 };
+            let serde_json::Value::Object(held) = holder(size) else {
+                panic!("{name} isn't fields of a task");
+            };
+            record.as_object_mut().unwrap().extend(held);
+            *task = serde_json::from_value(record).unwrap();
+        }
+        assert_eq!(sizes(&heavy), [2, 1, 2], "{name}");
+    }
+}
+
 /// Hold commit requests from this store until the test releases them. Its ordinary calls'
 /// deadline is far under an import's 60 seconds, which a test's own equals: an import bounded
 /// by the ordinary one must not pass for one with its own.
