@@ -149,7 +149,7 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
         writeln!(out, "no tasks")?;
     }
     if graph.truncated {
-        writeln!(out, "Open work was left out at the server's size limit.")?;
+        writeln!(out, "Open work was left out at the server's limits.")?;
     }
     if graph.chains_truncated {
         writeln!(
@@ -158,7 +158,7 @@ fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
         )?;
     }
     if graph.closed_truncated {
-        writeln!(out, "Closed work was left out at the server's size limit.")?;
+        writeln!(out, "Closed work may be left out at the server's limits.")?;
     }
     Ok(())
 }
@@ -258,7 +258,7 @@ mod tests {
             super::lines(&mut out, &serde_json::from_value(graph).unwrap()).unwrap();
             String::from_utf8(out).unwrap()
         };
-        let size = "Open work was left out at the server's size limit.\n";
+        let size = "Open work was left out at the server's limits.\n";
         let chain =
             "A chain through other projects was too long to follow, so a task may hold up more.\n";
         assert_eq!(said(&[]), "uwb-1  ready  holds up 2  Relay\n");

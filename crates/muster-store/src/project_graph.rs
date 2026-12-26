@@ -34,13 +34,13 @@ pub struct ProjectGraph {
     pub links: Vec<Link>,
     /// Open work, or a link between open tasks, may be missing, so a count of what a task holds
     /// up may be low: it didn't fit, the project has more open tasks than a graph holds, so
-    /// that some of the frontier wasn't read, or a count went past as many tasks, or links,
-    /// again.
+    /// that some of the frontier wasn't read, a count went past as many tasks, or links,
+    /// again, or time ran out ([`ProjectGraphReads::time_is_up`]).
     pub truncated: bool,
-    /// A chain through other projects was too long to follow, so a count of what a task holds
-    /// up may be low. No task or link is missing for it.
+    /// A chain through other projects took more reads, or more time, than it may, so a count of
+    /// what a task holds up may be low. No task or link is missing for it.
     pub chains_truncated: bool,
-    /// Closed tasks or their links were left out.
+    /// Closed tasks or their links may have been left out.
     pub closed_truncated: bool,
 }
 
@@ -77,6 +77,16 @@ pub enum Direction {
     Leaving,
 }
 
+impl Direction {
+    /// The end of `link` whose links these are, and the other.
+    fn ends(self, link: &Link) -> (&TaskId, &TaskId) {
+        match self {
+            Self::Arriving => (link.to(), link.from()),
+            Self::Leaving => (link.from(), link.to()),
+        }
+    }
+}
+
 /// One task under another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subtask {
@@ -104,8 +114,12 @@ pub trait ProjectGraphReads: Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<(DependencyTask, DisplayStatus)>, Self::Error>> + Send;
 
+    /// Whether the graph has taken as long as its links may. No more of them are read then, and
+    /// it says what it left out.
+    fn time_is_up(&self) -> bool;
+
     /// The `blocks` links of `ids` in one direction whose other end is open: the first `limit`,
-    /// in order of the project and number of `from`, then of `to`.
+    /// in order of the project and number of the task of `ids`, then of the other.
     fn open_neighbours(
         &self,
         ids: &BTreeSet<TaskId>,
@@ -157,6 +171,18 @@ struct Limits {
 /// read of its own. Work in the project is all read at once, however long its chains.
 const ROUNDS: usize = 32;
 
+/// How many tasks' links are read at once. A read goes through every link of its tasks, however
+/// few it may give, so with a few tasks at a time little is read past the most links a graph
+/// holds, or past its time. Tests have boards of a few tasks, and read them in parts too.
+const AT_ONCE: usize = if cfg!(test) { 5 } else { 256 };
+
+fn at_once(ids: &BTreeSet<TaskId>) -> Vec<BTreeSet<TaskId>> {
+    let ids: Vec<&TaskId> = ids.iter().collect();
+    let some = ids.chunks(AT_ONCE);
+    some.map(|ids| ids.iter().copied().cloned().collect())
+        .collect()
+}
+
 /// Works out `query`'s graph from `reads`.
 ///
 /// # Errors
@@ -182,7 +208,7 @@ async fn within<R: ProjectGraphReads>(
         limits,
         nodes: BTreeSet::new(),
         parents: BTreeMap::new(),
-        blocks: BTreeSet::new(),
+        blocks: BTreeMap::new(),
         open_ends: BTreeSet::new(),
         read: BTreeSet::new(),
         truncated: false,
@@ -259,8 +285,8 @@ struct Walk<'r, R> {
     nodes: BTreeSet<TaskId>,
     /// The parent of each, where the graph has it.
     parents: BTreeMap<TaskId, TaskId>,
-    /// The `blocks` links read, from and to, whether or not both ends are in the graph.
-    blocks: BTreeSet<(TaskId, TaskId)>,
+    /// What each task blocks, by the links read, whether or not both ends are in the graph.
+    blocks: BTreeMap<TaskId, BTreeSet<TaskId>>,
     /// The open tasks among their ends that a read said are open.
     open_ends: BTreeSet<TaskId>,
     /// The tasks whose `blocks` links have been read in both directions.
@@ -278,47 +304,94 @@ struct Ends {
 }
 
 impl<R: ProjectGraphReads> Walk<'_, R> {
-    /// Reads the `blocks` links of `ids` in one direction.
-    async fn look_one_way(
-        &mut self,
-        ids: &BTreeSet<TaskId>,
-        direction: Direction,
-        ends: &mut Ends,
-    ) -> Result<(), R::Error> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let most = self.limits.links;
-        let reads = self.reads;
-        let mut open = reads.open_neighbours(ids, direction, most + 1).await?;
-        let mut closed = reads.closed_neighbours(ids, direction, most + 1).await?;
-        self.truncated |= open.len() > most;
-        self.closed_truncated |= closed.len() > most;
-        open.truncate(most);
-        closed.truncate(most);
-        let other = |link: &Link| match direction {
-            Direction::Arriving => link.from().clone(),
-            Direction::Leaving => link.to().clone(),
-        };
-        for link in open {
-            self.open_ends.insert(other(&link));
-            ends.open.insert(other(&link));
-            self.blocks.insert((link.from().clone(), link.to().clone()));
-        }
-        for (link, changed) in closed {
-            ends.closed.insert(other(&link), changed);
-            self.blocks.insert((link.from().clone(), link.to().clone()));
-        }
-        Ok(())
+    fn add_block(&mut self, link: &Link) {
+        let blocked = self.blocks.entry(link.from().clone()).or_default();
+        blocked.insert(link.to().clone());
     }
 
-    /// Reads the `blocks` links of `ids` in both directions.
+    /// The links of `ids` in one direction to open tasks, as many as a graph holds and there is
+    /// time for, and those of `ids` that it has every link of. The links come a task's at a
+    /// time, so when some don't fit, that is each task before the one they were cut at.
+    async fn open_links(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: Direction,
+    ) -> Result<(Vec<Link>, BTreeSet<TaskId>), R::Error> {
+        let most = self.limits.links;
+        let (mut found, mut whole) = (Vec::new(), BTreeSet::new());
+        for some in at_once(ids) {
+            if self.reads.time_is_up() {
+                break;
+            }
+            let limit = most + 1 - found.len();
+            let more = self.reads.open_neighbours(&some, direction, limit).await?;
+            found.extend(more);
+            if let Some(cut_at) = found.get(most).map(|link| direction.ends(link).0.clone()) {
+                found.truncate(most);
+                let of = found.iter().map(|link| direction.ends(link).0);
+                whole.extend(of.filter(|id| **id != cut_at).cloned());
+                break;
+            }
+            whole.extend(some);
+        }
+        Ok((found, whole))
+    }
+
+    /// The links of `ids` in one direction to closed tasks, as many as a graph holds and there
+    /// is time for, and whether that is all of them.
+    async fn closed_links(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: Direction,
+    ) -> Result<(Vec<(Link, Timestamp)>, bool), R::Error> {
+        let most = self.limits.links;
+        let mut found = Vec::new();
+        for some in at_once(ids) {
+            if self.reads.time_is_up() {
+                return Ok((found, false));
+            }
+            let limit = most + 1 - found.len();
+            let more = self.reads.closed_neighbours(&some, direction, limit);
+            found.extend(more.await?);
+            if found.len() > most {
+                found.truncate(most);
+                return Ok((found, false));
+            }
+        }
+        Ok((found, true))
+    }
+
+    /// Reads the `blocks` links of `ids` in both directions: those to open tasks, and then, of
+    /// a direction that has all of those, the links to closed ones, since a graph full of open
+    /// work has no room for them.
     async fn look(&mut self, ids: &BTreeSet<TaskId>) -> Result<Ends, R::Error> {
         let mut ends = Ends::default();
-        self.look_one_way(ids, Direction::Arriving, &mut ends)
-            .await?;
-        self.look_one_way(ids, Direction::Leaving, &mut ends)
-            .await?;
+        let mut cut = Vec::new();
+        for direction in [Direction::Arriving, Direction::Leaving] {
+            let (open, whole) = self.open_links(ids, direction).await?;
+            for link in open {
+                let other = direction.ends(&link).1;
+                self.open_ends.insert(other.clone());
+                ends.open.insert(other.clone());
+                self.add_block(&link);
+            }
+            if whole.len() < ids.len() {
+                cut.push(direction);
+            }
+        }
+        self.truncated |= !cut.is_empty();
+        for direction in [Direction::Arriving, Direction::Leaving] {
+            if cut.contains(&direction) {
+                self.closed_truncated = true;
+                continue;
+            }
+            let (closed, all) = self.closed_links(ids, direction).await?;
+            self.closed_truncated |= !all;
+            for (link, changed) in closed {
+                ends.closed.insert(direction.ends(&link).1.clone(), changed);
+                self.add_block(&link);
+            }
+        }
         self.read.extend(ids.iter().cloned());
         Ok(ends)
     }
@@ -450,11 +523,13 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
         let mut walked = open.clone();
         let most = open.len() + self.limits.tasks;
         let mut followed = self.read.clone();
+        // The tasks walked whose links haven't been followed since they were read.
+        let mut fresh = walked.clone();
         // The reads made but for that of the project's own work.
         let mut rounds = 0;
         let mut own_read = false;
         loop {
-            if !self.reach(&mut walked, most) {
+            if !self.reach(&mut walked, fresh, most) {
                 self.truncated = true;
                 break;
             }
@@ -462,69 +537,50 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
             if unread.is_empty() {
                 break;
             }
-            if !own_read && !unread.is_disjoint(work) {
-                own_read = true;
-                unread.extend(work.difference(&followed).cloned());
-                // What didn't fit is read when it is needed: it may be nowhere near the graph.
-                followed.extend(self.look_onward(unread).await?);
-                continue;
-            }
-            if rounds == ROUNDS {
+            if rounds == ROUNDS || self.reads.time_is_up() {
                 let own = |task: &TaskId| task.project == *project;
                 self.truncated |= unread.iter().any(own);
                 self.chains_truncated = !unread.iter().all(own);
                 break;
             }
-            rounds += 1;
-            let whole = self.look_onward(unread.clone()).await?;
-            self.truncated |= whole.len() < unread.len();
-            followed.extend(unread);
-        }
-        Ok(downstream(&walked, &self.blocks))
-    }
-
-    /// Reads the links from `ids` to open tasks, as many as one read holds, and gives those of
-    /// `ids` that it has every link of. The links come a task's at a time, so when some don't
-    /// fit, that is each task before the one the read was cut at.
-    async fn look_onward(
-        &mut self,
-        mut ids: BTreeSet<TaskId>,
-    ) -> Result<BTreeSet<TaskId>, R::Error> {
-        let most = self.limits.links;
-        let leaving = Direction::Leaving;
-        let mut found = self.reads.open_neighbours(&ids, leaving, most + 1).await?;
-        if let Some(cut_at) = found.get(most).map(|link| link.from().clone()) {
-            found.truncate(most);
-            let whole = found.iter().map(Link::from).filter(|from| **from != cut_at);
-            ids = whole.cloned().collect();
-        }
-        for link in found {
-            self.open_ends.insert(link.to().clone());
-            self.blocks.insert((link.from().clone(), link.to().clone()));
-        }
-        Ok(ids)
-    }
-
-    /// Adds to `walked` every open task that the links read so far lead to from it, up to
-    /// `most` in all; says whether that was every one.
-    fn reach(&self, walked: &mut BTreeSet<TaskId>, most: usize) -> bool {
-        let mut next: BTreeMap<&TaskId, Vec<&TaskId>> = BTreeMap::new();
-        for (from, to) in &self.blocks {
-            if self.open_ends.contains(to) {
-                next.entry(from).or_default().push(to);
+            let ahead = !own_read && !unread.is_disjoint(work);
+            if ahead {
+                own_read = true;
+                unread.extend(work.difference(&followed).cloned());
+            } else {
+                rounds += 1;
             }
+            let (links, mut whole) = self.open_links(&unread, Direction::Leaving).await?;
+            for link in links {
+                self.open_ends.insert(link.to().clone());
+                self.add_block(&link);
+            }
+            // What was left of the project's work is read when it is needed: it may be nowhere
+            // near the graph. With no time left, what is needed is found missing above.
+            if whole.len() < unread.len() && !ahead && !self.reads.time_is_up() {
+                self.truncated = true;
+                whole = unread;
+            }
+            fresh = whole.intersection(&walked).cloned().collect();
+            followed.extend(whole);
         }
-        let mut ring: Vec<TaskId> = walked.iter().cloned().collect();
+        Ok(downstream(&walked, pairs(&self.blocks)))
+    }
+
+    /// Adds to `walked` every open task that the links read so far lead to from those of it in
+    /// `from`, up to `most` in all; says whether that was every one.
+    fn reach(&self, walked: &mut BTreeSet<TaskId>, from: BTreeSet<TaskId>, most: usize) -> bool {
+        let mut ring: Vec<TaskId> = from.into_iter().collect();
         while let Some(at) = ring.pop() {
-            for to in next.get(&at).into_iter().flatten() {
-                if walked.contains(*to) {
+            for to in self.blocks.get(&at).into_iter().flatten() {
+                if walked.contains(to) || !self.open_ends.contains(to) {
                     continue;
                 }
                 if walked.len() == most {
                     return false;
                 }
-                walked.insert((*to).clone());
-                ring.push((*to).clone());
+                walked.insert(to.clone());
+                ring.push(to.clone());
             }
         }
         true
@@ -537,9 +593,7 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
         facts: &BTreeMap<TaskId, (DependencyTask, DisplayStatus)>,
         open: &BTreeSet<TaskId>,
     ) -> Vec<Link> {
-        let (work, done): (Vec<_>, Vec<_>) = self
-            .blocks
-            .iter()
+        let (work, done): (Vec<_>, Vec<_>) = pairs(&self.blocks)
             .filter(|(from, to)| facts.contains_key(from) && facts.contains_key(to))
             .partition(|(from, to)| open.contains(from) && open.contains(to));
         let parents: Vec<_> = self
@@ -551,7 +605,7 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
         let for_done = for_work.saturating_sub(work.len());
         self.truncated |= work.len() > for_work;
         self.closed_truncated |= done.len() > for_done;
-        let blocks: BTreeSet<&(TaskId, TaskId)> = work
+        let blocks: BTreeSet<(&TaskId, &TaskId)> = work
             .into_iter()
             .take(for_work)
             .chain(done.into_iter().take(for_done))
@@ -570,11 +624,17 @@ impl<R: ProjectGraphReads> Walk<'_, R> {
     }
 }
 
+/// The links of `blocks`, from and to.
+fn pairs(blocks: &BTreeMap<TaskId, BTreeSet<TaskId>>) -> impl Iterator<Item = (&TaskId, &TaskId)> {
+    let blocks = blocks.iter();
+    blocks.flat_map(|(from, blocked)| blocked.iter().map(move |to| (from, to)))
+}
+
 /// How many of the tasks of `open` each of them blocks, directly or through others of them,
 /// for those that block any.
-fn downstream(
+fn downstream<'a>(
     open: &BTreeSet<TaskId>,
-    blocks: &BTreeSet<(TaskId, TaskId)>,
+    blocks: impl Iterator<Item = (&'a TaskId, &'a TaskId)>,
 ) -> BTreeMap<TaskId, usize> {
     let ids: Vec<&TaskId> = open.iter().collect();
     let index: BTreeMap<&TaskId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();

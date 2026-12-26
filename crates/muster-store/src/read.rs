@@ -39,6 +39,7 @@ use muster_core::{
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, ToSql as _, Value};
+use tokio::time::Instant;
 
 use crate::surreal::{EXPORT_TIMEOUT, Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
@@ -508,11 +509,11 @@ const JUDGED_IN_PROJECT: &str = judged!(
 );
 const JUDGED_BY_ID: &str = judged!("$ids");
 // The `blocks` links that arrive at `$ids` or leave them, by whether the task at the other end is
-// open. Ordered before they are cut.
+// open. Ordered, by the task of `$ids` first, before they are cut.
 const OPEN_ARRIVING: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key \
     FROM $ids<-blocks WHERE in.status != 'closed' \
-    ORDER BY from_key, to_key, id LIMIT $page";
+    ORDER BY to_key, from_key, id LIMIT $page";
 const OPEN_LEAVING: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key \
     FROM $ids->blocks WHERE out.status != 'closed' \
@@ -520,7 +521,7 @@ const OPEN_LEAVING: &str = "\
 const CLOSED_ARRIVING: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key, in.updated_at AS changed \
     FROM $ids<-blocks WHERE in.status = 'closed' \
-    ORDER BY from_key, to_key, id LIMIT $page";
+    ORDER BY to_key, from_key, id LIMIT $page";
 const CLOSED_LEAVING: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key, out.updated_at AS changed \
     FROM $ids->blocks WHERE out.status = 'closed' \
@@ -1308,6 +1309,9 @@ pub(crate) async fn project_graph(
     query: &crate::ProjectGraphQuery,
     now: Timestamp,
 ) -> StoreResult<crate::ProjectGraph> {
+    // The other half of the call's time is for the links being read then, and for the reads of
+    // the graph's own tasks, whose size is bounded.
+    let links_until = Instant::now() + store.transaction_timeout() / 2;
     store
         .read(|tx| async move {
             let result = async {
@@ -1316,6 +1320,7 @@ pub(crate) async fn project_graph(
                     tx: &tx,
                     project: &query.project,
                     now,
+                    links_until,
                 };
                 crate::project_graph(&reads, query).await
             }
@@ -1330,6 +1335,9 @@ struct ProjectReads<'a> {
     tx: &'a Tx,
     project: &'a ProjectKey,
     now: Timestamp,
+    /// When to read no more links, so that a graph too large to read in time is cut short
+    /// rather than refused.
+    links_until: Instant,
 }
 
 impl ProjectReads<'_> {
@@ -1398,6 +1406,10 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
             }
         }
         Ok(found)
+    }
+
+    fn time_is_up(&self) -> bool {
+        Instant::now() >= self.links_until
     }
 
     async fn open_neighbours(

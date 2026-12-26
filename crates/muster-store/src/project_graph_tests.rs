@@ -2,6 +2,7 @@
 //! boards, and at limits small enough to reach.
 
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use muster_core::{Status, Title};
 
@@ -14,6 +15,11 @@ struct Board {
     blocks: BTreeSet<(TaskId, TaskId)>,
     /// Each task's parent.
     parents: BTreeMap<TaskId, TaskId>,
+    /// How many reads of links there is time for; no end of them for none.
+    time_for: Option<usize>,
+    /// The reads of links made, and of how many tasks' in all.
+    reads: AtomicUsize,
+    looked_at: AtomicUsize,
 }
 
 fn id(text: &str) -> TaskId {
@@ -65,16 +71,19 @@ impl Board {
 
     /// The `blocks` links of `ids`, each with its other end.
     fn neighbours(&self, ids: &BTreeSet<TaskId>, direction: Direction) -> Vec<(Link, TaskId)> {
+        self.reads.fetch_add(1, Relaxed);
+        self.looked_at.fetch_add(ids.len(), Relaxed);
         let ends = self.blocks.iter().map(|(from, to)| match direction {
             Direction::Arriving => (to, from, (from, to)),
             Direction::Leaving => (from, to, (from, to)),
         });
-        ends.filter(|(here, _, _)| ids.contains(here))
-            .map(|(_, other, (from, to))| {
-                let link = Link::new(LinkKind::Blocks, from.clone(), to.clone()).unwrap();
-                (link, other.clone())
-            })
-            .collect()
+        let mut found: Vec<_> = ends.filter(|(here, _, _)| ids.contains(here)).collect();
+        found.sort();
+        let found = found.into_iter().map(|(_, other, (from, to))| {
+            let link = Link::new(LinkKind::Blocks, from.clone(), to.clone()).unwrap();
+            (link, other.clone())
+        });
+        found.collect()
     }
 
     fn asked(&self, frontier: &[DisplayStatus], hops: u8, limits: Limits) -> ProjectGraph {
@@ -86,6 +95,8 @@ impl Board {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        self.reads.store(0, Relaxed);
+        self.looked_at.store(0, Relaxed);
         let Ok(graph) = runtime.block_on(within(self, &query, limits));
         graph
     }
@@ -108,6 +119,10 @@ impl ProjectGraphReads for Board {
             .take(limit)
             .map(|t| self.row(t))
             .collect())
+    }
+
+    fn time_is_up(&self) -> bool {
+        self.time_for.is_some_and(|n| self.reads.load(Relaxed) >= n)
     }
 
     async fn open_neighbours(
@@ -535,6 +550,105 @@ fn chains_cut_in_the_project_and_elsewhere_at_once_are_both_said() {
     assert!(graph.truncated && graph.chains_truncated);
 }
 
+/// `layers` of ten tasks, each task blocking all of the next layer, the first of them ready.
+fn layered(layers: usize) -> Board {
+    let mut board = Board::default();
+    let name = |layer: usize, n: usize| format!("p-{}", layer * 10 + n + 1);
+    for layer in 0..layers {
+        for n in 0..10 {
+            board.task(&name(layer, n), if layer == 0 { Ready } else { Waiting });
+            for m in 0..10 {
+                if layer > 0 {
+                    board.blocks(&name(layer - 1, m), &name(layer, n));
+                }
+            }
+        }
+    }
+    board
+}
+
+/// However soon the time is up, there is an answer: the frontier whole, no count too high, and
+/// what may be low is said.
+#[test]
+fn a_graph_out_of_time_is_cut_short_and_says_so() {
+    let mut board = layered(6);
+    board.task("q-1", Waiting).blocks("p-60", "q-1");
+    board.task("p-99", Closed).blocks("p-99", "p-1");
+    let whole = board.asked(&[Ready], 1, WHOLE);
+    assert!(!whole.truncated && !whole.chains_truncated && !whole.closed_truncated);
+    assert_eq!(of(&whole, "p-1").downstream_open, 51);
+    let needed = board.reads.load(Relaxed);
+    let mut cut = 0;
+    for reads in 0..=needed {
+        board.time_for = Some(reads);
+        let graph = board.asked(&[Ready], 1, WHOLE);
+        assert!(board.reads.load(Relaxed) <= reads);
+        for n in 1..=10 {
+            let held = of(&graph, &format!("p-{n}")).downstream_open;
+            assert!(held <= 51, "{held}");
+            assert!(held == 51 || graph.truncated || graph.chains_truncated);
+        }
+        if !graph.truncated && !graph.closed_truncated {
+            assert_eq!((&ids(&graph), &graph.links), (&ids(&whole), &whole.links));
+        }
+        if graph != whole {
+            cut += 1;
+            assert!(graph.truncated || graph.closed_truncated || graph.chains_truncated);
+        }
+    }
+    assert_eq!(cut, needed);
+}
+
+/// Time that runs out on another project's chain is no cut in this one's work.
+#[test]
+fn a_chain_elsewhere_there_is_no_time_to_follow_is_said_to_be_elsewhere() {
+    let mut board = Board::default();
+    board.task("p-1", Ready).blocks("p-1", "q-1");
+    for n in 1..=9 {
+        board.task(&format!("q-{n}"), Waiting);
+        board.blocks(&format!("q-{n}"), &format!("q-{}", n + 1));
+    }
+    board.task("q-10", Waiting);
+    // The task's own links take four, and the first of the chain's one more.
+    board.time_for = Some(5);
+    let graph = board.asked(&[Ready], 0, WHOLE);
+    assert_eq!(of(&graph, "p-1").downstream_open, 2);
+    assert!(graph.chains_truncated && !graph.truncated);
+}
+
+/// The same when it runs out among the tasks of one step, five of seven here.
+#[test]
+fn time_that_runs_out_part_way_through_a_step_elsewhere_is_no_cut_in_the_project() {
+    let mut board = Board::default();
+    board.task("p-1", Ready);
+    for n in 1..=7 {
+        board.task(&format!("q-{n}"), Waiting);
+        board.task(&format!("q-{}", n + 10), Waiting);
+        board.blocks("p-1", &format!("q-{n}"));
+        board.blocks(&format!("q-{n}"), &format!("q-{}", n + 10));
+    }
+    board.time_for = Some(5);
+    let graph = board.asked(&[Ready], 0, WHOLE);
+    assert_eq!(of(&graph, "p-1").downstream_open, 12);
+    assert!(graph.chains_truncated && !graph.truncated);
+}
+
+/// Once a graph has as many links as it holds, no more tasks' are read, those to closed tasks
+/// among them.
+#[test]
+fn no_more_links_are_read_than_a_graph_holds_needs() {
+    let board = layered(20);
+    let limits = Limits {
+        tasks: 1000,
+        links: 100,
+    };
+    let graph = board.asked(&[Ready, Waiting], 0, limits);
+    assert_eq!((graph.tasks.len(), graph.links.len()), (200, 100));
+    assert!(graph.truncated && graph.closed_truncated);
+    // Ten tasks' links are a hundred. The first ten have none that arrive.
+    assert_eq!(board.looked_at.load(Relaxed), 25 + 15);
+}
+
 #[test]
 fn what_is_held_up_past_the_graph_is_followed_for_as_many_tasks_as_it_may_hold() {
     let mut board = Board::default();
@@ -571,6 +685,21 @@ fn links_past_the_limit_of_one_read_are_said_to_be_missing() {
     let limits = |links| Limits { tasks: 100, links };
     let graph = board.asked(&[Ready], 0, limits(4));
     assert_eq!((graph.truncated, graph.closed_truncated), (true, true));
+    let graph = board.asked(&[Ready], 0, limits(6));
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, false));
+}
+
+#[test]
+fn links_to_closed_tasks_past_the_limit_are_said_to_be_missing_alone() {
+    let mut board = Board::default();
+    board.task("p-1", Ready);
+    for n in 2..8 {
+        board.task(&format!("p-{n}"), Closed);
+        board.blocks(&format!("p-{n}"), "p-1");
+    }
+    let limits = |links| Limits { tasks: 100, links };
+    let graph = board.asked(&[Ready], 0, limits(4));
+    assert_eq!((graph.truncated, graph.closed_truncated), (false, true));
     let graph = board.asked(&[Ready], 0, limits(6));
     assert_eq!((graph.truncated, graph.closed_truncated), (false, false));
 }

@@ -531,7 +531,9 @@ impl ProjectReads<'_> {
             muster_store::Direction::Arriving => (Link::to, Link::from),
             muster_store::Direction::Leaving => (Link::from, Link::to),
         };
-        self.at(LinkKind::Blocks, ids, here)
+        let mut links = self.at(LinkKind::Blocks, ids, here);
+        links.sort_by(|a, b| (here(a), other(a)).cmp(&(here(b), other(b))));
+        links
             .into_iter()
             .map(|link| {
                 let end = self.state.read_task(other(&link))?;
@@ -569,6 +571,10 @@ impl muster_store::ProjectGraphReads for ProjectReads<'_> {
             .take(limit)
             .map(|t| self.judged(&t.id))
             .collect()
+    }
+
+    fn time_is_up(&self) -> bool {
+        false
     }
 
     async fn open_neighbours(

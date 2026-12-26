@@ -49,6 +49,7 @@ fn neighbours_are_the_first_links_by_id_told_apart_by_the_other_ends_status() {
                         tx: &tx,
                         project,
                         now: Timestamp::UNIX_EPOCH,
+                        links_until: Instant::now(),
                     };
                     let open = reads.open_neighbours(hub, direction, 8).await;
                     let closed = reads.closed_neighbours(hub, direction, 8).await;
@@ -66,5 +67,101 @@ fn neighbours_are_the_first_links_by_id_told_apart_by_the_other_ends_status() {
             assert_eq!(open, Vec::from_iter(13..=20), "{direction:?}");
             assert_eq!(closed, Vec::from_iter(1..=8), "{direction:?}");
         }
+    });
+}
+
+/// The links come a task's at a time, whichever end it is, so what a cut read has is every link
+/// of all its tasks but the last.
+#[test]
+fn neighbours_come_one_tasks_after_anothers() {
+    run(|| async {
+        let store = mem_store().await;
+        // `web-1` to `web-4`, two of them closed, each block `uwb-1` and `uwb-2`.
+        raw(&store)
+            .run_text(
+                "CREATE project:uwb SET name = 'uwb', next_number = 3;
+                 CREATE project:web SET name = 'web', next_number = 5;
+                 FOR $n IN 1..3 {
+                    CREATE type::record('task', ['uwb', $n]) SET project = project:uwb,
+                        title = 'blocked';
+                 };
+                 FOR $n IN 1..5 {
+                    LET $task = type::record('task', ['web', $n]);
+                    CREATE $task SET project = project:web, title = 'near',
+                        status = IF $n <= 2 { 'closed' } ELSE { 'open' },
+                        outcome = IF $n <= 2 { 'done' } ELSE { NONE };
+                    FOR $m IN 1..3 {
+                        RELATE $task->blocks->(type::record('task', ['uwb', $m]));
+                    };
+                 };",
+            )
+            .await
+            .unwrap();
+        let project = &"uwb".parse().unwrap();
+        let blocked = &["uwb-1", "uwb-2"].map(|id| id.parse().unwrap()).into();
+        let (open, closed) = store
+            .read(|tx| async move {
+                let reads = ProjectReads {
+                    tx: &tx,
+                    project,
+                    now: Timestamp::UNIX_EPOCH,
+                    links_until: Instant::now(),
+                };
+                let open = reads.open_neighbours(blocked, Direction::Arriving, 3).await;
+                let closed = reads
+                    .closed_neighbours(blocked, Direction::Arriving, 3)
+                    .await;
+                let found = open.and_then(|open| Ok((open, closed?)));
+                (tx, found)
+            })
+            .await
+            .unwrap();
+        let said = |link: &Link| format!("{} {}", link.from(), link.to());
+        let open: Vec<String> = open.iter().map(said).collect();
+        assert_eq!(open, ["web-3 uwb-1", "web-4 uwb-1", "web-3 uwb-2"]);
+        let closed: Vec<String> = closed.iter().map(|(link, _)| said(link)).collect();
+        assert_eq!(closed, ["web-1 uwb-1", "web-2 uwb-1", "web-1 uwb-2"]);
+    });
+}
+
+/// With no time for any link the frontier is answered all the same, and said to be cut short.
+#[test]
+fn a_graph_with_no_time_for_links_is_its_frontier_and_says_so() {
+    run(|| async {
+        let store = mem_store().await;
+        raw(&store)
+            .run_text(
+                "CREATE project:uwb SET name = 'uwb', next_number = 3;
+                 CREATE task:['uwb', 1] SET project = project:uwb, title = 'first';
+                 CREATE task:['uwb', 2] SET project = project:uwb, title = 'next';
+                 RELATE task:['uwb', 1]->blocks->task:['uwb', 2];",
+            )
+            .await
+            .unwrap();
+        let query = crate::ProjectGraphQuery {
+            project: "uwb".parse().unwrap(),
+            frontier: DisplayStatus::FRONTIER.into(),
+            hops: 2,
+        };
+        let now = Timestamp::UNIX_EPOCH;
+        let whole = project_graph(&store, &query, now).await.unwrap();
+        assert_eq!((whole.tasks.len(), whole.truncated), (2, false));
+        let query = &query;
+        let graph = store
+            .read(|tx| async move {
+                let reads = ProjectReads {
+                    tx: &tx,
+                    project: &query.project,
+                    now,
+                    links_until: Instant::now(),
+                };
+                let graph = crate::project_graph(&reads, query).await;
+                (tx, graph)
+            })
+            .await
+            .unwrap();
+        let held: Vec<_> = graph.tasks.iter().map(|t| t.downstream_open).collect();
+        assert_eq!(held, [0]);
+        assert!(graph.truncated && graph.closed_truncated);
     });
 }
