@@ -43,6 +43,19 @@ impl Subscription {
             kinds
         })
     }
+
+    /// What adding this subscription to `current`, the one its agent has for the same project,
+    /// leaves (`muster watch --add`): the kinds of both, until `current`'s end. One that has
+    /// lapsed at `now` tells its agent nothing, so it counts as none: with none, this
+    /// subscription as it is.
+    #[must_use]
+    pub fn added_to(mut self, current: Option<Self>, now: Timestamp) -> Self {
+        if let Some(current) = current.filter(|c| c.expires_at.is_none_or(|end| end > now)) {
+            self.notices.extend(current.notices);
+            self.expires_at = current.expires_at;
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -71,5 +84,32 @@ mod tests {
             HolderOnly(NoticeKind::TakenBack).to_string(),
             "taken_back is sent to a claim's holder and can't be subscribed to"
         );
+    }
+
+    #[test]
+    fn adding_keeps_a_live_subscriptions_kinds_and_end_and_starts_a_lapsed_one_afresh() {
+        let now: Timestamp = "2026-11-24T12:00:00Z".parse().unwrap();
+        let later: Timestamp = "2026-11-24T12:00:00.000000001Z".parse().unwrap();
+        let watching = |notices: &[NoticeKind], expires_at| Subscription {
+            agent: "mac:orch".parse().unwrap(),
+            project: Some("uwb".parse().unwrap()),
+            notices: notices.iter().copied().collect(),
+            expires_at,
+        };
+        let added = watching(&[NoticeKind::Ready, NoticeKind::Closed], None);
+        assert_eq!(added.clone().added_to(None, now), added);
+        for end in [None, Some(later)] {
+            let current = watching(&[NoticeKind::Health, NoticeKind::Ready], end);
+            assert_eq!(
+                added.clone().added_to(Some(current), now),
+                watching(
+                    &[NoticeKind::Ready, NoticeKind::Closed, NoticeKind::Health],
+                    end
+                )
+            );
+        }
+        // A subscription lapses at its end, not after it.
+        let lapsed = watching(&[NoticeKind::Health], Some(now));
+        assert_eq!(added.clone().added_to(Some(lapsed), now), added);
     }
 }

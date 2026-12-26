@@ -724,6 +724,17 @@ impl Store for Hooked {
     ) -> StoreResult<Written<Subscription>> {
         self.inner.subscribe(ctx, subscription, respond).await
     }
+    async fn extend_subscription(
+        &self,
+        ctx: &WriteContext,
+        project: Option<&ProjectKey>,
+        notices: BTreeSet<NoticeKind>,
+        respond: Respond<'_, Subscription>,
+    ) -> StoreResult<Written<Subscription>> {
+        self.inner
+            .extend_subscription(ctx, project, notices, respond)
+            .await
+    }
     async fn unsubscribe(
         &self,
         ctx: &WriteContext,

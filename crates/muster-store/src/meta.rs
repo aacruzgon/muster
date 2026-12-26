@@ -21,10 +21,12 @@
 //!   clock. An agent's times are `musterd`'s: `touch_agent`'s `now`, and the time
 //!   `retire_agents` runs.
 
+use std::collections::BTreeSet;
+
 use jiff::Timestamp;
 use muster_core::{
-    Agent, AgentId, AgentKind, InvariantViolation, Machine, Project, ProjectKey, ProjectName,
-    ProjectNameError, RemoteError, RepoMatch, RepoRemote, Subscription, TaskNumber,
+    Agent, AgentId, AgentKind, InvariantViolation, Machine, NoticeKind, Project, ProjectKey,
+    ProjectName, ProjectNameError, RemoteError, RepoMatch, RepoRemote, Subscription, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
@@ -62,6 +64,8 @@ const ADD_REPO: &str = "UPDATE $id SET repos = array::append(repos, $repo) RETUR
 // replacement keeps nothing of the old one.
 const SUBSCRIBE: &str = "UPSERT $id SET agent = $agent, project = $project, \
     notices = $notices, expires_at = $expires_at RETURN NONE";
+const ONE_SUBSCRIPTION: &str = "SELECT agent, \
+    (IF project != NONE THEN record::id(project) END) AS project, notices, expires_at FROM $id";
 const UNSUBSCRIBE: &str = "DELETE $id RETURN NONE";
 const LIVE_SUBSCRIPTIONS: &str = "SELECT agent, \
     (IF project != NONE THEN record::id(project) END) AS project, notices, expires_at \
@@ -431,28 +435,78 @@ pub(crate) async fn subscribe(
     let wanted = &subscription;
     store
         .write_once(ctx, respond, |tx| async move {
-            let result = async {
-                let project = wanted.project.as_ref();
-                if let Some(project) = project {
-                    known_project(&tx, project).await?;
-                }
-                let expires_at: Option<Datetime> =
-                    wanted.expires_at.map(to_datetime).transpose()?;
-                tx.run(
-                    Stmt::new(SUBSCRIBE)
-                        .bind(ID, subscription_record(&wanted.agent, project))
-                        .bind(AGENT, wanted.agent.to_string())
-                        .bind(PROJECT, project.map(project_record))
-                        .bind(NOTICES, wire(&wanted.notices)?)
-                        .bind(EXPIRES_AT, expires_at),
-                )
-                .await?;
-                Ok(wanted.clone())
-            }
-            .await;
+            let result = put_subscription(&tx, wanted).await.map(|()| wanted.clone());
             (tx, result)
         })
         .await
+}
+
+/// Writes `wanted` over whatever its agent has for its project, which must exist.
+async fn put_subscription(tx: &Tx, wanted: &Subscription) -> Result<(), Fail> {
+    let project = wanted.project.as_ref();
+    if let Some(project) = project {
+        known_project(tx, project).await?;
+    }
+    let expires_at: Option<Datetime> = wanted.expires_at.map(to_datetime).transpose()?;
+    tx.run(
+        Stmt::new(SUBSCRIBE)
+            .bind(ID, subscription_record(&wanted.agent, project))
+            .bind(AGENT, wanted.agent.to_string())
+            .bind(PROJECT, project.map(project_record))
+            .bind(NOTICES, wire(&wanted.notices)?)
+            .bind(EXPIRES_AT, expires_at),
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`crate::Store::extend_subscription`].
+pub(crate) async fn extend_subscription(
+    store: &SurrealStore,
+    ctx: &WriteContext,
+    project: Option<&ProjectKey>,
+    notices: BTreeSet<NoticeKind>,
+    respond: Respond<'_, Subscription>,
+) -> StoreResult<Written<Subscription>> {
+    let added = Subscription {
+        agent: ctx.agent.clone(),
+        project: project.cloned(),
+        notices,
+        expires_at: None,
+    };
+    let added = &added;
+    store
+        .write_once(ctx, respond, |tx| async move {
+            let result = add_to_subscription(&tx, added, ctx.now).await;
+            (tx, result)
+        })
+        .await
+}
+
+/// Adds `added` to the subscription its agent has for its project, and returns what that
+/// leaves. It writes the record it read, so of two transactions that change it at once one
+/// conflicts, and its retry reads what the other wrote.
+async fn add_to_subscription(
+    tx: &Tx,
+    added: &Subscription,
+    now: Timestamp,
+) -> Result<Subscription, Fail> {
+    let record = subscription_record(&added.agent, added.project.as_ref());
+    let mut res = tx.run(Stmt::new(ONE_SUBSCRIPTION).bind(ID, record)).await?;
+    let rows: Vec<serde_json::Value> = res.take(0)?;
+    let current = rows
+        .into_iter()
+        .next()
+        .map(stored_subscription)
+        .transpose()?;
+    let whole = added.clone().added_to(current, now);
+    put_subscription(tx, &whole).await?;
+    Ok(whole)
+}
+
+/// A subscription as [`ONE_SUBSCRIPTION`] and [`LIVE_SUBSCRIPTIONS`] read it.
+fn stored_subscription(row: serde_json::Value) -> Result<Subscription, BadMeta> {
+    serde_json::from_value(row).map_err(BadMeta::Subscription)
 }
 
 /// [`crate::Store::unsubscribe`]: removing a subscription that doesn't exist changes nothing,
@@ -492,10 +546,7 @@ pub(crate) async fn subscriptions(
                 let rows: Vec<serde_json::Value> = res.take(0)?;
                 let mut found = rows
                     .into_iter()
-                    .map(|row| {
-                        serde_json::from_value::<Subscription>(row)
-                            .map_err(|e| Fail::from(BadMeta::Subscription(e)))
-                    })
+                    .map(stored_subscription)
                     .collect::<Result<Vec<_>, _>>()?;
                 found.sort_by(|a, b| (&a.agent, &a.project).cmp(&(&b.agent, &b.project)));
                 Ok(found)
@@ -799,6 +850,124 @@ mod tests {
             assert_eq!(attempts, 2, "{answers:?}");
             assert!(answers.iter().all(Result::is_ok), "{answers:?}");
             assert_eq!(mappings(&store).await, 2, "one repository in two projects");
+        });
+    }
+
+    /// `mac:orch`'s subscription to `project:aaa`, for `notices`.
+    fn watching(notices: &[NoticeKind]) -> Subscription {
+        Subscription {
+            agent: "mac:orch".parse().unwrap(),
+            project: Some("aaa".parse().unwrap()),
+            notices: notices.iter().copied().collect(),
+            expires_at: None,
+        }
+    }
+
+    /// Two adds to one subscription, each reading it before either commits: one commits, the
+    /// other's retry reads what it wrote, and both kinds are kept, whether the agent had a
+    /// subscription or not.
+    #[test]
+    fn overlapping_adds_to_a_subscription_are_both_kept() {
+        on_both_engines(|store| async move {
+            two_projects(&store).await;
+            let kinds = [NoticeKind::Ready, NoticeKind::Step];
+            for had in [None, Some(NoticeKind::Health)] {
+                raw(&store)
+                    .run(Stmt::new("DELETE subscription"))
+                    .await
+                    .unwrap();
+                if let Some(had) = had {
+                    let had = &watching(&[had]);
+                    store
+                        .write(|tx| async move {
+                            let result = put_subscription(&tx, had).await;
+                            (tx, result)
+                        })
+                        .await
+                        .unwrap();
+                }
+                let now = Timestamp::now();
+                let (answers, attempts) = overlapping(&store, async |tx, w| {
+                    add_to_subscription(tx, &watching(&[kinds[w]]), now).await
+                })
+                .await;
+                assert!(attempts >= 3, "{attempts}: {answers:?}");
+                let all: Vec<NoticeKind> = kinds.into_iter().chain(had).collect();
+                assert_eq!(
+                    subscriptions(&store, now).await.unwrap(),
+                    [watching(&all)],
+                    "{answers:?}"
+                );
+                // The one that went second answers with both.
+                assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+                assert!(
+                    answers.iter().flatten().any(|s| *s == watching(&all)),
+                    "{answers:?}"
+                );
+            }
+        });
+    }
+
+    /// The control: reading in one transaction and writing the union in another, as
+    /// `rex-agent spawn` did (#217), loses one of two adds that both read first.
+    #[test]
+    fn a_read_then_a_write_of_the_union_loses_an_add() {
+        on_both_engines(|store| async move {
+            two_projects(&store).await;
+            let now = Timestamp::now();
+            for kind in [NoticeKind::Ready, NoticeKind::Step] {
+                // Each read what was there before the other wrote: nothing.
+                let whole = &watching(&[kind]).added_to(None, now);
+                store
+                    .write(|tx| async move {
+                        let result = put_subscription(&tx, whole).await;
+                        (tx, result)
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                subscriptions(&store, now).await.unwrap(),
+                [watching(&[NoticeKind::Step])]
+            );
+        });
+    }
+
+    /// An add and a replacement of one subscription at once leave what one order of the two
+    /// would: the replacement alone, or with the added kind; never a kind of the one replaced.
+    #[test]
+    fn an_add_overlapping_a_replacement_leaves_one_order_of_the_two() {
+        on_both_engines(|store| async move {
+            two_projects(&store).await;
+            let before = &watching(&[NoticeKind::Health]);
+            store
+                .write(|tx| async move {
+                    let result = put_subscription(&tx, before).await;
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            let now = Timestamp::now();
+            let replacement = watching(&[NoticeKind::Closed]);
+            let (answers, attempts) = overlapping(&store, async |tx, w| {
+                if w == 0 {
+                    add_to_subscription(tx, &watching(&[NoticeKind::Ready]), now).await
+                } else {
+                    put_subscription(tx, &replacement).await?;
+                    Ok(replacement.clone())
+                }
+            })
+            .await;
+            assert!(attempts >= 3, "{attempts}: {answers:?}");
+            let left = subscriptions(&store, now).await.unwrap();
+            let [Ok(added), Ok(_)] = answers else {
+                panic!("one was refused: {answers:?}");
+            };
+            let add_first = added == watching(&[NoticeKind::Health, NoticeKind::Ready])
+                && left == [replacement];
+            let add_second = added == watching(&[NoticeKind::Closed, NoticeKind::Ready])
+                && left == [added.clone()];
+            assert!(add_first || add_second, "answered {added:?}, left {left:?}");
         });
     }
 

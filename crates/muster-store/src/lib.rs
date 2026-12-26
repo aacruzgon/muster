@@ -55,10 +55,10 @@ use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
     DecisionError, EditRefusal, EventId, ExitCode, GateError, HistoryEntry, HistoryPosition,
     HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost, Link, MachineReading,
-    MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome,
-    Priority, Project, ProjectKey, ProjectName, PushTarget, RenewMode, Repeat, RepoMatch,
-    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind,
-    TaskNumber, TaskText, Title, Versionstamp,
+    MachineSample, NewNotice, NotReady, Note, NoteKind, Notice, NoticeKind, NoticeNumber,
+    NoticeShape, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RenewMode,
+    Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId,
+    TaskKind, TaskNumber, TaskText, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1994,6 +1994,24 @@ pub trait Store: Send + Sync {
         &self,
         ctx: &WriteContext,
         subscription: Subscription,
+        respond: Respond<'_, Subscription>,
+    ) -> impl Future<Output = StoreResult<Written<Subscription>>> + Send;
+    /// Adds `notices` to the calling agent's subscription to `project`, or to every project,
+    /// reading it and writing it in one transaction, and returns the subscription that
+    /// leaves ([`Subscription::added_to`]): the kinds it had and these, until the end it had.
+    /// One the agent doesn't have, or that has lapsed at the request's time, is made, with
+    /// these kinds and no end (`POST /v1/subscriptions` with `add`, docs/notices.md, "Who is
+    /// told"). So of two adds at the same moment both are kept, and an add and a
+    /// [`Store::subscribe`] or [`Store::unsubscribe`] leave what one order of the two would.
+    /// The caller names subscriber kinds only ([`Subscription::wanted`]).
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`]`(`[`Missing::Project`]`)` when the project doesn't exist.
+    fn extend_subscription(
+        &self,
+        ctx: &WriteContext,
+        project: Option<&ProjectKey>,
+        notices: BTreeSet<NoticeKind>,
         respond: Respond<'_, Subscription>,
     ) -> impl Future<Output = StoreResult<Written<Subscription>>> + Send;
     /// Removes an agent's subscription to a project, or to every project. Removing one
