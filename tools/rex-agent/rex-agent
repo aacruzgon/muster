@@ -3898,6 +3898,12 @@ _SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh"}
 _SHELL_VALUES = re.compile(r"[-+][a-zA-Z]*[oO]|--rcfile|--init-file")  # their flags with a value
 _KEYWORDS = {"!", "{", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"}
 _SSH_VALUES = {"-" + x for x in "BbcDEeFIiJLlmOoPpQRSWw"}  # ssh's flags that take a value
+_PYTHON = re.compile(r"(?i)(python|pypy)[\d.]*t?")
+_PYTHON_FLAGS = r"-[bBdEhiIOPqRsSuvVx]*"  # those without a value, before one that takes one
+# The literal that AppleScript, or JavaScript for Automation, hands to a shell or a terminal.
+_APPLESCRIPT_SHELL = re.compile(
+    r"""(?:\bdo(?:\s+shell)?\s+script|\bdo(?:Shell)?Script)\s*(?:\(\s*)?"""
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')""", re.S | re.I)
 _PLAIN = re.compile(r"[^\\'\"$`<> \t\r\n(;&|)]+")  # characters that are only part of a word
 _TEST_END = re.compile(r"\s\]\](?![^\s;&|()<>])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(\[\w*\])?\+?=")
@@ -4112,7 +4118,9 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 branch, either = base, False
             i += 1
             # Asked once for the line, however many heredocs it opens.
-            fed = heredocs and any(_reads_stdin_as_script(c) for c in _unwrap_all(line))
+            found = _unwrap_all(line) if heredocs else []
+            fed = any(_reads_stdin_as_script(c) for c in found)
+            scripted = any(os.path.basename(c.words[0]) == "osascript" for c in found)
             for delim, quoted, tabs in heredocs:
                 end = re.compile(r"(?m)^%s%s%s" % (r"\t*" if tabs else "", re.escape(delim),
                                                    ends)).search(t, i)
@@ -4120,7 +4128,10 @@ def _read_shell(t, i, closer, out, data=False, branch=None):
                 i = end.end() if end else len(t)
                 if fed:
                     _read_shell(body, 0, None, out, branch=(branch,))
-                elif not quoted:  # its substitutions run, as no later command's words
+                    continue
+                for script in _applescript_shell(body) if scripted else ():
+                    _read_shell(script, 0, None, out, branch=(branch,))
+                if not quoted:  # its substitutions run, as no later command's words
                     _read_quoted(body, 0, None, lambda text, start, skip, close:
                                  _read_shell(text, start + skip, close, out, branch=(branch,)))
             heredocs, line = [], []
@@ -4196,6 +4207,24 @@ def _shell_script(words):
         if not words[k].startswith(("-", "+")) and not _SHELL_VALUES.fullmatch(words[k - 1]):
             return None  # a script file: what follows are its arguments
     return None
+
+
+def _python_script(words):
+    """`python FLAGS SCRIPT ARGS...` from SCRIPT on; [] for -c, -m and stdin."""
+    k = 1
+    while k < len(words) and words[k].startswith("-"):
+        if words[k] == "-" or re.fullmatch(_PYTHON_FLAGS + r"[cm].*", words[k], re.S):
+            return []
+        takes_next = re.fullmatch(_PYTHON_FLAGS + r"[WX]|--check-hash-based-pycs", words[k])
+        k += 2 if takes_next else 1
+    return words[k:]
+
+
+def _applescript_shell(script):
+    """The shell commands that osascript's SCRIPT runs, where they are written as one literal."""
+    escapes = {"n": "\n", "r": "\n", "t": "\t"}
+    return [re.sub(r"\\(.)", lambda e: escapes.get(e[1], e[1]), m[1] or m[2] or "")
+            for m in _APPLESCRIPT_SHELL.finditer(script)]
 
 
 def _takes_next(word, flags):
@@ -4295,6 +4324,12 @@ def _unwrap(cmd, wrappers=()):
             k += 1
     elif prog == "rex" and "--" in seg and "run" in seg[:seg.index("--")]:
         out += _unwrap(_Command(seg[seg.index("--") + 1:], cmd.subs), seen)
+    elif _PYTHON.fullmatch(prog):  # the script it runs is a command too (`python3 rex-agent`)
+        script = _python_script(seg)
+        out += [_Command(script, cmd.subs, seen)] if script else []
+    elif prog == "osascript":
+        for text in _applescript_shell("\n".join(seg[1:])):
+            out += _commands(text, seen)
     return out
 
 
@@ -4307,6 +4342,9 @@ def _unwrap_all(commands, wrappers=()):
         shell = next((c for c in found if _reads_stdin_as_script(c)), None) if cmd.here else None
         if shell:
             found += [c for text in cmd.here for c in _commands(text, shell.wrappers)]
+        elif cmd.here and any(os.path.basename(c.words[0]) == "osascript" for c in found):
+            for script in (s for text in cmd.here for s in _applescript_shell(text)):
+                found += _commands(script, wrappers)
         for c in found:
             if c.raw is None:
                 c.raw = cmd
@@ -4375,8 +4413,6 @@ def merge_rule(command):
     for seg in _segments(command):
         prog = os.path.basename(seg[0])
         args = seg[1:]
-        if re.match(r"python[0-9.]*$", prog):
-            prog = os.path.basename((_positionals(args, {"-X", "-W"}) or [""])[0])
         if prog == "merge-pr":  # Muster's tools/merge-pr, which runs `gh pr merge`
             return "merge-pr"
         if prog == "gh":

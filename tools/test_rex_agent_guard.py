@@ -214,7 +214,7 @@ ORDINARY = (
 MERGES = {
     "gh pr merge": ("gh pr merge 1",),
     "git push to main": ("git push origin HEAD:main", 'git push origin "$(git rev-parse HEAD)":main'),
-    "merge-pr": ("tools/merge-pr muster-9",),
+    "merge-pr": ("tools/merge-pr muster-9", "python3 -I -B tools/merge-pr muster-9"),
 }
 
 NOT_MERGES = (
@@ -353,6 +353,42 @@ class GuardShellTest(launch.Base):
             self.assertEqual(self.ra.kill_rule(quoted + " a ; pkill x ]]"), "pkill/killall", quoted)
         for command in ("ls # a; pkill x", "# don't; pkill x\nls # isn't"):
             self.assertIsNone(self.ra.kill_rule(command), command)
+
+    def test_a_spawn_is_refused_through_an_interpreter_and_osascript(self):
+        script = 'do shell script "rex-agent spawn x"'
+        for command in (
+                "rex-agent spawn x", "python3 /x/bin/rex-agent spawn x",
+                "python3 -I -B ~/.local/bin/rex-agent spawn x",
+                "/usr/bin/python3.12 -X utf8 -W ignore -- rex-agent spawn x",
+                "python -uW ignore rex-agent --host pc spawn x",
+                "env -u REX_AGENT_RUN python3 rex-agent spawn x",
+                "sh -c 'uv run python rex-agent spawn x'",
+                "osascript -e '%s'" % script,
+                "/usr/bin/osascript -l AppleScript -e '%s'" % script,
+                '''osascript -e "do shell script \\"rex-agent spawn x\\""''',
+                """osascript -e 'do shell script "cd /r && python3 rex-agent spawn x" with x'""",
+                """osascript -e 'tell app "Terminal" to do script "rex-agent spawn x"'""",
+                """osascript -l JavaScript -e 'app.doShellScript("rex-agent spawn x")'""",
+                '''osascript -l JavaScript -e "app.doShellScript('rex-agent spawn x')"''',
+                "osascript <<'EOF'\n%s\nEOF" % script, "cat <<EOF | osascript\n%s\nEOF" % script,
+                "ssh mac osascript <<'EOF'\n%s\nEOF" % script, "osascript <<< '%s'" % script,
+                "sh -c osascript <<< '%s'" % script,
+                # AppleScript's escapes are undone before the shell reads the literal.
+                r"""osascript -e 'do shell script "sh -c \"rex-agent spawn x\""'""",
+                r"""osascript -e 'do shell script "cd /r\nrex-agent spawn x"'"""):
+            reason = self.ra.guard_reason(command, self.tmp.name)
+            self.assertIn("start other workers", reason or "", command)
+        for command in (
+                "python3 rex-agent list", "python3 test.py rex-agent spawn",
+                "python3 -c 'x' rex-agent spawn", "python3 -m unittest rex-agent spawn",
+                "python3 - rex-agent spawn", "python3 -cpass rex-agent spawn",
+                "python3 -Imtimeit rex-agent spawn",
+                """osascript -e 'display dialog "rex-agent spawn x"'""",
+                "cat > f <<'EOF'\n%s\nEOF" % script, "echo '%s'" % script,
+                "git commit -m '%s'" % script):
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+        self.assertEqual(self.ra.kill_rule("""osascript -e 'do shell script "pkill x"'"""),
+                         "pkill/killall")
 
     def test_only_a_rename_that_runs_is_refused(self):
         for command in ("rex session rename x", "rex -S pc session rename x",
