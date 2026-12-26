@@ -63,6 +63,20 @@ impl Board {
         (of, display)
     }
 
+    /// The `blocks` links of `ids`, each with its other end.
+    fn neighbours(&self, ids: &BTreeSet<TaskId>, direction: Direction) -> Vec<(Link, TaskId)> {
+        let ends = self.blocks.iter().map(|(from, to)| match direction {
+            Direction::Arriving => (to, from, (from, to)),
+            Direction::Leaving => (from, to, (from, to)),
+        });
+        ends.filter(|(here, _, _)| ids.contains(here))
+            .map(|(_, other, (from, to))| {
+                let link = Link::new(LinkKind::Blocks, from.clone(), to.clone()).unwrap();
+                (link, other.clone())
+            })
+            .collect()
+    }
+
     fn asked(&self, frontier: &[DisplayStatus], hops: u8, limits: Limits) -> ProjectGraph {
         let query = ProjectGraphQuery {
             project: "p".parse().unwrap(),
@@ -96,31 +110,27 @@ impl ProjectGraphReads for Board {
             .collect())
     }
 
-    async fn neighbours(
+    async fn open_neighbours(
         &self,
         ids: &BTreeSet<TaskId>,
         direction: Direction,
         limit: usize,
-    ) -> Result<Neighbours, Infallible> {
-        let mut found = Neighbours::default();
-        for (from, to) in &self.blocks {
-            let (here, other) = match direction {
-                Direction::Arriving => (to, from),
-                Direction::Leaving => (from, to),
-            };
-            if !ids.contains(here) {
-                continue;
-            }
-            let link = Link::new(LinkKind::Blocks, from.clone(), to.clone()).unwrap();
-            if self.is_open(other) {
-                found.open.push(link);
-            } else {
-                found.closed.push((link, changed(other)));
-            }
-        }
-        found.open.truncate(limit);
-        found.closed.truncate(limit);
-        Ok(found)
+    ) -> Result<Vec<Link>, Infallible> {
+        let mut found = self.neighbours(ids, direction);
+        found.retain(|(_, other)| self.is_open(other));
+        Ok(found.into_iter().map(|(l, _)| l).take(limit).collect())
+    }
+
+    async fn closed_neighbours(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<(Link, Timestamp)>, Infallible> {
+        let mut found = self.neighbours(ids, direction);
+        found.retain(|(_, other)| !self.is_open(other));
+        let found = found.into_iter().map(|(l, other)| (l, changed(&other)));
+        Ok(found.take(limit).collect())
     }
 
     async fn parents(&self, ids: &BTreeSet<TaskId>) -> Result<Vec<Link>, Infallible> {
@@ -402,6 +412,101 @@ fn a_long_chain_in_the_project_is_counted_whole() {
         board.blocks(&format!("q-{n}"), &format!("p-{}", n * 4 + 1));
     }
     whole(&board, 2, 239);
+}
+
+/// Of a project with more open tasks than are listed, the rest is followed a link at a time;
+/// what is cut there is the project's own.
+#[test]
+fn a_chain_cut_in_the_project_itself_is_not_said_to_be_elsewhere() {
+    let mut board = Board::default();
+    board.task("p-1", Ready);
+    for n in 2..=100 {
+        board.task(&format!("p-{n}"), Waiting);
+        board.blocks(&format!("p-{}", n - 1), &format!("p-{n}"));
+    }
+    let limits = Limits {
+        tasks: 40,
+        links: 1000,
+    };
+    let graph = board.asked(&[Ready, Waiting], 0, limits);
+    assert!(graph.truncated && !graph.chains_truncated);
+}
+
+/// `p-100` blocks the next, and so on for `long` tasks, beside 190 links between twenty others,
+/// past the 50 that a read holds here.
+fn chain_beside_many_links(long: usize) -> ProjectGraph {
+    let mut board = Board::default();
+    board.task("p-100", Ready);
+    for n in 101..=100 + long {
+        board.task(&format!("p-{n}"), Waiting);
+        board.blocks(&format!("p-{}", n - 1), &format!("p-{n}"));
+    }
+    for from in 1..=20 {
+        board.task(&format!("p-{from}"), Waiting);
+        for to in from + 1..=20 {
+            board.blocks(&format!("p-{from}"), &format!("p-{to}"));
+        }
+    }
+    let limits = Limits {
+        tasks: 200,
+        links: 50,
+    };
+    board.asked(&[Ready], 2, limits)
+}
+
+/// The project's other links, past what one read holds, cost a count near the graph nothing.
+#[test]
+fn a_short_chain_is_counted_whole_beside_more_links_than_one_read_holds() {
+    let graph = chain_beside_many_links(10);
+    assert_eq!(of(&graph, "p-100").downstream_open, 10);
+    assert!(!graph.truncated && !graph.chains_truncated);
+}
+
+#[test]
+fn a_long_chain_beside_more_links_than_one_read_holds_is_said_to_be_cut() {
+    let graph = chain_beside_many_links(100);
+    assert!((ROUNDS..100).contains(&of(&graph, "p-100").downstream_open));
+    assert!(graph.truncated && !graph.chains_truncated);
+}
+
+#[test]
+fn more_links_elsewhere_than_one_read_holds_are_said_to_be_cut() {
+    let mut board = Board::default();
+    board
+        .task("p-1", Ready)
+        .task("q-1", Waiting)
+        .blocks("p-1", "q-1");
+    for n in 2..=7 {
+        board.task(&format!("q-{n}"), Waiting);
+        board.blocks("q-1", &format!("q-{n}"));
+    }
+    let limits = |links| Limits { tasks: 100, links };
+    let graph = board.asked(&[Ready], 0, limits(5));
+    assert!(graph.truncated && !graph.chains_truncated);
+    let graph = board.asked(&[Ready], 0, limits(6));
+    assert_eq!(of(&graph, "p-1").downstream_open, 7);
+    assert!(!graph.truncated);
+}
+
+/// A task whose links the read of the project's work was cut among is read again when it is
+/// needed: `p-3` here, two of whose three links came.
+#[test]
+fn a_task_whose_links_were_cut_short_is_read_again() {
+    let mut board = Board::default();
+    board.task("p-1", Ready).blocks("p-1", "p-2");
+    for n in 2..=8 {
+        board.task(&format!("p-{n}"), Waiting);
+    }
+    for (from, to) in [(2, 3), (2, 4), (2, 5), (3, 6), (3, 7), (3, 8)] {
+        board.blocks(&format!("p-{from}"), &format!("p-{to}"));
+    }
+    let limits = Limits {
+        tasks: 100,
+        links: 5,
+    };
+    let graph = board.asked(&[Ready], 0, limits);
+    assert_eq!(of(&graph, "p-1").downstream_open, 7);
+    assert!(!graph.truncated && !graph.chains_truncated);
 }
 
 #[test]

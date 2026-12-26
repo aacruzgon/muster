@@ -520,6 +520,25 @@ impl ProjectReads<'_> {
         found.sort_by(|a, b| (a.from(), a.to()).cmp(&(b.from(), b.to())));
         found
     }
+
+    /// The `blocks` links of `ids`, each with the task at its other end.
+    fn neighbours(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: muster_store::Direction,
+    ) -> StoreResult<Vec<(Link, &Task)>> {
+        let (here, other): (LinkEnd, LinkEnd) = match direction {
+            muster_store::Direction::Arriving => (Link::to, Link::from),
+            muster_store::Direction::Leaving => (Link::from, Link::to),
+        };
+        self.at(LinkKind::Blocks, ids, here)
+            .into_iter()
+            .map(|link| {
+                let end = self.state.read_task(other(&link))?;
+                Ok((link, end))
+            })
+            .collect()
+    }
 }
 
 #[expect(
@@ -552,27 +571,35 @@ impl muster_store::ProjectGraphReads for ProjectReads<'_> {
             .collect()
     }
 
-    async fn neighbours(
+    async fn open_neighbours(
         &self,
         ids: &BTreeSet<TaskId>,
         direction: muster_store::Direction,
         limit: usize,
-    ) -> StoreResult<muster_store::Neighbours> {
-        let (here, other): (LinkEnd, LinkEnd) = match direction {
-            muster_store::Direction::Arriving => (Link::to, Link::from),
-            muster_store::Direction::Leaving => (Link::from, Link::to),
-        };
-        let mut found = muster_store::Neighbours::default();
-        for link in self.at(LinkKind::Blocks, ids, here) {
-            let end = self.state.read_task(other(&link))?;
-            if end.status() == Status::Closed {
-                found.closed.push((link, end.updated_at));
-            } else {
-                found.open.push(link);
+    ) -> StoreResult<Vec<Link>> {
+        let mut found = Vec::new();
+        for (link, end) in self.neighbours(ids, direction)? {
+            if end.status() != Status::Closed {
+                found.push(link);
             }
         }
-        found.open.truncate(limit);
-        found.closed.truncate(limit);
+        found.truncate(limit);
+        Ok(found)
+    }
+
+    async fn closed_neighbours(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: muster_store::Direction,
+        limit: usize,
+    ) -> StoreResult<Vec<(Link, Timestamp)>> {
+        let mut found = Vec::new();
+        for (link, end) in self.neighbours(ids, direction)? {
+            if end.status() == Status::Closed {
+                found.push((link, end.updated_at));
+            }
+        }
+        found.truncate(limit);
         Ok(found)
     }
 

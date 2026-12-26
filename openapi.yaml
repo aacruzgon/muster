@@ -3787,8 +3787,9 @@ components:
         truncated:
           type: boolean
           description: |-
-            True when open tasks, or links between open tasks, may be missing: they didn't fit, or
-            the project has more open tasks than a graph holds. A `downstream_open` may then be low.
+            True when open tasks, or links between open tasks, may be missing: they didn't fit,
+            the project has more open tasks than a graph holds, or a count went past as many tasks, or
+            links, again. A `downstream_open` may then be low.
     ProjectGraphTask:
       type: object
       description: A task of a [`ProjectGraph`].

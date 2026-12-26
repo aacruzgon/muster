@@ -507,18 +507,24 @@ const JUDGED_IN_PROJECT: &str = judged!(
      ORDER BY priority, created_at, id LIMIT $page"
 );
 const JUDGED_BY_ID: &str = judged!("$ids");
-// The `blocks` links that arrive at `$ids`, then those that leave them: each first with an open
-// task at the other end, then with a closed one. Ordered before they are cut.
-const BLOCKS_ARRIVING: &str = "\
-    SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $ids<-blocks \
-    WHERE in.status != 'closed' ORDER BY from_key, to_key, id LIMIT $page; \
+// The `blocks` links that arrive at `$ids` or leave them, by whether the task at the other end is
+// open. Ordered before they are cut.
+const OPEN_ARRIVING: &str = "\
+    SELECT record::id(in) AS from_key, record::id(out) AS to_key \
+    FROM $ids<-blocks WHERE in.status != 'closed' \
+    ORDER BY from_key, to_key, id LIMIT $page";
+const OPEN_LEAVING: &str = "\
+    SELECT record::id(in) AS from_key, record::id(out) AS to_key \
+    FROM $ids->blocks WHERE out.status != 'closed' \
+    ORDER BY from_key, to_key, id LIMIT $page";
+const CLOSED_ARRIVING: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key, in.updated_at AS changed \
-    FROM $ids<-blocks WHERE in.status = 'closed' ORDER BY from_key, to_key, id LIMIT $page";
-const BLOCKS_LEAVING: &str = "\
-    SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $ids->blocks \
-    WHERE out.status != 'closed' ORDER BY from_key, to_key, id LIMIT $page; \
+    FROM $ids<-blocks WHERE in.status = 'closed' \
+    ORDER BY from_key, to_key, id LIMIT $page";
+const CLOSED_LEAVING: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key, out.updated_at AS changed \
-    FROM $ids->blocks WHERE out.status = 'closed' ORDER BY from_key, to_key, id LIMIT $page";
+    FROM $ids->blocks WHERE out.status = 'closed' \
+    ORDER BY from_key, to_key, id LIMIT $page";
 // `one_parent` holds each task to one row.
 const PARENTS: &str = "\
     SELECT record::id(in) AS from_key, record::id(out) AS to_key FROM $ids<-parent_of \
@@ -1394,36 +1400,49 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
         Ok(found)
     }
 
-    async fn neighbours(
+    async fn open_neighbours(
         &self,
         ids: &BTreeSet<TaskId>,
         direction: crate::Direction,
         limit: usize,
-    ) -> Result<crate::Neighbours, Fail> {
+    ) -> Result<Vec<Link>, Fail> {
         let sql = match direction {
-            crate::Direction::Arriving => BLOCKS_ARRIVING,
-            crate::Direction::Leaving => BLOCKS_LEAVING,
+            crate::Direction::Arriving => OPEN_ARRIVING,
+            crate::Direction::Leaving => OPEN_LEAVING,
         };
         let stmt = Stmt::new(sql)
             .bind(IDS, records(ids))
             .bind(PAGE, page_of(limit));
-        let mut res = self.tx.run(stmt).await?;
-        let open = rows(&mut res, 0)?
+        rows(&mut self.tx.run(stmt).await?, 0)?
             .into_iter()
             .map(|row| {
                 let row: EdgeRow = decode(row)?;
                 edge(LinkKind::Blocks, row.from_key, row.to_key)
             })
-            .collect::<Result<_, Fail>>()?;
-        let closed = rows(&mut res, 1)?
+            .collect()
+    }
+
+    async fn closed_neighbours(
+        &self,
+        ids: &BTreeSet<TaskId>,
+        direction: crate::Direction,
+        limit: usize,
+    ) -> Result<Vec<(Link, Timestamp)>, Fail> {
+        let sql = match direction {
+            crate::Direction::Arriving => CLOSED_ARRIVING,
+            crate::Direction::Leaving => CLOSED_LEAVING,
+        };
+        let stmt = Stmt::new(sql)
+            .bind(IDS, records(ids))
+            .bind(PAGE, page_of(limit));
+        rows(&mut self.tx.run(stmt).await?, 0)?
             .into_iter()
             .map(|row| {
                 let row: ClosedEdgeRow = decode(row)?;
                 let link = edge(LinkKind::Blocks, row.from_key, row.to_key)?;
                 Ok((link, row.changed))
             })
-            .collect::<Result<_, Fail>>()?;
-        Ok(crate::Neighbours { open, closed })
+            .collect()
     }
 
     async fn parents(&self, ids: &BTreeSet<TaskId>) -> Result<Vec<Link>, Fail> {
@@ -1488,7 +1507,7 @@ impl crate::ProjectGraphReads for ProjectReads<'_> {
     }
 }
 
-/// A row of [`BLOCKS_ARRIVING`] or [`BLOCKS_LEAVING`] whose other end is closed.
+/// A row of [`CLOSED_ARRIVING`] or [`CLOSED_LEAVING`].
 #[derive(Debug, Deserialize)]
 struct ClosedEdgeRow {
     from_key: (String, u32),

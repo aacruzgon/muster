@@ -43,14 +43,16 @@ fn neighbours_are_the_first_links_by_id_told_apart_by_the_other_ends_status() {
             ("uwb-2", Direction::Leaving),
         ] {
             let (hub, project) = (&BTreeSet::from([hub.parse().unwrap()]), &project);
-            let found = store
+            let (open, closed) = store
                 .read(|tx| async move {
                     let reads = ProjectReads {
                         tx: &tx,
                         project,
                         now: Timestamp::UNIX_EPOCH,
                     };
-                    let found = reads.neighbours(hub, direction, 8).await;
+                    let open = reads.open_neighbours(hub, direction, 8).await;
+                    let closed = reads.closed_neighbours(hub, direction, 8).await;
+                    let found = open.and_then(|open| Ok((open, closed?)));
                     (tx, found)
                 })
                 .await
@@ -59,8 +61,8 @@ fn neighbours_are_the_first_links_by_id_told_apart_by_the_other_ends_status() {
                 Direction::Arriving => link.from().number.get(),
                 Direction::Leaving => link.to().number.get(),
             };
-            let open: Vec<u32> = found.open.iter().map(other).collect();
-            let closed: Vec<u32> = found.closed.iter().map(|(link, _)| other(link)).collect();
+            let open: Vec<u32> = open.iter().map(other).collect();
+            let closed: Vec<u32> = closed.iter().map(|(link, _)| other(link)).collect();
             assert_eq!(open, Vec::from_iter(13..=20), "{direction:?}");
             assert_eq!(closed, Vec::from_iter(1..=8), "{direction:?}");
         }
