@@ -173,14 +173,21 @@ if [ -z "$workers" ]; then
   restored=$(new "Taken by a restore" x -p 1)
   lapsed=$(new "Its lease ran out" x -p 1)
   plain=$(new "An ordinary task" x)
-  picks() {  # every task fanout would hand out now, in order
-    REX_AGENT_HOME=$work/ra python3 -I -B - "$ra" "$key" <<'PY'
-import importlib.machinery, importlib.util, sys
+  picks() {  # picks [TASK=NAME]: every task fanout would hand out now, in order; first it gives
+    # back TASK if NAME, whose spawn failed, holds it
+    REX_AGENT_HOME=$work/ra python3 -I -B - "$ra" "$key" "$@" 2>> "$work/picks.log" <<'PY'
+import importlib.machinery, importlib.util, os, sys
 loader = importlib.machinery.SourceFileLoader("ra", sys.argv[1])
 ra = importlib.util.module_from_spec(importlib.util.spec_from_loader("ra", loader))
 loader.exec_module(ra)
 f = {"name": "t", "project": sys.argv[2], "workers": [], "skip": {}, "failed": {},
-     "options": {"label": [], "skip_label": list(ra.FANOUT_SKIP_LABELS), "spawn": []}}
+     "options": {"label": [], "skip_label": list(ra.FANOUT_SKIP_LABELS), "spawn": [],
+                 "agent": "claude"},
+     "unsure": dict(x.split("=") for x in sys.argv[3:])}
+if f["unsure"]:
+    os.makedirs(ra.fanout_dir("t"), exist_ok=True)
+    ra.fanout_give_back(f)
+    assert not f["unsure"], f["unsure"]
 got = []
 while True:
     task, why = ra.fanout_next(f, got)
@@ -204,14 +211,17 @@ PY
   while [ "$(date +%s)" -le $((held_until + 1)) ]; do sleep 1; done
   check "it is handed out once its lease would have ended ($plain's still runs)" \
     is "$(picks)" "$restored $lapsed (empty)"
+  muster --agent "fan-$lapsed" claim "$lapsed" > /dev/null
+  check "a claim a failed spawn left is given back" \
+    is "$(picks "$lapsed=fan-$lapsed")" "$restored $lapsed (empty)"
+  check "another agent's claim is left alone" is "$(picks "$plain=fan-$plain")" "$restored $lapsed (empty)"
   check "the decision was never handed out" is "$(status_of "$decision")" open
   exit
 fi
 
 # ---- with workers
 git init -q -b main "$work/$key" &&
-  git -C "$work/$key" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty \
-    --no-gpg-sign -m init || { fails=1; exit; }
+  git -C "$work/$key" commit -q --allow-empty -m init < /dev/null || { fails=1; exit; }
 brief='This is a test of the launcher that started you, on a scratch server. Do only what the task says, with plain `muster` commands. Change no files and make no commits.'
 finish='Run `muster note "$MUSTER_TASK" --kind progress --body "seen"`, then `muster close "$MUSTER_TASK" --report "done"`, and stop.'
 one=$(new "Close this task" "$finish" -p 0)
