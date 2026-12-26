@@ -39,6 +39,9 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
 const MAX_TASKS: usize = 10_000;
+/// Each is written on its own, and a file that creates 130,000 of them outlasts the store's
+/// deadline, holding its room meanwhile. N4 has 50 (docs/requirements.md).
+pub(super) const MAX_PROJECTS: usize = 1_000;
 /// One task or note writes one history entry, a link two, and a task's run and its decisions
 /// one each. Background readers use the
 /// compact feed, so a large import's quiet history is read only by an explicit stream.
@@ -192,6 +195,13 @@ impl Room {
     }
 }
 
+fn room_for_project(file: &ImportFile) -> Result<(), String> {
+    if file.projects.len() >= MAX_PROJECTS {
+        return Err(format!("an import takes at most {MAX_PROJECTS} projects"));
+    }
+    Ok(())
+}
+
 fn room_for_task(file: &ImportFile) -> Result<(), String> {
     if file.tasks.len() >= MAX_TASKS {
         return Err(format!("an import takes at most {MAX_TASKS} tasks"));
@@ -253,16 +263,19 @@ fn push(file: &mut ImportFile, line: usize, raw: &[u8], record: ExportLine) -> R
     match record {
         ExportLine::Unknown(fields) => return Err(format!("unknown record {}", fields["record"])),
         ExportLine::Procedure(p) => file.procedures.push((line, procedure(*p, raw)?)),
-        ExportLine::Project(p) => file.projects.push((
-            line,
-            Project {
-                key: p.key,
-                name: p.name,
-                repos: p.repos.into_iter().map(Into::into).collect(),
-                next_number: p.next_number,
-                created_at: p.created_at,
-            },
-        )),
+        ExportLine::Project(p) => {
+            room_for_project(file)?;
+            file.projects.push((
+                line,
+                Project {
+                    key: p.key,
+                    name: p.name,
+                    repos: p.repos.into_iter().map(Into::into).collect(),
+                    next_number: p.next_number,
+                    created_at: p.created_at,
+                },
+            ));
+        }
         ExportLine::Task(t) => {
             room_for_task(file)?;
             file.tasks.push((line, task(*t)?));
