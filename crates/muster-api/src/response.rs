@@ -367,14 +367,16 @@ pub struct ProjectGraph {
     pub links: Vec<LinkView>,
     /// True when open tasks, or links between open tasks, may be missing: they didn't fit,
     /// the project has more open tasks than a graph holds, a count went past as many tasks, or
-    /// links, again, or time ran out. A `downstream_open` may then be low.
+    /// links, again, or time ran out. A `downstream_open` may then be low. A graph cut because
+    /// time ran out can be cut elsewhere the next time, though the project hasn't changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// True when a chain through other projects took more reads, or more time, than it may. A
     /// `downstream_open` may then be low, but no task or link is missing for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chains_truncated: bool,
-    /// True when closed tasks or their links may have been left out.
+    /// True when closed tasks or their links may have been left out, and with them open tasks
+    /// that only a closed one leads to. No `downstream_open` is low for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_truncated: bool,
 }

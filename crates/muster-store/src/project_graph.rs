@@ -35,12 +35,14 @@ pub struct ProjectGraph {
     /// Open work, or a link between open tasks, may be missing, so a count of what a task holds
     /// up may be low: it didn't fit, the project has more open tasks than a graph holds, so
     /// that some of the frontier wasn't read, a count went past as many tasks, or links,
-    /// again, or time ran out ([`ProjectGraphReads::time_is_up`]).
+    /// again, or time ran out ([`ProjectGraphReads::time_is_up`]), which can cut the same
+    /// project elsewhere the next time.
     pub truncated: bool,
     /// A chain through other projects took more reads, or more time, than it may, so a count of
     /// what a task holds up may be low. No task or link is missing for it.
     pub chains_truncated: bool,
-    /// Closed tasks or their links may have been left out.
+    /// Closed tasks or their links may have been left out, and with them open tasks that only a
+    /// closed one leads to. No count of what a task holds up is low for it.
     pub closed_truncated: bool,
 }
 
