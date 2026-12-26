@@ -1390,21 +1390,10 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
             spans: vec![(name, Pen::bold(Ink::Fg)), (closed, Pen::new(Ink::Fg3))],
             task: band.epic.map(|e| e.id.clone()),
         });
-        let serves = |id: &TaskId| {
-            let of = f.nodes.get(id).and_then(|n| n.serves);
-            of.filter(|of| band.tasks.contains(of))
-        };
-        // One that serves a run comes right after the task it serves, which may serve another's.
-        let next = |of: Option<&TaskId>| {
-            let serving = band.tasks.iter().rev().filter(|id| serves(id) == of);
-            serving.copied().collect::<Vec<&TaskId>>()
-        };
-        let mut left = next(None);
-        while let Some(id) = left.pop() {
+        for id in after_served(&band.tasks, |id| f.nodes.get(id).and_then(|n| n.serves)) {
             if let Some(node) = f.nodes.get(id) {
                 text_node(m, f, node, room, &mut out);
             }
-            left.extend(next(Some(id)));
         }
         let folded = stack_lines(band, f.known).join(" · ");
         if !folded.is_empty() {
@@ -1430,6 +1419,28 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
     out
 }
 
+/// `tasks` in their order, but one that serves the run of another of them right after it, which
+/// may itself serve another's. It is worked out on every frame, so each task is asked once what
+/// it `serves`: a band can hold every task there is.
+fn after_served<'a>(
+    tasks: &[&'a TaskId],
+    mut serves: impl FnMut(&TaskId) -> Option<&'a TaskId>,
+) -> Vec<&'a TaskId> {
+    let here: BTreeSet<&TaskId> = tasks.iter().copied().collect();
+    let mut serving: BTreeMap<Option<&TaskId>, Vec<&'a TaskId>> = BTreeMap::new();
+    for id in tasks.iter().rev() {
+        let of = serves(id).filter(|of| here.contains(of));
+        serving.entry(of).or_default().push(id);
+    }
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut left = serving.remove(&None).unwrap_or_default();
+    while let Some(id) = left.pop() {
+        out.push(id);
+        left.extend(serving.remove(&Some(id)).unwrap_or_default());
+    }
+    out
+}
+
 fn draw_text(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options) -> u16 {
     let w = c.width();
     let room = w.saturating_sub(2);
@@ -1449,4 +1460,48 @@ fn draw_text(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options)
     let below = lines.len().saturating_sub(from + usize::from(rows));
     more_marker(c, 1, c.height().saturating_sub(2), room, below, false);
     most
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_core::TaskId;
+
+    use super::after_served;
+
+    fn id(n: usize) -> TaskId {
+        format!("mus-{}", n + 1).parse().expect("an id")
+    }
+
+    /// Each task comes right after the one it serves, at any depth, and one that serves a task
+    /// of another band keeps its place.
+    #[test]
+    fn a_task_is_listed_after_the_one_it_serves() {
+        let ids: Vec<TaskId> = (0..7).map(id).collect();
+        let tasks: Vec<&TaskId> = ids[..6].iter().collect();
+        let serves = [None, Some(4), None, Some(6), Some(2), Some(2)];
+        let order = after_served(&tasks, |t| {
+            let at = tasks.iter().position(|of| *of == t)?;
+            serves[at].map(|of| &ids[of])
+        });
+        let expected = [0, 2, 4, 1, 5, 3].map(|n| &ids[n]);
+        assert_eq!(order, expected);
+    }
+
+    /// Every frame of the text form works it out, over a band that can hold every task: what a
+    /// task serves is asked once a task, so twice the tasks cost twice as much, not four times.
+    #[test]
+    fn the_order_asks_of_each_task_once() {
+        for many in [500, 1000] {
+            let ids: Vec<TaskId> = (0..many).map(id).collect();
+            let tasks: Vec<&TaskId> = ids.iter().collect();
+            for serving in [false, true] {
+                let mut asked = 0;
+                let order = after_served(&tasks, |_| {
+                    asked += 1;
+                    (serving && asked > 1).then(|| &ids[many - 1])
+                });
+                assert_eq!((order.len(), asked), (many, many));
+            }
+        }
+    }
 }
