@@ -356,7 +356,12 @@ class GuardShellTest(launch.Base):
         self.assertIsNone(self.ra.kill_rule("muster run --task p-1 -- echo pkill x"))
         self.assertEqual(self.ra.kill_rule("muster --project p run --next -- pkill x"), "pkill/killall")
         self.assertIsNone(self.ra.kill_rule("muster search -- pkill x"))
+        self.assertEqual(self.ra.kill_rule("muster --agent w run -- pkill x"), "pkill/killall")
         self.assertIsNone(self.ra.kill_rule("muster search run -- pkill x"))
+
+    def test_only_rex_run_has_its_command_read(self):
+        self.assertEqual(self.ra.kill_rule("rex -S pc run --tab t -- pkill x"), "pkill/killall")
+        self.assertIsNone(self.ra.kill_rule("rex send block:b -- pkill x"))
 
     def test_ordinary_commands_and_mentions_pass(self):
         for command in ORDINARY:

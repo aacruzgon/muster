@@ -4641,8 +4641,7 @@ def persons_decision(command):
 def muster_force(command):
     """The `muster` command in COMMAND that has --force, as `muster close --force`, or None. It ends
     or changes a task that another agent holds, and needs only the machine token, which the CLI
-    reads for any process of this user (docs/security.md, "What your
-    own processes can do")."""
+    reads for any process of this user (docs/security.md, "What your own processes can do")."""
     for program, args in _muster_calls(command):
         if program and "--" in args:  # then text, or the command of `muster run`, read by itself
             args = args[:args.index("--")]
