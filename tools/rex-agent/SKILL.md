@@ -797,6 +797,12 @@ rex-agent spawn --account work [--require-quota] ...
   number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
+- **Workers never use `muster … --force`:** the guard refuses it from a Claude or agy worker, on any
+  task and against any server, and tells the worker to ask you. It ends or changes a task that
+  another agent holds with only the machine token, so it is yours or the user's. It reads the
+  command as the kill rule does, what `muster run -- …` runs included, and misses the same: a
+  script, or a `muster` that a variable or a shell function names. A Codex worker has no hook. It
+  stops a mistake, not a hostile agent (Muster's `docs/security.md`, "On one machine").
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't
