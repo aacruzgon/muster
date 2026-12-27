@@ -4755,8 +4755,9 @@ SHELL_TOOLS = ("Bash", "Monitor", "PowerShell")
 
 
 def guard(data):
-    """PreToolUse: refuse what a worker never does (_broken_rule), such as pattern kills, `muster
-    ... --force`, and merges in a pull-request-only repository (exit 2 blocks)."""
+    """PreToolUse and PreSkillShellCommand: refuse what a worker never does (_broken_rule), such as
+    pattern kills, `muster ... --force`, and merges in a pull-request-only repository (exit 2
+    blocks)."""
     if data.get("tool_name") not in SHELL_TOOLS:
         return
     command = (data.get("tool_input") or {}).get("command") or ""  # none: Monitor on a WebSocket
@@ -5787,7 +5788,7 @@ def cmd_agy_peers_refresh(a):
 
 def claude_has_hook(event):
     """Whether the installed Claude Code knows this hook EVENT (an unknown one could make it reject
-    the worker's settings). Cached per binary."""
+    the worker's settings, or open a warning dialog). Cached per binary."""
     exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     try:
         real = os.path.realpath(exe)

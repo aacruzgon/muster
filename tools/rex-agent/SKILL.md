@@ -768,10 +768,11 @@ rex-agent spawn --account work [--require-quota] ...
 - Never send input to your own pane, and never paste (`rex send`, `send --paste`) into a worker
   that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
 - **What the guard hook sees.** The rules below that say "the guard" are one worker-only hook,
-  `rex-agent hook guard`. In a Claude worker it gets the command of every tool that runs one, Bash
-  (in the background too), Monitor and PowerShell (`SHELL_TOOLS`), and, from Claude Code 2.1.332
-  on, a command that a skill runs as it loads (`PreSkillShellCommand`). A PowerShell command is
-  read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets `run_command`.
+  `rex-agent hook guard`. In a Claude worker it gets the command of every built-in tool that runs
+  one, Bash (in the background too), Monitor and PowerShell (`SHELL_TOOLS`), and, from Claude Code
+  2.1.332 on, a command that a skill runs as it loads (`PreSkillShellCommand`). A PowerShell
+  command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
+  `run_command`. An MCP tool that runs commands isn't seen, and a Codex worker has no hook.
 - **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
