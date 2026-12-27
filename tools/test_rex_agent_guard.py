@@ -354,7 +354,9 @@ class GuardShellTest(launch.Base):
     def test_what_muster_run_runs_is_read(self):
         self.assertEqual(self.ra.kill_rule("muster run --task p-1 -- pkill x"), "pkill/killall")
         self.assertIsNone(self.ra.kill_rule("muster run --task p-1 -- echo pkill x"))
+        self.assertEqual(self.ra.kill_rule("muster --project p run --next -- pkill x"), "pkill/killall")
         self.assertIsNone(self.ra.kill_rule("muster search -- pkill x"))
+        self.assertIsNone(self.ra.kill_rule("muster search run -- pkill x"))
 
     def test_ordinary_commands_and_mentions_pass(self):
         for command in ORDINARY:

@@ -801,8 +801,9 @@ rex-agent spawn --account work [--require-quota] ...
   task and against any server, and tells the worker to ask you. It ends or changes a task that
   another agent holds with only the machine token, so it is yours or the user's. It reads the
   command as the kill rule does, what `muster run -- …` runs included, and misses the same: a
-  script, or a `muster` that a variable or a shell function names. A Codex worker has no hook. It
-  stops a mistake, not a hostile agent (Muster's `docs/security.md`, "On one machine").
+  script, text piped into a shell, or a `muster` or `--force` that a variable, a substitution or a
+  shell function supplies. A Codex worker has no hook. It stops a mistake, not a hostile agent
+  (Muster's `docs/security.md`, "What your own processes can do").
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't

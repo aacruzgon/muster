@@ -241,7 +241,7 @@ The design left these open. The user decided on `ready` and on quiet hours on 20
 
 ## Security
 
-The server enforces the claim token, `--force` and the machine token, and takes agent names within a machine at their word, and `--force` needs only the machine token ([Security](security.md#on-one-machine)). Procedures change none of that. The `by` rules guard against mistakes, as claim tokens do, not against a hostile agent on a trusted machine:
+The server enforces the claim token, `--force` and the machine token, and takes agent names within a machine at their word. `--force` needs only the machine token ([Security](security.md#what-your-own-processes-can-do)). Procedures change none of that. The `by` rules guard against mistakes, as claim tokens do, not against a hostile agent on a trusted machine:
 
 | `by` | How `musterd` decides | What stops a mistake |
 | --- | --- | --- |

@@ -106,7 +106,7 @@ and blocks its own task with its token. An **orchestrator or a person** closes o
 `--force`, unblocks, reopens, closes tasks nobody holds, and closes epics by hand. **Anyone**
 creates, notes, links, defers an open task and blocks an open task. These are conventions:
 the server checks only the machine token, the claim token and `--force`, which any process of the
-user can use ([Security](https://github.com/aacruzgon/muster/blob/main/docs/security.md#on-one-machine)).
+user can use ([Security](https://github.com/aacruzgon/muster/blob/main/docs/security.md#what-your-own-processes-can-do)).
 `rex-agent` refuses `--force` to its Claude and Antigravity workers.
 
 ## Without Rex

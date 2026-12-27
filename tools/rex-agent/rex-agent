@@ -4492,7 +4492,10 @@ def _unwrap(cmd, wrappers=()):
                 out += _unwrap(_Command(seg[k + 1:end], cmd.subs), seen | {"find"})
                 k = end
             k += 1
-    elif prog in ("rex", "muster") and "--" in seg and "run" in seg[:seg.index("--")]:
+    elif "--" in seg and (
+            prog == "rex" and "run" in seg[:seg.index("--")]
+            or prog == "muster" and _positionals(seg[1:seg.index("--")],
+                                                 {"--agent", "--project"})[:1] == ["run"]):
         out += _unwrap(_Command(seg[seg.index("--") + 1:], cmd.subs), seen)
     elif _PYTHON.fullmatch(prog):  # the script it runs is a command too (`python3 rex-agent`)
         script = _python_script(seg)
@@ -4638,7 +4641,8 @@ def persons_decision(command):
 def muster_force(command):
     """The `muster` command in COMMAND that has --force, as `muster close --force`, or None. It ends
     or changes a task that another agent holds, and needs only the machine token, which the CLI
-    reads for any process of this user (docs/security.md, "On one machine")."""
+    reads for any process of this user (docs/security.md, "What your
+    own processes can do")."""
     for program, args in _muster_calls(command):
         if program and "--" in args:  # then text, or the command of `muster run`, read by itself
             args = args[:args.index("--")]

@@ -227,7 +227,7 @@ kind you want kept, plus `--notice step`), and see every live run with
 `--force` is for an orchestrator or a person, never a worker, on its own task or another's: a
 worker asks its orchestrator, and `rex-agent` refuses it to its Claude and Antigravity workers.
 The server can't tell them apart: `--force` needs only the machine token, which `muster` reads for
-any process of the user ([Security](https://github.com/aacruzgon/muster/blob/main/docs/security.md#on-one-machine)).
+any process of the user ([Security](https://github.com/aacruzgon/muster/blob/main/docs/security.md#what-your-own-processes-can-do)).
 
 ### Audit tasks
 

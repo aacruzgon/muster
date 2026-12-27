@@ -444,6 +444,7 @@ class GuardTest(Base):
 
     def test_an_agents_decision_and_every_other_command_pass(self):
         for command in ("muster decision answer p-1 2 --answer yes",
+                        "muster decision answer --answer yes p-1 2",
                         "muster decision raise p-1 --question 'Keep it?'",
                         "muster note p-1 --body 'muster decision answer p-1 1'",
                         "muster step pass p-1 audit --evidence head=1"):
