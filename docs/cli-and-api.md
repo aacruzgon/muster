@@ -212,6 +212,24 @@ muster run --next --project uwb --agent build-2 --block-on 3 -- ./do-the-work.sh
 - **Output.** Standard output is the command's: `muster run` writes only to stderr, one line when it has claimed (`muster run: claimed uwb-17 until T (epoch N), run 3f9c…`) and one when it has recorded the exit, and its problems, as JSON with `--json`. It has no `muster schema` entry, since it prints no document.
 - **Unix only**, like the rest of Muster ([Overview](overview.md#non-goals)): it relies on Unix signals and process groups.
 
+## The connection helper
+
+Opening a connection to a server on another machine costs a round trip, on every command. `muster helper` is a background process that keeps connections open and makes requests over them for the user's commands ([ADR 0011](decisions/0011-connection-helper.md)). There is one per user and machine. **It changes only how long a command takes**: output, JSON and exit codes are the same with it and without.
+
+- **Commands use it and start it by themselves.** A command that finds no helper starts one, detached, and makes its own request directly without waiting. The helper exits once no command has used it for 10 minutes.
+- **What goes through it:** ordinary requests to a server on another machine. The rest is always direct:
+  - a server on this machine: a Unix socket, `localhost`, or one of the machine's own addresses;
+  - `inbox --wait`, `import` and `export`;
+  - a command with `--token-fd` or `--token-socket`, which keep the token from the user's other processes;
+  - a request body over 8 MiB, and an HTTPS server while `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, since those certificates are the command's own.
+- **To turn it off:** `helper = "off"` in `config.toml` ([Operations](operations.md#configuration)), or `MUSTER_HELPER=off` for one command or shell. `MUSTER_HELPER` wins over the file, and takes `auto` (the default), `off` or `always`. `always` also uses the helper for a server on this machine reached over TCP, for tests and measurements. Any other value is bad input (exit 1).
+- **The CLI stays in charge.** It makes the request, its credentials and its idempotency key, and keeps the deadlines and retries of [Concurrency](concurrency.md#retries-and-timeouts). The helper makes one attempt and tells the command just before it writes to the server:
+  - **If it fails before that,** the server never saw the request, and the command makes it over its own connection within the same attempt. That covers a helper that is missing, dead, stopped, of another version or not safely set up. A command waits at most 0.1 seconds to connect to the helper, and 0.1 for it to answer.
+  - **If it fails after that,** the request may have been applied. The command treats it as it does its own lost connection: it sends it again under the same key, directly.
+- **The helper connects again** when the server closed a connection, as in a restart, and after the machine slept. It ends when the `muster` program is replaced, or when it can't connect to the server, and a later command starts another.
+
+`muster helper` can also be run by hand, to watch it or to try other times: `--verbose` prints a line on stderr for each request (method, path without its query, status, `new` or `reused` connection, time), `--idle 30s` sets how long it stays unused, and `--connection-idle 1m` how long it keeps an unused connection (6 minutes otherwise). A second helper exits 1, saying that one is already running.
+
 ## Search
 
 `muster search` answers from the full-text index `musterd` keeps itself, with tantivy ([Search index](search-index.md#the-search-route)), which reads text as the two `FULLTEXT` indexes on `task` and the one on `note` do ([Data model](data-model.md); [spike P0.2](spikes/p0-2.md)) and finds the same tasks. With no `search_index`, those indexes answer, as before:

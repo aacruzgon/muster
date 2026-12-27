@@ -1,6 +1,6 @@
 # Versioning and migrations
 
-Three versions move independently: the SurrealDB version, the schema version and the API version. Each is pinned, recorded, and reported by `muster doctor`, and each changes only through a deliberate step. Then an upgrade of one never surprises the others.
+Three versions move independently: the SurrealDB version, the schema version and the API version. Each is pinned, recorded, and reported by `muster doctor`, and each changes only through a deliberate step. Then an upgrade of one never surprises the others. A fourth, the [helper's protocol](#the-helpers-protocol), is between `muster` processes of one user on one machine, and concerns no one else.
 
 | Version | Pinned in | Changes when | Who's affected |
 | --- | --- | --- | --- |
@@ -56,3 +56,13 @@ A major version whose data conversion is one-way, as 3.x to 4.0 was, goes throug
 - A breaking change gets a `/v2` served beside `/v1` for at least one release, while `rex-agent` and scripts move over.
 - The server reports the oldest CLI version it supports (`Muster-Min-CLI-Version`), and an older CLI exits 7 saying so, in one line: `the server needs CLI X or newer, and this is Y`. `musterd` also reads the CLI's `Muster-CLI-Version` and refuses an older one's every request (426) before it reads or writes anything, so an old `claim` leaves nothing claimed and an old `create` makes no task ([#484](https://github.com/aacruzgon/muster/issues/484)). A request without that header, or with something in it that isn't a version, isn't judged: curl, scripts and generated clients are served as before. To update, run `cargo xtask deploy`: it updates both machines at once, so this should only happen to a machine that was off during a deploy, to a `muster-ui`, or to a `muster run` that was going ([Operations](operations.md#install-and-update)). A deploy installs `muster` and `musterd`, not `muster-ui`: an installed UI is rebuilt by hand, and until then it reports that the server needs a newer CLI. The version is the workspace's (`Cargo.toml`), so raising the minimum means raising that too. 0.2.0 is the first raise: an older CLI reads only the first page of a task's notes and events ([#463](https://github.com/aacruzgon/muster/issues/463)).
 - JSON output carries its own shape version (`"schema": "muster.task/1"`), so an agent's parser can check what it got.
+
+## The helper's protocol
+
+A command and [the connection helper](cli-and-api.md#the-connection-helper) may come from two versions of `muster`: a deploy replaces the program while the old helper runs. So their protocol has a version of its own, an integer, now 1 (`crates/muster/src/helper/ipc.rs`).
+
+- **The first line each way is the same in every version.** The command sends its version, `{"muster_helper":1}`. The helper answers with its own, whether it takes a call, and what it can do: `{"muster_helper":1,"ready":true,"capabilities":["attempt"]}`. Unknown fields and capabilities are ignored.
+- **The command sends its request, which holds credentials, only if the versions are equal,** the helper is ready and it has the capability the command needs. Otherwise the command goes directly. No version translates for another.
+- **Raise the version** for any change that the other side's older version would misread. Add a capability for something new that an older side can do without.
+- **An old helper doesn't stay.** At each greeting the helper checks whether its program's file was replaced, and if so takes no more calls and ends. Greetings it turns away don't count as use, so one that commands of another version keep finding still exits after 10 minutes.
+- **It isn't part of `/v1`,** and nothing outside `muster` may rely on it. The helper forwards the API's headers and bodies as they are, `Muster-CLI-Version` included, so the server judges the command's version and not the helper's.
