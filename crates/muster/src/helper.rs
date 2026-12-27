@@ -45,8 +45,9 @@ use crate::config::Environment;
 /// How long the helper stays with no command using it. Provisional.
 const IDLE_EXIT: Duration = Duration::from_mins(10);
 
-/// How long a connection to the server is kept with no request on it. Provisional: a little
-/// over the 5 minutes between a worker's renewals, so that one of those finds it open.
+/// How long after its last request a connection to the server may still be used. An older one is
+/// closed at the next request, not when the time comes. Provisional: a little over the 5 minutes
+/// between a worker's renewals, so that one of those finds it open.
 const CONNECTION_IDLE: Duration = Duration::from_mins(6);
 
 /// TCP keep-alive on a kept connection: the first probe after this long without traffic, then

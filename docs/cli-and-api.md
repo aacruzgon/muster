@@ -228,7 +228,7 @@ Opening a connection to a server on another machine costs a round trip, on every
   - **If it fails after that,** the request may have been applied. The command treats it as it does its own lost connection: it sends it again under the same key, directly.
 - **The helper connects again** when the server closed a connection, as in a restart, and after the machine slept. It ends when the `muster` program is replaced, or when it can't connect to the server, and a later command starts another.
 
-`muster helper` can also be run by hand, to watch it or to try other times: `--verbose` prints a line on stderr for each request (method, path without its query, status, `new` or `reused` connection, time), `--idle 30s` sets how long it stays unused, and `--connection-idle 1m` how long it keeps an unused connection (6 minutes otherwise). A second helper exits 1, saying that one is already running.
+`muster helper` can also be run by hand, to watch it or to try other times: `--verbose` prints a line on stderr for each request (method, path without its query, status, `new` or `reused` connection, time), `--idle 30s` sets how long it stays unused, and `--connection-idle 1m` how long after its last request a connection may still be reused (6 minutes otherwise). An older one is closed at the next request, or when the helper exits, not when that time comes. A second helper exits 1, saying that one is already running.
 
 ## Search
 
