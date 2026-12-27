@@ -204,7 +204,7 @@ pub struct HelperArgs {
     /// Exit once no command has used the helper for this long, such as `30s`; 10m when absent.
     #[arg(long, value_name = "TIME", value_parser = idle_time)]
     pub idle: Option<Duration>,
-    /// Close a connection to the server once no command has used it for this long; 6m when
+    /// Don't reuse a connection to the server that no command has used for this long; 6m when
     /// absent.
     #[arg(long, value_name = "TIME", value_parser = idle_time)]
     pub connection_idle: Option<Duration>,
@@ -2024,6 +2024,43 @@ mod tests {
             );
             assert!(!msg.contains(TOKEN), "{msg}");
         }
+    }
+
+    /// Every command that takes a descriptor flag is one that never uses the helper.
+    #[test]
+    fn a_token_by_descriptor_is_seen_on_every_command_that_takes_one() {
+        fn taking(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                for id in ["token_fd", "token_socket"] {
+                    if sub.get_arguments().any(|a| a.get_id() == id) {
+                        found.push(format!("{path} --{}", id.replace('_', "-")));
+                    }
+                }
+                taking(sub, &path, found);
+            }
+        }
+        let mut takers = Vec::new();
+        taking(&Cli::command(), "muster", &mut takers);
+        let more = |path: &str| match path {
+            "muster block" => "uwb-1 --on person --reason r",
+            "muster step pass" => "uwb-1 build",
+            "muster step fail" => "uwb-1 build --reason r",
+            "muster step head" => "uwb-1 --head 0123456789012345678901234567890123456789",
+            _ => "uwb-1",
+        };
+        for taker in &takers {
+            let (path, flag) = taker.rsplit_once(' ').unwrap();
+            let line = format!("{path} {}", more(path));
+            let by_descriptor = |line: &str| {
+                Cli::try_parse_from(line.split(' '))
+                    .unwrap_or_else(|e| panic!("{line}: {e}"))
+                    .token_by_descriptor()
+            };
+            assert!(by_descriptor(&format!("{line} {flag} 3")), "{taker}");
+            assert!(!by_descriptor(&line), "{line}");
+        }
+        assert!(takers.len() >= 15, "{takers:?}");
     }
 
     #[test]

@@ -28,7 +28,7 @@ const SLEPT: Duration = Duration::from_secs(5);
 /// The connections kept to one server.
 #[derive(Debug)]
 pub(super) struct Upstream {
-    /// How long one is kept with no request on it.
+    /// How long after its last request one may still be used.
     idle: Duration,
     kept: Option<Kept>,
 }
@@ -72,7 +72,7 @@ impl Upstream {
     }
 }
 
-/// An agent that keeps its connections for `idle`, and checks an HTTPS server's certificate
+/// An agent that uses no connection idle for longer than `idle`, and checks an HTTPS server's certificate
 /// against `roots`: the system's, but for a test's own CA.
 fn connecting(idle: Duration, roots: RootCerts) -> ureq::Agent {
     let config = agent_config(roots)
@@ -396,6 +396,47 @@ mod tests {
         let tls = own.config().tls_config();
         assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
         assert!(!tls.disable_verification());
+    }
+
+    /// The kept connections' own settings, which no test can wait for.
+    #[test]
+    fn connections_are_kept_and_probed_as_the_constants_say() {
+        let idle = Duration::from_secs(77);
+        let agent = Upstream::new(idle).agent("http://127.0.0.1:1");
+        let config = agent.config();
+        assert_eq!(config.max_idle_age(), idle);
+        assert_eq!(config.max_idle_connections(), MAX_IDLE_CONNECTIONS);
+        assert_eq!(config.max_idle_connections_per_host(), MAX_IDLE_CONNECTIONS);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = open(&listener.local_addr().unwrap(), None).unwrap();
+        let socket = SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), PROBE_AFTER);
+        assert_eq!(socket.tcp_keepalive_interval().unwrap(), PROBE_EVERY);
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), PROBES);
+    }
+
+    /// Nothing is sent for a command that has gone: it may have sent its request some other way.
+    #[test]
+    fn a_command_that_is_gone_has_nothing_sent_for_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/status", listener.local_addr().unwrap());
+        let agent = Upstream::new(Duration::from_mins(1)).agent("");
+        let (command, told) = UnixStream::pair().unwrap();
+        drop(told);
+        begin(command);
+        let request = ureq::http::Request::builder().uri(url);
+        let limits = Limits {
+            whole: Duration::from_secs(20),
+            connect: Duration::from_secs(20),
+        };
+        // Accepted and never answered: only a request that was sent would wait for that.
+        assert!(send_once(&agent, request, None, limits).is_err());
+        let did = end();
+        assert!(did.abandoned && !did.write);
+        let mut got = Vec::new();
+        listener.accept().unwrap().0.read_to_end(&mut got).unwrap();
+        assert!(got.is_empty(), "{got:?}");
     }
 
     #[test]
