@@ -4748,12 +4748,18 @@ def _broken_rule(command, cwd):
     return None
 
 
+# Claude Code's tools that run a shell command, each with its text in `command`. Since 2.1.314 a
+# `Bash` matcher also gets Monitor's, as a Bash call; before, only a matcher that names Monitor did
+# (https://code.claude.com/docs/en/hooks, "Match Monitor commands"). PowerShell is opt-in.
+SHELL_TOOLS = ("Bash", "Monitor", "PowerShell")
+
+
 def guard(data):
     """PreToolUse: refuse what a worker never does (_broken_rule), such as pattern kills, `muster
     ... --force`, and merges in a pull-request-only repository (exit 2 blocks)."""
-    if data.get("tool_name") != "Bash":
+    if data.get("tool_name") not in SHELL_TOOLS:
         return
-    command = (data.get("tool_input") or {}).get("command", "")
+    command = (data.get("tool_input") or {}).get("command") or ""  # none: Monitor on a WebSocket
     reason = guard_reason(command, data.get("cwd"))
     if reason:
         sys.stderr.write(reason + "\n")
@@ -5779,9 +5785,9 @@ def cmd_agy_peers_refresh(a):
     agy_refresh_peers_cache(a.hooks_dir)
 
 
-def claude_has_stop_failure():
-    """Whether the installed Claude Code knows the StopFailure hook (an unknown hook event could
-    make it reject the worker's settings). Cached per binary."""
+def claude_has_hook(event):
+    """Whether the installed Claude Code knows this hook EVENT (an unknown one could make it reject
+    the worker's settings). Cached per binary."""
     exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     try:
         real = os.path.realpath(exe)
@@ -5790,18 +5796,20 @@ def claude_has_stop_failure():
         return False
     cache_file = os.path.join(HOME, "claude-features.json")
     cache = read_json(cache_file, {}) or {}
-    key = "%s:%d:%d" % (real, st.st_size, int(st.st_mtime))
+    binary = "%s:%d:%d:" % (real, st.st_size, int(st.st_mtime))
+    key = binary + event
     if key in cache:
         return bool(cache[key])
     import mmap
     try:
         with open(real, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            found = mm.find(b"StopFailure") >= 0
+            found = mm.find(event.encode()) >= 0
     except (OSError, ValueError):
         return False
     try:
         os.makedirs(HOME, exist_ok=True)
-        write_json(cache_file, {key: found})
+        write_json(cache_file, dict({k: v for k, v in cache.items() if k.startswith(binary)},
+                                    **{key: found}))
     except OSError:
         pass
     return found
@@ -5818,7 +5826,7 @@ def worker_settings(audit=False):
                       # Fires once the pane is past its trust prompts: a resumed worker's
                       # held messages are handed over then (#242).
                       "SessionStart": [hook("session-start")],
-                      "PreToolUse": [dict(matcher="Bash", **hook("guard")),
+                      "PreToolUse": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard")),
                                      dict(matcher="Agent|Task|Workflow", **hook("subagent"))],
                       # What ends a subagent (subagent_update): the Agent call's result, the
                       # subagent's hand-back, TaskStop, or its stop. Claude Code 2.1.348 fires no
@@ -5828,7 +5836,11 @@ def worker_settings(audit=False):
                       + ([dict(matcher="Bash", **hook("pushed"))] if audit else []),
                       "PostToolUseFailure": [dict(matcher="Agent|Task", **hook("subagent-done"))],
                       "SubagentStop": [hook("subagent-stop")],
-                      **({"StopFailure": [hook("stop-failure")]} if claude_has_stop_failure() else {})},
+                      # A shell command that a skill or a command runs as it loads: no
+                      # PreToolUse hook sees it, and this event has the same input (2.1.332).
+                      **({"PreSkillShellCommand": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard"))]}
+                         if claude_has_hook("PreSkillShellCommand") else {}),
+                      **({"StopFailure": [hook("stop-failure")]} if claude_has_hook("StopFailure") else {})},
             # Messages from the orchestrator and peers go straight in, never held behind an
             # approval dialog.
             "crossSessionInbound": "accept",
