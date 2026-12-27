@@ -6,6 +6,7 @@
 //! changed by building the command.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -192,6 +193,34 @@ pub enum Command {
     Doctor,
     /// Print the JSON Schema of a command's `--json` output.
     Schema(SchemaArgs),
+    /// Keep a connection to the server open for other `muster` commands, until none has used it
+    /// for a while. Commands start it by themselves; it needn't be run by hand.
+    Helper(HelperArgs),
+}
+
+/// `muster helper`.
+#[derive(Debug, Args)]
+pub struct HelperArgs {
+    /// Exit once no command has used the helper for this long, such as `30s`; 10m when absent.
+    #[arg(long, value_name = "TIME", value_parser = idle_time)]
+    pub idle: Option<Duration>,
+    /// Close a connection to the server once no command has used it for this long; 6m when
+    /// absent.
+    #[arg(long, value_name = "TIME", value_parser = idle_time)]
+    pub connection_idle: Option<Duration>,
+    /// Print a line on stderr for each request: its method and path, how it ended, whether the
+    /// connection was new or reused, and the time it took.
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+/// A time above zero and up to a day, such as `90s`.
+fn idle_time(s: &str) -> Result<Duration, String> {
+    s.parse::<jiff::SignedDuration>()
+        .ok()
+        .and_then(|time| Duration::try_from(time).ok())
+        .filter(|time| !time.is_zero() && *time <= Duration::from_hours(24))
+        .ok_or_else(|| "a time from 1ms to 24h, such as 30s".to_owned())
 }
 
 /// `muster ready`.
@@ -1082,6 +1111,25 @@ impl Cli {
         env: &EnvClaim,
     ) -> Result<Self, clap::Error> {
         Self::try_parse_from(args)?.with_env_claim(env)
+    }
+
+    /// Whether the claim token came, or is to go, over a descriptor (`--token-fd`,
+    /// `--token-socket`), which hides it from the user's other processes.
+    pub(crate) fn token_by_descriptor(&self) -> bool {
+        let (fd, socket) = match &self.command {
+            Command::Close(a) => (a.holder.token_fd, a.holder.token_socket),
+            Command::Block(a) => (a.holder.token_fd, a.holder.token_socket),
+            Command::Renew(a) => (a.token.token_fd, a.token.token_socket),
+            Command::Release(a) => (a.token.token_fd, a.token.token_socket),
+            Command::Claim(a) => (None, a.token_socket),
+            Command::Step(
+                StepCommand::Pass(StepPassArgs { token, .. })
+                | StepCommand::Fail(StepFailArgs { token, .. })
+                | StepCommand::Head(StepHeadArgs { token, .. }),
+            ) => (token.token_fd, token.token_socket),
+            _ => (None, None),
+        };
+        fd.or(socket).is_some()
     }
 
     fn with_env_claim(mut self, env: &EnvClaim) -> Result<Self, clap::Error> {

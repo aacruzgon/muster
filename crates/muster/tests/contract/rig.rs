@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,10 +27,17 @@ use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
 use musterd::config::Config;
 use musterd::{AppState, Backoff, serve, start_store};
 
+use super::ending::end_helpers;
+
 /// The machine token the rig's machine, `mac`, presents.
 pub(crate) const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
 const OWNER: UserId = UserId(1001);
 const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
+
+/// Whether the commands' requests go through the connection helper. These tests are built twice,
+/// as `contract` and as `contract_helper`, and must hold in both.
+pub(crate) const THROUGH_HELPER: bool =
+    matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"contract_helper");
 
 /// What one run of the binary did.
 #[derive(Debug)]
@@ -92,7 +99,22 @@ pub(crate) struct Rig {
     server: String,
     clock: MemClock,
     store: Backend,
+    /// The helper the commands go through, with [`THROUGH_HELPER`].
+    helper: Option<Child>,
     home: tempfile::TempDir,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(helper) = &mut self.helper {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            // One that couldn't connect, as to a server that isn't there, has ended, and a later
+            // command has started another.
+            let config = self.home.path().join("muster");
+            end_helpers(&self.state().join("muster/helper"), &config);
+        }
+    }
 }
 
 impl Rig {
@@ -159,16 +181,57 @@ impl Rig {
         addr: SocketAddr,
         store: Backend,
     ) -> Self {
-        let rig = Self {
+        let mut rig = Self {
             _runtime: runtime,
             server: format!("http://{addr}"),
             clock,
             store,
+            helper: None,
             home: tempfile::tempdir().unwrap(),
         };
         rig.point_at(&rig.server, MACHINE_TOKEN);
         std::fs::create_dir_all(rig.work()).unwrap();
+        if THROUGH_HELPER {
+            rig.start_helper();
+        }
         rig
+    }
+
+    /// Where a command that is given this rig's home, and nothing else, finds its helper: the
+    /// rig's own, whatever environment a test runs the command in.
+    fn state(&self) -> PathBuf {
+        self.home.path().join(".local/state")
+    }
+
+    /// Starts the helper of this rig's home and waits until it listens.
+    fn start_helper(&mut self) {
+        let log = std::fs::File::create(self.home.path().join("helper.log")).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_muster"))
+            .args(["helper", "--verbose"])
+            .env_clear()
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .env("HOME", self.home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.helper = Some(child);
+        let socket = self.state().join("muster/helper/helper.sock");
+        let began = std::time::Instant::now();
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(began.elapsed() < Duration::from_mins(1), "no helper");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The requests the helper has forwarded, a line each.
+    pub(crate) fn forwarded(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.path().join("helper.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Writes a lease warning and a `health` notice into `agent`'s inbox, as the notifier
@@ -221,7 +284,15 @@ impl Rig {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("config.toml"),
-            format!("server = \"{server}\"\nmachine = \"mac\"\n"),
+            format!(
+                "server = \"{server}\"\nmachine = \"mac\"\n{}",
+                // The rig's servers are on loopback, which goes directly otherwise.
+                if THROUGH_HELPER {
+                    "helper = \"always\"\n"
+                } else {
+                    ""
+                }
+            ),
         )
         .unwrap();
         let file = dir.join("token");
@@ -318,6 +389,10 @@ impl Rig {
             } else {
                 command.env(name, value);
             }
+        }
+        if THROUGH_HELPER && env.iter().any(|(name, _)| *name == "HOME") {
+            // Still this rig's helper, which nothing else would end.
+            command.env("XDG_STATE_HOME", self.state());
         }
         let mut child = command
             .current_dir(self.work())
@@ -605,4 +680,27 @@ fn the_rigs_binary_gets_none_of_the_test_processs_environment() {
         );
     }
     assert!(names.contains(&"MUSTER_TASK"), "{names:?}");
+}
+
+/// What the two builds of these tests differ in: every request of a command goes through the
+/// helper in one, and none does in the other.
+#[test]
+fn the_requests_go_through_the_helper_in_the_build_that_says_so() {
+    let rig = Rig::new();
+    rig.add_project("uwb");
+    rig.create("uwb", "a task");
+    let forwarded = rig.forwarded();
+    let ways: Vec<&str> = forwarded
+        .iter()
+        .map(|line| line.rsplit_once(' ').unwrap().0)
+        .collect();
+    if THROUGH_HELPER {
+        assert_eq!(
+            ways,
+            ["POST /v1/projects 201 new", "POST /v1/tasks 201 reused"]
+        );
+    } else {
+        assert!(ways.is_empty(), "{ways:?}");
+        assert!(!rig.state().exists(), "a helper was started");
+    }
 }

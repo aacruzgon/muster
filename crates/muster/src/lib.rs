@@ -9,6 +9,8 @@
 //! - [`client`] is the blocking HTTP client: timeouts, retries with idempotency keys,
 //!   problems as errors.
 //! - [`commands`] has one module per command, and the dispatch to them.
+//! - `helper` is the process that keeps a connection to the server open between commands, and
+//!   the CLI's side of it.
 //! - [`error`] is the one error type, and the one place it becomes an exit code.
 //!
 //! The CLI is synchronous and owns no runtime: it starts in under 20 ms (N9).
@@ -18,6 +20,8 @@ pub mod client;
 pub mod commands;
 pub mod config;
 pub mod error;
+#[cfg(unix)]
+mod helper;
 mod token_fd;
 
 use std::ffi::OsString;

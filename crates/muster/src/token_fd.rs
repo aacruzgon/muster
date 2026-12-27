@@ -481,7 +481,7 @@ fn send_socket(m: i32, theirs: &std::os::fd::OwnedFd) -> Result<(), TokenFdError
 /// rest of its life (an `exec` would make it dumpable again; the commands that read a
 /// token start none that get it). It also leaves no core dump.
 #[cfg(target_os = "linux")]
-fn hide() -> Result<(), TokenFdError> {
+pub(crate) fn hide() -> Result<(), TokenFdError> {
     nix::sys::prctl::set_dumpable(false)
         .map_err(|e| TokenFdError::NotHidden(io::Error::from(e).kind()))
 }
@@ -492,7 +492,7 @@ fn hide() -> Result<(), TokenFdError> {
     clippy::unnecessary_wraps,
     reason = "the same signature as Linux's, which can fail"
 )]
-fn hide() -> Result<(), TokenFdError> {
+pub(crate) fn hide() -> Result<(), TokenFdError> {
     Ok(())
 }
 
