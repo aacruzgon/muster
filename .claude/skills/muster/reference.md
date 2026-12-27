@@ -46,7 +46,8 @@ of a Muster export refuses it, since the file names its projects
 - **The connection:** requests to a server on another machine go through a background
   `muster helper`, which the first command starts and which exits after 10 minutes unused. It
   only saves time: output and exit codes are the same without it, and a command that can't use
-  it goes directly. Leave it running. `MUSTER_HELPER=off` turns it off
+  it goes directly. When its connection has died unnoticed and the server is gone too, exit 6
+  comes after 5 seconds, not 3. Leave it running. `MUSTER_HELPER=off` turns it off
   ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#the-connection-helper)).
 
 ## Commands

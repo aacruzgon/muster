@@ -106,7 +106,9 @@ pub struct Policy {
     pub deadline: Duration,
     /// The longest the CLI keeps trying to connect while no attempt has reached the
     /// server (N7: a server that can't be connected to is exit 6 within 3 s). It bounds
-    /// resolving and connecting only. Once an attempt has connected, `deadline` rules.
+    /// resolving and connecting only. Once an attempt has connected, `deadline` rules, and
+    /// so it does once the helper wrote the request to a connection it had kept, though that
+    /// had died and the server is gone (N7's exception): the request may have arrived.
     pub unreachable: Duration,
     /// The pause between attempts, jittered by half either way.
     pub backoff: Duration,

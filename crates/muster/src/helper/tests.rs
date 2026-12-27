@@ -443,6 +443,75 @@ fn a_write_whose_answer_is_lost_is_reported_as_without_the_helper() {
     assert_eq!(through, lost(false));
 }
 
+/// N7 and its one exception. A server that can't be connected to is given up on after 3 s, and
+/// only a request the helper wrote to a kept connection that had died unnoticed gets the whole
+/// 5 s: it may have arrived.
+#[test]
+fn only_a_dead_kept_connection_outlasts_the_limit_for_an_unreachable_server() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Kept {
+        /// Open, but nobody reads it, as when the network dropped it.
+        Dead,
+        /// Closed by the server, as when `musterd` stops.
+        Closed,
+        /// None: the command has no helper.
+        None,
+    }
+
+    let default = Policy::default();
+    assert_eq!(default.unreachable, Duration::from_secs(3));
+    assert_eq!(default.deadline, Duration::from_secs(5));
+    // The same two limits, shorter.
+    let policy = Policy {
+        attempt: Duration::from_millis(500),
+        connect: Duration::from_millis(200),
+        unreachable: Duration::from_millis(600),
+        deadline: Duration::from_millis(1500),
+        ..default
+    };
+    for (kept, limit) in [
+        (Kept::Dead, policy.deadline),
+        (Kept::Closed, policy.unreachable),
+        (Kept::None, policy.unreachable),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Answers one request, and takes no other connection.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nMuster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\nContent-Length: 2\r\n\r\n{}";
+            stream.write_all(answer).unwrap();
+            stream
+        });
+        let home = Home::new(&url);
+        let _served = (kept != Kept::None).then(|| home.serve(options()));
+        let client = |policy| match kept {
+            Kept::None => direct(&url, policy),
+            _ => home.client(&url, policy),
+        };
+        read(&client(patient()));
+        let stream = server.join().unwrap();
+        let _open = (kept == Kept::Dead).then_some(stream);
+        let began = Instant::now();
+        let e = note(&client(policy)).unwrap_err();
+        let took = began.elapsed();
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{kept:?}");
+        let ClientError::Unreachable { deadline, .. } = &e else {
+            panic!("{kept:?}: {e:?}");
+        };
+        assert_eq!(*deadline, limit, "{kept:?}");
+        // It used that time, less the last pause.
+        assert!(took + policy.backoff * 3 / 2 >= limit, "{kept:?}: {took:?}");
+    }
+}
+
 #[test]
 fn failures_of_the_answer_itself_read_the_same_through_the_helper() {
     // Over ureq's 10 MiB.
@@ -938,6 +1007,47 @@ fn a_relay_is_for_a_remote_server_unless_it_is_asked_for() {
     assert!(!relay("http://192.0.2.1:7070", Auto, &nowhere));
 }
 
+/// Writes a lock as a helper that started `ago` left it, but with this mode.
+fn write_lock(place: &Place, mode: u32, ago: Duration) {
+    // One from before may not be writable.
+    let _ = fs::remove_file(place.lock());
+    fs::write(place.lock(), "1\n").unwrap();
+    fs::set_permissions(place.lock(), fs::Permissions::from_mode(mode)).unwrap();
+    File::options()
+        .write(true)
+        .open(place.lock())
+        .unwrap()
+        .set_modified(SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// A helper that can't take its lock fails at once, so no command starts one.
+#[test]
+fn no_helper_is_started_while_its_lock_is_one_it_would_refuse() {
+    let old = START_PAUSE * 2;
+    let home = Home::new("http://192.0.2.1:1");
+    assert!(home.place().may_start(), "no directory yet");
+    let place = home.make_directory();
+    assert!(place.may_start(), "no lock yet");
+    write_lock(&place, 0o600, old);
+    assert!(place.may_start());
+    write_lock(&place, 0o600, Duration::ZERO);
+    assert!(!place.may_start(), "another has just started");
+    for mode in [0o644, 0o660, 0o400] {
+        write_lock(&place, 0o600, old);
+        fs::set_permissions(place.lock(), fs::Permissions::from_mode(mode)).unwrap();
+        assert!(!place.may_start(), "{mode:o}");
+    }
+    write_lock(&place, 0o600, old);
+    let real = place.dir.join("real");
+    fs::rename(place.lock(), &real).unwrap();
+    symlink(&real, place.lock()).unwrap();
+    assert!(!place.may_start(), "a symbolic link");
+    fs::remove_file(place.lock()).unwrap();
+    fs::create_dir(place.lock()).unwrap();
+    assert!(!place.may_start(), "a directory");
+}
+
 /// What a helper is started with: its one argument, and no variable but the directories.
 #[test]
 fn a_helper_is_started_once_and_with_nothing_secret() {
@@ -970,16 +1080,13 @@ fn a_helper_is_started_once_and_with_nothing_secret() {
     fs::remove_file(&out).unwrap();
     read(&client);
     let place = home.make_directory();
-    fs::write(place.lock(), "").unwrap();
-    assert!(place.started_lately());
+    write_lock(&place, 0o600, Duration::ZERO);
     read(&home.client(&server.url(), patient()));
-    // Once the lock is old, one does, which shows the two before had time to.
-    File::options()
-        .write(true)
-        .open(place.lock())
-        .unwrap()
-        .set_modified(SystemTime::now() - START_PAUSE * 2)
-        .unwrap();
+    // Nor does one that finds a lock no helper would take, however old.
+    write_lock(&place, 0o644, START_PAUSE * 2);
+    read(&home.client(&server.url(), patient()));
+    // With an old lock that is right, one does, which shows the three before had time to.
+    write_lock(&place, 0o600, START_PAUSE * 2);
     read(&home.client(&server.url(), patient()));
     until("another started", || out.exists());
     assert_eq!(

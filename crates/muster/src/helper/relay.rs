@@ -130,7 +130,7 @@ impl Relay {
 
     /// Starts a helper and doesn't wait for it. The one that gets the lock stays.
     fn start(&self) {
-        if self.started.swap(true, Ordering::Relaxed) || self.place.started_lately() {
+        if self.started.swap(true, Ordering::Relaxed) || !self.place.may_start() {
             return;
         }
         let child = Command::new(&self.program)

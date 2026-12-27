@@ -153,6 +153,11 @@ fn is_private(found: &fs::Metadata, mode: u32) -> bool {
     found.uid() == nix::unistd::geteuid().as_raw() && found.mode() & 0o777 == mode
 }
 
+/// Whether `found` is a file as the helper makes its lock.
+fn is_private_file(found: &fs::Metadata) -> bool {
+    found.is_file() && is_private(found, 0o600)
+}
+
 /// Whether the process at the other end of `stream` is this user's.
 fn is_same_user(stream: &UnixStream) -> bool {
     #[cfg(target_os = "linux")]
@@ -205,14 +210,21 @@ impl Place {
         }
     }
 
-    /// Whether a helper started so lately that another isn't to be started yet. The helper
-    /// writes its lock as it starts, and at no other time.
-    fn started_lately(&self) -> bool {
-        fs::symlink_metadata(self.lock())
-            .and_then(|lock| lock.modified())
+    /// Whether a helper is to be started, by what its lock says. Not when the lock isn't one the
+    /// helper would take: each would fail as it starts, without a mark for the next command to
+    /// find. And not when another started within [`START_PAUSE`]: the helper writes its lock as
+    /// it starts, and at no other time.
+    fn may_start(&self) -> bool {
+        let lock = match fs::symlink_metadata(self.lock()) {
+            Ok(lock) => lock,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        };
+        let lately = lock
+            .modified()
             .ok()
             .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .is_some_and(|ago| ago < START_PAUSE)
+            .is_some_and(|ago| ago < START_PAUSE);
+        is_private_file(&lock) && !lately
     }
 
     /// Makes the directory if it isn't there, and takes the exclusive lock, which holds this
@@ -242,7 +254,7 @@ impl Place {
             .open(&path)
             .map_err(setup(&path))?;
         let found = lock.metadata().map_err(setup(&path))?;
-        if !found.is_file() || !is_private(&found, 0o600) {
+        if !is_private_file(&found) {
             return Err(HelperError::Lock(path));
         }
         match lock.try_lock() {
