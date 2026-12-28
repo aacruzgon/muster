@@ -103,6 +103,8 @@ pub(crate) struct Hooked {
     pub(crate) build_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// What runs in an import's transaction, before it writes.
     pub(crate) during_import: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// What runs when a task is created, before the store writes it.
+    pub(crate) during_create: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Whether a build's read is waiting at the gate.
     pub(crate) build_held: std::sync::atomic::AtomicBool,
     /// How many of the next reads of tasks' text (`task_texts`) fail, as SurrealDB past its
@@ -198,6 +200,7 @@ impl Hooked {
             imported: Mutex::new(BTreeSet::new()),
             build_gate: Mutex::new(None),
             during_import: Mutex::new(None),
+            during_create: Mutex::new(None),
             build_held: std::sync::atomic::AtomicBool::new(false),
             failing_texts: Mutex::new(0),
             failing_feed_start: std::sync::atomic::AtomicBool::new(false),
@@ -416,6 +419,13 @@ impl Store for Hooked {
         task: NewTask,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
+        if let Some(look) = &*self
+            .during_create
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            look();
+        }
         self.inner.create_task(ctx, task, respond).await
     }
     async fn edit_task(

@@ -4,8 +4,8 @@
 //! `OPERATIONS`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -34,6 +34,7 @@ mod indexed;
 mod reads;
 mod validation;
 mod versions;
+mod write_memory;
 mod writes;
 
 const OWNER: UserId = UserId(1001);

@@ -648,6 +648,7 @@ pub struct AppState<S> {
     searches: Arc<routes::SearchGate>,
     pages: Arc<routes::PageGate>,
     imports: Arc<routes::ImportGate>,
+    writes: Arc<routes::WriteGate>,
     search: Arc<search_index::Indexer>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -668,6 +669,7 @@ impl<S> Clone for AppState<S> {
             searches: Arc::clone(&self.searches),
             pages: Arc::clone(&self.pages),
             imports: Arc::clone(&self.imports),
+            writes: Arc::clone(&self.writes),
             search: Arc::clone(&self.search),
             stopping: Arc::clone(&self.stopping),
         }
@@ -701,6 +703,7 @@ impl<S> AppState<S> {
             searches: Arc::default(),
             pages: Arc::default(),
             imports: Arc::default(),
+            writes: Arc::default(),
             search,
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
@@ -791,6 +794,11 @@ impl<S> AppState<S> {
         &self.imports
     }
 
+    /// What bounds the memory of all other writes together.
+    pub(crate) fn writes(&self) -> &routes::WriteGate {
+        &self.writes
+    }
+
     /// The shared vitals.
     pub fn vitals(&self) -> &Arc<Vitals> {
         &self.vitals
@@ -840,7 +848,10 @@ where
         .method_not_allowed_fallback(method_not_allowed)
         // Inside authentication, so an unauthorized caller is told only that.
         .layer(middleware::from_fn(compression::refuse_unknown_codings))
-        .layer(middleware::from_fn(refuse_old_cli))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_old_cli::<S>,
+        ))
         .layer(middleware::from_fn_with_state(
             auth,
             auth::authenticate::<W>,
@@ -1138,21 +1149,22 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// The most of a refused request's body that is read: a `/v1` body's own cap.
-const REFUSED_BODY: usize = 4 << 20;
-
 /// Refuses a `muster` CLI older than [`MIN_CLI_VERSION`] before anything is read or written
 /// (426, exit 7). The CLI checks the minimum itself only once it has the answer, which is
 /// too late for a claim or a create. Only a request whose `Muster-CLI-Version` is a version
 /// is judged: one without the header (curl, a script, a generated client) or with something
 /// else in it is served.
-async fn refuse_old_cli(request: Request, next: Next) -> Response {
+async fn refuse_old_cli<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let theirs = header_text(request.headers(), HEADER_CLI_VERSION).and_then(CliVersion::parse);
     match (theirs, CliVersion::parse(MIN_CLI_VERSION)) {
         (Some(theirs), Some(min)) if theirs < min => {
-            // Read before the answer: a client still sending a large body would otherwise
+            // Taken before the answer: a client still sending a large body would otherwise
             // see the connection close instead of the refusal.
-            let _ = axum::body::to_bytes(request.into_body(), REFUSED_BODY).await;
+            state.writes().discard(request.into_body()).await;
             ApiError::new(Exit::VersionMismatch, cli_too_old(&min, &theirs)).into_response()
         }
         _ => next.run(request).await,
