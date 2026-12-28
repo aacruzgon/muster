@@ -83,6 +83,8 @@ class Base(launch.Base):
         if self.down:
             return subprocess.CompletedProcess(args, 6, "", "unreachable")
         if words[0] == "show":
+            if words[1] not in self.tasks:
+                return subprocess.CompletedProcess(args, 2, "", "not found")
             t = self.tasks[words[1]]
             if "--events" in words:
                 return answer({"task": t, "events": self.events.get(words[1], [])})
@@ -358,7 +360,7 @@ class EndedWorkerTest(Base):
         self.assertIn("p-1 came back from fan-p-1", self.told[0])
         # Run again, it is a new fanout: the person who ran it wants the task tried.
         self.look(self.fanout())
-        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual(self.spawned[1:], [("fan-p-1.2", "p-1")])
 
     def test_one_given_back_to_its_procedures_run_may_be_handed_out_when_ready(self):
         self.task("p-1")
@@ -412,7 +414,7 @@ class EndedWorkerTest(Base):
         self.assertEqual(self.names(), ["p-1"], "left to the worker that was answered")
         self.ra.set_status(self.ra.run_dir("fan-p-1"), "done")
         self.look(f)
-        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual(self.spawned[1:], [("fan-p-1.2", "p-1")])
         self.assertEqual((self.closed, len(f["workers"])), (["fan-p-1"], 1))
 
     def test_so_does_one_whose_old_tab_has_died_since(self):
@@ -622,7 +624,7 @@ class LostClaimTest(Base):
             argv, 0 if argv[-1].endswith("/fan-p-1") else 1, "", "")
         self.addCleanup(setattr, self, "real_run", real)
         self.look(f)
-        self.assertEqual(self.spawned[1:], [("fan-p-1-2", "p-1")])
+        self.assertEqual(self.spawned[1:], [("fan-p-1.2", "p-1")])
 
     def test_it_is_given_back_while_the_fanout_is_paused(self):
         f = self.lose(None)
@@ -755,7 +757,14 @@ class SameNameTest(Base):
         names = [self.ra.fanout_worker_name(self.fanout(*argv), "p-1") for argv in (
             (), ("--name", "p-audit"), ("--name", "x" * self.ra.FANOUT_NAME_MAX))]
         self.assertEqual(names[:2], ["fan-p-1", "fan-p-audit-1"])
-        self.assertRegex(names[2] + "2345-2", self.ra.NAME_RE)  # task 12345, for the second time
+        self.assertRegex(names[2] + "2345.2", self.ra.NAME_RE)  # task 12345, for the second time
+
+    def test_a_second_try_is_no_other_fanouts_first(self):
+        first = self.fanout()
+        self.run_dir("fan-p-2", agent="claude")  # p's first worker for p-2
+        other = self.fanout("--name", "p-2")
+        self.assertEqual([self.ra.fanout_worker_name(f, "p-2") for f in (first, other)],
+                         ["fan-p-2.2", "fan-p-2-2"])
 
     def test_a_worker_another_spawn_started_under_the_name_isnt_its_own(self):
         self.task("p-1")
@@ -825,6 +834,45 @@ class LoopTest(Base):
         self.assertFalse(self.look(f), "done, though p-1 is about to be ready again")
         self.assertFalse(self.look(f))
         self.assertEqual(self.names(), ["p-1", "p-1"])
+
+    def test_until_empty_ends_when_a_task_it_would_give_back_is_gone(self):
+        self.task("p-1")
+        self.lost["p-1"] = (6, "no answer")
+        f = self.fanout("--until-empty")
+        self.look(f)
+        del self.tasks["p-1"]  # a restore from before it was created
+        self.assertTrue(self.look(f))
+        self.assertEqual((f["unsure"], self.claims, self.names()), ({}, [], ["p-1"]))
+        with open(os.path.join(self.ra.fanout_dir("p"), "events.log")) as log:
+            self.assertIn("p-1, which fan-p-1 may have claimed, doesn't exist any more", log.read())
+
+    def test_so_it_does_when_a_workers_task_is_gone(self):
+        # Its tab open, its pane gone, or closed by hand.
+        for state, told in (("done", 1), ("exited", 1), ("closed", 0)):
+            with self.subTest(state):
+                name, self.told = "f-" + state, []
+                self.task("p-1")
+                f = self.fanout("--until-empty", "--name", name)
+                self.look(f)
+                self.ends("fan-%s-1" % name, "open", state=state)
+                del self.tasks["p-1"]
+                self.assertTrue(self.look(f))
+                self.assertEqual((f["workers"], self.closed, len(self.told)), ([], [], told))
+                if told:
+                    self.assertIn("its task p-1 doesn't exist any more", self.told[0])
+                    self.assertEqual("its tab is still open" in self.told[0], state == "done")
+
+    def test_the_lock_is_one_names_alone(self):
+        with self.ra.spawn_lock("fan-p-1") as one, self.ra.spawn_lock("fan-p-2") as other:
+            self.assertEqual((one, other), (True, True))
+
+    def test_whoever_stopped_it_isnt_told_when_nothing_is_left_claimed(self):
+        def stop(signals):
+            open(os.path.join(self.ra.fanout_dir("p"), "stop-asked"), "w").close()
+            signals[self.ra.signal.SIGTERM]()
+
+        self.run_loop(self.fanout(), stop)
+        self.assertEqual(self.told, [])
 
     def test_looks_at_whether_it_runs_neither_stop_it_starting_nor_see_each_other(self):
         self.fanout()
