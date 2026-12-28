@@ -622,9 +622,10 @@ rex-agent fanout --stop --name uwb                             # its workers go 
 ```
 
 Each worker is an ordinary `spawn --task`, named `fan-<fanout>-<task number>` (`fan-uwb-17`,
-`fan-uwb-audit-17`), and reports to you as any does. The loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again to take up
-its workers. The whole design is in Muster's `docs/rex-agent-integration.md`, "Fan-out"; what you
-need to run one:
+`fan-uwb-audit-17`; `fan-uwb-17.2` for a second worker on the task), and reports to you as any
+does. The loop runs in a tab `fanout-<name>` and never restarts itself; run the same command again
+to take up its workers. The whole design is in Muster's `docs/rex-agent-integration.md`,
+"Fan-out"; what you need to run one:
 
 - **Only start it when the user asked for unattended work on that queue:** any agent can create a
   ready task. Look at `muster ready` first, and start small (`--max 2`).

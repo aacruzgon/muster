@@ -3275,9 +3275,12 @@ def muster_labels_title(task_id, agent):
         return set(), ""
 
 
-def muster_task(task_id, agent, timeout=120):
-    """The task as `muster show ID --json` gives it; {} if it can't be read."""
+def muster_task(task_id, agent, timeout=120, gone=False):
+    """The task as `muster show ID --json` gives it; {} if it can't be read. With GONE, None when
+    Muster answers that there is no such task, which else is {} too."""
     p = muster(["--json", "show", task_id], agent=agent, timeout=timeout)
+    if gone and p.returncode == 2:
+        return None
     try:
         task = json.loads(p.stdout)["task"] if p.returncode == 0 else {}
     except (ValueError, KeyError, TypeError):
@@ -9733,7 +9736,7 @@ def fanout_close(f, name):
 def fanout_settle(f):
     """Looks at each worker and drops those it is done with: ([busy], [waiting on a person]). A
     worker whose task's status can't be read counts as busy, so an unreachable server never frees
-    a slot."""
+    a slot. One whose task no longer exists is dropped: a restore took the task away."""
     me, keep, busy, waiting, ready = fanout_agent(f), [], [], [], None
     for w in f["workers"]:
         what, state = fanout_worker(w)
@@ -9752,7 +9755,17 @@ def fanout_settle(f):
                             "has a worker, %s on %s, that is blocked: %s"
                             % (w["name"], w["task"], prompt["message"]))
             continue
-        status = muster_task(w["task"], me, timeout=30).get("status")
+        task = muster_task(w["task"], me, timeout=30, gone=True)
+        if task is None:
+            text = "no longer waits for %s: its task %s doesn't exist any more" % (
+                w["name"], w["task"])
+            if what == "closed":
+                fanout_log(f, text)
+            else:  # a tab that is there stays, for the orchestrator to close
+                fanout_tell(f, "gone:%s" % w["name"],
+                            text + ("" if state in ENDED else "; its tab is still open"))
+            continue
+        status = task.get("status")
         if not status:
             keep.append(w)
             busy.append(w)
@@ -9815,7 +9828,10 @@ def fanout_unclaimed(f, task, name):
     with NAME's spawn_lock held."""
     if os.path.exists(os.path.join(run_dir(name), "meta.json")):
         return True  # a worker of that name has started since
-    t = muster_task(task, fanout_agent(f), timeout=30)
+    t = muster_task(task, fanout_agent(f), timeout=30, gone=True)
+    if t is None:  # a restore dropped it, and the claim with it
+        fanout_log(f, "%s, which %s may have claimed, doesn't exist any more" % (task, name))
+        return True
     if not t:
         return False
     if ((t.get("claim") or {}).get("agent") or "").rpartition(":")[2] != name:
@@ -9937,12 +9953,13 @@ def fanout_hold(f):
 
 def fanout_worker_name(f, task):
     """`fan-<fanout>-<the task's number>`, which is `fan-<task>` for a fanout named after its
-    project, as it is by default; with `-2` and so on once a run or a branch has that name. Two
-    fanouts on one project must not share a name: Muster would take their claims of a task for
-    one. A claim an earlier spawn left under the name is fanout_give_back's to see to."""
+    project, as it is by default; with `.2` and so on once a run or a branch has that name. Two
+    fanouts must not share a name: Muster would take their claims of a task for one. They don't,
+    since neither number holds a `-`, so the last `-` of a name ends the fanout's. A claim an
+    earlier spawn left under the name is fanout_give_back's to see to."""
     first, n = "fan-%s-%s" % (f["name"], task.rsplit("-", 1)[-1]), 1
     while True:
-        name = first + ("-%d" % n if n > 1 else "")
+        name = first + (".%d" % n if n > 1 else "")
         if not os.path.exists(os.path.join(run_dir(name), "meta.json")) and not (
                 "--worktree" in f["options"]["spawn"] and subprocess.run(
                     ["git", "rev-parse", "--verify", "--quiet", "refs/heads/agent/" + name],
