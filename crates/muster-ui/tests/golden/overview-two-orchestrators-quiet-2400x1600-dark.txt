@@ -8,7 +8,7 @@
                                                 │ ▌ ◑ build-box:ops-alerts                                8m     │ VITALS gray = within normal · dashed = limit ──────────
  RECEIPT: WHAT WAS CHECKED ──────────────────── │ ▌   ops-21  Disk alerts to the pager                           │ read p95
  ✓ 0 blocked on a person  list --status blocked │ ▌   34m progress thresholds drafted; asked which rota          │ 18 ms ≤ 50
- – asks, close gates  not available yet · later │ ▌                (ops-15)                                      │
+ ✓ 0 questions open for you           decisions │ ▌                (ops-15)                                      │
  ✓ 8 of 8 leases live · next 6m          claims │ ─────────────────────────────────────────────────────────────  │
  ▲ 1 quiet > 30m · max 34m      notes per claim │   ◑ mac:web-forms                                       6m     │
  ✓ 30 checks ok                  GET /v1/doctor │     web-12  Form validation messages                           │
@@ -20,7 +20,7 @@
  paused: uwb · 2 ready · 1st quiet since Dec 9  │ ─────────────────────────────────────────────────────────────  │
                                                 │   ◑ mac:app-login                                      11m     │
  WHAT WOULD BREAK THE CALM ──────────────────── │     app-41  Login rate limits                                  │
- · a worker blocks on a person                  │     4m  progress limiter wired per account; 12/12 tests pass   │ memory
+ · a worker blocks on a person, or asks you     │     4m  progress limiter wired per account; 12/12 tests pass   │ memory
  · a health check reaches fail                  │ ─────────────────────────────────────────────────────────────  │ 48 % of N9
  · an answer over 30 s old: it can't vouch      │   ◑ build-box:ops-backup                               12m     │
  · 1st responder silent 10m, work waiting       │     ops-17  Rotate nightly backups                             │

@@ -1,6 +1,6 @@
 # 0010. Procedures: a declared graph of steps inside a task, whose gates `musterd` enforces
 
-- **Status:** accepted on 2026-12-12; being built ([Building it](../procedures.md#building-it) says what is). Gate 3 passed that day ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)), and its Phase 4 tasks build it, starting with the contract task. The user answered the design's ten questions on 2026-12-12 ([Decisions taken](../procedures.md#decisions-taken)), and this record follows the answers
+- **Status:** accepted on 2026-12-12, and built ([Building it](../procedures.md#building-it)). Gate 3 passed that day ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)), and its Phase 4 tasks build it, starting with the contract task. The user answered the design's ten questions on 2026-12-12 ([Decisions taken](../procedures.md#decisions-taken)), and this record follows the answers
 - **Date:** 2026-12-12
 
 ## Context

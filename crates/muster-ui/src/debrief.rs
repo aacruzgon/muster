@@ -12,9 +12,10 @@ use std::fmt::Write as _;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ActorView, CheckLevel, Growing, HistoryView, NoticeView, TaskView};
-use muster_core::{AgentId, BlockedOn, EventVerb, NoticeKind, ProjectKey, Status, TaskId};
+use muster_core::{AgentId, EventVerb, NoticeKind, ProjectKey, Status, TaskId};
 
 use crate::model::{Yours, check_name, pr_named};
+use crate::runs::{self, blocked_on_you};
 use crate::snapshot::{Answer, History, Snapshot};
 
 /// Where "since you left" starts, and how it is known.
@@ -301,7 +302,11 @@ fn noise(verb: &Growing<EventVerb>) -> Option<&'static str> {
         Some(EventVerb::Deferred) => Some("deferrals"),
         Some(EventVerb::Unblocked | EventVerb::Reopened) => Some("unblocks and reopens"),
         Some(EventVerb::Blocked) => Some("blocks"),
-        Some(EventVerb::Created | EventVerb::Closed | EventVerb::Expired) => None,
+        Some(EventVerb::DecisionRaised | EventVerb::DecisionAnswered) => Some("questions"),
+        Some(
+            EventVerb::Created | EventVerb::Closed | EventVerb::Expired | EventVerb::StepBreached,
+        ) => None,
+        Some(verb) if verb.records_run() => Some("steps"),
         Some(_) | None => Some("other"),
     }
 }
@@ -512,7 +517,7 @@ fn ranked(
         for (i, e) in after.iter().enumerate() {
             match e.verb.known() {
                 Some(EventVerb::Created) => created.push((e.at, &t.task)),
-                Some(EventVerb::Blocked) if blocks_on_person(e) && on_you(task) => {
+                Some(EventVerb::Blocked) if blocks_on_person(e) && blocked_on_you(task) => {
                     let reason = task.blocked.as_ref().map_or("", |b| b.reason.as_str());
                     out.push(change(
                         Rank::NeedsYou,
@@ -521,6 +526,26 @@ fn ranked(
                         "needs you",
                     ));
                 }
+                // One line a task, however many questions it has, as the overview has one card.
+                Some(EventVerb::DecisionRaised) if asks_you(task, after[..i].iter(), e) => {
+                    let question = runs::asked_of_you(task).next();
+                    let question = question.map_or("", |q| q.question.as_str());
+                    out.push(change(
+                        Rank::NeedsYou,
+                        e.at,
+                        format!("now asks you: {question}"),
+                        "needs you",
+                    ));
+                }
+                Some(EventVerb::StepBreached) => out.push(Change {
+                    alarm: true,
+                    ..change(
+                        Rank::WentWrong,
+                        e.at,
+                        "its run was breached: a gate was gone around".to_owned(),
+                        "breached",
+                    )
+                }),
                 Some(EventVerb::Expired) => {
                     let rerun = after[i + 1..].iter().find(|l| {
                         matches!(
@@ -575,12 +600,22 @@ fn ranked(
     out
 }
 
-fn on_you(task: &TaskView) -> bool {
-    task.status == Status::Blocked
-        && task
-            .blocked
+/// Whether `e` is the first event since your last look, after those `before` it, that raised a
+/// question for you still open on `task`.
+fn asks_you<'e>(
+    task: &TaskView,
+    mut before: impl Iterator<Item = &'e &'e HistoryView>,
+    e: &HistoryView,
+) -> bool {
+    let raises = |e: &HistoryView| {
+        let n = e
+            .after
             .as_ref()
-            .is_some_and(|b| b.on == BlockedOn::Person)
+            .and_then(|a| a.get("decision")?.get("n")?.as_u64());
+        e.verb.known() == Some(&EventVerb::DecisionRaised)
+            && runs::asked_of_you(task).any(|q| Some(u64::from(q.n)) == n)
+    };
+    raises(e) && !before.any(|b| raises(b))
 }
 
 /// Your health notices: each check's spans away from ok, and a ranked line for each
@@ -653,7 +688,15 @@ fn notice_rank(n: &NoticeView, tasks: &BTreeMap<&TaskId, &TaskView>) -> Rank {
             if n.task
                 .as_ref()
                 .and_then(|t| tasks.get(t))
-                .is_some_and(|t| on_you(t)) =>
+                .is_some_and(|t| blocked_on_you(t)) =>
+        {
+            Rank::NeedsYou
+        }
+        Some(NoticeKind::Decision)
+            if n.task
+                .as_ref()
+                .and_then(|t| tasks.get(t))
+                .is_some_and(|t| runs::asked_of_you(t).next().is_some()) =>
         {
             Rank::NeedsYou
         }
@@ -740,7 +783,7 @@ fn then_now(
     let mut now: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut progress: BTreeMap<&ProjectKey, (usize, usize, usize)> = BTreeMap::new();
     for t in &snapshot.tasks {
-        let current = bucket(t.status.known().copied(), on_you(t));
+        let current = bucket(t.status.known().copied(), blocked_on_you(t));
         *now.entry(current).or_default() += 1;
         // The first event since that created the task or changed its status says what it
         // was then; a note or an edit changes neither.

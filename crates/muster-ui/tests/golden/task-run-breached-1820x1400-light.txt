@@ -1,0 +1,50 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
+  ◆ 4 need you     overview › uwb-148
+
+ ○ uwb-148  anchor 5 mount
+    ready   p2   Dec 02 17:42   gates: 2 of 6 passed   run breached
+
+ BRIEF b: the whole task ──────────────────────── │PROVENANCE how this is backed ──────────────── │LINKS ────────────────────────
+ no brief                                         │                                               │none
+                                                  │build  ci     audit  decis… merge  issue       │
+ ACCEPTANCE 0· who says it is met ─────────────── │✕ breached: merge was of head 9b04e77, and the │CLAIMS epoch · agent · end ───
+ none given                                       │run's is c51d2e0                               │1  mac:uwb-mount   15:02– held
+ claimed = the worker's report says so; verified  │pr v1 · 0 enforced · 3 reported                │held 2h40m · lapsed 0 s
+ = an audit, test or check outside the worker:…   │                                               │
+                                                  │■ build 1    □ reported by mac:… c51d2e0 16:12 │COST later: budgets ──────────
+ REPORT  ──────────────────────────────────────── │■ ci 1       □ reported by mac:… c51d2e0 16:24 │not available yet · with the …
+ no report yet                                    │□ audit 1                                      │
+                                                  │□ decisions                                    │SOURCES ──────────────────────
+ NOTES 0· newest first ────────────────────────── │✕ merge      □ reported by mac:… 9b04e77 17:01 │● Muster saw it (an event)
+ none read                                        │□ issue                                        │□ recorded evidence (shape-ch…
+                                                  │                                               │◌ an agent says so (the worke…
+                                                  │ ● created                          rev 1 · p2 │○ looked up live, not stored
+                                                  │   14:52 · mac:alancruz-ad       Muster saw it │musterd never calls GitHub;
+                                                  │ ● pr started at build                         │the UI makes no live lookup…
+                                                  │   14:52 · mac:alancruz-ad       Muster saw it │
+                                                  │ ● claimed, epoch 1                            │
+                                                  │   15:02 · mac:uwb-mount         Muster saw it │
+                                                  │ ● build passed → ci 1            head c51d2e0 │
+                                                  │   16:12 · mac:uwb-mount         Muster saw it │
+                                                  │ ● ci passed → audit 1                         │
+                                                  │   16:24 · mac:alancruz-ad       Muster saw it │
+                                                  │ ● run breached at audit                       │
+                                                  │   17:01 · mac:alancruz-ad       Muster saw it │
+                                                  │                                               │
+                                                  │                                               │
+                                                  │                                               │
+                                                  │                                               │
+                                                  │                                               │
+                                                  │                                               │
+
+ LANE 6 events · rev 3 · @uwb-148.lane ──────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                                         claimed
+                                                                                                                         created
+ time
+       17:42                       05:42                         17:42                         05:42                      17:42
+       renewals are not events (they extend a live lease): the lane shows them only as the claim bar
+
+ WHO WAS TOLD notices this task caused · and whether they arrived ───────────────────────────────────────────────────────────────
+ 17:01  step            mac:human  #51 in your inbox · uwb-148: pr: breached at audit (head c51d2e0)
+ not available yet · other agents' notices and pushes: /v1/inbox answers only for its own agent (DESIGN.md §8, item 6)
+  b  brief    a  its agent    t  text form    esc  back    r  read now    q  quit                                     at @uwb-148

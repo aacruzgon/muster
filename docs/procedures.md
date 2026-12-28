@@ -1,6 +1,6 @@
 # Procedures
 
-**Status: accepted; procedures run, with their notices, commands, exports and restore checks, and this repository has its own** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). Steps 1 to 6 of [Building it](#building-it) are built: the types, rules, API and schema, then the store's transactions and the routes, the notices, the commands, the backups, and this deployment's own procedure. The UI is step 7. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
+**Status: accepted and built** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). All seven steps of [Building it](#building-it) are built: the types, rules, API and schema, then the store's transactions and the routes, the notices, the commands, the backups, this deployment's own procedure, and the UI. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
 
 A **procedure** is a small, declared graph of steps that one task follows, such as a code task's life from claim to merge. `musterd` enforces each step's gate in the task's own transaction, and every step lands in the event log. Muster's links already order work *between* tasks; a procedure orders the work *inside* one. The first procedure is the PR lifecycle ([below](#the-pr-lifecycle)): build, CI green, audit task, user decisions, merge, then the task and its issue closed.
 
@@ -367,6 +367,16 @@ Runs, decisions and definitions are data like any other, so every copy of the da
 - **Graph** ([wireframe 04](ui/DESIGN.md#04-dependency-graph-the-frontier)): each node with a run shows its step and round as a badge (`audit 2`). A node at a `decision` step is drawn as *on you* (the indigo diamond), and its leverage counts as the human's. A spawned task is drawn beside the task it serves, joined by a `serves` mark that is distinct from a `blocks` edge. A **by-step** mode lays the project's live runs out in one column per step of a procedure, from `listRuns`. That mode answers "where does each piece of work stand?"
 - **Overview**: the needs-you queue gains every open decision addressed to `person`, first those that hold a run at its `decision` step. The orchestrator's band gains those addressed to it. The horizon gains the runs that have sat at one step past a tolerance.
 
+### What step 7 settled
+
+The design left these open. Each is the simplest choice that meets it, and the [UI's README](ui/README.md#procedures) says how each looks:
+
+- **One item for each task** in the needs-you queue, however many questions it has, as the status pane has one record for it (the user's decision, 2026-12-25, GitHub #1001).
+- **The tolerance is 4 hours,** as long as a holder may wait after its report. A run whose holder is on its work, a task not begun and a run that waits on the user aren't in the horizon.
+- **What is *enforced*:** a `task` step's verdict and a `decision` step's pass, which `musterd` checks itself. The evidence of a `work`, `check` or `record` step is *reported by* its agent, since Muster checks its form and not its truth.
+- **The by-step mode takes the runs from the tasks,** which the UI reads whole on every poll and which hold what `listRuns` gives, instead of asking for them again.
+- **A task whose run waits at a gate is on the graph's frontier,** since it is work in hand that `ready` doesn't list.
+
 ## The PR lifecycle
 
 The [definition above](#definitions) is the first procedure, kept in this repository as [`procedures/pr.toml`](../procedures/pr.toml) with the audit's body as [`procedures/pr-audit.md`](../procedures/pr-audit.md) (the checklist in [Audit tasks](development/audit.md#audit-tasks)). It is defined from the repository's root with `muster procedure define procedures/pr.toml --project muster`, again after each change to either file. A run, with the agent that does each part:
@@ -418,7 +428,7 @@ As Phase 4 tasks, in this order:
 4. **CLI** (built): the commands, `muster run`'s `work` step, and `muster schema`.
 5. **Backups** (built): `muster export` and `import` of definitions, runs and decisions, with `?procedures=true` and `--allow-missing-procedures`, `muster export --project`, import's one transaction, its cap, its deadline and the CLI's matching wait, its timeout message, the links it leaves out or finds already there, its claimless tasks, the `imported` mark on every event it writes, `verify`'s four checks, a `restore-test` of a database with runs, and the restore runbook's catch-up step.
 6. **This deployment** (built): `procedures/pr.toml` and its audit body; AGENTS.md, the `muster` and `muster-dev` skills and the audit procedure rewritten to report evidence; `rex-agent`'s conveniences; and the orchestrator's merge script asking `gate`.
-7. **UI**: the ladder from the run, the graph's badges and by-step mode, and the needs-you queue.
+7. **UI** (built): the ladder from the run, the graph's badges and by-step mode, and the needs-you queue.
 
 ## Decisions taken
 
@@ -448,5 +458,3 @@ The user accepted the design on 2026-12-12, and [ADR 0010](decisions/0010-proced
 On 2026-12-13, after the PR #370 audit, the user decided that `GET /v1/export` sends `procedure` lines only when asked, and that `record` grows from that release ([Export](#export)). The author settled the audit's other gaps, and the user confirmed those choices the same day after the PR #377 audit, with its refinements: the parameter is `procedures=true`; an import is one transaction that takes about 10,000 tasks with a deadline of about 30 seconds (60 seconds since the user's decision of 2026-12-19, #619), which the CLI waits out; every event it writes is marked, so it sends no notices; and a whole database is restored from the database backups ([Export, import and restore](#export-import-and-restore)).
 
 After the PR #390 audit, also on 2026-12-13, the user confirmed the author's five choices for import and per-project export, with its refinements: a link to another project's task is left out and added by that project's import, a `duplicates` link included, and a link already there is skipped; `--project` narrows an export only as a flag, and until per-project export is built `muster export` is to refuse it; an `in_progress` task is imported `open`; a project past the cap isn't split; and the timeout message names the file's first task id, or its first project when it has no tasks ([Export, import and restore](#export-import-and-restore)).
-
-What is left is step 7 of [Building it](#building-it).
