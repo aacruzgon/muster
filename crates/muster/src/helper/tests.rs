@@ -669,14 +669,23 @@ fn a_helper_without_a_configuration_makes_nothing() {
 
 #[test]
 fn a_file_of_another_users_isnt_private_whatever_its_mode() {
-    if nix::unistd::geteuid().is_root() {
-        return;
-    }
-    let root = fs::metadata("/").unwrap();
-    assert_eq!(root.uid(), 0);
-    assert!(!is_private(&root, root.mode() & 0o777));
     let (ours, _theirs) = UnixStream::pair().unwrap();
     assert!(is_same_user(&ours));
+
+    let home = Home::new("http://192.0.2.1:1");
+    let mine = fs::metadata(home.program()).unwrap();
+    assert!(is_private(&mine, mine.mode() & 0o777));
+    // Root's, or whoever they show as in a user namespace, where the CI runners' jobs are.
+    let me = nix::unistd::geteuid().as_raw();
+    let Some(theirs) = ["/", "/etc/passwd", "/dev/null", "/usr/bin/env"]
+        .into_iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .find(|found| found.uid() != me)
+    else {
+        eprintln!("not checked: every file looked at is this user's, {me}");
+        return;
+    };
+    assert!(!is_private(&theirs, theirs.mode() & 0o777));
 }
 
 #[test]

@@ -72,8 +72,8 @@ impl Upstream {
     }
 }
 
-/// An agent that uses no connection idle for longer than `idle`, and checks an HTTPS server's certificate
-/// against `roots`: the system's, but for a test's own CA.
+/// An agent that uses no connection idle for longer than `idle`, and checks an HTTPS server's
+/// certificate against `roots`: the system's, but for a test's own CA.
 fn connecting(idle: Duration, roots: RootCerts) -> ureq::Agent {
     let config = agent_config(roots)
         .max_idle_connections(MAX_IDLE_CONNECTIONS)
@@ -437,6 +437,22 @@ mod tests {
         let mut got = Vec::new();
         listener.accept().unwrap().0.read_to_end(&mut got).unwrap();
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn connections_from_before_a_sleep_are_not_used() {
+        let mut upstream = Upstream::new(Duration::from_mins(1));
+        let _ = upstream.agent("http://192.0.2.1:1");
+        // Only an agent made after this has it, and so none of the connections kept before.
+        upstream.idle = Duration::from_mins(2);
+        let mut idle = || {
+            let agent = upstream.agent("http://192.0.2.1:1");
+            let used = &mut upstream.kept.as_mut().unwrap().used;
+            used.1 -= SLEPT * 2;
+            agent.config().max_idle_age()
+        };
+        assert_eq!(idle(), Duration::from_mins(1), "awake: the same one");
+        assert_eq!(idle(), Duration::from_mins(2), "slept: another");
     }
 
     #[test]

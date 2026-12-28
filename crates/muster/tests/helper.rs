@@ -18,10 +18,13 @@ use nix::unistd::Pid;
 
 #[path = "support/ending.rs"]
 mod ending;
+#[path = "support/hidepid.rs"]
+mod hidepid;
 #[path = "support/keeping.rs"]
 mod keeping;
 
 use ending::end_helpers;
+use hidepid::proc_hidepid;
 use keeping::{Keeping, Reply, ok};
 
 const MACHINE_TOKEN: &str = "machine-token-0123456789abcdef";
@@ -190,8 +193,24 @@ fn the_first_command_starts_the_helper_and_later_ones_share_its_connection() {
         .args(["-o", "command=", "-p", &pid.to_string()])
         .output()
         .unwrap();
-    let command = String::from_utf8(ps.stdout).unwrap();
-    assert!(command.trim_end().ends_with("muster helper"), "{command}");
+    let command = String::from_utf8_lossy(&ps.stdout);
+    let hidepid = if cfg!(target_os = "linux") {
+        proc_hidepid()
+    } else {
+        None
+    };
+    if let Some(mode) = hidepid.filter(|_| !nix::unistd::geteuid().is_root()) {
+        // On Linux the helper makes itself non-dumpable, and such a `/proc` shows a process like
+        // that to nobody but root. So `ps` finds nothing, though the helper still runs.
+        assert_eq!(command, "", "/proc has hidepid={mode}, so {pid} is hidden");
+        assert_eq!(home.helper(), Some(pid));
+        eprintln!("not checked: the helper's command line, which hidepid={mode} hides");
+    } else {
+        assert!(
+            command.trim_end().ends_with("muster helper"),
+            "{pid}: {ps:?}"
+        );
+    }
 }
 
 /// The helper outlives the command that started it, and holds nothing of that command's caller:
