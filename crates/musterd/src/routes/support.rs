@@ -28,8 +28,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::auth::Caller;
+use crate::compression::{self, Coding};
 use crate::error::{ApiError, ApiResult};
-use crate::{AppState, ClockState, compression};
+use crate::{AppState, ClockState};
 
 /// The largest request body a write may carry, once decompressed.
 pub(super) const MAX_BODY: usize = 4 << 20;
@@ -471,35 +472,25 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &AppState<S>) -> Result<Self, ApiError> {
-        extract_write(request, state, MAX_BODY, |bytes| typed(parse_body(bytes)?)).await
+        let unread = Unread::new(request, state)?;
+        let (head, bytes) = state.writes().read(unread).await?;
+        let (body, typed) = typed(parse_body(&bytes)?)?;
+        let ctx = head.context(&typed, state.now());
+        Ok(Self { ctx, body })
     }
-}
-
-/// Reads a write whose body `decode` parses, giving what the request hash covers of it too.
-async fn extract_write<S: Store + 'static, B>(
-    request: Request,
-    state: &AppState<S>,
-    limit: usize,
-    decode: impl FnOnce(&[u8]) -> ApiResult<(B, Value)> + Send,
-) -> ApiResult<Write<B>> {
-    let unread = Unread::new(request, state)?;
-    let (head, bytes) = unread.read(limit).await?;
-    let (body, typed) = decode(&bytes)?;
-    let ctx = head.context(&typed, state.now());
-    Ok(Write { ctx, body })
 }
 
 /// A write that may be made, whose body is still with its client.
 #[derive(Debug)]
 pub(super) struct Unread {
-    head: Head,
-    body: Body,
+    pub(super) head: Head,
+    pub(super) body: Body,
 }
 
 /// All of a write but its body.
 #[derive(Debug)]
 pub(super) struct Head {
-    parts: Parts,
+    pub(super) parts: Parts,
     agent: AgentId,
     idempotency: IdempotencyKey,
 }
@@ -541,13 +532,18 @@ impl Unread {
         Ok((self.head, bytes))
     }
 
-    /// Takes the body from the client and drops it as it comes, up to `limit` bytes. A client
-    /// reads no answer until it has sent its request, and loses one that closes the connection
-    /// on it.
+    /// The body, dropped ([`discard`]).
     pub(super) async fn discard(self, limit: usize) {
-        let mut body = Limited::new(self.body, limit);
-        while let Some(Ok(_)) = body.frame().await {}
+        discard(self.body, limit).await;
     }
+}
+
+/// Takes a refused body from its client and drops it as it comes, up to `limit` bytes. A client
+/// reads no answer until it has sent its request, and loses one that closes the connection on
+/// it.
+pub(super) async fn discard(body: Body, limit: usize) {
+    let mut body = Limited::new(body, limit);
+    while let Some(Ok(_)) = body.frame().await {}
 }
 
 impl Head {
@@ -569,7 +565,25 @@ impl Head {
 /// # Errors
 /// `too-large` (413) for a body over the cap; `unsupported-encoding` (415) for a coding
 /// `musterd` doesn't take; bad input (422) for one that can't be read or decompressed.
-async fn read_body(headers: &HeaderMap, body: Body, limit: usize) -> ApiResult<Bytes> {
+pub(super) async fn read_body(headers: &HeaderMap, body: Body, limit: usize) -> ApiResult<Bytes> {
+    match receive(headers, body, limit).await? {
+        (Some(coding), received) => {
+            compression::decompress(coding, &received, limit).map(Bytes::from)
+        }
+        (None, received) => Ok(received),
+    }
+}
+
+/// A write's body as it was sent, and its coding: at most `limit` bytes, or a little more of a
+/// compressed one.
+///
+/// # Errors
+/// [`read_body`]'s, but for what only decompressing tells.
+pub(super) async fn receive(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> ApiResult<(Option<Coding>, Bytes)> {
     let coding = compression::request_coding(headers)?;
     let most = if coding.is_some() {
         limit + limit / 64
@@ -587,10 +601,7 @@ async fn read_body(headers: &HeaderMap, body: Body, limit: usize) -> ApiResult<B
             }
         })?
         .to_bytes();
-    match coding {
-        Some(coding) => compression::decompress(coding, &received, limit).map(Bytes::from),
-        None => Ok(received),
-    }
+    Ok((coding, received))
 }
 
 /// A body as JSON: empty is `{}`.
