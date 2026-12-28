@@ -68,6 +68,19 @@ WRAPPED = (
     "su --session-command '{}'", "su --session-command='{}' root", "doas -ns <<< '{}'",
     "sudo -E -s <<< '{}'", "sshpass -f f ssh pc '{}'", "\"$SHELL\" -lc '{}'", "batch <<'EOF'\n{}\nEOF",
     "${{SHELL}} <<< '{}'", "bash -c -- '-x; {}'", "bash -c - '-x; {}'", "bash -- /dev/stdin <<< '{}'",
+    "bash --rcfile - -c '{}'", "bash --init-file -- -ec '{}'", "bash -ceo pipefail '{}'",
+    "sshpass -P pass ssh pc '{}'", "osascript <<'EOF' | sh\n{}\nEOF",
+    "[[ a ]]; [[ ; {}", "[[ a ]]; bash -c '[[ ; {}'",
+    "at -f /dev/stdin now <<'EOF'\n{}\nEOF", "at -mf/dev/fd/0 now <<< '{}'", "at -q c now <<< '{}'",
+    "bash -eoc pipefail '{}'", "bash -oc errexit '{}'", "sh -ooc errexit pipefail '{}'",
+    "bash -oe pipefail -c '{}'", "dash -c -eoc errexit '{}'", "bash -Oc extglob '{}'",
+    "bash -eox pipefail <<< '{}'", "\"$SHELL\" -eoc pipefail '{}'", "\"$SHELL\" -opipefail -c '{}'",
+    "\"$SHELL\" -c -opipefail '{}'", "${{SHELL}} -coerrexit '{}'", "$SHELL -Oc '{}'",
+    "sh -c -e '{}'", "sh +c '{}'", "bash -rcfile f -c '{}'", "bash -init-file - -c '{}'",
+    "${{SHELL-sh}} -c '{}'", "${{SHELL:=sh}} -c '{}'", "su -mc'{}'", "su -Pc'{}'",
+    "$SHELL -opipefail /dev/stdin a <<< '{}'", "$SHELL -c -opipefail '{}' x", "cat <<a\n$([[ ;)\na\n[[ ; {}", "[[ -n x ]]; cat <<a\n$([[ ; {})\na",
+    "zsh -oerrexit -c '{}'", "zsh -O -c '{}'", "zsh -o errexit -c '{}'", "ksh -eo errexit -c '{}'", "zsh -O +e -c '{}'", "ksh -o +o errexit -c '{}'", "ksh -o -c '{}'", "ksh +o -c '{}'",
+    "su -c'{}'", "su root -lc'{}'", "${{SHELL:-/bin/sh}} -c '{}'", "\"${{SHELL:-bash}}\" <<< '{}'",
     "bash - <<< '{}'", "sh -e -- <<'EOF'\n{}\nEOF", "parallel -j 2 <<< '{}'",
     "gtimeout 5 {}", "taskpolicy -b {}", "taskpolicy -c utility {}", "arch -x86_64 {}",
     "arch -arm64e {}", "arch -arch arm64 {}", "systemd-run --user --scope -p Nice=19 {}",
@@ -221,7 +234,13 @@ ORDINARY = (
     "doas -u s; cat <<'EOF'\npkill x\nEOF", "sudo --preserve-env; cat <<'EOF'\npkill x\nEOF",
     "parallel --version && cat > f <<'EOF'\npkill x\nEOF", "parallel -h; cat <<'EOF'\npkill x\nEOF",
     "orb --help; cat <<'EOF'\npkill x\nEOF", "bash --version && cat > f <<'EOF'\npkill x\nEOF",
-    "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
+    "at -d 5; cat <<'EOF'\npkill x\nEOF", "at -r 5; cat <<'EOF'\npkill x\nEOF", "at -V <<< 'pkill x'", "at -vf j now <<< 'pkill x'",
+    "at -l && cat > f <<'EOF'\npkill x\nEOF", "at -f j now; cat <<'EOF'\npkill x\nEOF",
+    "sudo -psimon; cat <<'EOF'\npkill x\nEOF", "sudo -gstaff; cat <<'EOF'\npkill x\nEOF", "parallel -V; cat <<'EOF'\npkill x\nEOF",
+    "bash -eox pipefail run.sh <<< 'pkill x'", "zsh -opipefail run.sh <<< 'pkill x'", "ksh -opipefail run.sh <<< 'pkill x'", "bash --posix run.sh <<< 'pkill x'",
+    "bash -noprofile -norc run.sh <<< 'pkill x'", "[[ ; cat <<a\n$([[ x =~ (pkill) ]])\na",
+    "batch -f j <<< 'pkill x'", "at -mf j <<< 'pkill x'", "at -c 5 <<< 'pkill x'", "bash +s f <<< 'pkill x'",
+    "bash - -s <<< 'pkill x'", "zsh --help <<< 'pkill x'", "bash -- -c 'pkill x'", "bash - -c 'pkill x'", "sh -e -- -s <<< 'pkill x'",
     "orb -m pkill ls", "orb -m vm bash -c 'grep pkill f'", "orb", "orb run",
     "systemd-run --user --unit pkill sleep 1", "taskpolicy -b cargo test",
     "ssh pc -p 22 'grep pkill f'", "echo case x in; ls", "echo '[[' ; ls",
@@ -425,7 +444,8 @@ class GuardShellTest(launch.Base):
             self.assertEqual(self.ra.kill_rule(command), "xargs kill", command)
 
     def test_what_a_command_runs_keeps_its_wrappers(self):
-        for command in ("xargs python3 x.py", "xargs sh -c ls", "xargs su -c ls"):
+        for command in ("xargs python3 x.py", "xargs sh -c ls", "xargs su -c ls",
+                        "xargs su --command=ls"):
             self.assertEqual(self.ra._commands(command)[-1].wrappers, {"xargs"}, command)
 
     def test_a_long_flag_is_read_in_time(self):
@@ -433,6 +453,15 @@ class GuardShellTest(launch.Base):
             started = time.monotonic()
             self.assertIsNone(self.ra.kill_rule("bash -" + flag * 40000 + "1 <<< x"))
             self.assertLess(time.monotonic() - started, 2, flag)
+
+    def test_many_flags_are_read_in_time(self):
+        for command in ("orb" + " -s" * 100000 + " ls", "sudo" + " -s" * 100000 + " ls",
+                        "sh -c" + " -s" * 100000 + " ls", "watch" + " -t" * 100000 + " ls",
+                        "orb -" + "s" * 100000 + " ls", "sh" + " -" + "o" * 100000 + " x" * 100000, "[[ ;" * 10000 + "a" * 1000000,
+                        "$([[ ;)" * 14000 + "a" * 300000, "cat <<a\n" + "$([[ ;)" * 14000 + "a" * 300000 + "\na", "[[ ;cat <<a\n$([[ ;)\na\n" * 4000):
+            started = time.monotonic()
+            self.assertIsNone(self.ra.kill_rule(command))
+            self.assertLess(time.monotonic() - started, 5, command[:9])
 
     def test_only_a_rename_that_runs_is_refused(self):
         for command in ("rex session rename x", "rex -S pc session rename x",
