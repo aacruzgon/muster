@@ -1,0 +1,50 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
+  ◆ 4 need you    8 working ready 7 claimed 8 blocked 2 deferred 4 closed today 38 health ok · 1 warn 1st mac:alancruz-ad · 1m
+
+ 7 live runs by step · the longest there first
+
+ gfs · release v1  2 runs
+  build  2 runs
+   ○ gfs-209 diagonal steps
+      10h00m · nobody holds it
+   ◑ gfs-208 walk timing: STEP_DIRECTION off by one tick
+      57m · with debian:gfs-walk-timing
+  smoke  none
+  ship  none
+
+ mus · pr v3  5 runs
+  build  2 runs
+   ◑ mus-92 D6: peer-check modes (tailscale, local, token)
+      1h11m · with debian:d6-peer-modes
+   ◑ mus-88 R4: notifier, inbox and push adapters
+      round 2 · 31m · with mac:r4-notifier
+  ci  1 run
+   ◌ mus-93 O3: health timer
+      5h12m · waits for a report
+  audit  1 run
+   ◑ mus-91 K12: neutral agent names (launcher, run)
+      round 2 · 38m · waits on mus-141 · debian:pr72-audit-2
+  decisions  1 run
+   ◆ mus-95 C4: muster run (claim, renew, exit mapping)
+      17m · on you: 2 questions
+  merge  none
+  issue  none
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  g  graph    j  down    k  up    t  text form    r  read now    q  quit                                                at @graph

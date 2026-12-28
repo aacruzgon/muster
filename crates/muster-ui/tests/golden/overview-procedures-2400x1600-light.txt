@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 4 need you    8 working   ready 7   claimed 8   blocked 2 (2 on you)   deferred 4   closed today 38   health ok · 1 warn    1st responder mac:alancruz-ad · 1m
+
+ NEEDS YOU 4 ────────────────────────────────── │ AGENTS 8 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · 1m        ◇ 1 question   │ now    ◆ 4 need you
+ │ ◆ ASKS YOU  mus-95                     33m │ │                                                                │          answer, or they wait
+ │ C4: muster run (claim, renew, exit mappin… │ │ ▌ ◑ mac:uwb-fw-ota                                      2m     │ now    ○ mus-93 at ci 1 for 5h12m
+ │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          O3: health timer
+ │ debian:codex-c4-run asks, question 2:      │ │ ▌                  lease ending · 1h35m                        │ 17:44  ○ uwb-151 lease ends
+ │ “What does muster run exit with when the   │ │ ▌   2m  progress lease_expiring seen; checking the pane        │          mac:uwb-fw-ota · unless renewed
+ │ lease is lost while the command goes on?”  │ │ ▌   58m progress signing key loaded from the keychain          │ 18:00  ○ mus-132 deferral ends
+ │ · 4, and stop it                           │ │ ─────────────────────────────────────────────────────────────  │          deferred work 0
+ │ · the command's own code                   │ │ ▌ ◑ debian:d6-peer-modes                               14m     │ 18:00  ○ mus-97 deferral ends
+ │ and 3: “Merge before the CLI freeze on Fr… │ │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)     │          Gate 3 dry run
+ │ why you   the question is for you          │ │ ▌                  working · quiet 34m                         │ projections not available yet · ready queue run-out
+ │ its run   waits at decisions 1 · 17m       │ │ ▌   34m progress local mode's socket dir: mode 700 check       │
+ │ holding   no open task waits on it         │ │ ▌                written                                       │ VITALS gray = within normal · dashed = limit ──────────
+ │ $ muster decision answer mus-95 2 \        │ │ ─────────────────────────────────────────────────────────────  │ read p95
+ │     --answer -                             │ │   ◑ mac:pr71-audit                                      9m     │ 18 ms ≤ 50
+ └────────────────────────────────────────────┘ │     mus-96  audit PR #71 (D7: compression both ways)           │
+                                                │                    working · 22m                               │
+ ┌────────────────────────────────────────────┐ │     6m  finding zstd window over 8 MiB answered 413            │
+ │ ◆ BLOCKED ON YOU  uwb-142            1h04m │ │     14m finding request bodies capped at 4 MiB decompressed    │
+ │ Anchor survey for lab B                    │ │ ─────────────────────────────────────────────────────────────  │
+ │                                            │ │   ◑ mac:r4-notifier                                    11m     │ write p95
+ │ debian:uwb-anchor-cal blocked --on person: │ │     mus-88  R4: notifier, inbox and push adapters              │ 38 ms ≤ 100
+ │ “Need measured heights of anchors 3 and 4; │ │                    working · 2h41m                             │
+ │ the CAD file and the survey differ by 40   │ │     3m  progress batches per recipient; 41/41 notifier tests   │
+ │ cm.”                                       │ │                  pass                                          │
+ │ why you   blocked on a person              │ │ ─────────────────────────────────────────────────────────────  │
+ │ holding   uwb-143, uwb-147 · 2 tasks       │ │   ◑ debian:pr72-audit-2                                12m     │
+ │ $ muster show uwb-142 --notes              │ │     mus-141  Audit PR #72: K12: neutral agent names (round 2)  │ memory
+ └────────────────────────────────────────────┘ │                    working · 24m                               │ 48 % of N9
+                                                │     5m  progress the first round's finding is fixed; reading   │
+ ┌────────────────────────────────────────────┐ │                  the migration                                 │
+ │ ◆ BLOCKED ON YOU  mus-61               26m │ │ ─────────────────────────────────────────────────────────────  │
+ │ D3: the reaper, cleanup, clock guard, rea… │ │ ▏ ◑ debian:gfs-walk-timing  for review · PR #214       10m     │
+ │                                            │ │ ▏   gfs-208  walk timing: STEP_DIRECTION off by one tick       │
+ │ debian:pr59-audit-2 blocked --on person:   │ │ ▏                  reported 1m ago                             │ last export
+ │ “read_password: strip every trailing       │ │ ▏   1m  report PR #214 ready for audit: CI green at 8e41d07    │ 22m ≤ 2 h
+ │ newline (D3), or drop one \n and refuse    │ │ ▏   40m progress golden test for STEP_DIRECTION diagonal…      │
+ │ more (D5)? The docs don't say; #59 and #61 │ │ ─────────────────────────────────────────────────────────────  │ 30 checks: 29 ok · 1 warn → 5 Health
+ │ must agree.”                               │ │ ▏ ◑ debian:codex-c4-run  waiting at decisions 1        12m     │
+ │ why you   blocked on a person              │ │ ▏   mus-95  C4: muster run (claim, renew, exit mapping)        │ WATCHING FOR YOU as mac:human ─────────────────────────
+ │ holding   mus-63 · 1 task                  │ │ ▏                  decisions 1 for 17m                         │ answers  ● polled 2 s ago · stream later
+ │ $ muster show mus-61 --notes               │ │ ▏   12m report exit mapping rows 1-3 done; SIGTERM             │ push     ✓ rex
+ └────────────────────────────────────────────┘ │ ▏              pass-through next                               │ health   ✓ mac:human watches health until 19:00
+                                                │ ─────────────────────────────────────────────────────────────  │ inbox    4 unread
+ ◆ mus-92 May the socket's directory be 075… 9m │ ▏ ◑ debian:k12-agents  waiting at audit 2              13m     │ 1st      mac:alancruz-ad · claude · active 1m ago
+                                                │ ▏   mus-91  K12: neutral agent names (launcher, run)           │
+                                                │ ▏                  audit 2 for 38m                             │ CHECKS 29 of 30 ok ────────────────────────────────────
+ RECORDED · LAST 2 H 22 ─────────────────────── │ ▏   9m  report opened PR #72; migration 0003 checked on 4.0.1  │ ▲ tailscale keys      node keys expire 2027-04-04 (117…
+ 17:23  closed   mus-142                        │ ▏   31m progress migration 0005 written; rows checked on…      │ ✓ reachable           musterd 0.9.0, API v1
+ 17:22  closed   uwb-2                          │ ─────────────────────────────────────────────────────────────  │ ✓ clock skew          0 s between this host and musterd
+ 17:22  closed   gfs-301                        │  ready queue 7 · idle workers 0                                │ ✓ database            SurrealDB 4.0.1 answered a read …
+ 17:20  claimed  mus-96 by mac:pr71-audit       │                                                                │ +26 more → 5 Health
+  1  overview    2  graph    3  agents    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                       at @overview

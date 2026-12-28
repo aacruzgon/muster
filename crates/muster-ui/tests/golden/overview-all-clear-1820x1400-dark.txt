@@ -6,7 +6,7 @@
                                             │
  RECEIPT: WHAT WAS CHECKED ──────────────── │ ▌ ◑ mac:uwb-fw-ota                                                            2m
  ✓ 0 blocked on a person                    │ ▌   uwb-151  OTA image signing for anchor firmware
- – asks, close gates                        │ ▌   2m  progress lease_expiring seen; checking the pane
+ ✓ 0 questions open for you       decisions │ ▌   2m  progress lease_expiring seen; checking the pane
  ✓ 7 of 7 leases live · next 2m      claims │ ───────────────────────────────────────────────────────────────────────────────────
  ▲ 1 quiet > 30m · max 34m  notes per claim │ ▌ ◑ debian:d6-peer-modes                                                     14m
  ✓ 30 checks ok              GET /v1/doctor │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)
@@ -16,7 +16,7 @@
  ✓ first responder active · mac:alancruz-ad │     mus-96  audit PR #71 (D7: compression both ways)
                                             │     6m  finding zstd window over 8 MiB answered 413
  WHAT WOULD BREAK THE CALM ──────────────── │ ───────────────────────────────────────────────────────────────────────────────────
- · a worker blocks on a person              │   ◑ mac:r4-notifier                                                          11m
+ · a worker blocks on a person, or asks you │   ◑ mac:r4-notifier                                                          11m
  · a health check reaches fail              │     mus-88  R4: notifier, inbox and push adapters
  · an answer over 30 s old: it can't vouch  │     3m  progress batches per recipient; 41/41 notifier tests pass
  · 1st responder silent 10m, work waiting   │ ───────────────────────────────────────────────────────────────────────────────────

@@ -25,6 +25,8 @@
 
  RULES kind → tier (computed, not applied) ──────────
  ◆ blocked on person                            QUEUE
+ ◆ question for you                             QUEUE
+ ◆ run breached                                 QUEUE
  ● health fail                              INTERRUPT
  ▲ health warn                                  QUEUE
  ✕ expired                                      QUEUE
@@ -44,8 +46,6 @@
  push target and last push per agent: not available
  yet · the API keeps them the agent's own (DESIGN.md
  §8, item 6)
-
-
 
 
 

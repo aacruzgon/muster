@@ -22,13 +22,14 @@ use muster_api::{CheckLevel, DoctorCheck};
 use muster_core::doctor::{
     BACKUP_FAIL_AGE, BACKUP_WARN_AGE, MEMORY_WARN_PERCENT, READ_LATENCY_P95, WRITE_LATENCY_P95,
 };
+use muster_core::{AgentId, TaskId};
 use ratatui_core::layout::Rect;
 
 use super::machines::{self, Form as MachineForm};
 use super::{
     Screen, TOO_OLD, calm_head, check_mark, failing_lines, idle_words, key_row, more_marker,
-    not_yet, push_words, responder_words, section, silent_lines, tab_row, team, unread_words,
-    window, wrap,
+    more_need_you, not_yet, push_words, responder_words, section, silent_lines, tab_row, team,
+    unread_words, window, wrap,
 };
 use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
@@ -38,6 +39,7 @@ use crate::model::{
     self, Attention, ComingKind, Display, EARLIER, Freshness, Model, NeedsYou, Orchestrator,
     ProjectTeam, QUIET_AFTER, RECENT, SEEN_WITHIN, Strip, Yours, short,
 };
+use crate::runs;
 use crate::theme::Ink;
 use crate::words::{counted, span};
 
@@ -241,13 +243,115 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         &[(&m.needs_you.len().to_string(), Pen::new(Ink::You))],
     );
     let mut y = y + 1;
-    for item in &m.needs_you {
+    for (i, item) in m.needs_you.iter().enumerate() {
+        let rest = m.needs_you.len() - i;
+        // The first always has its card; one that would run off the pane, or leave no row to
+        // count those after it, is a line, as are the rest.
+        let after = card(m, &mut c.scratch(), item, x, y, w);
+        let counted_after = u16::from(rest > 1);
+        if i > 0 && after + counted_after > c.height().saturating_sub(1) {
+            return queued(m, c, &m.needs_you[i..], x, y, w) + 1;
+        }
         y = card(m, c, item, x, y, w) + 1;
     }
     y
 }
 
-/// A "blocked on you" card, outlined in indigo (01).
+/// The items of the queue that have no room for a card, a line each while they fit, and how
+/// many more there are; returns the row after them.
+fn queued(m: &Model<'_>, c: &mut Canvas, items: &[NeedsYou], x: u16, y: u16, w: u16) -> u16 {
+    let mut y = y;
+    let rows = usize::from(rows_from(c, y));
+    let fits = if items.len() <= rows {
+        items.len()
+    } else {
+        rows.saturating_sub(1)
+    };
+    for item in &items[..fits] {
+        let at = c.spans(
+            x,
+            y,
+            &[
+                ("◆ ", Pen::new(Ink::You)),
+                (&item.id.to_string(), Pen::bold(Ink::Fg)),
+            ],
+        );
+        let end = c.text_right(x + w, y, &m.ago(item.since), Pen::new(Ink::You));
+        let room = end.saturating_sub(at + 2);
+        c.text_in(at + 1, y, &item.asked(), room, Pen::new(Ink::Fg2));
+        c.hot(Rect::new(x, y, w, 1), Target::Task(item.id.clone()));
+        y += 1;
+    }
+    let more = items.len() - fits;
+    if more > 0 {
+        more_need_you(c, x, y, w, more);
+        y += 1;
+    }
+    y
+}
+
+/// `text` on one line, in quotes.
+pub(super) fn quoted(text: &str) -> String {
+    format!("“{}”", markdown::flat(text))
+}
+
+/// What a card asks, in the agent's words, in at most `most` rows: the block's reason, or its
+/// oldest open question with its options, then a line that has the second, or counts the rest
+/// ([`super::queue`] has them all).
+fn asks(item: &NeedsYou, room: u16, most: usize) -> Vec<(String, Pen)> {
+    let Some((first, others)) = item.questions.split_first() else {
+        let lines = wrap(&quoted(&item.question), room).into_iter().take(most);
+        return lines.map(|l| (l, Pen::new(Ink::Fg))).collect();
+    };
+    let mut out: Vec<(String, Pen)> = Vec::new();
+    let lines = wrap(&quoted(&first.question), room);
+    out.extend(lines.into_iter().take(4).map(|l| (l, Pen::new(Ink::Fg))));
+    let options = first
+        .options
+        .iter()
+        .map(|o| format!("· {}", markdown::flat(o)));
+    out.extend(options.map(|o| (o, Pen::new(Ink::Fg2))));
+    let left = most.saturating_sub(usize::from(!others.is_empty()));
+    if out.len() > left {
+        out.truncate(left.saturating_sub(1));
+        out.push(("· …".to_owned(), Pen::new(Ink::Fg3)));
+    }
+    if let Some(next) = others.first() {
+        let more = match others.len() {
+            1 => format!("and {}: {}", next.n, quoted(&next.question)),
+            n => format!("and {n} more questions"),
+        };
+        out.push((more, Pen::new(Ink::Fg2)));
+    }
+    out
+}
+
+/// The command that answers `item`'s oldest question, or shows its task.
+fn command(item: &NeedsYou, room: u16) -> Vec<String> {
+    match item.questions.first() {
+        Some(q) => answer(&item.id, q.n, room),
+        None => vec![show(&item.id)],
+    }
+}
+
+/// The command that shows a blocked task.
+pub(super) fn show(id: &TaskId) -> String {
+    format!("$ muster show {id} --notes")
+}
+
+/// The command that answers question `n` of task `id`: on two rows, as a shell takes it, where
+/// one has no room for the whole of it.
+pub(super) fn answer(id: &TaskId, n: u32, room: u16) -> Vec<String> {
+    let head = format!("$ muster decision answer {id} {n}");
+    let whole = format!("{head} --answer -");
+    if crate::canvas::width(&whole) <= usize::from(room) {
+        vec![whole]
+    } else {
+        vec![format!("{head} \\"), "    --answer -".to_owned()]
+    }
+}
+
+/// A card of what waits on you, outlined in indigo (01): a question for you, or a block.
 fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) -> u16 {
     let inner = x + 2;
     let room = w.saturating_sub(4);
@@ -257,7 +361,14 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
         row,
         &[
             ("◆ ", Pen::new(Ink::You)),
-            ("BLOCKED ON YOU  ", Pen::bold(Ink::You)),
+            (
+                if item.questions.is_empty() {
+                    "BLOCKED ON YOU  "
+                } else {
+                    "ASKS YOU  "
+                },
+                Pen::bold(Ink::You),
+            ),
             (&item.id.to_string(), Pen::bold(Ink::Fg)),
         ],
     );
@@ -275,25 +386,34 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
     c.text_in(
         at,
         row,
-        " blocked --on person:",
+        &match item.questions.first() {
+            Some(q) => format!(" asks, question {}:", q.n),
+            None => " blocked --on person:".to_owned(),
+        },
         (inner + room).saturating_sub(at),
         Pen::new(Ink::Fg2),
     );
     row += 1;
-    let quoted = format!("“{}”", markdown::flat(&item.question));
-    for line in wrap(&quoted, room).into_iter().take(4) {
-        c.text_in(inner, row, &line, room, Pen::new(Ink::Fg));
+    let most = if item.questions.is_empty() { 4 } else { 8 };
+    for (line, pen) in asks(item, room, most) {
+        c.text_in(inner, row, &line, room, pen);
         row += 1;
     }
-    c.spans(
-        inner,
-        row,
-        &[
-            ("why you   ", Pen::new(Ink::Fg3)),
-            ("blocked on a person", Pen::new(Ink::Fg2)),
-        ],
-    );
+    let why = match (item.questions.is_empty(), item.blocked) {
+        (true, _) => "blocked on a person",
+        (false, false) => "the question is for you",
+        (false, true) => "for you, and the task is blocked",
+    };
+    let at = c.text(inner, row, "why you   ", Pen::new(Ink::Fg3));
+    let left = |at: u16| (inner + room).saturating_sub(at);
+    c.text_in(at, row, why, left(at), Pen::new(Ink::Fg2));
     row += 1;
+    if let Some(step) = &item.step {
+        let at = c.text(inner, row, "its run   ", Pen::new(Ink::Fg3));
+        let words = format!("waits at {} · {}", step.badge(), runs::at_for(m, step));
+        c.text_in(at, row, &words, left(at), Pen::new(Ink::You));
+        row += 1;
+    }
     let mut holding = m.holding_words(item, "no open task waits on it");
     if let Some(ids) = item.holding.as_ref().filter(|ids| !ids.is_empty()) {
         holding = format!("{holding} · {}", counted(ids.len(), "task"));
@@ -307,10 +427,11 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
         Pen::new(Ink::Fg2),
     );
     row += 1;
-    let cmd = format!("$ muster show {} --notes", item.id);
-    c.panel(Rect::new(inner, row, room, 1), Ink::Panel);
-    c.text_in(inner, row, &cmd, room, Pen::new(Ink::Fg2));
-    row += 1;
+    for line in command(item, room) {
+        c.panel(Rect::new(inner, row, room, 1), Ink::Panel);
+        c.text_in(inner, row, &line, room, Pen::new(Ink::Fg2));
+        row += 1;
+    }
     frame(c, x, y, w, row - y + 1, Ink::You);
     c.hot(
         Rect::new(x, y, w, row - y + 1),
@@ -500,7 +621,8 @@ fn calm_column(
     y += 2;
     section(c, x, y, w, "YOU CAN LEAVE FOR", &[]);
     y += 1;
-    let next = m.horizon.iter().find(|h| h.kind != ComingKind::You);
+    let coming = |h: &&model::Coming| h.kind != ComingKind::You && h.at > m.now;
+    let next = m.horizon.iter().find(coming);
     let at = c.text(x, y, "next known  ", Pen::new(Ink::Fg3));
     match next {
         Some(h) => {
@@ -533,7 +655,7 @@ fn breaks_the_calm(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, fold: 
     let either = format!("1st responder silent {silence}, or a project's");
     let stale = format!("an answer over {} old: it can't vouch", span(m.stale_after));
     let mut rules = vec![
-        "a worker blocks on a person",
+        "a worker blocks on a person, or asks you",
         "a health check reaches fail",
         &stale,
     ];
@@ -584,14 +706,18 @@ fn receipt(m: &Model<'_>) -> Vec<Check> {
         })
     };
     let mut out = vec![(
-        ok_if(m.needs_you.is_empty()),
-        format!("{} blocked on a person", m.needs_you.len()),
+        ok_if(!m.needs_you.iter().any(|n| n.blocked)),
+        format!(
+            "{} blocked on a person",
+            m.needs_you.iter().filter(|n| n.blocked).count()
+        ),
         "list --status blocked".to_owned(),
     )];
+    let questions: usize = m.needs_you.iter().map(|n| n.questions.len()).sum();
     out.push((
-        None,
-        "asks, close gates".to_owned(),
-        "not available yet · later".to_owned(),
+        ok_if(questions == 0),
+        format!("{} open for you", counted(questions, "question")),
+        "decisions".to_owned(),
     ));
     let live = m.strips.iter().filter(|s| s.lease_until > m.now).count();
     let soonest = m
@@ -758,7 +884,7 @@ fn quiet_check(
 ) -> (Option<CheckLevel>, String, String) {
     // A holder whose turn ended with a report waits; its silence isn't counted until
     // the wait is past its limit.
-    let counted = || m.strips.iter().filter(|s| s.waiting.is_none_or(|w| w.long));
+    let counted = || m.strips.iter().filter(|s| s.silence_counts());
     let silences: Vec<_> = counted().filter_map(crate::model::Strip::silence).collect();
     let quiet = silences.iter().filter(|d| **d >= QUIET_AFTER).count();
     // Claims this poll didn't read, and can't call quiet by what it has: not "none".
@@ -1196,8 +1322,14 @@ fn bands(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
                 ("first responder  ", Pen::bold(Ink::Agent)),
             ],
         );
-        let (responder, ink) = responder_words(m, false);
-        c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
+        // What is asked of it takes the place of how it is called and seen, which the attention
+        // line says too.
+        let first = team::named_first(m);
+        let asked = first.is_some_and(|a| m.asked.contains_key(a));
+        let (responder, ink) = responder_words(m, asked);
+        let whole = at.saturating_add(u16::try_from(crate::canvas::width(&responder)).unwrap_or(0));
+        let end = asked_at_end(m, c, first, whole, x + w, y);
+        c.text_in(at, y, &responder, end.saturating_sub(at), Pen::new(ink));
         return y + 1;
     };
     let mut shown: Vec<&Orchestrator> = current.iter().copied().take(BANDS).collect();
@@ -1230,6 +1362,25 @@ fn bands(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     y
 }
 
+/// The questions that wait on `agent`, at the right end of its band's row, `right`: with their
+/// tasks where there is room from `left`, else only how many, which is never left out. Returns
+/// where what is before them ends.
+fn asked_at_end(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    agent: Option<&AgentId>,
+    left: u16,
+    right: u16,
+    y: u16,
+) -> u16 {
+    let Some(asked) = agent.and_then(|a| m.asked.get(a)) else {
+        return right;
+    };
+    let words = team::asked_words(asked, right.saturating_sub(left + 3));
+    let start = c.text_right(right - 1, y, &words, Pen::bold(Ink::Agent));
+    start.saturating_sub(2)
+}
+
 /// The rows [`bands`] takes.
 fn band_rows(m: &Model<'_>) -> u16 {
     m.team.several().map_or(1, |current| {
@@ -1249,7 +1400,10 @@ fn band(m: &Model<'_>, c: &mut Canvas, o: &Orchestrator, x: u16, y: u16, w: u16)
     let head = if second { "  2nd · " } else { "  1st · " };
     let projects = projects.join(" · ");
     let cells = |s: &str| u16::try_from(crate::canvas::width(s)).unwrap_or(u16::MAX);
-    let right = (x + w).saturating_sub(1);
+    // What is asked of it stays when its projects and its age give way.
+    let agent = Some(&o.member.agent);
+    let left = at + cells(&name) + cells(head) + 6;
+    let right = asked_at_end(m, c, agent, left, x + w, y).min((x + w).saturating_sub(1));
     let room = right.saturating_sub(at);
     let named = cells(&name).saturating_add(cells(head));
     let whole = named.saturating_add(cells(&projects));
@@ -1402,15 +1556,9 @@ fn strip_head(
     };
     let ring_x = x + w - 2;
     let label_x = c.text_right(ring_x - 1, y, &label, Pen::new(label_ink));
-    if let Some(waiting) = s.waiting {
-        let room = label_x.saturating_sub(at + 4);
-        c.text_in(
-            at + 2,
-            y,
-            &waiting.words_in(usize::from(room)),
-            room,
-            Pen::new(Ink::Fg2),
-        );
+    let room = label_x.saturating_sub(at + 4);
+    if let Some(waiting) = s.waits_in(usize::from(room)) {
+        c.text_in(at + 2, y, &waiting, room, Pen::new(Ink::Fg2));
     }
     let ring = m.ring(s.lease, left, tone);
     c.mark(Rect::new(ring_x, y, 2, 1), ring);
@@ -1423,17 +1571,20 @@ fn strip_head(
 fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) {
     let inner = x + 2;
     let room = w.saturating_sub(2);
-    // Muster records the claim and its notes; PR, CI, audit and merge evidence come
-    // with close gates, so those rungs are drawn as not recorded.
-    let rungs = [
-        Rung::Done,
-        Rung::Current,
-        Rung::Unrecorded,
-        Rung::Unrecorded,
-        Rung::Unrecorded,
-        Rung::Unrecorded,
-        Rung::Todo,
-    ];
+    // A task that follows a procedure has its run's steps. Of any other Muster records the
+    // claim and its notes: its PR, CI, audit and merge are drawn as not recorded.
+    let task = m.snapshot.tasks.iter().find(|t| t.id == s.task);
+    let rungs = task.and_then(|t| runs::rungs(m, t)).unwrap_or_else(|| {
+        vec![
+            Rung::Done,
+            Rung::Current,
+            Rung::Unrecorded,
+            Rung::Unrecorded,
+            Rung::Unrecorded,
+            Rung::Unrecorded,
+            Rung::Todo,
+        ]
+    });
     c.mark(Rect::new(inner + 2, row, 14, 1), Graphic::Ladder { rungs });
     let (phase, ink) = phase(m, s);
     let tl_w = 22.min(room / 3);
@@ -1574,6 +1725,14 @@ fn phase(m: &Model<'_>, s: &Strip) -> (String, Ink) {
         Attention::Quiet => (
             format!("working · quiet {}", short(s.silence().unwrap_or_default())),
             Ink::Warn,
+        ),
+        Attention::Waiting if let Some(gate) = &s.gate => (
+            format!(
+                "{} for {} · held {held}",
+                gate.badge(),
+                runs::at_for(m, gate)
+            ),
+            Ink::Fg2,
         ),
         Attention::Waiting => {
             let since = s.waiting.map_or(s.claimed_at, |w| w.since);

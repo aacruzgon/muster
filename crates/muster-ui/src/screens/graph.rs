@@ -12,14 +12,15 @@ use muster_core::TaskId;
 use ratatui_core::layout::Rect;
 
 use super::{
-    NARROW_BELOW, Screen, chip, more_marker, own_row, section, tab_row, team, too_narrow,
+    NARROW_BELOW, Screen, chip, more_marker, own_row, section, steps, tab_row, team, too_narrow,
     view_keys, wrap,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target, fit, width};
 use crate::frontier::{Band, Frontier, HOPS, Node, RECENTLY_CLOSED, frontier};
 use crate::graphic::{Dot, Edge, Graphic, Tone};
-use crate::keys::{Does, On, may, must, tab};
+use crate::keys::{Does, On, Want, may, must, tab};
 use crate::model::{Attention, DeferralForm, Display, Model, Strip};
+use crate::runs;
 use crate::snapshot::Answer;
 use crate::theme::Ink;
 use crate::words::{counted, span};
@@ -39,6 +40,18 @@ pub struct Options {
     pub pointed: Option<TaskId>,
     /// Whether the panel shows on a pane too narrow to always have it (`p`).
     pub panel: bool,
+    /// What is laid out (`g`).
+    pub laid_out: LaidOut,
+}
+
+/// What the graph's screen lays out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaidOut {
+    /// The tasks by the links between them.
+    #[default]
+    Links,
+    /// The live runs by the step they are at.
+    Steps,
 }
 
 impl Default for Options {
@@ -50,6 +63,7 @@ impl Default for Options {
             from: 0,
             pointed: None,
             panel: false,
+            laid_out: LaidOut::Links,
         }
     }
 }
@@ -79,6 +93,9 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
     if too_narrow(c) {
         return 0;
     }
+    if options.laid_out == LaidOut::Steps {
+        return steps::draw(m, c, screen, options.from);
+    }
     let text = screen.is_text() || c.width() < NARROW_BELOW || c.pixels() == Pixels::TextOnly;
     let picture = frontier(m, options.hops, options.expand);
     let most = if text {
@@ -94,12 +111,17 @@ pub fn draw_with(m: &Model<'_>, c: &mut Canvas, screen: Screen, options: &Option
         draw_wide(m, c, picture, options)
     };
     let [more, fewer, expand] = [Does::MoreHops, Does::FewerHops, Does::Expand].map(must);
+    // Named where there is a run to lay out.
+    let runs = m.snapshot.tasks.iter().any(|t| runs::live(t).is_some());
+    let by_step = runs.then_some(must(Does::ByStep));
     if text {
         // The text form draws neither the path nor the panel, and what `j` and `k` do is
         // beside how many more rows there are.
-        view_keys(c, screen, &[more, fewer, expand], screen.address());
+        let own: Vec<Want> = [more, fewer, expand].into_iter().chain(by_step).collect();
+        view_keys(c, screen, &own, screen.address());
     } else {
-        let mut own = vec![more, fewer, may(Does::Critical)];
+        let mut own: Vec<Want> = by_step.into_iter().collect();
+        own.extend([more, fewer, may(Does::Critical)]);
         // Only where the panel isn't always there.
         if panel_toggles(c.width(), c.pixels()) {
             own.push(may(Does::Panel));
@@ -163,7 +185,14 @@ fn definition(m: &Model<'_>, f: &Frontier<'_>, options: &Options) -> String {
     } else {
         String::new()
     };
-    format!("claimed, {ready}, on you{hops}")
+    // Said where there is one, since most boards have none.
+    let waits = |n: &Node<'_>| runs::gate(m.snapshot, n.task).is_some();
+    let gates = if f.nodes.values().any(waits) {
+        ", at a gate"
+    } else {
+        ""
+    };
+    format!("claimed, {ready}{gates}, on you{hops}")
 }
 
 /// `showing 47 of 512 tasks`, what is missing, and what the frontier is.
@@ -230,6 +259,9 @@ fn strip<'m>(m: &'m Model<'_>, id: &TaskId) -> Option<&'m Strip> {
     m.strips.iter().find(|s| s.task == *id)
 }
 
+/// The mark that joins a task to the one whose run it serves: no `blocks` edge is dashed.
+pub(super) const SERVES: &str = "┆";
+
 /// What a deferred task's note says before when it ends, and drops where there's no room.
 const UNTIL: &str = "until ";
 
@@ -287,6 +319,34 @@ struct Layout<'a> {
 /// How many columns of tasks `room` holds.
 fn columns_in(room: u16) -> usize {
     usize::from((room + GAP) / (NODE_MIN + GAP)).max(1)
+}
+
+/// A slot of a column on its way to a row: where it would be near, its rank, itself, whether an
+/// edge only passes there, and the row it wants.
+type Placed<'a> = (usize, u8, Slot<'a>, bool, Option<usize>);
+
+/// Column `k` of `band` as `ordered`, but with each task that serves a run right under the one it
+/// serves, when that is there too.
+fn beside_served<'a>(
+    f: &Frontier<'a>,
+    band: &Band<'a>,
+    k: usize,
+    ordered: Vec<Placed<'a>>,
+) -> Vec<Placed<'a>> {
+    let of = |o: &Placed<'a>| {
+        let of = f.nodes.get(o.2.task).and_then(|n| n.serves);
+        of.filter(|of| !o.3 && column(f, of) == Some(k) && band.tasks.contains(of))
+    };
+    let (serving, mut out): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|o| of(o).is_some());
+    for served in serving {
+        let at = out
+            .iter()
+            .position(|o| !o.3 && Some(o.2.task) == of(&served));
+        let (near, rank, slot, pass, _) = served;
+        let at = at.map_or(out.len(), |at| at + 1);
+        out.insert(at, (near, rank, slot, pass, None));
+    }
+    out
 }
 
 /// Places each band's columns: a task level with what blocks it where that is free,
@@ -366,7 +426,7 @@ fn layout<'a>(f: &Frontier<'a>, room: u16) -> Layout<'a> {
                     _ => 3,
                 })
             };
-            let mut ordered: Vec<(usize, u8, Slot<'a>, bool, Option<usize>)> = slots
+            let mut ordered: Vec<Placed<'a>> = slots
                 .drain(..)
                 .map(|(s, pass)| {
                     let wanted = level(&s, true);
@@ -376,7 +436,7 @@ fn layout<'a>(f: &Frontier<'a>, room: u16) -> Layout<'a> {
                 .collect();
             ordered.sort();
             let mut next = top;
-            for (_, _, slot, pass, wanted) in ordered {
+            for (_, _, slot, pass, wanted) in beside_served(f, band, k, ordered) {
                 let at = wanted.map_or(next, |w| w.max(next));
                 rows.insert(slot, at);
                 let tall = if pass { 1 } else { 2 };
@@ -690,6 +750,91 @@ const fn nothing(f: &Frontier<'_>, none: &'static str) -> &'static str {
 /// What qualifies the longest chain while some links aren't read.
 const PARTIAL_PATH: &str = "a longer one may be unread";
 
+/// The row over a task: what it holds up, the run it serves, and what blocks it with no edge.
+fn over_node(
+    c: &mut Canvas,
+    picture: &Frontier<'_>,
+    node: &Node<'_>,
+    (x, y, across): (u16, u16, u16),
+) {
+    let mut right = x + across - 1;
+    if let Some(text) = badge(picture, node) {
+        let chip = if node.display == Display::OnYou {
+            Ink::You
+        } else {
+            Ink::Fg2
+        };
+        let text = format!(" {text} ");
+        right = c.text_right(right, y, &text, Pen::bold(Ink::Pane).on(chip));
+    }
+    // The run it serves, joined to the task above it by a mark that no edge has.
+    let mut left = x;
+    if let Some(of) = node.serves {
+        let text = format!("{SERVES} serves {of} ");
+        left = c.text_in(x, y, &text, right.saturating_sub(x), Pen::new(Ink::Fg2));
+    }
+    // What blocks it and has no edge into it here; of a closed task, no matter.
+    if node.display != Display::Closed
+        && let Some(first) = node.undrawn.first()
+    {
+        let more = match node.undrawn.len() {
+            1 => String::new(),
+            n => format!(" +{}", n - 1),
+        };
+        let text = format!("◀ {first}{more}");
+        c.text_in(
+            left,
+            y,
+            &text,
+            right.saturating_sub(left),
+            Pen::new(Ink::Fg2),
+        );
+    }
+}
+
+/// A task's second row: its title, and at the right where its run is, after `below`, when a
+/// deferral ends that the row above had no room for.
+fn node_title(
+    c: &mut Canvas,
+    node: &Node<'_>,
+    below: Option<(&str, Ink)>,
+    (x, y, across): (u16, u16, u16),
+    bg: Ink,
+) {
+    let title_ink = if node.display == Display::Closed {
+        Ink::Fg3
+    } else {
+        Ink::Fg2
+    };
+    let mut title_room = across - 2;
+    // Where its run is, and before it when a deferral ends that has no room above.
+    let mut right = x + across - 1;
+    if let Some(step) = &node.step {
+        let ink = if node.display == Display::OnYou {
+            Ink::You
+        } else {
+            Ink::Fg
+        };
+        // A deferral's end keeps its place before it, and the name gives way.
+        let end = below.map_or(0, |(end, _)| to_u16(width(end)) + 1);
+        let badge = step.badge_in(title_room.saturating_sub(end));
+        right = c.text_right(right, y, &badge, Pen::bold(ink).on(bg));
+        title_room = right.saturating_sub(x + 2);
+        right = right.saturating_sub(1);
+    }
+    if let Some((end, ink)) = below {
+        let at = c.text_right(right, y, end, Pen::new(ink).on(bg));
+        title_room = at.saturating_sub(x + 2);
+    }
+    c.text_in(
+        x + 1,
+        y,
+        node.task.title.as_str(),
+        title_room,
+        Pen::new(title_ink).on(bg),
+    );
+}
+
 /// A task: its glyph and id with what it holds up, then its title, on a panel.
 fn draw_node(
     m: &Model<'_>,
@@ -720,27 +865,7 @@ fn draw_node(
         None => (window.from == 0).then_some(TOP - 1),
     };
     if let Some(y) = above {
-        let mut right = x + across - 1;
-        if let Some(text) = badge(picture, node) {
-            let chip = if node.display == Display::OnYou {
-                Ink::You
-            } else {
-                Ink::Fg2
-            };
-            let text = format!(" {text} ");
-            right = c.text_right(right, y, &text, Pen::bold(Ink::Pane).on(chip));
-        }
-        // What blocks it and has no edge into it here; of a closed task, no matter.
-        if node.display != Display::Closed
-            && let Some(first) = node.undrawn.first()
-        {
-            let more = match node.undrawn.len() {
-                1 => String::new(),
-                n => format!(" +{}", n - 1),
-            };
-            let text = format!("◀ {first}{more}");
-            c.text_in(x, y, &text, right.saturating_sub(x), Pen::new(Ink::Fg2));
-        }
+        over_node(c, picture, node, (x, y, across));
     }
     // A deferral's end that the id's row had no room for.
     let mut below = None;
@@ -783,23 +908,7 @@ fn draw_node(
     }
     if let Some(y) = window.at(row + 1) {
         c.panel(Rect::new(x, y, across, 1), bg);
-        let title_ink = if node.display == Display::Closed {
-            Ink::Fg3
-        } else {
-            Ink::Fg2
-        };
-        let mut title_room = across - 2;
-        if let Some((end, ink)) = below {
-            let at = c.text_right(x + across - 1, y, end, Pen::new(ink).on(bg));
-            title_room = at.saturating_sub(x + 2);
-        }
-        c.text_in(
-            x + 1,
-            y,
-            node.task.title.as_str(),
-            title_room,
-            Pen::new(title_ink).on(bg),
-        );
+        node_title(c, node, below, (x, y, across), bg);
         if let Some((mark, ink)) = edge {
             c.text(x, y, mark, Pen::bold(ink).on(bg));
         }
@@ -919,6 +1028,18 @@ fn pointed_lines(
             .take(2)
             .map(|l| (l, Ink::Fg2)),
     );
+    if let Some(step) = &node.step {
+        let words = format!(
+            "{} for {}: {}",
+            step.badge(),
+            runs::at_for(m, step),
+            runs::waits_on(m, node.task)
+        );
+        out.extend(wrap(&words, room).into_iter().take(2).map(|l| (l, Ink::Fg)));
+    }
+    if let Some(of) = node.serves {
+        out.push((format!("{SERVES} serves {of}'s run"), Ink::Fg2));
+    }
     let list = |ids: &[&TaskId]| {
         ids.iter()
             .map(ToString::to_string)
@@ -1041,13 +1162,25 @@ fn draw_panel(
         }
     } else {
         col.head("LEGEND");
+        let answers = f
+            .nodes
+            .values()
+            .any(|n| n.display == Display::OnYou && !runs::blocked_on_you(n.task));
         for (display, what) in LEGEND {
+            // A run that waits for your answer isn't blocked.
+            let what = match display {
+                Display::OnYou if answers => "on you",
+                _ => what,
+            };
             col.line(
                 &format!("{} {what}", display.glyph()),
                 Pen::new(status_ink(display)),
             );
         }
         col.line("━ critical path   ─ blocks", Pen::new(Ink::Fg2));
+        if f.nodes.values().any(|n| n.serves.is_some()) {
+            col.line(&format!("{SERVES} serves a run's step"), Pen::new(Ink::Fg2));
+        }
     }
     col.y += 1;
 
@@ -1159,6 +1292,17 @@ fn text_node(m: &Model<'_>, f: &Frontier<'_>, node: &Node<'_>, room: u16, out: &
         task: Some(id.clone()),
     });
     let mut about = Vec::new();
+    if let Some(step) = &node.step {
+        let step_ink = if node.display == Display::OnYou {
+            Ink::You
+        } else {
+            Ink::Fg
+        };
+        about.push((step.badge(), step_ink));
+    }
+    if let Some(of) = node.serves {
+        about.push((format!("{SERVES} serves {of}"), Ink::Fg2));
+    }
     if let Some(claim) = &node.task.claim {
         about.push((claim.agent.to_string(), Ink::Fg2));
     }
@@ -1252,8 +1396,8 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
             spans: vec![(name, Pen::bold(Ink::Fg)), (closed, Pen::new(Ink::Fg3))],
             task: band.epic.map(|e| e.id.clone()),
         });
-        for id in &band.tasks {
-            if let Some(node) = f.nodes.get(*id) {
+        for id in after_served(&band.tasks, |id| f.nodes.get(id).and_then(|n| n.serves)) {
+            if let Some(node) = f.nodes.get(id) {
                 text_node(m, f, node, room, &mut out);
             }
         }
@@ -1281,6 +1425,28 @@ fn text_lines(m: &Model<'_>, f: &Frontier<'_>, options: &Options, room: u16) -> 
     out
 }
 
+/// `tasks` in their order, but one that serves the run of another of them right after it, which
+/// may itself serve another's. It is worked out on every frame, so each task is asked once what
+/// it `serves`: a band can hold every task there is.
+fn after_served<'a>(
+    tasks: &[&'a TaskId],
+    mut serves: impl FnMut(&TaskId) -> Option<&'a TaskId>,
+) -> Vec<&'a TaskId> {
+    let here: BTreeSet<&TaskId> = tasks.iter().copied().collect();
+    let mut serving: BTreeMap<Option<&TaskId>, Vec<&'a TaskId>> = BTreeMap::new();
+    for id in tasks.iter().rev() {
+        let of = serves(id).filter(|of| here.contains(of));
+        serving.entry(of).or_default().push(id);
+    }
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut left = serving.remove(&None).unwrap_or_default();
+    while let Some(id) = left.pop() {
+        out.push(id);
+        left.extend(serving.remove(&Some(id)).unwrap_or_default());
+    }
+    out
+}
+
 fn draw_text(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options) -> u16 {
     let w = c.width();
     let room = w.saturating_sub(2);
@@ -1300,4 +1466,48 @@ fn draw_text(m: &Model<'_>, c: &mut Canvas, f: &Frontier<'_>, options: &Options)
     let below = lines.len().saturating_sub(from + usize::from(rows));
     more_marker(c, 1, c.height().saturating_sub(2), room, below, false);
     most
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_core::TaskId;
+
+    use super::after_served;
+
+    fn id(n: usize) -> TaskId {
+        format!("mus-{}", n + 1).parse().expect("an id")
+    }
+
+    /// Each task comes right after the one it serves, at any depth, and one that serves a task
+    /// of another band keeps its place.
+    #[test]
+    fn a_task_is_listed_after_the_one_it_serves() {
+        let ids: Vec<TaskId> = (0..7).map(id).collect();
+        let tasks: Vec<&TaskId> = ids[..6].iter().collect();
+        let serves = [None, Some(4), None, Some(6), Some(2), Some(2)];
+        let order = after_served(&tasks, |t| {
+            let at = tasks.iter().position(|of| *of == t)?;
+            serves[at].map(|of| &ids[of])
+        });
+        let expected = [0, 2, 4, 1, 5, 3].map(|n| &ids[n]);
+        assert_eq!(order, expected);
+    }
+
+    /// Every frame of the text form works it out, over a band that can hold every task: what a
+    /// task serves is asked once a task, so twice the tasks cost twice as much, not four times.
+    #[test]
+    fn the_order_asks_of_each_task_once() {
+        for many in [500, 1000] {
+            let ids: Vec<TaskId> = (0..many).map(id).collect();
+            let tasks: Vec<&TaskId> = ids.iter().collect();
+            for serving in [false, true] {
+                let mut asked = 0;
+                let order = after_served(&tasks, |_| {
+                    asked += 1;
+                    (serving && asked > 1).then(|| &ids[many - 1])
+                });
+                assert_eq!((order.len(), asked), (many, many));
+            }
+        }
+    }
 }

@@ -6,7 +6,7 @@
                                                 │  ◑ build-box:orchestrator  1st · ops · web     active 3m ago   │ projections not available yet · ready queue run-out
  RECEIPT: WHAT WAS CHECKED ──────────────────── │                                                                │
  ✓ 0 blocked on a person  list --status blocked │ ▌ ◑ build-box:ops-alerts                                8m     │ VITALS gray = within normal · dashed = limit ──────────
- – asks, close gates  not available yet · later │ ▌   ops-21  Disk alerts to the pager                           │ read p95
+ ✓ 0 questions open for you           decisions │ ▌   ops-21  Disk alerts to the pager                           │ read p95
  ✓ 8 of 8 leases live · next 6m          claims │ ▌   34m progress thresholds drafted; asked which rota          │ 18 ms ≤ 50
  ▲ 1 quiet > 30m · max 34m      notes per claim │ ▌                (ops-15)                                      │
  ✓ 30 checks ok                  GET /v1/doctor │ ─────────────────────────────────────────────────────────────  │
@@ -17,7 +17,7 @@
  paused: uwb · 2 ready · 1st quiet since Dec 9  │   ◑ mac:app-csv                                         9m     │ 38 ms ≤ 100
                                                 │     app-44  CSV export of invoices                             │
  WHAT WOULD BREAK THE CALM ──────────────────── │     7m  progress streaming writer; 3 of 5 steps                │
- · a worker blocks on a person                  │ ─────────────────────────────────────────────────────────────  │
+ · a worker blocks on a person, or asks you     │ ─────────────────────────────────────────────────────────────  │
  · a health check reaches fail                  │   ◑ mac:app-login                                      11m     │
  · an answer over 30 s old: it can't vouch      │     app-41  Login rate limits                                  │
  · 1st responder silent 10m, work waiting       │     4m  progress limiter wired per account; 12/12 tests pass   │ memory

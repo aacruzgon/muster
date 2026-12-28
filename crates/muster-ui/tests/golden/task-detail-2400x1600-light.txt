@@ -18,7 +18,7 @@
  ◌ listInbox, markInboxRead, push           claimed · report only │   14:31 · reaper                              Muster saw it │
  ◌ openapi.yaml regenerated                 claimed · report only │ ● revived                   the same holder; nobody took it │COST later: budgets ─────────────────────
  claimed = the worker's report says so; verified = an audit, test │   14:48 · mac:k11-contract                    Muster saw it │not available yet · with the roadmap's b…
- or check outside the worker: not recorded per criterion until…   │ ◌ report: PR #66 opened: 4 commits on agent/k11      a note │
+ or check outside the worker: not recorded per criterion          │ ◌ report: PR #66 opened: 4 commits on agent/k11      a note │
                                                                   │   15:20 · mac:k11-contract                       agent says │SOURCES ─────────────────────────────────
  REPORT mac:k11-contract · 16:12 ──────────────────────────────── │ ◌ PR #66 named                           its holders' notes │● Muster saw it (an event)
  “K11 done. NoticeKind, Notice, PushTarget in core; Store notice  │   15:20                                          agent says │□ recorded evidence (shape-checked)

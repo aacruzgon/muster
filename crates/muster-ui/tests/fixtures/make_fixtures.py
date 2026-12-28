@@ -11,6 +11,9 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes the snapshots
 - since-you-left.json: needs-you after 4 h 37 m away, with the notices you haven't read
   and the events of each task changed since your last look (03 and 07);
 - graph.json: needs-you with epics, `blocks` edges and the graphs read for them (04);
+- procedures.json: the graph's world whose tasks follow procedures: a run at each kind of step,
+  questions for you and for the orchestrator, an audit that serves a run, a breach, and mus-91
+  and uwb-148 read in full (docs/procedures.md, "The UI");
 - agents.json: wireframe 12's world, at 2026-12-14T17:42:08Z: two orchestrators on two
   machines, three projects with workers holding, idle and finished, a paused one, other
   sessions, people, views and an agent tied to no project (the Agents tab).
@@ -586,6 +589,190 @@ def graph_world(needs):
     return snap
 
 
+# Procedures (docs/procedures.md, "The UI"), on top of the graph: this repository's `pr` in mus
+# and uwb, and a shorter `release` in gfs, with a run at each kind of step.
+HEADS = {n: (n * 40)[:40] for n in ("3f2a1c9", "9b04e77", "c51d2e0", "77aa0b3", "e80f6d1")}
+
+
+def step(name, kind, **more):
+    return {"name": name, "kind": kind, "evidence": {}, "breach": False, **more}
+
+
+PR_STEPS = [
+    step("build", "work", evidence={"pr": "int", "head": "sha", "branch": "text"}, next="ci"),
+    step("ci", "check", by="not_author", evidence={"head": "sha"}, next="audit", on_fail="build"),
+    step("audit", "task", evidence={"head": "sha"}, next="decisions", on_fail="build",
+         task={"title": "Audit PR #{pr}: {title}", "labels": ["audit"], "body": "Audit it.", "exclude": "authors"}),
+    step("decisions", "decision", next="merge", on_fail="build"),
+    step("merge", "record", by="not_author", evidence={"merge": "sha", "head": "sha"}, breach=True, next="issue"),
+    step("issue", "record", by="not_author", evidence={"issue_closed": "int"}),
+]
+RELEASE_STEPS = [
+    step("build", "work", evidence={"tag": "text"}, next="smoke"),
+    step("smoke", "check", by="anyone", next="ship", on_fail="build"),
+    step("ship", "record", by="person"),
+]
+
+
+def procedure(project, name, version, steps):
+    definition = {"name": name, "description": "", "start": {"evidence": {}}, "step": steps}
+    if name == "pr":
+        definition.update(head="head", on_new_head="ci")
+    return {"project": project, "name": name, "version": version, "definition": definition,
+            "defined_by": "mac:alancruz-ad", "defined_at": ts(ago(days=9))}
+
+
+def run(at, rounds, since, evidence=(), head=None, name="pr", version=3, **more):
+    """A run at step `at`; `evidence` is (step, by, minutes ago, fields) of each pass that stands."""
+    out = {"name": name, "version": version, "step": at, "since": ts(ago(minutes=since)),
+           "round": rounds[at], "rounds": rounds, "heads": [], "start": {},
+           "evidence": {st: {"fields": fields, "by": by, "at": ts(ago(minutes=m)), "round": rounds.get(st, 1)}
+                        for st, by, m, fields in evidence},
+           "authors": [], "breaches": 0}
+    if head:
+        out.update(head=HEADS[head], heads=[HEADS[head]])
+    out.update(more)
+    return out
+
+
+def question(n, by, to, minutes, text, options=(), answer=None):
+    out = {"n": n, "question": text, "options": list(options), "to": to, "by": by, "at": ts(ago(minutes=minutes))}
+    if answer:
+        who, when, words = answer
+        out.update(answer=words, answered_by=who, answered_at=ts(ago(minutes=when)))
+    return out
+
+
+def procedures_world(graph):
+    snap = json.loads(json.dumps(graph))
+    tasks = {t["id"]: t for t in snap["tasks"]}
+    orch, k12, c4 = "mac:alancruz-ad", "debian:k12-agents", "debian:codex-c4-run"
+    snap["procedures"] = [procedure("mus", "pr", 3, PR_STEPS), procedure("uwb", "pr", 1, PR_STEPS),
+                          procedure("gfs", "release", 1, RELEASE_STEPS)]
+
+    def passed(pr, head, who, minutes, *more):
+        """The passes of build, ci and the rest, 12 minutes apart from `minutes` ago."""
+        sha = HEADS[head]
+        out = [("build", who, minutes, {"pr": pr, "head": sha, "branch": f"agent/{who.split(':')[1]}"})]
+        for i, (st, by, fields) in enumerate(more):
+            out.append((st, by, minutes - 12 * (i + 1), fields or {"head": sha}))
+        return out
+
+    # Sent back by CI, its worker on it again; it asks the orchestrator something.
+    tasks["mus-88"]["procedure"] = run("build", {"build": 2, "ci": 1}, 31, head="77aa0b3")
+    tasks["mus-88"]["decisions"] = [
+        question(1, "mac:r4-notifier", orch, 12, "Rebase on the inbox PR first, or after the audit?")]
+    # In its second audit, by another agent; the first found something.
+    tasks["mus-91"].update(
+        procedure=run("audit", {"build": 2, "ci": 2, "audit": 2}, 26,
+                      passed(72, "3f2a1c9", k12, 50, ("ci", orch, None)), head="3f2a1c9", awaits="mus-141"),
+        decisions=[question(1, k12, "person", 95, "Keep `rex` in the launcher's name?", ["yes", "no"],
+                            ("mac:human", 80, "No: any launcher's name is taken."))])
+    # Waits for your answers before it merges.
+    tasks["mus-95"].update(
+        procedure=run("decisions", {"build": 1, "ci": 1, "audit": 1, "decisions": 1}, 17,
+                      passed(81, "9b04e77", c4, 55, ("ci", orch, None), ("audit", "mac:pr81-audit", None)),
+                      head="9b04e77"),
+        decisions=[question(1, c4, orch, 60, "Is SIGHUP in scope?", (), (orch, 58, "Yes.")),
+                   question(2, c4, "person", 33, "What does `muster run` exit with when the lease is lost while "
+                            "the command goes on?", ["4, and stop it", "the command's own code"]),
+                   question(3, "mac:pr81-audit", "person", 20, "Merge before the CLI freeze on Friday?")])
+    # Asks you while it works.
+    tasks["mus-92"].update(
+        procedure=run("build", {"build": 1}, 71),
+        decisions=[question(1, "debian:d6-peer-modes", "person", 9,
+                            "May the socket's directory be 0750, so that the backup user reads it?")])
+    # Its CI was never reported: it has sat there for 5 hours.
+    tasks["mus-93"]["procedure"] = run("ci", {"build": 1, "ci": 1}, 312, passed(79, "c51d2e0", "mac:o3-health", 312),
+                                       head="c51d2e0")
+    snap["ready"].remove("mus-93")
+    # Done, and merged out of order.
+    everything = [("ci", orch, None), ("audit", "debian:pr66-audit", None), ("decisions", "debian:pr66-audit", {}),
+                  ("merge", orch, {"merge": HEADS["e80f6d1"], "head": HEADS["77aa0b3"]}),
+                  ("issue", orch, {"issue_closed": 413})]
+    rounds = {st["name"]: 1 for st in PR_STEPS}
+    tasks["mus-90"]["procedure"] = run("issue", rounds, 100, passed(74, "77aa0b3", "debian:k13-problems", 190, *everything),
+                                       head="77aa0b3", ended="done")
+    tasks["uwb-148"]["procedure"] = run(
+        "audit", {"build": 1, "ci": 1, "audit": 1}, 58,
+        passed(31, "c51d2e0", "mac:uwb-mount", 90, ("ci", orch, None))
+        + [("merge", orch, 41, {"merge": HEADS["e80f6d1"], "head": HEADS["9b04e77"]})],
+        head="c51d2e0", version=1, breaches=1, ended="breached")
+    tasks["gfs-208"]["procedure"] = run("build", {"build": 1}, 57, name="release", version=1)
+    tasks["gfs-209"]["procedure"] = run("build", {"build": 1}, 600, name="release", version=1)
+    # The audits: two of mus-91's run, one of mus-95's.
+    auditor = "debian:pr72-audit-2"
+    title = "Audit PR #72: K12: neutral agent names"
+    serves = lambda t, n: {"task": t, "step": "audit", "round": n}
+    snap["tasks"] += [
+        task("mus-140", title, "closed", outcome="done", labels=["audit"], serves=serves("mus-91", 1),
+             last_claim={"agent": "mac:pr72-audit", "epoch": 1, "ended": "released"}, updated=ago(minutes=64)),
+        task("mus-141", f"{title} (round 2)", "in_progress", claim=claim(auditor, 24, 12), labels=["audit"],
+             serves=serves("mus-91", 2), updated=ago(minutes=5)),
+        task("mus-142", "Audit PR #81: C4: muster run", "closed", outcome="done", labels=["audit"],
+             serves=serves("mus-95", 1), updated=ago(minutes=19),
+             last_claim={"agent": "mac:pr81-audit", "epoch": 1, "ended": "released"})]
+    snap["details"].append({"task": snap["tasks"][-2], "links": [], "notes": [
+        note("mus-141", auditor, "progress", "the first round's finding is fixed; reading the migration", 5)]})
+    snap["agents"]["answered"]["agents"].append(
+        agent(auditor, "codex", 5, claims=["mus-141"], launcher="rex-agent", model="gpt-5.6"))
+    snap["agents"]["answered"]["agents"].sort(key=lambda a: (a["machine"], a["name"]))
+    snap["graph"]["answered"]["roots"].append({"root": "mus-141", "revs": {"mus-141": 3}, "links": []})
+    snap["you"]["inbox"]["answered"]["notices"] += [
+        {"agent": "mac:human", "number": 50, "kind": "decision", "task": "mus-95", "created_at": ts(ago(minutes=33)),
+         "summary": "mus-95: question 2: What does `muster run` exit with when the lease is lost?"},
+        {"agent": "mac:human", "number": 51, "kind": "step", "task": "uwb-148", "created_at": ts(ago(minutes=41)),
+         "summary": "uwb-148: pr: breached at audit (head c51d2e0)"}]
+
+    serial = iter(range(70_000, 80_000))
+    events = {"mus-91": [], "uwb-148": []}
+
+    def event(tid, who, verb, minutes, before=None, after=None):
+        e = {"id": f"e{next(serial):05d}", "task": tid, "actor": {"agent": who}, "verb": verb, "at": ts(ago(minutes=minutes))}
+        if before is not None:
+            e["before"] = before
+        if after is not None:
+            e["after"] = after
+        events[tid].append(e)
+
+    def moved(tid, who, verb, minutes, before, after, **more):
+        event(tid, who, verb, minutes, dict(zip(("step", "round"), before)),
+              {"ended": None, **dict(zip(("step", "round"), after)), **more})
+
+    for tid, who in (("mus-91", k12), ("uwb-148", "mac:uwb-mount")):
+        start = 190 if tid == "mus-91" else 170
+        event(tid, orch, "created", start, None, {"status": "open"})
+        event(tid, orch, "procedure_started", start, None, {"name": "pr", "version": 3, "step": "build", "round": 1})
+        event(tid, who, "claimed", start - 10, {"status": "open"},
+              {"status": "in_progress", "claim": {"agent": who, "epoch": 1}})
+    raised = tasks["mus-91"]["decisions"][0]
+    asked = {k: v for k, v in raised.items() if not k.startswith("answer")}
+    event("mus-91", k12, "decision_raised", 95, None, {"decision": asked, "decisions": [{"n": 1, "answered": False}]})
+    event("mus-91", "mac:human", "decision_answered", 80, None,
+          {"decision": raised, "decisions": [{"n": 1, "answered": True}]})
+    moved("mus-91", k12, "step_passed", 78, ("build", 1), ("ci", 1), head=HEADS["e80f6d1"])
+    moved("mus-91", orch, "step_passed", 74, ("ci", 1), ("audit", 1))
+    moved("mus-91", "mac:pr72-audit", "step_failed", 66, ("audit", 1), ("build", 2),
+          reason="Must-fix: migration 0005 drops the old name. Keep it for one release.")
+    moved("mus-91", k12, "step_passed", 50, ("build", 2), ("ci", 2), head=HEADS["3f2a1c9"])
+    moved("mus-91", orch, "step_passed", 38, ("ci", 2), ("audit", 2))
+    moved("uwb-148", "mac:uwb-mount", "step_passed", 90, ("build", 1), ("ci", 1), head=HEADS["c51d2e0"])
+    moved("uwb-148", orch, "step_passed", 78, ("ci", 1), ("audit", 1))
+    event("uwb-148", orch, "step_breached", 41, {"ended": None}, {"step": "audit", "round": 1, "ended": "breached"})
+    tasks["mus-91"]["procedure"]["since"] = ts(ago(minutes=38))
+    full = []
+    for tid, held in events.items():
+        t = tasks[tid]
+        notes = next((d["notes"] for d in snap["details"] if d["task"]["id"] == tid), [])
+        full.append({"task": t, "links": [], "notes": notes, "events": held})
+    # Each detail holds its task as listed.
+    by_id = {t["id"]: t for t in snap["tasks"]}
+    for d in snap["details"]:
+        d["task"] = by_id[d["task"]["id"]]
+    snap["dossiers"] = {"focus": {"task": "mus-91"}, "at": ts(ago(seconds=2)), "details": full}
+    return snap
+
+
 # Task and agent detail (wireframes 05 and 06), on top of since-you-left: mus-74, K11's
 # notices contract, closed with evidence at 16:12 after a lapse while the Mac's lid was
 # closed, its PR #66 audited as mus-80; and mac:r4-notifier, 2 h 41 m into mus-88, with
@@ -863,6 +1050,7 @@ def main():
     syl = since_you_left(needs)
     for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale),
                        ("task-view", task_view(needs)), ("since-you-left", syl), ("graph", graph_world(needs)),
+                       ("procedures", procedures_world(graph_world(needs))),
                        ("task-detail", detail_world(syl, ("task", "mus-74"))),
                        ("agent-detail", detail_world(syl, ("agent", "mac:r4-notifier"))),
                        ("agents", agents_world())]:
