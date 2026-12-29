@@ -1,59 +1,44 @@
 # The checks every pull request must pass before it merges (docs/development/pull-requests.md).
 # The job names `check`, `deny`, `links` and `openapi` are required status checks on `main`, beside
-# the auditor's `audit` status. A stale openapi.yaml also fails `check`, through xtask's own test.
+# macos.yml's `check-macos` and the auditor's `audit` status. A stale openapi.yaml also fails
+# `check`, through xtask's own test.
 #
-# Every job runs on the sandboxed self-hosted runners on the Debian PC (label muster-ci,
-# deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. `check` builds the
-# workspace and needs the label heavy too. The short jobs, `scope`, `deny`, `links` and `openapi`
-# (which builds only xtask and the crates under it), run on any of the runners, one of which, the
-# light one, has no heavy label, so an hour of `check` never keeps them waiting. To send them
-# only to that one, set the repository variable CI_LIGHT_RUNS_ON to
-# ["self-hosted","muster-ci","light"] once it is registered (deploy/ci-runner/README.md, "Heavy
-# and light runners"): GitHub can't fall back from a label no runner has, so without the variable
-# they ask only for muster-ci. To run everything on GitHub-hosted runners instead, set CI_RUNS_ON
-# to "ubuntu-24.04", with the quotes; it wins over CI_LIGHT_RUNS_ON.
+# Every job runs on a GitHub-hosted Ubuntu runner: a new virtual machine for each job, 4 CPUs, 16 GB
+# of memory and, at the least, 14 GB of free disk. The runner is written into each job, never read
+# from a repository variable, and no job may ask for a self-hosted one: anyone's fork can open a
+# pull request here, and it runs the workflow files of its own branch.
 #
 # `scope` reads which paths a pull request changes (.github/scripts/ci_scope.py). If none can
 # change what cargo builds or a Rust test reads (tools/, docs/, deploy/ and Markdown, less the few
-# files there that Rust reads), `check` still runs and still reports success, on a light runner,
-# with its Rust steps skipped: only the tests of tools/ and, if they changed, of the backup jobs.
-# A push to main and a manual run always run everything, as does a pull request whose scope can't
-# be read. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and
-# CARGO_TARGET_DIR (set in its systemd unit), so crates that haven't changed stay built between
-# jobs without a cache action. Every job that builds first runs .github/scripts/target-dir.sh,
-# which points cargo at a folder of that target directory keyed by the toolchain and Cargo.lock,
-# keeps the 3 most recently used and deletes the rest, so builds for an old toolchain or lock file
-# don't pile up until the pre-job hook's 40 GiB prune, and jobs that alternate between two lock
-# files (main and a Dependabot branch) each keep their builds (deploy/ci-runner/README.md,
-# "Build folders"). CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
-# incremental-compilation state, which would grow the kept target directories on every job.
+# files there that Rust reads), `lint` and `test` are skipped, and `backup` too unless its jobs
+# changed. A push to main and a manual run always run everything, as does a pull request whose scope
+# can't be read. `check` is the required one of these: it always runs, and fails unless each of the
+# others passed or was rightly skipped (.github/scripts/required_jobs.py), since GitHub counts a
+# skipped required check as passed.
 #
-# The runners share one 32 GiB memory cap (ci-muster.slice, setup-runner.sh), inside the
-# host's CI budget that every project's runners share (ci.slice, HOST-CI-BUDGET.md). By
-# default each job runs one rustc or linker per thread, 16 at once, and every test binary of a
-# crate that depends on SurrealDB links it, at about 0.7 GB per linker. On 2026-11-24 three
-# `check` jobs at once filled the cap, then 16 GiB, and the kernel evicted the linkers' input
-# files from the page cache as fast as they read them. The links stalled for hours and kept the
-# whole disk busy re-reading them. CARGO_BUILD_JOBS=8 gives each of the two `check` jobs half of
-# the PC's 16 threads, 16 compiles and links between them (it doesn't limit how many tests or
-# doctests run at once). It was 4 while the slice was 20 GiB and other projects' CI was busy;
-# raised on 2026-12-08, with the slice at 32 GiB and each runner at 14 GiB, once that CI had
-# finished (HOST-CI-BUDGET.md, "Muster's numbers"). line-tables-only debug info shrinks the
-# objects and the linkers' memory, while test backtraces still show file and line in the
-# workspace's crates; dependencies are built without debug info (Cargo.toml, #460).
+# The disk is the tightest limit. The test build of the workspace, with debug info, is 14 GB, most
+# of it in about 90 test binaries that each link SurrealDB. So nothing has debug info, the binaries
+# are stripped (a panic still names its file and line; a backtrace has no function names), and clippy
+# and the tests are separate jobs, so that neither carries the other's build.
 #
-# Every curl download retries (--retry 5 --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
-# The PC's network link drops now and then, and shortly after a drop the PC has no DNS server for
-# a few seconds, so a name lookup fails at once rather than wait (deploy/ci-runner/README.md,
-# "DNS", which lists the other retrying steps).
+# rust-cache keeps the built dependencies, keyed by the toolchain, Cargo.lock and the CARGO_*
+# settings, and leaves out the workspace's own crates. Only main saves a cache: a pull request's
+# would be read by that pull request alone, and would push main's out of the repository's 10 GB.
+#
+# Security: the token is read-only, no checkout leaves it behind (persist-credentials: false),
+# every action is pinned to a full commit hash, and every download is checked against a SHA-256
+# written in this repository. The one secret, PRIVACY_NAMES, is optional and goes to one step; a
+# fork's run doesn't get it.
+#
+# Every curl download and network step retries (retry-network.sh; curl with --retry 5
+# --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
 # running doesn't cancel the run for the merge before it. A label change never starts this
 # workflow: a ruleset reads a workflow's checks from its newest run on a commit, so a run started
 # by a label after the push's run hid that run's checks, and a merge was refused with the required
-# checks "expected" (#158). A workflow of its own for label changes wouldn't run either: the
-# runners' pre-job hook (deploy/ci-runner/job-started.sh) runs only this one and nightly.yml.
+# checks "expected" (#158).
 # Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny` against a fresh
 # index among them, are nightly.yml's.
 name: CI
@@ -73,14 +58,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_NET_RETRY: "10" # Keep crate downloads and index fetches going through short DNS outages.
+  CARGO_NET_RETRY: "10"
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "8"
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: symbols
 
 jobs:
   scope:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
@@ -89,174 +74,199 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2 # the pull request's merge commit, and main's head to compare it with
+          persist-credentials: false
       - name: Which checks the changed paths need
         id: scope
         run: python3 -I -B .github/scripts/ci_scope.py
 
-  check:
+  # Also after a scope job that failed: its outputs are then empty, which means run everything.
+  lint:
     needs: scope
-    # Also after a scope job that failed: GitHub would skip this job then, and counts a skipped
-    # required check as passed. Its outputs are then empty, which below means run everything.
-    if: ${{ !cancelled() }}
-    # Only the runners labelled heavy build the workspace. A pull request with nothing to build
-    # doesn't wait for one.
-    runs-on: >-
-      ${{ fromJSON(vars.CI_RUNS_ON
-      || (needs.scope.outputs.rust == 'false' && needs.scope.outputs.backup == 'false'
-      && (vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]'))
-      || '["self-hosted","muster-ci","heavy"]') }}
-    env:
-      RUST: ${{ needs.scope.outputs.rust != 'false' }}
-      BACKUP: ${{ needs.scope.outputs.rust != 'false' || needs.scope.outputs.backup != 'false' }}
+    if: ${{ !cancelled() && needs.scope.outputs.rust != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: What this run skips
-        if: env.RUST != 'true'
-        run: |
-          echo "::notice title=No Rust in this pull request::fmt, clippy, the Rust tests and cargo doc are skipped (.github/scripts/ci_scope.py)"
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
-        if: env.BACKUP == 'true'
         run: .github/scripts/retry-network.sh rustup toolchain install # reads rust-toolchain.toml
-      - name: Pick the build folder for this toolchain and Cargo.lock
-        if: env.BACKUP == 'true'
-        run: .github/scripts/target-dir.sh
       - name: Format
-        if: env.RUST == 'true'
         run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        if: env.RUST == 'true'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # The tests that need a real server (the testkit's throwaway SurrealDB, docs/testing.md) run
-      # on the pinned release of ADR 0001. The checksum is the SHA-256 of
-      # surreal-v4.0.1.linux-amd64.tgz, which is GitHub's asset digest and was confirmed by
-      # downloading and hashing it. The tarball holds one file, `surreal`, at its top level, and
-      # only that member is extracted. A new version changes SURREAL_VERSION, the checksum and
-      # PINNED_VERSION in muster-testkit's surreal.rs together. MUSTER_REQUIRE_SURREAL=1 makes a
-      # missing or wrong binary fail those tests instead of skipping them.
-      - name: Install SurrealDB
-        if: env.BACKUP == 'true'
+      - name: Docs
+        run: cargo doc --workspace --no-deps --all-features --locked
         env:
-          SURREAL_VERSION: "4.0.1"
-          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
+          RUSTDOCFLAGS: -D warnings
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
+
+  test:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.rust != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      # One test per CPU (docs/development/pull-requests.md, "The test step").
+      NEXTEST_TEST_THREADS: "4"
+      # Make any skip in crates/muster/tests/token_fd.rs (missing python3, or a sandbox refusing
+      # /proc/<pid>/mem, ptrace, pidfd_getfd or /proc/<pid>/fd/N) fail instead of passing silently.
+      MUSTER_REQUIRE_TOKEN_FD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: .github/scripts/retry-network.sh rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      # The build left 1.6 GB of the runner's disk free (2026-12-29). Nothing here uses its Android
+      # SDK or .NET.
+      - name: Make room on the disk
         run: |
-          dir="$RUNNER_TEMP/surrealdb"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
-            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
-          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
-          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
-          bin="$dir/surreal"
-          test -f "$bin" && test -x "$bin"
-          "$bin" version
-          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
-          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
-      # The backup job's tests encrypt and decrypt with a pinned age release, 1.4.0, which is
-      # Homebrew's on the Mac. Backups use post-quantum keys (age1pq1...): age supports them from
-      # 1.3.0, and age-keygen makes them by default from 1.4.0. The checksum is the SHA-256 of
-      # age-v1.4.0-linux-amd64.tar.gz, which is GitHub's asset digest and was confirmed by
-      # downloading and hashing it. Only the two binaries the tests run are extracted.
-      # MUSTER_REQUIRE_AGE=1 makes a missing age fail those tests instead of skipping them.
-      - name: Install age
-        if: env.BACKUP == 'true'
-        env:
-          AGE_VERSION: "1.4.0"
-          AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
-        run: |
-          dir="$RUNNER_TEMP/age"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/age.tar.gz" \
-            "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
-          echo "$AGE_SHA256  $dir/age.tar.gz" | sha256sum --check --strict
-          tar -xzf "$dir/age.tar.gz" -C "$dir" --no-same-owner --strip-components=1 age/age age/age-keygen
-          "$dir/age" --version
-          echo "MUSTER_AGE_BIN=$dir/age" >> "$GITHUB_ENV"
-          echo "MUSTER_AGE_KEYGEN_BIN=$dir/age-keygen" >> "$GITHUB_ENV"
-          echo "MUSTER_REQUIRE_AGE=1" >> "$GITHUB_ENV"
-      # cargo-nextest runs every test in a process of its own, side by side across all the test
-      # binaries, where cargo test runs the binaries one after another. .config/nextest.toml says
-      # which tests may not share the machine, and why. The release's prebuilt binary; the
-      # checksum is GitHub's asset digest, confirmed by downloading and hashing it. nextest runs
-      # no doc-tests, so cargo test runs those after it.
-      - name: Install cargo-nextest
-        if: env.RUST == 'true'
-        env:
-          NEXTEST_VERSION: "0.9.152"
-          NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
-        run: |
-          dir="$RUNNER_TEMP/cargo-nextest"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/cargo-nextest.tar.gz" \
-            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
-          echo "$NEXTEST_SHA256  $dir/cargo-nextest.tar.gz" | sha256sum --check --strict
-          tar -xzf "$dir/cargo-nextest.tar.gz" -C "$dir" --no-same-owner cargo-nextest
-          "$dir/cargo-nextest" nextest --version
-          echo "$dir" >> "$GITHUB_PATH"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
+      # The tests that need a real server run on the testkit's throwaway SurrealDB
+      # (docs/testing.md), and fail without the pinned one: the script sets
+      # MUSTER_REQUIRE_SURREAL=1. cargo-nextest runs every test in a process of its own, side by side
+      # across all the test binaries. .config/nextest.toml says which tests may not share the
+      # machine, and why.
+      - name: Install SurrealDB and cargo-nextest
+        run: .github/scripts/install-tools.sh surreal nextest
       - name: Test
-        if: env.RUST == 'true'
-        env:
-          # Make any skip in crates/muster/tests/token_fd.rs (missing python3, or a
-          # sandbox refusing /proc/<pid>/mem, ptrace, pidfd_getfd or /proc/<pid>/fd/N)
-          # fail instead of passing silently.
-          MUSTER_REQUIRE_TOKEN_FD: "1"
-        run: cargo nextest run --profile ci --workspace --all-features --locked
+        run: cargo nextest run --profile ci --workspace --all-features --locked --partition "slice:$SHARD"
+      # nextest runs no doc-tests.
       - name: Doc-tests
-        if: env.RUST == 'true'
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         run: cargo test --doc --workspace --all-features --locked
-      # A pull request that changes the backup jobs and no Rust needs only the musterd their tests
-      # run: with the features of the whole workspace's tests, as the Test step builds it, so the
-      # crates already built are reused, and one of its integration tests, for which cargo builds
-      # the binary.
-      - name: Build musterd for the backup tests
-        if: env.RUST != 'true' && env.BACKUP == 'true'
-        run: cargo test --workspace --all-features --locked --no-run --test startup
-      # deploy/backup/test_backup.py, in this job because it runs restore-test with the musterd
-      # the Test step built (cargo builds a package's binary for its integration tests), against
-      # the same SurrealDB. A `cargo build` of it here would take minutes: without the
-      # dev-dependencies' features, SurrealDB's crates compile again. zstd and python3 are the
-      # runner's. The MUSTER_REQUIRE_* variables above make a missing tool a failure, not a skip.
-      # p7_test.py, the P7 copy job's, needs only age and zstd.
-      - name: Backup tests
-        if: env.BACKUP == 'true'
+      # The runner's /proc shows every process, so the Test step never sees a /proc that hides
+      # them, as a service with systemd's ProtectProc=invisible has. The same tests again, in one:
+      # as this user, with sudo only to start the unit. It checks first that /proc does hide them.
+      - name: The token tests where /proc hides other processes
+        if: ${{ !cancelled() && matrix.shard == 2 }}
         run: |
-          MUSTER_MUSTERD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/musterd" \
+          bin="$(cargo nextest list --profile ci --workspace --all-features --locked \
+            --list-type binaries-only --message-format json \
+            | jq -er '."rust-binaries"[] | select(."binary-id" == "muster::token_fd") | ."binary-path"')"
+          cd crates/muster
+          # shellcheck disable=SC2016 # the unit's sh expands it
+          sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
+            --property=ProtectProc=invisible --working-directory="$PWD" \
+            --setenv=PATH="$PATH" --setenv=MUSTER_REQUIRE_TOKEN_FD=1 -- sh -c '
+              grep " /proc " /proc/self/mountinfo | tail -n 1 | grep -F hidepid=invisible || exit 1
+              exec "$0"' "$bin"
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
+
+  # The tests of the backup jobs, deploy/backup/, which run restore-test with a real musterd against
+  # the pinned SurrealDB. musterd is built with the features of the whole workspace's tests, so the
+  # crates in the tests' cache are reused, through one of its integration tests, for which cargo
+  # builds the binary. zstd and python3 are the runner's; the MUSTER_REQUIRE_* variables that
+  # install-tools.sh sets make a missing tool a failure, not a skip.
+  backup:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.backup != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: .github/scripts/retry-network.sh rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: "false" # `test` saves it
+      - name: Install SurrealDB and age
+        run: .github/scripts/install-tools.sh surreal age
+      - name: Build musterd
+        run: cargo test --workspace --all-features --locked --no-run --test startup
+      - name: Backup tests
+        run: |
+          MUSTER_MUSTERD_BIN="$PWD/target/debug/musterd" \
             python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
           python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
-      - name: CI scope's tests
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
+
+  # Runs whatever changed.
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests of the CI scripts
         run: python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      # Rex's Lua runs the tests of the agent picker, which fail without it: the script sets
+      # MUSTER_REQUIRE_LUA=1.
+      - name: Install Rex
+        run: .github/scripts/install-tools.sh rex
+      # Ubuntu 24.04 lets only programs with an AppArmor profile make a user namespace.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # The tests of tools/ read docs/roadmap.md, so a roadmap edit backlog-to-muster can't parse
       # fails here, not when someone next builds the backlog.
       - name: Tools tests
+        env:
+          MUSTER_REQUIRE_USERNS: "1"
         run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
       # The audit rules of the notifier's load test (tests/latency/notifier.py), run on a faked
       # stream and inboxes: the standard library and the job's own loopback, about 1.5 s. The
       # load test itself runs by hand on the PC (docs/testing.md, "The notifier under load").
       - name: Load test's audit tests
         run: python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py' -v
-      - name: Docs
-        if: env.RUST == 'true'
-        run: cargo doc --workspace --no-deps --all-features --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
 
-  deny:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
+  # The required check for the jobs above. A new job here is added to `needs`
+  # (test_required_jobs.py checks that).
+  check:
+    needs: [scope, lint, test, backup, scripts]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Every job passed, or had nothing to do
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I -B .github/scripts/required_jobs.py lint=rust test=rust backup=backup
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
-      # A prebuilt, checksummed binary: cargo-deny-action runs in Docker, which the CI user
-      # can't use.
+      # A prebuilt, checksummed binary, where cargo-deny-action builds a Docker image.
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny@0.22.0
       # cargo deny reads whether a crate is yanked from cargo's index cache in CARGO_HOME, and
       # doesn't refresh it (cargo-deny 0.22: "we only load from cache"). A build or test against a
-      # lock file never refreshes it either, so on a runner the cache holds each crate's entry as
-      # of the last time cargo resolved it, and a later yank goes unseen: serde 1.0.229, yanked
-      # after this cache had it, passed here while a local cargo deny failed on it (2026-12-08).
+      # lock file doesn't either, so a yank goes unseen until something resolves the crate again.
       # A dry-run update fetches the current entry of every crate in the graph (about 2,800
       # files, 4 s) and writes no lock file. cargo deny fetch index downloads the locked crates
       # for the offline check. It does not replace this refresh of the yanked flags.
@@ -269,15 +279,19 @@ jobs:
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2 # the commit checked, and the one oasdiff compares it with
+          persist-credentials: false
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
-      - name: Pick the build folder for this toolchain and Cargo.lock
-        run: .github/scripts/target-dir.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: openapi
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: openapi.yaml is what the code generates
         run: cargo --locked xtask openapi --check
       - name: openapi.yaml is OpenAPI 3.2.0
@@ -286,25 +300,18 @@ jobs:
             || { echo "::error file=openapi.yaml,line=1::the first line isn't 'openapi: 3.2.0'"; exit 1; }
       # A pinned oasdiff release. The checksum is the SHA-256 of the linux_amd64 tarball, which is
       # GitHub's asset digest and the release's checksums.txt, and was confirmed by downloading and
-      # hashing it. The runner's tool cache keeps the tarball between jobs. A job can change that
-      # cache, so every job checks the checksum again before it unpacks the binary.
+      # hashing it.
       - name: Install oasdiff
         env:
           OASDIFF_VERSION: "1.39.0"
           OASDIFF_SHA256: 71a85930728f367a2086077b7ae1411319421549d18473a3e8258b6451520433
         run: |
-          tarball="oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
-          cache="${RUNNER_TOOL_CACHE:?}/oasdiff/$OASDIFF_VERSION"
-          if ! echo "$OASDIFF_SHA256  $cache/$tarball" | sha256sum --check --status 2> /dev/null; then
-            mkdir -p "$cache"
-            curl -fsSL --retry 5 --retry-all-errors -o "$cache/$tarball" \
-              "https://github.com/oasdiff/oasdiff/releases/download/v$OASDIFF_VERSION/$tarball"
-          fi
-          echo "$OASDIFF_SHA256  $cache/$tarball" | sha256sum --check --strict
           dir="$RUNNER_TEMP/oasdiff"
-          rm -rf "$dir"
           mkdir -p "$dir"
-          tar -xzf "$cache/$tarball" -C "$dir" --no-same-owner oasdiff
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/oasdiff.tar.gz" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v$OASDIFF_VERSION/oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
+          echo "$OASDIFF_SHA256  $dir/oasdiff.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/oasdiff.tar.gz" -C "$dir" --no-same-owner oasdiff
           "$dir/oasdiff" --version
       # "/v1 only grows" (docs/versioning.md, "CLI and server compatibility"): nothing a client of
       # main's document relies on may break. Once a first release exists, the base becomes the last
@@ -362,12 +369,33 @@ jobs:
           ./oasdiff "$@" --fail-on WARN
 
   links:
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || vars.CI_LIGHT_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the messages of the pull request's commits, and main's head
+          persist-credentials: false
+      # In this job because it is short and required already (docs/development/privacy.md). The
+      # script reads the pull request's title and body from GITHUB_EVENT_PATH: put into this file
+      # with an expression, they would be code. The secret holds the names this repository can't
+      # list. It is empty where it isn't set, and in runs from a fork or by Dependabot; the
+      # script's own patterns still apply. The link steps run even if this one fails.
+      - name: No personal or setup details in what a pull request adds
+        env:
+          PRIVACY_NAMES: ${{ secrets.PRIVACY_NAMES }}
+        run: python3 -I -B .github/scripts/privacy_check.py
+      # CONTRIBUTING.md's rules for commits. The script asks GitHub which commits are Verified, for
+      # which the token's `contents: read` is enough, and a run from a fork has that token too.
+      - name: Every commit is signed, and signed off, except the owner's in a pull request the owner opened
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/signoff_check.py
       # lychee itself, not lychee-action: v2.9.0's install step expects the binary at the top of
       # the archive, and lychee 0.24 puts it in a folder. The checksum is GitHub's asset digest.
       - name: Install lychee
+        if: ${{ !cancelled() }}
         env:
           LYCHEE_VERSION: "0.24.2"
           LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
@@ -380,4 +408,5 @@ jobs:
           tar -xzf "$dir/lychee.tar.gz" -C "$dir" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
           echo "$dir" >> "$GITHUB_PATH"
       - name: Relative links and anchors in the Markdown
+        if: ${{ !cancelled() }}
         run: lychee --offline --hidden --include-fragments --no-progress './**/*.md'

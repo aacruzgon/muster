@@ -1,6 +1,6 @@
 # Quick start on macOS
 
-From nothing to a first task claimed and closed by an agent, on one Mac with Apple silicon: your own Muster server, for you alone, with no sudo, no Tailscale and no Rex. [`deploy/install-local-mac.sh`](../deploy/install-local-mac.sh) does the install; this page is the rest. If you are trying Muster as an alpha tester, read the [alpha notes](alpha.md) too.
+From nothing to a first task claimed and closed by an agent, on one Mac with Apple silicon: your own Muster server, for you alone, with no sudo, no Tailscale and no Rex. [`deploy/install-local-mac.sh`](../deploy/install-local-mac.sh) does the install; this page is the rest. The [known limits](known-limits.md) say what to expect.
 
 What you get: SurrealDB 4.0.1 and `musterd` running as LaunchAgents of your user, started at login; `musterd` in `local` mode, reachable only from this Mac at `127.0.0.1:7070` and only with this Mac's token ([Security](security.md#peer-check-modes)); an hourly backup; the `muster` CLI and the `muster-ui` view; and the `muster` skill for Claude Code. Linux, or a server shared between machines, is [Muster without Rex](without-rex.md) and [Topology](topology.md#peer-check-modes).
 
@@ -9,7 +9,6 @@ What you get: SurrealDB 4.0.1 and `musterd` running as LaunchAgents of your user
 - **macOS on Apple silicon** (the pinned SurrealDB build is `darwin-arm64`), about 3 GB of disk for the build and a little for the data.
 - **The Command Line Tools**, for `git` and the linker: `xcode-select --install` if `git --version` asks for them.
 - **Rust**, from [rustup](https://rustup.rs): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new terminal. The repository's `rust-toolchain.toml` picks the version, and rustup fetches it on the first build.
-- **Access to the repository.** It is private for now: you need to have accepted the invitation to [aacruzgon/muster](https://github.com/aacruzgon/muster), and `git` signed in to GitHub (`gh auth login`, or an SSH key).
 - Optional: [Claude Code](https://code.claude.com), [Codex](https://github.com/openai/codex) or any other agent, and a terminal with the kitty graphics protocol (Rex, kitty, Ghostty, WezTerm) for the live UI.
 
 Nothing in the install needs Homebrew, `age` or `zstd`.
@@ -19,7 +18,12 @@ Nothing in the install needs Homebrew, `age` or `zstd`.
 ```sh
 git clone https://github.com/aacruzgon/muster.git ~/src/muster
 cd ~/src/muster
-bash deploy/install-local-mac.sh --dry-run   # prints every change, makes none
+bash deploy/install-local-mac.sh --dry-run
+```
+
+The dry run prints every change and makes none. When you have read it, install:
+
+```sh
 bash deploy/install-local-mac.sh
 ```
 
@@ -42,11 +46,11 @@ The script refuses to touch a `~/.config/muster` it didn't write, so it can't ta
 ## 3. Check it
 
 ```sh
-muster status    # musterd 0.2.0 is up (API v1, schema 6, SurrealDB 4.0.1)
-muster doctor    # one line per check
+muster status
+muster doctor
 ```
 
-Every check should be `ok` but one warning: `health_watch`, since nobody has asked to hear about health yet. `muster watch --notice health` subscribes you ([Notices](notices.md#health-notices)); the warning goes away and the notices wait in your inbox (`muster inbox`).
+`muster status` starts with a line like `musterd 0.2.0 is up (API v1, schema 19, SurrealDB 4.0.1)`, and `muster doctor` prints a line per check. Every check should be `ok` but one warning: `health_watch`, since nobody has asked to hear about health yet. `muster watch --notice health` subscribes you ([Notices](notices.md#health-notices)); the warning goes away and the notices wait in your inbox (`muster inbox`).
 
 ## 4. A project and a task
 
@@ -55,8 +59,10 @@ A project is a key, which is also its tasks' prefix, and a name:
 ```sh
 muster project add demo --name Demo
 muster create "Write hello.txt" --project demo --body "Create hello.txt in the current directory, saying hello."
-muster ready --project demo    # demo-1  p2  open  Write hello.txt
+muster ready --project demo
 ```
+
+`muster ready` lists `demo-1`, at priority 2, the default.
 
 `muster create --help` lists the rest: `--priority 0..4`, `--kind`, `--label`, a brief from standard input with `--body -`. Inside a repository, `muster project` can map it to a project, so `--project` can be left out there ([CLI and API](cli-and-api.md#commands)).
 
@@ -69,8 +75,10 @@ First without an agent, to see the loop:
 ```sh
 muster run --next --project demo --agent script-1 --close-on-success -- \
   sh -c 'echo "hello from $MUSTER_AGENT" > hello.txt && echo "Wrote hello.txt." > "$MUSTER_REPORT"'
-muster show demo-1    # status closed, outcome done, the report
+muster show demo-1
 ```
+
+`muster show` says that the task is closed as `done`, with the report.
 
 Then with Claude Code. With `--next` the task isn't known until it is claimed, so build the prompt from `$MUSTER_TASK` with `muster show --brief` (the same brief `rex-agent spawn --task` gives its workers: title, body, acceptance criteria, last notes, and how to close or block it):
 
@@ -80,7 +88,7 @@ muster run --next --project demo --agent claude-1 -- \
   sh -c 'claude "$(muster show --brief "$MUSTER_TASK")"'
 ```
 
-Claude works in the terminal as usual, and asks before it writes a file or runs `muster`. For a run with nobody at the terminal, use `claude -p` with a `--permission-mode` or `--allowedTools` that lets it do both: with `-p` alone, Claude Code refuses every action that would need your approval and that your settings don't already allow, so it can neither do the task nor close it. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released with a note and goes back to ready; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
+Claude works in the terminal as usual, and asks before it writes a file or runs `muster`. For a run with nobody at the terminal, use `claude -p` with a `--permission-mode` or `--allowedTools` that lets it do both: with `-p` alone, Claude Code refuses every action that would need your approval and that your settings don't already allow, so it can neither do the task nor close it. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released and goes back to ready, with a note saying how it ended if it failed; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
 
 **Codex** usually runs sandboxed with no network, so it can't call `muster` itself; let `muster run` act for it and take Codex's last message as the report ([Codex without Rex](without-rex.md#codex-without-rex)):
 
@@ -96,17 +104,21 @@ To keep a claim alive without `muster run`, for a Claude Code session you starte
 ## 6. The UI
 
 ```sh
-muster-ui                                              # the live view, in Rex or any kitty-graphics terminal
-muster-ui --images off                                 # text only, in any terminal
-muster-ui render overview --size 1600x1000 --out overview.png   # a PNG, no terminal needed
-muster-ui needs-you                                    # left in a pane: what needs you, as Rex's notifications
+# the live view, in Rex or any terminal with kitty graphics
+muster-ui
+# text only, in any terminal
+muster-ui --images off
+# a PNG, with no terminal needed
+muster-ui render overview --size 1600x1000 --out overview.png
+# left running in a pane, it tells the terminal what needs you, for its notifications
+muster-ui needs-you
 ```
 
-It is read-only: what needs you, who holds what, the board, the checks ([The UI app](ui/README.md)).
+It shows what needs you, who holds what, the dependency graph and the server's checks. It is read-only but for your own inbox, where you can mark notices read ([The UI app](ui/README.md)).
 
 ## 7. With Rex
 
-Rex is Muster's deepest integration: `rex-agent spawn --task` starts a worker on a task in its own pane, renews from the worker's hooks and releases the moment it dies ([rex-agent integration](rex-agent-integration.md)). `rex-agent` ships in the repository as `tools/rex-agent/`, with its own install script and generic defaults ([its README](https://github.com/aacruzgon/muster/blob/main/tools/rex-agent/README.md); [GitHub #222](https://github.com/aacruzgon/muster/issues/222), pull request [#223](https://github.com/aacruzgon/muster/pull/223)): from this checkout, `bash tools/rex-agent/install.sh --dry-run`, then without `--dry-run`. Until that is on `main`, `muster run` in a Rex pane does the same job for one agent.
+Rex is Muster's deepest integration: `rex-agent spawn --task` starts a worker on a task in its own pane, renews from the worker's hooks and releases the moment it dies ([rex-agent integration](rex-agent-integration.md)). `rex-agent` ships in the repository as `tools/rex-agent/`, with its own install script and generic defaults ([its README](../tools/rex-agent/README.md)): from this checkout, `bash tools/rex-agent/install.sh --dry-run`, then without `--dry-run`. Without it, `muster run` works in a Rex pane as in any other terminal.
 
 ## Upgrade
 
@@ -120,10 +132,11 @@ The script rebuilds, installs the new binaries, stops `musterd`, migrates the da
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.muster.musterd
-while launchctl print gui/$(id -u)/dev.muster.musterd >/dev/null 2>&1; do sleep 1; done   # until it has stopped
+# wait until it has stopped
+while launchctl print gui/$(id -u)/dev.muster.musterd >/dev/null 2>&1; do sleep 1; done
 XDG_RUNTIME_DIR=~/.local/run MUSTER_SURREAL_BIN=~/.local/opt/muster/surreal-4.0.1 \
-  musterd --config ~/.config/muster/musterd.toml admin migrate
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.muster.musterd.plist
+  musterd --config ~/.config/muster/musterd.toml admin migrate &&
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.muster.musterd.plist
 ```
 
 Migrations only go forward ([Versioning](versioning.md#schema-migrations)): to go back, restore the pre-migration export with the older binaries.
@@ -132,41 +145,107 @@ Migrations only go forward ([Versioning](versioning.md#schema-migrations)): to g
 
 Every hour `dev.muster.backup` exports the database to `~/.local/share/muster/exports`, checks that the export restores into a throwaway server, and keeps 48 hourly and 30 daily ones, with a manifest beside each; `muster doctor`'s `hourly_export` and `restore_test` read them. They are gzip files, not encrypted, mode 600 in a mode 700 directory: they never leave the Mac, and the same user can read the database itself. To copy them elsewhere, turn encryption on first ([Unencrypted backups](../deploy/backup/README.md#unencrypted-backups-on-one-machine)). The backup's log is `~/Library/Logs/muster/backup.log`.
 
-To restore one, with `M` the export's manifest ([Backup and recovery](backup-and-recovery.md#restore) explains each step):
+To restore one, run these steps in one terminal, each only after the one before it printed its `OK` ([Backup and recovery](backup-and-recovery.md#restore) explains them).
+
+1. Choose the export, with `M` its manifest, and unpack it. Nothing is stopped yet. `R`, `~/.local/share/muster/restore.surql`, is the plaintext export, mode 600 beside the database; step 5 deletes it, and so does this step if it fails:
+
+   ```sh
+   M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json
+   U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
+   export XDG_RUNTIME_DIR=~/.local/run
+   R=~/.local/share/muster/restore.surql
+   rm -f "$R" &&
+     (umask 077 && gunzip -c "${M%.manifest.json}.surql.gz" > "$R") &&
+     echo "UNPACK OK" || { rm -f "$R"; echo "UNPACK FAILED: do not go on"; }
+   ```
+
+2. Stop everything and set the database aside. `launchctl bootout` returns before a job has stopped, and each takes up to 30 s, so this waits for both. It fails and stops nothing if step 1 didn't unpack an export in this terminal, or if an earlier restore's `surreal.before-restore` is still there: move that one away first.
+
+   ```sh
+   test -s "$R" && test ! -e ~/.local/share/muster/surreal.before-restore && {
+     for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
+     while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
+     mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
+   } &&
+     echo "SET ASIDE OK" || echo "SET ASIDE FAILED: do not go on"
+   ```
+
+3. Start an empty database, with its root user, and import the export into it. If SurrealDB doesn't answer within about a minute, this fails, and `~/Library/Logs/muster/surreal.log` says why:
+
+   ```sh
+   launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist &&
+     curl -fs -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health &&
+     SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
+       --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R" &&
+     echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
+   ```
+
+4. Define the database's users again, and check what was imported:
+
+   ```sh
+   musterd --config $C admin define-users --root-password-file ~/.config/muster/surreal-credentials/root.pass &&
+     musterd --config $C admin verify --manifest "$M" &&
+     echo "VERIFY OK" || echo "VERIFY FAILED: do not go on"
+   ```
+
+5. End the old claims, delete the plaintext export, the notifier's cursor and the search index, which `musterd` builds again, and start `musterd` and the backups:
+
+   ```sh
+   musterd --config $C admin expire-all --direct &&
+     rm -f "$R" ~/.local/state/musterd/notifier-cursor &&
+     rm -rf ~/.local/state/musterd/search &&
+     launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist &&
+     launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist &&
+     echo "RESTORE OK" || echo "RESTORE FAILED"
+   ```
+
+**If step 1 or 2 fails,** stop there: `~/.local/share/muster/surreal` is still your live database, so don't delete it. If you give up after step 1, delete `~/.local/share/muster/restore.surql`. If step 2 failed at its `mv`, it had already stopped the three agents. Start them again:
 
 ```sh
-M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json   # the one you choose
-U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
-export XDG_RUNTIME_DIR=~/.local/run
-for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
-# bootout returns before a job has stopped, and each takes up to 30 s: wait for both.
-while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
-mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
-launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist   # an empty database, with its root user
-until curl -fs -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done
-R="$(mktemp)"   # the plaintext export, mode 600 in your own temporary directory
-gunzip -c "${M%.manifest.json}.surql.gz" > "$R"
-SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
-  --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R" \
-  && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
-musterd --config $C admin define-users --root-password-file ~/.config/muster/surreal-credentials/root.pass
-musterd --config $C admin verify --manifest "$M" && echo "VERIFY OK" || echo "VERIFY FAILED: do not go on"
-musterd --config $C admin expire-all --direct
-rm -f "$R" ~/.local/state/musterd/notifier-cursor
-launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist
-launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist
+for job in surreal musterd backup; do launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.$job.plist; done
 ```
 
-Go on past `IMPORT OK` and `VERIFY OK` only: after a failure, boot SurrealDB out and wait for it to stop, delete the new `~/.local/share/muster/surreal`, and start again from the `bootstrap` with another export. Once it works, delete `surreal.before-restore`. The machine token isn't in the database, so it still works.
+**If step 3 or 4 fails,** and only if step 2 printed `SET ASIDE OK`, boot SurrealDB out (`launchctl bootout $U/dev.muster.surreal`), wait for it to stop, and delete the new `~/.local/share/muster/surreal`. Then do step 1 with another export, and go on from step 3.
+
+**If step 5 fails,** fix what its output names, then run the command that failed and the ones after it.
+
+**To go back to the old database** instead, again only if step 2 printed `SET ASIDE OK`, run this. It keeps the new database as `surreal.failed-restore`. If there is one already from an earlier try, it fails and stops nothing: move that one away first.
+
+```sh
+U=gui/$(id -u)
+test -d ~/.local/share/muster/surreal.before-restore && test ! -e ~/.local/share/muster/surreal.failed-restore && {
+  for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
+  while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
+  test ! -e ~/.local/share/muster/surreal || mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.failed-restore
+} &&
+  mv ~/.local/share/muster/surreal.before-restore ~/.local/share/muster/surreal &&
+  rm -f ~/.local/share/muster/restore.surql &&
+  rm -rf ~/.local/state/musterd/search &&
+  launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist &&
+  launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist &&
+  launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist &&
+  echo "GOING BACK OK" || echo "GOING BACK FAILED"
+```
+
+If one of its `launchctl bootstrap` commands fails, the old database is already back in place, so don't paste the block again: fix what the output names, then run the command that failed and the ones after it.
+
+Once Muster works again, delete the copy you don't need, `surreal.before-restore` or `surreal.failed-restore`. The machine token isn't in the database, so it still works.
 
 ## Uninstall
 
+This stops and removes the agents, helpers and binaries, and keeps your data:
+
 ```sh
-bash deploy/install-local-mac.sh --uninstall           # stops and removes the agents, helpers and binaries; keeps your data
-bash deploy/install-local-mac.sh --uninstall --purge   # also deletes the database, backups, passwords, token and logs
+bash deploy/install-local-mac.sh --uninstall
 ```
 
 `--uninstall` keeps `~/.config/muster`, `~/.local/share/muster` (the database and its exports), `~/.local/state/musterd`, SurrealDB's binary and the logs, so installing again picks up where you were.
+
+**To delete your data too,** the database, its backups, the passwords, the token and the logs, with no way back:
+
+```sh
+bash deploy/install-local-mac.sh --uninstall --purge
+```
 
 ## Running a second instance
 
@@ -204,7 +283,7 @@ HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
 | `~/.config/muster/` | `config.toml` and `token` (the CLI's), `musterd.toml`, `backup.env`, the password files, `surreal-credentials/root.pass` |
 | `~/.local/share/muster/surreal` | The database |
 | `~/.local/share/muster/exports` | Hourly and daily backups, pre-migration exports |
-| `~/.local/state/musterd` | The machine-token hashes and the notifier's cursor |
+| `~/.local/state/musterd` | The machine-token hashes, the notifier's cursor and the search index |
 | `~/.local/run/musterd` | `musterd`'s admin socket: `musterd admin` commands need `XDG_RUNTIME_DIR=~/.local/run` |
 | `~/Library/LaunchAgents/dev.muster.*.plist` | The three agents |
 | `~/Library/Logs/muster/` | `surreal.log`, `musterd.log` (JSON lines), `backup.log` |
@@ -220,4 +299,4 @@ HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
 | `doctor`: `hourly_export` or `restore_test` fails | `~/Library/Logs/muster/backup.log` says why; `launchctl kickstart gui/$(id -u)/dev.muster.backup` runs it now |
 | The install stops with "something already listens on 127.0.0.1:7070" | Another program has the port: `MUSTER_PORT=7171 MUSTER_SURREAL_PORT=8100 bash deploy/install-local-mac.sh` picks others (keep them for later runs) |
 
-Every exit code is in [CLI and API](cli-and-api.md#output-and-exit-codes). To report a problem, see the [alpha notes](alpha.md#reporting-a-bug).
+Every exit code is in [CLI and API](cli-and-api.md#output-and-exit-codes). To report a problem, see [Reporting a bug](known-limits.md#reporting-a-bug).

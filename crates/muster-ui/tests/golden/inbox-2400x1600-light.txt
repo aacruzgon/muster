@@ -16,16 +16,16 @@
  RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO * design, not built ────────────────────────────────────────────  │ EVERY INBOX muster_inbox_unread ───────────────────────
  kind                    first to*      reaches you when             you respond       shelve*    tier           │ agent                                            unread
  ◆ blocked on person     orchestrator   it can't decide it (names y… answer, unblock   no         QUEUE          │ mac:human                                            21
- ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │ mac:uwb-fw-ota                                        2
- ▲ health warn           orchestrator   still warn at your next look schedule          yes        QUEUE          │ debian:codex-c4-run                                   1
- ✕ expired               orchestrator   twice in 6 h, same task      look at the work… yes        QUEUE          │ mac:alancruz-ad                                       0
- ● orchestrator silent   UI rule        10 m silent with work waiti… open its pane     no         INTERRUPT      │ mac:r4-notifier                                       0
- ● can't vouch           UI rule        30 s without an answer       muster doctor     no         SCREEN         │ push target and last push per agent: not available yet
- · health ok · blocked   orchestrator   never: a recovery, a task's… —                 —          RECORD         │ · the API keeps them the agent's own (DESIGN.md §8,
- · lease_expiring etc.   the holder     never: the holder's own      —                 —          RECORD         │ item 6)
- · ready/claimed/closed  orchestrator   never: debrief only          —                 —          RECORD         │
- ◆ ask · later           orchestrator   escalated, or due in < 30 m  answer            no         QUEUE          │ SHELVED AND SCHEDULED ─────────────────────────────────
- ◆ close gate · later    orchestrator   evidence short after 2 tries approve, reopen   no         QUEUE          │ ◷ mus-132 deferred work 0         Dec 08 18:00 deferral
+ ◆ question for you      you            at once: only you may answer decision answer   no         QUEUE          │ mac:uwb-fw-ota                                        2
+ ◆ run breached          orchestrator   a gate was gone around       look, then close  no         QUEUE          │ debian:codex-c4-run                                   1
+ ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │ mac:orch-ad                                           0
+ ▲ health warn           orchestrator   still warn at your next look schedule          yes        QUEUE          │ mac:r4-notifier                                       0
+ ✕ expired               orchestrator   twice in 6 h, same task      look at the work… yes        QUEUE          │ push target and last push per agent: not available yet
+ ● orchestrator silent   UI rule        10 m silent with work waiti… open its pane     no         INTERRUPT      │ · the API keeps them the agent's own (DESIGN.md §8,
+ ● can't vouch           UI rule        30 s without an answer       muster doctor     no         SCREEN         │ item 6)
+ · health ok · blocked   orchestrator   never: a recovery, a task's… —                 —          RECORD         │
+ · lease_expiring etc.   the holder     never: the holder's own      —                 —          RECORD         │ SHELVED AND SCHEDULED ─────────────────────────────────
+ · ready/claimed/closed  orchestrator   never: debrief only          —                 —          RECORD         │ ◷ mus-132 deferred work 0         Dec 08 18:00 deferral
  ▲ no_progress · later   orchestrator   second time for a claim      look              yes        AMBIENT        │ ◷ mus-133 deferred work 1     2027-01-07 17:42 deferral
  tiers, not applied: INTERRUPT would push now · QUEUE would wait for your next look                              │ not available yet · shelving, which expires and record…
  * Design, not built: shelving, and the routing in gray under first to (a holder's own notices do go to it       │

@@ -1,6 +1,6 @@
 [package]
 name = "muster-store"
-description = "The Store trait: every read and write musterd makes, and the one place SurrealDB will be named."
+description = "The Store trait: every read and write musterd makes, and its SurrealDB implementation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

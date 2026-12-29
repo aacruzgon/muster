@@ -13,7 +13,7 @@ Measured on 2026-12-13 on the PC, on scratch servers, for [issue #151](https://g
 
 ## Conditions
 
-- **Servers.** SurrealDB 4.0.1 on `127.0.0.1:18181` with the unit's flags and data path (`sync=every`, the 128 MiB block cache, the 64 MiB memtable), and `musterd` built in release from PR #364 on `100.99.23.103:7181`, each in a transient user unit of its own with the `MemoryMax=` given, both restarted before every run. Nothing touched 7070 or 8000.
+- **Servers.** SurrealDB 4.0.1 on `127.0.0.1:18181` with the unit's flags and data path (`sync=every`, the 128 MiB block cache, the 64 MiB memtable), and `musterd` built in release from PR #364 on `100.64.0.1:7181`, each in a transient user unit of its own with the `MemoryMax=` given, both restarted before every run. Nothing touched 7070 or 8000.
 - **Data.** A copy of the first N4 note's data (500,000 tasks in 50 projects, 6.8 GB on disk), migrated to schema 8. Its open tasks were all blocked by then (earlier runs had claimed the ready ones), so 400 ready tasks were added to each project first (20,000, 4% more), so claims and closes ran.
 - **The tool.** `latency.py mixed` from PR #364, whose `list-all` now reads a page of 500, the largest there is; before #233 it read all 10,000 of a project's tasks. The mix and the bad cases are the first note's: 8 clients without think time, `ready` 30, `show` 25, `list` of live tasks 10, `list-all` 1, claim then close 15, note 8, search in one project 6, search across every project 1, for 10 minutes; 8 clients of one operation for 5 minutes (searches across every project) or 3 (`list-all`). Memory is the cgroup's, sampled every second; figures are peaks in MiB.
 
@@ -62,4 +62,4 @@ After the audit of #364 the wait became 400 ms, so that the wait and the search'
 - `muster-surreal.service`: `MemoryMax=1536M`. By the manual's table it would pick the same 128 MiB memtable and 16 MiB cache floor as at `1152M`, so the explicit sizes on the data path still decide them.
 - `musterd.service`: `MemoryMax=368M`, the rest of the 1,904 MiB. Its margin over the highest peak measured under it is 44 MiB, and over the highest with no limit 30 MiB. If that is too thin, `1504M` / `400M` gives `musterd` about 60 MiB over its peak for 32 MiB less to SurrealDB, which swaps anyway (a decision for the user, in PR #364).
 
-The scripts and results (`svc.sh`, `runs.sh`, `add_ready.py`, `n4.jsonl`, `measure.log`, `measure-cap1.log`) are in `/home/acruzgon/.claude/rex-agent/share/m-pr364-audit/n4-151-results` on the PC. The databases were deleted; the data can be made again from `~/scratch/n4measure`, the first note's, with `add_ready.py`.
+The scripts and results (`svc.sh`, `runs.sh`, `add_ready.py`, `n4.jsonl`, `measure.log`, `measure-cap1.log`) are in `/home/me/.claude/rex-agent/share/m-pr364-audit/n4-151-results` on the PC. The databases were deleted; the data can be made again from `~/scratch/n4measure`, the first note's, with `add_ready.py`.

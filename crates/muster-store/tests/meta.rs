@@ -833,8 +833,8 @@ fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
         let now: Timestamp = "2026-11-24T12:00:00.000000005Z".parse().unwrap();
         let later = now + SignedDuration::from_nanos(1);
 
-        let everywhere = subscription("mac:alancruz-ad", None, &NoticeKind::DEFAULT, None);
-        let here = subscription("mac:alancruz-ad", Some("uwb"), &[NoticeKind::Ready], None);
+        let everywhere = subscription("mac:orch-ad", None, &NoticeKind::DEFAULT, None);
+        let here = subscription("mac:orch-ad", Some("uwb"), &[NoticeKind::Ready], None);
         let lapsing = subscription("debian:orch", None, &[NoticeKind::Closed], Some(now));
         let lasting = subscription(
             "debian:orch",
@@ -870,7 +870,7 @@ fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
         // and an expiry added.
         let renewed = subscription("debian:orch", None, &[NoticeKind::Expired], None);
         subscribe(&store, &renewed).await;
-        let dated = subscription("mac:alancruz-ad", None, &[NoticeKind::Ready], Some(later));
+        let dated = subscription("mac:orch-ad", None, &[NoticeKind::Ready], Some(later));
         subscribe(&store, &dated).await;
         assert_eq!(
             store.subscriptions(now).await.unwrap(),
@@ -882,7 +882,7 @@ fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
         // Unsubscribing removes that one only; one that isn't there changes nothing.
         let c = ctx();
         let gone = store
-            .unsubscribe(&c, &agent("mac:alancruz-ad"), None, &response)
+            .unsubscribe(&c, &agent("mac:orch-ad"), None, &response)
             .await
             .unwrap();
         assert_eq!(gone, Written::Fresh(()));
@@ -891,12 +891,12 @@ fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
             [renewed.clone(), lasting.clone(), here.clone()]
         );
         let again = store
-            .unsubscribe(&c, &agent("mac:alancruz-ad"), None, &response)
+            .unsubscribe(&c, &agent("mac:orch-ad"), None, &response)
             .await
             .unwrap();
         assert_eq!(again, Written::Replayed(response(&())));
         for (address, project) in [
-            ("mac:alancruz-ad", None),
+            ("mac:orch-ad", None),
             ("mac:nobody", Some("uwb")),
             ("debian:orch", Some("nope")),
         ] {
@@ -911,12 +911,7 @@ fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
         assert_eq!(store.subscriptions(now).await.unwrap().len(), 3);
         fresh(
             store
-                .unsubscribe(
-                    &ctx(),
-                    &agent("mac:alancruz-ad"),
-                    Some(&key("uwb")),
-                    &response,
-                )
+                .unsubscribe(&ctx(), &agent("mac:orch-ad"), Some(&key("uwb")), &response)
                 .await
                 .unwrap(),
         );
@@ -1076,7 +1071,7 @@ fn a_subscription_to_a_missing_project_is_not_found_and_a_request_replays() {
         let Some((server, store)) = setup().await else {
             return;
         };
-        let s = subscription("mac:alancruz-ad", Some("uwb"), &[NoticeKind::Ready], None);
+        let s = subscription("mac:orch-ad", Some("uwb"), &[NoticeKind::Ready], None);
         let e = store
             .subscribe(&ctx(), s.clone(), &response)
             .await

@@ -1,7 +1,7 @@
 //! What the dependency graph draws (wireframe 04): the **frontier** (claimed, ready and on
-//! you) with what lies a few `blocks` hops from it, each task under its epic, closed work
-//! folded into its epic's band and deep waiting work into counts, what each blocker holds
-//! up, and the longest chain of open work.
+//! you, and what waits at a gate of its procedure's run) with what lies a few `blocks` hops
+//! from it, each task under its epic, closed work folded into its epic's band and deep waiting
+//! work into counts, what each blocker holds up, and the longest chain of open work.
 //!
 //! `/v1` has no project-wide graph, so the edges are read with `GET /v1/tasks/{id}/graph`
 //! for each open task that isn't waiting on another, where every open chain starts, and
@@ -20,6 +20,7 @@ use muster_core::{LinkKind, ProjectKey, Revision, Status, TaskId, TaskKind};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Display, Model};
+use crate::runs::{self, At};
 use crate::snapshot::{Answer, Snapshot};
 
 /// How far each task's graph is walked: to its end. The server keeps a graph to
@@ -86,7 +87,8 @@ pub struct RootRead {
     pub truncated: bool,
 }
 
-/// Whether `task` is on the frontier: claimed, ready or waiting on the human.
+/// Whether a task is on the frontier by its status: claimed, ready or waiting on the human. One
+/// whose run waits at a gate is on it too ([`Node::frontier`]).
 const fn on_frontier(display: Display) -> bool {
     matches!(display, Display::Claimed | Display::Ready | Display::OnYou)
 }
@@ -104,15 +106,16 @@ fn is_closed(task: &TaskView) -> bool {
 /// priority; last the closed epics, for what is closed in their bands, the latest changed
 /// first.
 ///
-/// An open task left out waits on another, and following its open blockers up ends at one
-/// that is here, so between them these graphs hold every open chain. A ready task the
-/// server's list had no room for is left out too, and counted in [`GraphRead::not_read`].
+/// `ready` is [`Snapshot::unblocked`]: with it, an open task left out waits on another, and
+/// following its open blockers up ends at one that is here, so between them these graphs hold
+/// every open chain. A ready task the server's list had no room for is left out too, and
+/// counted in [`GraphRead::not_read`].
 pub fn roots<'a>(tasks: &'a [TaskView], ready: &[TaskId], now: Timestamp) -> Vec<&'a TaskView> {
     let ready: BTreeSet<&TaskId> = ready.iter().collect();
     let mut out: Vec<(u8, &TaskView)> = tasks
         .iter()
         .filter_map(|t| {
-            let rank = match crate::model::display(t, &ready, now) {
+            let rank = match crate::model::display_alone(t, &ready, now) {
                 Display::OnYou => 0,
                 Display::Claimed => 1,
                 Display::Closed if is_epic(t) => 5,
@@ -214,7 +217,7 @@ pub fn read(
             )
         },
         &snapshot.tasks,
-        &snapshot.ready,
+        &snapshot.unblocked(),
         snapshot.taken_at,
         previous,
     ))
@@ -373,6 +376,12 @@ pub struct Node<'a> {
     pub task: &'a TaskView,
     /// Its display status.
     pub display: Display,
+    /// Whether it is on the frontier, which is never folded.
+    pub frontier: bool,
+    /// Where its procedure's run is, while it follows one.
+    pub step: Option<At>,
+    /// The task whose run awaits this one: it is drawn beside it.
+    pub serves: Option<&'a TaskId>,
     /// How many open tasks it blocks, directly or through others: what closing it could
     /// free.
     pub unblocks: usize,
@@ -507,7 +516,7 @@ impl Frontier<'_> {
         };
         let first = needed.saturating_sub(columns).min(nearest);
         self.nodes.retain(|_, n| {
-            let kept = n.layer >= first && (n.layer < first + columns || on_frontier(n.display));
+            let kept = n.layer >= first && (n.layer < first + columns || n.frontier);
             n.layer = n.layer.saturating_sub(first).min(columns - 1);
             kept
         });
@@ -727,7 +736,18 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
     let display: BTreeMap<&TaskId, Display> = tasks
         .iter()
-        .map(|(id, t)| (*id, crate::model::display(t, &ready, m.now)))
+        .map(|(id, t)| (*id, crate::model::display(snapshot, t, &ready, m.now)))
+        .collect();
+    let gated: BTreeSet<&TaskId> = tasks
+        .iter()
+        .filter(|(_, t)| !is_closed(t) && runs::gate(snapshot, t).is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    // The spawned tasks that a run awaits, each with the task it serves.
+    let served: BTreeMap<&TaskId, &TaskId> = tasks
+        .iter()
+        .filter(|(_, t)| !is_closed(t))
+        .filter_map(|(id, t)| Some((*id, runs::serves(t, |id| tasks.get(id).copied())?)))
         .collect();
     let edges = Edges::of(snapshot, &tasks);
     let open: BTreeSet<&TaskId> = display
@@ -747,13 +767,13 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         if d == Display::Closed {
             !folded_closed(id) && !tasks.get(id).is_some_and(|t| is_epic(t))
         } else {
-            on_frontier(d) || !tasks.get(id).is_some_and(|t| is_epic(t))
+            on_frontier(d) || gated.contains(id) || !tasks.get(id).is_some_and(|t| is_epic(t))
         }
     };
 
     let mut drawn: BTreeSet<&TaskId> = display
         .iter()
-        .filter(|(_, d)| on_frontier(**d))
+        .filter(|(id, d)| on_frontier(**d) || gated.contains(*id))
         .map(|(id, _)| *id)
         .collect();
     let mut ring: Vec<&TaskId> = drawn.iter().copied().collect();
@@ -780,7 +800,21 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         .copied()
         .filter(|id| display.get(id) == Some(&Display::Closed))
         .collect();
-    let layer = layers(&drawn, &edges, &closed);
+    let mut layer = layers(&drawn, &edges, &closed);
+    // A task that serves a run, and that no link places, goes beside the one it serves.
+    for (id, of) in &served {
+        let linked = |side: &BTreeMap<&TaskId, BTreeSet<&TaskId>>| {
+            let ends = side.get(id).into_iter().flatten();
+            ends.into_iter().any(|t| drawn.contains(t))
+        };
+        if let Some(at) = layer.get(of).copied()
+            && drawn.contains(id)
+            && !linked(&edges.blocks)
+            && !linked(&edges.blockers)
+        {
+            layer.insert(id, at);
+        }
+    }
     let held_up = downstream(&edges, &open);
     let nodes: BTreeMap<&TaskId, Node<'_>> = drawn
         .iter()
@@ -790,6 +824,9 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
             let node = Node {
                 task,
                 display: d,
+                frontier: on_frontier(d) || gated.contains(id),
+                step: runs::at(task),
+                serves: served.get(id).copied().filter(|of| drawn.contains(of)),
                 unblocks: held_up.get(id).copied().unwrap_or(0),
                 layer: layer.get(id).copied().unwrap_or(0),
                 blockers: edges
@@ -824,7 +861,7 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     };
     let roots_read = || read.into_iter().flat_map(|r| &r.roots);
     let unlisted = if read.is_some() && snapshot.ready_cut() {
-        maybe_ready(&tasks, &display, &edges)
+        maybe_ready(&tasks, &display, &edges, &gated)
     } else {
         BTreeSet::new()
     };
@@ -848,7 +885,9 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
         let epic = if is_epic(task) {
             Some(*id)
         } else {
-            edges.epic(id, &tasks)
+            // One that serves a run is under the epic of the task it serves.
+            let home = served.get(id).copied().unwrap_or(id);
+            edges.epic(home, &tasks)
         };
         let project = epic.map_or(&id.project, |e| &e.project).clone();
         let band = bands
@@ -910,17 +949,19 @@ pub fn frontier<'a>(m: &Model<'a>, hops: u8, expand: bool) -> Frontier<'a> {
     }
 }
 
-/// The open tasks shown as waiting that no open blocker, nor their parent's deferral, keeps
-/// from being ready as far as `edges` say. An epic is never ready.
+/// The open tasks shown as waiting that no open blocker, their parent's deferral nor a gate of
+/// their run (`gated`) keeps from being ready as far as `edges` say. An epic is never ready.
 fn maybe_ready<'a>(
     tasks: &BTreeMap<&'a TaskId, &'a TaskView>,
     display: &BTreeMap<&'a TaskId, Display>,
     edges: &Edges<'a>,
+    gated: &BTreeSet<&'a TaskId>,
 ) -> BTreeSet<&'a TaskId> {
     let is = |id: &TaskId, wanted: Display| display.get(id) == Some(&wanted);
     let waits = |id: &TaskId| {
         let mut blockers = edges.blockers.get(id).into_iter().flatten();
         blockers.any(|b| !is(b, Display::Closed))
+            || gated.contains(id)
             || edges
                 .parent
                 .get(id)
@@ -1011,8 +1052,8 @@ fn unread_now(snapshot: &Snapshot, read: &GraphRead) -> usize {
     if snapshot.answered_at.is_some_and(|polled| polled > read.at) {
         return read.not_read;
     }
-    let (tasks, ready) = (&snapshot.tasks, &snapshot.ready);
-    unread(tasks, ready, snapshot.taken_at, &read.roots).max(read.not_read)
+    let (tasks, ready) = (&snapshot.tasks, snapshot.unblocked());
+    unread(tasks, &ready, snapshot.taken_at, &read.roots).max(read.not_read)
 }
 
 #[cfg(test)]

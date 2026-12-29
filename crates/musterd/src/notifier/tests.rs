@@ -103,6 +103,8 @@ pub(crate) struct Hooked {
     pub(crate) build_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// What runs in an import's transaction, before it writes.
     pub(crate) during_import: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// What runs when a task is created, before the store writes it.
+    pub(crate) during_create: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Whether a build's read is waiting at the gate.
     pub(crate) build_held: std::sync::atomic::AtomicBool,
     /// How many of the next reads of tasks' text (`task_texts`) fail, as SurrealDB past its
@@ -198,6 +200,7 @@ impl Hooked {
             imported: Mutex::new(BTreeSet::new()),
             build_gate: Mutex::new(None),
             during_import: Mutex::new(None),
+            during_create: Mutex::new(None),
             build_held: std::sync::atomic::AtomicBool::new(false),
             failing_texts: Mutex::new(0),
             failing_feed_start: std::sync::atomic::AtomicBool::new(false),
@@ -409,6 +412,13 @@ impl Store for Hooked {
         task: NewTask,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
+        if let Some(look) = &*self
+            .during_create
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            look();
+        }
         self.inner.create_task(ctx, task, respond).await
     }
     async fn edit_task(
@@ -933,8 +943,8 @@ fn t0() -> Timestamp {
 fn config() -> Config {
     Config::parse(
         r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro"]
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b"]
 machine_tokens = "/tmp/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
@@ -3614,8 +3624,8 @@ async fn a_push_filtered_out_leaves_the_recipients_wait_alone() {
     let name: muster_core::WebhookName = "team".parse().unwrap();
     let webhooks = Config::parse(
         r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro"]
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b"]
 machine_tokens = "/tmp/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
@@ -4493,7 +4503,7 @@ async fn an_owed_push_waits_while_its_urgency_cant_be_read() {
     let number = notice.number.get();
     let mut config = config();
     // Nothing listens there: a push that isn't filtered out fails.
-    let text = "bind = \"100.99.23.103:7070\"\nallowed_peers = [\"alans-macbook-pro\"]\n\
+    let text = "bind = \"100.64.0.1:7070\"\nallowed_peers = [\"host-b\"]\n\
         machine_tokens = \"/tmp/m.toml\"\ndatabase_url = \"ws://127.0.0.1:8000\"\n\
         database_user = \"musterd\"\n[push.webhook.team]\nformat = \"ntfy\"\n\
         url = \"http://127.0.0.1:1/t\"\nmin_urgency = \"urgent\"\n";

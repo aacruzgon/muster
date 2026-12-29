@@ -870,7 +870,7 @@ fn test_config(bind: SocketAddr) -> Config {
         &format!(
             r#"
 bind = "{bind}"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+allowed_peers = ["host-b", "host-a"]
 machine_tokens = "/nonexistent/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
@@ -908,7 +908,7 @@ impl LiveServer {
     /// as `prepare_to_serve` does at real server startup.
     async fn start() -> Self {
         Self::start_with(
-            FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER)),
+            FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER)),
             true,
         )
         .await
@@ -3347,7 +3347,7 @@ async fn refused_bodies_conform_to_the_problem_contract() {
 #[tokio::test]
 async fn schema_version_header_is_optional_before_first_read_and_present_after() {
     let srv = LiveServer::start_with(
-        FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER)),
+        FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER)),
         false,
     )
     .await;

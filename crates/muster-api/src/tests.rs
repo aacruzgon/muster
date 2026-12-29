@@ -617,7 +617,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         created_at: t0(),
     };
     let subscription = SubscriptionView {
-        agent: "mac:alancruz-ad".parse().unwrap(),
+        agent: "mac:orch-ad".parse().unwrap(),
         project: Some("uwb".parse().unwrap()),
         notices: muster_core::NoticeKind::SUBSCRIBER
             .map(Growing::Known)
@@ -2025,9 +2025,7 @@ fn a_subscriptions_add_is_optional_and_written_only_when_true() {
 
 #[test]
 fn a_subscription_names_no_address_its_agent_is_the_caller() {
-    assert!(
-        serde_json::from_value::<SubscribeBody>(json!({"address": "mac:alancruz-ad"})).is_err()
-    );
+    assert!(serde_json::from_value::<SubscribeBody>(json!({"address": "mac:orch-ad"})).is_err());
     let doc = serde_json::to_value(openapi()).unwrap();
     let s = &doc["components"]["schemas"];
     assert!(s["SubscribeBody"]["properties"].get("address").is_none());

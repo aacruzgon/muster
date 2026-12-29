@@ -55,9 +55,9 @@ RELATE task:['uwb', 6]->relates_to->task:['uwb', 1];
 RELATE task:['uwb', 1]->duplicates->task:['uwb', 8];
 RELATE task:['uwb', 1]->duplicates->task:['uwb', 999];
 -- F2: event takes the named fields; a missing required field or a non-object before is refused
-CREATE event SET actor = 'mac:alancruz-ad', machine = 'mac', verb = 'claim', before = NONE, after = { id: "task:['uwb', 1]", status: 'in_progress', claim: { agent: 'mac:alancruz-ad', epoch: 1 } };
+CREATE event SET actor = 'mac:orch-ad', machine = 'mac', verb = 'claim', before = NONE, after = { id: "task:['uwb', 1]", status: 'in_progress', claim: { agent: 'mac:orch-ad', epoch: 1 } };
 CREATE event SET verb = 'create';
-CREATE event SET actor = 'mac:alancruz-ad', machine = 'mac', verb = 'x', before = 5;
+CREATE event SET actor = 'mac:orch-ad', machine = 'mac', verb = 'x', before = 5;
 -- F3: note takes task, kind and body; the full-text index reads body
 CREATE note SET task = task:['uwb', 1], kind = 'progress', body = 'first progress note';
 CREATE note SET task = task:['uwb', 1], kind = 'gossip', body = 'x';

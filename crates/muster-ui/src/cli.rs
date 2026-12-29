@@ -116,6 +116,8 @@ pub enum ScreenArg {
     Task,
     /// An agent's detail (06), of `--agent`; its text form below 100 columns.
     Agent,
+    /// Everything that needs you, each question whole.
+    NeedsYou,
 }
 
 /// A theme by name.

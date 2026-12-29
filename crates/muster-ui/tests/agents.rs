@@ -159,8 +159,8 @@ fn every_agent_is_listed_in_one_place() {
     for (id, place) in [
         ("mac:orchestrator", "current"),
         ("build-box:orchestrator", "current"),
-        ("mac:alancruz-ad", "other"),
-        ("mac:alancruz-7f", "other"),
+        ("mac:orch-ad", "other"),
+        ("mac:orch-7f", "other"),
         ("build-box:night-run", "other"),
         ("mac:human", "person"),
         ("mac:muster-ui", "person"),
@@ -212,7 +212,7 @@ fn the_first_responder_is_live_then_by_name_then_the_longest_running() {
 
 #[test]
 fn a_persons_or_an_orchestrators_claim_holds_but_is_not_active_work() {
-    for holder in ["mac:human", "mac:alancruz-ad"] {
+    for holder in ["mac:human", "mac:orch-ad"] {
         let s = world(|v| claim(v, "uwb-60", holder));
         let t = team(&s);
         let uwb = project(&t, "uwb");
@@ -225,7 +225,7 @@ fn a_persons_or_an_orchestrators_claim_holds_but_is_not_active_work() {
         assert!(
             !t.orchestrators
                 .iter()
-                .any(|o| o.member.agent.name() == "alancruz-ad" && o.current),
+                .any(|o| o.member.agent.name() == "orch-ad" && o.current),
             "{holder} makes no session current"
         );
     }
@@ -237,17 +237,14 @@ fn a_workers_claim_makes_a_quiet_first_responder_current_and_is_warned_of() {
     let t = team(&s);
     let uwb = project(&t, "uwb");
     assert!(uwb.active() && !uwb.paused);
-    assert_eq!(places(&t, "mac:alancruz-ad"), ["current"]);
+    assert_eq!(places(&t, "mac:orch-ad"), ["current"]);
     let (text, _) = page(&s, 171, 70, &mut Options::default());
     assert!(text.contains("▲ uwb: first responder quiet 5 d"), "{text}");
-    assert!(
-        text.contains("UWB  1st mac:alancruz-ad  quiet 5 d"),
-        "{text}"
-    );
+    assert!(text.contains("UWB  1st mac:orch-ad  quiet 5 d"), "{text}");
     // Nobody watching it at all.
     let s = world(|v| {
         claim(v, "uwb-60", "mac:app-onboard");
-        agent(v, "mac:alancruz-ad")["watching"] = json!([]);
+        agent(v, "mac:orch-ad")["watching"] = json!([]);
     });
     assert_eq!(first(&s, "uwb"), None);
     let (text, _) = page(&s, 171, 70, &mut Options::default());
@@ -317,9 +314,9 @@ fn a_server_that_says_nothing_of_watching_gets_todays_rule_marked_inferred() {
             "mac:orchestrator",
             "build-box:orchestrator",
             "mac:scratch-1",
-            "mac:alancruz-7f",
+            "mac:orch-7f",
             "build-box:night-run",
-            "mac:alancruz-ad",
+            "mac:orch-ad",
         ]
     );
     assert!(t.projects.iter().all(|p| p.first.is_none() && !p.paused));
@@ -633,7 +630,7 @@ fn with_no_current_orchestrator_the_attention_line_says_how_long_since_one_was_s
         for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
             a["watching"] = json!([]);
         }
-        for id in ["mac:alancruz-ad", "mac:alancruz-7f"] {
+        for id in ["mac:orch-ad", "mac:orch-7f"] {
             agent(v, id)["watching"] = json!(["uwb"]);
         }
         agent(v, "mac:scratch-1")["last_seen"] = ago(0);
@@ -728,7 +725,7 @@ fn a_narrow_pane_keeps_none_current_whole_before_its_age() {
         for a in v["agents"]["answered"]["agents"].as_array_mut().unwrap() {
             a["watching"] = json!([]);
         }
-        agent(v, "mac:alancruz-ad")["watching"] = json!(["uwb"]);
+        agent(v, "mac:orch-ad")["watching"] = json!(["uwb"]);
         warned(v);
     });
     let (line, _) = attention(&s, 100, "none");
@@ -773,8 +770,8 @@ fn the_count_of_the_others_stays_when_the_name_must_be_cut() {
 #[test]
 fn a_live_orchestrator_with_no_active_work_is_current() {
     // It watches the paused project alone.
-    let s = world(|v| agent(v, "mac:alancruz-ad")["last_seen"] = ago(1));
-    assert!(places(&team(&s), "mac:alancruz-ad").contains(&"current".to_owned()));
+    let s = world(|v| agent(v, "mac:orch-ad")["last_seen"] = ago(1));
+    assert!(places(&team(&s), "mac:orch-ad").contains(&"current".to_owned()));
 }
 
 #[test]
@@ -963,9 +960,9 @@ fn the_folds_open_and_the_groupings_regroup() {
     let (text, drawn) = page(&s, 171, 90, &mut open);
     for said in [
         "+ 3 other sessions  e",
-        "○ mac:alancruz-ad",
+        "○ mac:orch-ad",
         "no claim · last held app-33, closed done Dec 12",
-        "UWB  1st mac:alancruz-ad  quiet 5 d",
+        "UWB  1st mac:orch-ad  quiet 5 d",
     ] {
         assert!(text.contains(said), "no {said:?} in\n{text}");
     }

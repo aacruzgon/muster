@@ -36,7 +36,8 @@ impl Tone {
     }
 }
 
-/// One rung of the evidence ladder: claim, work, PR, CI, audit, merge, close.
+/// One rung of the evidence ladder: claim, work, PR, CI, audit, merge, close; or a step of the
+/// procedure that the task follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rung {
     /// Recorded.
@@ -56,6 +57,24 @@ pub enum Rung {
     /// Done, but it may no longer hold: an audit with work after it, which may not cover
     /// the head that merged. An ochre outline, hollow.
     Stale,
+    /// It broke its run: an outside fact reported out of order, or of another head.
+    Breached,
+}
+
+impl Rung {
+    /// Its mark in text, and the ink it is written in.
+    pub const fn mark(self) -> (char, Ink) {
+        match self {
+            Self::Done => ('■', Ink::Fg2),
+            Self::Current => ('◑', Ink::Fg),
+            Self::Paused => ('◇', Ink::You),
+            Self::Todo => ('□', Ink::Line2),
+            Self::Unrecorded => ('╌', Ink::Line2),
+            Self::Said => ('◌', Ink::Warn),
+            Self::Stale => ('▲', Ink::Warn),
+            Self::Breached => ('✕', Ink::Alarm),
+        }
+    }
 }
 
 /// Where a sparkline's values sit across it.
@@ -91,8 +110,8 @@ pub enum Graphic {
     },
     /// The evidence ladder.
     Ladder {
-        /// The seven rungs.
-        rungs: [Rung; 7],
+        /// The rungs.
+        rungs: Vec<Rung>,
     },
     /// The last `span` minutes of a claim: notes as dots, the claim as a bar.
     Timeline {
@@ -264,7 +283,7 @@ pub fn draw(
             tone,
             assumed,
         } => lease(ctx, theme, area, *left, *tone, *assumed, s),
-        Graphic::Ladder { rungs } => ladder(ctx, theme, area, *rungs, cell),
+        Graphic::Ladder { rungs } => ladder(ctx, theme, area, rungs, cell),
         Graphic::Timeline {
             span,
             notes,
@@ -627,9 +646,10 @@ fn lease(
     }
 }
 
-fn ladder(ctx: &mut RenderContext, theme: Theme, area: Rect, rungs: [Rung; 7], cell: CellSize) {
+fn ladder(ctx: &mut RenderContext, theme: Theme, area: Rect, rungs: &[Rung], cell: CellSize) {
     let s = cell.scale();
-    let pitch = area.width() / 7.0;
+    let count = u8::try_from(rungs.len()).unwrap_or(u8::MAX).max(1);
+    let pitch = area.width() / f64::from(count);
     let gap = 5.0 * s;
     let h = 12.0 * s;
     let y = area.center().y - h / 2.0;
@@ -657,6 +677,7 @@ fn ladder(ctx: &mut RenderContext, theme: Theme, area: Rect, rungs: [Rung; 7], c
                 outline(ctx, theme, Ink::Warn, &pill, dotted);
             }
             Rung::Stale => outline(ctx, theme, Ink::Warn, &pill, edge),
+            Rung::Breached => fill(ctx, theme, Ink::Alarm, &pill),
         }
     }
 }
@@ -1050,19 +1071,7 @@ impl Graphic {
                     })
                     .collect()
             }
-            Self::Ladder { rungs } => rungs
-                .iter()
-                .take(w)
-                .map(|r| match r {
-                    Rung::Done => ('■', Ink::Fg2),
-                    Rung::Current => ('◑', Ink::Fg),
-                    Rung::Paused => ('◇', Ink::You),
-                    Rung::Todo => ('□', Ink::Line2),
-                    Rung::Unrecorded => ('╌', Ink::Line2),
-                    Rung::Said => ('◌', Ink::Warn),
-                    Rung::Stale => ('▲', Ink::Warn),
-                })
-                .collect(),
+            Self::Ladder { rungs } => rungs.iter().take(w).map(|r| r.mark()).collect(),
             Self::Timeline {
                 span,
                 notes,
