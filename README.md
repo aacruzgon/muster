@@ -12,10 +12,14 @@ Once several agents work at the same time, something has to say what can be star
 
 ```sh
 muster project add demo --name Demo
-muster create "Write the parser" --project demo       # demo-1
-muster create "Document the parser" --project demo    # demo-2
+
+# these two become demo-1 and demo-2
+muster create "Write the parser" --project demo
+muster create "Document the parser" --project demo
 muster link demo-1 blocks demo-2
-muster ready --project demo                           # demo-1 only: demo-2 waits for it
+
+# lists demo-1 only, since demo-2 waits for it
+muster ready --project demo
 
 # claim the next ready task and start Claude Code on it
 muster run --next --project demo --agent claude-1 -- \
@@ -41,7 +45,7 @@ Muster is for one person and their agents. It has no user accounts, and it trust
 - **On a Mac with Apple silicon:** the [macOS quick start](docs/quickstart-macos.md) builds and installs your own server with one script, without sudo, and takes you to a first task closed by an agent.
 - **On Linux, or by hand:** follow [a quick start on one machine](docs/without-rex.md#a-quick-start-on-one-machine).
 
-You build Muster from source. The [known limits](docs/alpha.md#known-limits) say what else to expect, and [reporting a bug](docs/alpha.md#reporting-a-bug) says what to send when something goes wrong.
+You build Muster from source. The [known limits](docs/known-limits.md) say what else to expect, and [reporting a bug](docs/known-limits.md#reporting-a-bug) says what to send when something goes wrong.
 
 ## Documentation
 

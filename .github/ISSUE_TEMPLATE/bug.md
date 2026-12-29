@@ -1,7 +1,6 @@
 ---
-name: Alpha bug report
-about: Something went wrong while trying Muster (docs/alpha.md)
-title: "alpha: "
+name: Bug report
+about: Something went wrong with Muster (docs/known-limits.md says what to include)
 labels: ["type: fix"]
 ---
 

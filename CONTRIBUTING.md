@@ -1,6 +1,6 @@
 # Contributing
 
-**Issues are welcome.** Report a bug, ask a question or suggest a change by [opening an issue](https://github.com/aacruzgon/muster/issues/new/choose). The [alpha notes](docs/alpha.md#reporting-a-bug) say what a bug report needs. Never paste a secret, such as a token or a password.
+**Issues are welcome.** Report a bug, ask a question or suggest a change by [opening an issue](https://github.com/aacruzgon/muster/issues/new/choose). [Reporting a bug](docs/known-limits.md#reporting-a-bug) says what a bug report needs. Never paste a secret, such as a token or a password.
 
 **Code is welcome too.** For anything large, please open an issue first, so that we agree on the change before you spend time on it. Then:
 
