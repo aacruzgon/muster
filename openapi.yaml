@@ -2916,6 +2916,7 @@ components:
       - health_watch
       - machine_pressure
       - compaction
+      - reporters
     DoctorReport:
       type: object
       description: '`GET /v1/doctor`.'

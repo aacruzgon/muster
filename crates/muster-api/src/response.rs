@@ -734,6 +734,10 @@ pub enum DoctorCheck {
     /// from `compaction.json` in the export directory (docs/operations.md, "Health and
     /// observability").
     Compaction,
+    /// Whether a run has waited over 15 minutes at a step that names `checks` while none of
+    /// the reporters `[health] reporters` lists was seen (docs/ci-events.md, "When it goes
+    /// wrong").
+    Reporters,
 }
 
 impl DoctorCheck {
@@ -771,6 +775,7 @@ impl DoctorCheck {
             Self::HealthWatch => "health_watch",
             Self::MachinePressure => "machine_pressure",
             Self::Compaction => "compaction",
+            Self::Reporters => "reporters",
         }
     }
 }
