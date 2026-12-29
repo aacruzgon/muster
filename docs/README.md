@@ -17,7 +17,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Search index](search-index.md) | The tantivy index `musterd` keeps for `muster search`: its analyzer (SurrealDB's), ranking, the note cap, building it, recovery, measured at N4 |
 | [Notices](notices.md) | Who is told what: the holder and subscribers, notice kinds, `health` notices, the inbox, fetching, push adapters, delivery guarantees |
 | [Procedures](procedures.md) | *Accepted, partly built* ([ADR 0010](decisions/0010-procedures.md); the UI is still to come): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
-| [CI results as events](ci-events.md) | *Designed, not built* ([ADR 0011](decisions/0011-ci-results-as-events.md)): a reporter that turns GitHub's check results into a run's evidence, so agents get a notice instead of polling, and an optional webhook listener |
+| [CI results as events](ci-events.md) | *Designed, not built* ([ADR 0011](decisions/0011-ci-results-as-events.md)): a reporter that turns GitHub's check results into a run's evidence, so agents get a notice instead of polling, and a sketch of an optional webhook listener |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
 | [Quick start on macOS](quickstart-macos.md) | One Mac, your own server, no sudo: install, a first task closed by an agent, the UI, upgrade, backups and restore, uninstall |
 | [Known limits](known-limits.md) | What Muster doesn't do, or does only with some work of yours, and how to report a bug |
@@ -50,7 +50,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0007](decisions/0007-muster-outside-this-setup.md) | No guarantee depends on Rex, Tailscale or one host: any Linux or macOS host, `muster run`, neutral agent names, peer-check modes; the API compresses both ways, zstd first; `/v1` ships at Gate 3 |
 | [0008](decisions/0008-observability-and-health-notices.md) | Latency measured against N2 and N3, metrics and checks for quiet failures, and `health` notices from a timer in `musterd`; no Prometheus server, no tracing |
 | [0010](decisions/0010-procedures.md) | *Accepted, partly built:* a task may follow a procedure, a versioned graph of steps whose gates `musterd` enforces in the task's transaction; agent work in it (an audit) is a task of its own, outside facts (CI, merges) are reported evidence, and the first procedure is the PR lifecycle |
-| [0011](decisions/0011-ci-results-as-events.md) | *Proposed:* CI results reach a run as evidence from a client, `muster report github`, which GitHub's events wake; an optional webhook listener outside `musterd` is a second source |
+| [0011](decisions/0011-ci-results-as-events.md) | *Proposed:* CI results reach a run as evidence from a client, `muster report github`, which GitHub's events wake; an optional webhook listener outside `musterd`, only sketched, would be a second source |
 
 ## Phase 0 spikes
 

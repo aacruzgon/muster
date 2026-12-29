@@ -17,15 +17,15 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 2. **An event is only a reason to look.** The reporter never acts on what an event says. It reads the pull request's present state and judges that, so a lost, repeated or late event can't cause a wrong report. A slow sweep of every watched pull request finds what the events missed, so the preview can fail or go away and only speed is lost.
 3. **The definition names the required checks,** in a new optional field of a `check` step, `checks`. `musterd` stores the names and gives them no meaning. A named check that hasn't reported is pending, never passed.
 4. **The notices that exist carry the news.** `step` tells the orchestrator, and `sent_back` or `ready` starts the fix. One rule is added: a holder is also sent `step` when its run passes a `check` step.
-5. **Phase 2 is optional: `muster-hook`,** a small process of its own that receives GitHub's webhooks. It holds the webhook's secret and nothing else, neither a machine token nor GitHub credentials. It writes verified deliveries to a spool, which the same reporter reads as another source. `musterd` gets no new listener and no code about any forge.
+5. **Phase 2 is optional, and only sketched: `muster-hook`,** a small process of its own that receives GitHub's webhooks and holds the webhook's secret, but neither a machine token nor GitHub credentials. The same reporter would read what it verified, as another source. `musterd` gets no new listener and no code about any forge. It needs [a full design](../ci-events.md#phase-2-the-webhook-a-sketch) before anybody builds it.
 
 ## Consequences
 
 - An orchestrator that subscribes to `step` stops polling for CI, and a worker that passed `build` may stop, as the procedure meant.
-- `musterd` changes in three small, additive ways: the `checks` field, the holder's `step` notice, and a doctor check that says when an expected reporter has gone quiet while a run waits for it. There is no migration.
+- `musterd` changes in three small, additive ways: the `checks` field, the holder's `step` notice, and a doctor check that says when an expected reporter has gone quiet while a run waits for it. There is no migration. But once a definition names `checks`, `musterd` can't go back to a binary that doesn't know the field ([Deploying it, and going back](../ci-events.md#deploying-it-and-going-back)).
 - A run whose definition names no `checks` is left to whoever reports today. Live runs pin their version, so the reporter takes over with the first run of the new version.
 - Phase 1 depends on a machine that is awake and has `gh` signed in. While it sleeps, runs wait at `ci`. Nothing false is recorded.
-- Phase 2 puts one small process on the internet. That exposure is its real cost, and the reason that it is separate and optional.
+- Phase 2 would put one small process on the internet. That exposure is its real cost, and the reason that it is separate and optional.
 - Muster still records what a reporter said, not the truth. GitHub's ruleset stays the gate that a merge can't pass around ([Security](../ci-events.md#security)).
 
 ## Alternatives considered
