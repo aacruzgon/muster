@@ -4718,6 +4718,19 @@ components:
           - task_holder
           - person
           - null
+        checks:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+            description: A check's name, with no control characters
+            maxLength: 200
+            minLength: 1
+          description: 'The outside checks a check step''s reporter waits for, by name: 1 to 32, on no other kind of step. The server stores them and doesn''t read them'
+          maxItems: 32
+          minItems: 1
+          uniqueItems: true
         evidence:
           type: object
           description: Required evidence fields and their types, at most 32
@@ -4784,6 +4797,14 @@ components:
           - task_holder
           - person
           - null
+        checks:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+            description: A check's name
+          description: The outside checks a check step's reporter waits for, by name
         evidence:
           type: object
           additionalProperties:

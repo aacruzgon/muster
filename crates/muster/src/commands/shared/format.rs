@@ -410,6 +410,9 @@ pub(in crate::commands) fn procedure(
             let _ = write!(text, ", on fail {on_fail}");
         }
         writeln!(out, "{text}")?;
+        if let Some(checks) = &step.checks {
+            writeln!(out, "    checks: {}", checks.join(" | "))?;
+        }
     }
     Ok(())
 }

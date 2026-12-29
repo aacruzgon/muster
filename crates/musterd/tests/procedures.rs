@@ -243,7 +243,7 @@ fn pr() -> Value {
         "step": [
             {"name": "build", "kind": "work", "evidence": {"head": "sha"}, "next": "ci"},
             {"name": "ci", "kind": "check", "by": "not_author", "evidence": {"head": "sha"},
-             "next": "audit", "on_fail": "build"},
+             "checks": ["check", "check-macos"], "next": "audit", "on_fail": "build"},
             {"name": "audit", "kind": "task", "evidence": {"head": "sha"},
              "task": {"title": "Audit {title}", "labels": ["audit"], "body": "Audit {head}.",
                       "exclude": "authors"},
@@ -275,6 +275,19 @@ async fn every_procedure_operation_answers_as_its_schema_says() {
         defined["definition"]["step"][2]["task"]["exclude"],
         json!("authors")
     );
+    // The checks come back in the order they were given, and a step that names none has none.
+    assert_eq!(
+        defined["definition"]["step"][1]["checks"],
+        json!(["check", "check-macos"])
+    );
+    assert_eq!(defined["definition"]["step"][0].get("checks"), None);
+    let mut named = pr();
+    named["step"][0]["checks"] = json!(["check"]);
+    let refused = rig
+        .call(ORCH, "defineProcedure", procedures, Some(named), 422)
+        .await;
+    let detail = refused["detail"].as_str().unwrap();
+    assert!(detail.contains("invalid checks at build"), "{detail}");
     // `start` may be left out, or `null`.
     let bare = json!({"name": "bare", "start": null, "step": [{"name": "go", "kind": "work"}]});
     rig.call(ORCH, "defineProcedure", procedures, Some(bare), 200)

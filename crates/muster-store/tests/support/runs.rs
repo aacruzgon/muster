@@ -79,7 +79,7 @@ pub fn pr() -> Value {
             {"name": "build", "kind": "work", "evidence": {"pr": "int", "head": "sha"},
              "next": "ci"},
             {"name": "ci", "kind": "check", "by": "not_author", "evidence": {"head": "sha"},
-             "next": "audit", "on_fail": "build"},
+             "checks": ["check", "check-macos"], "next": "audit", "on_fail": "build"},
             {"name": "audit", "kind": "task", "evidence": {"head": "sha"},
              "task": {"title": "Audit PR #{pr}: {title}", "labels": ["audit"],
                       "body": "Audit {head} for {id}.", "exclude": "authors"},

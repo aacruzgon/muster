@@ -66,6 +66,10 @@ pub struct StepBody {
     #[serde(default)]
     #[schema(schema_with = schema::evidence_rules_body)]
     pub evidence: BTreeMap<String, EvidenceKind>,
+    /// The outside checks the step's reporter waits for, by name. The server doesn't read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::check_names_body, required = false)]
+    pub checks: Option<Vec<String>>,
     /// Step after a pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
@@ -124,6 +128,7 @@ impl From<StepBody> for StepDefinition {
             kind: step.kind,
             by: step.by,
             evidence: step.evidence,
+            checks: step.checks,
             next: step.next,
             on_fail: step.on_fail,
             task: step.task.map(|task| SpawnDefinition {
@@ -178,6 +183,10 @@ pub struct StepView {
     #[serde(default)]
     #[schema(schema_with = schema::evidence_rules)]
     pub evidence: BTreeMap<String, Growing<EvidenceKind>>,
+    /// The outside checks the step's reporter waits for, by name. The server doesn't read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::check_names, required = false)]
+    pub checks: Option<Vec<String>>,
     /// Step after a pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
@@ -243,6 +252,7 @@ impl From<&StepDefinition> for StepView {
             kind: step.kind.into(),
             by: step.by.map(Into::into),
             evidence: rules(&step.evidence),
+            checks: step.checks.clone(),
             next: step.next.clone(),
             on_fail: step.on_fail.clone(),
             task: step.task.as_ref().map(|task| SpawnView {

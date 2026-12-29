@@ -140,6 +140,10 @@ pub struct StepDefinition {
     /// Required pass evidence.
     #[serde(default)]
     pub evidence: EvidenceRules,
+    /// The outside checks that a check step's reporter waits for, by name. They mean something
+    /// to the reporter only: no gate reads them (docs/ci-events.md, "The required checks").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<String>>,
     /// Where a pass leads. Its absence ends the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
@@ -216,6 +220,13 @@ pub enum ProcedureError {
     /// The gate's options do not fit its kind.
     #[error("invalid gate configuration at {0}")]
     Gate(String),
+    /// A step that isn't a check names checks, or a check step names none, more than 32, one
+    /// twice, or one that isn't 1 to 200 characters without control characters.
+    #[error(
+        "invalid checks at {0}: only a check step names them, 1 to 32 different names, each 1 to \
+         200 characters with no control characters"
+    )]
+    Checks(String),
     /// The head and reset step don't describe a valid head reset.
     #[error("invalid head field or reset step")]
     Head,
@@ -265,6 +276,9 @@ fn check_name(name: &str) -> Result<(), ProcedureError> {
 /// that carries the run whole (docs/procedures.md, "The run").
 const EVIDENCE_FIELDS: usize = 32;
 
+/// The most checks a step may name.
+const CHECKS: usize = 32;
+
 /// Checks how many fields `at` requires, and their names, which reports and templates use.
 fn check_evidence(at: &str, rules: &EvidenceRules) -> Result<(), ProcedureError> {
     if rules.len() > EVIDENCE_FIELDS {
@@ -305,8 +319,8 @@ impl ProcedureDef {
         Ok(path)
     }
 
-    /// Checks the pass path, failure edges, evidence fields, gate configuration and template
-    /// fields.
+    /// Checks the pass path, failure edges, evidence fields, gate configuration, named
+    /// checks and template fields.
     ///
     /// # Errors
     /// Returns the first invalid part of the definition.
@@ -324,6 +338,7 @@ impl ProcedureDef {
             }
             check_evidence(&step.name, &step.evidence)?;
             step.validate_gate()?;
+            step.validate_checks()?;
             if let Some(task) = &step.task {
                 let value = |name: &str| {
                     (matches!(name, "id" | "title") || available.contains(name)).then(String::new)
@@ -388,6 +403,27 @@ impl StepDefinition {
             Ok(())
         } else {
             Err(ProcedureError::Gate(self.name.clone()))
+        }
+    }
+
+    fn validate_checks(&self) -> Result<(), ProcedureError> {
+        let Some(checks) = &self.checks else {
+            return Ok(());
+        };
+        let named = |name: &String| {
+            !name.trim().is_empty()
+                && name.chars().count() <= 200
+                && !name.chars().any(char::is_control)
+        };
+        let different: BTreeSet<_> = checks.iter().collect();
+        if self.kind == StepKind::Check
+            && (1..=CHECKS).contains(&checks.len())
+            && different.len() == checks.len()
+            && checks.iter().all(named)
+        {
+            Ok(())
+        } else {
+            Err(ProcedureError::Checks(self.name.clone()))
         }
     }
 }
