@@ -34,7 +34,7 @@ Two workflows gate a pull request, both on GitHub-hosted runners, a new virtual 
 - **[`ci.yml`](../../.github/workflows/ci.yml), on Linux** (`ubuntu-24.04`, x64, 4 CPUs), runs on every pull request, drafts included, and on every push to `main`.
 - **[`macos.yml`](../../.github/workflows/macos.yml), on Apple Silicon** (`macos-26`, 3 CPUs), runs on every pull request that isn't a draft, and on every push to `main` ([below](#macos)).
 
-**No job may ask for a self-hosted runner, and none may be registered for this repository.** It is public: anyone's fork can open a pull request, which runs the workflow files of its own branch, so a registered runner would run a stranger's code. The PC's runners ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)) are retired for that reason, and are no fallback while the repository is public.
+**No job may ask for a self-hosted runner, and none may be registered for this repository.** It is public: anyone's fork can open a pull request, which runs the workflow files of its own branch, so a registered runner would run a stranger's code. The PC ran the checks until the repository went public. Its runners are gone for that reason, and are no fallback.
 
 | Job | Runs | Required |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ The runs that failed had several tests for each thread they could use, and the f
 
 The stripped `target/` was 9.0 GB on Linux and 9.8 GB on macOS. The Linux `test` jobs spent 31 s to 2 min 28 s of their time [making room on the disk](#the-disk-the-cache-and-the-security-settings).
 
-One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 3.5 to 4 minutes, so it starts among the first. Every shard builds the workspace for itself, so more shards than these would shorten only the tests.
+One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 3.5 to 4.5 minutes, longest on macOS, so it starts among the first. Every shard builds the workspace for itself, so more shards than these would shorten only the tests.
 
 The same command works by hand, where cargo-nextest is installed; plain `cargo test` still runs everything too. A test must not count on sharing a process, a `static` or a lock with another test: under nextest it shares none.
 

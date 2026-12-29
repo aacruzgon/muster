@@ -152,8 +152,8 @@ fn the_document_lists_exactly_operations() {
 
 // ---- The committed file -------------------------------------------------------------
 
-/// The drift check inside the required `check` job: the committed file is what the code
-/// generates, byte for byte.
+/// The drift check in CI's `test` job, beside the `openapi` job's own: the committed file is
+/// what the code generates, byte for byte.
 #[test]
 fn the_committed_openapi_yaml_is_what_the_code_generates() {
     check(&committed_file().unwrap(), &yaml().unwrap()).unwrap();

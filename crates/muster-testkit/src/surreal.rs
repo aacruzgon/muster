@@ -689,8 +689,8 @@ impl Drop for ScratchServer {
     }
 }
 
-/// Where [`server_port`] looks: Muster's port block on the PC (deploy/ci-runner/HOST-CI-BUDGET.md,
-/// "Ports"). It lies below the operating systems' ephemeral ranges (Linux's starts at 32768,
+/// Where [`server_port`] looks: Muster's port block on the PC (docs/testing.md, "Ports").
+/// It lies below the operating systems' ephemeral ranges (Linux's starts at 32768,
 /// macOS's at 49152), where a bind of port 0 never lands, and clear of common services
 /// (Syncthing's 22000, Barrier's 24800, MongoDB's 27017, Kubernetes' 30000 and up). Its 1,500
 /// ports leave each pick a free one many times over, with every test on the PC running at once.

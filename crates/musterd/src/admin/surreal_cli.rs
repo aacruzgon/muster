@@ -36,7 +36,7 @@ const SERVER_FLAGS: [&str; 5] = [
 ];
 
 /// The ports the throwaway server takes one of: Muster's block, below the ephemeral range
-/// (deploy/ci-runner/HOST-CI-BUDGET.md, "Ports").
+/// (docs/testing.md, "Ports").
 pub(crate) const SERVER_PORTS: std::ops::Range<u16> = 23_000..24_500;
 /// How long a throwaway server may take to answer.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);

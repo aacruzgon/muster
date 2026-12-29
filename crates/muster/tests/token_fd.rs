@@ -356,9 +356,9 @@ fn may_copy_a_childs_descriptors(python: &str) -> bool {
 /// token.
 ///
 /// Where `/proc` is mounted with `hidepid=invisible` or `ptraceable` (systemd's
-/// `ProtectProc=invisible`, as on the CI runners), a process this one may not trace, which
-/// a non-dumpable one is, has no folder there to be seen: that is the same refusal, made
-/// stronger. Opening a file in it is refused with `NotFound` under `invisible`, and with
+/// `ProtectProc=invisible`, as in CI's second run of these tests), a process this one may
+/// not trace, which a non-dumpable one is, has no folder there to be seen: that is the same
+/// refusal, made stronger. Opening a file in it is refused with `NotFound` under `invisible`, and with
 /// `PermissionDenied` under `ptraceable` (Linux's `proc_pid_permission` says `ENOENT` for
 /// `invisible` alone); a visible folder's is `PermissionDenied`. A process that has exited
 /// has no folder either, so `connection`, the binary's one to the server, must still be

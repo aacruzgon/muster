@@ -34,7 +34,7 @@ set -euo pipefail
 
 SURREAL_VERSION="4.0.1"
 # GitHub's asset digest of surreal-v4.0.1.darwin-arm64.tgz, as
-# deploy/macos-nightly/provision-base.sh pins it.
+# .github/scripts/install-tools.sh pins it.
 SURREAL_SHA256="82ef9da958ccccbf13a7d8574208dbeec2ebf4f8732a510246c8d73ef6e3947d"
 SURREAL_URL="https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.darwin-arm64.tgz"
 LABELS="com.alancruz.muster-surreal com.alancruz.musterd"
