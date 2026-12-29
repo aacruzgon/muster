@@ -66,7 +66,7 @@ fn words(page: &str) -> String {
 }
 
 /// The other sessions of the world, which only the Agents tab lists.
-const OTHERS: [&str; 3] = ["night-run", "alancruz-7f", "alancruz-ad"];
+const OTHERS: [&str; 3] = ["night-run", "orch-7f", "orch-ad"];
 
 fn not_blocked(v: &mut Value) {
     let t = worlds::task(v, "ops-15");
@@ -547,7 +547,7 @@ fn with_one_orchestrator_no_project_interrupts() {
                 .as_array_mut()
                 .unwrap()
                 .retain(|a| {
-                    !["build-box:night-run", "mac:alancruz-7f", "mac:alancruz-ad"]
+                    !["build-box:night-run", "mac:orch-7f", "mac:orch-ad"]
                         .contains(&a["agent"].as_str().unwrap())
                 });
         });

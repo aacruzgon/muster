@@ -66,7 +66,7 @@ DEFINE INDEX IF NOT EXISTS duplicates_pair ON duplicates FIELDS in, out UNIQUE;
 
 -- P0.6 F1 and F2 (event: the fields are the ones data-model.md names; the sketch gave none, so every write was refused)
 DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d;  -- the notifier tails task and event changes
-DEFINE FIELD IF NOT EXISTS actor   ON event TYPE string;      -- 'mac:alancruz-ad'
+DEFINE FIELD IF NOT EXISTS actor   ON event TYPE string;      -- 'mac:orch-ad'
 DEFINE FIELD IF NOT EXISTS machine ON event TYPE string;
 DEFINE FIELD IF NOT EXISTS verb    ON event TYPE string;      -- the verb list is not in the prose
 DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;   -- a task snapshot; never a claim token

@@ -574,7 +574,7 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   `other`, and the run keeps the kind chosen (`muster_kind` in `meta.json`). Muster records an
   agent's kind on its requests.
 - **Who orchestrates it (#522):** each worker also runs with `MUSTER_ORCHESTRATOR`, your Muster id
-  (`mac:alancruz-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
+  (`mac:orch-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
   Muster, or, for a `--host` spawn, on the machine you ran it on. `muster agents` shows it, and
   `muster-ui` names you as the worker's orchestrator from it. It is set at spawn and kept in
   `meta.json` (`muster_orchestrator`), so a session renamed later stays under its old name. A
@@ -796,6 +796,11 @@ rex-agent spawn --account work [--require-quota] ...
   (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a merge through `gh api`, and
   a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
   number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+- **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
+  real host names, user names, addresses or home paths. The brief and the reports you relay are full
+  of them, so replace them before you put any of it on GitHub, and say so in the brief if the
+  repository has no rule of its own. Muster's is `docs/development/privacy.md`, with the
+  placeholders and a check.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
 - **Workers never use `muster … --force`:** the guard refuses it from a Claude or agy worker, on any

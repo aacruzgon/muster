@@ -21,7 +21,7 @@ read a `SKILL.md` directly if your agent has no skill loader:
   merging `origin/main` into it with a signed merge commit; no rebase of a pushed branch. Only
   the orchestrator merges, by [the merge rule](docs/development/pull-requests.md#the-merge-rule).
 - **Never touch the live database or the live server**: not SurrealDB on the PC's
-  `127.0.0.1:8000`, not `musterd` on `100.99.23.103:7070`, not `musterd admin` against them. Tests
+  `127.0.0.1:8000`, not the `musterd` that `~/.config/muster/config.toml` names, not `musterd admin` against them. Tests
   start their own servers; anything by hand uses a scratch server
   ([how](.claude/skills/muster-dev/references/machines.md#scratch-servers)).
 - **Never change either machine's system configuration**: system units, `/etc`, the network,
@@ -29,6 +29,14 @@ read a `SKILL.md` directly if your agent has no skill loader:
 - **Never use `sudo`.** If a step needs it, stop and give the user the exact command to type.
 - **Never put a secret** (a token, a password, a key) in a commit, a pull request, a task, a note
   or a report, and never print your claim token (`MUSTER_TOKEN`).
+- **Never put a real detail of the user's setup in anything you commit or post to GitHub**: code,
+  docs, tests, fixtures, golden files, images, commit messages, branch names, and the titles, bodies
+  and comments of pull requests and issues. That means the live server's address and port, tailnet
+  addresses and names, the names of hosts, machines, accounts and users, email addresses,
+  home-directory paths, device lists and other private repositories' names. Write [the placeholders](docs/development/privacy.md#placeholders)
+  instead, in quoted logs and output too.
+  Before you push or post, run
+  [`privacy_check.py`](docs/development/privacy.md#the-check), which CI runs on what you add.
 - **Never write AI attribution**: no `Co-Authored-By` trailer, no "Generated with" footer, no
   session link, in a commit or a pull request.
 - **Never put images for a pull request in a commit** (before/after renders, screenshots): put them

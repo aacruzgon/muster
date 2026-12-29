@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::snapshot::{Answer, Dossiers, Snapshot};
 
-/// What a detail screen shows: a task, or an agent.
+/// What a detail screen shows: a task, an agent, or all that needs you.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Focus {
@@ -26,6 +26,8 @@ pub enum Focus {
     Task(TaskId),
     /// An agent (06).
     Agent(AgentId),
+    /// Everything that needs you, which the overview may have no room for. The poll has it all.
+    NeedsYou,
 }
 
 impl Focus {
@@ -34,6 +36,7 @@ impl Focus {
         match self {
             Self::Task(id) => format!("@{id}"),
             Self::Agent(id) => format!("@agent/{id}"),
+            Self::NeedsYou => "@needs-you".to_owned(),
         }
     }
 }
@@ -312,6 +315,7 @@ pub fn wanted(snapshot: &Snapshot, focus: &Focus, now: Timestamp) -> Vec<(TaskId
                 push(t);
             }
         }
+        Focus::NeedsYou => {}
     }
     out
 }

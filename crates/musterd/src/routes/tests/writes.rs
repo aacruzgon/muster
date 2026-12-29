@@ -531,13 +531,13 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     let subscribed = app
         .send(
             Req::write(Method::Post, "/subscriptions", &json!({"project": "uwb"}))
-                .agent("mac:alancruz-ad")
+                .agent("mac:orch-ad")
                 .key(&app.fresh_key()),
         )
         .await;
     subscribed.expect(StatusCode::OK);
     // The subscription is the caller's; no notices asked for means the default four.
-    assert_eq!(subscribed.json()["agent"], "mac:alancruz-ad");
+    assert_eq!(subscribed.json()["agent"], "mac:orch-ad");
     assert_eq!(
         subscribed.json()["notices"],
         json!(["ready", "blocked", "closed", "expired"])
@@ -550,7 +550,7 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
                 &json!({"project": "uwb", "notices": ["closed", "claimed", "health"],
                         "expires_at": "2027-01-01T00:00:00Z"}),
             )
-            .agent("mac:alancruz-ad")
+            .agent("mac:orch-ad")
             .key(&app.fresh_key()),
         )
         .await;
@@ -561,7 +561,7 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     );
     let live = app.store.subscriptions(t0()).await.unwrap();
     assert_eq!(live.len(), 1);
-    assert_eq!(live[0].agent, "mac:alancruz-ad".parse().unwrap());
+    assert_eq!(live[0].agent, "mac:orch-ad".parse().unwrap());
     // A holder's kind follows the claim and can't be subscribed to; a body can't name
     // another agent.
     let holder = app
@@ -590,7 +590,7 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     let removed = app
         .send(
             Req::delete("/subscriptions?project=uwb")
-                .agent("mac:alancruz-ad")
+                .agent("mac:orch-ad")
                 .key(&app.fresh_key()),
         )
         .await;
@@ -602,7 +602,7 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     let again = app
         .send(
             Req::delete("/subscriptions?project=uwb")
-                .agent("mac:alancruz-ad")
+                .agent("mac:orch-ad")
                 .key(&app.fresh_key()),
         )
         .await;

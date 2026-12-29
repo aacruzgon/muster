@@ -208,7 +208,7 @@ pub struct Settings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    /// The server, such as `http://100.99.23.103:7070`.
+    /// The server, such as `http://musterd.example:7070`.
     server: String,
     /// This machine, such as `mac`.
     machine: Machine,
@@ -848,18 +848,18 @@ mod tests {
     fn the_server_accepts_http_and_https_origins() {
         let ok = |s: &str| s.parse::<ServerUrl>().map(|u| u.0);
         assert_eq!(
-            ok("http://acruzdebian:7070"),
-            Ok("http://acruzdebian:7070".into())
+            ok("http://musterd.example:7070"),
+            Ok("http://musterd.example:7070".into())
         );
         assert_eq!(
-            ok("http://acruzdebian:7070/"),
-            Ok("http://acruzdebian:7070".into())
+            ok("http://musterd.example:7070/"),
+            Ok("http://musterd.example:7070".into())
         );
         assert_eq!(ok("http://127.0.0.1:1"), Ok("http://127.0.0.1:1".into()));
         assert_eq!(ok("https://h:1"), Ok("https://h:1".into()));
         assert_eq!(ok("h:7070"), Err(ServerUrlError::NotAUrl));
         assert_eq!(ok("ftp://h:7070"), Err(ServerUrlError::NotHttp));
-        assert_eq!(ok("acruzdebian"), Err(ServerUrlError::NotAUrl));
+        assert_eq!(ok("host-a"), Err(ServerUrlError::NotAUrl));
         assert_eq!(ok(""), Err(ServerUrlError::NotAUrl));
         assert_eq!(ok("http://h:1/v1"), Err(ServerUrlError::MoreThanAuthority));
         assert_eq!(
@@ -1025,7 +1025,7 @@ mod tests {
             (tmp, env)
         }
 
-        const CONFIG: &str = "server = \"http://acruzdebian:7070\"\nmachine = \"mac\"\n";
+        const CONFIG: &str = "server = \"http://musterd.example:7070\"\nmachine = \"mac\"\n";
 
         #[test]
         fn the_reserved_server_machine_is_bad_input_before_reading_a_token() {
@@ -1044,7 +1044,7 @@ mod tests {
         fn the_file_names_the_server_the_machine_and_the_default_token() {
             let (_tmp, env) = setup(CONFIG, Some((&format!("{TOKEN}\n"), 0o600)));
             let s = Settings::load(&env).unwrap();
-            assert_eq!(s.server.as_str(), "http://acruzdebian:7070");
+            assert_eq!(s.server.as_str(), "http://musterd.example:7070");
             assert_eq!(s.machine.as_str(), "mac");
             assert_eq!(s.token.expose(), TOKEN);
             assert_eq!(format!("{:?}", s.token), "MachineToken(..)");

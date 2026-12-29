@@ -15,7 +15,7 @@ use crate::notice::{HolderOnly, NoticeKind};
 /// to it if it has a push target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {
-    /// The agent that subscribed, and is told, such as `mac:alancruz-ad`.
+    /// The agent that subscribed, and is told, such as `mac:orch-ad`.
     pub agent: AgentId,
     /// The project, or every project. A `health` notice belongs to no project, so this
     /// doesn't filter it.

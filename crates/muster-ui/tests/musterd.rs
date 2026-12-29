@@ -27,8 +27,11 @@ use muster_testkit::proxy::FaultProxy;
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use muster_ui::attention::Attention;
 use muster_ui::canvas::{Canvas, Pixels};
+use muster_ui::graphic::Rung;
 use muster_ui::metrics::Scrape;
-use muster_ui::model::{Model, Yours};
+use muster_ui::model::{Display, Model, Yours};
+use muster_ui::provenance::Provenance;
+use muster_ui::runs;
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Mode, Theme};
@@ -91,7 +94,7 @@ fn config(dir: &Path) -> Config {
     std::fs::write(cgroup.join("memory.max"), "1610612736\n").unwrap();
     let text = format!(
         r#"
-bind = "100.99.23.103:7070"
+bind = "100.64.0.1:7070"
 allowed_peers = ["ui"]
 machine_tokens = "{dir}/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
@@ -146,7 +149,7 @@ fn start() -> Option<(Server, String)> {
         // The server's own node (`bind`) and the caller's: they must have one owner.
         let owner = Some(UserId(1001));
         let peers = FixedPeers::new()
-            .with(IpAddr::V4(Ipv4Addr::new(100, 99, 23, 103)), "pc", owner)
+            .with(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), "pc", owner)
             .with(IpAddr::V4(Ipv4Addr::LOCALHOST), "ui", owner);
         let tokens = MachineTokens::new([("mac".parse().unwrap(), TokenHash::of(TOKEN))]);
         let auth = Arc::new(Auth::for_config(peers, state.config(), Arc::new(tokens)));
@@ -555,4 +558,112 @@ fn a_whole_ready_list_of_other_letters_is_not_said_to_be_cut() {
     assert_eq!((snapshot.tasks.len(), snapshot.ready.len()), (7, 6));
     let model = Model::new(&snapshot, snapshot.taken_at, TimeZone::UTC);
     assert_eq!(model.ready(), "6");
+}
+
+/// Claims `task` as `client`: its token.
+fn claim(client: &Client, task: &str) -> Value {
+    post(client, &format!("/tasks/{task}/claim"), &json!({}))["token"].clone()
+}
+
+/// Reports `outcome` on `step` of `task`'s run; `more` is the rest of the body.
+fn step(client: &Client, task: &str, step: &str, outcome: &str, more: &Value) -> Value {
+    let mut body = json!({ "outcome": outcome });
+    for (key, value) in more.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    post(
+        client,
+        &format!("/tasks/{task}/procedure/steps/{step}"),
+        &body,
+    )
+}
+
+/// The rungs of `task`'s ladder, and what the run says of itself.
+fn ladder(snapshot: &Snapshot, task: &str) -> (Vec<Rung>, String) {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    let p = Provenance::new(&model, &task.parse().unwrap()).unwrap();
+    (p.rungs.clone(), p.run.expect("its run").verdict)
+}
+
+/// This repository's own `pr` procedure, run on a real server as a pull request goes through it:
+/// what the UI says at the audit, at a question for you, and at a merge out of order.
+#[test]
+fn the_ui_follows_a_real_run() {
+    let Some((server, _)) = start() else {
+        return;
+    };
+    let (lead, worker) = (server.client("lead"), server.client("worker"));
+    let auditor = server.client("auditor");
+    project(&lead, "app");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../procedures/pr.toml");
+    let mut body: Value = toml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    // The CLI sends the brief that the file names; any does here.
+    for step in body["step"].as_array_mut().unwrap() {
+        if step["kind"] == "task" {
+            step["task"]["body"] = json!("Audit it.");
+        }
+    }
+    post(&lead, "/projects/app/procedures", &body);
+    let id = task(&lead, "app");
+    let start = json!({ "name": "pr", "evidence": { "issue": 7 } });
+    post(&lead, &format!("/tasks/{id}/procedure"), &start);
+    let token = claim(&worker, &id);
+    let head = "3f2a1c9".repeat(6)[..40].to_owned();
+    let build = json!({ "evidence": { "pr": 72, "head": head, "branch": "agent/w" },
+                        "report": "done", "token": token });
+    step(&worker, &id, "build", "pass", &build);
+    let of_head = json!({ "evidence": { "head": head } });
+    step(&lead, &id, "ci", "pass", &of_head);
+
+    let at_audit = snapshot(&server);
+    let (done, todo) = (Rung::Done, Rung::Todo);
+    let (rungs, verdict) = ladder(&at_audit, &id);
+    assert_eq!(rungs, [done, done, Rung::Current, todo, todo, todo]);
+    assert!(verdict.starts_with("at audit 1 for "), "{verdict}");
+    let model = Model::new(&at_audit, at_audit.taken_at, TimeZone::UTC);
+    assert_eq!(model.needs_you.len(), 0);
+    let audit = at_audit.tasks.iter().find(|t| t.serves.is_some()).unwrap();
+    let get = |id: &muster_core::TaskId| at_audit.tasks.iter().find(|t| t.id == *id);
+    assert_eq!(
+        runs::serves(audit, get).map(ToString::to_string),
+        Some(id.clone())
+    );
+    let boards = runs::boards(&at_audit);
+    let at: Vec<usize> = boards[0].columns.iter().map(|c| c.tasks.len()).collect();
+    assert_eq!((boards.len(), at), (1, vec![0, 0, 1, 0, 0, 0]));
+
+    // A question for the user, raised by the auditor, holds the run at `decisions`.
+    let audit = audit.id.to_string();
+    let question = json!({ "question": "Merge before the freeze?", "options": ["yes", "no"] });
+    post(&auditor, &format!("/tasks/{id}/decisions"), &question);
+    let mut verdict = of_head.clone();
+    verdict["token"] = claim(&auditor, &audit);
+    step(&auditor, &id, "audit", "pass", &verdict);
+    let asking = snapshot(&server);
+    let model = Model::new(&asking, asking.taken_at, TimeZone::UTC);
+    assert_eq!(model.needs_you.len(), 1);
+    assert_eq!(model.needs_you[0].question, "Merge before the freeze?");
+    assert_eq!(model.needs_you[0].step.as_ref().unwrap().step, "decisions");
+    let listed = asking
+        .tasks
+        .iter()
+        .find(|t| t.id.to_string() == id)
+        .unwrap();
+    assert_eq!(model.display_of(listed), Display::OnYou);
+    assert_eq!(
+        ladder(&asking, &id).0,
+        [done, done, done, Rung::Paused, todo, todo]
+    );
+
+    // Merged without the answer: the run is breached.
+    let merged = json!({ "evidence": { "merge": "e".repeat(40), "head": head } });
+    step(&lead, &id, "merge", "pass", &merged);
+    let broken = snapshot(&server);
+    let (rungs, verdict) = ladder(&broken, &id);
+    assert_eq!(rungs, [done, done, done, todo, Rung::Breached, todo]);
+    assert_eq!(
+        verdict,
+        "✕ breached: merge was reported while the run was at decisions 1"
+    );
+    assert!(runs::boards(&broken).is_empty());
 }

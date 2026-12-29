@@ -117,13 +117,9 @@ esac
 /// `cargo xtask deploy`'s arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
-    /// The server, as `ssh` names it.
-    #[arg(
-        long,
-        env = "MUSTER_DEPLOY_HOST",
-        default_value = "acruzgon@acruzdebian"
-    )]
-    host: String,
+    /// The server, as `ssh` names it, such as `me@host-a`. There is no default.
+    #[arg(long, env = "MUSTER_DEPLOY_HOST")]
+    host: Option<String>,
     /// Print the steps and run none.
     #[arg(long)]
     dry_run: bool,
@@ -160,6 +156,9 @@ pub(crate) struct Args {
 
 /// Deploys `HEAD`.
 pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
+    let Some(host) = args.host.as_deref() else {
+        bail!("no server to deploy to: pass --host or set MUSTER_DEPLOY_HOST, such as me@host-a");
+    };
     let root = repository_root()?;
     let revision = git_output(&root, &["rev-parse", "--short=12", "HEAD"])?;
     let changes = git_output(&root, &["status", "--porcelain", "--untracked-files=no"])?;
@@ -183,7 +182,7 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
         Mode::Run
     };
 
-    say(format_args!("deploying {revision} to {}", args.host));
+    say(format_args!("deploying {revision} to {host}"));
     if !args.server_only {
         let mut build = Command::new("cargo");
         build.current_dir(&root).args([
@@ -206,21 +205,21 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
     archive
         .current_dir(&root)
         .args(["archive", "--format=tar", "HEAD"]);
-    let mut unpack = remote(&args.host, "unpack", &args.server_build_dir, &[]);
+    let mut unpack = remote(host, "unpack", &args.server_build_dir, &[]);
     piped_step(
         mode,
-        &format!("sending {revision} to {}", args.host),
+        &format!("sending {revision} to {host}"),
         &mut archive,
         &mut unpack,
     )?;
-    let mut build = remote(&args.host, "build", &args.server_build_dir, &[]);
+    let mut build = remote(host, "build", &args.server_build_dir, &[]);
     step(
         mode,
-        &format!("building muster and musterd on {}", args.host),
+        &format!("building muster and musterd on {host}"),
         &mut build,
     )?;
 
-    switch_server(args, mode, timeout)?;
+    switch_server(args, host, mode, timeout)?;
     if !args.server_only {
         install_locally(mode, &root.join("target/release"), &local_bin)?;
     }
@@ -232,12 +231,12 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
 
 /// Stops `musterd` on the server, installs the new binaries, migrates, starts it and waits
 /// for `/readyz`.
-fn switch_server(args: &Args, mode: Mode, timeout_secs: u64) -> anyhow::Result<()> {
+fn switch_server(args: &Args, host: &str, mode: Mode, timeout_secs: u64) -> anyhow::Result<()> {
     let timeout = timeout_secs.to_string();
     let runtime = args.server_runtime_dir.as_deref().unwrap_or("");
     let surreal = args.server_surreal_bin.as_deref().unwrap_or("");
     let mut switch = remote(
-        &args.host,
+        host,
         "switch",
         &args.server_build_dir,
         &[
@@ -251,26 +250,23 @@ fn switch_server(args: &Args, mode: Mode, timeout_secs: u64) -> anyhow::Result<(
     );
     let what = format!(
         "stopping {unit} on {host}, migrating, starting it and waiting for /readyz",
-        unit = args.unit,
-        host = args.host
+        unit = args.unit
     );
     match step(mode, &what, &mut switch) {
         Ok(()) => Ok(()),
         Err(StepError::Failed {
             status: Some(3), ..
         }) => bail!(
-            "the migration failed on {}, and {} is left stopped (docs/operations.md, \
+            "the migration failed on {host}, and {} is left stopped (docs/operations.md, \
              \"Install and update\")",
-            args.host,
             args.unit
         ),
         Err(StepError::Failed {
             status: Some(78), ..
         }) => bail!(
-            "{} exited 78 on {}: the schema is drifted or SurrealDB refused its sign-in, and \
+            "{} exited 78 on {host}: the schema is drifted or SurrealDB refused its sign-in, and \
              it is left down",
-            args.unit,
-            args.host
+            args.unit
         ),
         Err(error) => Err(error.into()),
     }

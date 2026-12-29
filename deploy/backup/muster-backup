@@ -263,22 +263,22 @@ def _run_subprocess(
     capture_output: bool = False,
     **kwargs: Any,
 ) -> subprocess.CompletedProcess[Any]:
-    """Runs `cmd` like `subprocess.run(..., check=False)`, without its signal startup race."""
+    """Runs `cmd` to its end, without `subprocess.run`'s signal startup race.
+
+    `input` and `capture_output` choose pipes of their own, so a caller that also passes one of
+    those streams gets a `TypeError`, before anything starts.
+    """
+    pipes: dict[str, int] = {}
     if input is not None:
-        if kwargs.get("stdin") is not None:
-            raise ValueError("stdin and input arguments may not both be used.")
-        kwargs["stdin"] = subprocess.PIPE
+        pipes["stdin"] = subprocess.PIPE
     if capture_output:
-        if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
-            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
-        kwargs["stdout"] = subprocess.PIPE
-        kwargs["stderr"] = subprocess.PIPE
+        pipes.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     proc: subprocess.Popen[Any] | None = None
     try:
         with _defer_stop_signals():
             _raise_pending()
-            proc = _popen(cmd, **kwargs)
+            proc = _popen(cmd, **pipes, **kwargs)
         stdout, stderr = proc.communicate(input)
         return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     except BaseException:

@@ -139,7 +139,7 @@
 <text x="490.0" y="798.4" class="m fg2" text-anchor="start">10m</text>
 <text x="42.0" y="826.4" class="m fg2" text-anchor="start">merged #214 · closing</text>
 <text x="14.0" y="850.2" class="m fg3" text-anchor="start">orchestrator </text>
-<text x="196.0" y="850.2" class="m agent" text-anchor="start">alancruz-ad</text>
+<text x="196.0" y="850.2" class="m agent" text-anchor="start">orch-ad</text>
 <text x="350.0" y="850.2" class="m fg3" text-anchor="start"> active 1m</text>
 <circle cx="738.0" cy="338.8" r="17" fill="var(--ann)"/>
 <text x="738.0" y="346.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>

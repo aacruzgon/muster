@@ -99,7 +99,7 @@ fn config_text(bind: SocketAddr, database_url: &str, tokens: &Path) -> String {
     format!(
         r#"
 bind = "{bind}"
-allowed_peers = ["acruzdebian"]
+allowed_peers = ["host-a"]
 machine_tokens = "{}"
 database_url = "{database_url}"
 database_user = "musterd"
@@ -119,7 +119,7 @@ fn config(bind: SocketAddr, database_url: &str) -> Config {
 
 /// The PC itself, as the only peer: `musterd` here listens on loopback.
 fn whois() -> FixedPeers {
-    FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER))
+    FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER))
 }
 
 fn tokens() -> MachineTokens {
@@ -842,7 +842,7 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             let sandbox = Sandbox::new(dir.path());
             let api_socket = sandbox.home().join("api/muster.sock");
             let settings = config_text(bind, &url, &tokens_path).replace(
-                r#"allowed_peers = ["acruzdebian"]"#,
+                r#"allowed_peers = ["host-a"]"#,
                 "peer_check = \"local\"\nsocket = \"~/api/muster.sock\"",
             );
             std::fs::write(&config, settings).unwrap();

@@ -54,6 +54,6 @@ Muster is open source under the [Apache License 2.0](LICENSE). You may use, chan
 - **If you give someone a built `musterd`**, include SurrealDB's licence with it.
 - SurrealDB 4.0.1 becomes Apache-2.0 on 2030-11-03 at the latest.
 
-The `muster` CLI and `muster-ui` contain no SurrealDB code. Other dependencies keep their own licences, and so does the Hack font in `muster-ui` ([its licence](crates/muster-ui/fonts/LICENSE-Hack.txt)).
+The `muster` CLI and `muster-ui` contain no SurrealDB code. Other dependencies keep their own licences, and so do the Hack font in `muster-ui` ([its licence](crates/muster-ui/fonts/LICENSE-Hack.txt)) and a few lines there adapted from terminal-browser ([`NOTICE`](NOTICE)).
 
 **Contributions:** issues are welcome, but code contributions aren't accepted for now ([Contributing](CONTRIBUTING.md)).

@@ -242,7 +242,7 @@ pub struct UserId(pub i64);
 /// What the Tailscale daemon says about a peer: the two fields `musterd` decides on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
-    /// `Node.ComputedName`, the short node name (`acruzdebian`).
+    /// `Node.ComputedName`, the short node name (`host-a`).
     pub computed_name: String,
     /// `Node.User`, the node's owner, when the answer has one.
     pub user: Option<UserId>,
@@ -1224,7 +1224,7 @@ mod tests {
     const STRANGER: UserId = UserId(2002);
 
     fn ip(last: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(100, 99, 23, last))
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, last))
     }
 
     fn peer(last: u8) -> SocketAddr {
@@ -1234,38 +1234,38 @@ mod tests {
     fn auth_with(peers: FixedPeers) -> Auth<FixedPeers> {
         Auth::new(
             peers,
-            &["alans-macbook-pro".to_owned(), "acruzdebian".to_owned()],
-            "100.99.23.103:7070".parse().unwrap(),
+            &["host-b".to_owned(), "host-a".to_owned()],
+            "100.64.0.1:7070".parse().unwrap(),
             Arc::new(tokens()),
         )
     }
 
     fn tailnet() -> FixedPeers {
         FixedPeers::new()
-            // 103 is the PC, which `musterd` runs on: its owner is the owner.
-            .with(ip(103), "acruzdebian", Some(OWNER))
-            .with(ip(53), "alans-macbook-pro", Some(OWNER))
+            // 1 is the server, which `musterd` runs on: its owner is the owner.
+            .with(ip(1), "host-a", Some(OWNER))
+            .with(ip(2), "host-b", Some(OWNER))
     }
 
     #[tokio::test]
     async fn an_allowed_name_with_the_owner_is_accepted() {
         let auth = auth_with(tailnet());
-        auth.check_peer(peer(53)).await.unwrap();
-        auth.check_peer(peer(103)).await.unwrap();
+        auth.check_peer(peer(2)).await.unwrap();
+        auth.check_peer(peer(1)).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_node_is_refused_unless_both_its_name_and_its_owner_match() {
         let peers = tailnet()
             // Right name, someone else's node: a node shared into the tailnet.
-            .with(ip(60), "alans-macbook-pro", Some(STRANGER))
+            .with(ip(60), "host-b", Some(STRANGER))
             // Right name, no owner in the answer.
-            .with(ip(61), "acruzdebian", None)
+            .with(ip(61), "host-a", None)
             // Owner's own node, but not one that is allowed.
-            .with(ip(62), "iphone-13-pro-max", Some(OWNER))
+            .with(ip(62), "phone", Some(OWNER))
             // A node that picked an allowed name with a case or suffix change.
-            .with(ip(63), "Acruzdebian", Some(OWNER))
-            .with(ip(64), "acruzdebian.tailnet.ts.net.", Some(OWNER));
+            .with(ip(63), "Host-a", Some(OWNER))
+            .with(ip(64), "host-a.tailnet.ts.net.", Some(OWNER));
         let auth = auth_with(peers);
         for last in [60, 61, 62, 63, 64] {
             let err = auth.check_peer(peer(last)).await.unwrap_err();
@@ -1297,24 +1297,24 @@ mod tests {
 
         // The daemon doesn't know the server's own address (a bind that isn't this node's):
         // no owner, so even an allowed peer fails, as the server's fault, not the caller's.
-        let blind = auth_with(FixedPeers::new().with(ip(53), "alans-macbook-pro", Some(OWNER)));
-        let err = blind.check_peer(peer(53)).await.unwrap_err();
+        let blind = auth_with(FixedPeers::new().with(ip(2), "host-b", Some(OWNER)));
+        let err = blind.check_peer(peer(2)).await.unwrap_err();
         assert!(matches!(err, AuthError::NoOwner), "{err:?}");
         assert_eq!(err.exit_code(), ExitCode::Unreachable, "{err:?}");
         let broken = auth_with(
             FixedPeers::new()
-                .with(ip(53), "alans-macbook-pro", Some(OWNER))
-                .failing(ip(103)),
+                .with(ip(2), "host-b", Some(OWNER))
+                .failing(ip(1)),
         );
-        let err = broken.check_peer(peer(53)).await.unwrap_err();
+        let err = broken.check_peer(peer(2)).await.unwrap_err();
         assert_eq!(err.exit_code(), ExitCode::Unreachable, "{err:?}");
         // The server's node has no owner in the answer.
-        let ownerless = auth_with(
-            FixedPeers::new()
-                .with(ip(53), "alans-macbook-pro", Some(OWNER))
-                .with(ip(103), "acruzdebian", None),
-        );
-        let err = ownerless.check_peer(peer(53)).await.unwrap_err();
+        let ownerless = auth_with(FixedPeers::new().with(ip(2), "host-b", Some(OWNER)).with(
+            ip(1),
+            "host-a",
+            None,
+        ));
+        let err = ownerless.check_peer(peer(2)).await.unwrap_err();
         assert!(matches!(err, AuthError::NoOwner), "{err:?}");
         assert_eq!(err.exit_code(), ExitCode::Unreachable);
     }
@@ -1507,10 +1507,10 @@ mod tests {
     /// The shape of a real answer (spike P0.8), with the values replaced.
     const ANSWER: &str = r#"{
         "Node": {
-            "ID": 1, "StableID": "nABC", "Name": "alans-macbook-pro.tail.ts.net.",
-            "User": 1001, "Key": "nodekey:00", "Addresses": ["100.120.115.53/32"],
-            "Hostinfo": {"OS": "macOS", "Hostname": "Alan’s MacBook Pro"},
-            "ComputedName": "alans-macbook-pro", "ComputedNameWithHost": "alans-macbook-pro"
+            "ID": 1, "StableID": "nABC", "Name": "host-b.tailnet.ts.net.",
+            "User": 1001, "Key": "nodekey:00", "Addresses": ["100.64.0.2/32"],
+            "Hostinfo": {"OS": "macOS", "Hostname": "Someone’s laptop"},
+            "ComputedName": "host-b", "ComputedNameWithHost": "host-b"
         },
         "UserProfile": {"ID": 1001, "LoginName": "x@example.com"},
         "CapMap": null
@@ -1519,11 +1519,11 @@ mod tests {
     #[test]
     fn a_whois_answer_gives_the_name_and_owner_and_nothing_else_is_needed() {
         let peer = parse_whois(ANSWER.as_bytes()).unwrap();
-        assert_eq!(peer.computed_name, "alans-macbook-pro");
+        assert_eq!(peer.computed_name, "host-b");
         assert_eq!(peer.user, Some(UserId(1001)));
 
         // A shared node has an empty `Name`; the answer still parses by `ComputedName`.
-        let shared = ANSWER.replace("alans-macbook-pro.tail.ts.net.", "");
+        let shared = ANSWER.replace("host-b.tailnet.ts.net.", "");
         assert!(parse_whois(shared.as_bytes()).is_ok());
         let no_user = r#"{"Node": {"ComputedName": "x"}}"#;
         assert_eq!(parse_whois(no_user.as_bytes()).unwrap().user, None);
@@ -1591,16 +1591,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (socket, seen) = fake_localapi(dir.path(), |_| http("200 OK", ANSWER));
         let found = SocketWhoIs::new(socket)
-            .whois("100.120.115.53:5555".parse().unwrap())
+            .whois("100.64.0.2:5555".parse().unwrap())
             .await
             .unwrap();
-        assert_eq!(found.computed_name, "alans-macbook-pro");
+        assert_eq!(found.computed_name, "host-b");
         assert_eq!(found.user, Some(UserId(1001)));
 
         let heads = seen.lock().unwrap();
         let head = heads[0].to_lowercase();
         assert!(
-            head.starts_with("get /localapi/v0/whois?addr=100.120.115.53:5555 http/1.1\r\n"),
+            head.starts_with("get /localapi/v0/whois?addr=100.64.0.2:5555 http/1.1\r\n"),
             "{head}"
         );
         // With `Host: localhost` the daemon answers 403 (spike P0.8).
@@ -1674,11 +1674,11 @@ mod tests {
     async fn the_cli_client_reads_stdout_and_tells_a_refusal_from_a_failure() {
         let dir = tempfile::tempdir().unwrap();
         let script = |name: &str, body: &str| write_script(dir.path(), name, body);
-        let peer: SocketAddr = "100.120.115.53:1".parse().unwrap();
+        let peer: SocketAddr = "100.64.0.2:1".parse().unwrap();
         let ok = script("ok", &format!("cat <<'EOF'\n{ANSWER}\nEOF"));
         assert_eq!(
             CliWhoIs::new(ok).whois(peer).await.unwrap().computed_name,
-            "alans-macbook-pro"
+            "host-b"
         );
         let unknown = script("unknown", "echo 'peer not found' >&2; exit 1");
         assert!(matches!(
@@ -1805,32 +1805,32 @@ printf '{{"Node": {{"ComputedName": "node-%s", "User": 1001}}}}\n' "$3""#,
         let whois = CliWhoIs::with_cache(&script, Duration::from_secs(60), 16);
 
         // Repeated requests from one peer (even from different ephemeral ports) hit the cache.
-        let p1_a: SocketAddr = "100.120.115.53:1000".parse().unwrap();
-        let p1_b: SocketAddr = "100.120.115.53:1001".parse().unwrap();
-        let p2: SocketAddr = "100.99.23.103:2000".parse().unwrap();
+        let p1_a: SocketAddr = "100.64.0.2:1000".parse().unwrap();
+        let p1_b: SocketAddr = "100.64.0.2:1001".parse().unwrap();
+        let p2: SocketAddr = "100.64.0.1:2000".parse().unwrap();
 
         assert_eq!(
             whois.whois(p1_a).await.unwrap().computed_name,
-            "node-100.120.115.53"
+            "node-100.64.0.2"
         );
         assert_eq!(
             whois.whois(p1_b).await.unwrap().computed_name,
-            "node-100.120.115.53"
+            "node-100.64.0.2"
         );
         assert_eq!(call_count(&count_file), 1);
 
         // A second peer causes a second call, and both peers then serve from cache.
         assert_eq!(
             whois.whois(p2).await.unwrap().computed_name,
-            "node-100.99.23.103"
+            "node-100.64.0.1"
         );
         assert_eq!(
             whois.whois(p1_a).await.unwrap().computed_name,
-            "node-100.120.115.53"
+            "node-100.64.0.2"
         );
         assert_eq!(
             whois.whois(p2).await.unwrap().computed_name,
-            "node-100.99.23.103"
+            "node-100.64.0.1"
         );
         assert_eq!(call_count(&count_file), 2);
     }
@@ -1872,7 +1872,7 @@ esac"#,
         let whois = CliWhoIs::with_cache(&script, Duration::from_secs(60), 16);
 
         // UnknownPeer is never cached, so a newly joined node is accepted right away.
-        let p3: SocketAddr = "100.99.23.200:3000".parse().unwrap();
+        let p3: SocketAddr = "100.64.0.200:3000".parse().unwrap();
         assert!(matches!(
             whois.whois(p3).await,
             Err(WhoIsError::UnknownPeer)
@@ -1886,18 +1886,18 @@ esac"#,
         std::fs::write(&mode_file, "ok").unwrap();
         assert_eq!(
             whois.whois(p3).await.unwrap().computed_name,
-            "node-100.99.23.200"
+            "node-100.64.0.200"
         );
         assert_eq!(call_count(&count_file), 3);
         // Once it succeeds, the answer is cached.
         assert_eq!(
             whois.whois(p3).await.unwrap().computed_name,
-            "node-100.99.23.200"
+            "node-100.64.0.200"
         );
         assert_eq!(call_count(&count_file), 3);
 
         // Unreachable and Malformed errors are never cached either.
-        let p4: SocketAddr = "100.99.23.201:3000".parse().unwrap();
+        let p4: SocketAddr = "100.64.0.201:3000".parse().unwrap();
         std::fs::write(&mode_file, "fail").unwrap();
         assert!(matches!(
             whois.whois(p4).await,
@@ -1944,7 +1944,7 @@ printf '{{"Node": {{"ComputedName": "call-%s", "User": 1001}}}}\n' "$n""#,
         let t0 = Instant::now();
         let clock = std::cell::Cell::new(t0);
         let now = || clock.get();
-        let addr: SocketAddr = "100.120.115.53:1000".parse().unwrap();
+        let addr: SocketAddr = "100.64.0.2:1000".parse().unwrap();
 
         assert_eq!(
             whois.whois_at(addr, now).await.unwrap().computed_name,
@@ -2001,9 +2001,9 @@ printf '{{"Node": {{"ComputedName": "node-%s", "User": 1001}}}}\n' "$3""#,
         );
 
         let whois = CliWhoIs::with_cache(&script, Duration::from_secs(60), 2);
-        let a: SocketAddr = "100.99.23.1:1000".parse().unwrap();
-        let b: SocketAddr = "100.99.23.2:1000".parse().unwrap();
-        let c: SocketAddr = "100.99.23.3:1000".parse().unwrap();
+        let a: SocketAddr = "100.64.0.11:1000".parse().unwrap();
+        let b: SocketAddr = "100.64.0.12:1000".parse().unwrap();
+        let c: SocketAddr = "100.64.0.13:1000".parse().unwrap();
 
         whois.whois(a).await.unwrap();
         whois.whois(b).await.unwrap();

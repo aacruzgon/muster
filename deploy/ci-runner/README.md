@@ -1,6 +1,6 @@
 # CI runners
 
-Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on four self-hosted runners on the Debian PC, the machine that also runs `musterd` and SurrealDB. GitHub-hosted runners stopped starting this account's private-repository jobs on 13 November 2026 (the included Actions minutes ran out), and self-hosted runners use no minutes. The setup is the CI runner setup of `cs4471-dynamism` (`deploy/ci-runner/`, 23 November 2026) with Muster's names and caps; the reasoning behind each part is in that repository's README and in the comments of [`setup-runner.sh`](setup-runner.sh).
+Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on four self-hosted runners on the Debian PC, the machine that also runs `musterd` and SurrealDB. Self-hosted runners use none of the account's Actions minutes. The reasoning behind each part is in the comments of [`setup-runner.sh`](setup-runner.sh).
 
 | | |
 |---|---|
@@ -16,10 +16,10 @@ Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on four self-hoste
 
 A job runs code from any branch or pull request, so it is contained rather than trusted:
 
-- **The live database.** Each runner, and so each job, has a network namespace of its own: `127.0.0.1` in a job is the job's own loopback, so a test can start its own SurrealDB or `musterd` there, but the live SurrealDB on the PC's loopback (port 8000) is unreachable. The egress rule blocks the PC's own addresses, the home network, the tailnet (so `musterd` on 7070 too) and all IPv6. SurrealDB's data (`/var/lib/muster`) and the database's root password (`/etc/muster`) are inaccessible ([operations](../../docs/operations.md#services-on-the-pc), [security](../../docs/security.md)). `musterd`'s state, configuration, tokens and admin socket are in `acruzgon`'s home and `/run/user`, hidden with the other homes.
-- **Other projects' runners and the user's files.** `/home` shows only `muster-ci`'s home; other users' processes are invisible; the Docker sockets are unusable.
-- **The PC's Tailscale daemon.** `/run/tailscale`, which holds `tailscaled`'s world-writable socket, is inaccessible: `tailscaled` makes connections as root for callers of its LocalAPI, past the egress rule. Each runner starts after `tailscaled`, and the setup also checks inside each running runner that the socket isn't there. **A restart of `tailscaled` (a package upgrade's included) undoes this in runners already running** by replacing the folder. Run `setup-runner.sh` again for each instance to [restore the mount](HOST-CI-BUDGET.md#hiding-the-hosts-tailscaled-socket). The PC covers that on the host, outside this setup: a drop-in, `/etc/systemd/system/tailscaled.service.d/50-socket-access.conf`, makes the folder `root:acruzgon`, mode 0750, on every start of `tailscaled`, so `muster-ci` can't enter it (a new host needs the same).
-- **The user's work.** All four runners together are capped at 32 GB of memory with no swap, and slowed down from 29 GB; each is capped at 14 GB, with CPU weight 20 (the default is 100), so CI uses idle CPU and yields to everything else. They set I/O weight 20 too, which has no effect on the PC's disk today, so CI's use of the disk is not de-prioritised ([Disk priority](HOST-CI-BUDGET.md#disk-priority), follow-up CI5). Every project's CI on the PC shares one budget above that, `ci.slice`: it reclaims from 40 GB and stops at 44 GB ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)). The CPU (8 cores, 16 threads) is shared with the other projects' runners: when they run CI at once, each job takes longer.
+- **The live database.** Each runner, and so each job, has a network namespace of its own: `127.0.0.1` in a job is the job's own loopback, so a test can start its own SurrealDB or `musterd` there, but the live SurrealDB on the PC's loopback (port 8000) is unreachable. The egress rule blocks the PC's own addresses, the home network, the tailnet (so `musterd` on 7070 too) and all IPv6. SurrealDB's data (`/var/lib/muster`) and the database's root password (`/etc/muster`) are inaccessible ([operations](../../docs/operations.md#services-on-the-pc), [security](../../docs/security.md)). `musterd`'s state, configuration, tokens and admin socket are in your home and `/run/user`, hidden with the other homes.
+- **The user's files, and any other runner's.** `/home` shows only `muster-ci`'s home; other users' processes are invisible; the Docker sockets are unusable.
+- **The PC's Tailscale daemon.** `/run/tailscale`, which holds `tailscaled`'s world-writable socket, is inaccessible: `tailscaled` makes connections as root for callers of its LocalAPI, past the egress rule. Each runner starts after `tailscaled`, and the setup also checks inside each running runner that the socket isn't there. **A restart of `tailscaled` (a package upgrade's included) undoes this in runners already running** by replacing the folder. Run `setup-runner.sh` again for each instance to [restore the mount](HOST-CI-BUDGET.md#hiding-the-hosts-tailscaled-socket). The PC covers that on the host, outside this setup: a drop-in, `/etc/systemd/system/tailscaled.service.d/50-socket-access.conf`, gives the folder to root and your group, mode 0750, on every start of `tailscaled`, so `muster-ci` can't enter it (a new host needs the same).
+- **The user's work.** All four runners together are capped at 32 GB of memory with no swap, and slowed down from 29 GB; each is capped at 14 GB, with CPU weight 20 (the default is 100), so CI uses idle CPU and yields to everything else. They set I/O weight 20 too, which has no effect on the PC's disk today, so CI's use of the disk is not de-prioritised ([Disk priority](HOST-CI-BUDGET.md#disk-priority), follow-up CI5). Above that is `ci.slice`, the budget for all CI on the PC, which reclaims from 40 GB and stops at 44 GB ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)).
 
 `setup-runner.sh` checks each of these from inside the sandbox, with the unit's own settings, before it starts a runner, and fails if any of them doesn't hold. `/var/lib/muster` and `/etc/muster` don't exist until Muster is installed on the PC ([risks](../../docs/risks.md), item 2), and a runner started before they existed doesn't hide them: **run `setup-runner.sh` again for each instance after creating them**. It then checks them too, and restarts each runner onto them.
 
@@ -33,7 +33,7 @@ A job asks public resolvers (1.1.1.1, 9.9.9.9 and 8.8.8.8), not the PC's resolve
 
 `setup-runner.sh` installs `/etc/runner-dns/resolve/stub-resolv.conf` and `resolv.conf` in that same directory, both listing the three public resolvers with no search domains. Each runner's `75-runner-dns.conf` drop-in binds the directory over `/run/systemd/resolve`. The host's `/etc/resolv.conf` must link to either of those names under `/run/systemd/resolve`, so the same link in a job leads to the public resolver file. The mount hides resolved's Varlink socket, so glibc falls through from its `resolve` module to `dns`. The drop-in also hides Avahi's socket.
 
-Setup uses the exact paths and contents already installed by the PC's `/home/acruzgon/runner-dns.sh`, including one drop-in per unit, and leaves identical files in place. New runners get these files directly from setup. On the PC the host script also manages the D-Bus policy at `/etc/dbus-1/system.d/runner-dns.conf`, which blocks direct requests from `muster-ci` to resolved and Avahi, and the `inet runner_dns` nftables table, which restricts its DNS traffic to the three public resolvers. That table runs before `inet muster_ci` and rejects access to the 127.0.0.53 stub that Muster's egress rule allows for host-side setup. Setup installs neither: on a host without `runner-dns.sh`, a job can still ask resolved over D-Bus and send DNS queries to any public server. Both hold for the user `muster-ci`, and so for every instance. Use `sudo bash ~/runner-dns.sh check` on the PC to verify those host-wide protections; it checks the units its own list names, so add a new instance's unit to that list.
+Setup uses the exact paths and contents already installed by the PC's `~/runner-dns.sh`, including one drop-in per unit, and leaves identical files in place. New runners get these files directly from setup. On the PC the host script also manages the D-Bus policy at `/etc/dbus-1/system.d/runner-dns.conf`, which blocks direct requests from `muster-ci` to resolved and Avahi, and the `inet runner_dns` nftables table, which restricts its DNS traffic to the three public resolvers. That table runs before `inet muster_ci` and rejects access to the 127.0.0.53 stub that Muster's egress rule allows for host-side setup. Setup installs neither: on a host without `runner-dns.sh`, a job can still ask resolved over D-Bus and send DNS queries to any public server. Both hold for the user `muster-ci`, and so for every instance. Use `sudo bash ~/runner-dns.sh check` on the PC to verify those host-wide protections; it checks the units its own list names, so add a new instance's unit to that list.
 
 The setup's DNS and HTTPS probes run with the job's DNS mounts and network wrapper, and setup verifies the resolver file and hidden sockets inside the running unit's mount namespace. The earlier host-side downloads still use the host's network and resolver view. Run `bash deploy/ci-runner/setup-runner.sh --dry-run --instance N` from a Debian checkout to preview the three DNS files for instance `N` without sudo.
 
@@ -52,13 +52,13 @@ The kernel log shows why the PC's link goes down (`sudo journalctl -k -g 'igb|en
 `sudo` on the PC asks for a password, so this is run by you, from the Mac, with `gh` signed in as the repository's admin. Each instance needs its own registration token (valid for an hour, used once):
 
 ```sh
-ssh acruzdebian 'mkdir -m 700 -p ~/muster-ci-setup'
-scp ~/Github/muster/deploy/ci-runner/*.sh acruzdebian:muster-ci-setup/
+ssh host-a 'mkdir -m 700 -p ~/muster-ci-setup'
+scp ~/Github/muster/deploy/ci-runner/*.sh host-a:muster-ci-setup/
 for i in 1 2 3 4; do
   gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token \
-    | ssh acruzdebian "umask 077; cat > ~/muster-ci-setup/token-$i"
+    | ssh host-a "umask 077; cat > ~/muster-ci-setup/token-$i"
 done
-ssh -t acruzdebian 'cd ~/muster-ci-setup && for i in 1 2 3 4; do sudo bash setup-runner.sh --instance $i token-$i || break; done'
+ssh -t host-a 'cd ~/muster-ci-setup && for i in 1 2 3 4; do sudo bash setup-runner.sh --instance $i token-$i || break; done'
 ```
 
 `sudo` asks once. The script deletes each token file as it reads it. It can be run again at any time, per instance, without a token while the runner stays registered. It reinstalls the hook, the wrapper, the egress rule, Muster's slice and the unit, ensures the DNS files are in place, and repeats every check. It restarts a running runner after its current job if the unit or `ci-netns.sh` changed, or if the script can't confirm that the public resolver file is in use or the `tailscaled` socket is hidden. It verifies those mounts in the running unit. It installs `ci.slice` only if it is missing, and never rewrites it. Run on an install from before `ci.slice`, it moves each runner from `system-musterci.slice` into `ci-muster.slice` as it restarts it, and the run for the last instance stops and deletes the old slice once it is empty. Run it again after editing a file here, after a firewall change, after the PC's network changes, after creating Muster's paths on the PC, and after a restart of `tailscaled`.
@@ -66,11 +66,11 @@ ssh -t acruzdebian 'cd ~/muster-ci-setup && for i in 1 2 3 4; do sudo bash setup
 To add one instance to a host that has the others, such as the light runner, do the same for it alone:
 
 ```sh
-ssh acruzdebian 'mkdir -m 700 -p ~/muster-ci-setup'
-scp ~/Github/muster/deploy/ci-runner/*.sh acruzdebian:muster-ci-setup/
+ssh host-a 'mkdir -m 700 -p ~/muster-ci-setup'
+scp ~/Github/muster/deploy/ci-runner/*.sh host-a:muster-ci-setup/
 gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token \
-  | ssh acruzdebian 'umask 077; cat > ~/muster-ci-setup/token-4'
-ssh -t acruzdebian 'cd ~/muster-ci-setup && sudo bash setup-runner.sh --instance 4 token-4'
+  | ssh host-a 'umask 077; cat > ~/muster-ci-setup/token-4'
+ssh -t host-a 'cd ~/muster-ci-setup && sudo bash setup-runner.sh --instance 4 token-4'
 ```
 
 It reloads the egress rule in place, reinstalls the shared hook, wrapper and slice file, and starts the new runner; it doesn't restart the others.
@@ -145,7 +145,7 @@ Set the repository variable `CI_RUNS_ON` to `"ubuntu-24.04"`, with the quotes (S
 journalctl -u 'actions.runner.aacruzgon-muster.*' -f     # runner logs
 journalctl -t muster-ci                                   # jobs accepted and refused
 systemctl status ci-muster.slice                          # all runners and their memory
-systemctl status ci.slice                                 # every project's CI, against the host's budget
+systemctl status ci.slice                                 # all CI, against the host's budget
 journalctl -t muster-ci -g PRUNE                          # target directories the hook deleted
 sudo nft list table inet muster_ci                        # egress rule and its counter
 du -sh ~muster-ci/target*                                 # build output, kept between jobs
@@ -153,4 +153,4 @@ du -sh ~muster-ci/target*                                 # build output, kept b
 
 The target directories grow as branches come and go, until the hook [prunes](#pruning-the-target-directories) one. To reset what jobs can leave behind (and so what a job could have tampered with), stop the four services, delete `~muster-ci/target*`, `.cargo*`, `.rustup*` and `actions-runner*/_work`, and run `setup-runner.sh --instance N` for each.
 
-To remove them: stop and disable the four runner services and `muster-ci-egress.service`, delete their unit files and drop-in folders, `ci-muster.slice` (not `ci.slice`, which the other projects share) and `/usr/local/libexec/muster-ci`, remove the runners in the repository's settings (Actions > Runners), and delete the user with `userdel -r muster-ci`.
+To remove them: stop and disable the four runner services and `muster-ci-egress.service`, delete their unit files and drop-in folders, `ci-muster.slice` (not `ci.slice`, which any other CI on the host shares) and `/usr/local/libexec/muster-ci`, remove the runners in the repository's settings (Actions > Runners), and delete the user with `userdel -r muster-ci`.

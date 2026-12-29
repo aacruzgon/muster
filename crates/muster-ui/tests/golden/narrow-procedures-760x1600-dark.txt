@@ -1,0 +1,57 @@
+ muster   ◆ 4 need you             ● live · 2 s 17:42
+ 8 working · ready 7 · blocked 2 · health ok · 1 warn
+
+ NEEDS YOU 4 ────────────────────────────────────────
+ ◆ mus-95 asks you at decisions 1                 33m
+   (2 questions) What does muster run exit with when…
+   C4: muster run (claim, renew, exit mapping)
+
+ ◆ uwb-142 blocked on you                       1h04m
+   Need measured heights of anchors 3 and 4; the CAD…
+   holds uwb-143, uwb-147
+
+ ◆ mus-61 blocked on you                          26m
+   read_password: strip every trailing newline (D3),…
+   holds mus-63
+
+ ◆ mus-92 asks you                                 9m
+   May the socket's directory be 0750, so that the b…
+   D6: peer-check modes (tailscale, local, token)
+
+ AGENTS 8 ───────────────────────────────────────────
+ ◑ uwb-fw-ota       uwb-151                ■□□□ 2m
+   working 1h35m · lease ending
+ ◑ d6-peer-modes    mus-92                 ■■■■ 14m
+   quiet 34m
+ ◑ pr71-audit       mus-96                 ■■□□ 9m
+   working 22m · note 6m
+ ◑ r4-notifier      mus-88                 ■■■□ 11m
+   working 2h41m · note 3m
+ ◑ pr72-audit-2     mus-141                ■■■□ 12m
+   working 24m · note 5m
+ ◑ gfs-walk-timing  gfs-208                ■■■□ 10m
+   waiting for review · PR #214 · 1m
+ ◑ codex-c4-run     mus-95                 ■■■□ 12m
+   waiting at decisions 1 · 17m
+ ◑ k12-agents       mus-91                 ■■■□ 13m
+   waiting at audit 2 · 38m
+ first responder mac:orch-ad · 1m        ◇ 1 question
+
+ HORIZON ────────────────────────────────────────────
+ now    4 need you
+ now    mus-93 at ci 1 for 5h12m
+ 17:44  uwb-151 lease ends
+ 18:00  mus-132 deferral ends
+
+ VITALS gray = normal ───────────────────────────────
+ ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50
+ ▃▃▂▃▃▂▃▃  write p95 38 ms ≤ 100
+
+ WATCHING FOR YOU ───────────────────────────────────
+ answers 2 s · health watch ✓
+ push rex · inbox 4 unread
+
+ SINCE YOU LEFT ─────────────────────────────────────
+ not available yet · kept by the live view
+
+  2   3   4   5   6   t   r   q  quit    at @overview
