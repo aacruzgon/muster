@@ -51,7 +51,7 @@ The health timer in `musterd` runs the server's checks every 60 seconds and send
 - **What it holds.** The check, its new level, the level it left and the check's detail, and no task: `#1902 health notifier_lag: warn (was ok): p95 22 s (120 notices)`. It can be pushed like any notice. `rex` shows `[muster #1902] health notifier_lag: warn (was ok): …`, and a webhook uses its [configured format](#webhook-formats).
 - **What it can't tell.** A `musterd` that is down sends nothing, so a schema drift (status 78) or an unreadable password (`243/CREDENTIALS`) reaches agents as exit 6, and `muster doctor` on the server's host names it.
 
-**Later kinds.** One Phase 4 open item will deliver through the inbox when it is decided: the "no progress" notice, as a `no_progress` notice to subscribers. It is added to the set then ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
+**Later kinds.** One Phase 4 open item will deliver through the inbox when it is decided: the "no progress" notice, as a `no_progress` notice to subscribers. It is added to the set then ([Roadmap](roadmap.md#phase-4-scale-and-convenience)). [CI results as events](ci-events.md#who-is-told), designed and not built, would also send `step` to a task's holder, with no subscription, when its run passes a `check` step. Its phase 1b adds one kind, `comment`, for subscribers that name it: somebody commented on a task's pull request ([Who is told of a comment](ci-events.md#who-is-told-of-a-comment)).
 
 ## The inbox
 
