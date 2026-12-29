@@ -76,6 +76,126 @@ async fn list_filters_by_status_label_and_holder() {
 }
 
 #[tokio::test]
+async fn a_project_graph_takes_a_page_turn_and_gives_it_back() {
+    let app = App::new();
+    app.project().await;
+    let mut running = Vec::new();
+    for _ in 0..PAGES_AT_ONCE {
+        running.push(app.state.pages().page().await.unwrap());
+    }
+    let busy = app.get("/projects/uwb/graph").await;
+    busy.expect_problem(ExitCode::Busy);
+    assert_eq!(busy.headers["retry-after"], "1");
+    // What is asked for is checked before the wait.
+    app.get("/projects/uwb/graph?hops=7")
+        .await
+        .expect_problem(ExitCode::BadInput);
+    // With one turn free, an answer and an error each give it back.
+    drop(running.pop().unwrap());
+    app.get("/projects/nope/graph")
+        .await
+        .expect_problem(ExitCode::NotFound);
+    app.get("/projects/uwb/graph").await.expect(StatusCode::OK);
+    drop(app.state.pages().page().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_project_graph_starts_at_the_frontier_and_goes_two_hops() {
+    let app = App::new();
+    app.project().await;
+    for n in 1..=5 {
+        app.task(&format!("t{n}")).await;
+    }
+    for n in 1..=4 {
+        app.post(
+            &format!("/tasks/uwb-{n}/links"),
+            &json!({"kind": "blocks", "to": format!("uwb-{}", n + 1)}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let named = |graph: &Value| -> Vec<String> {
+        let tasks = graph["tasks"].as_array().unwrap().iter();
+        tasks
+            .map(|t| {
+                format!("{} {} {}", t["id"], t["display"], t["downstream_open"]).replace('"', "")
+            })
+            .collect()
+    };
+    let graph = app.get("/projects/uwb/graph").await.json();
+    assert_eq!(
+        named(&graph),
+        ["uwb-1 ready 4", "uwb-2 waiting 3", "uwb-3 waiting 2"]
+    );
+    assert_eq!(graph["project"], "uwb");
+    assert_eq!(graph["links"].as_array().unwrap().len(), 2);
+    for absent in ["truncated", "chains_truncated", "closed_truncated"] {
+        assert!(graph.get(absent).is_none(), "{absent}");
+    }
+    assert!(graph["tasks"][0].get("subtasks").is_none());
+
+    app.claim("mac:w1", &"uwb-1".parse().unwrap()).await;
+    let graph = app
+        .get("/projects/uwb/graph?frontier=claimed&frontier=ready&hops=0")
+        .await
+        .json();
+    assert_eq!(named(&graph), ["uwb-1 claimed 4"]);
+    assert_eq!(graph["tasks"][0]["claimed_by"], "mac:w1");
+    let none = app.get("/projects/uwb/graph?frontier=ready").await.json();
+    assert_eq!(none["tasks"], json!([]));
+
+    for bad in [
+        "hops=7",
+        "hops=-1",
+        "hops=two",
+        "hops=1&hops=2",
+        "frontier=closed",
+        "frontier=on_you",
+        "depth=2",
+    ] {
+        app.get(&format!("/projects/uwb/graph?{bad}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+    // The statuses offered instead are those it takes.
+    let unknown = app.get("/projects/uwb/graph?frontier=on_you").await.json();
+    assert_eq!(
+        unknown["detail"],
+        "frontier is one of claimed, on_person, ready, waiting, deferred, blocked"
+    );
+}
+
+/// A chain through another project past what is followed is told apart from work left out.
+#[tokio::test]
+async fn a_project_graph_says_a_chain_elsewhere_was_too_long_to_follow() {
+    let app = App::new();
+    app.project().await;
+    app.post("/projects", &json!({"key": "web", "name": "Web"}))
+        .await
+        .expect(StatusCode::CREATED);
+    app.task("first").await;
+    let mut last = "uwb-1".to_owned();
+    for n in 1..=40 {
+        app.post("/tasks", &json!({"project": "web", "title": "next"}))
+            .await
+            .expect(StatusCode::CREATED);
+        let next = format!("web-{n}");
+        app.post(
+            &format!("/tasks/{last}/links"),
+            &json!({"kind": "blocks", "to": next}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+        last = next;
+    }
+    let graph = app.get("/projects/uwb/graph").await.json();
+    assert_eq!(graph["chains_truncated"], true);
+    assert!(graph.get("truncated").is_none());
+    let graph = app.get("/projects/web/graph?frontier=waiting").await.json();
+    assert!(graph.get("chains_truncated").is_none());
+}
+
+#[tokio::test]
 async fn lists_and_histories_share_a_cap_but_plain_show_and_search_stay_free() {
     let app = App::new();
     app.project().await;

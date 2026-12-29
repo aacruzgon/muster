@@ -25,7 +25,8 @@ use muster_core::{
     Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskState, Title, assess,
 };
 use muster_store::{
-    DependencyTask, Missing, ReadyQuery, SchemaVersion, ShowRequest, Store, StoreError, TaskFilter,
+    DependencyTask, Missing, ProjectGraphQuery, ReadyQuery, SchemaVersion, ShowRequest, Store,
+    StoreError, SubtaskCounts, TaskFilter,
 };
 use muster_testkit::surreal::Storage;
 use runtime::run;
@@ -2059,6 +2060,124 @@ fn graph_flags_the_first_omitted_task_or_link() {
             dense.links.last().unwrap(),
             &link(LinkKind::Blocks, "dense-64", "dense-98")
         );
+    });
+}
+
+/// A project far past the limits is answered within a call's deadline, in a bounded answer that
+/// says what it left out: open tasks before closed, and no blocked task's reason or body read.
+#[test]
+fn a_project_graph_is_bounded_in_size_and_time() {
+    use muster_core::{DisplayStatus as D, PROJECT_GRAPH_MAX_LINKS, PROJECT_GRAPH_MAX_TASKS};
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "big").await;
+        // 2,100 open tasks and 2,400 closed ones, each blocking the next few; an epic over 60
+        // and one over 2,399. The last 11 open ones are deferred, and the most urgent. 80 tasks
+        // are blocked for 1 MiB of reason each: 80 MiB, past what one reply may hold.
+        for (from, to) in [(1, 1500), (1500, 3000), (3000, 4501)] {
+            server
+                .sql(&format!(
+                    "FOR $n IN {from}..{to} {{
+                        CREATE type::record('task', ['big', $n]) SET project = project:big,
+                            title = string::repeat('t', 200), body = 'b',
+                            priority = IF $n > 2089 AND $n < 2101 {{ 0 }} ELSE {{ 2 }},
+                            kind = IF $n IN [2000, 2001] {{ 'epic' }} ELSE {{ 'task' }},
+                            status = IF $n > 2100 {{ 'closed' }} ELSE IF $n <= 80 {{ 'blocked' }}
+                                ELSE {{ 'open' }},
+                            defer_until = IF $n > 2089 AND $n < 2101
+                                {{ d'2099-01-01T00:00:00Z' }} ELSE {{ NONE }},
+                            outcome = IF $n > 2100 {{ 'done' }} ELSE {{ NONE }},
+                            blocked = IF $n <= 80 {{ {{ reason: string::repeat('r', 1048576),
+                                on: 'person', since: d'2026-12-01T00:00:00Z' }} }} ELSE {{ NONE }}
+                            RETURN NONE;
+                    }};"
+                ))
+                .await
+                .unwrap();
+        }
+        server
+            .sql(
+                "FOR $n IN 1..4490 { FOR $m IN 1..6 {
+                    RELATE (type::record('task', ['big', $n]))->blocks
+                        ->(type::record('task', ['big', $n + $m])) RETURN NONE;
+                }; };
+                FOR $n IN 41..101 {
+                    RELATE task:['big', 2000]->parent_of->(type::record('task', ['big', $n]))
+                        RETURN NONE;
+                };
+                FOR $n IN 2101..4500 {
+                    RELATE task:['big', 2001]->parent_of->(type::record('task', ['big', $n]))
+                        RETURN NONE;
+                };",
+            )
+            .await
+            .unwrap();
+        let ask = |frontier: &[D]| ProjectGraphQuery {
+            project: "big".parse().unwrap(),
+            frontier: frontier.iter().copied().collect(),
+            hops: 6,
+        };
+        let every = store.project_graph(&ask(&D::ALL), now()).await.unwrap();
+        assert_eq!(every.tasks.len(), PROJECT_GRAPH_MAX_TASKS);
+        assert_eq!(every.links.len(), PROJECT_GRAPH_MAX_LINKS);
+        assert!(every.truncated);
+        assert!(every.tasks.iter().all(|t| t.display != D::Closed));
+        let on_person = every.tasks.iter().filter(|t| t.display == D::OnPerson);
+        assert_eq!(on_person.count(), 80);
+
+        // From the last of the open work, the closed tasks near it are listed, and the epic
+        // over all of them is counted.
+        let near = ProjectGraphQuery {
+            hops: 1,
+            ..ask(&[D::Deferred])
+        };
+        let near = store.project_graph(&near, now()).await.unwrap();
+        // The project has more open tasks than are read, so some of a frontier may be missing.
+        assert!(near.truncated && !near.closed_truncated);
+        let of = |id: &str| near.tasks.iter().find(|t| t.task.id == tid(id)).unwrap();
+        assert_eq!(of("big-2090").downstream_open, 10);
+        let closed = near.tasks.iter().filter(|t| t.display == D::Closed);
+        assert_eq!(closed.count(), 5);
+        let counts = SubtaskCounts {
+            closed: 2399,
+            total: 2399,
+        };
+        assert_eq!(of("big-2001").subtasks, Some(counts));
+    });
+}
+
+/// From the default frontier, one task, a chain of the project's own is counted to its end.
+#[test]
+fn a_project_graph_counts_a_long_chain_of_its_own_whole() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "chain").await;
+        server
+            .sql(
+                "FOR $n IN 1..101 {
+                    CREATE type::record('task', ['chain', $n]) SET project = project:chain,
+                        title = 'task';
+                };
+                FOR $n IN 1..100 {
+                    RELATE (type::record('task', ['chain', $n]))->blocks
+                        ->(type::record('task', ['chain', $n + 1]));
+                };",
+            )
+            .await
+            .unwrap();
+        let query = ProjectGraphQuery {
+            project: "chain".parse().unwrap(),
+            frontier: muster_core::DisplayStatus::FRONTIER.into(),
+            hops: 2,
+        };
+        let graph = store.project_graph(&query, now()).await.unwrap();
+        let held: Vec<usize> = graph.tasks.iter().map(|t| t.downstream_open).collect();
+        assert_eq!(held, [99, 98, 97]);
+        assert!(!graph.truncated && !graph.chains_truncated);
     });
 }
 

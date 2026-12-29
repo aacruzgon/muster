@@ -117,6 +117,13 @@ impl Store for StatusOnly {
     ) -> StoreResult<muster_store::DependencyGraph> {
         self.other()
     }
+    async fn project_graph(
+        &self,
+        _: &muster_store::ProjectGraphQuery,
+        _: Timestamp,
+    ) -> StoreResult<muster_store::ProjectGraph> {
+        self.other()
+    }
 
     async fn notes(&self, _: &TaskId) -> StoreResult<Vec<Note>> {
         self.other()

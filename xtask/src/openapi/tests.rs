@@ -417,6 +417,7 @@ fn each_operation_takes_its_query_parameters() {
             vec![("procedure", false), ("project", false), ("step", false)],
         ),
         ("graphTask", vec![("depth", false)]),
+        ("graphProject", vec![("frontier", false), ("hops", false)]),
         ("listEvents", vec![("after", false), ("limit", false)]),
         ("importTasks", vec![("from", false), ("project", false)]),
         ("unsubscribe", vec![("project", false)]),

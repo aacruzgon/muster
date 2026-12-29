@@ -472,6 +472,72 @@ paths:
                 $ref: '#/components/schemas/ProjectView'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/projects/{key}/graph:
+    get:
+      summary: '`muster project graph`'
+      operationId: graphProject
+      parameters:
+      - name: key
+        in: path
+        description: The project.
+        required: true
+        schema:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+      - name: frontier
+        in: query
+        description: |-
+          The display statuses of the project's tasks to start from; `claimed`, `on_person` and
+          `ready` when absent. Repeat for each. `closed` is refused.
+        required: false
+        schema:
+          type: array
+          items:
+            type: string
+            description: An open task's display status
+            enum:
+            - claimed
+            - on_person
+            - ready
+            - waiting
+            - deferred
+            - blocked
+      - name: hops
+        in: query
+        description: |-
+          How many `blocks` links away from those the tasks go, either way; 2 when absent, and
+          more than 6 is refused.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 6
+          minimum: 0
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-Agent-Orchestrator'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectGraph'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/projects/{key}/procedures:
     get:
       summary: '`muster procedure list`'
@@ -3921,6 +3987,126 @@ components:
           format: int32
           description: Version pinned by a run.
           minimum: 0
+    ProjectGraph:
+      type: object
+      description: |-
+        `GET /v1/projects/{key}/graph`: the project's tasks on the frontier asked for, those within
+        the hops asked for of one, in any project, and the parents of all of those, theirs, and so
+        on.
+      required:
+      - project
+      - tasks
+      - links
+      properties:
+        chains_truncated:
+          type: boolean
+          description: |-
+            True when a chain through other projects took more reads, or more time, than it may. A
+            `downstream_open` may then be low, but no task or link is missing for it.
+        closed_truncated:
+          type: boolean
+          description: |-
+            True when closed tasks or their links may have been left out, and with them open tasks
+            that only a closed one leads to. No `downstream_open` is low for it.
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/LinkView'
+          description: |-
+            Every `blocks` edge between two of the tasks, and the `parent_of` edge that arrives at
+            each: at most 8192, those between open tasks first.
+        project:
+          type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectGraphTask'
+          description: |-
+            The tasks, in id order: at most 2048, the open ones first, then the parents, then the
+            closed, the nearest and then the latest changed first.
+        truncated:
+          type: boolean
+          description: |-
+            True when open tasks, or links between open tasks, may be missing: they didn't fit,
+            the project has more than 2048 open tasks, a task has more than 8192 `blocks` links one
+            way, a count went past as many tasks, or links, again, or time ran out. A
+            `downstream_open` may then be low. A graph cut because time ran out can be cut elsewhere
+            the next time, though the project hasn't changed.
+    ProjectGraphTask:
+      type: object
+      description: A task of a [`ProjectGraph`].
+      required:
+      - id
+      - title
+      - kind
+      - status
+      - display
+      - downstream_open
+      properties:
+        blocked_on:
+          type: string
+          description: What a blocked task waits on
+          enum:
+          - person
+          - task
+          - external
+        claimed_by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        display:
+          type: string
+          description: The state a supervisor reasons with, worked out from the task
+          enum:
+          - claimed
+          - on_person
+          - ready
+          - waiting
+          - deferred
+          - blocked
+          - closed
+        downstream_open:
+          type: integer
+          format: int32
+          description: |-
+            How many open tasks it blocks, directly or through other open tasks, in any project,
+            here or not; 0 for a closed task.
+          minimum: 0
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: What sort of work a task is
+          enum:
+          - task
+          - bug
+          - epic
+          - chore
+          - question
+        status:
+          type: string
+          description: A task's status
+          enum:
+          - open
+          - in_progress
+          - blocked
+          - closed
+        subtasks:
+          oneOf:
+          - $ref: '#/components/schemas/SubtaskCounts'
+            description: |-
+              Of an epic, how much of it is closed; absent for another task, and for an epic with too
+              many subtasks to count, or more than there was time to.
+          - type: 'null'
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
     ProjectList:
       type: object
       description: '`GET /v1/projects`.'
@@ -4739,6 +4925,23 @@ components:
           type: string
           description: A project key, such as uwb
           pattern: ^[a-z][a-z0-9-]{0,15}$
+    SubtaskCounts:
+      type: object
+      description: The tasks whose nearest epic is this one, epics aside.
+      required:
+      - closed
+      - total
+      properties:
+        closed:
+          type: integer
+          format: int32
+          description: How many are closed.
+          minimum: 0
+        total:
+          type: integer
+          format: int32
+          description: How many there are.
+          minimum: 0
     TaskDetail:
       type: object
       description: |-

@@ -8,7 +8,7 @@ use utoipa::openapi::path::{Parameter, ParameterIn};
 
 use crate::{
     AgentsParams, EventsParams, GraphParams, ImportParams, InboxParams, ListParams, MachinesParams,
-    ReadyParams, SearchParams, ShowParams, UnsubscribeParams,
+    ProjectGraphParams, ReadyParams, SearchParams, ShowParams, UnsubscribeParams,
 };
 
 /// An HTTP method `/v1` uses.
@@ -75,6 +75,7 @@ pub(crate) const QUERIES: &[(&str, Query)] = &[
     ("searchTasks", query::<SearchParams>),
     ("showTask", query::<ShowParams>),
     ("graphTask", query::<GraphParams>),
+    ("graphProject", query::<ProjectGraphParams>),
     ("listEvents", query::<EventsParams>),
     ("importTasks", query::<ImportParams>),
     ("unsubscribe", query::<UnsubscribeParams>),
@@ -354,6 +355,14 @@ pub const OPERATIONS: &[Operation] = &[
         "project add",
         Some("CreateProjectBody"),
         Some("ProjectView"),
+    ),
+    op(
+        "graphProject",
+        Get,
+        "/projects/{key}/graph",
+        "project graph",
+        None,
+        Some("ProjectGraph"),
     ),
     op(
         "mapRepo",

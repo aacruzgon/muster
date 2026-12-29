@@ -12,6 +12,15 @@ pub const GRAPH_MAX_TASKS: usize = 512;
 /// The most links one dependency graph walk keeps before truncating.
 pub const GRAPH_MAX_LINKS: usize = 2048;
 
+/// The most tasks one project's graph holds; its open tasks come first.
+pub const PROJECT_GRAPH_MAX_TASKS: usize = 2048;
+
+/// The most links one project's graph holds; those between open tasks come first.
+pub const PROJECT_GRAPH_MAX_LINKS: usize = 8192;
+
+/// The most `blocks` hops from its frontier that a project's graph may be asked for.
+pub const PROJECT_GRAPH_MAX_HOPS: u8 = 6;
+
 /// The kinds of edge between two tasks. The wire spelling is the edge table's name
 /// (`parent_of`), one spelling everywhere (rule 16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
