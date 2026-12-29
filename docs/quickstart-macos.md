@@ -41,7 +41,7 @@ The script refuses to touch a `~/.config/muster` it didn't write, so it can't ta
 ## 3. Check it
 
 ```sh
-muster status    # musterd 0.2.0 is up (API v1, schema 6, SurrealDB 4.0.1)
+muster status    # musterd 0.2.0 is up (API v1, schema 19, SurrealDB 4.0.1)
 muster doctor    # one line per check
 ```
 
@@ -79,7 +79,7 @@ muster run --next --project demo --agent claude-1 -- \
   sh -c 'claude "$(muster show --brief "$MUSTER_TASK")"'
 ```
 
-Claude works in the terminal as usual, and asks before it writes a file or runs `muster`. For a run with nobody at the terminal, use `claude -p` with a `--permission-mode` or `--allowedTools` that lets it do both: with `-p` alone, Claude Code refuses every action that would need your approval and that your settings don't already allow, so it can neither do the task nor close it. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released with a note and goes back to ready; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
+Claude works in the terminal as usual, and asks before it writes a file or runs `muster`. For a run with nobody at the terminal, use `claude -p` with a `--permission-mode` or `--allowedTools` that lets it do both: with `-p` alone, Claude Code refuses every action that would need your approval and that your settings don't already allow, so it can neither do the task nor close it. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released and goes back to ready, with a note saying how it ended if it failed; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
 
 **Codex** usually runs sandboxed with no network, so it can't call `muster` itself; let `muster run` act for it and take Codex's last message as the report ([Codex without Rex](without-rex.md#codex-without-rex)):
 
@@ -98,10 +98,10 @@ To keep a claim alive without `muster run`, for a Claude Code session you starte
 muster-ui                                              # the live view, in Rex or any kitty-graphics terminal
 muster-ui --images off                                 # text only, in any terminal
 muster-ui render overview --size 1600x1000 --out overview.png   # a PNG, no terminal needed
-muster-ui needs-you                                    # left in a pane: what needs you, as Rex's notifications
+muster-ui needs-you                                    # left in a pane: what needs you, as the terminal's notifications
 ```
 
-It is read-only: what needs you, who holds what, the board, the checks ([The UI app](ui/README.md)).
+It shows what needs you, who holds what, the dependency graph and the server's checks. It is read-only but for your own inbox, where you can mark notices read ([The UI app](ui/README.md)).
 
 ## 7. With Rex
 
@@ -152,6 +152,7 @@ musterd --config $C admin define-users --root-password-file ~/.config/muster/sur
 musterd --config $C admin verify --manifest "$M" && echo "VERIFY OK" || echo "VERIFY FAILED: do not go on"
 musterd --config $C admin expire-all --direct
 rm -f "$R" ~/.local/state/musterd/notifier-cursor
+rm -rf ~/.local/state/musterd/search   # the search index: musterd builds it again
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist
 ```
@@ -203,7 +204,7 @@ HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
 | `~/.config/muster/` | `config.toml` and `token` (the CLI's), `musterd.toml`, `backup.env`, the password files, `surreal-credentials/root.pass` |
 | `~/.local/share/muster/surreal` | The database |
 | `~/.local/share/muster/exports` | Hourly and daily backups, pre-migration exports |
-| `~/.local/state/musterd` | The machine-token hashes and the notifier's cursor |
+| `~/.local/state/musterd` | The machine-token hashes, the notifier's cursor and the search index |
 | `~/.local/run/musterd` | `musterd`'s admin socket: `musterd admin` commands need `XDG_RUNTIME_DIR=~/.local/run` |
 | `~/Library/LaunchAgents/dev.muster.*.plist` | The three agents |
 | `~/Library/Logs/muster/` | `surreal.log`, `musterd.log` (JSON lines), `backup.log` |
