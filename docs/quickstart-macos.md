@@ -199,13 +199,17 @@ To restore one, run these steps in one terminal, each only after the one before 
      echo "RESTORE OK" || echo "RESTORE FAILED"
    ```
 
-**If step 1 or 2 fails,** stop there: `~/.local/share/muster/surreal` is still your live database, so don't delete it. If you give up after step 1, delete `~/.local/share/muster/restore.surql`.
+**If step 1 or 2 fails,** stop there: `~/.local/share/muster/surreal` is still your live database, so don't delete it. If you give up after step 1, delete `~/.local/share/muster/restore.surql`. If step 2 failed at its `mv`, it had already stopped the three agents. Start them again:
+
+```sh
+for job in surreal musterd backup; do launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.$job.plist; done
+```
 
 **If step 3 or 4 fails,** and only if step 2 printed `SET ASIDE OK`, boot SurrealDB out (`launchctl bootout $U/dev.muster.surreal`), wait for it to stop, and delete the new `~/.local/share/muster/surreal`. Then do step 1 with another export, and go on from step 3.
 
 **If step 5 fails,** fix what its output names, then run the command that failed and the ones after it.
 
-**To go back to the old database** instead, again only if step 2 printed `SET ASIDE OK`, run this. It keeps the new database as `surreal.failed-restore`, and fails without stopping anything if there is one already:
+**To go back to the old database** instead, again only if step 2 printed `SET ASIDE OK`, run this. It keeps the new database as `surreal.failed-restore`. If there is one already from an earlier try, it fails and stops nothing: move that one away first.
 
 ```sh
 U=gui/$(id -u)
@@ -222,6 +226,8 @@ test -d ~/.local/share/muster/surreal.before-restore && test ! -e ~/.local/share
   launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist &&
   echo "GOING BACK OK" || echo "GOING BACK FAILED"
 ```
+
+If one of its `launchctl bootstrap` commands fails, the old database is already back in place, so don't paste the block again: fix what the output names, then run the command that failed and the ones after it.
 
 Once Muster works again, delete the copy you don't need, `surreal.before-restore` or `surreal.failed-restore`. The machine token isn't in the database, so it still works.
 
