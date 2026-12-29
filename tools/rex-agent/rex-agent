@@ -4495,7 +4495,10 @@ def _unwrap(cmd, wrappers=()):
                 out += _unwrap(_Command(seg[k + 1:end], cmd.subs), seen | {"find"})
                 k = end
             k += 1
-    elif prog == "rex" and "--" in seg and "run" in seg[:seg.index("--")]:
+    elif "--" in seg and (
+            prog == "rex" and "run" in seg[:seg.index("--")]
+            or prog == "muster" and _positionals(seg[1:seg.index("--")],
+                                                 {"--agent", "--project"})[:1] == ["run"]):
         out += _unwrap(_Command(seg[seg.index("--") + 1:], cmd.subs), seen)
     elif _PYTHON.fullmatch(prog):  # the script it runs is a command too (`python3 rex-agent`)
         script = _python_script(seg)
@@ -4607,27 +4610,49 @@ def merge_rule(command):
     return None
 
 
+def _muster_calls(command):
+    """For each `muster` in COMMAND, whether it is the program of its simple command, and the words
+    after it. It is looked for anywhere in one, for what the guard doesn't know as a wrapper
+    (`cargo run -p muster -- ...`), so without the first it may be a folder or a repository."""
+    for seg in _segments(command):
+        for i, word in enumerate(seg):
+            if os.path.basename(word) == "muster":
+                yield i == 0, seg[i + 1:]
+
+
 def persons_decision(command):
     """The `muster decision answer` in COMMAND that answers a decision addressed to `person`, as
     `ID N`, or None. One whose addressee can't be read counts as the person's. The CLI refuses it
     too, but only while the worker's MUSTER_TASK or MUSTER_TOKEN is set (docs/procedures.md,
-    "Security"), so `muster` is looked for anywhere in a simple command, after `env -u ...` too."""
-    for seg in _segments(command):
-        for i, word in enumerate(seg):
-            if os.path.basename(word) != "muster":
-                continue
-            pos = _positionals(seg[i + 1:], {"--agent", "--project", "--answer"})
-            if pos[:2] != ["decision", "answer"]:
-                continue
-            task, n = (pos[2:4] + ["", ""])[:2]
-            run = os.environ.get("REX_AGENT_RUN")
-            agent = os.path.basename(run) if run else None
-            task = os.path.expandvars(task)  # "$MUSTER_TASK", which the hook has too
-            decisions = muster_task(task, agent, timeout=15).get("decisions") if task else None
-            to = [d.get("to") for d in decisions or [] if str(d.get("n")) == n]
-            if to and isinstance(to[0], str) and to[0] != "person":
-                continue
-            return ("%s %s" % (task, n)).strip() or "a decision"
+    "Security")."""
+    for _, args in _muster_calls(command):
+        pos = _positionals(args, {"--agent", "--project", "--answer"})
+        if pos[:2] != ["decision", "answer"]:
+            continue
+        task, n = (pos[2:4] + ["", ""])[:2]
+        run = os.environ.get("REX_AGENT_RUN")
+        agent = os.path.basename(run) if run else None
+        task = os.path.expandvars(task)  # "$MUSTER_TASK", which the hook has too
+        decisions = muster_task(task, agent, timeout=15).get("decisions") if task else None
+        to = [d.get("to") for d in decisions or [] if str(d.get("n")) == n]
+        if to and isinstance(to[0], str) and to[0] != "person":
+            continue
+        return ("%s %s" % (task, n)).strip() or "a decision"
+    return None
+
+
+def muster_force(command):
+    """The `muster` command in COMMAND that has --force, as `muster close --force`, or None. It ends
+    or changes a task that another agent holds, and needs only the machine token, which the CLI
+    reads for any process of this user (docs/security.md, "What your own processes can do")."""
+    for program, args in _muster_calls(command):
+        if program and "--" in args:  # then text, or the command of `muster run`, read by itself
+            args = args[:args.index("--")]
+        if not any(a == "--force" or a.startswith("--force=") for a in args):
+            continue
+        sub = (_positionals(args, {"--agent", "--project"}) + [""])[0]
+        if program or sub in MUSTER_FORCED:  # not `cargo install --path crates/muster --force`
+            return " ".join(filter(None, ("muster", sub, "--force")))
     return None
 
 
@@ -4706,6 +4731,13 @@ def _broken_rule(command, cwd):
                 "couldn't be read. Leave it open and say in your report what it waits for; if you "
                 "can't go on without the answer, `muster block \"$MUSTER_TASK\" --on person "
                 "--reason \"<why>\"`." % what)
+    what = muster_force(command)
+    if what:
+        return ("rex-agent blocked this command (%s): --force acts on a task without its claim, "
+                "whoever holds it, and only the orchestrator or the user does that. Your own task "
+                "needs no --force: leave it out and the CLI sends your claim token. Otherwise ask "
+                "the orchestrator, in your report or with `rex-agent tell`, and say which task and "
+                "why. If the command only mentions it in text, quote the text." % what)
     if renames_session(command):
         return ("rex-agent blocked this command: you are a worker running as a tab in the "
                 "orchestrator's Rex session, so the session's name is the orchestrator's. Don't "
@@ -4719,12 +4751,19 @@ def _broken_rule(command, cwd):
     return None
 
 
+# Claude Code's tools that run a shell command, each with its text in `command`. Since 2.1.314 a
+# `Bash` matcher also gets Monitor's, as a Bash call; before, only a matcher that names Monitor did
+# (https://code.claude.com/docs/en/hooks, "Match Monitor commands"). PowerShell is opt-in.
+SHELL_TOOLS = ("Bash", "Monitor", "PowerShell")
+
+
 def guard(data):
-    """PreToolUse: refuse pattern kills, Rex session renames, and merges or pushes to main in a
-    pull-request-only repository, in a worker (exit 2 blocks)."""
-    if data.get("tool_name") != "Bash":
+    """PreToolUse and PreSkillShellCommand: refuse what a worker never does (_broken_rule), such as
+    pattern kills, `muster ... --force`, and merges in a pull-request-only repository (exit 2
+    blocks)."""
+    if data.get("tool_name") not in SHELL_TOOLS:
         return
-    command = (data.get("tool_input") or {}).get("command", "")
+    command = (data.get("tool_input") or {}).get("command") or ""  # none: Monitor on a WebSocket
     reason = guard_reason(command, data.get("cwd"))
     if reason:
         sys.stderr.write(reason + "\n")
@@ -4946,6 +4985,9 @@ MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "sta
                       "edit", "link", "unlink", "claim", "renew", "release", "close", "block",
                       "unblock", "reopen", "defer", "note", "watch", "inbox", "push", "step",
                       "decision")
+
+# Those that take --force, which a worker never uses (muster_force).
+MUSTER_FORCED = ("block", "close", "edit", "step")
 
 # Commands an agy worker may run without a prompt, outside its terminal sandbox too: the Muster
 # CLI's calls to its server, which its sandbox can't reach (#326). An agy rule `command(X)`
@@ -5747,9 +5789,9 @@ def cmd_agy_peers_refresh(a):
     agy_refresh_peers_cache(a.hooks_dir)
 
 
-def claude_has_stop_failure():
-    """Whether the installed Claude Code knows the StopFailure hook (an unknown hook event could
-    make it reject the worker's settings). Cached per binary."""
+def claude_has_hook(event):
+    """Whether the installed Claude Code knows this hook EVENT (an unknown one could make it reject
+    the worker's settings, or open a warning dialog). Cached per binary."""
     exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
     try:
         real = os.path.realpath(exe)
@@ -5758,18 +5800,20 @@ def claude_has_stop_failure():
         return False
     cache_file = os.path.join(HOME, "claude-features.json")
     cache = read_json(cache_file, {}) or {}
-    key = "%s:%d:%d" % (real, st.st_size, int(st.st_mtime))
+    binary = "%s:%d:%d:" % (real, st.st_size, int(st.st_mtime))
+    key = binary + event
     if key in cache:
         return bool(cache[key])
     import mmap
     try:
         with open(real, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            found = mm.find(b"StopFailure") >= 0
+            found = mm.find(event.encode()) >= 0
     except (OSError, ValueError):
         return False
     try:
         os.makedirs(HOME, exist_ok=True)
-        write_json(cache_file, {key: found})
+        write_json(cache_file, dict({k: v for k, v in cache.items() if k.startswith(binary)},
+                                    **{key: found}))
     except OSError:
         pass
     return found
@@ -5786,7 +5830,7 @@ def worker_settings(audit=False):
                       # Fires once the pane is past its trust prompts: a resumed worker's
                       # held messages are handed over then (#242).
                       "SessionStart": [hook("session-start")],
-                      "PreToolUse": [dict(matcher="Bash", **hook("guard")),
+                      "PreToolUse": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard")),
                                      dict(matcher="Agent|Task|Workflow", **hook("subagent"))],
                       # What ends a subagent (subagent_update): the Agent call's result, the
                       # subagent's hand-back, TaskStop, or its stop. Claude Code 2.1.348 fires no
@@ -5796,7 +5840,11 @@ def worker_settings(audit=False):
                       + ([dict(matcher="Bash", **hook("pushed"))] if audit else []),
                       "PostToolUseFailure": [dict(matcher="Agent|Task", **hook("subagent-done"))],
                       "SubagentStop": [hook("subagent-stop")],
-                      **({"StopFailure": [hook("stop-failure")]} if claude_has_stop_failure() else {})},
+                      # A shell command that a skill or a command runs as it loads: no
+                      # PreToolUse hook sees it, and this event has the same input (2.1.332).
+                      **({"PreSkillShellCommand": [dict(matcher="|".join(SHELL_TOOLS), **hook("guard"))]}
+                         if claude_has_hook("PreSkillShellCommand") else {}),
+                      **({"StopFailure": [hook("stop-failure")]} if claude_has_hook("StopFailure") else {})},
             # Messages from the orchestrator and peers go straight in, never held behind an
             # approval dialog.
             "crossSessionInbound": "accept",

@@ -17,7 +17,7 @@ pull request's older run. A label change starts no run.
 | `check` | whether each job above passed or had nothing to do | yes |
 | `check-macos` | the same for macOS's clippy and tests; skipped on a draft ([macOS](../../../../docs/development/pull-requests.md#macos)) | yes |
 | `deny` | `cargo deny` | yes |
-| `links` | [no personal or setup details](../../../../docs/development/privacy.md#the-check) in what a pull request adds, its commit messages, title and body included; every relative link and anchor in the Markdown (lychee, offline) | yes |
+| `links` | [no personal or setup details](../../../../docs/development/privacy.md#the-check) in what a pull request adds, its commit messages, title and body included; every commit [signed, and signed off](../../../../CONTRIBUTING.md#sign-off-every-commit), except the owner's in a pull request the owner opened; every relative link and anchor in the Markdown (lychee, offline) | yes |
 | `openapi` | `openapi.yaml` is what the code generates, is 3.2.0, and oasdiff finds no break in `/v1` | yes |
 
 `audit`, the auditor's commit status, is the sixth required check.
@@ -76,6 +76,7 @@ the `musterd` binary starts it with `muster_testkit::sandbox::Sandbox::command`
 ```sh
 python3 -I -B .github/scripts/privacy_check.py --base origin/main   # what you are about to push
 python3 -I -B .github/scripts/privacy_check.py --text <file>        # the body, and any comment later
+python3 -I -B .github/scripts/signoff_check.py --base origin/main --owner   # every commit is signed
 git push origin HEAD:agent/<name>
 gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> \
   --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" \
@@ -167,6 +168,10 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
 
 4. no must-fix finding is open, and nothing in the report is a decision for the user (if one
    is, ask the user first).
+
+A pull request opened by anyone but the owner or Dependabot also needs the owner's explicit go-ahead
+in the conversation, and is only read, never checked out or run
+([outside pull requests](../../../../docs/development/pull-requests.md#outside-pull-requests)).
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
 that follows the `pr` procedure ([Tools](../../../../tools/README.md#merge-pr)). Watch `main`'s CI, and close the

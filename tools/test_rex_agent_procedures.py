@@ -352,6 +352,18 @@ class PushedTest(Repos):
             self.assertIn("muster step head p-1", said)
             self.assertEqual(self.reports, [])
 
+    def test_a_monitors_push_leaves_what_a_bash_push_noted(self):
+        # The guard hook gets Monitor's commands too, and only Bash has the hook that reports.
+        fix = self.commit(self.wt, "a fix")
+        for tool, call in (("Bash", "toolu_1"), ("Monitor", "toolu_2"), ("PowerShell", "toolu_3")):
+            self.ra.audit_push_before(self.d, {"tool_name": tool, "tool_use_id": call,
+                                               "tool_input": {"command": self.PUSH}})
+        with open(os.path.join(self.d, self.ra.PUSH_BEFORE)) as f:
+            self.assertEqual(json.load(f), {"call": "toolu_1", "ref": self.head})
+        self.git(self.wt, "push", "-q", "origin", "HEAD:agent/x")
+        self.assertIn("reported your push", self.ra.audit_push(self.d, self.PUSH, "toolu_1"))
+        self.assertEqual([r[0][-1] for r in self.reports], [fix])
+
     def test_a_report_muster_refuses_is_the_auditors_to_make(self):
         self.reply = answer(code=6, err="no answer")
         self.commit(self.wt, "a fix")
@@ -444,6 +456,7 @@ class GuardTest(Base):
 
     def test_an_agents_decision_and_every_other_command_pass(self):
         for command in ("muster decision answer p-1 2 --answer yes",
+                        "muster decision answer --answer yes p-1 2",
                         "muster decision raise p-1 --question 'Keep it?'",
                         "muster note p-1 --body 'muster decision answer p-1 1'",
                         "muster step pass p-1 audit --evidence head=1"):

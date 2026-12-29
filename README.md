@@ -47,6 +47,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 Muster is open source under the [Apache License 2.0](LICENSE). You may use, change, share and sell it, at work or at home. If you pass it on, changed or not, include the licence and the [`NOTICE`](NOTICE) file, keep the copyright notices, and say which files you changed. It comes with no warranty. Copyright 2026 Alan Cruz.
 
+Alan Cruz, Muster's copyright holder, licenses every version of Muster's own code in this repository's history under Apache-2.0, including the commits from before the `LICENSE` file was added. Code from others in that history keeps its own licence.
+
 **`musterd` also contains SurrealDB code, which isn't open source yet.** The server is built with SurrealDB's crates and runs beside a SurrealDB server, both under [SurrealDB's own licence](https://github.com/surrealdb/surrealdb/blob/v4.0.1/LICENSE) (Business Source License 1.1). Muster's licence doesn't change those terms:
 
 - **You may run Muster**, commercially too.
@@ -56,4 +58,4 @@ Muster is open source under the [Apache License 2.0](LICENSE). You may use, chan
 
 The `muster` CLI and `muster-ui` contain no SurrealDB code. Other dependencies keep their own licences, and so do the Hack font in `muster-ui` ([its licence](crates/muster-ui/fonts/LICENSE-Hack.txt)) and a few lines there adapted from terminal-browser ([`NOTICE`](NOTICE)).
 
-**Contributions:** issues are welcome, but code contributions aren't accepted for now ([Contributing](CONTRIBUTING.md)).
+**Contributions:** issues and code are welcome. Every commit must be signed, and signed off under the [Developer Certificate of Origin](https://developercertificate.org/) ([Contributing](CONTRIBUTING.md)).

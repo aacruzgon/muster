@@ -342,6 +342,20 @@ class Repository(unittest.TestCase):
         self.git("commit", "-q", "--amend", "-m", f"bump, tested in {HOME}")  # keeps the author
         self.assert_found(self.run_script("--base", "main~1"), f"the message of commit {self.head()}:1: home-path")
 
+    def test_only_the_authors_or_committers_own_sign_off_is_skipped(self):
+        other = "ford@" + "heartofgold.com"
+        self.environ |= {"GIT_AUTHOR_NAME": "Zaphod", "GIT_AUTHOR_EMAIL": EMAIL}
+        self.environ |= {"GIT_COMMITTER_NAME": "Ford", "GIT_COMMITTER_EMAIL": other}
+        self.git("commit", "-q", "--allow-empty", "-m", f"add\n\nSigned-off-by: Zaphod <{EMAIL}>\nSigned-off-by: Ford <{other}>")
+        self.assertEqual(self.run_script("--base", "main", PRIVACY_NAMES="zaphod\nford").returncode, 0)
+        self.environ |= {"GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com"}
+        self.git("commit", "-q", "--allow-empty", "-m", (
+            f"add\n\nSigned-off-by: Zaphod <{EMAIL}> {HOME}\nSigned-off-by: Ford <{other}>\nAcked-by: Zaphod <{EMAIL}>"
+        ))
+        where = f"the message of commit {self.head()}"
+        done = self.run_script("--base", "main")
+        self.assert_found(done, f"{where}:3: home-path", f"{where}:3: email", f"{where}:4: email", f"{where}:5: email")
+
     def test_a_message_is_read_whatever_encoding_git_prints(self):
         self.git("commit", "-q", "--allow-empty", "-m", "by zaphöd")
         config = self.repo.parent / "gitconfig"

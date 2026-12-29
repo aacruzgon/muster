@@ -768,7 +768,14 @@ rex-agent spawn --account work [--require-quota] ...
   rex-agent hooks to `~/.claude/settings.json`**: they would fire in main sessions.
 - Never send input to your own pane, and never paste (`rex send`, `send --paste`) into a worker
   that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
-- **Workers can't kill by pattern.** A worker-only `PreToolUse` hook (`rex-agent hook guard`)
+- **What the guard hook sees.** The rules below that say "the guard" are one worker-only hook,
+  `rex-agent hook guard`. In a Claude worker it gets the command of every built-in tool that runs
+  one, Bash (in the background too), Monitor and PowerShell (`SHELL_TOOLS`), and, from Claude Code
+  2.1.332 on, a command that a skill runs as it loads (`PreSkillShellCommand`). A PowerShell
+  command is read as a shell's, so `Stop-Process -Name x` isn't seen. In an agy worker it gets
+  `run_command`, not what `manage_task` sends to a running one. An MCP tool that runs commands
+  isn't seen, and a Codex worker has no hook.
+- **Workers can't kill by pattern.** The guard
   blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
   the worker to `kill <pid>` a pid it recorded. A pid that `pgrep`, `pidof`, `ps` or `lsof` found
   earlier in the same command is refused too, through a variable, an array, a `for` or a `read`
@@ -803,6 +810,13 @@ rex-agent spawn --account work [--require-quota] ...
   placeholders and a check.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
+- **Workers never use `muster … --force`:** the guard refuses it from a Claude or agy worker, on any
+  task and against any server, and tells the worker to ask you. It ends or changes a task that
+  another agent holds with only the machine token, so it is yours or the user's. It reads the
+  command as the kill rule does, what `muster run -- …` runs included, and misses the same: a
+  script, text piped into a shell, or a `muster` or `--force` that a variable, a substitution or a
+  shell function supplies. A Codex worker has no hook. It stops a mistake, not a hostile agent
+  (Muster's `docs/security.md`, "What your own processes can do").
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless
   the user asks for more.
 - Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't

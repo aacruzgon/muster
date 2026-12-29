@@ -71,7 +71,8 @@ SurrealDB and `musterd` on the PC:
   scratch server from `target/debug`.
 - **Point a CLI at it** with its own config directory: `XDG_CONFIG_HOME=<dir> muster status`,
   with `<dir>/muster/config.toml` and the token beside it. `rex-agent` takes another `muster`
-  through `REX_AGENT_MUSTER`.
+  through `REX_AGENT_MUSTER`. `rex-agent`'s guard refuses a worker's `muster ... --force` there
+  too, since it can't tell which server a command reaches: test `--force` in a Rust test.
 - [The N4 spike](../../../../docs/spikes/n4-memory-and-links.md) ran this way.
 
 ## Deploys
