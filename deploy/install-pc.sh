@@ -95,7 +95,6 @@ die() {
   printf 'install-pc: %s\n' "$*" >&2
   exit 1
 }
-# Runs a command that changes something, or prints it in a dry run.
 # "host-a host-b" as TOML's ["host-a", "host-b"]. The names of the nodes allowed to connect are
 # the user's own, so they aren't in the repository.
 peers_toml() {
@@ -109,6 +108,7 @@ peers_toml() {
   done
   printf '[%s]' "$list"
 }
+# Runs a command that changes something, or prints it in a dry run.
 change() {
   if ((DRY_RUN)); then
     printf '   [dry run] %s\n' "$*"
@@ -186,6 +186,8 @@ command -v tailscale >/dev/null || die "tailscale isn't installed"
 TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n 1)"
 [[ -n "$TAILNET_IP" ]] || die "tailscale ip -4 gave no address: is Tailscale up?"
 MUSTERD_ADDR="$TAILNET_IP:$MUSTERD_PORT"
+# Checked here, before anything is changed: step 3 writes a new musterd.toml with it.
+[[ -e "$CONF/musterd.toml" ]] || allowed_peers="$(peers_toml)"
 echo "Installing Muster's server for $TARGET_USER (home $UHOME, uid $UID_N) on $TAILNET_IP"
 if ((DRY_RUN)); then
   echo "Dry run: nothing is changed."
@@ -227,7 +229,6 @@ done
 if [[ -e "$CONF/musterd.toml" ]]; then
   note "$CONF/musterd.toml exists: kept"
 else
-  allowed_peers="$(peers_toml)"
   tmp="$(mktemp)"
   cat >"$tmp" <<EOF
 # musterd's configuration (docs/operations.md, "Configuration"); written by install-pc.sh.

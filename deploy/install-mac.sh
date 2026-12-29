@@ -104,6 +104,8 @@ password_file() {
 [[ "$(uname -s)" == Darwin ]] || die "this is the Mac's install; the PC's is install-pc.sh"
 [[ "$(id -u)" != 0 ]] || die "run it as yourself, not with sudo: it asks for sudo where it needs it"
 [[ -f "$REPO/deploy/launchd/com.alancruz.musterd.plist" ]] || die "run it from a checkout of the repository"
+# Checked here, before anything is changed: step 2 writes a new musterd.toml with it.
+[[ -e "$CONF/musterd.toml" ]] || allowed_peers="$(peers_toml)"
 ((DRY_RUN)) && echo "Dry run: nothing is changed."
 
 say "1. SurrealDB $SURREAL_VERSION and the shims"
@@ -132,7 +134,6 @@ for name in musterd admin backup; do password_file "$CONF/$name.pass"; done
 if [[ -e "$CONF/musterd.toml" ]]; then
   note "$CONF/musterd.toml exists: kept"
 else
-  allowed_peers="$(peers_toml)"
   ip="$(PATH="$HOME/.local/bin:/usr/local/bin:$PATH" tailscale ip -4 2>/dev/null | head -n 1 || true)"
   [[ -n "$ip" ]] || die "tailscale ip -4 gave no address: is Tailscale up?"
   if ((DRY_RUN)); then
