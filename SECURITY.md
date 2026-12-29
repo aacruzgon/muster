@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-**Report a security problem privately, never in a public issue, pull request or discussion.** On this repository's **Security** tab, choose **Report a vulnerability**, or [open the form directly](https://github.com/aacruzgon/muster/security/advisories/new). You need a GitHub account. The report is visible to the maintainer and to you, not to the public.
+**Report a security problem privately, never in a public issue, pull request or discussion.** Use [GitHub's private report form](https://github.com/aacruzgon/muster/security/advisories/new), or **Report a vulnerability** on the repository's security tab. You need a GitHub account. The report is visible to the maintainer and to you, not to the public.
 
 Please include:
 

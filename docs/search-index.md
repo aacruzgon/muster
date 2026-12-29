@@ -171,8 +171,10 @@ Eight at once under `MemoryMax=64M` took the same. Today's method answers none o
 
 ### Commands
 
+These are the commands of the measurement, in short: `...` stands for the rest of the queries.
+
 ```sh
-# a scratch copy and SurrealDB on 22201 (never 7070 or 8000), N4's text out, then the copy deleted
+# a scratch copy and SurrealDB on 22201, never 7070 or 8000, the text of N4 out, then the copy deleted
 cp -a ~/scratch/m195/n4 ~/scratch/m220/n4
 # SurrealDB 4.0.1 in a transient user unit at Nice=10, as docs/spikes/s7/svc.sh starts it, on 127.0.0.1:22201
 # 11 s, 1,180,382 lines
@@ -184,8 +186,8 @@ measure query idx --reps 5 "relay outage" ...; measure query idx --reps 5 --proj
 measure query idx --reps 3 --threads 8 ...
 # on a copy of idx
 measure write idx-w --n 200
-# each on a fresh copy of idx
-measure notes idx-n --mib 1|4|8|16 --kind words|distinct|mixed
+# each on a fresh copy of idx, and with 4, 8 and 16 MiB, and the kinds distinct and mixed
+measure notes idx-n --mib 1 --kind words
 ```
 
 ```text

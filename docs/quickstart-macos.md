@@ -18,9 +18,12 @@ Nothing in the install needs Homebrew, `age` or `zstd`.
 ```sh
 git clone https://github.com/aacruzgon/muster.git ~/src/muster
 cd ~/src/muster
-# prints every change and makes none
 bash deploy/install-local-mac.sh --dry-run
-# installs
+```
+
+The dry run prints every change and makes none. When you have read it, install:
+
+```sh
 bash deploy/install-local-mac.sh
 ```
 
@@ -132,8 +135,8 @@ launchctl bootout gui/$(id -u)/dev.muster.musterd
 # wait until it has stopped
 while launchctl print gui/$(id -u)/dev.muster.musterd >/dev/null 2>&1; do sleep 1; done
 XDG_RUNTIME_DIR=~/.local/run MUSTER_SURREAL_BIN=~/.local/opt/muster/surreal-4.0.1 \
-  musterd --config ~/.config/muster/musterd.toml admin migrate
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.muster.musterd.plist
+  musterd --config ~/.config/muster/musterd.toml admin migrate &&
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.muster.musterd.plist
 ```
 
 Migrations only go forward ([Versioning](versioning.md#schema-migrations)): to go back, restore the pre-migration export with the older binaries.
@@ -142,48 +145,76 @@ Migrations only go forward ([Versioning](versioning.md#schema-migrations)): to g
 
 Every hour `dev.muster.backup` exports the database to `~/.local/share/muster/exports`, checks that the export restores into a throwaway server, and keeps 48 hourly and 30 daily ones, with a manifest beside each; `muster doctor`'s `hourly_export` and `restore_test` read them. They are gzip files, not encrypted, mode 600 in a mode 700 directory: they never leave the Mac, and the same user can read the database itself. To copy them elsewhere, turn encryption on first ([Unencrypted backups](../deploy/backup/README.md#unencrypted-backups-on-one-machine)). The backup's log is `~/Library/Logs/muster/backup.log`.
 
-To restore one, with `M` the export's manifest ([Backup and recovery](backup-and-recovery.md#restore) explains each step):
+To restore one, run these steps in one terminal, each only after the one before it printed its `OK` ([Backup and recovery](backup-and-recovery.md#restore) explains them).
 
-```sh
-# the manifest you choose
-M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json
-U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
-export XDG_RUNTIME_DIR=~/.local/run
-for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
-# bootout returns before a job has stopped, and each takes up to 30 s: wait for both.
-while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
-mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
-# start an empty database, with its root user
-launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist
-until curl -fs -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done
-# R is the plaintext export, mode 600 in your own temporary directory
-R="$(mktemp)"
-gunzip -c "${M%.manifest.json}.surql.gz" > "$R"
-SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
-  --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R" \
-  && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
-musterd --config $C admin define-users --root-password-file ~/.config/muster/surreal-credentials/root.pass
-musterd --config $C admin verify --manifest "$M" && echo "VERIFY OK" || echo "VERIFY FAILED: do not go on"
-musterd --config $C admin expire-all --direct
-rm -f "$R" ~/.local/state/musterd/notifier-cursor
-# the search index, which musterd builds again
-rm -rf ~/.local/state/musterd/search
-launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist
-launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist
-```
+1. Choose the export, with `M` its manifest, and unpack it. Nothing is stopped yet. `R` is the plaintext export, mode 600 in your own temporary directory:
 
-Go on past `IMPORT OK` and `VERIFY OK` only: after a failure, boot SurrealDB out and wait for it to stop, delete the new `~/.local/share/muster/surreal`, and start again from the `bootstrap` with another export. Once it works, delete `surreal.before-restore`. The machine token isn't in the database, so it still works.
+   ```sh
+   M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json
+   U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
+   export XDG_RUNTIME_DIR=~/.local/run
+   R="$(mktemp)" &&
+     gunzip -c "${M%.manifest.json}.surql.gz" > "$R" &&
+     echo "UNPACK OK" || { rm -f "$R"; echo "UNPACK FAILED: do not go on"; }
+   ```
+
+2. Stop everything and set the database aside. `launchctl bootout` returns before a job has stopped, and each takes up to 30 s, so this waits for both. It fails and stops nothing if step 1 didn't unpack an export in this terminal, or if an earlier restore's `surreal.before-restore` is still there: move that one away first.
+
+   ```sh
+   test -s "$R" && test ! -e ~/.local/share/muster/surreal.before-restore && {
+     for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
+     while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
+     mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
+   } &&
+     echo "SET ASIDE OK" || echo "SET ASIDE FAILED: do not go on"
+   ```
+
+3. Start an empty database, with its root user, and import the export into it:
+
+   ```sh
+   launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist &&
+     until curl -fs -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done &&
+     SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
+       --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R" &&
+     echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
+   ```
+
+4. Define the database's users again, and check what was imported:
+
+   ```sh
+   musterd --config $C admin define-users --root-password-file ~/.config/muster/surreal-credentials/root.pass &&
+     musterd --config $C admin verify --manifest "$M" &&
+     echo "VERIFY OK" || echo "VERIFY FAILED: do not go on"
+   ```
+
+5. End the old claims, delete the plaintext export, the notifier's cursor and the search index, which `musterd` builds again, and start `musterd` and the backups:
+
+   ```sh
+   musterd --config $C admin expire-all --direct &&
+     rm -f "$R" ~/.local/state/musterd/notifier-cursor &&
+     rm -rf ~/.local/state/musterd/search &&
+     launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist &&
+     launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist &&
+     echo "RESTORE OK" || echo "RESTORE FAILED"
+   ```
+
+If step 3 or 4 fails, boot SurrealDB out (`launchctl bootout $U/dev.muster.surreal`), wait for it to stop, and delete the new `~/.local/share/muster/surreal` and the file `$R`. Then do step 1 with another export, and go on from step 3. If step 5 fails, fix what its output names, then run the command that failed and the ones after it. Once the restore works, delete `surreal.before-restore`. The machine token isn't in the database, so it still works.
 
 ## Uninstall
 
+This stops and removes the agents, helpers and binaries, and keeps your data:
+
 ```sh
-# stops and removes the agents, helpers and binaries, and keeps your data
 bash deploy/install-local-mac.sh --uninstall
-# also deletes the database, backups, passwords, token and logs
-bash deploy/install-local-mac.sh --uninstall --purge
 ```
 
 `--uninstall` keeps `~/.config/muster`, `~/.local/share/muster` (the database and its exports), `~/.local/state/musterd`, SurrealDB's binary and the logs, so installing again picks up where you were.
+
+**To delete your data too,** the database, its backups, the passwords, the token and the logs, with no way back:
+
+```sh
+bash deploy/install-local-mac.sh --uninstall --purge
+```
 
 ## Running a second instance
 
