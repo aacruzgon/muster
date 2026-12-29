@@ -24,8 +24,8 @@ use muster_core::{
     Priority, ProjectKey, ProjectName, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ReadyQuery,
-    RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, WriteContext, Written,
+    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ProjectGraphQuery,
+    ReadyQuery, RequestHash, ShowRequest, Store, StoredResponse, TaskFilter, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use runtime::run;
@@ -120,6 +120,49 @@ fn timeless_all(tasks: &[Task]) -> Vec<Task> {
     tasks.iter().map(timeless).collect()
 }
 
+/// The graph of each project, from each frontier, at each number of hops, and as each deferral
+/// ends, is the same from both stores.
+async fn project_graphs_match(store: &impl Store, mem: &MemStore, now: Timestamp) {
+    use muster_core::DisplayStatus as D;
+    let mut seen = BTreeSet::new();
+    for at in [
+        now,
+        now + SignedDuration::from_mins(90),
+        now + SignedDuration::from_hours(3),
+    ] {
+        for name in ["pj", "other", "empty"] {
+            for frontier in [&D::FRONTIER[..], &D::ALL[..], &[D::Deferred, D::Blocked]] {
+                for hops in [0, 1, 2, 6] {
+                    let query = ProjectGraphQuery {
+                        project: key(name),
+                        frontier: frontier.iter().copied().collect(),
+                        hops,
+                    };
+                    let want = mem.project_graph(&query, at).await.unwrap();
+                    let got = store.project_graph(&query, at).await.unwrap();
+                    assert_eq!(got, want, "{query:?} at {at}");
+                    seen.extend(want.tasks.iter().map(|t| t.display));
+                }
+            }
+        }
+    }
+    // Every display status was there to be judged.
+    assert_eq!(seen, D::ALL.into(), "{seen:?}");
+    let typo = ProjectGraphQuery {
+        project: key("typo"),
+        frontier: D::FRONTIER.into(),
+        hops: 2,
+    };
+    assert_eq!(
+        store
+            .project_graph(&typo, now)
+            .await
+            .unwrap_err()
+            .to_string(),
+        mem.project_graph(&typo, now).await.unwrap_err().to_string()
+    );
+}
+
 /// The scenario's second half: a deferred parent with a child and a grandchild, a blocker
 /// that closes, a block that is lifted, a lease that runs out unreaped, a release with a note,
 /// a close forced and reopened, a deferral set and cleared (its event's `null`), notes on
@@ -203,6 +246,15 @@ async fn more(mem: &mut Mem) {
     );
     let ctx = mem.ctx("mac:orch");
     let _ = fresh(mem.store.unblock(&ctx, &tid("pj-17"), &rsp).await.unwrap());
+    let stuck = mem.create("other", "waits for a part", |_| {}).await.id;
+    let ctx = mem.ctx("mac:orch");
+    let request = BlockRequest {
+        task: stuck,
+        credential: Credential::NoToken,
+        on: BlockedOn::External,
+        reason: "a part".to_owned(),
+    };
+    let _ = fresh(mem.store.block(&ctx, request, &rsp).await.unwrap());
     let _ = mem.claim("mac:w3", "pj-18").await;
     let w4 = mem.claim("debian:w4", "pj-19").await;
     let ctx = mem.ctx("debian:w4");
@@ -475,6 +527,8 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
             }
         }
         let now = mem.clock.now();
+
+        project_graphs_match(&store, &mem.store, now).await;
 
         // task, one by one, and the ones that aren't there.
         for t in &all {

@@ -6,6 +6,7 @@
 //! changed by building the command.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -13,7 +14,7 @@ use clap::builder::TypedValueParser;
 use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use muster_core::{
     AgentId, ClaimToken, DecisionAddressee, ExitCode, IdError, InboxWait, Lease, Machine,
-    ProjectKey, PushTarget, SearchText, TaskId,
+    PROJECT_GRAPH_MAX_HOPS, ProjectKey, PushTarget, SearchText, TaskId,
 };
 
 use crate::config::EnvClaim;
@@ -192,6 +193,34 @@ pub enum Command {
     Doctor,
     /// Print the JSON Schema of a command's `--json` output.
     Schema(SchemaArgs),
+    /// Keep a connection to the server open for other `muster` commands, until none has used it
+    /// for a while. Commands start it by themselves; it needn't be run by hand.
+    Helper(HelperArgs),
+}
+
+/// `muster helper`.
+#[derive(Debug, Args)]
+pub struct HelperArgs {
+    /// Exit once no command has used the helper for this long, such as `30s`; 10m when absent.
+    #[arg(long, value_name = "TIME", value_parser = idle_time)]
+    pub idle: Option<Duration>,
+    /// Don't reuse a connection to the server that no command has used for this long; 6m when
+    /// absent.
+    #[arg(long, value_name = "TIME", value_parser = idle_time)]
+    pub connection_idle: Option<Duration>,
+    /// Print a line on stderr for each request: its method and path, how it ended, whether the
+    /// connection was new or reused, and the time it took.
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+/// A time above zero and up to a day, such as `90s`.
+fn idle_time(s: &str) -> Result<Duration, String> {
+    s.parse::<jiff::SignedDuration>()
+        .ok()
+        .and_then(|time| Duration::try_from(time).ok())
+        .filter(|time| !time.is_zero() && *time <= Duration::from_hours(24))
+        .ok_or_else(|| "a time from 1ms to 24h, such as 30s".to_owned())
 }
 
 /// `muster ready`.
@@ -883,6 +912,19 @@ pub enum ProjectCommand {
     },
     /// List projects.
     List,
+    /// The project's work that is claimed, ready or waiting on a person, and what is near it:
+    /// what each task holds up, the most first, and how much of each epic is closed.
+    Graph {
+        /// The project's key.
+        key: ProjectKey,
+        /// Start from the tasks of this display status instead; repeat for each.
+        #[arg(long, value_enum)]
+        frontier: Vec<DisplayArg>,
+        /// How many `blocks` links away from those to go, either way.
+        #[arg(long, default_value_t = 2,
+              value_parser = clap::value_parser!(u8).range(0..=i64::from(PROJECT_GRAPH_MAX_HOPS)))]
+        hops: u8,
+    },
     /// Map the current repository to a project: by its `origin` remote, or by its
     /// path on this machine.
     Map {
@@ -960,6 +1002,24 @@ pub enum StatusArg {
     Blocked,
     /// Finished.
     Closed,
+}
+
+/// An open task's display status, as `--frontier` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DisplayArg {
+    /// Claimed.
+    Claimed,
+    /// Blocked on a person.
+    #[value(name = "on_person")]
+    OnPerson,
+    /// Ready to be claimed.
+    Ready,
+    /// Open, and not ready.
+    Waiting,
+    /// Deferred to a later time.
+    Deferred,
+    /// Blocked on a task or something external.
+    Blocked,
 }
 
 /// A task kind.
@@ -1082,6 +1142,25 @@ impl Cli {
         env: &EnvClaim,
     ) -> Result<Self, clap::Error> {
         Self::try_parse_from(args)?.with_env_claim(env)
+    }
+
+    /// Whether the claim token came, or is to go, over a descriptor (`--token-fd`,
+    /// `--token-socket`), which hides it from the user's other processes.
+    pub(crate) fn token_by_descriptor(&self) -> bool {
+        let (fd, socket) = match &self.command {
+            Command::Close(a) => (a.holder.token_fd, a.holder.token_socket),
+            Command::Block(a) => (a.holder.token_fd, a.holder.token_socket),
+            Command::Renew(a) => (a.token.token_fd, a.token.token_socket),
+            Command::Release(a) => (a.token.token_fd, a.token.token_socket),
+            Command::Claim(a) => (None, a.token_socket),
+            Command::Step(
+                StepCommand::Pass(StepPassArgs { token, .. })
+                | StepCommand::Fail(StepFailArgs { token, .. })
+                | StepCommand::Head(StepHeadArgs { token, .. }),
+            ) => (token.token_fd, token.token_socket),
+            _ => (None, None),
+        };
+        fd.or(socket).is_some()
     }
 
     fn with_env_claim(mut self, env: &EnvClaim) -> Result<Self, clap::Error> {
@@ -1539,6 +1618,22 @@ mod tests {
         assert!(!parses(&["claim", "uwb-1", "--lease", "0s"]));
         assert!(parses(&["claim", "uwb-1", "--lease", "15m"]));
         assert!(!parses(&["graph", "uwb-1", "--depth", "0"]));
+        assert!(parses(&["project", "graph", "uwb", "--hops", "0"]));
+        assert!(parses(&[
+            "project",
+            "graph",
+            "uwb",
+            "--frontier",
+            "on_person"
+        ]));
+        assert!(!parses(&["project", "graph", "uwb", "--hops", "7"]));
+        assert!(!parses(&[
+            "project",
+            "graph",
+            "uwb",
+            "--frontier",
+            "closed"
+        ]));
         assert!(!parses(&["create", "t", "-p", "5"]));
         assert!(!parses(&["ready", "--project", "Bad"]));
         assert!(parses(&["project", "add", "uwb", "--name", "UWB"]));
@@ -1976,6 +2071,43 @@ mod tests {
             );
             assert!(!msg.contains(TOKEN), "{msg}");
         }
+    }
+
+    /// Every command that takes a descriptor flag is one that never uses the helper.
+    #[test]
+    fn a_token_by_descriptor_is_seen_on_every_command_that_takes_one() {
+        fn taking(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                for id in ["token_fd", "token_socket"] {
+                    if sub.get_arguments().any(|a| a.get_id() == id) {
+                        found.push(format!("{path} --{}", id.replace('_', "-")));
+                    }
+                }
+                taking(sub, &path, found);
+            }
+        }
+        let mut takers = Vec::new();
+        taking(&Cli::command(), "muster", &mut takers);
+        let more = |path: &str| match path {
+            "muster block" => "uwb-1 --on person --reason r",
+            "muster step pass" => "uwb-1 build",
+            "muster step fail" => "uwb-1 build --reason r",
+            "muster step head" => "uwb-1 --head 0123456789012345678901234567890123456789",
+            _ => "uwb-1",
+        };
+        for taker in &takers {
+            let (path, flag) = taker.rsplit_once(' ').unwrap();
+            let line = format!("{path} {}", more(path));
+            let by_descriptor = |line: &str| {
+                Cli::try_parse_from(line.split(' '))
+                    .unwrap_or_else(|e| panic!("{line}: {e}"))
+                    .token_by_descriptor()
+            };
+            assert!(by_descriptor(&format!("{line} {flag} 3")), "{taker}");
+            assert!(!by_descriptor(&line), "{line}");
+        }
+        assert!(takers.len() >= 15, "{takers:?}");
     }
 
     #[test]

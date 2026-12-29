@@ -78,7 +78,6 @@ while (($#)); do
       TARGET_USER="$2"
       shift
       ;;
-    --skip-runners) ;; # The CI runners it left alone are retired: accepted, does nothing.
     *) usage ;;
   esac
   shift

@@ -1,4 +1,4 @@
-# 0011. CI results reach Muster as evidence from a reporter; a webhook is an optional second source
+# 0012. CI results reach Muster as evidence from a reporter; a webhook is an optional second source
 
 - **Status:** proposed on 2026-12-29. The user decided all nine of the design's questions that day ([Decisions for the user](../ci-events.md#decisions-for-the-user)), and added comments from people (phase 1b). Nothing here is built
 - **Date:** 2026-12-29

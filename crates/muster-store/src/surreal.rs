@@ -2136,6 +2136,14 @@ impl Store for SurrealStore {
         crate::telemetry::observe("graph", read::graph(self, id, depth)).await
     }
 
+    async fn project_graph(
+        &self,
+        query: &crate::ProjectGraphQuery,
+        now: Timestamp,
+    ) -> StoreResult<crate::ProjectGraph> {
+        crate::telemetry::observe("project_graph", read::project_graph(self, query, now)).await
+    }
+
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
         crate::telemetry::observe("notes", read::notes(self, id)).await
     }

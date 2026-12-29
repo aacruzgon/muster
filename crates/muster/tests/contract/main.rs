@@ -14,12 +14,15 @@
 //!   store on a throwaway SurrealDB, since `MemStore` keeps no runs.
 //! - `requests` checks every request the cases send, and the export's lines, against
 //!   `muster-api`'s document.
+//! - `ending` ends the helpers the commands start in the build that uses them (`rig`).
 //! - `token_fd` checks that every holder write gives with `--token-fd` what it gives with
 //!   `--token`.
 
 mod busy;
 mod cases;
 mod coverage;
+#[path = "../support/ending.rs"]
+mod ending;
 mod follow_ups;
 mod golden;
 mod launcher;

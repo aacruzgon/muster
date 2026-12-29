@@ -96,7 +96,7 @@ pub struct Snapshot {
     /// one is opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dossiers: Option<Dossiers>,
-    /// The edges of the dependency graph (04), `GET /v1/tasks/{id}/graph`
+    /// The edges of the dependency graph (04), `GET /v1/projects/{key}/graph`
     /// ([`crate::frontier::read`]); none until the graph is opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph: Option<Answer<GraphRead>>,
@@ -383,7 +383,7 @@ fn is_busy(e: &ClientError) -> bool {
 /// Whether `e` is the router's own answer to a path or method it doesn't serve: an
 /// older server's `404 no such route`, or its `422 method not allowed` for a path that
 /// has other methods (`/v1/push` had `POST` before it had `GET`).
-fn no_route(e: &ClientError) -> bool {
+pub(crate) fn no_route(e: &ClientError) -> bool {
     match e {
         ClientError::Server(p) => matches!(p.detail(), "no such route" | "method not allowed"),
         ClientError::Status(404 | 405) => true,

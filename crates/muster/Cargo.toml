@@ -27,8 +27,9 @@ zstd.workspace = true
 signal-hook = { workspace = true, features = ["extended-siginfo"] }
 # `process`: `prctl(PR_SET_DUMPABLE)` on Linux, before a claim token is read from a
 # descriptor; `socket` and `uio`: the socket pair `--token-socket` sends over `SCM_RIGHTS`
-# (`token_fd.rs`).
-nix = { workspace = true, features = ["process", "socket", "uio"] }
+# (`token_fd.rs`); `user`, `poll` and `resource`: the helper's peer check, its wait for a
+# command and its core limit (`helper/`).
+nix = { workspace = true, features = ["poll", "process", "resource", "socket", "uio", "user"] }
 
 [target.'cfg(unix)'.dependencies]
 socket2.workspace = true
@@ -39,6 +40,18 @@ workspace = true
 [[bin]]
 name = "muster"
 path = "src/main.rs"
+
+# The contract tests, built twice: `contract` makes every command's requests directly, and
+# `contract_helper` through the connection helper. The output, the JSON and the exit codes must be
+# the same (`tests/contract/rig.rs`, `THROUGH_HELPER`). Both must be named here: Cargo doesn't find
+# `contract` by itself once another target has its file. It warns that the file is in two.
+[[test]]
+name = "contract"
+path = "tests/contract/main.rs"
+
+[[test]]
+name = "contract_helper"
+path = "tests/contract/main.rs"
 
 [dev-dependencies]
 muster-testkit = { workspace = true, features = ["embedded"] }

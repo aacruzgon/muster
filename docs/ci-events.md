@@ -1,6 +1,6 @@
 # CI results as events
 
-**Status: designed, not built** ([ADR 0011](decisions/0011-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
+**Status: designed, not built** ([ADR 0012](decisions/0012-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. [No decision is open](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
 
 When a pull request's required checks are all green, or one has failed, its [procedure run](procedures.md) should move by itself, and the agents concerned should get a notice. Nobody should have to poll GitHub.
 

@@ -1,0 +1,45 @@
+{
+  "links": [
+    {
+      "from": "uwb-1",
+      "kind": "blocks",
+      "to": "uwb-2"
+    },
+    {
+      "from": "uwb-4",
+      "kind": "parent_of",
+      "to": "uwb-1"
+    }
+  ],
+  "project": "uwb",
+  "tasks": [
+    {
+      "display": "ready",
+      "downstream_open": 2,
+      "id": "uwb-1",
+      "kind": "task",
+      "status": "open",
+      "title": "Fix the relay"
+    },
+    {
+      "display": "waiting",
+      "downstream_open": 1,
+      "id": "uwb-2",
+      "kind": "task",
+      "status": "open",
+      "title": "Tune the filter"
+    },
+    {
+      "display": "waiting",
+      "downstream_open": 0,
+      "id": "uwb-4",
+      "kind": "epic",
+      "status": "open",
+      "subtasks": {
+        "closed": 0,
+        "total": 1
+      },
+      "title": "Relay"
+    }
+  ]
+}

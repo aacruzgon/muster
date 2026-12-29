@@ -52,7 +52,7 @@ GITHUB_ITSELF = "web-flow"  # the committer of what is done on github.com, which
 NOREPLY = re.compile(r"(?:\d+\+)?([^@+]+)@users\.noreply\.github\.com")
 SIGN_OFF = re.compile(r"(.*?)\s*<([^<>]*)>")
 PER_PAGE = 100
-RETRY_DELAYS = (1, 2, 4, 8, 16)  # seconds, through the runners' short DNS outages
+RETRY_DELAYS = (1, 2, 4, 8, 16)  # seconds, through a short DNS outage
 
 
 class Commit(NamedTuple):

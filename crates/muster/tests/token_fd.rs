@@ -18,10 +18,15 @@
 //! made once the binary is hidden, and the same attacker, reading standard output's pipe
 //! too, never gets it (`an_attacker_in_the_window_never_gets_a_claims_token`).
 
+#[cfg(target_os = "linux")]
+#[path = "support/hidepid.rs"]
+mod hidepid;
 mod support;
 
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+use hidepid::proc_hidepid;
 use support::{Muster, Run};
 
 // Non-sequential hex so reading a shared library in full (e.g. libc's hex digit table
@@ -356,9 +361,9 @@ fn may_copy_a_childs_descriptors(python: &str) -> bool {
 /// token.
 ///
 /// Where `/proc` is mounted with `hidepid=invisible` or `ptraceable` (systemd's
-/// `ProtectProc=invisible`, as on the CI runners), a process this one may not trace, which
-/// a non-dumpable one is, has no folder there to be seen: that is the same refusal, made
-/// stronger. Opening a file in it is refused with `NotFound` under `invisible`, and with
+/// `ProtectProc=invisible`, as in CI's second run of these tests), a process this one may
+/// not trace, which a non-dumpable one is, has no folder there to be seen: that is the same
+/// refusal, made stronger. Opening a file in it is refused with `NotFound` under `invisible`, and with
 /// `PermissionDenied` under `ptraceable` (Linux's `proc_pid_permission` says `ENOENT` for
 /// `invisible` alone); a visible folder's is `PermissionDenied`. A process that has exited
 /// has no folder either, so `connection`, the binary's one to the server, must still be
@@ -801,30 +806,6 @@ fn a_claim_with_a_socket_it_cant_use_is_refused_before_anything_is_claimed() {
 fn proc_hides_processes() -> bool {
     proc_hidepid()
         .is_some_and(|mode| matches!(mode.as_str(), "invisible" | "2" | "ptraceable" | "4"))
-}
-
-/// The `hidepid` mode this process's `/proc` is mounted with, `None` if it has none
-/// (`off`, `0`): `noaccess` (`1`), `invisible` (`2`) or `ptraceable` (`4`).
-#[cfg(target_os = "linux")]
-fn proc_hidepid() -> Option<String> {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    // `ID PARENT MAJOR:MINOR ROOT POINT OPTIONS [OPTIONAL...] - TYPE SOURCE SUPER`: the
-    // last mount on `/proc` is the one seen.
-    mountinfo
-        .lines()
-        .filter_map(|line| {
-            let (mount, filesystem) = line.split_once(" - ")?;
-            let point = mount.split(' ').nth(4)?;
-            let mut filesystem = filesystem.split(' ');
-            let kind = filesystem.next()?;
-            let options = filesystem.nth(1)?;
-            (point == "/proc" && kind == "proc").then_some(options.to_owned())
-        })
-        .next_back()?
-        .split(',')
-        .find_map(|o| o.strip_prefix("hidepid="))
-        .filter(|mode| !matches!(*mode, "off" | "0"))
-        .map(str::to_owned)
 }
 
 /// The claim's connection, which brings the token, is opened by a process that has

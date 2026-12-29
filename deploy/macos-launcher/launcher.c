@@ -1,5 +1,5 @@
-// The program launchd starts for a Mac job that needs the external disk: "Muster Nightly"
-// (deploy/macos-nightly) and "Muster Backup" (deploy/backup), each built by build.sh.
+// The program launchd starts for a Mac job that needs the external disk: "Muster Backup"
+// (deploy/backup), built by build.sh.
 //
 // macOS's privacy control (TCC) guards external disks under launchd. It never asks about a
 // system program such as /bin/bash or /usr/bin/python3, it just refuses, and Full Disk Access

@@ -28,6 +28,8 @@ fn commands() -> BTreeSet<String> {
     names.remove("help");
     // It prints no document: standard output is its command's (`launcher` tests it).
     names.remove("run");
+    // It prints none either: it serves the other commands (`tests/helper.rs`).
+    names.remove("helper");
     names
 }
 

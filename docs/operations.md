@@ -83,10 +83,11 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 
 ## Configuration
 
-- Clients: `config.toml` on each machine, in `$XDG_CONFIG_HOME/muster/`, which is `~/.config/muster/` when `XDG_CONFIG_HOME` is unset or relative. It has three keys, and any other key is an error, so a misspelling isn't ignored:
+- Clients: `config.toml` on each machine, in `$XDG_CONFIG_HOME/muster/`, which is `~/.config/muster/` when `XDG_CONFIG_HOME` is unset or relative. It has four keys, and any other key is an error, so a misspelling isn't ignored:
   - `server`: where `musterd` listens, as `http://host:port` and nothing more (this deployment's is `http://musterd.example:7070`, [Topology](topology.md#addresses-and-ports)), or `https://host:port` for a TLS reverse proxy in front of `token` mode, or the path of `local` mode's Unix socket (absolute, or starting `~/`; [Topology](topology.md#peer-check-modes)). The CLI refuses a path, query, fragment or credentials in a URL. For HTTPS, rustls verifies certificates against the operating system's certificate store.
   - `machine`: this machine's name, such as `mac`: the `<machine>` of every agent id it sends ([CLI and API](cli-and-api.md#commands)). `musterd` is reserved for server-generated events and is refused here and in the server's machine-token hash file; an invalid hash-file entry prevents startup.
   - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
+  - `helper`, optional: whether commands go through [the connection helper](#the-connection-helper): `auto` when absent, `off`, or `always`. `MUSTER_HELPER` wins over it. A `muster` or `muster-ui` from before the helper refuses the key, as any unknown key, and a deploy doesn't update `muster-ui`. So update both before adding it, and remove it before going back to an older one. `MUSTER_HELPER=off` is safe with any version.
 
   Both clients use the PC's tailnet IPv4 address because `musterd` binds only that address.
 
@@ -412,7 +413,7 @@ A unit that the kernel kills at its `MemoryMax=`, or that crashes, is restarted 
 - **A worse level is told once two of the last three passes found it or worse; a better one, recovery included, once two passes in a row found it or better.** The checks over the hour window change level slowly by construction, but others are judged at one instant (the database's 500 ms read, memory near its limit, the notifier's cursor), and could send a notice every minute. So one pass that is off, worse or better, sends nothing, and a notice comes a minute or two after the first pass that saw the change. A check that flaps is still told: one that is `warn` every other pass sends one `warn`, and nothing more until two passes in a row find it `ok`; one that alternates between `warn` and `fail` sends `warn`, then `fail`, and nothing more while it goes on. The notice's detail is from a pass that found the level it names.
 - **What it remembers.** The level last told of each check, and what its last three passes found, in memory. A pass that doesn't run a check (a host can't always read one) changes neither, so its last three passes are the last three that ran it. After a restart every check starts at `ok`, so a check that isn't is told once, with `ok` as the level it left, as soon as two passes have found it so (the second pass, for a check that stays there), and nothing is sent for one that is `ok`.
 - **What it can't write.** A change whose notices can't be written (the database is what failed) is kept in memory and written by a later pass, in order, so an outage is told once it ends. A retry writes nothing twice, since a notice is written once per recipient and source ([Notices](notices.md#the-inbox)). At most 200 changes are kept, the oldest dropped first, and a restart loses them all. A change that no subscription asks to hear of is dropped, not kept for a later subscriber; the Health subscribers check warns of that.
-- **What it can't see.** The CLI's own checks (reachability, versions, clock skew) and the rows for a server that is down (status 78, `243/CREDENTIALS`): a `musterd` that isn't running can send nothing. Agents meet those as exit 6 within 3 seconds (N7), and `muster doctor` on the server's host names the cause. Telling a person that the server is down is [the watchdog](#the-watchdog)'s job, from another machine.
+- **What it can't see.** The CLI's own checks (reachability, versions, clock skew) and the rows for a server that is down (status 78, `243/CREDENTIALS`): a `musterd` that isn't running can send nothing. Agents meet those as exit 6 within 3 seconds (N7; 5 when the whole host went down and [the connection helper](#the-connection-helper) hadn't noticed), and `muster doctor` on the server's host names the cause. Telling a person that the server is down is [the watchdog](#the-watchdog)'s job, from another machine.
 - **What it refreshes.** The gauges that need a read, the unread inboxes, the memory and the backups' ages, are updated on each pass, so a scrape of `/metrics` makes no store read.
 
 ### The watchdog
@@ -458,8 +459,18 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 
 ### Not added
 
-- **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the CI runners' shared budget and the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
+- **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
 - **No OpenTelemetry or distributed tracing.** There is one server and one database, so a request never crosses services; its `X-Request-Id`, echoed in the answer and written in `musterd`'s one log line for it, answers what a trace would.
+
+## The connection helper
+
+A machine whose `musterd` is on another machine runs one `muster helper` per user while commands are being used ([CLI and API](cli-and-api.md#the-connection-helper)). Nothing installs, supervises or updates it: a command starts it, it exits after 10 minutes unused, and after a deploy the next command makes the old one end.
+
+- **Where it is:** `$XDG_STATE_HOME/muster/helper/`, or `~/.local/state/muster/helper/`. `helper.sock` is its socket. `helper.lock` holds its process id, and is locked while it runs; the file stays afterwards.
+- **To stop it:** `MUSTER_HELPER=off` or `helper = "off"` keeps commands from using or starting it, and it then exits by itself. To end it at once, check that the id in `helper.lock` is a `muster helper` (`ps -p <pid>`; where `/proc` is mounted with `hidepid`, only root and members of the mount's `gid=` group, if it has one, see it there) and `kill <pid>`. A command it was serving makes its request again itself.
+- **To see whether it is used:** stop it, run `muster helper --verbose` in a terminal, and use `muster` in another. If nothing appears, the server is on this machine, the helper is turned off, or its directory isn't safe. It keeps no log.
+- **If it won't start:** `muster helper` by hand says why. The directory must be yours with mode 0700, and not a symbolic link, and the lock must be a regular file with mode 0600. The socket's whole path must fit the system's limit, 103 bytes on macOS and 107 on Linux. Commands work directly meanwhile, and say nothing.
+- **Its times and limits are provisional** until they are measured on Wi-Fi, over Tailscale and on a slow link ([#110](https://github.com/aacruzgon/muster/issues/110)). They are the constants at the top of `crates/muster/src/helper.rs`. `--idle` and `--connection-idle` try others without a build.
 
 ## Malformed task keys
 

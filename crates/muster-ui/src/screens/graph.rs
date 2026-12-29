@@ -163,6 +163,9 @@ fn links_words(m: &Model<'_>, f: &Frontier<'_>) -> Option<(String, Ink)> {
     if f.truncated {
         said.push("a large graph was cut short: counts may be low".to_owned());
     }
+    if read.projects.iter().any(|p| p.closed_truncated) {
+        said.push("some closed work not read".to_owned());
+    }
     if let Some(why) = &read.failure {
         said.push(format!("links as of {}: {why}", m.clock(read.at)));
     }

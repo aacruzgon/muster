@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, Lease, NoticeNumber,
-    ProjectKey, PushTarget, RenewMode, Repeat, SearchField, SearchText, Status, TaskId, TaskKind,
-    Title,
+    AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, DisplayStatus, InboxWait, Lease,
+    NoticeNumber, ProjectKey, PushTarget, RenewMode, Repeat, SearchField, SearchText, Status,
+    TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -139,6 +139,22 @@ pub struct GraphParams {
     /// How many hops; 3 when absent.
     #[param(value_type = Option<u32>, minimum = 1)]
     pub depth: Option<NonZeroU32>,
+}
+
+/// `GET /v1/projects/{key}/graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ProjectGraphParams {
+    /// The display statuses of the project's tasks to start from; `claimed`, `on_person` and
+    /// `ready` when absent. Repeat for each. `closed` is refused.
+    #[serde(default)]
+    #[param(value_type = Vec<schema::FrontierParam>, inline)]
+    pub frontier: BTreeSet<DisplayStatus>,
+    /// How many `blocks` links away from those the tasks go, either way; 2 when absent, and
+    /// more than 6 is refused.
+    #[param(value_type = Option<u32>, minimum = 0, maximum = 6)]
+    pub hops: Option<u8>,
 }
 
 /// `GET /v1/events`: every task's history, in commit order.
@@ -333,6 +349,83 @@ pub struct GraphTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::blocked_on, required = false)]
     pub blocked_on: Option<Growing<BlockedOn>>,
+}
+
+/// `GET /v1/projects/{key}/graph`: the project's tasks on the frontier asked for, those within
+/// the hops asked for of one, in any project, and the parents of all of those, theirs, and so
+/// on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectGraph {
+    /// The project.
+    #[schema(schema_with = schema::project_key)]
+    pub project: ProjectKey,
+    /// The tasks, in id order: at most 2048, the open ones first, then the parents, then the
+    /// closed, the nearest and then the latest changed first.
+    pub tasks: Vec<ProjectGraphTask>,
+    /// Every `blocks` edge between two of the tasks, and the `parent_of` edge that arrives at
+    /// each: at most 8192, those between open tasks first.
+    pub links: Vec<LinkView>,
+    /// True when open tasks, or links between open tasks, may be missing: they didn't fit,
+    /// the project has more than 2048 open tasks, a task has more than 8192 `blocks` links one
+    /// way, a count went past as many tasks, or links, again, or time ran out. A
+    /// `downstream_open` may then be low. A graph cut because time ran out can be cut elsewhere
+    /// the next time, though the project hasn't changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// True when a chain through other projects took more reads, or more time, than it may. A
+    /// `downstream_open` may then be low, but no task or link is missing for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chains_truncated: bool,
+    /// True when closed tasks or their links may have been left out, and with them open tasks
+    /// that only a closed one leads to. No `downstream_open` is low for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_truncated: bool,
+}
+
+/// A task of a [`ProjectGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectGraphTask {
+    /// The id.
+    #[schema(schema_with = schema::task_id)]
+    pub id: TaskId,
+    /// The title.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// The kind.
+    #[schema(schema_with = schema::kind)]
+    pub kind: Growing<TaskKind>,
+    /// The status.
+    #[schema(schema_with = schema::status)]
+    pub status: Growing<Status>,
+    /// The state a supervisor reasons with: the status, with the open tasks told apart by the
+    /// server's readiness rule and the blocked by whether a person is what they wait on.
+    #[schema(schema_with = schema::display_status)]
+    pub display: Growing<DisplayStatus>,
+    /// Who holds it, when it is claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::agent_id, required = false)]
+    pub claimed_by: Option<AgentId>,
+    /// What it waits on, when it is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::blocked_on, required = false)]
+    pub blocked_on: Option<Growing<BlockedOn>>,
+    /// How many open tasks it blocks, directly or through other open tasks, in any project,
+    /// here or not; 0 for a closed task.
+    pub downstream_open: u32,
+    /// Of an epic, how much of it is closed; absent for another task, and for an epic with too
+    /// many subtasks to count, or more than there was time to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub subtasks: Option<SubtaskCounts>,
+}
+
+/// The tasks whose nearest epic is this one, epics aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SubtaskCounts {
+    /// How many are closed.
+    pub closed: u32,
+    /// How many there are.
+    pub total: u32,
 }
 
 /// `GET /v1/events`.

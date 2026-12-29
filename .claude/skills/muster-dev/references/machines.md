@@ -54,7 +54,7 @@ SurrealDB and `musterd` on the PC:
   `systemd-run --user --unit=<your-name>-surreal --collect ...`, later
   `systemctl --user stop <your-name>-surreal`. Stop only units and pids you started.
 - **Ports:** never 7070 or 8000. Pick ports below 32768 that no row of the
-  [ports table](../../../../deploy/ci-runner/HOST-CI-BUDGET.md#ports) gives to anything on the
+  [ports table](../../../../docs/testing.md#ports) gives to anything on the
   host's network, outside Muster's test block (23000 to 24499, which tests take at random), and
   free now (`ss -ltn`). A `musterd` that the Mac must reach binds the PC's tailnet address on
   such a port; otherwise bind `127.0.0.1`.

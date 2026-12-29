@@ -46,7 +46,7 @@ docs are the source of truth, and this skill links to them.
 | `tests/golden/` | The CLI's `--json` goldens, one per command and per exit code |
 | `procedures/` | This repository's procedure: `pr.toml`, a code task from claim to merge, and `pr-audit.md`, its audit's brief ([Procedures](../../../docs/procedures.md#the-pr-lifecycle)) |
 | `tools/` | `rex-agent`, `merge-pr` and other scripts, with their tests ([Tools](../../../tools/README.md)) |
-| `deploy/` | systemd units, `install-pc.sh`, the Mac fallback, backups, and the retired CI runners' setup with the PC's [ports table](../../../deploy/ci-runner/HOST-CI-BUDGET.md#ports) |
+| `deploy/` | systemd units, `install-pc.sh`, the Mac fallback and the backups |
 | `docs/` | Design, contracts, operations, [ADRs](../../../docs/decisions/), the [roadmap](../../../docs/roadmap.md) |
 
 Two machines ([machines.md](references/machines.md)): the **Mac**, where the orchestrator and

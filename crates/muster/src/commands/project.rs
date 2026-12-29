@@ -1,16 +1,23 @@
-//! `muster project add | list | map`: projects, and which repository belongs to which.
+//! `muster project add | list | map | graph`: projects, which repository belongs to which,
+//! and what a project's open work holds up.
 //!
 //! `map` records the current repository on the server, so both machines share it: by its
 //! `origin` remote, or, with `--path`, by this checkout's path on this machine.
 //! Nothing is written into the repository.
 
+use std::cmp::Reverse;
+use std::io::{self, Write};
+
 use jiff::Timestamp;
-use muster_api::{CreateProjectBody, MapRepoBody, ProjectList, ProjectView, RepoView};
-use muster_core::{ProjectName, RepoRemote};
+use muster_api::{
+    CreateProjectBody, MapRepoBody, ProjectGraph, ProjectGraphTask, ProjectList, ProjectView,
+    RepoView,
+};
+use muster_core::{DisplayStatus, ProjectName, RepoRemote, TaskKind};
 
 use super::Context;
 use super::shared::{self, CommandError, Host, format, repo};
-use crate::cli::ProjectCommand;
+use crate::cli::{DisplayArg, ProjectCommand};
 use crate::error::CliError;
 
 /// Runs the command.
@@ -45,6 +52,15 @@ pub(super) fn execute(
                 format::projects(out, &list.projects)
             })
         }
+        ProjectCommand::Graph {
+            key,
+            frontier,
+            hops,
+        } => {
+            let frontier: Vec<DisplayStatus> = frontier.iter().map(|d| (*d).into()).collect();
+            let graph = ctx.client.project_graph(key, &frontier, Some(*hops))?;
+            host.emit(ctx.output, &graph, |out| lines(out, &graph))
+        }
         ProjectCommand::Map { key, path } => {
             let checkout = repo::discover(host.dir).ok_or(CommandError::NotInRepo)?;
             let repo_view = if *path {
@@ -71,9 +87,88 @@ pub(super) fn execute(
     }
 }
 
+impl From<DisplayArg> for DisplayStatus {
+    fn from(arg: DisplayArg) -> Self {
+        match arg {
+            DisplayArg::Claimed => Self::Claimed,
+            DisplayArg::OnPerson => Self::OnPerson,
+            DisplayArg::Ready => Self::Ready,
+            DisplayArg::Waiting => Self::Waiting,
+            DisplayArg::Deferred => Self::Deferred,
+            DisplayArg::Blocked => Self::Blocked,
+        }
+    }
+}
+
+/// The open tasks, those that hold up the most first, then the epics, then what was left out.
+/// The closed ones are only counted: `--json` has them.
+fn lines(out: &mut dyn Write, graph: &ProjectGraph) -> io::Result<()> {
+    let is_epic = |t: &ProjectGraphTask| t.kind == TaskKind::Epic;
+    let is_closed = |t: &ProjectGraphTask| t.display == DisplayStatus::Closed;
+    let mut open: Vec<&ProjectGraphTask> = graph
+        .tasks
+        .iter()
+        .filter(|t| !is_epic(t) && !is_closed(t))
+        .collect();
+    open.sort_by_key(|t| Reverse(t.downstream_open));
+    let least = if graph.truncated || graph.chains_truncated {
+        "+"
+    } else {
+        ""
+    };
+    for t in &open {
+        let holds = match t.downstream_open {
+            0 => String::new(),
+            n => format!("  holds up {n}{least}"),
+        };
+        let by = t
+            .claimed_by
+            .as_ref()
+            .map_or_else(String::new, |agent| format!(" by {agent}"));
+        writeln!(
+            out,
+            "{}  {}{by}{holds}  {}",
+            t.id,
+            t.display,
+            t.title.as_str()
+        )?;
+    }
+    for t in graph.tasks.iter().filter(|t| is_epic(t)) {
+        let done = t.subtasks.map_or_else(
+            || "not counted".to_owned(),
+            |s| format!("{} of {} closed", s.closed, s.total),
+        );
+        writeln!(out, "{}  epic, {done}  {}", t.id, t.title.as_str())?;
+    }
+    let closed = graph.tasks.iter().filter(|t| !is_epic(t) && is_closed(t));
+    match closed.count() {
+        0 => {}
+        n => writeln!(out, "{n} closed near them")?,
+    }
+    if graph.tasks.is_empty() {
+        writeln!(out, "no tasks")?;
+    }
+    if graph.truncated {
+        writeln!(out, "Open work may be left out at the server's limits.")?;
+    }
+    if graph.chains_truncated {
+        writeln!(
+            out,
+            "A chain through other projects wasn't followed to its end, so a task may hold up more."
+        )?;
+    }
+    if graph.closed_truncated {
+        writeln!(
+            out,
+            "Closed work, and open work past it, may be left out at the server's limits."
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use muster_api::{ProjectList, ProjectView, RepoView};
+    use muster_api::{ProjectGraph, ProjectList, ProjectView, RepoView};
     use muster_core::ExitCode;
 
     use crate::commands::shared::testing::Rig;
@@ -106,6 +201,82 @@ mod tests {
         assert_eq!(
             rig.run(&["project", "add", "ml", "--name", "ML"]).out(),
             "added ml  ML\n"
+        );
+    }
+
+    #[test]
+    fn a_graph_ranks_what_holds_up_the_most_and_counts_each_epic() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        for title in ["Relay", "Filter", "Release", "Docs"] {
+            rig.run(&["--project", "uwb", "create", title]).out();
+        }
+        rig.run(&["--project", "uwb", "create", "Phase 1", "--kind", "epic"])
+            .out();
+        for (from, kind, to) in [
+            ("uwb-2", "blocks", "uwb-1"),
+            ("uwb-1", "blocks", "uwb-3"),
+            ("uwb-4", "blocks", "uwb-2"),
+            ("uwb-5", "parent_of", "uwb-4"),
+            ("uwb-5", "parent_of", "uwb-3"),
+        ] {
+            rig.run(&["link", from, kind, to]).out();
+        }
+        rig.run(&["close", "uwb-4", "--force", "--report", "done"])
+            .out();
+        assert_eq!(
+            rig.run(&["project", "graph", "uwb"]).out(),
+            "uwb-2  ready  holds up 2  Filter\n\
+             uwb-1  waiting  holds up 1  Relay\n\
+             uwb-3  waiting  Release\n\
+             uwb-5  epic, 1 of 2 closed  Phase 1\n\
+             1 closed near them\n"
+        );
+        let near: ProjectGraph = rig
+            .run(&["--json", "project", "graph", "uwb", "--hops", "0"])
+            .json();
+        let ids: Vec<String> = near.tasks.iter().map(|t| t.id.to_string()).collect();
+        assert_eq!(ids, ["uwb-2"]);
+        assert_eq!(
+            rig.run(&["project", "graph", "uwb", "--frontier", "deferred"])
+                .out(),
+            "no tasks\n"
+        );
+        assert_eq!(
+            rig.run(&["project", "graph", "nope"]).code(),
+            ExitCode::NotFound
+        );
+    }
+
+    #[test]
+    fn a_graph_says_why_a_count_may_be_low() {
+        let said = |cut: &[&str]| {
+            let mut graph = serde_json::json!({ "project": "uwb", "links": [], "tasks": [{
+                "id": "uwb-1", "title": "Relay", "kind": "task", "status": "open",
+                "display": "ready", "downstream_open": 2 }] });
+            for field in cut {
+                graph[*field] = true.into();
+            }
+            let mut out = Vec::new();
+            super::lines(&mut out, &serde_json::from_value(graph).unwrap()).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let size = "Open work may be left out at the server's limits.\n";
+        let chain = "A chain through other projects wasn't followed to its end, so a task may hold up more.\n";
+        let closed =
+            "Closed work, and open work past it, may be left out at the server's limits.\n";
+        assert_eq!(said(&[]), "uwb-1  ready  holds up 2  Relay\n");
+        let low = "uwb-1  ready  holds up 2+  Relay\n";
+        assert_eq!(said(&["truncated"]), format!("{low}{size}"));
+        assert_eq!(said(&["chains_truncated"]), format!("{low}{chain}"));
+        assert_eq!(
+            said(&["truncated", "chains_truncated"]),
+            format!("{low}{size}{chain}")
+        );
+        // No count is low for it.
+        assert_eq!(
+            said(&["closed_truncated"]),
+            format!("uwb-1  ready  holds up 2  Relay\n{closed}")
         );
     }
 
