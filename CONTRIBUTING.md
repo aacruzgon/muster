@@ -9,7 +9,7 @@
 3. [Keep real names and addresses out](docs/development/privacy.md#placeholders): in code, docs, commit messages, issues and pull requests, write the placeholders instead of your own hosts, addresses, users and home paths. Your name and email address as a commit's author, and in its sign-off, are fine.
 4. Open a pull request against `main`. The [house style](docs/development/rust-style.md) says how the code and the commit messages should look. The labels, the audit and the Muster task in the template are the maintainer's to fill in.
 
-**CI starts when the maintainer approves it.** GitHub holds the checks on a pull request from outside the project until the maintainer has looked at the change. Nothing is wrong if they say they are waiting for approval.
+**CI starts when the maintainer approves it.** This repository's Actions setting "Require approval for all external contributors" holds the checks on a pull request from outside the project until the maintainer has looked at the change. Nothing is wrong if they say they are waiting for approval.
 
 ## Sign every commit
 
@@ -31,20 +31,30 @@ A sign-off is a line at the end of the commit message, which `git commit -s` wri
 Signed-off-by: Your Name <someone@example.com>
 ```
 
-It certifies the [Developer Certificate of Origin](https://developercertificate.org/), a short text worth reading once. In brief: you wrote the change or otherwise have the right to submit it under this project's licence, and you understand that the contribution and your sign-off are public and kept for good. The name and email address must be those of the commit's author; your GitHub `noreply` address is fine.
+It certifies the [Developer Certificate of Origin](https://developercertificate.org/), a short text worth reading once. In brief: you wrote the change or otherwise have the right to submit it under this project's licence, and you understand that the contribution and your sign-off are public and kept for good. The name and email address must be those of the commit's author; your GitHub `noreply` address is fine. To carry someone else's commit, keep them as its author, keep their sign-off and add your own below it.
 
 **If an AI assistant wrote some of it**, you still sign it off yourself, after reading it: you are the one who answers for it. An agent must never add a `Signed-off-by:` line, since only a person can certify the DCO. This is [the Linux kernel's rule](https://docs.kernel.org/process/coding-assistants.html) too.
 
-CI checks both rules on every commit of a pull request, merge commits included. The repository owner's commits, which the owner's agents make too, and Dependabot's need a signature but no sign-off. To check your branch before you push:
+CI checks both rules on every commit of a pull request, merge commits included. The repository owner's commits, which the owner's agents make too, need a signature but no sign-off, and so do Dependabot's in the pull requests it opens.
+
+The commands below compare your branch with this repository, as the remote `upstream`. In a clone of your fork, `origin` is the fork, so add it once:
 
 ```sh
-python3 -I -B .github/scripts/signoff_check.py --base origin/main
+git remote add upstream https://github.com/aacruzgon/muster.git
+```
+
+To check your branch before you push:
+
+```sh
+git fetch upstream
+python3 -I -B .github/scripts/signoff_check.py --base upstream/main
 ```
 
 To sign and sign off the commits a branch already has, and then update your pull request:
 
 ```sh
-git rebase --signoff -S origin/main
+git fetch upstream
+git rebase --signoff -S upstream/main
 git push --force-with-lease
 ```
 

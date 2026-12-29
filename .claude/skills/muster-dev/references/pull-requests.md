@@ -74,6 +74,7 @@ the `musterd` binary starts it with `muster_testkit::sandbox::Sandbox::command`
 ```sh
 python3 -I -B .github/scripts/privacy_check.py --base origin/main   # what you are about to push
 python3 -I -B .github/scripts/privacy_check.py --text <file>        # the body, and any comment later
+python3 -I -B .github/scripts/signoff_check.py --base origin/main --owner   # every commit is signed
 git push origin HEAD:agent/<name>
 gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> \
   --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" \
@@ -164,8 +165,8 @@ usually a short one of what changed. Only auditors set `audit`; the orchestrator
 4. no must-fix finding is open, and nothing in the report is a decision for the user (if one
    is, ask the user first).
 
-A pull request by anyone but the owner (or Dependabot) also needs the owner's explicit go-ahead in the conversation,
-and is only read, never checked out or run
+A pull request opened by anyone but the owner or Dependabot also needs the owner's explicit go-ahead
+in the conversation, and is only read, never checked out or run
 ([outside pull requests](../../../../docs/development/pull-requests.md#outside-pull-requests)).
 
 Then `gh pr merge <n> --merge` (a merge commit; never squash), or `tools/merge-pr <task>` for a task
