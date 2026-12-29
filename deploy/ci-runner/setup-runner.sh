@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Sets up the four self-hosted runners that run Muster's CI
+# RETIRED: Muster's CI runs on GitHub-hosted runners (README.md). It refuses a public repository.
+#
+# Sets up the four self-hosted runners that ran Muster's CI
 # (.github/workflows/ci.yml) for aacruzgon/muster on the Debian PC, the machine
 # that also runs musterd and SurrealDB; see docs/development/pull-requests.md.
 #
@@ -249,6 +251,11 @@ if "$DRY_RUN"; then
 fi
 
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
+# Anyone's pull request to a public repository could run its own code on a runner registered for it
+# (README.md). Asked with no credentials, GitHub answers 404 for a private one.
+visible="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://api.github.com/repos/$REPO")" || visible=""
+[[ "$visible" == 404 ]] \
+  || die "$REPO is public, or GitHub didn't say (${visible:-no answer}): never run a CI runner for a public repository"
 for file in job-started.sh ci-netns.sh; do
   [[ -f "$SCRIPT_DIR/$file" ]] || die "$file not found next to this script"
 done

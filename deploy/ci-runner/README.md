@@ -1,5 +1,7 @@
 # CI runners
 
+> **Retired.** Muster's CI runs on GitHub-hosted runners ([Pull requests and CI](../../docs/development/pull-requests.md#ci)). The repository is public, so **never register a runner for it**: a stranger's pull request could ask for the runner's labels and run its own code on this machine. The rest of this file describes the setup as it was while the repository was private.
+
 Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on four self-hosted runners on the Debian PC, the machine that also runs `musterd` and SurrealDB. Self-hosted runners use none of the account's Actions minutes. The reasoning behind each part is in the comments of [`setup-runner.sh`](setup-runner.sh).
 
 | | |
@@ -134,10 +136,6 @@ A shared sccache, so that a dependency one runner has built is not built again b
 The PC's disk load varied between the runs (I/O pressure 20 to 70%), so the times are rough. sccache's keys include absolute paths unless `SCCACHE_BASEDIRS` strips them, as its documentation says, so every run above but the first set it. With it, but with a cargo home per runner as now, the crates that miss are the expensive ones: `surrealdb_core` and the crates built on it. With one shared cargo home, the surrealdb family still misses, and the gain is about 10% of a cold build. sccache never caches what dominates `check` anyway: links, proc macros, and clippy's check-only builds, which emit no object code. A runner's kept target directory already spares it the dependencies between jobs, so sccache would help only a runner's first build after a prune or a reset.
 
 It would also add risks. sccache's documentation says that its local disk cache supports one server at a time, and each runner's namespace would run its own. Its source shows what goes wrong: a server reads the cache's index once when it starts, so it doesn't see what the other servers add. When it starts, it deletes their half-written entries, and it evicts entries by its own count alone. Making the cache safe would take one server shared over a Unix socket, which is a new service that every runner depends on.
-
-## Switching to GitHub-hosted runners
-
-Set the repository variable `CI_RUNS_ON` to `"ubuntu-24.04"`, with the quotes (Settings > Secrets and variables > Actions > Variables), and every job runs there; delete it to come back. Do this if the PC will be off for a while: until then, jobs wait for a runner for up to 24 hours and then fail. It needs the account's Actions billing to work again.
 
 ## Operating them
 

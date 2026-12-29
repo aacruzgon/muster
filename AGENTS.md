@@ -87,7 +87,9 @@ read a `SKILL.md` directly if your agent has no skill loader:
   report. Run builds and tests in the foreground (with a timeout) and keep working
   until the pull request is ready or you're blocked on a person.
 - **When the work is done and CI is green**: finish the pull request's body (what and why, the
-  checks, notes for the auditor, any design choice left to the user), run `gh pr ready <n>`, note
+  checks, notes for the auditor, any design choice left to the user), run `gh pr ready <n>`, which
+  starts the required macOS run a draft skips ([macOS](docs/development/pull-requests.md#macos)),
+  fix what fails in it, note
   the pull request's number on your Muster task
   (`echo "PR #<n>" | muster note "$MUSTER_TASK" --kind progress`), report, and stop. **Leave the
   task open**: the orchestrator closes it after the merge. While you wait, `rex-agent` keeps your

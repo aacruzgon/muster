@@ -92,7 +92,7 @@ The job doesn't sign in with your key. It has one of its own, which can do three
 What it runs there is `/opt/muster/p7-gate`, which `deploy/install-pc.sh` installs. If the PC was installed before the script had it, or `deploy/backup/p7-gate` has changed since, run this **on the PC**, in an up-to-date checkout. **sudo.**
 
 ```sh
-sudo bash deploy/install-pc.sh --skip-runners
+sudo bash deploy/install-pc.sh
 ```
 
 Back on the Mac, make the key, unless you have it. It has no passphrase, since the job runs with no one to type one:

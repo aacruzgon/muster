@@ -1,0 +1,145 @@
+# The same gate on macOS: `check-macos` is a required status check on `main`, as ci.yml's `check` is
+# for Linux (docs/development/pull-requests.md, "macOS"). Muster's CLI, rex-agent and the Mac's
+# backup jobs run there, and some code and tests exist only there.
+#
+# It runs on GitHub-hosted Apple Silicon runners: 3 CPUs (M1), 7 GB of memory and, at the least,
+# 14 GB of free disk. No Intel runner is used. ci.yml's comments on the runners, the disk, the cache,
+# the security settings and the concurrency groups hold here too.
+#
+# A draft pull request runs nothing here, since an account gets only 5 macOS jobs at once: marking
+# it ready starts the run (`ready_for_review`). The whole run of a draft is skipped, and GitHub shows
+# a skipped check as passing: before a merge, `check-macos` must say it passed, not that it was
+# skipped (docs/development/pull-requests.md, "The merge rule").
+#
+# A workflow of its own, not jobs in ci.yml, so that marking a pull request ready doesn't run Linux
+# again.
+name: macOS
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  # One rustc, for surrealdb_core, peaks at 6.3 GB of the runner's 7.
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: symbols
+
+jobs:
+  scope:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      backup: ${{ steps.scope.outputs.backup }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # the pull request's merge commit, and main's head to compare it with
+          persist-credentials: false
+      - name: Which checks the changed paths need
+        id: scope
+        run: python3 -I -B .github/scripts/ci_scope.py
+
+  # Clippy, for the code only macOS compiles.
+  lint:
+    needs: scope
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.scope.outputs.rust != 'false' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: .github/scripts/retry-network.sh rustup toolchain install # reads rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  # The tests of tools/, which the Macs run (rex-agent), whatever the pull request changes: scope's
+  # `rust` says nothing about tools/, so a pull request that changes only tools/ still runs them.
+  tools:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rex
+        run: .github/scripts/install-tools.sh rex
+      - name: Tools tests
+        run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
+
+  test:
+    needs: scope
+    if: ${{ !cancelled() && !github.event.pull_request.draft && needs.scope.outputs.rust != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: macos-26
+    timeout-minutes: 100
+    env:
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      NEXTEST_TEST_THREADS: "3" # one per CPU
+      MUSTER_REQUIRE_TOKEN_FD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: .github/scripts/retry-network.sh rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-test
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      - name: Install SurrealDB, age and cargo-nextest
+        run: .github/scripts/install-tools.sh surreal age nextest
+      - name: Test
+        run: cargo nextest run --profile ci --workspace --all-features --locked --partition "slice:$SHARD"
+      # On macOS these also run the tests of the launchd files and the signed launcher, which Linux
+      # skips. The Test step built musterd.
+      - name: Backup tests
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: |
+          MUSTER_MUSTERD_BIN="$PWD/target/debug/musterd" \
+            python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
+          python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
+
+  # The required check for the jobs above.
+  check-macos:
+    needs: [scope, lint, test, tools]
+    if: ${{ always() && !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Every job passed, or had nothing to do
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I -B .github/scripts/required_jobs.py lint=rust test=rust
