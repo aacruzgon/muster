@@ -103,16 +103,16 @@ Ported from [spike P0.1](spikes/p0-1.md) and its audit, to S2 and S3, against `s
 A run against a throwaway server, from the Mac:
 
 ```sh
-python3 -I tests/latency/latency.py measure --server http://100.99.23.103:7171 \
+python3 -I tests/latency/latency.py measure --server http://100.64.0.1:7171 \
   --token "$XDG_CONFIG_HOME/muster/token" --machine mac --project lt01 --project lt02 \
-  --muster target/release/muster --config-home "$XDG_CONFIG_HOME" --pc-ssh acruzgon@192.168.40.89 \
+  --muster target/release/muster --config-home "$XDG_CONFIG_HOME" --pc-ssh me@192.0.2.10 \
   --samples 1000 --warmup 50 --out samples.jsonl
 ```
 
 The idle-gap probe, on the server host, with and without indexed text:
 
 ```sh
-python3 -I tests/latency/latency.py gaps --server http://100.99.23.103:7191 \
+python3 -I tests/latency/latency.py gaps --server http://100.64.0.1:7191 \
   --token run/pc.token --machine pc --project lt51 --project lt52 \
   --server-log run/musterd.log --pc-ssh local --out gaps.jsonl
 python3 -I tests/latency/latency.py gaps ... --gaps 200 --plain

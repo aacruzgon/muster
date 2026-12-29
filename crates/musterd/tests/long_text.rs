@@ -57,7 +57,7 @@ async fn app() -> Option<(ScratchServer, Router)> {
     let store = start_store(options, backoff).await.unwrap();
     let state = tempfile::tempdir().unwrap();
     let text = format!(
-        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"acruzdebian\"]\n\
+        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"host-a\"]\n\
          machine_tokens = \"{}\"\ndatabase_url = \"ws://{}\"\ndatabase_user = \"musterd\"\n\
          notifier_cursor = \"{}\"\n",
         state.path().join("machine-tokens.toml").display(),
@@ -67,7 +67,7 @@ async fn app() -> Option<(ScratchServer, Router)> {
     let config = Config::parse(&text, Path::new("musterd.toml"), None).unwrap();
     let peers = FixedPeers::new().with(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        "acruzdebian",
+        "host-a",
         Some(UserId(1001)),
     );
     let tokens = MachineTokens::new([("debian".parse().unwrap(), TokenHash::of("debian-token"))]);

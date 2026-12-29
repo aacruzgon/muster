@@ -2,7 +2,7 @@
   ◆ 2 need you     overview › mus-74
 
  ✓ mus-74  K11: the notices contract
-    closed · done   p1   contract   lane:core   phase:3   epic mus-70 Phase 3   16:12 today   evidence: 4 of 7 rungs   created by mac:alancruz-ad
+    closed · done   p1   contract   lane:core   phase:3   epic mus-70 Phase 3   16:12 today   evidence: 4 of 7 rungs   created by mac:orch-ad
 
  BRIEF b: the whole task ──────────────────────────────────────── │PROVENANCE how this is backed ────────────────────────────── │LINKS ───────────────────────────────────
  The notices contract (docs/notices.md, ADR 0006): in             │                                                             │parent      ◌ mus-70 Phase 3
@@ -11,7 +11,7 @@
  the /v1 operations and views; openapi.yaml regenerated. Label:   │4 Muster saw · 1 an agent's word · 2 not recorded (CI, merg… │relates     ✓ mus-77 ADR 0006: notices a…
  contract.                                                        │                                                             │relates     ✓ mus-80 Audit PR #66: K11: …
                                                                   │ ● created                                        rev 1 · p1 │
- ACCEPTANCE 5· who says it is met ─────────────────────────────── │   11:02 · mac:alancruz-ad                     Muster saw it │CLAIMS epoch · agent · end ──────────────
+ ACCEPTANCE 5· who says it is met ─────────────────────────────── │   11:02 · mac:orch-ad                         Muster saw it │CLAIMS epoch · agent · end ──────────────
  ◌ NoticeKind: holder kinds                 claimed · report only │ ● claimed, epoch 1                                          │1  mac:k11-contract   12:40–14:31 expired
  ◌ Subscription keyed by agent              claimed · report only │   12:40 · mac:k11-contract                    Muster saw it │1  mac:k11-contract    14:48–16:12 closed
  ◌ inbox Store methods, MemStore            claimed · report only │ ● lease expired                            renewals stopped │held 3h15m · lapsed 17m
@@ -29,7 +29,7 @@
  NOTES 5· newest first ────────────────────────────────────────── │ ● audit mus-80: closed done             a linked audit task │
  15:58  finding   Re-audit: no must-fix left.                     │   16:05 · debian:pr66-audit                   Muster saw it │
  15:41  finding   F1 must-fix: Subscription key.                  │ ● closed done                                               │
- 15:20  report    PR #66 opened: 4 commits on agent/k11           │   16:12 · mac:alancruz-ad                     Muster saw it │
+ 15:20  report    PR #66 opened: 4 commits on agent/k11           │   16:12 · mac:orch-ad                         Muster saw it │
  14:49  progress  revived after the lid; resuming                 │ ● unblocked mus-88                                the links │
  13:40  progress  core types done, store next                     │   16:12 · musterd                             Muster saw it │
                                                                   │                                                             │

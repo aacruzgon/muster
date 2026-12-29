@@ -92,7 +92,7 @@ impl Rig {
             &config,
             format!(
                 "bind = \"127.0.0.1:7070\"\n\
-                 allowed_peers = [\"alans-macbook-pro\"]\n\
+                 allowed_peers = [\"host-b\"]\n\
                  machine_tokens = \"{}\"\n\
                  database_url = \"ws://{address}\"\n\
                  database_user = \"musterd\"\n",

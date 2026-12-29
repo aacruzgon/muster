@@ -35,7 +35,7 @@
                                                           │    no claim · last held web-7, released 17:35
  HOW MUSTER KNOWS ─────────────────────────────────────── │   + 1 finished · build-box:web-seo · last seen Dec 13    e
  orchestrator     no launcher, not a person, a view or a  │
-                  reporter; subscribed to a task notice   │ paused  uwb · 2 ready · no worker's claim · its 1st mac:alancruz-ad quiet since Dec 9    e
+                  reporter; subscribed to a task notice   │ paused  uwb · 2 ready · no worker's claim · its 1st mac:orch-ad quiet since Dec 9    e
  current          seen ≤ 10 m, or 1st of active work      │
  its projects     subscriptions; a worker's: its claim    │ idle workers 2 · ready queue 9 · workers on build-box 5, on mac 5 · an orchestrator may answer for several
                   or its newest task by updated_at        │

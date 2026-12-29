@@ -2483,7 +2483,7 @@ mod tests {
         client(&server)
             .write_empty_with_query::<()>(
                 Method::Delete,
-                "/subscriptions/mac:alancruz-ad",
+                "/subscriptions/mac:orch-ad",
                 &[("project", "uwb")],
             )
             .unwrap();
@@ -2492,7 +2492,7 @@ mod tests {
         for s in &seen {
             assert_eq!(
                 (s.method.as_str(), s.target.as_str()),
-                ("DELETE", "/v1/subscriptions/mac:alancruz-ad?project=uwb")
+                ("DELETE", "/v1/subscriptions/mac:orch-ad?project=uwb")
             );
             assert!(!s.headers.contains_key("content-type"));
         }

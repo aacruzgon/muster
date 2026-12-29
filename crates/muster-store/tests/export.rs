@@ -132,7 +132,7 @@ async fn seed_projects<S: Store>(store: &S, clock: &mut SeedClock) {
                 &key("web"),
                 RepoMatch::Path {
                     machine: "mac".parse().unwrap(),
-                    path: "/Users/alancruz/web".to_owned(),
+                    path: "/Users/me/web".to_owned(),
                 },
                 &rsp,
             )

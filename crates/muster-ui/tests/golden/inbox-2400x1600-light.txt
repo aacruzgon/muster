@@ -18,7 +18,7 @@
  ◆ blocked on person     orchestrator   it can't decide it (names y… answer, unblock   no         QUEUE          │ mac:human                                            21
  ◆ question for you      you            at once: only you may answer decision answer   no         QUEUE          │ mac:uwb-fw-ota                                        2
  ◆ run breached          orchestrator   a gate was gone around       look, then close  no         QUEUE          │ debian:codex-c4-run                                   1
- ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │ mac:alancruz-ad                                       0
+ ● health fail           both           at once, unless quiet        muster doctor     1 h        INTERRUPT      │ mac:orch-ad                                           0
  ▲ health warn           orchestrator   still warn at your next look schedule          yes        QUEUE          │ mac:r4-notifier                                       0
  ✕ expired               orchestrator   twice in 6 h, same task      look at the work… yes        QUEUE          │ push target and last push per agent: not available yet
  ● orchestrator silent   UI rule        10 m silent with work waiti… open its pane     no         INTERRUPT      │ · the API keeps them the agent's own (DESIGN.md §8,

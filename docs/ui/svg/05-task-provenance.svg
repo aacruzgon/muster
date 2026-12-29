@@ -94,7 +94,7 @@
 <circle cx="998.0" cy="156.8" r="17" fill="var(--ann)"/>
 <text x="998.0" y="164.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
 <text x="14.0" y="216.0" class="m fg2 b" text-anchor="start">BRIEF</text>
-<text x="98.0" y="216.0" class="m fg3" text-anchor="start">by mac:alancruz-ad · from roadmap K11</text>
+<text x="98.0" y="216.0" class="m fg3" text-anchor="start">by mac:orch-ad · from roadmap K11</text>
 <line x1="630.0" y1="210.0" x2="798.0" y2="210.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
 <text x="14.0" y="255.2" class="m fg2" text-anchor="start">The notices contract (docs/notices.md, ADR 0006): in</text>
 <text x="14.0" y="283.2" class="m fg2" text-anchor="start">muster-core, NoticeKind with the holder kinds, a</text>
@@ -181,7 +181,7 @@
 <line x1="870.0" y1="332.4" x2="870.0" y2="396.4" stroke="var(--line2)" stroke-width="2.5" stroke-linecap="butt"/>
 <circle cx="870.0" cy="332.4" r="10" fill="var(--fg)"/>
 <text x="900.0" y="334.4" class="s fg" text-anchor="start" style="font-size:21px;font-weight:650;">created</text>
-<text x="900.0" y="359.4" class="s fg2" text-anchor="start" style="font-size:18px;">11:02 · mac:alancruz-ad</text>
+<text x="900.0" y="359.4" class="s fg2" text-anchor="start" style="font-size:18px;">11:02 · mac:orch-ad</text>
 <text x="1718.0" y="334.4" class="s fg3" text-anchor="end" style="font-size:17px;">rev 1 · from roadmap K11</text>
 <text x="1718.0" y="359.4" class="s fg3" text-anchor="end" style="font-size:16px;font-weight:600;">Muster saw it</text>
 <line x1="870.0" y1="396.4" x2="870.0" y2="460.4" stroke="var(--line2)" stroke-width="2.5" stroke-linecap="butt"/>
@@ -240,13 +240,13 @@
 <rect x="860.0" y="898.4" width="20.0" height="20.0" rx="3" fill="var(--pane)" stroke="var(--fg)" stroke-width="2.5"/>
 <path d="M866.1,908.4 L868.7,911.1 L873.9,905.3" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="900.0" y="910.4" class="s fg" text-anchor="start" style="font-size:21px;font-weight:650;">merged 8e41d07</text>
-<text x="900.0" y="935.4" class="s fg2" text-anchor="start" style="font-size:18px;">16:10 · mac:alancruz-ad</text>
+<text x="900.0" y="935.4" class="s fg2" text-anchor="start" style="font-size:18px;">16:10 · mac:orch-ad</text>
 <text x="1718.0" y="910.4" class="s fg3" text-anchor="end" style="font-size:17px;">merge=8e41d07</text>
 <text x="1718.0" y="935.4" class="s fg" text-anchor="end" style="font-size:16px;font-weight:600;">recorded</text>
 <line x1="870.0" y1="972.4" x2="870.0" y2="1036.4" stroke="var(--line2)" stroke-width="2.5" stroke-linecap="butt"/>
 <circle cx="870.0" cy="972.4" r="10" fill="var(--fg)"/>
 <text x="900.0" y="974.4" class="s fg" text-anchor="start" style="font-size:21px;font-weight:650;">closed done</text>
-<text x="900.0" y="999.4" class="s fg2" text-anchor="start" style="font-size:18px;">16:12 · mac:alancruz-ad</text>
+<text x="900.0" y="999.4" class="s fg2" text-anchor="start" style="font-size:18px;">16:12 · mac:orch-ad</text>
 <text x="1718.0" y="974.4" class="s fg3" text-anchor="end" style="font-size:17px;">--evidence pr=66,merge=…</text>
 <text x="1718.0" y="999.4" class="s fg3" text-anchor="end" style="font-size:16px;font-weight:600;">Muster saw it</text>
 <circle cx="870.0" cy="1036.4" r="10" fill="var(--fg)"/>
@@ -381,15 +381,15 @@
 <text x="616.0" y="1436.8" class="m alarm" text-anchor="start">push failed (Mac asleep) · read from inbox 14:49</text>
 <text x="14.0" y="1467.6" class="m fg3" text-anchor="start">14:31</text>
 <text x="112.0" y="1467.6" class="m fg" text-anchor="start">expired         </text>
-<text x="336.0" y="1467.6" class="m fg2" text-anchor="start">mac:alancruz-ad     </text>
+<text x="336.0" y="1467.6" class="m fg2" text-anchor="start">mac:orch-ad     </text>
 <text x="616.0" y="1467.6" class="m fg3" text-anchor="start">rex push ok · orchestrator waited for a revive</text>
 <text x="14.0" y="1498.4" class="m fg3" text-anchor="start">16:12</text>
 <text x="112.0" y="1498.4" class="m fg" text-anchor="start">closed          </text>
-<text x="336.0" y="1498.4" class="m fg2" text-anchor="start">mac:alancruz-ad     </text>
+<text x="336.0" y="1498.4" class="m fg2" text-anchor="start">mac:orch-ad     </text>
 <text x="616.0" y="1498.4" class="m fg3" text-anchor="start">rex push ok</text>
 <text x="14.0" y="1529.2" class="m fg3" text-anchor="start">16:12</text>
 <text x="112.0" y="1529.2" class="m fg" text-anchor="start">ready ×2        </text>
-<text x="336.0" y="1529.2" class="m fg2" text-anchor="start">mac:alancruz-ad     </text>
+<text x="336.0" y="1529.2" class="m fg2" text-anchor="start">mac:orch-ad     </text>
 <text x="616.0" y="1529.2" class="m fg3" text-anchor="start">mus-88 and mus-93 became claimable · batched in one push</text>
 <circle cx="2362.0" cy="1176.0" r="17" fill="var(--ann)"/>
 <text x="2362.0" y="1183.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>

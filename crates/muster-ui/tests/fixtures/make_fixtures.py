@@ -271,7 +271,7 @@ def agents(on_you):
     seen a minute ago: the first responder), the workers rex-agent started, each holding
     its claim, the ones that asked you and released, you, and the view itself. No worker
     is idle, as today, when rex-agent spawns each with a task."""
-    out = [agent("mac:alancruz-ad", "claude", 1, model="opus 5.5"),
+    out = [agent("mac:orch-ad", "claude", 1, model="opus 5.5"),
            agent("mac:human", "human", 180),
            agent("mac:muster-ui", "other", 0)]
     for tid, _title, aid, _claimed, _left, notes in CLAIMS:
@@ -338,7 +338,7 @@ def task_view(needs):
     d = next(d for d in snap["details"] if d["task"]["id"] == "mus-88")
     t = d["task"]
     t["body"] = TASK_BODY
-    t["created_by"] = "mac:alancruz-ad"
+    t["created_by"] = "mac:orch-ad"
     t["report"] = TASK_REPORT
     t["labels"] = ["lane:ui", "phase:3"]
     t["acceptance"] = ["`cargo test -p muster-ui` passes", "a code span never looks like a **warning**"]
@@ -382,7 +382,7 @@ def since_you_left(needs):
         who = CLOSERS[i % len(CLOSERS)]
         event(t["id"], agent(who), "claimed", done - timedelta(minutes=40), {"status": "open"}, claimed)
         event(t["id"], agent(who), "note_added", done - timedelta(minutes=18))
-        event(t["id"], agent("mac:alancruz-ad"), "closed", done, claimed, {"status": "closed"})
+        event(t["id"], agent("mac:orch-ad"), "closed", done, claimed, {"status": "closed"})
         if i % 3 == 0:
             t["report"] = f"Merged as PR #{60 + i}; CI green, audit clean."
     # The claims held now: each claimed, and its notes; mus-88's lease lapsed while the
@@ -413,7 +413,7 @@ def since_you_left(needs):
         t = tasks[tid]
         t["created_at"] = ts(at)
         t["updated_at"] = ts(at)
-        event(tid, agent("mac:alancruz-ad"), "created", at, None, {"status": "open"})
+        event(tid, agent("mac:orch-ad"), "created", at, None, {"status": "open"})
     for tid in history:
         last = max(e["at"] for e in history[tid])
         if tid in tasks and tasks[tid]["updated_at"] < last:
@@ -476,7 +476,7 @@ def since_you_left(needs):
         'muster_inbox_unread{agent="mac:human"} 21',
         'muster_inbox_unread{agent="mac:uwb-fw-ota"} 2',
         'muster_inbox_unread{agent="debian:codex-c4-run"} 1',
-        'muster_inbox_unread{agent="mac:alancruz-ad"} 0',
+        'muster_inbox_unread{agent="mac:orch-ad"} 0',
         'muster_inbox_unread{agent="mac:r4-notifier"} 0',
     ]) + "\n"
     return snap
@@ -619,7 +619,7 @@ def procedure(project, name, version, steps):
     if name == "pr":
         definition.update(head="head", on_new_head="ci")
     return {"project": project, "name": name, "version": version, "definition": definition,
-            "defined_by": "mac:alancruz-ad", "defined_at": ts(ago(days=9))}
+            "defined_by": "mac:orch-ad", "defined_at": ts(ago(days=9))}
 
 
 def run(at, rounds, since, evidence=(), head=None, name="pr", version=3, **more):
@@ -646,7 +646,7 @@ def question(n, by, to, minutes, text, options=(), answer=None):
 def procedures_world(graph):
     snap = json.loads(json.dumps(graph))
     tasks = {t["id"]: t for t in snap["tasks"]}
-    orch, k12, c4 = "mac:alancruz-ad", "debian:k12-agents", "debian:codex-c4-run"
+    orch, k12, c4 = "mac:orch-ad", "debian:k12-agents", "debian:codex-c4-run"
     snap["procedures"] = [procedure("mus", "pr", 3, PR_STEPS), procedure("uwb", "pr", 1, PR_STEPS),
                           procedure("gfs", "release", 1, RELEASE_STEPS)]
 
@@ -832,7 +832,7 @@ def detail_world(base, focus):
                acceptance=["NoticeKind: holder kinds", "Subscription keyed by agent",
                            "inbox Store methods, MemStore", "listInbox, markInboxRead, push",
                            "openapi.yaml regenerated"],
-               created_at=ts(at_clock(11, 2)), created_by="mac:alancruz-ad", claim_epoch=1)
+               created_at=ts(at_clock(11, 2)), created_by="mac:orch-ad", claim_epoch=1)
     close("mus-74", "mac:k11-contract", at_clock(16, 12),
           "K11 done. NoticeKind, Notice, PushTarget in core; Store notice methods declared, MemStore follows "
           "them; 4 /v1 ops with views; openapi.yaml regenerated; muster schema inbox and push. 212 tests pass. "
@@ -847,8 +847,8 @@ def detail_world(base, focus):
                  {"kind": "blocks", "from": "mus-74", "to": "mus-93"},
                  {"kind": "relates_to", "from": "mus-74", "to": "mus-77"}]
     w = "mac:k11-contract"
-    event("mus-74", "mac:alancruz-ad", "created", at_clock(11, 2), None, {"status": "open"})
-    event("mus-74", "mac:alancruz-ad", "linked", at_clock(11, 3))
+    event("mus-74", "mac:orch-ad", "created", at_clock(11, 2), None, {"status": "open"})
+    event("mus-74", "mac:orch-ad", "linked", at_clock(11, 3))
     event("mus-74", w, "claimed", at_clock(12, 40), {"status": "open"}, held(w, 1))
     add_note("mus-74", w, "progress", "core types done, store next", at_clock(13, 40))
     event("mus-74", "reaper", "expired", at_clock(14, 31), held(w, 1), {"status": "open"})
@@ -858,10 +858,10 @@ def detail_world(base, focus):
     add_note("mus-74", "debian:pr66-audit", "finding", "F1 must-fix: Subscription key. Fixed on the branch.",
              at_clock(15, 41))
     add_note("mus-74", "debian:pr66-audit", "finding", "Re-audit: no must-fix left.", at_clock(15, 58))
-    event("mus-74", "mac:alancruz-ad", "closed", at_clock(16, 12), held(w, 1), {"status": "closed", "outcome": "done"})
+    event("mus-74", "mac:orch-ad", "closed", at_clock(16, 12), held(w, 1), {"status": "closed", "outcome": "done"})
     # The audit task: claimed, closed at 16:05, and a note 20 s later moves its last change.
     a80 = "debian:pr66-audit"
-    event("mus-80", "mac:alancruz-ad", "created", at_clock(15, 24), None, {"status": "open"})
+    event("mus-80", "mac:orch-ad", "created", at_clock(15, 24), None, {"status": "open"})
     event("mus-80", a80, "claimed", at_clock(15, 26), {"status": "open"}, held(a80, 1))
     event("mus-80", a80, "closed", at_clock(16, 5), held(a80, 1), {"status": "closed", "outcome": "done"})
     add_note("mus-80", a80, "report", "No must-fix left after the re-audit.", at_clock(16, 5) + timedelta(seconds=20))
@@ -875,7 +875,7 @@ def detail_world(base, focus):
     event("mus-88", r4, "claimed", start, {"status": "open"}, held(r4, 1))
     add_note("mus-88", r4, "progress", "Read ADR 0004 and 0006; starting the reader.", start + timedelta(minutes=1))
     add_note("mus-88", r4, "question", "Batch window 5 s per recipient?", at_clock(15, 22))
-    add_note("mus-88", "mac:alancruz-ad", "progress", "Yes: 5 s per recipient.", at_clock(15, 23))
+    add_note("mus-88", "mac:orch-ad", "progress", "Yes: 5 s per recipient.", at_clock(15, 23))
     add_note("mus-88", r4, "progress",
              "Plan:\n\n- [x] feed reader with overlap and delivered set\n- [x] notice write once (notice_once), "
              "batching\n- [x] holder notices from the claim\n- [ ] push adapters: rex, webhook (HMAC)\n"
@@ -908,7 +908,7 @@ def detail_world(base, focus):
             event(tid, "reaper", "expired", claimed + timedelta(minutes=70), held(who, 1), {"status": "open"})
             event(tid, who, "revived", claimed + timedelta(minutes=80), {"status": "open"}, held(who, 1))
         add_note(tid, who, "report", f"PR #{pr} ready", done - timedelta(minutes=30))
-        event(tid, "mac:alancruz-ad", "closed", done, held(who, 1), {"status": "closed", "outcome": "done"})
+        event(tid, "mac:orch-ad", "closed", done, held(who, 1), {"status": "closed", "outcome": "done"})
         if audited:
             a = tasks[f"mus-{21 + i}"]
             a.update(title=f"Audit PR #{pr}: closed work", labels=["audit"])
@@ -1012,8 +1012,8 @@ def agents_world():
         watching(agent("mac:orchestrator", "claude", 1, model="opus 5.5", first_days=1), "app", "web"),
         watching(agent("build-box:orchestrator", "claude", 3, model="opus 5.5", first_days=3), "ops", "web"),
         # Other sessions: quiet, their subscriptions outliving them; the first is `uwb`'s.
-        watching(agent("mac:alancruz-ad", "claude", 5 * 24 * 60, model="opus 5.5", first_days=20), "uwb"),
-        watching(agent("mac:alancruz-7f", "claude", 3 * 24 * 60, model="opus 5.5", first_days=4), "app"),
+        watching(agent("mac:orch-ad", "claude", 5 * 24 * 60, model="opus 5.5", first_days=20), "uwb"),
+        watching(agent("mac:orch-7f", "claude", 3 * 24 * 60, model="opus 5.5", first_days=4), "app"),
         watching(agent("build-box:night-run", "codex", 4 * 24 * 60, model="gpt-5.6", first_days=5), "ops"),
         watching(agent("mac:human", "human", 38, first_days=40)),
         watching(agent("mac:muster-ui", "other", 0, first_days=30)),

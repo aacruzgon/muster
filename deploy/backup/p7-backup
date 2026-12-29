@@ -99,6 +99,25 @@ class Config:
     surreal_bin: str
 
 
+def ssh_host_from(path: Path) -> str:
+    """The PC as ssh takes it, from the one-line file the user writes at install. The job's
+    LaunchAgent sets no MUSTER_P7_SSH, so this is where it finds the PC."""
+    try:
+        host = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        host = ""
+    except (OSError, UnicodeDecodeError) as err:
+        raise P7Error(f"can't read {path}: {err}") from err
+    if not host:
+        raise P7Error(
+            f"no SSH name for the PC: write it to {path}, such as me@host-a, or set "
+            "MUSTER_P7_SSH (docs/runbook.md, \"Install the P7 job\", step 6)"
+        )
+    if len(host.split()) != 1:
+        raise P7Error(f"{path} must hold one SSH name, such as me@host-a, and nothing else")
+    return host
+
+
 def load_config(env: dict[str, str] | None = None) -> Config:
     source = os.environ if env is None else env
     home = Path(source.get("HOME") or str(Path.home()))
@@ -113,9 +132,9 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         return path
 
     pinned = home / ".local" / "opt" / "muster" / "surreal-4.0.1"
-    host = get("MUSTER_P7_SSH", "acruzgon@acruzdebian")
+    host = get("MUSTER_P7_SSH", "") or ssh_host_from(home / ".config" / "muster" / "p7-ssh")
     if host.startswith("-"):
-        raise P7Error(f"MUSTER_P7_SSH can't start with '-' (got {host!r})")
+        raise P7Error(f"the PC's SSH name can't start with '-' (got {host!r})")
     return Config(
         p7_dir=local("MUSTER_P7_DIR", Path("/Volumes/P7/backups/muster")),
         state_dir=local("MUSTER_P7_STATE_DIR", home / ".local" / "state" / "muster-p7"),

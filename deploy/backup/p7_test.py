@@ -303,6 +303,7 @@ class Rig(unittest.TestCase):
             "HOME": str(self.root / "mac"),
             "MUSTER_P7_DIR": str(self.dest),
             "MUSTER_P7_STATE_DIR": str(self.root / "state"),
+            "MUSTER_P7_SSH": "me@host-a",
             "MUSTER_P7_SSH_BIN": str(ssh),
             "MUSTER_P7_SSH_KEY": str(key_file),
             "MUSTER_P7_SECURITY_BIN": str(security),
@@ -1082,6 +1083,41 @@ class PruneTests(unittest.TestCase):
         )
         for name in kept + ["muster-20200202T000000Z.surql.zst.age"]:
             self.assertTrue(os.path.lexists(self.dir / name), name)
+
+
+class SshHostTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.env = {"HOME": tmp.name}
+        self.file = Path(tmp.name) / ".config" / "muster" / "p7-ssh"
+        self.file.parent.mkdir(parents=True)
+
+    def test_the_file_names_the_pc_when_the_environment_does_not(self) -> None:
+        self.file.write_text("me@host-a\n")
+        self.assertEqual(p7.load_config(self.env).ssh_host, "me@host-a")
+        self.env["MUSTER_P7_SSH"] = " "
+        self.assertEqual(p7.load_config(self.env).ssh_host, "me@host-a")
+        self.env["MUSTER_P7_SSH"] = "me@host-b"
+        self.assertEqual(p7.load_config(self.env).ssh_host, "me@host-b")
+
+    def test_with_neither_it_says_where_to_write_the_name(self) -> None:
+        for make in (lambda: None, lambda: self.file.write_text("\n")):
+            make()
+            with self.assertRaises(p7.P7Error) as caught:
+                p7.load_config(self.env)
+            self.assertIn(str(self.file), str(caught.exception))
+            self.assertIn("MUSTER_P7_SSH", str(caught.exception))
+
+    def test_a_file_that_is_not_one_name_is_refused(self) -> None:
+        for text in ("me@host-a me@host-b", "me@host-a\n# the PC\n", "-oProxyCommand=x"):
+            with self.subTest(text=text):
+                self.file.write_text(text)
+                with self.assertRaises(p7.P7Error):
+                    p7.load_config(self.env)
+        self.file.write_bytes(b"\xff\xfe")
+        with self.assertRaises(p7.P7Error):
+            p7.load_config(self.env)
 
 
 class PlistTests(unittest.TestCase):

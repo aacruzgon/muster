@@ -1360,9 +1360,9 @@ mod tests {
     use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, RngSeed};
 
     const FULL: &str = r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
-machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b", "host-a"]
+machine_tokens = "/home/me/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
 notifier_batch = "PT10S"
@@ -1548,13 +1548,13 @@ lease = "PT20M"
         assert_eq!(
             c.peer_check,
             PeerCheck::Tailscale {
-                bind: "100.99.23.103:7070".parse().unwrap(),
-                allowed_peers: vec!["alans-macbook-pro".into(), "acruzdebian".into()],
+                bind: "100.64.0.1:7070".parse().unwrap(),
+                allowed_peers: vec!["host-b".into(), "host-a".into()],
             }
         );
         assert_eq!(
             c.machine_tokens,
-            Path::new("/home/acruzgon/.local/state/musterd/machine-tokens.toml")
+            Path::new("/home/me/.local/state/musterd/machine-tokens.toml")
         );
         assert_eq!(c.database_url, "ws://127.0.0.1:8000");
         assert_eq!(c.database_user, "musterd");
@@ -1798,7 +1798,7 @@ lease = "PT20M"
 
     #[test]
     fn no_allowed_peer_is_refused() {
-        let text = FULL.replace(r#"["alans-macbook-pro", "acruzdebian"]"#, "[]");
+        let text = FULL.replace(r#"["host-b", "host-a"]"#, "[]");
         assert!(matches!(parse(&text), Err(ConfigError::NoAllowedPeers)));
     }
 
@@ -1806,22 +1806,22 @@ lease = "PT20M"
     fn only_an_ipv4_socket_address_is_a_bind() {
         for bind in [
             "[fd7a::1]:7070",
-            "\"100.99.23.103\"",
+            "\"100.64.0.1\"",
             "7070",
-            "\"acruzdebian:7070\"",
+            "\"host-a:7070\"",
         ] {
-            let text = FULL.replace("\"100.99.23.103:7070\"", bind);
+            let text = FULL.replace("\"100.64.0.1:7070\"", bind);
             let err = parse(&text).unwrap_err();
             assert!(matches!(err, ConfigError::Parse { .. }), "{bind}: {err:?}");
         }
-        let v6 = FULL.replace("\"100.99.23.103:7070\"", "\"[fd7a::1]:7070\"");
+        let v6 = FULL.replace("\"100.64.0.1:7070\"", "\"[fd7a::1]:7070\"");
         assert!(matches!(parse(&v6), Err(ConfigError::Parse { .. })));
     }
 
     #[test]
     fn a_bind_outside_the_tailnet_is_refused_when_the_file_is_read() {
         for bad in ["0.0.0.0:7070", "192.168.1.20:7070", "1.2.3.4:7070"] {
-            let text = FULL.replace("100.99.23.103:7070", bad);
+            let text = FULL.replace("100.64.0.1:7070", bad);
             let err = parse(&text).unwrap_err();
             let ConfigError::BindAddress(BindAddressError(ip)) = err else {
                 panic!("{bad}: {err:?}");
@@ -1831,7 +1831,7 @@ lease = "PT20M"
                 bad.split(':').next().unwrap().parse::<Ipv4Addr>().unwrap()
             );
         }
-        let local = FULL.replace("100.99.23.103:7070", "127.0.0.1:0");
+        let local = FULL.replace("100.64.0.1:7070", "127.0.0.1:0");
         assert_eq!(parse(&local).unwrap().peer_check.bind().unwrap().port(), 0);
     }
 
@@ -1846,7 +1846,7 @@ lease = "PT20M"
         let local =
             |settings: &str| parse_peer_check(&format!("peer_check = \"local\"\n{settings}"));
         assert!(matches!(local(""), Err(ConfigError::NoLocalListener)));
-        for ip in ["0.0.0.0", "127.0.0.2", "100.99.23.103", "10.8.0.1"] {
+        for ip in ["0.0.0.0", "127.0.0.2", "100.64.0.1", "10.8.0.1"] {
             assert!(matches!(
                 local(&format!("bind = \"{ip}:7070\"")),
                 Err(ConfigError::LocalBind(addr)) if addr.to_string() == ip
@@ -1943,7 +1943,7 @@ lease = "PT20M"
     fn the_address_check_at_the_range_edges() {
         for (ip, ok) in [
             ("100.64.0.0", true),
-            ("100.99.23.103", true),
+            ("100.64.0.1", true),
             ("100.127.255.255", true),
             ("100.63.255.255", false),
             ("100.128.0.0", false),
@@ -2014,7 +2014,7 @@ lease = "PT20M"
         ));
         // The configuration's own path is expanded with the same rule.
         let text = FULL.replace(
-            "/home/acruzgon/.local/state/musterd/machine-tokens.toml",
+            "/home/me/.local/state/musterd/machine-tokens.toml",
             "~/.local/state/musterd/machine-tokens.toml",
         );
         assert_eq!(

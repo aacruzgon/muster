@@ -574,7 +574,7 @@ rex-agent spawn --task muster-15 --name audit-17 -w --role deep             # an
   `other`, and the run keeps the kind chosen (`muster_kind` in `meta.json`). Muster records an
   agent's kind on its requests.
 - **Who orchestrates it (#522):** each worker also runs with `MUSTER_ORCHESTRATOR`, your Muster id
-  (`mac:alancruz-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
+  (`mac:orch-5e`): your `MUSTER_AGENT`, else your session's name, on this machine's name in
   Muster, or, for a `--host` spawn, on the machine you ran it on. `muster agents` shows it, and
   `muster-ui` names you as the worker's orchestrator from it. It is set at spawn and kept in
   `meta.json` (`muster_orchestrator`), so a session renamed later stays under its old name. A

@@ -4,7 +4,7 @@
 
 ## Environment
 
-The PC (`acruzdebian`, Debian 13), `~/.local/opt/surreal-4.0.1/surreal` (`4.0.1 for linux on x86_64`), a scratch server started as `surreal start --user root --pass root-gate-0 --bind 127.0.0.1:18010 surrealkv:/tmp/muster-gate-0/db`, stopped and its directory removed afterwards. Each file was sent as one request to the HTTP `/sql` endpoint as root.
+The PC (`host-a`, Debian 13), `~/.local/opt/surreal-4.0.1/surreal` (`4.0.1 for linux on x86_64`), a scratch server started as `surreal start --user root --pass root-gate-0 --bind 127.0.0.1:18010 surrealkv:/tmp/muster-gate-0/db`, stopped and its directory removed afterwards. Each file was sent as one request to the HTTP `/sql` endpoint as root.
 
 ## The sketch, run twice
 

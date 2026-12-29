@@ -11,7 +11,7 @@ A detail is anything that says who runs Muster, where or on what:
 - paths under a real home directory;
 - the names of other private repositories.
 
-This repository's own `owner/name` on GitHub is public with it and may be written. Some older files still have real details; cleaning them up is a task of its own. Don't copy from them, and use a placeholder in any line you add or change.
+This repository's own `owner/name` on GitHub is public with it and may be written. The files were cleaned of real details in [#1144](https://github.com/aacruzgon/muster/pull/1144). One is left: the labels of this deployment's LaunchAgents, and their plists' file names, hold an account's name, since a rename means reinstalling running jobs. Don't copy it into anything else.
 
 ## Placeholders
 

@@ -125,14 +125,14 @@ fn a_close_with_its_audit_climbs_four_rungs_and_the_worker_vouches_for_the_pr() 
 #[test]
 fn the_task_detail_names_who_created_it() {
     let mut s = fixture("task-detail");
-    let said = "created by mac:alancruz-ad";
+    let said = "created by mac:orch-ad";
     for cols in [48, 200] {
         let shown = text(&s, Focus::Task(id("mus-74")), cols);
         assert!(shown.contains(said), "{cols}: {shown}");
     }
     read_mut(&mut s, "mus-74").events = Some(Vec::new());
     let first = provenance(&s, "mus-74").steps[0].clone();
-    assert_eq!((&*first.what, &*first.who), ("created", "mac:alancruz-ad"));
+    assert_eq!((&*first.what, &*first.who), ("created", "mac:orch-ad"));
 
     let mut old = task_json(&s, "mus-74");
     old.as_object_mut().unwrap().remove("created_by");
@@ -165,12 +165,12 @@ fn an_imported_task_is_not_created_by_its_importer() {
         let first = provenance(&s, "mus-74").steps[0].clone();
         assert_eq!(
             (&*first.what, &*first.who, &*first.detail),
-            ("created", creator, "imported by mac:alancruz-ad")
+            ("created", creator, "imported by mac:orch-ad")
         );
         let shown = text(&s, Focus::Task(id("mus-74")), 130);
         assert!(!shown.contains("created by"), "{shown}");
         assert_eq!(shown.contains("debian:opener"), !creator.is_empty());
-        assert!(shown.contains("imported by mac:alancruz-ad"), "{shown}");
+        assert!(shown.contains("imported by mac:orch-ad"), "{shown}");
     }
     // The longest importer is cut, and never drawn over the step's name.
     let longest = format!("{}:{}", "m".repeat(32), "n".repeat(48));
@@ -264,7 +264,7 @@ fn work_by_its_holder_after_the_audit_makes_the_audit_stale_and_others_dont() {
     add_note(
         &mut s,
         "mus-74",
-        "mac:alancruz-ad",
+        "mac:orch-ad",
         closed + SignedDuration::from_mins(2),
     );
     let p = provenance(&s, "mus-74");
@@ -472,7 +472,7 @@ fn supervision_counts_from_the_claim_and_the_orchestrators_last_act() {
     assert_eq!(t.since_human, SignedDuration::from_mins(161));
     assert_eq!(
         t.orchestrator.as_ref().map(ToString::to_string).as_deref(),
-        Some("mac:alancruz-ad")
+        Some("mac:orch-ad")
     );
     assert!(t.orchestrated.is_some());
     // The orchestrator: the agent with no launcher that answered its question, 15:23.
@@ -501,10 +501,10 @@ fn the_recorded_orchestrator_is_named_and_only_its_acts_count() {
     assert!(text.contains("a non-holder with no launcher"), "{text}");
 
     // Recorded: its own last act, at 15:23, whoever else acted since.
-    let exact = orchestrated_by(Some("mac:alancruz-ad"));
+    let exact = orchestrated_by(Some("mac:orch-ad"));
     let t = touch(&exact);
     assert!(t.recorded);
-    assert_eq!(named(&exact).as_deref(), Some("mac:alancruz-ad"));
+    assert_eq!(named(&exact).as_deref(), Some("mac:orch-ad"));
     assert_eq!(
         t.orchestrated.map(|at| at.to_string()).as_deref(),
         Some("2026-12-08T15:23:00Z")
@@ -618,7 +618,7 @@ fn a_release_by_its_holder_is_released_and_by_another_is_taken_back() {
         event("claimed", "mac:k12-old", at(200)),
         event("released", "mac:k12-old", at(190)),
         event("claimed", "mac:k12-old", at(100)),
-        event("released", "mac:alancruz-ad", at(90)),
+        event("released", "mac:orch-ad", at(90)),
     ];
     let events = d.events.as_mut().unwrap();
     events.splice(0..0, earlier);
@@ -669,7 +669,7 @@ fn the_agent_twin_keeps_the_reading_order() {
 #[test]
 fn an_agent_with_no_claim_and_one_not_listed_still_draw() {
     let s = fixture("agent-detail");
-    let page = text(&s, Focus::Agent("mac:alancruz-ad".parse().unwrap()), 171);
+    let page = text(&s, Focus::Agent("mac:orch-ad".parse().unwrap()), 171);
     assert!(page.contains("holds no claim"), "{page}");
     let page = text(&s, Focus::Agent("mac:nobody".parse().unwrap()), 171);
     assert!(page.contains("not in the agents list"), "{page}");

@@ -1,8 +1,8 @@
  muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                ● live · 2 s  17:42:08
-  ✓ nothing needs you    16 working ready 5 claimed 16 blocked 0 deferred 2 closed today 33 health ok  1st mac:alancruz-ad · 1m
+  ✓ nothing needs you    16 working ready 5 claimed 16 blocked 0 deferred 2 closed today 33 health ok  1st mac:orch-ad · 1m
 
  Nothing needs you.                         │ AGENTS 16 · calm: one line each ───────────────────────────────────────────────────────────────
- checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago
+ checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:orch-ad · claude · active 1m ago
                                             │
  RECEIPT: WHAT WAS CHECKED ──────────────── │ ▌ ◑ mac:uwb-fw-ota                                                                        2m
  ✓ 0 blocked on a person                    │ ▌   uwb-151  OTA image signing for anchor firmware
@@ -13,7 +13,7 @@
  ✓ answers 2 s old              polling /v1 │ ▌   2m  progress lease_expiring seen; checking the pane
  ✓ push to you set · rex       GET /v1/push │ ───────────────────────────────────────────────────────────────────────────────────────────────
  ✓ health watch subscribed     health_watch │ ▌ ◑ debian:d6-peer-modes                                                                 14m
- ✓ first responder active · mac:alancruz-ad │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)
+ ✓ first responder active · mac:orch-ad     │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)
                                             │ ▌   34m progress local mode's socket dir: mode 700 check written
  WHAT WOULD BREAK THE CALM ──────────────── │ ───────────────────────────────────────────────────────────────────────────────────────────────
  · a worker blocks on a person, or asks you │ ▌ ◑ debian:extra-04                                                                      14m

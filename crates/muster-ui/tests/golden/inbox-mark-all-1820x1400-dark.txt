@@ -18,7 +18,7 @@
  ◆ blocked on per… orchestra… it can't decide it (… answer, unbl… no      QUEUE       │ mac:human                              21
  ◆ question for y… you        at once: only you ma… decision ans… no      QUEUE       │ mac:uwb-fw-ota                          2
  ◆ run breached    orchestra… a gate was gone arou… look, then c… no      QUEUE       │ debian:codex-c4-run                     1
- ● health fail     both       at once, unless quiet muster doctor 1 h     INTERRUPT   │ mac:alancruz-ad                         0
+ ● health fail     both       at once, unless quiet muster doctor 1 h     INTERRUPT   │ mac:orch-ad                             0
  ▲ health warn     orchestra… still warn at your n… schedule      yes     QUEUE       │ mac:r4-notifier                         0
  ✕ expired         orchestra… twice in 6 h, same t… look at the … yes     QUEUE       │ push target and last push per agent: not
  ● orchestrator s… UI rule    10 m silent with wor… open its pane no      INTERRUPT   │ available yet · the API keeps them the
