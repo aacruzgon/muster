@@ -10,7 +10,7 @@ use super::sheet::{self, Lines};
 use super::{NARROW_BELOW, Screen, calm_head, own_row, tab_row, too_narrow};
 use crate::canvas::{Canvas, Pen, Target};
 use crate::focus::Focus;
-use crate::keys::{Does, On, Want, may, must};
+use crate::keys::{Does, On, Want, must};
 use crate::markdown::{self, Line};
 use crate::model::{Model, NeedsYou};
 use crate::theme::{Ink, Style};
@@ -19,8 +19,8 @@ use crate::theme::{Ink, Style};
 const KEYS: [Want; 4] = [
     must(Does::Back),
     must(Does::Move).saying("scroll"),
-    may(Does::Pages),
-    may(Does::Ends),
+    must(Does::Pages),
+    must(Does::Ends),
 ];
 
 /// The widest line: past it, words are hard to follow.

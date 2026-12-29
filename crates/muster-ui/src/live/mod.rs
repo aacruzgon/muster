@@ -4970,6 +4970,20 @@ mod tests {
         }
     }
 
+    /// The keys that page a long queue are there for a click however narrow the pane, down to
+    /// where they can't all fit.
+    #[test]
+    fn a_long_queue_has_its_keys_for_a_click_on_a_narrow_pane() {
+        for cols in 25..=60 {
+            let mut view = asked((cols, 24));
+            press(&mut view, 'e');
+            for key in ['f', 'b', 'G', 'g', 'q'] {
+                let there = view.hot.iter().any(|(_, t)| *t == Target::Key(key));
+                assert!(there, "{key} at {cols} columns");
+            }
+        }
+    }
+
     /// Keys read in one turn act as they do one at a time: a page up from past the end is one.
     #[test]
     fn a_page_back_from_the_end_counts_before_a_frame() {
