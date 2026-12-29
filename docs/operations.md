@@ -417,7 +417,7 @@ A unit that the kernel kills at its `MemoryMax=`, or that crashes, is restarted 
 
 ### The watchdog
 
-A timer on another machine, the Mac in this deployment, runs `muster doctor` against the server and tells the user when it fails ([#319](https://github.com/aacruzgon/muster/issues/319), decided by the user on 2026-12-12). It covers what the health timer can't report, `musterd` down, and the whole server host being down, which a systemd `OnFailure=` unit there would miss. It is opt-in, installed for one user with no sudo, on a machine whose `muster` CLI already reaches the server:
+A timer on another machine, the Mac in this deployment, runs `muster doctor` against the server and tells the user when it fails ([#319](https://github.com/aacruzgon/muster/issues/319), decided by the user on 2026-12-12). It covers what the health timer can't report, `musterd` down, and the whole server host being down, which a systemd `OnFailure=` unit there would miss. It is opt-in, installed for one user with no sudo, on a machine whose `muster` CLI already reaches the server.
 
 On macOS it is the LaunchAgent `dev.muster.watchdog`. See what the install would do first:
 

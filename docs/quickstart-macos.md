@@ -147,14 +147,15 @@ Every hour `dev.muster.backup` exports the database to `~/.local/share/muster/ex
 
 To restore one, run these steps in one terminal, each only after the one before it printed its `OK` ([Backup and recovery](backup-and-recovery.md#restore) explains them).
 
-1. Choose the export, with `M` its manifest, and unpack it. Nothing is stopped yet. `R` is the plaintext export, mode 600 in your own temporary directory:
+1. Choose the export, with `M` its manifest, and unpack it. Nothing is stopped yet. `R`, `~/.local/share/muster/restore.surql`, is the plaintext export, mode 600 beside the database; step 5 deletes it, and so does this step if it fails:
 
    ```sh
    M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json
    U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
    export XDG_RUNTIME_DIR=~/.local/run
-   R="$(mktemp)" &&
-     gunzip -c "${M%.manifest.json}.surql.gz" > "$R" &&
+   R=~/.local/share/muster/restore.surql
+   rm -f "$R" &&
+     (umask 077 && gunzip -c "${M%.manifest.json}.surql.gz" > "$R") &&
      echo "UNPACK OK" || { rm -f "$R"; echo "UNPACK FAILED: do not go on"; }
    ```
 
@@ -169,11 +170,11 @@ To restore one, run these steps in one terminal, each only after the one before 
      echo "SET ASIDE OK" || echo "SET ASIDE FAILED: do not go on"
    ```
 
-3. Start an empty database, with its root user, and import the export into it:
+3. Start an empty database, with its root user, and import the export into it. If SurrealDB doesn't answer within about a minute, this fails, and `~/Library/Logs/muster/surreal.log` says why:
 
    ```sh
    launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist &&
-     until curl -fs -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done &&
+     curl -fs -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health &&
      SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
        --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R" &&
      echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
@@ -198,7 +199,31 @@ To restore one, run these steps in one terminal, each only after the one before 
      echo "RESTORE OK" || echo "RESTORE FAILED"
    ```
 
-If step 3 or 4 fails, boot SurrealDB out (`launchctl bootout $U/dev.muster.surreal`), wait for it to stop, and delete the new `~/.local/share/muster/surreal` and the file `$R`. Then do step 1 with another export, and go on from step 3. If step 5 fails, fix what its output names, then run the command that failed and the ones after it. Once the restore works, delete `surreal.before-restore`. The machine token isn't in the database, so it still works.
+**If step 1 or 2 fails,** stop there: `~/.local/share/muster/surreal` is still your live database, so don't delete it. If you give up after step 1, delete `~/.local/share/muster/restore.surql`.
+
+**If step 3 or 4 fails,** and only if step 2 printed `SET ASIDE OK`, boot SurrealDB out (`launchctl bootout $U/dev.muster.surreal`), wait for it to stop, and delete the new `~/.local/share/muster/surreal`. Then do step 1 with another export, and go on from step 3.
+
+**If step 5 fails,** fix what its output names, then run the command that failed and the ones after it.
+
+**To go back to the old database** instead, again only if step 2 printed `SET ASIDE OK`, run this. It keeps the new database as `surreal.failed-restore`, and fails without stopping anything if there is one already:
+
+```sh
+U=gui/$(id -u)
+test -d ~/.local/share/muster/surreal.before-restore && test ! -e ~/.local/share/muster/surreal.failed-restore && {
+  for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
+  while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
+  test ! -e ~/.local/share/muster/surreal || mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.failed-restore
+} &&
+  mv ~/.local/share/muster/surreal.before-restore ~/.local/share/muster/surreal &&
+  rm -f ~/.local/share/muster/restore.surql &&
+  rm -rf ~/.local/state/musterd/search &&
+  launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist &&
+  launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist &&
+  launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist &&
+  echo "GOING BACK OK" || echo "GOING BACK FAILED"
+```
+
+Once Muster works again, delete the copy you don't need, `surreal.before-restore` or `surreal.failed-restore`. The machine token isn't in the database, so it still works.
 
 ## Uninstall
 
