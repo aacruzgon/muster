@@ -155,19 +155,29 @@ musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: st
 The `musterd` that answers on that socket is the live one. An `XDG_RUNTIME_DIR` of your own doesn't lift the refusal, because `/run/user/<uid>` is still looked at. **Never work around the guard:** don't stop the live server, don't touch its socket or lock file, and don't apply the migrations yourself with `surreal sql` or `surreal import`. Give the scratch `musterd` and its admin commands a `HOME` and an `XDG_RUNTIME_DIR` of their own, and run `migrate` in a unit that sees an empty `/run/user/<uid>`:
 
 ```sh
-name=<your-name>
-dir=$(mktemp -d "$HOME/scratch-muster.XXXXXX")   # mode 700; not under /run/user
-mkdir -m 700 "$dir/home" "$dir/run"
-musterd=$PWD/target/debug/musterd                # after `cargo build -p musterd`
+# a name of your own, for the units
+name=my-scratch
+# mode 700, and not under /run/user
+dir=$(mktemp -d "$HOME/scratch-muster.XXXXXX") &&
+  mkdir -m 700 "$dir/home" "$dir/run"
+# built by cargo build -p musterd
+musterd=$PWD/target/debug/musterd
 surreal=$HOME/.local/opt/surreal-4.0.1/surreal
-# Then put musterd.toml and its password files in $dir, start SurrealDB and define the users.
+```
 
+Then put `musterd.toml` and its password files in `$dir`, start SurrealDB and define the users, and migrate:
+
+```sh
 systemd-run --user --wait --pipe --collect --unit="$name-migrate" \
   -p "TemporaryFileSystem=/run/user/$(id -u)" \
   --setenv=HOME="$dir/home" --setenv=XDG_RUNTIME_DIR="$dir/run" \
   --setenv=MUSTER_SURREAL_BIN="$surreal" -- \
   "$musterd" --config "$dir/musterd.toml" admin migrate
+```
 
+When that has worked, start the server:
+
+```sh
 systemd-run --user --collect --unit="$name-musterd" \
   -p "LoadCredential=musterd.pass:$dir/musterd.pass" \
   --setenv=HOME="$dir/home" --setenv=XDG_RUNTIME_DIR="$dir/run" -- \

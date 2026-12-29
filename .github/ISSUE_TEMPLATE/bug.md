@@ -1,11 +1,13 @@
 ---
-name: Alpha bug report
-about: Something went wrong while trying Muster (docs/alpha.md)
-title: "alpha: "
+name: Bug report
+about: Something went wrong with Muster (docs/known-limits.md says what to include)
 labels: ["type: fix"]
 ---
 
 <!--
+A security problem? Don't open an issue: report it privately, at
+https://github.com/aacruzgon/muster/security/advisories/new (SECURITY.md).
+
 Thank you for trying Muster. Never paste a secret: not ~/.config/muster/token, not a *.pass
 file, not a claim token (MUSTER_TOKEN, or "token" in `muster claim --json`). Check what you
 paste; `muster doctor` and the logs don't print them. They can hold host names, user

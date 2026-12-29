@@ -35,8 +35,10 @@ Use these and no others, so that every example reads alike:
 [`.github/scripts/privacy_check.py`](../../.github/scripts/privacy_check.py) looks for such details in what a change **adds**, so what is already here doesn't fail it. In CI it is a step of the required job `links`, and reads the lines a pull request adds, the paths it creates, the messages of its commits, and its title and body. Run it yourself before you push, and on any text before you post it:
 
 ```sh
-python3 -I -B .github/scripts/privacy_check.py --base origin/main   # what the branch adds
-python3 -I -B .github/scripts/privacy_check.py --text body.md       # a body, a comment, a report
+# what the branch adds
+python3 -I -B .github/scripts/privacy_check.py --base origin/main
+# a body, a comment, a report
+python3 -I -B .github/scripts/privacy_check.py --text body.md
 ```
 
 `--base` also reads uncommitted changes to tracked files (`git add` a new file first).
