@@ -34,7 +34,7 @@ Two workflows gate a pull request, both on GitHub-hosted runners, a new virtual 
 - **[`ci.yml`](../../.github/workflows/ci.yml), on Linux** (`ubuntu-24.04`, x64, 4 CPUs), runs on every pull request, drafts included, and on every push to `main`.
 - **[`macos.yml`](../../.github/workflows/macos.yml), on Apple Silicon** (`macos-26`, 3 CPUs), runs on every pull request that isn't a draft, and on every push to `main` ([below](#macos)).
 
-**No job may ask for a self-hosted runner, and none may be registered for this repository.** It is public: anyone's fork can open a pull request, which runs the workflow files of its own branch, so a registered runner would run a stranger's code. The PC's runners ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)) are retired for that reason, and are no fallback while the repository is public.
+**No job may ask for a self-hosted runner, and none may be registered for this repository.** It is public: anyone's fork can open a pull request, which runs the workflow files of its own branch, so a registered runner would run a stranger's code. The PC ran the checks until the repository went public. Its runners are gone for that reason, and are no fallback.
 
 | Job | Runs | Required |
 | --- | --- | --- |

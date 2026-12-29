@@ -458,7 +458,7 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 
 ### Not added
 
-- **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the CI runners' shared budget and the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
+- **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
 - **No OpenTelemetry or distributed tracing.** There is one server and one database, so a request never crosses services; its `X-Request-Id`, echoed in the answer and written in `musterd`'s one log line for it, answers what a trace would.
 
 ## Malformed task keys

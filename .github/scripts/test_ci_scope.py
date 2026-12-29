@@ -31,7 +31,7 @@ class Scope(unittest.TestCase):
         for path in (
             "tools/rex-agent/rex-agent", "tools/test_load_backlog.py", "tools/README.md",
             "tools/rex-agent/config.example.toml", "docs/roadmap.md", "docs/ui/README.md",
-            "docs/spikes/s7/cmp.py", "deploy/ci-runner/setup-runner.sh", "deploy/install-pc.sh",
+            "docs/spikes/s7/cmp.py", "deploy/install-mac.sh", "deploy/install-pc.sh",
             "deploy/rex/muster.lua", "README.md", "AGENTS.md", ".claude/skills/muster-dev/SKILL.md",
         ):
             self.assertEqual(ci_scope.scope([path]), LIGHT, path)

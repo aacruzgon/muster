@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Retry transient network failures through the runners' short DNS outages.
+# Retry transient network failures, such as a short DNS outage.
 # --connect-only is for gh writes that could be duplicated after a lost response.
 set -euo pipefail
 
