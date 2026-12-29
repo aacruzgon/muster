@@ -41,7 +41,7 @@ python3 -I -B .github/scripts/privacy_check.py --text body.md       # a body, a 
 
 `--base` also reads uncommitted changes to tracked files (`git add` a new file first).
 
-It finds tailnet addresses and names, home directories, session names such as `<host>:<user>-5e` and email addresses anywhere, and private network addresses in Markdown and in texts for GitHub. It says where and which kind, never what it matched, because CI's logs are public too: a path that holds a detail is printed with the kind in its place.
+It finds tailnet addresses and names, home directories, session names such as `<host>:<user>-5e` and email addresses anywhere, and private network addresses in Markdown and in texts for GitHub. It says where and which kind, never what it matched, because CI's logs are public too: each part of a path that holds a detail is printed as its kind.
 
 **When it finds something**, write a placeholder. If you had already pushed the detail, in a file or in a commit's message, it stays in the branch's history, which a merge keeps, and a message goes on failing the check: say so in your report, so that the orchestrator can decide whether to start again with a new pull request from a clean branch. That keeps it out of `main` only. GitHub still serves a closed pull request's commits (`refs/pull/<n>/head`), and only its support can remove them, so run the check before you push. For a title or a body, edit the text and then push: a push checks the new text, while re-running the job reads the old one again.
 
@@ -65,7 +65,7 @@ First try a placeholder. If the text has to stay, add a line to [`.github/privac
 ### What it can't see
 
 - Images and other files git takes for binary, UTF-16 text and `-diff` in `.gitattributes` included. It lists them, so look at each one.
-- Branch names, comments and issues.
+- Branch names, comments and issues, and the title and body of Dependabot's pull requests.
 - A detail added in one commit and removed in a later one.
 - Public IP addresses, private IPv6 addresses other than a tailnet's (`fd00::/8`, `fe80::/10`), Windows home paths, and percent-encoded text (`mac%3A...`).
 - A name that is on no list, such as a new machine's.
