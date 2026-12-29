@@ -12,8 +12,7 @@ description = "A code task from claim to merge"
 head = "head"                     # the evidence field that names the run's current head
 on_new_head = "ci"                # a new head voids ci, audit and what follows
 
-[start]
-evidence = { issue = "int" }      # the task's GitHub issue
+# The task lives in Muster alone: a run starts with no evidence, and no step is about a GitHub issue.
 
 # The worker's: its pull request is open and finished. The report closes the task at the end.
 [[step]]
@@ -48,19 +47,10 @@ kind = "decision"
 next = "merge"
 on_fail = "build"
 
-# The orchestrator's, through tools/merge-pr.
+# The orchestrator's, through tools/merge-pr. The last step: passing it closes the task.
 [[step]]
 name = "merge"
 kind = "record"
 by = "not_author"
 evidence = { merge = "sha", head = "sha" }
 breach = true                     # an out-of-order merge is recorded as a breach, not refused
-next = "issue"
-
-# The orchestrator's, through tools/merge-pr too: the GitHub issue is closed. Passing it closes
-# the task.
-[[step]]
-name = "issue"
-kind = "record"
-by = "not_author"
-evidence = { issue_closed = "int" }

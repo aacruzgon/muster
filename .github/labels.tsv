@@ -22,7 +22,7 @@ phase: 1	f9d0c4	Phase 1: store, server, CLI, tests
 phase: 2	f9d0c4	Phase 2: leases, safety, backups
 phase: 3	f9d0c4	Phase 3: rex-agent integration
 phase: 4	f9d0c4	Phase 4: scale and convenience
-audit	006b75	Audit task issue (tracks a pull request's audit)
+audit	006b75	An earlier audit task's issue; audits are Muster tasks now, with no issue
 audit: needed	fbca04	Waiting for an auditor
 audit: changes	d93f0b	Must-fix findings to address on the branch
 audit: passed	0e8a16	Audited; the audit status is set on the head

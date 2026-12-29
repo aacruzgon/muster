@@ -21,7 +21,9 @@ pub(super) const H1: &str = "1111111111111111111111111111111111111111";
 /// Another.
 pub(super) const H2: &str = "2222222222222222222222222222222222222222";
 
-/// The PR procedure of docs/procedures.md, with its audit's body in a file of its own.
+/// An earlier version of the PR procedure, which starts with a GitHub issue and has an `issue`
+/// step after the merge, kept to test runs of that shape; its audit's body is in a file of its own.
+/// The current one is `procedures/pr.toml`.
 pub(super) const PR: &str = r#"
 name = "pr"
 description = "A code task from claim to merge"
@@ -564,11 +566,19 @@ fn as_auditor(r: &Rig, agent: &str, held: &(String, String), args: &[&str]) -> R
 }
 
 #[test]
-fn this_repositorys_pr_procedure_runs_from_claim_to_the_closed_issue() {
+fn this_repositorys_pr_procedure_runs_from_claim_to_the_merge() {
     let Some(r) = with_this_repositorys_pr() else {
         return;
     };
-    with_run(&r);
+    // The task has no GitHub issue, and the run starts with no evidence.
+    r.json(&[
+        "--project",
+        "uwb",
+        "create",
+        "Fix the relay",
+        "--procedure",
+        "pr",
+    ]);
     let token = r.claim("w-1", "uwb-1");
     pass_build(&r, &token, H1);
     passes(&r, "orch", "ci", &[format!("head={H1}")]);
@@ -580,7 +590,7 @@ fn this_repositorys_pr_procedure_runs_from_claim_to_the_closed_issue() {
     assert_eq!(spawned["labels"], json!(["audit"]));
     let body = spawned["body"].as_str().unwrap();
     for filled in [
-        "#17 (`fix-relay`, task `uwb-1`, GitHub issue #303)",
+        "#17 (`fix-relay`, task `uwb-1`) at",
         "git push origin HEAD:fix-relay",
         &format!("muster step pass uwb-1 audit --evidence head={H1}"),
     ] {
@@ -629,7 +639,7 @@ fn this_repositorys_pr_procedure_runs_from_claim_to_the_closed_issue() {
     );
     assert_eq!(verdict.document()["procedure"]["step"], json!("merge"));
 
-    // The merge, by the orchestrator and never the worker, then the issue, which ends the run.
+    // The merge, by the orchestrator and never the worker, which ends the run.
     assert_eq!(r.run(&["procedure", "gate", "uwb-1", "merge"]).code, 0);
     let merge = [format!("merge={}", "3".repeat(40)), head];
     let by_author = r.run(&[
@@ -646,12 +656,7 @@ fn this_repositorys_pr_procedure_runs_from_claim_to_the_closed_issue() {
         &merge[1],
     ]);
     assert_eq!(by_author.code, 1, "{by_author:?}");
-    assert_eq!(
-        passes(&r, "orch", "merge", &merge)["step"],
-        json!("issue"),
-        "the task isn't done before its issue is closed"
-    );
-    passes(&r, "orch", "issue", &["issue_closed=303".to_owned()]);
+    assert_eq!(passes(&r, "orch", "merge", &merge)["ended"], json!("done"));
     let done = task(&r, "uwb-1");
     assert_eq!(
         (&done["status"], &done["report"]),

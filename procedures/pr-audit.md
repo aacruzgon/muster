@@ -1,4 +1,4 @@
-Audit pull request #{pr} (`{branch}`, task `{id}`, GitHub issue #{issue}) at `{head}`, by the audit procedure in `docs/development/audit.md`.
+Audit pull request #{pr} (`{branch}`, task `{id}`) at `{head}`, by the audit procedure in `docs/development/audit.md`.
 
 - Head: `git rev-parse HEAD` in your worktree must print `{head}`. If the branch has moved on, stop and say so in your report: the orchestrator reports the new head, which voids this round, and a new audit task follows once CI passes.
 - Scope: `gh pr diff {pr}` and `git diff origin/main...HEAD`, in your own worktree, which starts at the pull request's head.
