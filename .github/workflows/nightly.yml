@@ -113,7 +113,8 @@ jobs:
         run: .github/scripts/target-dir.sh
       # The newest release whose tag is v4.<minor>.<patch>, neither a draft nor a prerelease. The
       # checksum is the one the release publishes: GitHub's SHA-256 digest of the asset, the same
-      # source as ci.yml's pin. A release without a digest fails the job rather than run unchecked.
+      # source as install-tools.sh's pin. A release without a digest fails the job rather than run
+      # unchecked.
       - name: Install the newest SurrealDB 4.x
         env:
           GH_TOKEN: ${{ github.token }}
@@ -175,22 +176,7 @@ jobs:
       - name: Pick the build folder for this toolchain and Cargo.lock
         run: .github/scripts/target-dir.sh
       - name: Install SurrealDB
-        env:
-          SURREAL_VERSION: "4.0.1"
-          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
-        run: |
-          dir="$RUNNER_TEMP/surrealdb"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
-            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
-          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
-          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
-          bin="$dir/surreal"
-          test -f "$bin" && test -x "$bin"
-          "$bin" version
-          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
-          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
+        run: .github/scripts/install-tools.sh surreal
       - name: Fault-injection suite
         env:
           MUSTER_FAULTS: "1"
@@ -273,22 +259,7 @@ jobs:
         run: .github/scripts/target-dir.sh
       # As in ci.yml: the store's tests that need a server get the testkit's throwaway SurrealDB.
       - name: Install SurrealDB
-        env:
-          SURREAL_VERSION: "4.0.1"
-          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
-        run: |
-          dir="$RUNNER_TEMP/surrealdb"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
-            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
-          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
-          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
-          bin="$dir/surreal"
-          test -f "$bin" && test -x "$bin"
-          "$bin" version
-          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
-          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
+        run: .github/scripts/install-tools.sh surreal
       # The release's prebuilt binary. The checksum is GitHub's asset digest, confirmed by
       # downloading and hashing it.
       - name: Install cargo-mutants

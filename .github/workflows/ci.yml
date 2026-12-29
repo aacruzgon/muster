@@ -125,74 +125,19 @@ jobs:
       - name: Clippy
         if: env.RUST == 'true'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # The tests that need a real server (the testkit's throwaway SurrealDB, docs/testing.md) run
-      # on the pinned release of ADR 0001. The checksum is the SHA-256 of
-      # surreal-v4.0.1.linux-amd64.tgz, which is GitHub's asset digest and was confirmed by
-      # downloading and hashing it. The tarball holds one file, `surreal`, at its top level, and
-      # only that member is extracted. A new version changes SURREAL_VERSION, the checksum and
-      # PINNED_VERSION in muster-testkit's surreal.rs together. MUSTER_REQUIRE_SURREAL=1 makes a
-      # missing or wrong binary fail those tests instead of skipping them.
-      - name: Install SurrealDB
+      # The pinned, checksummed SurrealDB and age: the tests that need a real server (the testkit's
+      # throwaway SurrealDB, docs/testing.md) and the backup jobs' tests fail without them, since
+      # the script sets MUSTER_REQUIRE_SURREAL=1 and MUSTER_REQUIRE_AGE=1.
+      - name: Install SurrealDB and age
         if: env.BACKUP == 'true'
-        env:
-          SURREAL_VERSION: "4.0.1"
-          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
-        run: |
-          dir="$RUNNER_TEMP/surrealdb"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
-            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
-          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
-          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
-          bin="$dir/surreal"
-          test -f "$bin" && test -x "$bin"
-          "$bin" version
-          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
-          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
-      # The backup job's tests encrypt and decrypt with a pinned age release, 1.4.0, which is
-      # Homebrew's on the Mac. Backups use post-quantum keys (age1pq1...): age supports them from
-      # 1.3.0, and age-keygen makes them by default from 1.4.0. The checksum is the SHA-256 of
-      # age-v1.4.0-linux-amd64.tar.gz, which is GitHub's asset digest and was confirmed by
-      # downloading and hashing it. Only the two binaries the tests run are extracted.
-      # MUSTER_REQUIRE_AGE=1 makes a missing age fail those tests instead of skipping them.
-      - name: Install age
-        if: env.BACKUP == 'true'
-        env:
-          AGE_VERSION: "1.4.0"
-          AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
-        run: |
-          dir="$RUNNER_TEMP/age"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/age.tar.gz" \
-            "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
-          echo "$AGE_SHA256  $dir/age.tar.gz" | sha256sum --check --strict
-          tar -xzf "$dir/age.tar.gz" -C "$dir" --no-same-owner --strip-components=1 age/age age/age-keygen
-          "$dir/age" --version
-          echo "MUSTER_AGE_BIN=$dir/age" >> "$GITHUB_ENV"
-          echo "MUSTER_AGE_KEYGEN_BIN=$dir/age-keygen" >> "$GITHUB_ENV"
-          echo "MUSTER_REQUIRE_AGE=1" >> "$GITHUB_ENV"
+        run: .github/scripts/install-tools.sh surreal age
       # cargo-nextest runs every test in a process of its own, side by side across all the test
       # binaries, where cargo test runs the binaries one after another. .config/nextest.toml says
-      # which tests may not share the machine, and why. The release's prebuilt binary; the
-      # checksum is GitHub's asset digest, confirmed by downloading and hashing it. nextest runs
-      # no doc-tests, so cargo test runs those after it.
+      # which tests may not share the machine, and why. nextest runs no doc-tests, so cargo test
+      # runs those after it.
       - name: Install cargo-nextest
         if: env.RUST == 'true'
-        env:
-          NEXTEST_VERSION: "0.9.152"
-          NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
-        run: |
-          dir="$RUNNER_TEMP/cargo-nextest"
-          rm -rf "$dir"
-          mkdir -p "$dir"
-          curl -fsSL --retry 5 --retry-all-errors -o "$dir/cargo-nextest.tar.gz" \
-            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
-          echo "$NEXTEST_SHA256  $dir/cargo-nextest.tar.gz" | sha256sum --check --strict
-          tar -xzf "$dir/cargo-nextest.tar.gz" -C "$dir" --no-same-owner cargo-nextest
-          "$dir/cargo-nextest" nextest --version
-          echo "$dir" >> "$GITHUB_PATH"
+        run: .github/scripts/install-tools.sh nextest
       - name: Test
         if: env.RUST == 'true'
         env:
@@ -226,8 +171,13 @@ jobs:
       - name: CI scope's tests
         run: python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
       # The tests of tools/ read docs/roadmap.md, so a roadmap edit backlog-to-muster can't parse
-      # fails here, not when someone next builds the backlog.
+      # fails here, not when someone next builds the backlog. The runner has Rex, whose Lua runs the
+      # picker's tests, and lets a job make a user namespace, so a test that finds either missing
+      # fails instead of skipping.
       - name: Tools tests
+        env:
+          MUSTER_REQUIRE_LUA: "1"
+          MUSTER_REQUIRE_USERNS: "1"
         run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
       # The audit rules of the notifier's load test (tests/latency/notifier.py), run on a faked
       # stream and inboxes: the standard library and the job's own loopback, about 1.5 s. The
