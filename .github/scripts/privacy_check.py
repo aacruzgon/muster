@@ -175,11 +175,16 @@ class Checker:
 
     def messages(self, revisions):
         """The messages of the commits in a range. A pushed message can't be edited, so the allow
-        file can name one: its path is `commit` and the hash as it is printed."""
-        log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", "--abbrev=12", "--format=%h%n%B", revisions)
+        file can name one: its path is `commit` and the hash as it is printed. A sign-off by the
+        commit's own author or committer (CONTRIBUTING.md) says no more than the commit's own fields,
+        so it isn't read."""
+        form = "%h%n%an <%ae>%n%cn <%ce>%n%B"
+        log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", "--abbrev=12", f"--format={form}", revisions)
         for entry in filter(None, log.split("\0")):
-            commit, message = entry.split("\n", 1)
-            self.text(f"the message of commit {commit}", message, path=f"commit {commit}")
+            commit, author, committer, message = entry.split("\n", 3)
+            own = {f"signed-off-by: {who}".casefold() for who in (author, committer)}
+            lines = ["" if line.strip().casefold() in own else line for line in message.split("\n")]
+            self.text(f"the message of commit {commit}", "\n".join(lines), path=f"commit {commit}")
 
     def diff(self, *revisions):
         """The lines a diff adds and the paths it creates. Returns the files git calls binary."""
