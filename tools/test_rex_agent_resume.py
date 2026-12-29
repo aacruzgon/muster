@@ -68,12 +68,16 @@ class ResumeJudgedTest(launch.Base):
         for never in ([], "not json", "[]", "null", "5", ["x"], [{"owner": 5}], [None],
                       '{"records": 5}'):
             self.calls.clear()
-            start = time.time()
+            # A clock that only the wait's own sleeps move, so a slow machine changes nothing.
+            slept = []
+            clock = argparse.Namespace(time=lambda: 1000 + sum(slept), sleep=slept.append)
             with self.subTest(answer=never), self.rex(never), \
+                    mock.patch.object(self.ra, "time", clock), \
                     mock.patch.object(self.ra, "RESUME_JUDGED_SECONDS", 0.2):
                 self.ra.wait_resume_judged()
-            self.assertTrue(0.2 <= time.time() - start < 2)
-            self.assertGreater(len(self.calls), 1)
+                self.assertTrue(0.2 <= sum(slept) < 0.3, slept)
+                self.assertEqual(len(self.calls), len(slept))
+                self.assertGreater(len(self.calls), 1)
 
     def test_it_asks_nothing_outside_a_pane(self):
         del os.environ["REX_BLOCK"]
