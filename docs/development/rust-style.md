@@ -45,11 +45,12 @@ They are adapted from the house style of `uwb-positioning` (its roadmap's "Libra
 
 17. **Tests prove what they claim.** A negative test asserts that the stimulus arrived and was judged bad; "nothing happened" alone never passes. A race test asserts that the contenders really overlapped (each reached its commit) before asserting one winner. *(uwb 22)* **Real time proves nothing on a loaded machine**, which only ever makes a test slower: "at once" or "not at the next poll" is shown by order (what had and hadn't happened by then), by a stopped clock (`tokio::time::pause`, or the notifier tests' `StoppedClock`), or by a wrong path that takes minutes where the right one takes none. A limit on real time in a test ends a hang, a minute or more, and proves nothing else: a wrong path that ends inside it still passes, so a test of an interval or a deadline needs one of those three as well; where the time is the requirement itself (N9's 20 ms), the fastest of many tries is judged.
 18. **Claims are tested at their edges.** N1 (no double claims) is tested at maximum contention, with the shortest lease, at the expiry instant (`lease_until == now`), and across a release in between. Average cases hide the bugs. *(uwb 27)*
-19. **Goldens have one writer.** `openapi.yaml` and the CLI's `--json` outputs are golden files written by one generator and checked byte for byte; `rex-agent`'s tests parse the same goldens, so a renamed field fails a test on both sides. *(uwb 25, 35)* Goldens, fixtures and test values use [the placeholders](privacy.md#placeholders), never a real host, user or address.
+19. **Goldens have one writer.** `openapi.yaml` and the CLI's `--json` outputs are golden files written by one generator and checked byte for byte; `rex-agent`'s tests parse the same goldens, so a renamed field fails a test on both sides. *(uwb 25, 35)*
 
 ## Commits
 
-20. **One concern per commit**, in the form `feat(core): ...`, `fix(store): ...`, `test(musterd): ...`, `docs: ...`. Docs go in their own commit; a schema migration goes in its own commit. Bodies say what changed and why. **No AI attribution** in commits or PRs, and no [personal or setup details](privacy.md). *(uwb 11)*
+20. **One concern per commit**, in the form `feat(core): ...`, `fix(store): ...`, `test(musterd): ...`, `docs: ...`. Docs go in their own commit; a schema migration goes in its own commit. Bodies say what changed and why. **No AI attribution** in commits or PRs. *(uwb 11)*
+21. **No personal or setup details** in code, tests, goldens, fixtures, commits or pull requests. A host, a user, an address or a home path in one is [a placeholder](privacy.md#placeholders).
 
 ## Checks
 

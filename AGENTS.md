@@ -30,10 +30,10 @@ read a `SKILL.md` directly if your agent has no skill loader:
 - **Never put a secret** (a token, a password, a key) in a commit, a pull request, a task, a note
   or a report, and never print your claim token (`MUSTER_TOKEN`).
 - **Never put a real detail of the user's setup in anything you commit or post to GitHub**: code,
-  docs, tests, fixtures, golden files, images, commit messages, and the titles, bodies and comments
-  of pull requests and issues. That means the live server's address and port, tailnet addresses and
-  names, the names of hosts, machines, accounts and users, home-directory paths, device lists and
-  other private repositories' names. Write [the placeholders](docs/development/privacy.md#placeholders)
+  docs, tests, fixtures, golden files, images, commit messages, branch names, and the titles, bodies
+  and comments of pull requests and issues. That means the live server's address and port, tailnet
+  addresses and names, the names of hosts, machines, accounts and users, email addresses,
+  home-directory paths, device lists and other private repositories' names. Write [the placeholders](docs/development/privacy.md#placeholders)
   instead, in quoted logs and output too, and don't copy the real ones that older files still have.
   Before you push or post, run
   [`privacy_check.py`](docs/development/privacy.md#the-check), which CI runs on what you add.

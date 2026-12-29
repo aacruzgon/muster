@@ -14,7 +14,7 @@ A new push cancels the pull request's older run. A label change starts no run.
 | `scope` | reads which paths the pull request changes, for `check` | no |
 | `check` | fmt, clippy `-D warnings`, the tests (cargo-nextest, then the doc-tests) with SurrealDB 4.0.1 and `MUSTER_REQUIRE_SURREAL=1`, the backup tests, `cargo doc -D warnings`. In a pull request that changes nothing Rust reads, only the tools' and, if they changed, the backup jobs' tests, and it still reports success ([which paths](../../../../docs/development/pull-requests.md#what-a-pull-request-without-rust-runs)) | yes |
 | `deny` | `cargo deny` | yes |
-| `links` | [no personal or setup details](../../../../docs/development/privacy.md#the-check) in what a pull request adds, its title and body included; every relative link and anchor in the Markdown (lychee, offline) | yes |
+| `links` | [no personal or setup details](../../../../docs/development/privacy.md#the-check) in what a pull request adds, its commit messages, title and body included; every relative link and anchor in the Markdown (lychee, offline) | yes |
 | `openapi` | `openapi.yaml` is what the code generates, is 3.2.0, and oasdiff finds no break in `/v1` | yes |
 
 `audit`, the auditor's commit status, is the fifth required check.
