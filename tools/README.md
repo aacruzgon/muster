@@ -4,7 +4,7 @@ Scripts for the repository's own use. Python 3, standard library only, run as `p
 
 ## `backlog-to-muster`
 
-Writes Muster's own backlog as one JSONL file for `muster import`: the open GitHub issues and the roadmap's rows from Phase 3 on that aren't done, as tasks in the project `muster`. It starts Muster's use on itself. GitHub issues stay the source of truth until R1 ([roadmap](../docs/roadmap.md#phase-3-rex-agent-integration)) lands, so a file is a snapshot, not a sync. [`load-backlog`](#load-backlog) puts the file on a server.
+Writes Muster's own backlog as one JSONL file for `muster import`: the open GitHub issues and the roadmap's rows from Phase 3 on that aren't done, as tasks in the project `muster`. It started Muster's use on itself, while GitHub issues were still the source of truth ([roadmap](../docs/roadmap.md#phase-3-rex-agent-integration), R1), so a file is a snapshot, not a sync. Muster's tasks now live in Muster only, with no issue ([AGENTS.md](../AGENTS.md#always)). [`load-backlog`](#load-backlog) puts the file on a server.
 
 ```sh
 python3 -I tools/backlog-to-muster -o backlog.jsonl            # asks `gh` for the open issues
@@ -86,7 +86,7 @@ tools/merge-pr muster-9 --dry-run      # asks the gate and GitHub, merges nothin
 tools/merge-pr muster-9                # --agent NAME where MUSTER_AGENT isn't set
 ```
 
-It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. Once GitHub says that the pull request is merged and the task's issue closed, it records that too, the run's last step, which closes the task. It closes no issue: if the merge left the issue open, close it and run the script again. Run it again too if it stopped anywhere after the merge: it only does what is left, and says so when nothing is. A task with no run is refused, and is merged with `gh pr merge` as before. It refuses a worker (`MUSTER_LAUNCHER`, `REX_AGENT_RUN` or `MUSTER_TASK` is set) before it merges, whatever kind of agent it is; `musterd`'s gate refuses an author of the change, by its machine and name; and `rex-agent`'s guard hook refuses the command, as it does `gh pr merge`.
+It asks `muster procedure gate muster-9 merge` and stops if the answer is no. Then it merges the pull request the run records with `gh pr merge N --merge --match-head-commit HEAD`, so GitHub refuses a head other than the audited one, and records the merge with `muster step pass`. Recording the merge ends the run and closes the task. A run started under an earlier version of `pr` has one more step, `issue`: once GitHub says that its issue is closed, the script records that too. It closes no issue: if the merge left the issue open, close it and run the script again. Run it again too if it stopped anywhere after the merge: it only does what is left, and says so when nothing is. A task with no run is refused, and is merged with `gh pr merge` as before. It refuses a worker (`MUSTER_LAUNCHER`, `REX_AGENT_RUN` or `MUSTER_TASK` is set) before it merges, whatever kind of agent it is; `musterd`'s gate refuses an author of the change, by its machine and name; and `rex-agent`'s guard hook refuses the command, as it does `gh pr merge`.
 
 ## `rex-agent`
 

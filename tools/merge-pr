@@ -12,13 +12,14 @@ refused before anything is merged. It then does this:
 2. The pull request the run records must be open at the run's head. It is merged with
    `gh pr merge N --merge --match-head-commit HEAD`, so a push in between stops the merge.
 3. Once GitHub says it is merged, the merge is recorded: `muster step pass TASK merge --evidence
-   merge=SHA --evidence head=HEAD`.
-4. Once GitHub says the run's issue is closed, that is recorded: `muster step pass TASK issue
-   --evidence issue_closed=N`, which ends the run and closes the task.
+   merge=SHA --evidence head=HEAD`, which ends the run and closes the task.
 
-It closes no issue: one the merge left open is yours to close. Run it again after that, or if a
-record didn't go through, wherever it stopped: it does only what is left, and nothing for a run
-that is done. Exit 0 when the issue is recorded, 1 otherwise.
+A run started under an earlier version of the procedure has one more step, `issue`, after the
+merge. Once GitHub says that run's issue is closed, that is recorded too: `muster step pass TASK
+issue --evidence issue_closed=N`. It closes no issue: one the merge left open is yours to close.
+
+Run it again after that, or if a record didn't go through, wherever it stopped: it does only what
+is left, and nothing for a run that is done. Exit 0 when the run is done, 1 otherwise.
 
 --agent is the orchestrator's Muster name where MUSTER_AGENT isn't set. A task with no run is
 merged with `gh pr merge N --merge`, by the merge rule alone.
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import time
 
+# Only a run that has an `issue` step, started under an earlier version of the procedure, is looked at.
 ISSUE_LOOKS = 5  # GitHub closes a merged pull request's issues a moment after the merge
 ISSUE_PAUSE = 2  # seconds between two looks
 # What `rex-agent` and `muster run` set for the workers they start.
@@ -67,21 +69,26 @@ def pull_request(number):
                 "pull request #%s" % number)
 
 
+def run_of(task, muster):
+    """TASK's procedure run, or None for a task with none."""
+    return read(muster + ["--json", "show", task], task)["task"].get("procedure")
+
+
 def merge(task, muster, dry_run=False):
-    """Merges TASK's pull request, and records it and its closed issue. MUSTER is the command's
+    """Merges TASK's pull request and records it, which ends the run. MUSTER is the command's
     first words."""
     if any(os.environ.get(k) for k in WORKER_ENV):
         raise Refused("not merged: a worker never merges, the orchestrator does")
-    procedure = read(muster + ["--json", "show", task], task)["task"].get("procedure")
+    procedure = run_of(task, muster)
     if not procedure:
         raise Refused("%s follows no procedure: merge its pull request by the merge rule, with "
                       "`gh pr merge N --merge`" % task)
     if procedure.get("ended") == "done":
-        print("%s's run is done: its merge and its closed issue are recorded" % task)
+        print("%s's run is done: its merge is recorded" % task)
         return
     # The gate refuses an author of the change too, by its whole name, machine and all, which only
-    # `musterd` knows here. A run at `issue` has its merge recorded: an earlier merge-pr stopped
-    # after that.
+    # `musterd` knows here. A run at `issue` (an earlier version of the procedure) has its merge
+    # recorded: an earlier merge-pr stopped after that.
     step = "issue" if procedure.get("step") == "issue" else "merge"
     gate = run(muster + ["procedure", "gate", task, step])
     if gate.returncode != 0:
@@ -123,7 +130,15 @@ def merge(task, muster, dry_run=False):
     record(muster, task, "merge", ["merge=" + sha, "head=" + head],
            "#%s is merged as %s" % (number, sha))
     print("merged #%s as %s, and recorded it on %s" % (number, sha, task))
-    record_issue(task, muster, procedure)
+    # The run's own definition says what follows the merge: nothing, or an earlier `issue` step.
+    after = run_of(task, muster)
+    if after.get("ended") == "done":
+        print("%s is done" % task)
+    elif not after.get("ended") and after.get("step") == "issue":
+        record_issue(task, muster, after)
+    else:
+        raise Refused("the merge is recorded, and %s's run is %s: a person should look"
+                      % (task, after.get("ended") or "at " + str(after.get("step"))))
 
 
 def record(muster, task, step, evidence, fact):

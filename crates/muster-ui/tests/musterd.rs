@@ -605,7 +605,7 @@ fn the_ui_follows_a_real_run() {
     }
     post(&lead, "/projects/app/procedures", &body);
     let id = task(&lead, "app");
-    let start = json!({ "name": "pr", "evidence": { "issue": 7 } });
+    let start = json!({ "name": "pr", "evidence": {} });
     post(&lead, &format!("/tasks/{id}/procedure"), &start);
     let token = claim(&worker, &id);
     let head = "3f2a1c9".repeat(6)[..40].to_owned();
@@ -618,7 +618,7 @@ fn the_ui_follows_a_real_run() {
     let at_audit = snapshot(&server);
     let (done, todo) = (Rung::Done, Rung::Todo);
     let (rungs, verdict) = ladder(&at_audit, &id);
-    assert_eq!(rungs, [done, done, Rung::Current, todo, todo, todo]);
+    assert_eq!(rungs, [done, done, Rung::Current, todo, todo]);
     assert!(verdict.starts_with("at audit 1 for "), "{verdict}");
     let model = Model::new(&at_audit, at_audit.taken_at, TimeZone::UTC);
     assert_eq!(model.needs_you.len(), 0);
@@ -630,7 +630,7 @@ fn the_ui_follows_a_real_run() {
     );
     let boards = runs::boards(&at_audit);
     let at: Vec<usize> = boards[0].columns.iter().map(|c| c.tasks.len()).collect();
-    assert_eq!((boards.len(), at), (1, vec![0, 0, 1, 0, 0, 0]));
+    assert_eq!((boards.len(), at), (1, vec![0, 0, 1, 0, 0]));
 
     // A question for the user, raised by the auditor, holds the run at `decisions`.
     let audit = audit.id.to_string();
@@ -652,7 +652,7 @@ fn the_ui_follows_a_real_run() {
     assert_eq!(model.display_of(listed), Display::OnYou);
     assert_eq!(
         ladder(&asking, &id).0,
-        [done, done, done, Rung::Paused, todo, todo]
+        [done, done, done, Rung::Paused, todo]
     );
 
     // Merged without the answer: the run is breached.
@@ -660,7 +660,7 @@ fn the_ui_follows_a_real_run() {
     step(&lead, &id, "merge", "pass", &merged);
     let broken = snapshot(&server);
     let (rungs, verdict) = ladder(&broken, &id);
-    assert_eq!(rungs, [done, done, done, todo, Rung::Breached, todo]);
+    assert_eq!(rungs, [done, done, done, todo, Rung::Breached]);
     assert_eq!(
         verdict,
         "✕ breached: merge was reported while the run was at decisions 1"
