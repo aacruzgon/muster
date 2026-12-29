@@ -21,7 +21,9 @@ pub(super) const H1: &str = "1111111111111111111111111111111111111111";
 /// Another.
 pub(super) const H2: &str = "2222222222222222222222222222222222222222";
 
-/// The PR procedure of docs/procedures.md, with its audit's body in a file of its own.
+/// An earlier version of the PR procedure, which starts with a GitHub issue and has an `issue`
+/// step after the merge, kept to test runs of that shape; its audit's body is in a file of its own.
+/// The current one is `procedures/pr.toml`.
 pub(super) const PR: &str = r#"
 name = "pr"
 description = "A code task from claim to merge"

@@ -30,6 +30,7 @@ class World:
         self.gate, self.state, self.pr_head = gate, state, pr_head
         self.merge, self.record, self.calls = merge, record, []
         self.lost = False  # a record that failed was taken all the same, and its answer lost
+        self.detached = False  # somebody detaches the run as a record is taken
         # A run of the procedure's earlier version has an `issue` step after the merge. ISSUE says
         # what GitHub answers about that run's issue, look after look; the last one stays.
         old = issue is not None or step == "issue"
@@ -70,6 +71,8 @@ class World:
                     run["step"] = "issue"
                 else:
                     run["ended"] = "done"
+                if self.detached:
+                    run["ended"] = "detached"
         elif words[:3] == ["gh", "issue", "view"]:
             out = json.dumps({"state": self.issue.pop(0) if self.issue[1:] else self.issue[0]})
         else:
@@ -143,6 +146,15 @@ class MergePr(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     mp.merge("muster-9", ["muster"])
         self.assertIn("is breached", str(e.exception))
+
+    def test_an_old_run_detached_once_its_merge_is_recorded_has_no_issue_recorded(self):
+        w = World(issue=("CLOSED",))
+        w.detached = True
+        code, _, err = self.merge(w)
+        self.assertEqual(code, 1)
+        self.assertIn("run is detached", err)
+        self.assertEqual(len(w.made("step", "pass")), 1)
+        self.assertFalse(w.made("gh", "issue", "view"))
 
     def test_an_issue_github_closes_a_moment_later_is_recorded(self):
         w = World(issue=("OPEN", "OPEN", "CLOSED"))
