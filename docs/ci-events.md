@@ -247,7 +247,7 @@ Checked on 2026-12-29, in the same pages, in GitHub's GraphQL schema and in this
 
 - **Every 2 minutes** the reporter runs its one query of all watched pull requests, now with their comments and reviews. For five pull requests of this repository that cost 5 points, so 150 of the hour's 5,000. New heads are then found that soon as well. The workflow runs keep [the sweep's](#events-and-the-sweep) pace.
 - **`review.submitted` joins the types of each stream.** Streams are only for runs at `ci`, so elsewhere a review waits for the next read, like any comment.
-- **It also watches runs that went back to `build`,** where a comment matters most. Going back removes the evidence that named the pull request, so the reporter keeps the number in its state directory. If that is lost, the comments are found when `build` passes again.
+- **It also watches runs that went back to `build`,** where a comment matters most. Going back removes the evidence that named the pull request, so the reporter keeps the number in its state directory. If that is lost, the comments are found when `build` passes again. During a run's first `build` nothing names the pull request yet, so a comment on an early draft waits until `build` has passed. It isn't lost.
 - **It reads the 100 comments changed last,** and further pages while a page holds something new. Reviews can't be sorted by their last change, so it reads them all.
 - **It leaves out** a review that isn't submitted yet, a comment that somebody hid on GitHub, and a review with no text at all, unless it requests changes.
 - **A closed or merged pull request** is watched no more, and neither are its comments.
@@ -260,11 +260,11 @@ The first row that fits:
 | --- | --- |
 | A login named with `--agent-login` | One of our agents. Skipped |
 | Any other bot or app, as GitHub says | Skipped, whatever its permission. It is logged, and `--dry-run` counts it. Bots quote other people's text, such as changelogs |
-| Has `admin` or `write` permission, but one of the two above edited the comment last | Skipped and logged. The words may not be the author's any more |
+| Has `admin` or `write` permission, but whoever edited the comment last is one of the two above, has no such permission or can't be told | Skipped and logged. The words may not be the author's any more |
 | Has `admin` or `write` permission | A person whose word counts |
 | Anybody else, a deleted account included | From outside |
 
-The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked once for each comment and for each edit of it, just before the comment is written. Agents and bots need no such question. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
+The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked for the author, and for the last editor if that is somebody else, once for each comment and for each edit of it, just before the comment is written. Agents and bots need no such question. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
 
 ### Our own agents' comments
 
@@ -280,25 +280,36 @@ Agents used to post as the owner's account, so nothing on GitHub told their comm
 With a command of `rex-agent`, not a script in `tools/`:
 
 ```text
-rex-agent comment N --body-file FILE [--repo OWNER/NAME]     a comment on the conversation
+rex-agent comment N --body-file FILE [--repo OWNER/NAME]     a comment on a pull request's conversation
 rex-agent comment N --reply-to ID --body-file FILE           an answer to a comment on the code
 rex-agent comment N --review FILE                            a review, with comments on the code
+rex-agent comment --issue N --body-file FILE                 a comment on an issue
 rex-agent comment --check                                    tries the setup and posts nothing
 ```
 
 It is in `rex-agent` because the installed copy is the one that uses the key, never a branch's own version of a script, and because the guard hook that goes with it is there too. A review is always sent as `COMMENT`, never as an approval or a request for changes.
 
+**What it may publish.** A worker runs this command outside its sandbox, and what it posts is public. So it must not be a way to publish any file that the user can read:
+
+- **Only a file of the task.** `FILE` must be a regular file inside the worker's worktree or its share folder, as `rex-agent`'s record of the run names them. A caller that isn't a worker, such as the orchestrator, may use the checkout that it runs in. Nothing under a `.git` is taken.
+- **The opened file is what is checked,** not its name: `rex-agent` opens it, asks the system for its real path, and reads from the same handle. So a symbolic link that leads out is refused, and so is a file with a second hard link.
+- **No text that looks like a secret:** a private key's header, the known forms of tokens such as `ghp_`, `github_pat_`, `ghs_` and `sk-`, or the worker's own claim token. This holds for every caller, and for each text in a review. The message names the kind and the line, and never quotes it.
+- **At most 60,000 bytes.** The longest comment in this repository has 20,000 characters.
+
 **What it does each time:**
 
-1. It reads `app.toml` and checks the key file: there, the user's own, and mode 600.
-2. It makes a JSON Web Token that is valid for 5 minutes, and signs it with `openssl dgst -sha256 -sign <the key's path>`. `openssl` opens the key. `rex-agent` never reads it.
-3. It exchanges that for an installation token, narrowed to the one repository and to `pull_requests: write`. GitHub's limit for such a token is one hour.
-4. It runs `gh api` with that token, and prints the new comment's link.
-5. It revokes the token (`DELETE /installation/token`), also when the post failed. If that fails too, the token ends by itself within the hour.
+1. It reads the text and checks it as above, before it touches the key.
+2. It reads `app.toml` and checks the key file: there, the user's own, and mode 600.
+3. It makes a JSON Web Token that is valid for 5 minutes, and signs it with `openssl dgst -sha256 -sign <the key's path>`. `openssl` opens the key. `rex-agent` never reads it.
+4. It exchanges that for an installation token, narrowed to the one repository and to [the permission that this post needs](#what-the-app-may-do). GitHub's limit for such a token is one hour.
+5. It runs `gh api` with that token, and prints the new comment's link.
+6. It revokes the token (`DELETE /installation/token`), also when the post failed. If that fails too, the token ends by itself within the hour.
 
-**What stays out of transcripts and logs.** The signed JSON Web Token and the installation token are never in an argument, a file or the output. `rex-agent` makes the two calls for tokens itself, and gives the token only to the `gh` child, as `GH_TOKEN`. That child has no `GH_DEBUG`, and an empty `GH_CONFIG_DIR`, so it can't fall back to the owner's sign-in. What `gh` prints is kept back, and an error is told by its HTTP status and `rex-agent`'s own words.
+**A clean environment.** `openssl` and `gh` are started by absolute path, from fixed system folders or from `rex-agent`'s settings, never by the caller's `PATH`. Their environment is built from nothing and holds only what they need. So a worker's `PATH`, `OPENSSL_CONF`, `GH_HOST`, `GH_DEBUG` or proxy settings don't reach them. `rex-agent`'s own two calls go to `api.github.com` and use no proxy setting either.
 
-**If anything is missing, it refuses.** With no key, no `app.toml`, a key that others can read, or a token that GitHub refuses, it posts nothing, says which of these it is and exits with an error. It never posts as the owner instead. The worker then puts the text in its report.
+**What stays out of transcripts and logs.** The signed JSON Web Token and the installation token are never in an argument, a file or the output. `rex-agent` makes the two calls for tokens itself, and gives the token only to the `gh` child, as `GH_TOKEN`. That child's `GH_CONFIG_DIR` is an empty folder, so it can't fall back to the owner's sign-in. What `gh` prints is kept back, and an error is told by its HTTP status and `rex-agent`'s own words.
+
+**If anything is missing, it refuses.** With no key, no `app.toml`, a key that others can read, a token that GitHub refuses, or a file or text that isn't allowed, it posts nothing, says which of these it is and exits with an error. It never posts as the owner instead. The worker then puts the text in its report.
 
 **Where the key lives,** on each machine whose agents post:
 
@@ -310,18 +321,26 @@ It is in `rex-agent` because the installed copy is the one that uses the key, ne
 
 **The guard hook** then refuses these to Claude and Antigravity workers, for the repositories in `app.toml`, and names the command to use instead:
 
-- `gh pr comment`, `gh pr review`, `gh issue comment` (its number may be a pull request's), and `gh pr close` or `gh pr reopen` with `--comment`;
-- a `gh api` call that writes to a path ending in `comments`, `replies` or `reviews`, or that sends a GraphQL mutation for a comment or a review;
-- any command that names `~/.config/muster-agent`. The worker's settings also deny Claude's own file tools that folder.
+- `gh pr comment`, `gh pr review` and `gh issue comment`, and `gh pr` or `gh issue` with `close` or `reopen` and `--comment`;
+- a `gh api` call that writes (POST, PUT, PATCH or DELETE) with `comments`, `replies` or `reviews` anywhere in its path, so an edit of an existing comment or a review's `events` too, or that sends a GraphQL mutation for a comment or a review;
+- any command that names `~/.config/muster-agent`. The worker's settings also keep its file tools out of that folder: a deny rule for reading and for writing, for Claude and for Antigravity alike. Antigravity's terminal sandbox hides `~/.config` anyway.
 
 Reading comments stays allowed. If the setting is there and `app.toml` can't be read, the guard refuses these for every repository. Without the setting nothing changes, so other users of `rex-agent` see no difference.
 
-**What the guard doesn't stop.** It reads commands, so it misses a call inside a script, as [the merge rule's](development/pull-requests.md#what-the-guard-hook-enforces) does. Codex workers and the orchestrator have no hook, only the rule in AGENTS.md. And it keeps the key from a mistake, not from a hostile agent: any process of the same user can read the file.
+**What the guard doesn't stop.** It reads commands, so it misses a call inside a script, as [the merge rule's](development/pull-requests.md#what-the-guard-hook-enforces) does. Codex workers and the orchestrator have no hook, only the rule in AGENTS.md. And it keeps the key from a mistake, not from a hostile agent: any process of the same user can read the file. The same goes for the token while a post runs, since such a process can read `gh`'s environment.
 
-**What the App may do.** One permission, **Pull requests: write**. GitHub adds Metadata: read by itself. GitHub lists all three calls under it. It lists the comment on the conversation under Issues: write as well, with a mark that means either one or both. The first real comment shows which. Only if GitHub refuses it does the App get Issues: write too, which would also let it write to issues. It has no webhook, and can be installed only on the owner's account.
+### What the App may do
 
-- **It can't** push, merge, set a status, approve a CI run or change an issue's state. Merging needs Contents: write.
-- **It can do more than comment:** approve a pull request, change its title and text, close it, and probably edit or delete other people's comments. The command does none of that, but whoever has the key could. An approval opens nothing here, since the ruleset asks for the checks and the `audit` status. [An edit by an agent](#whose-comment-it-is) isn't relayed as the person's word.
+The App has two permissions on this repository, as the user makes it, and GitHub adds Metadata: read by itself. It has no webhook, and can be installed only on the owner's account.
+
+| Permission | What it is for | The token of a post asks for |
+| --- | --- | --- |
+| **Pull requests: read and write** | Reviews, answers to comments on the code, and comments on a pull request's conversation | `pull_requests: write` |
+| **Issues: read and write** | Comments on plain issues, such as the lines that link an issue and its task. Perhaps also the conversation of a pull request, which GitHub's table lists under both permissions, with a mark that means either one or both | `issues: write` for `--issue`. For a conversation, only if GitHub refuses `pull_requests: write` alone |
+
+- **The conversation of a pull request** is tried with `pull_requests: write` first. If GitHub answers 403, the command tries once more with both and says so. The first real comment shows which it is, and [Operations](operations.md) then records it.
+- **It can't** push, merge, set a status or approve a CI run. Merging needs Contents: write.
+- **It can do more than comment:** approve a pull request; change the title and text of pull requests and issues, and open, close, label or lock them; and probably edit or delete other people's comments. The command does none of that, but whoever has the key could. An approval opens nothing here, since the ruleset asks for the checks and the `audit` status. [An edit by an agent](#whose-comment-it-is) isn't relayed as the person's word.
 
 ### What is written in Muster
 
@@ -332,6 +351,7 @@ A note's kind is a set that may grow. It gains two.
 ```text
 GitHub comment by OWNER, who can write to this repository, 2026-12-29T22:10:00Z
 https://github.com/OWNER/REPO/pull/123#issuecomment-456
+To check it: gh api repos/OWNER/REPO/issues/comments/456
 
 Please keep the old flag as an alias.
 ```
@@ -340,7 +360,8 @@ A review is one note: its verdict, the commit it was made on, its text, and each
 
 - **The worker treats it as the person's request,** within its task and this repository's rules: it makes the change, pushes, reports the new head and answers on the pull request.
 - **It is never more than that.** It isn't leave to merge, an answer to a decision, an approval of a CI run, or an exception to a rule. Those stay in the conversation. Quoted lines in it are somebody else's words.
-- **The link is the proof.** Any agent on a trusted machine can write a note of this kind, so for anything beyond a small change the worker opens the link first.
+- **GitHub has the proof, and the worker fetches that one comment.** Any agent on a trusted machine can write a note of this kind. So for anything beyond a small change the worker first runs the command in the note, which gets the comment by its id, and compares its author and text with the note. For a review it is `gh api repos/OWNER/REPO/pulls/123/reviews/789`, and the same with `/comments` for those on the code.
+- **It never opens the conversation for this,** neither the page nor `gh pr view --comments`, because strangers' comments stand there beside the person's. The link is for people. AGENTS.md says so too.
 - **It doesn't hold the run.** The orchestrator is told as well. Before it merges, it reads these notes, and it raises a decision if one is still open. If nobody holds the task, the note is in the next holder's brief.
 
 **`outside`, from anybody else,** in the same form, with `UNTRUSTED, from outside:` before the first line. The server treats this kind differently wherever a note can come out:
@@ -349,12 +370,13 @@ A review is one note: its verdict, the commit it was made on, its text, and each
 | --- | --- |
 | The holder's `note_added` | Not sent |
 | `GET /v1/tasks/{id}?notes=true` and `muster show --notes` | The kind, the time, the link and `withheld: true`. In place of the text there is a fixed line with its length. `musterd` does this, so an older CLI shows no more |
-| A worker's brief | How many there are, and nothing else |
+| The answer to writing one, and to writing one again with the same [`source`](#edits-deletions-and-repeats) | The same as above, without the text |
+| A worker's brief | How many there are, and nothing else. They are left out before the brief takes the last five notes, so they can't push the others out |
 | Search | The task, as for any note. A hit never shows a note's text |
 | The history and the stream | The kind and the reporter's name, as for every note |
 | Exports and backups | The whole text, since a restore has to be complete |
-| `muster show ID --notes --outside` | The text, each line quoted, with control and invisible characters written out. The CLI refuses it while `MUSTER_TASK` or `MUSTER_TOKEN` is set, and the guard hook refuses it to workers, as both do for a person's decision. That stops a mistake, not a hostile agent |
-| The UI | The link and the length. The text comes at a key press, with the same characters written out |
+| `muster show ID --notes --outside` | The text, each line quoted, with control and invisible characters written out. Only a person gets it. `musterd` decides by [the `person` rule](procedures.md#security) that decisions have: an agent named `human`, with no launcher. So the orchestrator is refused as well, under its own name. The CLI refuses it too while `MUSTER_TASK` or `MUSTER_TOKEN` is set, and the guard hook refuses it to workers. That stops a mistake, not a hostile agent |
+| The UI | The link and the length. The text comes at a key press, which the UI asks for as the person, with the same characters written out |
 
 ### Who is told of a comment
 
@@ -362,12 +384,12 @@ One notice kind is new: `comment`, for subscribers that name it, so the orchestr
 
 - **It has two fixed texts:** `muster-118: a person commented on the pull request`, and `muster-118: somebody from outside commented, for a person to read`. Nothing that a stranger chose is in it, not even their name.
 - **A holder who also subscribes** gets only `note_added` for a person's comment.
-- **For one from outside, the orchestrator tells the user,** with the link. It doesn't read the text itself or pass it on. The user then replies on the pull request, which reaches the worker as a `comment`, or tells the orchestrator, which writes a note in its own words.
+- **For one from outside, the orchestrator tells the user,** with the link. It doesn't pass on the text, and `musterd` doesn't give it to it. The user then replies on the pull request, which reaches the worker as a `comment`, or tells the orchestrator, which writes a note in its own words.
 - **It isn't a decision for a person,** because an open decision holds the run. Any stranger could then stop every merge, and a task holds only 20 decisions.
 
 ### Edits, deletions and repeats
 
-- **A note may name its `source`:** a line of at most 300 characters that `musterd` doesn't interpret, unique within the task. A second note with the same source writes nothing and gets the first one as its answer. Notes without a source are as before.
+- **A note may name its `source`:** a line of at most 300 characters that `musterd` doesn't interpret, unique within the task. A second note with the same source writes nothing and gets the first one as its answer, without the text if that is an `outside` one. Notes without a source are as before.
 - **The reporter's source** is the comment's link and the time of its last edit. For a review that is the latest edit among its text and its comments on the code.
 - **So no comment is written twice.** After a restart, a broken stream, a lost answer or a restore, or with a second reporter, everything is offered again and only what is missing is written. The reporter keeps no position of its own that could be wrong.
 - **An edited comment is a new note,** with the whole new text, that says which note it replaces. It is sorted anew, so an edit can also bring a comment from an account that has gained or lost its permission since.
@@ -430,7 +452,8 @@ Anyone can comment on a public pull request, and an agent may take what it reads
 - **GitHub itself stays open.** An agent that runs `gh pr view --comments` reads everything there. [AGENTS.md](../AGENTS.md#outside-contributions) says to read it as data, and nothing here enforces that.
 - **Outside text can be passed on by somebody who is trusted.** If an agent repeated a stranger's words in a comment from the owner's account, they would come back as the owner's. So the orchestrator passes on the link and never the words.
 - **A person's comment is as safe as their account.** Whoever holds an account that can write can already push.
-- **The App's key** lets its holder post as our agents, and more ([what the App may do](#how-our-agents-post)). It can't make a comment count as a person's, and it can't merge. If it leaks, delete it in the App's settings on GitHub and make another. The other machines' keys go on working.
+- **What agents post is public.** `rex-agent comment` takes only the task's own files and refuses text that looks like a secret ([what it may publish](#how-our-agents-post)). A secret in an ordinary form, such as a password in a sentence, gets through.
+- **The App's key** lets its holder post as our agents, and more ([what the App may do](#what-the-app-may-do)). It can't make a comment count as a person's, and it can't merge. If it leaks, delete it in the App's settings on GitHub and make another. The other machines' keys go on working.
 - **The worst case** is a stranger's or another agent's wish relayed as a person's. The worker then makes a wrong change in its own pull request. CI, an audit by another agent and [the merge rule](development/pull-requests.md#the-merge-rule) still stand between that and `main`.
 
 ### The webhook's secret
@@ -450,11 +473,12 @@ No test talks to GitHub or to the live server.
 | Being away | On the same rig: with `gh` failing, the reporter starts, gets notices and polls, and its `last_seen` doesn't move. After a good read it does |
 | The gates | `decide_step`'s tests already cover repeats, stale heads and authors. New ones cover the form of `checks` and the holder's `step` notice |
 | The unit and the installer | The installer's `--dry-run` and its steps against stand-ins, as [the watchdog's](operations.md#the-watchdog) are tested. `systemd-analyze verify` on the unit |
-| Sorting comments | A pure function, with a case for each row of [Whose comment it is](#whose-comment-it-is), for a bot's login with and without `[bot]`, and for a person whose login is the App's bare name. Planted mistakes make tests fail: the association taken for the permission, no answer taken for `write`, and the editor not looked at |
-| Posting as the App | Python tests beside `rex-agent`'s others, with a key made for the test, the real `openssl`, a stand-in `gh` and a local server in place of GitHub. The JSON Web Token's signature and claims are right, and the token asks for one repository and one permission. The key and both tokens are in no argument, file, output or log, also when GitHub answers 401 or `GH_DEBUG=api` is set. The token is revoked after a failed post too. With the key missing, readable by others or refused, `gh` never runs |
-| The guard for comments | Each refused form in [the list](#how-our-agents-post), also in `sh -c`, after `env` and with `-R`. Reading comments, another repository, and a machine without the setting pass. An unreadable `app.toml` refuses |
+| Sorting comments | A pure function, with a case for each row of [Whose comment it is](#whose-comment-it-is), for a bot's login with and without `[bot]`, and for a person whose login is the App's bare name. Planted mistakes make tests fail: the association taken for the permission, no answer taken for `write`, the editor not looked at, and an editor who has lost the permission taken for one who has it |
+| Posting as the App | Python tests beside `rex-agent`'s others, with a key made for the test, the real `openssl`, a stand-in `gh` and a local server in place of GitHub. The JSON Web Token's signature and claims are right. The token asks for one repository, and for the permission of its kind of post: `issues: write` only with `--issue`, or after a 403 on a conversation. The key and both tokens are in no argument, file, output or log, also when GitHub answers 401. The token is revoked after a failed post too. With the key missing, readable by others or refused, `gh` never runs. `--check` warns of a permission beyond the two, and of one that is missing |
+| What may be published | On the same stand-ins, each refused before the key is touched: a symbolic link to a file outside, a hard link, a path with `..`, a file in neither folder, one under `.git`, a folder or a pipe, a private key or a token in the text or deep in a review's file, and 60,001 bytes. The message never holds the secret. With a false `gh` and `openssl` first in `PATH`, and `OPENSSL_CONF`, `GH_HOST`, `GH_DEBUG` and proxies set, the real ones run and see none of it. A planted mistake, checking the name and not the opened file, makes a test fail |
+| The guard for comments | Each refused form in [the list](#how-our-agents-post), a PATCH and a DELETE of a comment by its number and a review's `events` included, also in `sh -c`, after `env` and with `-R`. Reading comments, another repository, and a machine without the setting pass. An unreadable `app.toml` refuses |
 | Repeats of comments | On the rig: any order and repetition of reads, a restart, a lost answer and a second reporter end in the same notes. An edit, an edit back to the first text, a deletion, and the 21st comment from outside |
-| Outside text | On the rig: a comment with a word of its own, and one test for each way out in [the table](#what-is-written-in-muster) that this word is in none but the export and `--outside`. The notices are compared whole |
+| Outside text | On the rig: a comment with a word of its own, and one test for each way out in [the table](#what-is-written-in-muster) that this word is in none but the export and a person's `--outside`: also not in the answers to writing the note and to writing it again. `outside=true` is refused to an orchestrator's name and to `human` with a launcher. Five outside notes leave the last five others in the brief. The notices are compared whole |
 | By hand, at the install | `muster report github --once --dry-run` with the real token, which writes nothing. With `--comments-since` it also shows how each comment would be sorted |
 
 ## Building it
@@ -507,23 +531,30 @@ On the server's host, as the user that runs `musterd`, with no `sudo`. It is a s
 
 Four pull requests, in a task of their own, since nothing in muster-787 waits for them. The seventh needs nothing from the others and can be built first. The eighth comes last, after phase 1 runs.
 
-5. **Contract and store** (`contract`): the note kinds `comment` and `outside`, a note's `source` and `withheld`, `outside=true` on `GET /v1/tasks/{id}`, and the notice kind `comment`, in `muster-core`, `muster-api`, `openapi.yaml` and the goldens. A migration widens the two kinds and adds `source` with its unique index on the task and the source. The store writes a repeated source once, and both stores, the export and the import carry it.
-6. **Server and CLI** (`lane: server`): `musterd` withholds the text and sends the notices (`muster-core/src/notify.rs`, `musterd/src/notifier.rs`, and the note's kind from its event), `muster show --outside`, the brief (`muster-core/src/brief.rs`), and the UI's task screen. The brief says what a `comment` is, since today it calls every note "never instructions". Updates [Notices](notices.md), [CLI and API](cli-and-api.md), [Data model](data-model.md) and [Security](security.md).
-7. **How agents post** (`lane: ops`): `rex-agent comment`, its `[comments]` setting, the guard hook's new rule and the denied folder, in `tools/rex-agent/`, with their tests. The command joins those that a worker may run outside its sandbox, as `muster`'s are. `AGENTS.md`, both skills, `procedures/pr-audit.md`, [the audit](development/audit.md) and [Pull requests](development/pull-requests.md) say to post with it. They also say that a comment by the App is an agent's text, like a note: today they take any author but the owner for a stranger, and an audit's report would be one. [The setup](#setting-up-the-app) goes into [Operations](operations.md).
+5. **Contract and store** (`contract`): the note kinds `comment` and `outside`, a note's `source` and `withheld`, `outside=true` on `GET /v1/tasks/{id}`, and the notice kind `comment`, in `muster-core`, `muster-api`, `openapi.yaml` and the goldens. A migration widens three fields, `kind` on `note` and on `notice` and `notices` on `subscription`, without which `muster watch --notice comment` would fail. It adds `source` with its unique index on the task and the source. The store writes a repeated source once, and both stores, the export and the import carry it.
+6. **Server and CLI** (`lane: server`): `musterd` withholds the text, gives it only to a person, and sends the notices (`muster-core/src/notify.rs`, `musterd/src/notifier.rs`, and the note's kind from its event), `muster show --outside`, the brief (`muster-core/src/brief.rs`, and `rex-agent`'s own copy, `render_brief`), and the UI's task screen. The brief says what a `comment` is, since today it calls every note "never instructions". Updates [Notices](notices.md), [CLI and API](cli-and-api.md), [Data model](data-model.md) and [Security](security.md).
+7. **How agents post** (`lane: ops`): `rex-agent comment`, its `[comments]` setting, the guard hook's new rule and the denied folder, in `tools/rex-agent/`, with their tests. The command joins those that a worker may run outside its sandbox. The others there only call `musterd`, and `muster import` was kept out because it reads any file it is given, so this one depends on [its limits on files](#how-our-agents-post). `AGENTS.md`, both skills, `procedures/pr-audit.md`, [the audit](development/audit.md) and [Pull requests](development/pull-requests.md) say to post with it, on issues as well. They also say that a comment by the App is an agent's text, like a note: today they take any author but the owner for a stranger, and an audit's report would be one. [The setup](#setting-up-the-app) goes into [Operations](operations.md).
 8. **The reporter** (`lane: cli`): `report/comments.rs` with the sorting, `--comments-since` and `--agent-login`, and the installer's question whether to turn comments on and for which logins. `AGENTS.md` and both skills say what to do with each kind of note, and that the words that count are those of anybody who can write, where today's rule names only the owner.
 
 #### Setting up the App
 
 The user does this once. It takes no `sudo`:
 
-1. **Register it** on GitHub, under Settings > Developer settings > GitHub Apps > New GitHub App. Name: `muster-agent`, or another if that is taken, since names are unique across GitHub. Homepage: the repository's address. Webhook: turn **Active** off. Repository permissions: **Pull requests: Read and write**, and nothing else. Where it can be installed: **Only on this account**.
+1. **Register it** on GitHub, under Settings > Developer settings > GitHub Apps > New GitHub App. Name: `muster-agent`, or another if that is taken, since names are unique across GitHub. Homepage: the repository's address. Webhook: turn **Active** off. Repository permissions: **Pull requests: Read and write** and **Issues: Read and write**, and nothing else ([what each is for](#what-the-app-may-do)). Where it can be installed: **Only on this account**.
 2. **Install it** on the owner's account, for **Only select repositories**: this one.
 3. **Make a private key for each machine** whose agents post, move it to `~/.config/muster-agent/app.pem` there, and set mode 600 on it and 700 on the folder. The browser's download is moved, not copied.
 4. **Write `app.toml`** beside it, with the App id from its settings page and the repository, and `[comments] app` in `rex-agent`'s settings.
-5. **Run `rex-agent comment --check`.** It gets a token, prints the App's name, permissions and repositories, and revokes the token. It prints the installation id for `app.toml` if that isn't there yet, and warns of any permission beyond the one. It posts nothing.
-6. **Let an agent post one comment** on an open pull request, which shows that the one permission is enough.
+5. **Run `rex-agent comment --check`.** It gets a token, prints the App's name, permissions and repositories, and revokes the token. It prints the installation id for `app.toml` if that isn't there yet, and warns if either permission is missing or there is one beyond the two. It posts nothing.
+6. **Let an agent post one comment** on an open pull request. The command says whether Pull requests: write was enough or it needed Issues: write as well.
 
-**The order of the deploy:** the App and slice 7 on every machine whose agents post, then slices 5 and 6, and slice 8 with `--agent-login` and `--comments-since` last. By then agents have stopped posting as the owner. To turn it off, take `--comments-since` out of the unit. After the migration an older `musterd` finds a schema it doesn't expect and doesn't start, as after any migration ([Schema migrations](versioning.md#schema-migrations)).
+**The order of the deploy:**
+
+1. The App and slice 7, on every machine whose agents post.
+2. Define `pr` again. A definition keeps the text of `procedures/pr-audit.md`, which slice 7 changes. Runs that are live keep the old one, whose brief says `gh pr comment`. The guard refuses that and names the command to use.
+3. Slices 5 and 6.
+4. Slice 8, with `--agent-login` and `--comments-since`. By then agents have stopped posting as the owner.
+
+To turn it off, take `--comments-since` out of the unit. After the migration an older `musterd` finds a schema it doesn't expect and doesn't start, as after any migration ([Schema migrations](versioning.md#schema-migrations)).
 
 ### muster-788: the webhook
 

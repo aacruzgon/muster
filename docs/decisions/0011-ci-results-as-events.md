@@ -21,9 +21,9 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 6. **Phase 2 isn't built now, and is only sketched: `muster-hook`,** a small process of its own that receives GitHub's webhooks and holds the webhook's secret, but neither a machine token nor GitHub credentials. The same reporter would read what it verified, as another source. `musterd` gets no new listener and no code about any forge. It needs [a full design](../ci-events.md#phase-2-the-webhook-a-sketch) before anybody builds it, and a reason: the reporter falling short in use.
 7. **Phase 1b: the same reporter relays what people write on the pull request,** as notes on its task ([the design](../ci-events.md#phase-1b-comments-from-people)). GitHub's permission decides whose word counts:
    - somebody who can write to the repository gets a `comment` note, and the holder acts on it;
-   - anybody else gets an `outside` note. `musterd` withholds its text from every ordinary answer, and tells only subscribers, in fixed words;
+   - anybody else gets an `outside` note. `musterd` gives its text only to a person, by the rule that decisions have, and tells only subscribers, in fixed words;
    - agents' comments are skipped by their login, which the reporter is told.
-8. **Our agents post through a GitHub App of the owner's,** with `rex-agent comment`, which makes a short-lived token for each post ([the design](../ci-events.md#how-our-agents-post)). Without the App's key it refuses, and never posts as the owner. Commits and pull requests stay the owner's. Muster itself doesn't depend on the App: it knows only a list of logins, empty by default.
+8. **Our agents post through a GitHub App of the owner's,** with `rex-agent comment`, which makes a short-lived token for each post ([the design](../ci-events.md#how-our-agents-post)). The App may write to this repository's pull requests and issues, and nothing else. The command publishes only the task's own files, and no text that looks like a secret. Without the App's key it refuses, and never posts as the owner. Commits and pull requests stay the owner's. Muster itself doesn't depend on the App: it knows only a list of logins, empty by default.
 
 ## Consequences
 
@@ -35,7 +35,7 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 - The reporter reads workflow runs and their jobs, because GitHub doesn't let a fine-grained token call the Checks API.
 - Phase 1b needs a migration: two note kinds, a notice kind, and a `source` on a note that keeps a comment from being written twice.
 - A person's comment arrives within about 2 minutes, because GitHub sends no event for an ordinary one.
-- Each machine whose agents post holds a private key of the App. It can comment on this repository's pull requests, and also approve, edit and close them, but not push or merge. A process of the same user can read it.
+- Each machine whose agents post holds a private key of the App. It can comment on this repository's pull requests and issues, and also edit and close them and approve pull requests, but not push or merge. A process of the same user can read the key, and the token while a post runs.
 - Agents still have the owner's sign-in, for pushes and pull requests. One that gets around the guard hook and comments with it is taken for the owner. The audit and the merge rule limit what that can do.
 - Outside text is stored in Muster and its backups, and can't be deleted there.
 - Phase 2 would put one small process on the internet. That exposure is its real cost, and the reason that it is separate and optional.
