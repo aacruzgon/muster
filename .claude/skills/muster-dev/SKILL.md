@@ -16,8 +16,8 @@ description: >-
 
 # Working on Muster
 
-Muster's own work runs on Muster: a task, a GitHub issue for it, a worker in its own worktree,
-a pull request, an audit by another agent, a merge by the orchestrator. The `muster` skill
+Muster's own work runs on Muster: a task (with no GitHub issue), a worker in its own worktree,
+a pull request that names it, an audit by another agent, a merge by the orchestrator. The `muster` skill
 covers the task side (claiming, notes, exit codes); this one covers the code side. The repo's
 docs are the source of truth, and this skill links to them.
 
@@ -97,7 +97,7 @@ every CI run on the head is `success` or `skipped`, `gh pr checks` shows `check`
 `links` and `openapi` passing, `audit` is `success` from the account (not `github-actions[bot]`)
 on that head with the report on the PR, no must-fix finding is open, and nothing waits on the
 user. For a task that follows the `pr` procedure, the auditor also gives its verdict to Muster and
-the orchestrator merges with `tools/merge-pr`, which asks the run's gate first and records the merge and the closed issue. Details and commands: [references/pull-requests.md](references/pull-requests.md#audit-and-merge).
+the orchestrator merges with `tools/merge-pr`, which asks the run's gate first and records the merge, which closes the task. Details and commands: [references/pull-requests.md](references/pull-requests.md#audit-and-merge).
 
 ## Deploys
 

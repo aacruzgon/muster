@@ -25,7 +25,7 @@ The labels are defined in `.github/labels.tsv`; `.github/sync-labels.sh --prune`
 - an **`audit:`** label for where its audit stands: `audit: needed` when it is opened, `audit: changes` while must-fix findings are open, `audit: passed` once the `audit` status is set;
 - **`agent: claude`**, **`agent: codex`** or **`agent: agy`** when a worker built it.
 
-Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes catch up with `main`. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. The label doesn't let a break through CI: since Gate 3, when `/v1` shipped, `openapi` fails every break in `/v1`, and a break ships as a new version beside it ([Versioning](../versioning.md#cli-and-server-compatibility)). Add `decision` to work that waits on the user. Audit issues carry `audit` ([audit tasks](audit.md#audit-tasks)), and findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
+Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes catch up with `main`. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. The label doesn't let a break through CI: since Gate 3, when `/v1` shipped, `openapi` fails every break in `/v1`, and a break ships as a new version beside it ([Versioning](../versioning.md#cli-and-server-compatibility)). Add `decision` to work that waits on the user. An audit is a Muster task labelled `audit`, with no GitHub issue ([audit tasks](audit.md#audit-tasks)), and a finding left for later is filed as a Muster task, its severity in a `finding:` label. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
 
 ## CI
 
@@ -162,7 +162,7 @@ The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS
 **Orchestrator**, the session that spawned them:
 
 - Sequences the lanes, merges one pull request at a time by [the merge rule](#the-merge-rule), watches `main`'s CI after each merge, and then closes the Muster task.
-- For a task that follows the `pr` procedure, reports what GitHub says as evidence: CI's result for the run's head (`muster step pass <id> ci --evidence head=<sha>` once points 1 and 2 of [the merge rule](#the-merge-rule) hold, or `muster step fail <id> ci --reason "<what failed>"`), a push nobody reported (`muster step head <id> --head <sha>`), the merge ([below](#the-merge-rule)) and the closed issue. `muster procedure list --runs` shows where each run is.
+- For a task that follows the `pr` procedure, reports what GitHub says as evidence: CI's result for the run's head (`muster step pass <id> ci --evidence head=<sha>` once points 1 and 2 of [the merge rule](#the-merge-rule) hold, or `muster step fail <id> ci --reason "<what failed>"`), a push nobody reported (`muster step head <id> --head <sha>`), and the merge ([below](#the-merge-rule)). `muster procedure list --runs` shows where each run is.
 - Reads the [nightly and weekly results](#nightly-and-weekly-results) before the day's first merge.
 - Applies doc-audit findings through a pull request of its own, audited like any other.
 
@@ -193,7 +193,7 @@ The orchestrator merges a pull request only when all of these hold:
 3. `audit` is `success` on the current head, set by the auditor, never by the orchestrator, and the auditor's report is on the pull request ([above](#the-audit-status));
 4. no must-fix finding is open, and no decision waits on the user. If the report or the pull request leaves one, the orchestrator asks the user first.
 
-Then `gh pr merge <n> --merge`, for a task with no procedure run. **For a task that follows the `pr` procedure, `tools/merge-pr <task>`** ([Tools](../../tools/README.md#merge-pr)): it asks `muster procedure gate <task> merge`, merges the head the run was audited at and no other, and records the merge. The gate checks that every step before the merge passed for the current head, the audit and the user's decisions included. It doesn't replace this rule: Muster knows CI's result only as it was reported, so look at GitHub first. Once GitHub says that the pull request is merged and the issue closed, it records the issue too, which closes the task. If the merge left the issue open, it says so: close the issue and run it again.
+Then `gh pr merge <n> --merge`, for a task with no procedure run. **For a task that follows the `pr` procedure, `tools/merge-pr <task>`** ([Tools](../../tools/README.md#merge-pr)): it asks `muster procedure gate <task> merge`, merges the head the run was audited at and no other, and records the merge. The gate checks that every step before the merge passed for the current head, the audit and the user's decisions included. It doesn't replace this rule: Muster knows CI's result only as it was reported, so look at GitHub first. Recording the merge ends the run and closes the task. A run started under an earlier version of the procedure has one more step, for its GitHub issue ([The PR lifecycle](../procedures.md#the-pr-lifecycle)).
 
 A merge made any other way while the run is before `merge`, or of another head, is recorded as a breach, and the task then waits for a person ([External checks](../procedures.md#external-checks)).
 

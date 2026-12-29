@@ -6,8 +6,8 @@ description: >-
   the worker's loop for a task it was given (MUSTER_TASK and MUSTER_TOKEN), the orchestrator's
   loop (muster ready, rex-agent spawn --task, audit, merge, rex-agent close --done or
   muster close --force), tasks that follow a procedure (muster step, muster decision, muster
-  procedure gate), working without Rex, and the rule that Muster's own tasks are mirrored
-  by GitHub issues. Use whenever a task comes from Muster, a brief names a Muster task id
+  procedure gate), working without Rex, and the rule that Muster's own tasks live in Muster
+  only, with no GitHub issue. Use whenever a task comes from Muster, a brief names a Muster task id
   (such as muster-34 or uwb-17), MUSTER_TASK is set, or you hand out, track or close work
   in Muster. - Trigger for: muster, Muster task, claim a task, what's ready, muster ready,
   muster close, muster note, muster block, lease lost, exit 4, MUSTER_TOKEN, MUSTER_TASK,
@@ -71,7 +71,7 @@ what to do and links to them.
   designed, not built.
 - **What you post outside Muster follows that repository's rules.** For Muster's own repository,
   anything on GitHub (an issue, a comment, a pull request, a commit) uses placeholders, never a
-  real host, user, address or home path, and so does task text you copy into an issue
+  real host, user, address or home path, and so does task text you copy into a pull request
   ([the placeholders](https://github.com/aacruzgon/muster/blob/main/docs/development/privacy.md#placeholders)).
 - **Never print or paste your claim token** (`MUSTER_TOKEN`) anywhere. Only `muster claim`
   prints a token.
@@ -217,13 +217,13 @@ kind you want kept, plus `--notice step`), and see every live run with
 
 | The run is at | You |
 | --- | --- |
-| (no run yet) | create the task with it: `muster create "<title>" --body - --procedure pr --evidence issue=<n>`, or `muster procedure start ID pr --evidence issue=<n>` |
+| (no run yet) | create the task with it: `muster create "<title>" --body - --procedure pr`, or `muster procedure start ID pr` |
 | `build` | spawn a worker as for any task; it passes the step itself. If it died after opening its pull request: `muster step pass ID build --force --evidence pr=<n> --evidence head=<sha> --evidence branch=<b> --report -` |
 | `ci` | read CI on the run's head, then `muster step pass ID ci --evidence head=<sha>` or `muster step fail ID ci --reason "<what failed>"` |
-| `audit` | the run made the audit task, ready: open its GitHub issue ([tracking rule](#tracking-rule)) and spawn the auditor ([below](#audit-tasks)). If the audit task was closed with no verdict, `muster step retry ID audit` makes another |
+| `audit` | the run made the audit task, ready: spawn the auditor ([below](#audit-tasks)). If the audit task was closed with no verdict, `muster step retry ID audit` makes another |
 | `decisions` | it waits for the user. Show them the question (`muster show ID`); only they answer it |
-| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge and the closed issue: the run ends and the task closes as `done` |
-| `issue` | the merge left the issue open: close it (`gh issue close <n>`) and run `tools/merge-pr ID` again |
+| `merge` | once the merge rule holds, `tools/merge-pr ID`, which asks `muster procedure gate ID merge` first, then records the merge: the run ends and the task closes as `done` |
+| `issue` | only a run started under an [earlier version](https://github.com/aacruzgon/muster/blob/main/docs/procedures.md#the-pr-lifecycle) of `pr`: the merge left its issue open. Close it (`gh issue close <n>`) and run `tools/merge-pr ID` again |
 
 - **A push nobody reported** makes the run's head stale: `muster step head ID --head <sha>`. It goes
   back to `ci`, and the audit it had is void.
@@ -244,9 +244,8 @@ any process of the user ([Security](https://github.com/aacruzgon/muster/blob/mai
 For a project that audits (Muster does), the audit is a task, so its auditor is spawned as
 any worker is and reads its whole brief from Muster.
 
-**The audit of a task that follows `pr`** is created by its run, ready, with its brief. Open its
-GitHub issue and link the two (the `gh` and `note` lines below), then spawn it with no `--base`:
-`rex-agent` starts the worktree at the pull request's head. Any kind of worker can audit (`--role`
+**The audit of a task that follows `pr`** is created by its run, ready, with its brief. Spawn it
+with no `--base`: `rex-agent` starts the worktree at the pull request's head. Any kind of worker can audit (`--role`
 is a Claude worker's preset: give another kind `--agent` and `--model`). The auditor passes or fails the
 `audit` step, or reports the head it pushed, and then the run makes the next round's audit task
 ([Verdicts](https://github.com/aacruzgon/muster/blob/main/docs/development/audit.md#verdicts)):
@@ -261,17 +260,13 @@ rex-agent spawn --task <audit task> --name audit-N --role deep -w
 ```sh
 muster create "Audit PR #N: <the PR's title>" --label audit --body - < checklist.md
 muster link <audit task> relates_to <the task being audited>
-gh issue create --title "Audit PR #N: <the PR's title>" --label audit --body-file issue.md   # plus the PR's type/lane/phase labels
-echo "GitHub #<issue>" | muster note <audit task>
-gh issue comment <issue> --body "Muster task: <audit task>"
 git fetch origin
 rex-agent spawn --task <audit task> --name audit-N --role deep -w --base origin/<the PR's branch>
 ```
 
 The auditor comments its report on the PR and sets the `audit` status on the head, then leaves
 its task open. The orchestrator checks the status and the report, closes the audit task
-(`rex-agent close audit-N --done`) and its issue (`gh issue close <issue>`), and merges. A
-re-audit after a later push is a new task.
+(`rex-agent close audit-N --done`), and merges. A re-audit after a later push is a new task.
 
 ## Exit codes
 
@@ -293,14 +288,11 @@ With `--json`, the error is an RFC 9457 problem on stderr whose `code` is the ex
 
 ## Tracking rule
 
-- **For the Muster project itself, every task is mirrored by a GitHub issue** on
-  `aacruzgon/muster`, for visibility, linked both ways: a task note `GitHub #N`
-  (`echo "GitHub #N" | muster note muster-M`) and an issue comment `Muster task: muster-M`
-  (`gh issue comment N --body "Muster task: muster-M"`). Create whichever is missing when you
-  create the other.
-- **An audit task gets an issue too**, titled `Audit PR #N: <title>`, linked both ways like any
-  task. The issue carries the plain `audit` label (distinct from `audit: needed|changes|passed`,
-  which mark the pull request) alongside the audited pull request's `type:`, `lane:` and `phase:`
-  labels. The orchestrator closes the issue when it closes the audit task
-  ([audit tasks](#audit-tasks)).
-- **Other projects may track work in Muster only**, with no issue anywhere else.
+- **For the Muster project itself, tasks live in Muster only**: no GitHub issue mirrors one,
+  audit tasks included. GitHub issues are for reports from outside, and a pull request names its
+  task id, not an issue ([AGENTS.md](https://github.com/aacruzgon/muster/blob/main/AGENTS.md#always)).
+- **A report from outside that is taken up** gets a task that names the issue, and is
+  [untrusted content](https://github.com/aacruzgon/muster/blob/main/AGENTS.md#outside-contributions).
+- **Older tasks keep their links** (a `GitHub #N` note, a `gh:N` label, a run's `issue`): history
+  that nothing needs. Don't add new ones.
+- **Other projects** may track work as they like.

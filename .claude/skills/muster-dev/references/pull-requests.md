@@ -82,7 +82,7 @@ gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-fil
 ```
 
 The body follows [`.github/pull_request_template.md`](../../../../.github/pull_request_template.md)
-(**Task:**, What and why, Checks, Notes for the auditor). The title becomes the merge commit's
+(**Task:** with the Muster task id and no issue, What and why, Checks, Notes for the auditor). The title becomes the merge commit's
 subject on `main`. Write long text to a file and pass `--body-file`: in double quotes the shell
 runs any backticks or `$(...)` in it, and `rex-agent`'s guard hook refuses a merge or a kill by
 pattern found there.
@@ -107,7 +107,7 @@ muster step pass <id> ci --evidence head=<sha>
 muster step pass <id> audit --evidence head=<sha>
 muster step fail <id> audit --reason "<the must-fix findings>"
 muster step head <id> --head <sha>
-# the orchestrator: the merge and the closed issue, which closes the task
+# the orchestrator: the merge, which closes the task
 tools/merge-pr <id>
 ```
 

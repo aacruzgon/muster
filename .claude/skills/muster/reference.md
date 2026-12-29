@@ -85,7 +85,7 @@ Everyone else's writes:
 | `muster block ID --force --on person --reason TEXT` | Take a task back from its holder (then `unblock`) |
 | `muster unblock ID` / `reopen ID --why TEXT` / `defer ID --until DATE` (`--clear`) | Back to open / reopen a closed task / hide an open task from ready until a date |
 | `muster create ... --procedure NAME --evidence K=V` / `muster procedure start ID NAME --evidence K=V` | Create a task that follows a procedure / start a run on one that has none |
-| `muster step pass\|fail ID STEP ...` / `step head ID --head SHA` / `step retry ID STEP` | Report an outside fact (CI, a merge, a closed issue) or a push / enter the current step again, as for a lost audit |
+| `muster step pass\|fail ID STEP ...` / `step head ID --head SHA` / `step retry ID STEP` | Report an outside fact (CI, a merge) or a push / enter the current step again, as for a lost audit |
 | `muster procedure define FILE` / `detach ID --reason TEXT` | Define a procedure's next version / end a run and leave the task as it is |
 | `muster decision raise ID --question TEXT [--to MACHINE:NAME] [--option T]` / `answer ID N --answer TEXT [--send-back]` | Ask the user (the default) or an agent, on any task / answer, as the addressee or a person |
 | `muster watch [--notice K] [--until DATE]` / `--off` / `--show` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`, `step`, `decision`), remove that subscription, or list yours |
