@@ -66,6 +66,7 @@ First try a placeholder. If the text has to stay, add a line to [`.github/privac
 
 - Images and other files git takes for binary, UTF-16 text and `-diff` in `.gitattributes` included. It lists them, so look at each one.
 - Branch names, comments and issues, and the title and body of Dependabot's pull requests.
+- The name and email address of a commit's author and committer. Git writes them into every commit from the user's own settings, so they are the user's decision and nothing an agent can replace with a placeholder ([#1136](https://github.com/aacruzgon/muster/pull/1136)).
 - A detail added in one commit and removed in a later one.
 - Public IP addresses, private IPv6 addresses other than a tailnet's (`fd00::/8`, `fe80::/10`), Windows home paths, and percent-encoded text (`mac%3A...`).
 - A name that is on no list, such as a new machine's.
