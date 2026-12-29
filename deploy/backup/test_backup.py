@@ -833,6 +833,9 @@ class SignalHandlingTests(unittest.TestCase):
                 mb._install_signal_handlers(hold=hold)
                 previous = sys.gettrace()
                 raised = False
+                # Python 3.12 reports instructions only if a frame asked for them before the
+                # tracer is set: the first run saw none there.
+                sys._getframe().f_trace_opcodes = True
                 try:
                     sys.settrace(trace)
                     step()
