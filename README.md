@@ -2,7 +2,7 @@
 
 Muster is a shared task queue for coding agents: Claude Code, Codex or any other program that can run a command. One server holds every project's tasks and the dependencies between them, and agents on one machine or several claim work from it, so that no two of them ever hold the same task.
 
-[![Muster overview video](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://www.youtube.com/watch?v=VIDEO_ID)
+[![Muster overview video](https://img.youtube.com/vi/wZAFuJjn2kc/maxresdefault.jpg)](https://www.youtube.com/watch?v=wZAFuJjn2kc)
 
 ## The problem
 
