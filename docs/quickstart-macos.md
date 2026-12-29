@@ -1,6 +1,6 @@
 # Quick start on macOS
 
-From nothing to a first task claimed and closed by an agent, on one Mac with Apple silicon: your own Muster server, for you alone, with no sudo, no Tailscale and no Rex. [`deploy/install-local-mac.sh`](../deploy/install-local-mac.sh) does the install; this page is the rest. If you are trying Muster as an alpha tester, read the [alpha notes](alpha.md) too.
+From nothing to a first task claimed and closed by an agent, on one Mac with Apple silicon: your own Muster server, for you alone, with no sudo, no Tailscale and no Rex. [`deploy/install-local-mac.sh`](../deploy/install-local-mac.sh) does the install; this page is the rest. The [known limits](alpha.md#known-limits) say what to expect.
 
 What you get: SurrealDB 4.0.1 and `musterd` running as LaunchAgents of your user, started at login; `musterd` in `local` mode, reachable only from this Mac at `127.0.0.1:7070` and only with this Mac's token ([Security](security.md#peer-check-modes)); an hourly backup; the `muster` CLI and the `muster-ui` view; and the `muster` skill for Claude Code. Linux, or a server shared between machines, is [Muster without Rex](without-rex.md) and [Topology](topology.md#peer-check-modes).
 
@@ -9,7 +9,6 @@ What you get: SurrealDB 4.0.1 and `musterd` running as LaunchAgents of your user
 - **macOS on Apple silicon** (the pinned SurrealDB build is `darwin-arm64`), about 3 GB of disk for the build and a little for the data.
 - **The Command Line Tools**, for `git` and the linker: `xcode-select --install` if `git --version` asks for them.
 - **Rust**, from [rustup](https://rustup.rs): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then open a new terminal. The repository's `rust-toolchain.toml` picks the version, and rustup fetches it on the first build.
-- **Access to the repository.** It is private for now: you need to have accepted the invitation to [aacruzgon/muster](https://github.com/aacruzgon/muster), and `git` signed in to GitHub (`gh auth login`, or an SSH key).
 - Optional: [Claude Code](https://code.claude.com), [Codex](https://github.com/openai/codex) or any other agent, and a terminal with the kitty graphics protocol (Rex, kitty, Ghostty, WezTerm) for the live UI.
 
 Nothing in the install needs Homebrew, `age` or `zstd`.
@@ -220,4 +219,4 @@ HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
 | `doctor`: `hourly_export` or `restore_test` fails | `~/Library/Logs/muster/backup.log` says why; `launchctl kickstart gui/$(id -u)/dev.muster.backup` runs it now |
 | The install stops with "something already listens on 127.0.0.1:7070" | Another program has the port: `MUSTER_PORT=7171 MUSTER_SURREAL_PORT=8100 bash deploy/install-local-mac.sh` picks others (keep them for later runs) |
 
-Every exit code is in [CLI and API](cli-and-api.md#output-and-exit-codes). To report a problem, see the [alpha notes](alpha.md#reporting-a-bug).
+Every exit code is in [CLI and API](cli-and-api.md#output-and-exit-codes). To report a problem, see [Reporting a bug](alpha.md#reporting-a-bug).
