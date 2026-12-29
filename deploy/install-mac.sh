@@ -19,7 +19,9 @@
 #      against its SHA-256), and the shims launchd-run and muster-surreal-start in
 #      ~/.local/libexec/muster;
 #   2. ~/.config/muster (mode 700) with musterd.pass, admin.pass and backup.pass, and
-#      musterd.toml bound to the Mac's tailnet address, each only if missing;
+#      musterd.toml bound to the Mac's tailnet address, each only if missing. A new
+#      musterd.toml needs MUSTER_ALLOWED_PEERS, the tailnet names of the nodes allowed to
+#      connect, this one among them: MUSTER_ALLOWED_PEERS="host-a host-b";
 #   3. the root password: /etc/muster/root.pass (mode 600, root's, for define-users), and
 #      the copy SurrealDB's LaunchAgent reads, ~/.config/muster/surreal-credentials/root.pass
 #      (mode 600, in a mode 700 directory: launchd has no LoadCredential=);
@@ -35,7 +37,6 @@ SURREAL_VERSION="4.0.1"
 # deploy/macos-nightly/provision-base.sh pins it.
 SURREAL_SHA256="82ef9da958ccccbf13a7d8574208dbeec2ebf4f8732a510246c8d73ef6e3947d"
 SURREAL_URL="https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.darwin-arm64.tgz"
-ALLOWED_PEERS='["alans-macbook-pro-1", "acruzdebian"]'
 LABELS="com.alancruz.muster-surreal com.alancruz.musterd"
 
 if [[ "${1:-}" == --watchdog ]]; then
@@ -64,6 +65,19 @@ note() { printf '   %s\n' "$*"; }
 die() {
   printf 'install-mac: %s\n' "$*" >&2
   exit 1
+}
+# "host-a host-b" as TOML's ["host-a", "host-b"]. The names of the nodes allowed to connect are
+# the user's own, so they aren't in the repository.
+peers_toml() {
+  local name names=() list=""
+  read -r -a names <<<"${MUSTER_ALLOWED_PEERS:-}"
+  ((${#names[@]})) ||
+    die "set MUSTER_ALLOWED_PEERS to the tailnet names of the nodes allowed to connect, such as MUSTER_ALLOWED_PEERS=\"host-a host-b\""
+  for name in "${names[@]}"; do
+    [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || die "MUSTER_ALLOWED_PEERS: \"$name\" isn't a node's name"
+    list+="${list:+, }\"$name\""
+  done
+  printf '[%s]' "$list"
 }
 change() {
   if ((DRY_RUN)); then
@@ -118,6 +132,7 @@ for name in musterd admin backup; do password_file "$CONF/$name.pass"; done
 if [[ -e "$CONF/musterd.toml" ]]; then
   note "$CONF/musterd.toml exists: kept"
 else
+  allowed_peers="$(peers_toml)"
   ip="$(PATH="$HOME/.local/bin:/usr/local/bin:$PATH" tailscale ip -4 2>/dev/null | head -n 1 || true)"
   [[ -n "$ip" ]] || die "tailscale ip -4 gave no address: is Tailscale up?"
   if ((DRY_RUN)); then
@@ -125,7 +140,7 @@ else
   fi
   toml="# musterd's configuration on the fallback host (docs/operations.md); written by install-mac.sh.
 bind = \"$ip:7070\"
-allowed_peers = $ALLOWED_PEERS
+allowed_peers = $allowed_peers
 database_url = \"ws://127.0.0.1:8000\"
 database_user = \"musterd\""
   if ((DRY_RUN)); then

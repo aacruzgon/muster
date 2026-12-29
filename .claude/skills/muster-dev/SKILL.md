@@ -49,7 +49,7 @@ docs are the source of truth, and this skill links to them.
 | `docs/` | Design, contracts, operations, [ADRs](../../../docs/decisions/), the [roadmap](../../../docs/roadmap.md) |
 
 Two machines ([machines.md](references/machines.md)): the **Mac**, where the orchestrator and
-most workers run and deploys start, and the **Debian PC** (`acruzgon@acruzdebian`), which runs
+most workers run and deploys start, and the **Debian PC**, which runs
 the live SurrealDB and `musterd` and the four CI runners.
 
 ## Hard rules
@@ -101,7 +101,8 @@ the orchestrator merges with `tools/merge-pr`, which asks the run's gate first a
 ## Deploys
 
 From the Mac's main checkout, on a clean, up-to-date `main`, and **only with the user's
-approval for that deploy**: `cargo xtask deploy --dry-run`, then `cargo xtask deploy`. It
+approval for that deploy**, with the PC's SSH name in `MUSTER_DEPLOY_HOST`:
+`cargo xtask deploy --dry-run`, then `cargo xtask deploy`. It
 replaces binaries and migrates, never units. A change to a unit needs
 `sudo bash deploy/install-pc.sh --skip-runners` on the PC, which the user types
 ([machines.md](references/machines.md#deploys)).
