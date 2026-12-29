@@ -576,6 +576,38 @@ fn a_server_that_doesnt_answer_in_time_is_asked_again_under_the_same_key() {
     );
 }
 
+/// A busy answer refuses only the attempt it answers: after one whose answer was lost in the
+/// helper, the command says so, as it does without one.
+#[test]
+fn a_busy_write_after_an_answer_the_helper_lost_says_it_may_have_committed() {
+    for lost in [false, true] {
+        let server = Keeping::start(move |n, _| {
+            if lost && n == 0 {
+                sleep(Duration::from_secs(3));
+            }
+            let busy = muster_api::Problem::new(ExitCode::Busy, "busy").unwrap();
+            Reply::Answer(busy.status(), serde_json::to_string(&busy).unwrap())
+        });
+        let home = Home::new(&server.url());
+        let _running = home.serve(options());
+        let policy = if lost {
+            Policy {
+                attempt: Duration::from_millis(400),
+                ..patient()
+            }
+        } else {
+            patient()
+        };
+        let e = note(&home.client(&server.url(), policy)).unwrap_err();
+        let ClientError::Server(problem) = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(problem.code(), ExitCode::Busy);
+        let detail = problem.detail();
+        assert_eq!(detail.contains("may have committed"), lost, "{detail}");
+    }
+}
+
 /// What isn't as the helper makes it is never connected to, and the helper refuses it too.
 #[test]
 fn a_directory_or_socket_others_could_have_made_is_left_alone() {
