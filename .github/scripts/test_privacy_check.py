@@ -48,7 +48,7 @@ class Patterns(unittest.TestCase):
                 "/home/" + "zb", "/home/" + "user-zaphod/x", "/Users/" + "j-zaphod",
             ),
             "agent-name": (SESSION, f"`{SESSION}`", "host-a:" + "zaphod-b-ad,", "/v1/agents/" + SESSION, "Mac:" + "Zaphod-5e"),
-            "email": (EMAIL, f"<{EMAIL}>", "mailto:" + EMAIL, "z.b+x@" + "mail.heartofgold.co.uk"),
+            "email": (EMAIL, f"<{EMAIL}>", "mailto:" + EMAIL, "z.b+x@" + "mail.heartofgold.co.uk", "support@" + "heartofgold.com", "zaphod@" + "github.com"),
         }.items():
             for text in texts:
                 self.assertEqual(kinds(f"see {text} there"), [kind], text)
@@ -254,6 +254,16 @@ class Repository(unittest.TestCase):
         done = self.run_script("--text", f"fx/{folder}{EMAIL}/a.md")
         self.assert_found(done, "fx/[home-path]/a.md:1: home-path")
 
+    def test_a_listed_name_that_spans_parts_is_hidden_whole(self):
+        names = "magrathea/heart-of-gold\nheart-of-gold"
+        for part in ("magrathea/heart-of-gold", "magrathea/heart-of-gold-" + EMAIL):
+            self.write(f"fx/{part}/a.md", HOME)
+            self.write(f"fx/{part}/a.png", b"\0")
+        self.commit("add")
+        done = self.pull_request(PRIVACY_NAMES=names)
+        self.assertIn("[name]:1: home-path", done.stdout)
+        self.assertNotIn("magrathea", done.stdout + done.stderr)
+
     def test_a_path_cannot_write_a_line_of_its_own(self):
         self.write("a\n::warning::b.md", TAILNET_IP)
         self.write("a\n::warning::b.png", b"\0")
@@ -376,6 +386,12 @@ class Repository(unittest.TestCase):
         done = self.pull_request()
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("Not checked, so look at them (images, databases): shot.png\n", done.stdout)
+
+    def test_a_binary_files_path_is_listed_whole(self):
+        for path in ("salt and pepper.png", "-Users-" + "zaphod and co/é.png"):
+            self.write(path, b"\0")
+        self.commit("images")
+        self.assertIn("databases): [home-path]/é.png, salt and pepper.png\n", self.pull_request().stdout)
 
     def test_the_title_and_body_come_from_the_event_file(self):
         self.write("new.md", "fine\n")

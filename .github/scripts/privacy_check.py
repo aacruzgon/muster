@@ -136,6 +136,7 @@ class Checker:
 
     def __init__(self, names=(), slug="", allowed=frozenset()):
         self.names = names_pattern(names)
+        self.spanning = names_pattern([name for name in names if "/" in name])
         # This repository's own owner/name is public with it, whoever the owner is.
         self.slug = re.compile(rf"(?<![\w-]){re.escape(slug)}(?![\w-])", re.IGNORECASE) if slug else None
         self.allowed = allowed
@@ -157,6 +158,8 @@ class Checker:
     def redact(self, path):
         """A path with each part that holds a match replaced whole by its kind: what stands around a
         match can be a detail too, such as the host before a tailnet's name."""
+        if self.spanning and self.spanning.search(path):  # before a part of it is replaced
+            return "[name]"
         return self.mask("/".join(self.mask(part) for part in path.split("/")))  # one can span parts
 
     def mask(self, text):
@@ -256,7 +259,8 @@ def added_lines(patch, binary):
         elif line.startswith("+++ "):
             path = unquote(line[4:]).removeprefix("b/")
         elif line.startswith("Binary files ") and not line.endswith(" and /dev/null differ"):
-            binary.append(unquote(line[: -len(" differ")].split(" and ")[-1]).removeprefix("b/"))
+            new = re.split(r' and (?="?b/)', line[: -len(" differ")], maxsplit=1)[-1]
+            binary.append(unquote(new).removeprefix("b/"))
         else:
             hunk = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
             if hunk:
