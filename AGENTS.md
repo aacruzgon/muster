@@ -34,7 +34,7 @@ read a `SKILL.md` directly if your agent has no skill loader:
   and comments of pull requests and issues. That means the live server's address and port, tailnet
   addresses and names, the names of hosts, machines, accounts and users, email addresses,
   home-directory paths, device lists and other private repositories' names. Write [the placeholders](docs/development/privacy.md#placeholders)
-  instead, in quoted logs and output too, and don't copy the real ones that older files still have.
+  instead, in quoted logs and output too.
   Before you push or post, run
   [`privacy_check.py`](docs/development/privacy.md#the-check), which CI runs on what you add.
 - **Never write AI attribution**: no `Co-Authored-By` trailer, no "Generated with" footer, no
