@@ -39,23 +39,26 @@ die() {
   exit 1
 }
 
-# Kills a process and all it started. Each is stopped before its children are listed, so
-# that none starts another meanwhile. SIGKILL, because the SIGTERM that launchd sends what
-# a job leaves behind can be ignored.
-kill_tree() {
+# Stops a process and all it started, and adds their ids to the caller's `tree`. Each is
+# stopped before its children are listed, so that none starts another meanwhile.
+stop_tree() {
   local child
   kill -STOP "$1" 2>/dev/null
+  tree+=("$1")
   for child in $(ps -A -o pid= -o ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
-    kill_tree "$child"
+    stop_tree "$child"
   done
-  kill -KILL "$1" 2>/dev/null
 }
 
-# Kills a notifier with all it started: its tree, then what is left of its process group, such
-# as a child whose own parent has exited.
+# Kills a notifier with all it started: its process group, which has any child whose own parent
+# has exited, and its tree, which has any child in another group. Nothing is killed before the
+# whole tree is listed: the end of one process can end another (a pipe that closes, or the
+# SIGHUP that `bounded` tells of), whose children would then have no parent to be found by.
+# SIGKILL, because the SIGTERM that launchd sends what a job leaves behind can be ignored.
 kill_notifier() {
-  kill_tree "$1"
-  kill -KILL -- "-$1" 2>/dev/null
+  local tree=()
+  stop_tree "$1"
+  kill -KILL -- "-$1" "${tree[@]}" 2>/dev/null
 }
 
 # Ends this script with a status, as a signal's trap, and first its notifier if there is one:
@@ -72,7 +75,7 @@ interrupted() {
 # NOTIFY_SECONDS: no run starts while one lasts, so a notifier that never returns would
 # stop the watchdog for good. macOS has no timeout(1).
 #
-# The notifier gets a process group of its own (`set -m`), because kill_tree stops processes:
+# The notifier gets a process group of its own (`set -m`), because stop_tree stops processes:
 # the kernel sends SIGHUP to all of a group that is orphaned with a stopped process in it. In
 # launchd's session macOS takes a group for orphaned as soon as a process that launchd
 # inherited exits in it, so in a shared group that SIGHUP could end this script before it

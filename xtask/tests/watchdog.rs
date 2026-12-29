@@ -185,20 +185,12 @@ fn a_notification_that_fails_is_tried_again() {
     assert_eq!(watchdog.told(), [DOWN]);
 }
 
-#[test]
-fn a_notification_that_never_returns_is_killed_and_tried_again() {
+/// Runs the watchdog with a notifier that never returns, which must be killed with all it
+/// started: each process holds this test's pipes open, so the run ends in time only then. The
+/// next run tries again.
+fn assert_killed_and_tried_again(notifier: &str) {
     let watchdog = Watchdog::new();
-    // It ignores SIGTERM, and so do the child and grandchild it waits on, a process whose own
-    // parent has exited, which only the kill of the group reaches, and one in a group of its
-    // own (`set -m`), which only the kill of the tree reaches. Each holds this test's pipes
-    // open, so the run ends in time only if all of them are killed.
-    write_script(
-        &watchdog.path("notify"),
-        concat!(
-            "trap '' TERM\n(sleep 300 &)\n/bin/sh -c 'sleep 300; :' &\n",
-            "/bin/bash -c 'set -m; sleep 300 & wait' &\nwait\n",
-        ),
-    );
+    write_script(&watchdog.path("notify"), notifier);
     watchdog.runs(&[Unreachable]);
     let started = Instant::now();
     let output = watchdog
@@ -217,8 +209,32 @@ fn a_notification_that_never_returns_is_killed_and_tried_again() {
     assert_eq!(watchdog.told(), [DOWN]);
 }
 
+#[test]
+fn a_notification_that_never_returns_is_killed_and_tried_again() {
+    // It ignores SIGTERM, and so do the child and grandchild it waits on, a process whose own
+    // parent has exited, which only the kill of the group reaches, and one in a group of its
+    // own (`set -m`), which only the kill of the tree reaches; that one ignores SIGHUP, which
+    // the kernel sends it once its parent is killed.
+    assert_killed_and_tried_again(concat!(
+        "trap '' TERM\n(sleep 300 &)\n/bin/sh -c 'sleep 300; :' &\n",
+        "/bin/bash -c 'set -m; (trap \"\" HUP; exec sleep 300) & wait' &\nwait\n",
+    ));
+}
+
+/// The notifier's last child ends when its first one does, whose pipe it reads, and leaves a
+/// process in a group of its own. If the first were killed before the last is stopped, nothing
+/// would lead to that process any more; the children between them give the last time to end.
+#[test]
+fn a_child_that_ends_with_another_leaves_nothing_running() {
+    assert_killed_and_tried_again(concat!(
+        "trap '' TERM\nmkfifo \"$HOME/pipe\"\nsleep 300 >\"$HOME/pipe\" &\n",
+        "for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 300 & done\n",
+        "/bin/bash -c 'set -m; sleep 300 & cat' <\"$HOME/pipe\" &\nwait\n",
+    ));
+}
+
 /// The kernel sends SIGHUP to a whole process group that is orphaned while a process in it is
-/// stopped, as `kill_tree` stops the notifier's. In launchd's session, where the `LaunchAgent`
+/// stopped, as `stop_tree` stops the notifier's. In launchd's session, where the `LaunchAgent`
 /// and GitHub's macOS runners are, macOS also does so when a process that launchd inherited
 /// exits in the group, so killing a notifier could kill the watchdog, and this test's process
 /// with it. Here the group is orphaned for certain: the process that ties it to its session
