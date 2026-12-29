@@ -145,14 +145,24 @@ impl Lines {
 /// largest scroll that still shows the last line, and notes the lines shown on row
 /// `top - 1` at the right when they don't all fit.
 pub(super) fn scrolled(c: &mut Canvas, lines: &[Line], top: u16, scroll: u16) -> u16 {
+    scrolled_of(c, lines.len(), lines.iter(), top, scroll)
+}
+
+/// [`scrolled`] with lines that aren't in one place: `count` of them.
+pub(super) fn scrolled_of<'a>(
+    c: &mut Canvas,
+    count: usize,
+    lines: impl Iterator<Item = &'a Line>,
+    top: u16,
+    scroll: u16,
+) -> u16 {
     let bottom = c.height().saturating_sub(1);
     let visible = bottom.saturating_sub(top);
-    let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let total = u16::try_from(count).unwrap_or(u16::MAX);
     let most = total.saturating_sub(visible);
     let scroll = scroll.min(most);
     let room = c.width().saturating_sub(2);
     for (i, line) in lines
-        .iter()
         .skip(usize::from(scroll))
         .take(usize::from(visible))
         .enumerate()

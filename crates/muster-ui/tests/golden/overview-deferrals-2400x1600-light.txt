@@ -6,7 +6,7 @@
  │ ◆ BLOCKED ON YOU  uwb-142            5h21m │ │                                                                │          answer, or they wait
  │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                  -4h15m     │ 18:00  ○ mus-133 deferral ends
  │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          deferred work 1
- │ debian:uwb-anchor-cal blocked --on person: │ │ ▌                  lease expired 4h15m …                       │ 19:00  ○ mus-132 deferral ends
+ │ blocked --on person:                       │ │ ▌                  lease expired 4h15m …                       │ 19:00  ○ mus-132 deferral ends
  │ “Need measured heights of anchors 3 and 4; │ │ ▌   4h19m progress lease_expiring seen; checking the pane      │          deferred work 0
  │ the CAD file and the survey differ by 40   │ │ ▌   5h15m progress signing key loaded from the keychain        │ projections not available yet · ready queue run-out
  │ cm.”                                       │ │ ─────────────────────────────────────────────────────────────  │
@@ -19,7 +19,7 @@
  │ ◆ BLOCKED ON YOU  mus-61             4h43m │ │ ▌ ◑ debian:gfs-walk-timing  waiting 4h+ · PR #214   -4h07m     │
  │ D3: the reaper, cleanup, clock guard, rea… │ │ ▌   gfs-208  walk timing: STEP_DIRECTION off by one tick       │
  │                                            │ │ ▌                  lease expired 4h07m …                       │ write p95
- │ debian:pr59-audit-2 blocked --on person:   │ │ ▌   4h18m report PR #214 ready for audit: CI green at 8e41d07  │ 38 ms ≤ 100
+ │ blocked --on person:                       │ │ ▌   4h18m report PR #214 ready for audit: CI green at 8e41d07  │ 38 ms ≤ 100
  │ “read_password: strip every trailing       │ │ ▌   4h57m progress golden test for STEP_DIRECTION diagonal…    │
  │ newline (D3), or drop one \n and refuse    │ │ ─────────────────────────────────────────────────────────────  │
  │ more (D5)? The docs don't say; #59 and #61 │ │ ▌ ◑ mac:r4-notifier                                 -4h06m     │

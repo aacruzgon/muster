@@ -3,28 +3,30 @@
  ◆ mus-95 asks you at decisions 1 · 33m
    C4: muster run (claim, renew, exit mapping)
    question 2 · debian:codex-c4-run · 33m
-     “What does muster run exit with when the lease
+    “What does muster run exit with when the lease
      is lost while the command goes on?”
      · 4, and stop it
      · the command's own code
      $ muster decision answer mus-95 2 --answer -
    question 3 · mac:pr81-audit · 20m
-     “Merge before the CLI freeze on Friday?”
+    “Merge before the CLI freeze on Friday?”
      $ muster decision answer mus-95 3 --answer -
    holding no open task
 
  ◆ uwb-142 blocked on you · 1h04m
    Anchor survey for lab B
-   blocked --on person · 1h04m
-     “Need measured heights of anchors 3 and 4; the
+   blocked --on person · 1h04m · last held by
+   debian:uwb-anchor-cal
+    “Need measured heights of anchors 3 and 4; the
      CAD file and the survey differ by 40 cm.”
      $ muster show uwb-142 --notes
    holding uwb-143, uwb-147
 
  ◆ mus-61 blocked on you · 26m
    D3: the reaper, cleanup, clock guard, real store
-   blocked --on person · 26m
-     “read_password: strip every trailing newline
+   blocked --on person · 26m · last held by
+   debian:pr59-audit-2
+    “read_password: strip every trailing newline
      (D3), or drop one \n and refuse more (D5)? The
      docs don't say; #59 and #61 must agree.”
      $ muster show mus-61 --notes
@@ -33,12 +35,10 @@
  ◆ mus-92 asks you · 9m
    D6: peer-check modes (tailscale, local, token)
    question 1 · debian:d6-peer-modes · 9m
-     “May the socket's directory be 0750, so that the
+    “May the socket's directory be 0750, so that the
      backup user reads it?”
      $ muster decision answer mus-92 1 --answer -
    holding no open task
-
-
 
 
 

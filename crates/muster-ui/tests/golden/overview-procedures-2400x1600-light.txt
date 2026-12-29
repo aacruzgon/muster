@@ -23,7 +23,7 @@
  │ ◆ BLOCKED ON YOU  uwb-142            1h04m │ │     14m finding request bodies capped at 4 MiB decompressed    │
  │ Anchor survey for lab B                    │ │ ─────────────────────────────────────────────────────────────  │
  │                                            │ │   ◑ mac:r4-notifier                                    11m     │ write p95
- │ debian:uwb-anchor-cal blocked --on person: │ │     mus-88  R4: notifier, inbox and push adapters              │ 38 ms ≤ 100
+ │ blocked --on person:                       │ │     mus-88  R4: notifier, inbox and push adapters              │ 38 ms ≤ 100
  │ “Need measured heights of anchors 3 and 4; │ │                    working · 2h41m                             │
  │ the CAD file and the survey differ by 40   │ │     3m  progress batches per recipient; 41/41 notifier tests   │
  │ cm.”                                       │ │                  pass                                          │
@@ -36,7 +36,7 @@
  │ ◆ BLOCKED ON YOU  mus-61               26m │ │ ─────────────────────────────────────────────────────────────  │
  │ D3: the reaper, cleanup, clock guard, rea… │ │ ▏ ◑ debian:gfs-walk-timing  for review · PR #214       10m     │
  │                                            │ │ ▏   gfs-208  walk timing: STEP_DIRECTION off by one tick       │
- │ debian:pr59-audit-2 blocked --on person:   │ │ ▏                  reported 1m ago                             │ last export
+ │ blocked --on person:                       │ │ ▏                  reported 1m ago                             │ last export
  │ “read_password: strip every trailing       │ │ ▏   1m  report PR #214 ready for audit: CI green at 8e41d07    │ 22m ≤ 2 h
  │ newline (D3), or drop one \n and refuse    │ │ ▏   40m progress golden test for STEP_DIRECTION diagonal…      │
  │ more (D5)? The docs don't say; #59 and #61 │ │ ─────────────────────────────────────────────────────────────  │ 30 checks: 29 ok · 1 warn → 5 Health

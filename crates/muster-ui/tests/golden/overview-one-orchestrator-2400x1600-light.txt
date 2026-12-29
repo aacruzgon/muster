@@ -6,7 +6,7 @@
  │ ◆ BLOCKED ON YOU  ops-15               30m │ │                                                                │          answer, or they wait
  │ Which on-call rota do disk alerts page?    │ │ ▌ ◑ build-box:ops-alerts                                8m     │ projections not available yet · ready queue run-out
  │                                            │ │ ▌   ops-21  Disk alerts to the pager                           │
- │ an agent blocked --on person:              │ │ ▌                  working · quiet 34m                         │ VITALS gray = within normal · dashed = limit ──────────
+ │ blocked --on person:                       │ │ ▌                  working · quiet 34m                         │ VITALS gray = within normal · dashed = limit ──────────
  │ “Which rota should the disk alerts page:   │ │ ▌   34m progress thresholds drafted; asked which rota          │ read p95
  │ the platform's or the app's?”              │ │ ▌                (ops-15)                                      │ 18 ms ≤ 50
  │ why you   blocked on a person              │ │ ─────────────────────────────────────────────────────────────  │

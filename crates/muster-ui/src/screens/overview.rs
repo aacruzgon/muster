@@ -291,7 +291,7 @@ fn queued(m: &Model<'_>, c: &mut Canvas, items: &[NeedsYou], x: u16, y: u16, w: 
 }
 
 /// `text` on one line, in quotes.
-pub(super) fn quoted(text: &str) -> String {
+fn quoted(text: &str) -> String {
     format!("“{}”", markdown::flat(text))
 }
 
@@ -378,17 +378,20 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
     row += 1;
     c.text_in(inner, row, &item.title, room, Pen::new(Ink::Fg));
     row += 2;
-    let who = item
-        .asked_by
-        .as_ref()
-        .map_or_else(|| "an agent".to_owned(), ToString::to_string);
-    let at = c.text_in(inner, row, &who, room, Pen::new(Ink::Agent));
+    let who = item.asked_by.as_ref().map(ToString::to_string);
+    let at = c.text_in(
+        inner,
+        row,
+        &who.unwrap_or_default(),
+        room,
+        Pen::new(Ink::Agent),
+    );
     c.text_in(
         at,
         row,
         &match item.questions.first() {
             Some(q) => format!(" asks, question {}:", q.n),
-            None => " blocked --on person:".to_owned(),
+            None => "blocked --on person:".to_owned(),
         },
         (inner + room).saturating_sub(at),
         Pen::new(Ink::Fg2),
@@ -399,7 +402,7 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
         c.text_in(inner, row, &line, room, pen);
         row += 1;
     }
-    let why = match (item.questions.is_empty(), item.blocked) {
+    let why = match (item.questions.is_empty(), item.block.is_some()) {
         (true, _) => "blocked on a person",
         (false, false) => "the question is for you",
         (false, true) => "for you, and the task is blocked",
@@ -706,10 +709,10 @@ fn receipt(m: &Model<'_>) -> Vec<Check> {
         })
     };
     let mut out = vec![(
-        ok_if(!m.needs_you.iter().any(|n| n.blocked)),
+        ok_if(!m.needs_you.iter().any(|n| n.block.is_some())),
         format!(
             "{} blocked on a person",
-            m.needs_you.iter().filter(|n| n.blocked).count()
+            m.needs_you.iter().filter(|n| n.block.is_some()).count()
         ),
         "list --status blocked".to_owned(),
     )];
