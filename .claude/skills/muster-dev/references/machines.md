@@ -38,11 +38,11 @@ A Debian 13 machine, x86_64 with 16 threads, always on. `MUSTER_DEPLOY_HOST` hol
   `muster-surreal.service` (a system unit, SurrealDB on `127.0.0.1:8000`), `musterd.service`
   (a user unit, on port 7070 of the PC's tailnet address), the hourly backup timer. **Never touch them** or
   their data, config or passwords.
-- **The CI runners:** four sandboxed self-hosted runners (user `muster-ci`) under a memory
-  budget of their own, inside the one for all CI on the PC ([HOST-CI-BUDGET.md](../../../../deploy/ci-runner/HOST-CI-BUDGET.md)).
+- **No CI:** Muster's checks run on GitHub-hosted runners. The repository is public, so never
+  register a runner here for it ([why](../../../../docs/development/pull-requests.md#ci)).
 - **Checkout:** `~/Github/muster`. Workers may run here too (`rex-agent --host debian spawn`).
 - **Builds:** `CARGO_BUILD_JOBS=8`, one workspace build at a time
-  (`pgrep -af 'cargo (test|build|clippy)'` first); the runners' builds share the machine.
+  (`pgrep -af 'cargo (test|build|clippy)'` first); other projects' CI shares the machine.
 
 ## Scratch servers
 

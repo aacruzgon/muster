@@ -40,8 +40,8 @@
 #      (mode 600): the PC's token, into ~/.config/muster/token, and the Mac's, into
 #      ~/.config/muster/mac.token for you to move to the Mac, each only if missing.
 #      Write the PC's client config pointing to the listener if it is missing;
-#  10. deploy/ci-runner/setup-runner.sh again for runner instances 1 to 4 (4 only if it is
-#      set up), now that /var/lib/muster and /etc/muster exist, so CI's jobs can't see them
+#  10. deploy/ci-runner/setup-runner.sh again for each of the retired CI runners 1 to 4 that is
+#      still set up, now that /var/lib/muster and /etc/muster exist, so CI's jobs can't see them
 #      (issue #9).
 #
 # What it leaves to you is printed at the end: the Mac's token, and the Tailscale admin
@@ -421,10 +421,11 @@ if ((SKIP_RUNNERS)); then
   note "skipped (--skip-runners)"
 else
   for instance in 1 2 3 4; do
-    # The light runner came later (deploy/ci-runner/README.md, "Heavy and light runners"). Until
-    # it is registered, its setup would stop here to ask for a token.
-    if [ "$instance" = 4 ] && [ ! -e /etc/systemd/system/actions.runner.aacruzgon-muster.debian-muster-ci-4.service ]; then
-      note "instance 4 isn't set up: skipped"
+    # The runners are retired (deploy/ci-runner/README.md): only one still set up is set up again,
+    # and none is registered.
+    if ((instance == 1)); then suffix=""; else suffix="-$instance"; fi
+    if [ ! -e "/etc/systemd/system/actions.runner.aacruzgon-muster.debian-muster-ci$suffix.service" ]; then
+      note "instance $instance isn't set up: skipped"
       continue
     fi
     change bash "$REPO/deploy/ci-runner/setup-runner.sh" --instance "$instance"

@@ -1,8 +1,7 @@
 # Version and security updates (docs/development/pull-requests.md#dependabot). Alerts and security
 # updates are turned on in the repository's settings; security updates don't wait for the schedule
 # or the cooldown, but they take the labels, commit prefix, ignore rules and groups set here.
-# Dependabot jobs use standard GitHub-hosted runners. Using a self-hosted runner requires setting
-# the repository's Dependabot Runner type to a labelled runner.
+# Dependabot jobs use standard GitHub-hosted runners.
 #
 # `phase:` is the roadmap's current phase: change it here when a phase's gate passes.
 version: 2
@@ -31,7 +30,7 @@ updates:
       prefix: chore
       include: scope
     labels: ["dependencies", "type: chore", "lane: ops", "phase: 4", "audit: needed"]
-    # The group below and up to two major bumps: each one is a CI run on the PC and an audit.
+    # The group below and up to two major bumps: each one is a CI run and an audit.
     open-pull-requests-limit: 3
     # SurrealDB moves only with the server, by docs/versioning.md's upgrade procedure. Listing
     # every `update-types` value stops version updates and leaves security updates on, so an
