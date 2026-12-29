@@ -330,6 +330,8 @@ struct View {
     layout: screens::detail::Layout,
     /// What needs you, in full, as last laid out.
     queue: screens::queue::Layout,
+    /// The most the sheet on top scrolls, as last drawn; no limit until it is.
+    most: u16,
     /// Where the style is kept.
     config: Option<PathBuf>,
     /// When each agent was last read here.
@@ -664,6 +666,7 @@ impl View {
             agents: None,
             layout: screens::detail::Layout::default(),
             queue: screens::queue::Layout::default(),
+            most: u16::MAX,
             config: options.config,
             reads: Kept::open(options.reads),
             images: Images::new(medium, files.clone()),
@@ -1075,8 +1078,10 @@ impl View {
     /// `t`, say) can't end the view: only `q` and Ctrl-C do.
     fn back(&mut self) -> Step {
         if self.inbox.options.asks.take().is_some() || self.opened.take().is_some() {
+            self.most = u16::MAX;
             Step::Redraw
         } else if self.details.pop().is_some() {
+            self.most = u16::MAX;
             self.ask_focus();
             Step::Redraw
         } else if let Some((_, from)) = self.inbox.check.take() {
@@ -1265,6 +1270,7 @@ impl View {
     /// Scrolls the opened task by `lines`; with none open, the agents' list, which
     /// then has the keys, by that many strips.
     fn scroll(&mut self, lines: i32) -> Step {
+        let most = self.most;
         let top = match &mut self.opened {
             Some((_, scroll)) => Some(scroll),
             None => self.details.last_mut().map(|(_, scroll)| scroll),
@@ -1306,9 +1312,9 @@ impl View {
             self.agents_from = next;
             return Step::Redraw;
         };
-        let next = i32::from(*scroll)
+        let next = i32::from((*scroll).min(most))
             .saturating_add(lines)
-            .clamp(0, i32::from(u16::MAX));
+            .clamp(0, i32::from(most));
         let next = u16::try_from(next).unwrap_or(0);
         if next == *scroll {
             return Step::Stay;
@@ -1423,6 +1429,7 @@ impl View {
         }
         // A view's key leaves the task and the details a click opened.
         self.opened = None;
+        self.most = u16::MAX;
         self.details.clear();
         self.inbox.check = None;
         self.ask_graph();
@@ -1434,6 +1441,7 @@ impl View {
         let next = match self.details.last().map(|(focus, _)| focus.clone()) {
             Some(Focus::Task(id)) if does == Does::Brief => {
                 self.opened = Some((id, 0));
+                self.most = u16::MAX;
                 return Step::Redraw;
             }
             Some(Focus::Task(id)) => {
@@ -1621,6 +1629,7 @@ impl View {
     /// Opens `focus`'s detail screen over what is shown, and asks for its full read.
     fn open(&mut self, focus: Focus) -> Step {
         self.opened = None;
+        self.most = u16::MAX;
         if self.details.last().is_some_and(|(f, _)| *f == focus) {
             return Step::Stay;
         }
@@ -1796,6 +1805,7 @@ impl View {
                 &mut self.layout,
             );
             *scroll = (*scroll).min(most);
+            self.most = most;
         } else if let Some((focus, scroll)) = self.details.last_mut() {
             let most = match focus {
                 Focus::Task(id) => screens::task::draw(
@@ -1824,6 +1834,7 @@ impl View {
                 ),
             };
             *scroll = (*scroll).min(most);
+            self.most = most;
         } else if screen.view() == Screen::Graph {
             // The panel describes the task under the pointer, found on the last frame.
             self.graph.options.pointed = self.hover.and_then(|(x, y)| {
@@ -2763,6 +2774,7 @@ mod tests {
             agents: None,
             layout: screens::detail::Layout::default(),
             queue: screens::queue::Layout::default(),
+            most: u16::MAX,
             config,
             reads: super::Kept::default(),
             images: Images::new(Medium::Inline, super::Files::default()),
@@ -4947,7 +4959,7 @@ mod tests {
                 };
                 let page = go('f', Input::PageDown);
                 // What was last in sight still is.
-                assert!(page > 9 && page < size.1 - 3, "{size:?}: {page}");
+                assert!(page > 9 && page < size.1 - 4, "{size:?}: {page}");
                 assert_eq!(go('f', Input::PageDown), 2 * page, "{size:?}, {way}");
                 assert_eq!(go('b', Input::PageUp), page, "{size:?}, {way}");
                 let last = go('G', Input::End);
@@ -4955,6 +4967,26 @@ mod tests {
                 assert_eq!(go('f', Input::PageDown), last, "{size:?}, {way}");
                 assert_eq!(go('g', Input::Home), 0, "{size:?}, {way}");
             }
+        }
+    }
+
+    /// Keys read in one turn act as they do one at a time: a page up from past the end is one.
+    #[test]
+    fn a_page_back_from_the_end_counts_before_a_frame() {
+        let at = |view: &View| view.details.last().map_or(0, |(_, scroll)| *scroll);
+        for keys in ["Gb", "Gfb", "Gffk"] {
+            let mut view = asked((171, 30));
+            press(&mut view, 'e');
+            for k in keys.chars() {
+                press(&mut view, k);
+            }
+            let one_at_a_time = at(&view);
+            press(&mut view, 'g');
+            for k in keys.chars() {
+                let _ = view.key(k);
+            }
+            view.compose().expect("a frame");
+            assert_eq!(at(&view), one_at_a_time, "{keys}");
         }
     }
 
