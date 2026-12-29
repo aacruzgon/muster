@@ -2,8 +2,10 @@
 //! Muster server: what it tells, and that it tells one outage once. `muster` and the
 //! notification are stand-in scripts, under a scratch `HOME`.
 
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -179,11 +181,12 @@ fn a_notification_that_fails_is_tried_again() {
 #[test]
 fn a_notification_that_never_returns_is_killed_and_tried_again() {
     let watchdog = Watchdog::new();
-    // It ignores SIGTERM, and so do the child and grandchild it waits on. Each holds this
-    // test's pipes open, so the run ends in time only if all of them are killed.
+    // It ignores SIGTERM, and so do the child and grandchild it waits on and a process whose
+    // own parent has exited. Each holds this test's pipes open, so the run ends in time only
+    // if all of them are killed.
     write_script(
         &watchdog.path("notify"),
-        "trap '' TERM\n/bin/sh -c 'sleep 300; :' &\nwait\n",
+        "trap '' TERM\n(sleep 300 &)\n/bin/sh -c 'sleep 300; :' &\nwait\n",
     );
     watchdog.runs(&[Unreachable]);
     let started = Instant::now();
@@ -201,6 +204,90 @@ fn a_notification_that_never_returns_is_killed_and_tried_again() {
     );
     watchdog.runs(&[Unreachable]);
     assert_eq!(watchdog.told(), [DOWN]);
+}
+
+/// The kernel sends SIGHUP to a whole process group that is orphaned while a process in it is
+/// stopped, as `kill_tree` stops the notifier's. In launchd's session, where the `LaunchAgent`
+/// and GitHub's macOS runners are, macOS also does so when a process that launchd inherited
+/// exits in the group, so killing a notifier could kill the watchdog, and this test's process
+/// with it. Here the group is orphaned for certain: the process that ties it to its session
+/// exits once the notifier is stopped.
+#[test]
+fn a_stopped_notifier_in_an_orphaned_group_does_not_end_the_watchdog() {
+    let watchdog = Watchdog::new();
+    write_script(
+        &watchdog.path("notify"),
+        concat!(
+            "echo $$ >\"$HOME/notifier\"\nkill -STOP $$\n",
+            "printf '%s|%s\\n' \"$1\" \"$2\" >>\"$HOME/told\"\n",
+        ),
+    );
+    watchdog.runs(&[Unreachable]);
+    let run = watchdog.command();
+    let mut leader = Command::new("/bin/sh")
+        .args([
+            "-c",
+            concat!(
+                "\"$@\" &\n",
+                "until ps -o stat= -p \"$(cat \"$HOME/notifier\")\" | grep -q T; do sleep 0.05; done",
+            ),
+            "sh",
+        ])
+        .arg(run.get_program())
+        .args(run.get_args())
+        .env_clear()
+        .envs(run.get_envs().filter_map(|(key, value)| Some((key, value?))))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut stdout = leader.stdout.take().unwrap();
+    assert!(leader.wait().unwrap().success());
+
+    // The notifier goes on, unless the SIGHUP has ended it.
+    let notifier = std::fs::read_to_string(watchdog.path("notifier")).unwrap();
+    Command::new("kill")
+        .args(["-CONT", notifier.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    // The pipe closes when the watchdog has ended.
+    let mut log = String::new();
+    stdout.read_to_string(&mut log).unwrap();
+    assert_eq!(watchdog.told(), [DOWN], "{log}");
+    let state = std::fs::read_to_string(watchdog.path(".local/state/muster-watchdog/state"));
+    assert_eq!(state.unwrap(), "told down\nlast down\ncount 2\n", "{log}");
+}
+
+/// The notifier is in a process group of its own, which launchd doesn't end with the job's.
+#[test]
+fn a_watchdog_that_is_stopped_ends_its_notifier() {
+    let watchdog = Watchdog::new();
+    write_script(
+        &watchdog.path("notify"),
+        "trap '' TERM\necho ready\nsleep 300 &\nwait\n",
+    );
+    watchdog.runs(&[Unreachable]);
+    let mut run = watchdog.command().stdout(Stdio::piped()).spawn().unwrap();
+    let mut stdout = run.stdout.take().unwrap();
+    let mut log = Vec::new();
+    while !log.ends_with(b"ready\n") {
+        let mut byte = [0];
+        stdout.read_exact(&mut byte).unwrap();
+        log.extend(byte);
+    }
+    let started = Instant::now();
+    let status = Command::new("kill")
+        .args(["-TERM", &run.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(run.wait().unwrap().code(), Some(128 + 15));
+    // The pipe closes only when the notifier and its child have ended too.
+    stdout.read_to_end(&mut log).unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(120), "the stop took {took:?}");
 }
 
 #[test]
