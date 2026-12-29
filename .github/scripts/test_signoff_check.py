@@ -50,7 +50,7 @@ class SignOff(unittest.TestCase):
         self.assertFalse(self.check())
 
     def test_a_name_that_names_nobody_signs_nothing_off(self):
-        for name in ("", " ", "\t\u00a0", "\u200b", "-"):
+        for name in ("", " ", "\t\u00a0", "\u200b", "-", "\u3164", "\uffa0\u115f\u1160"):
             for value in (f"<{EMAIL}>", f"{name}<{EMAIL}>", f"{name} <{EMAIL}>"):
                 commit = signoff_check.Commit("", name, EMAIL, name, EMAIL, [value])
                 self.assertFalse(signoff_check.signed_off(commit, "ford"), (name, value))

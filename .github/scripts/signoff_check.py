@@ -96,7 +96,7 @@ def folded(text):
 def signed_off(commit, login=""):
     """Whether the commit's author signed it off. `login` is their account, if GitHub said. A name
     without a letter or a digit, such as an empty one, names nobody."""
-    if not any(c.isalnum() for c in commit.name):
+    if not any(c.isalnum() and "FILLER" not in unicodedata.name(c, "") for c in commit.name):  # U+3164 is a blank letter
         return False
     author = folded(commit.email)
     noreply = NOREPLY.fullmatch(author)
