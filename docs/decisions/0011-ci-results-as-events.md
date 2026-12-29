@@ -1,6 +1,6 @@
 # 0011. CI results reach Muster as evidence from a reporter; a webhook is an optional second source
 
-- **Status:** proposed on 2026-12-29. The user decided the two phases that day, and then where the reporter runs; the other choices listed under [Decisions for the user](../ci-events.md#decisions-for-the-user) wait for an answer. Nothing here is built
+- **Status:** proposed on 2026-12-29. The user decided the design's first eight questions that day, and added comments from people (phase 1b). The ninth, how agents' comments are told from the owner's, is open ([Decisions for the user](../ci-events.md#decisions-for-the-user)). Nothing here is built
 - **Date:** 2026-12-29
 
 ## Context
@@ -17,7 +17,12 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 2. **An event is only a reason to look.** The reporter never acts on what an event says. It reads the pull request's present state and judges that, so a lost, repeated or late event can't cause a wrong report. A slow sweep of every watched pull request finds what the events missed, so the preview can fail or go away and only speed is lost.
 3. **The definition names the required checks,** in a new optional field of a `check` step, `checks`. `musterd` stores the names and gives them no meaning. A named check that hasn't reported is pending, never passed.
 4. **The notices that exist carry the news.** `step` tells the orchestrator, and `sent_back` or `ready` starts the fix. One rule is added: a holder is also sent `step` when its run passes a `check` step.
-5. **Phase 2 is optional, and only sketched: `muster-hook`,** a small process of its own that receives GitHub's webhooks and holds the webhook's secret, but neither a machine token nor GitHub credentials. The same reporter would read what it verified, as another source. `musterd` gets no new listener and no code about any forge. It needs [a full design](../ci-events.md#phase-2-the-webhook-a-sketch) before anybody builds it.
+5. **A pull request that can't get its checks goes back.** If a required check was cancelled or skipped, or a merge conflict kept the checks from starting, and nothing runs for 10 minutes, the reporter fails the step with that reason.
+6. **Phase 2 isn't built now, and is only sketched: `muster-hook`,** a small process of its own that receives GitHub's webhooks and holds the webhook's secret, but neither a machine token nor GitHub credentials. The same reporter would read what it verified, as another source. `musterd` gets no new listener and no code about any forge. It needs [a full design](../ci-events.md#phase-2-the-webhook-a-sketch) before anybody builds it, and a reason: the reporter falling short in use.
+7. **Phase 1b: the same reporter relays what people write on the pull request,** as notes on its task ([the design](../ci-events.md#phase-1b-comments-from-people)). GitHub's permission decides whose word counts:
+   - somebody who can write to the repository gets a `comment` note, and the holder acts on it;
+   - anybody else gets an `outside` note. `musterd` withholds its text from every ordinary answer, and tells only subscribers, in fixed words;
+   - agents' comments are skipped by a marker, since they come from the owner's account.
 
 ## Consequences
 
@@ -27,6 +32,10 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 - Results are recorded while the Mac sleeps, since the reporter is where `musterd` is. Notices to the Mac's agents wait in their inboxes.
 - The server's host holds one more credential. It is read-only and for one repository, and it expires, so somebody has to renew it.
 - The reporter reads workflow runs and their jobs, because GitHub doesn't let a fine-grained token call the Checks API.
+- Phase 1b needs a migration: two note kinds, a notice kind, and a `source` on a note that keeps a comment from being written twice.
+- A person's comment arrives within about 2 minutes, because GitHub sends no event for an ordinary one.
+- An agent that posts without the marker is taken for the owner. The audit and the merge rule limit what that can do.
+- Outside text is stored in Muster and its backups, and can't be deleted there.
 - Phase 2 would put one small process on the internet. That exposure is its real cost, and the reason that it is separate and optional.
 - Muster still records what a reporter said, not the truth. GitHub's ruleset stays the gate that a merge can't pass around ([Security](../ci-events.md#security)).
 
@@ -40,3 +49,7 @@ Two things changed since. GitHub's CLI can now wait for a pull request's events 
 - **Name the checks in the reporter's own configuration.** Then a run's gate would depend on a file on one machine, not on the version it pinned.
 - **A step of the CI workflow reports to Muster.** It would need a secret in GitHub Actions and a server that Actions can reach, and a branch could change what it reports.
 - **A new notice kind for CI.** `step`, `sent_back` and `ready` already say each thing that somebody has to act on.
+- **A stranger's comment as a decision for a person.** An open decision holds the run, so any stranger could stop every merge.
+- **A stranger's comment as an ordinary note, marked as untrusted.** Its text would be in the worker's next brief and its holder would be told, so only the mark would stand between the text and the agent.
+- **Only a link for a stranger's comment, and no text.** It is the safest, but nothing would be recorded if the comment were edited or deleted. Withholding the text keeps the record.
+- **GitHub's author association instead of the permission.** `COLLABORATOR` says that somebody was invited, not that they can write.

@@ -1,13 +1,14 @@
 # CI results as events
 
-**Status: designed, not built** ([ADR 0011](decisions/0011-ci-results-as-events.md), proposed on 2026-12-29). The user decided on the two phases, a reporter first, then an optional webhook, and that the reporter runs on the server's host. Phase 1 is designed in full. Phase 2 is a sketch. The choices left are in [Decisions for the user](#decisions-for-the-user). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
+**Status: designed, not built** ([ADR 0011](decisions/0011-ci-results-as-events.md), proposed on 2026-12-29). The user approved phase 1 that day, added phase 1b, and decided not to build phase 2 now. Phases 1 and 1b are designed in full, and phase 2 is a sketch. One choice is left, about phase 1b ([decision 9](#decisions-for-the-user)). Until phase 1 is built, the orchestrator reports CI by hand, as [the PR lifecycle](procedures.md#the-pr-lifecycle) says.
 
 When a pull request's required checks are all green, or one has failed, its [procedure run](procedures.md) should move by itself, and the agents concerned should get a notice. Nobody should have to poll GitHub.
 
 - **Phase 1, `muster report github`:** a client that waits for GitHub's events, reads the pull request, and reports evidence to its run.
-- **Phase 2, `muster-hook`:** an optional process that receives GitHub's webhooks and feeds the same reporter. Only [a sketch](#phase-2-the-webhook-a-sketch) for now.
+- **[Phase 1b](#phase-1b-comments-from-people), comments:** the same reporter brings what people write on the pull request to the agent that works on it.
+- **Phase 2, `muster-hook`:** an optional process that receives GitHub's webhooks and feeds the same reporter. Only [a sketch](#phase-2-the-webhook-a-sketch), and not built unless the reporter falls short.
 
-`musterd` talks to GitHub in neither.
+`musterd` talks to GitHub in none of them.
 
 ## What GitHub gives us
 
@@ -32,7 +33,7 @@ Checked on 2026-12-29 with `gh` 2.107.0, its source, this repository's pull requ
 
 ## Phase 1: the reporter
 
-`muster report github [--project P] [--repo OWNER/NAME] [--token-file FILE] [--once] [--dry-run] [--json]`
+`muster report github [--project P] [--repo OWNER/NAME] [--token-file FILE] [--comments-since TIME] [--once] [--dry-run] [--json]`
 
 It runs until it is stopped. `--once` makes one pass and exits; if it finds a new head, it waits the 30 seconds for [the second read](#what-it-reports-and-when). `--dry-run` reports nothing and doesn't wait. It prints each watched run with its pull request, its head, whether it has a merge conflict, each required check's state and what would be reported.
 
@@ -66,7 +67,7 @@ It watches a live run if all of these hold:
 - the run is at that step or past it;
 - an earlier step's evidence has a `pr` field of type `int`, the number.
 
-A run at `build` isn't watched: its worker may still push, and passing `build` names the head. An open pull request with no run isn't either, since there is nowhere to put its evidence. A task that should be told of CI follows a procedure.
+A run at `build` isn't watched, except for [comments](#finding-them): its worker may still push, and passing `build` names the head. An open pull request with no run isn't either, since there is nowhere to put its evidence. A task that should be told of CI follows a procedure.
 
 Muster tells the reporter when this set changes. It subscribes to its project's `step` notices and long-polls its own inbox (`GET /v1/inbox?wait=60`). After a notice, and at every [sweep](#events-and-the-sweep), it reads the live runs (`GET /v1/runs`) and each one's task, so a missed notice costs at most one sweep. Definitions never change, so it keeps those it has read.
 
@@ -124,9 +125,10 @@ The run is at `ci`, and its head is the pull request's:
 | Every required check is green | `step pass ID ci --evidence head=<sha>`. The run goes on to `audit`, whose task is created ready |
 | One or more are red | `step fail ID ci --evidence head=<sha> --reason "<sha>: check-macos failed; check, deny, links and openapi passed"`. The run goes back to `build` |
 | None is red, and one has been stopped for 10 minutes | `step fail` in the same way. The reason says what GitHub shows, such as `check-macos was cancelled or timed out, and nothing has run since` or `check-macos was skipped: the pull request is a draft`. It never says that a check didn't fail |
+| `mergeable` is `CONFLICTING`, and no workflow run has counted for the head for 10 minutes | `step fail`, with the reason `merge conflict with the base branch: GitHub starts no checks until it is merged in` |
 | Anything else | nothing. The run stays at `ci`, which is what pending looks like |
 
-**The 10 minutes** count from the later of two recorded times: when the workflow run completed, by GitHub (`updated_at`), and when the run entered this round of `ci` (`since`). A restart or `--once` doesn't start them again. The reporter wakes itself when they end, instead of waiting for the next sweep.
+**The 10 minutes** count from the later of two recorded times: when the workflow run completed, by GitHub (`updated_at`), and when the run entered this round of `ci` (`since`). With a conflict there is no workflow run, so only `since` counts. A restart or `--once` doesn't start them again. The reporter wakes itself when they end, instead of waiting for the next sweep.
 
 And around it:
 
@@ -136,7 +138,7 @@ And around it:
 | **A head the run has seen before** (a branch reset to an old commit) | Muster refuses it without `--force`. The reporter logs it and leaves it to a person |
 | **The head moves between the read and the report** | A pass for the old head is true of the old head. The next read reports the new one, which voids it. If somebody reported the new head first, Muster refuses the pass as stale |
 | **A draft** | `check-macos` is skipped, so it is stopped, and after 10 minutes at `ci` the run goes back with that reason. `gh pr ready` before that starts the real run |
-| **A merge conflict** | GitHub starts no `pull_request` workflow while there is one, so a head pushed with a conflict never gets checks. When `mergeable` is `CONFLICTING` and no workflow run counts for the head, the reporter logs it and `--dry-run` shows it. The run waits. Whether it should go back instead is [decision 8](#decisions-for-the-user) |
+| **A merge conflict** | GitHub starts no `pull_request` workflow while there is one, so a head pushed with a conflict never gets checks. After 10 minutes at `ci` the run goes back, so that the holder merges the base branch in. A conflict that appears after the checks started changes nothing here, since they are judged as usual |
 | **A re-run while the run is at `ci`** | The workflow run is going again, so its checks are pending until it completes |
 | **A re-run after a failure** | The run is at `build`, so nothing is reported. The holder re-runs the checks and passes `build` again with the same head, and the reporter judges it afresh. If it passes `build` with nothing re-run, the step fails again at once, which is right |
 | **A check goes red after `ci` passed** | Nothing in Muster changes. GitHub's ruleset blocks the merge, and [the merge rule](development/pull-requests.md#the-merge-rule) looks at GitHub first |
@@ -168,7 +170,7 @@ What is judged was then read after the round began, whatever the two machines' c
 - **The sweep** reads the live runs and then every watched pull request, whatever the events say: every 10 minutes, and every 2 minutes for one with no stream. It finds missed events, and does the whole job if the preview is off for the account.
 - **When a child exits** it is started again after 1 minute, then 2, 4, 8 and 15. A refused subscription (GitHub's limit, no access to the preview, or a `gh` older than 2.105.0, which has no `gh event`) is logged once for each pull request, not at each try.
 - **Four, because the server's host is short of memory,** at 27 MiB each. The unit has `MemoryMax=192M`. A run past `ci` needs only its head read, so the sweep is enough for it.
-- **Subscriptions are cleaned up.** When a run leaves `ci`, the reporter stops that child, by its pid, and deletes the subscription, which it finds by its resource and its three event types. Another agent's `gh event listen` for other types on that pull request has a subscription of its own and isn't touched. Two reporters under one GitHub account may share theirs, and a deletion then ends the other's stream too: if it still watches, it subscribes again when it restarts the child. At a normal stop it leaves them: the next start gets the same ones back.
+- **Subscriptions are cleaned up.** When a run leaves `ci`, the reporter stops that child, by its pid, and deletes the subscription, which it finds by its resource and its event types. Another agent's `gh event listen` for other types on that pull request has a subscription of its own and isn't touched. Two reporters under one GitHub account may share theirs, and a deletion then ends the other's stream too: if it still watches, it subscribes again when it restarts the child. At a normal stop it leaves them: the next start gets the same ones back.
 
 One process that reads GitHub every few minutes replaces every agent that polled.
 
@@ -177,7 +179,7 @@ One process that reads GitHub every few minutes replaces every agent that polled
 | What happened | The orchestrator, subscribed to `step` and `ready` | The holder |
 | --- | --- | --- |
 | All green | `step`: `muster-118 pr: ci → audit (head 3f2a1c9)`, and `ready` for the new audit task | `step`, the same line (**new**) |
-| Failed, or cancelled | `step`, with the reason. Also `ready`, if nobody holds the task | `sent_back`, with the reason |
+| Failed, stopped, or held up by a conflict | `step`, with the reason. Also `ready`, if nobody holds the task | `sent_back`, with the reason |
 | A new head after `ci` | `step` | Nothing for the task's holder. The auditor whose round is void gets `sent_back` |
 
 - **No new notice kind.** The one new rule is for the green case: when a run passes a `check` step, its holder is sent the `step` notice without subscribing. Today the holder hears only of failures. The change is in `muster_core::run_notice`.
@@ -205,7 +207,8 @@ The reporter and `musterd` are on the server's host, so nothing waits for the Ma
 | The preview is off, or the subscription limit is reached | They move up to 2 minutes later | Its log |
 | `musterd` is down | It tries again. Nothing is queued: the next read says it all | [The watchdog](operations.md#the-watchdog) |
 | A required name is wrong, or its workflow was removed | They wait, since a check that never reports is pending | `--dry-run` names it as never reported; the horizon |
-| The pull request has a merge conflict, so no checks start | They wait | Its log, `--dry-run`, and the horizon |
+| The pull request has a merge conflict, so no checks start | They go back after 10 minutes, with that reason | The holder's `sent_back`, or `ready` |
+| GitHub doesn't say what an author may do | The comment waits for the next read | Its log |
 | `musterd` is rolled back to a version that doesn't know `checks` | Those that follow the new definition can't move | [Deploying it, and going back](#deploying-it-and-going-back) |
 | The orchestrator reports by hand meanwhile | Its report counts, and the reporter's repeat changes nothing | The evidence's *reported by* |
 | The reporter is wrong | A run moves too early, or goes back | The evidence names `<machine>:ci-reporter`, in the UI and the events. GitHub's ruleset still blocks the merge |
@@ -216,9 +219,121 @@ The reporter and `musterd` are on the server's host, so nothing waits for the Ma
   - **Away:** 15 minutes have passed without a good read, or it has just started and has had none. Then **every** request is a passive `GET`: the runs, the tasks and the inbox, which it polls with `after=` to keep its place without a write. It subscribes, moves the read position and reports only after the next good read. So neither a notice that arrives meanwhile nor launchd restarting it over and over makes it look alive.
 - **Its log** is JSON lines on standard error: each wake-up, verdict, report and refusal, with the task, the pull request and the head. Under systemd that is `journalctl --user -u muster-report-github`, and under launchd `~/Library/Logs/muster-report-github.log`.
 
+## Phase 1b: comments from people
+
+The user asked for this on 2026-12-29: what a person writes on a pull request should reach the agent that works on it. The same reporter does it, with the same unit, token and re-reads. It comes after the four slices of phase 1, which don't need it.
+
+- **Somebody who can write to the repository:** the comment becomes a note on the pull request's task. The holder gets `note_added` and acts on it.
+- **Anybody else:** the comment is recorded as untrusted. Its text is withheld from agents, and only the orchestrator is told.
+- **Our own agents:** skipped.
+
+It is off unless the unit passes `--comments-since TIME`, and the installer writes the time at which it was turned on. A comment that was neither written nor edited since then is never relayed. Before that time, agents' comments had [no marker](#our-own-agents-comments).
+
+### What GitHub says about comments
+
+Checked on 2026-12-29, in the same pages, in GitHub's GraphQL schema and in this repository:
+
+| Finding | What it means here |
+| --- | --- |
+| "Comments on the pull request's conversation tab don't produce events yet" | Ordinary comments are found by the regular read, never by an event |
+| `review.submitted` comes for a submitted review. "Each single review comment, and each reply to a review comment, also counts as a review" | A review can wake the reporter, and the review is what it reads |
+| No event says that a comment was edited or deleted | The regular read finds that too |
+| GitHub describes the author association `COLLABORATOR` as "invited to collaborate", which doesn't say that they can write | The reporter asks for the author's permission instead |
+| "Pull requests: read" lists conversation comments, review comments and reviews. The permission lookup is under "Metadata: read" | The token needs nothing more. This wasn't tried with a real one |
+| Of the repository's last 100 comments on issues and pull requests, 97 were by the owner's account and 3 by bots. The newest 40 were read by their first lines, and nearly all were audit reports and tracking lines of the kind that agents post | The account doesn't tell a person from an agent |
+
+### Finding them
+
+- **Every 2 minutes** the reporter runs its one query of all watched pull requests, now with their comments and reviews. For five pull requests of this repository that cost 5 points, so 150 of the hour's 5,000. New heads are then found that soon as well. The workflow runs keep [the sweep's](#events-and-the-sweep) pace.
+- **`review.submitted` joins the types of each stream.** Streams are only for runs at `ci`, so elsewhere a review waits for the next read, like any comment.
+- **It also watches runs that went back to `build`,** where a comment matters most. Going back removes the evidence that named the pull request, so the reporter keeps the number in its state directory. If that is lost, the comments are found when `build` passes again.
+- **It reads the 100 comments changed last,** and further pages while a page holds something new. Reviews can't be sorted by their last change, so it reads them all.
+- **It leaves out** a review that isn't submitted yet, a comment that somebody hid on GitHub, and a review with no text at all, unless it requests changes.
+- **A closed or merged pull request** is watched no more, and neither are its comments.
+
+### Whose comment it is
+
+The first row that fits:
+
+| Author | What happens |
+| --- | --- |
+| A bot or an app, as GitHub says | Skipped, whatever its permission. It is logged, and `--dry-run` counts it. Bots quote other people's text, such as changelogs |
+| Has `admin` or `write` permission, and the comment ends with the agents' marker | One of our agents. Skipped |
+| Has `admin` or `write` permission | A person whose word counts |
+| Anybody else, a deleted account included, with or without the marker | From outside |
+
+The permission comes from `GET /repos/{owner}/{repo}/collaborators/{login}/permission`, asked once for each comment and for each edit of it, just before the comment is written. What was skipped is remembered until the next start, so agents' comments aren't looked up again every 2 minutes. GitHub maps the maintain role to `write` and triage to `read`. If it doesn't answer, the comment waits for the next read: the reporter never guesses. An ordinary user account that a program uses counts as a person if it can write.
+
+### Our own agents' comments
+
+Agents post as the owner's account, so the login, the association and the permission are the owner's, and no app is named.
+
+- **A marker tells them apart:** `<!-- muster:agent -->`, alone on the comment's last line. GitHub doesn't show it. It names no agent or machine, since the comment is public.
+- **A tool writes it:** `tools/pr-comment <n> --body-file FILE` posts the comment with the marker, and agents use it instead of `gh pr comment` and `gh pr review`. `rex-agent`'s guard hook refuses those two, and the same through `gh api`, to Claude and Antigravity workers. Codex workers and the orchestrator have only the rule.
+- **It counts only from an account that can write,** so a stranger gains nothing by copying it. It counts only as the last line, so a person who quotes an agent's comment is still heard.
+- **When an agent forgets it,** its comment is relayed as the owner's word. That is this design's weakest point, and [decision 9](#decisions-for-the-user) is about it. The note says which account wrote the comment, not which person, and the worker's rules say to ask the orchestrator when one reads like an agent's report.
+- **When a person edits an agent's comment** and leaves the marker, they aren't heard. A comment of their own is.
+
+### What is written in Muster
+
+A note's kind is a set that may grow. It gains two.
+
+**`comment`, from somebody who can write:**
+
+```text
+GitHub comment by OWNER, who can write to this repository, 2026-12-29T22:10:00Z
+https://github.com/OWNER/REPO/pull/123#issuecomment-456
+
+Please keep the old flag as an alias.
+```
+
+A review is one note: its verdict, the commit it was made on, its text, and each comment on the code with its file and line.
+
+- **The worker treats it as the person's request,** within its task and this repository's rules: it makes the change, pushes, reports the new head and answers on the pull request.
+- **It is never more than that.** It isn't leave to merge, an answer to a decision, an approval of a CI run, or an exception to a rule. Those stay in the conversation. Quoted lines in it are somebody else's words.
+- **The link is the proof.** Any agent on a trusted machine can write a note of this kind, so for anything beyond a small change the worker opens the link first.
+- **It doesn't hold the run.** The orchestrator is told as well. Before it merges, it reads these notes, and it raises a decision if one is still open. If nobody holds the task, the note is in the next holder's brief.
+
+**`outside`, from anybody else,** in the same form, with `UNTRUSTED, from outside:` before the first line. The server treats this kind differently wherever a note can come out:
+
+| Where | What an agent gets |
+| --- | --- |
+| The holder's `note_added` | Not sent |
+| `GET /v1/tasks/{id}?notes=true` and `muster show --notes` | The kind, the time, the link and `withheld: true`. In place of the text there is a fixed line with its length. `musterd` does this, so an older CLI shows no more |
+| A worker's brief | How many there are, and nothing else |
+| Search | The task, as for any note. A hit never shows a note's text |
+| The history and the stream | The kind and the reporter's name, as for every note |
+| Exports and backups | The whole text, since a restore has to be complete |
+| `muster show ID --notes --outside` | The text, each line quoted, with control and invisible characters written out. The CLI refuses it while `MUSTER_TASK` or `MUSTER_TOKEN` is set, and the guard hook refuses it to workers, as both do for a person's decision. That stops a mistake, not a hostile agent |
+| The UI | The link and the length. The text comes at a key press, with the same characters written out |
+
+### Who is told of a comment
+
+One notice kind is new: `comment`, for subscribers that name it, so the orchestrator runs `muster watch --notice step --notice comment`. A person can subscribe too, with a webhook to a phone.
+
+- **It has two fixed texts:** `muster-118: a person commented on the pull request`, and `muster-118: somebody from outside commented, for a person to read`. Nothing that a stranger chose is in it, not even their name.
+- **A holder who also subscribes** gets only `note_added` for a person's comment.
+- **For one from outside, the orchestrator tells the user,** with the link. It doesn't read the text itself or pass it on. The user then replies on the pull request, which reaches the worker as a `comment`, or tells the orchestrator, which writes a note in its own words.
+- **It isn't a decision for a person,** because an open decision holds the run. Any stranger could then stop every merge, and a task holds only 20 decisions.
+
+### Edits, deletions and repeats
+
+- **A note may name its `source`:** a line of at most 300 characters that `musterd` doesn't interpret, unique within the task. A second note with the same source writes nothing and gets the first one as its answer. Notes without a source are as before.
+- **The reporter's source** is the comment's link and the time of its last edit. For a review that is the latest edit among its text and its comments on the code.
+- **So no comment is written twice.** After a restart, a broken stream, a lost answer or a restore, or with a second reporter, everything is offered again and only what is missing is written. The reporter keeps no position of its own that could be wrong.
+- **An edited comment is a new note,** with the whole new text, that says which note it replaces. It is sorted anew, by its author and not by whoever edited it, so an edit can also bring a comment from an account that has gained or lost its permission since.
+- **A deleted comment** is only missing from the list. At each full sweep the reporter asks GitHub for every recorded one that it no longer sees. If GitHub doesn't have it either (404), a person's comment gets one more note, which says that it was deleted and shouldn't be acted on any more. For one from outside nothing is written.
+- **Muster can't delete a note.** A comment that somebody removed from GitHub, because it held a secret for example, stays in Muster and its backups. `muster doctor`'s secret scan warns of token-shaped text, as for every note.
+
+### Limits
+
+- **Length.** The text is cut at 64 KiB, or 16 KiB from outside, and the note says so. The longest of the 100 comments above has 20,000 characters.
+- **Number.** A task takes 20 `outside` notes. After that one more says that there are others, and no further one is written or told. So a flood costs at most 21 notices and about 340 KiB for each task.
+- **A flood can't hide a person's comment,** since the reporter reads on past it. That costs requests. Locking the conversation on GitHub ends it.
+
 ## Phase 2: the webhook, a sketch
 
-This part isn't ready to build. It says what phase 2 is for, its shape, and what a full design must settle. muster-788 starts with that design, if the user wants the webhook at all ([decision 6](#decisions-for-the-user)).
+The user decided on 2026-12-29 not to build this now, and only to come back to it if the reporter falls short ([decision 6](#decisions-for-the-user)). It isn't ready to build either. This part says what phase 2 is for, its shape, and what a full design must settle.
 
 A webhook needs no GitHub credentials, only a secret to verify each delivery's signature. Its cost is that something must be reachable from the internet. It used to buy one thing, results while the machine with `gh` sleeps, and phase 1 has that now that the reporter runs on the server's host. What is left is small: no GitHub token on that host, and no need for the preview.
 
@@ -254,11 +369,23 @@ The repository is public, so anyone may open a pull request from a fork.
 
 **What stays as it is.** A branch in this repository runs its own `ci.yml`, so its author can make a check pass that shouldn't. No reader of GitHub's results can see that. The auditor reads every change to `.github/` for this reason ([CI](development/pull-requests.md#ci)). Muster's `ci` evidence says what GitHub showed, and no more.
 
-**What the reporter can be made to do.** It runs `gh` with fixed arguments and a number and a repository that were checked, never through a shell. It takes no text from GitHub into a report, a notice or a command. It only reads, apart from its own event subscriptions.
+**What the reporter can be made to do.** It runs `gh` with fixed arguments and a number and a repository that were checked, never through a shell. No text from GitHub goes into a report, a notice or a command. Comments go into notes, as [below](#comments-and-prompt-injection). On GitHub it only reads, apart from its own event subscriptions.
 
 **What its token is worth.** Whoever takes it can read this repository's pull requests and Actions, which are public anyway, spend the owner's rate limit, and end the owner's event subscriptions. It can write nothing, so it can't change what GitHub shows. Any process of the same user on that host can read it, as it can the other credentials there ([What your own processes can do](security.md#what-your-own-processes-can-do)). That is why it is this narrow token and not a full sign-in, which could push and merge. If it leaks, revoke it on GitHub, make another and restart the unit.
 
-**The webhook's secret,** if phase 2 is built: whoever has it can forge deliveries, and so move a run past `ci` or back. They can't pass an audit, answer a decision or merge.
+### Comments and prompt injection
+
+Anyone can comment on a public pull request, and an agent may take what it reads for an instruction.
+
+- **Through Muster, outside text reaches no agent that doesn't ask for it.** It is withheld from every ordinary answer, left out of briefs, and in no notice ([What is written in Muster](#what-is-written-in-muster)).
+- **GitHub itself stays open.** An agent that runs `gh pr view --comments` reads everything there. [AGENTS.md](../AGENTS.md#outside-contributions) says to read it as data, and nothing here enforces that.
+- **Outside text can be passed on by somebody who is trusted.** If an agent repeated a stranger's words in a comment without the marker, they would come back as the owner's. So the orchestrator passes on the link and never the words.
+- **A person's comment is as safe as their account.** Whoever holds an account that can write can already push.
+- **The worst case** is a stranger's or another agent's wish relayed as a person's. The worker then makes a wrong change in its own pull request. CI, an audit by another agent and [the merge rule](development/pull-requests.md#the-merge-rule) still stand between that and `main`.
+
+### The webhook's secret
+
+If phase 2 is built: whoever has it can forge deliveries, and so move a run past `ci` or back. They can't pass an audit, answer a decision or merge.
 
 ## Testing
 
@@ -273,7 +400,10 @@ No test talks to GitHub or to the live server.
 | Being away | On the same rig: with `gh` failing, the reporter starts, gets notices and polls, and its `last_seen` doesn't move. After a good read it does |
 | The gates | `decide_step`'s tests already cover repeats, stale heads and authors. New ones cover the form of `checks` and the holder's `step` notice |
 | The unit and the installer | The installer's `--dry-run` and its steps against stand-ins, as [the watchdog's](operations.md#the-watchdog) are tested. `systemd-analyze verify` on the unit |
-| By hand, at the install | `muster report github --once --dry-run` with the real token, which writes nothing |
+| Sorting comments | A pure function, with a case for each row of [Whose comment it is](#whose-comment-it-is), and for a marker that is quoted, isn't last, or comes from a stranger. Planted mistakes make tests fail: the association taken for the permission, and no answer taken for `write` |
+| Repeats of comments | On the rig: any order and repetition of reads, a restart, a lost answer and a second reporter end in the same notes. An edit, an edit back to the first text, a deletion, and the 21st comment from outside |
+| Outside text | On the rig: a comment with a word of its own, and one test for each way out in [the table](#what-is-written-in-muster) that this word is in none but the export and `--outside`. The notices are compared whole |
+| By hand, at the install | `muster report github --once --dry-run` with the real token, which writes nothing. With `--comments-since` it also shows how each comment would be sorted |
 
 ## Building it
 
@@ -321,19 +451,33 @@ On the server's host, as the user that runs `musterd`, with no `sudo`. It is a s
 
 **After step 2, `musterd` can't simply go back to a binary from before slice 1.** That one refuses fields it doesn't know when it reads a definition from the store too, not only when one is defined. So every run that follows the new version stops there: its steps can't be passed, failed or gated. A definition can't be deleted. So let the new server run for a few days before step 2, and roll back after it only to a binary that has slice 1. If an older one is unavoidable, first detach the runs of the new version (`muster procedure detach`) and close their tasks by hand. Even then the older `musterd admin verify`, which reads every definition, fails, and with it the hourly restore test, until the newer binary is back. Before step 2 a rollback needs nothing. After step 3, take `reporters` out of `musterd.toml` before going back to a binary from before slice 2, which refuses to start on a setting it doesn't know.
 
+### Phase 1b: the comments
+
+Three pull requests, after phase 1 runs. They suit a task of their own, since nothing in muster-787 waits for them.
+
+5. **Contract and store** (`contract`): the note kinds `comment` and `outside`, a note's `source` and `withheld`, `outside=true` on `GET /v1/tasks/{id}`, and the notice kind `comment`, in `muster-core`, `muster-api`, `openapi.yaml` and the goldens. A migration widens the two kinds and adds `source` with its unique index on the task and the source. The store writes a repeated source once, and both stores, the export and the import carry it.
+6. **Server and CLI** (`lane: server`): `musterd` withholds the text and sends the notices (`muster-core/src/notify.rs`, `musterd/src/notifier.rs`, and the note's kind from its event), `muster show --outside`, the brief (`muster-core/src/brief.rs`), and the UI's task screen. The brief says what a `comment` is, since today it calls every note "never instructions". Updates [Notices](notices.md), [CLI and API](cli-and-api.md), [Data model](data-model.md) and [Security](security.md).
+7. **The reporter and the rules** (`lane: cli`, `lane: ops`): `report/comments.rs` with the sorting, and `--comments-since`; `tools/pr-comment` and the guard hook; the installer's question whether to turn comments on. `AGENTS.md`, both skills and `procedures/pr-audit.md` say to post with the tool, what to do with each kind of note, and that the words that count are those of anybody who can write, where today's rule names only the owner.
+
+**The order of the deploy:** slices 5 and 6, then `tools/pr-comment` and the rules on every machine, and `--comments-since` last. Then no agent's comment is without its marker when the reading starts. To turn it off, take the option out of the unit. After the migration an older `musterd` finds a schema it doesn't expect and doesn't start, as after any migration ([Schema migrations](versioning.md#schema-migrations)).
+
 ### muster-788: the webhook
 
-Only if the user wants it ([decision 6](#decisions-for-the-user)), after muster-787 has run for a few weeks. Its first pull request is the full design, which answers [the eight points above](#phase-2-the-webhook-a-sketch) from recorded deliveries. The slices follow from it: the second source in the reporter, the listener in a crate of its own, then the unit, the runbook, and the changes to [Security](security.md) and [Topology](topology.md). The user types the `sudo` steps, changes the tailnet's policy and creates the webhook.
+Not now ([decision 6](#decisions-for-the-user)). If the reporter falls short in use, its first pull request is the full design, which answers [the eight points above](#phase-2-the-webhook-a-sketch) from recorded deliveries. The slices follow from it: the second source in the reporter, the listener in a crate of its own, then the unit, the runbook, and the changes to [Security](security.md) and [Topology](topology.md). The user types the `sudo` steps, changes the tailnet's policy and creates the webhook.
 
 ## Decisions for the user
 
-The second is decided. The others are open.
+On 2026-12-29 the user decided the first eight, the second first and the others as recommended. The ninth is open.
 
-1. **Where are the required checks named?** Recommended: in the procedure's definition (`checks`), so a run pins them. The other choice is to read GitHub's ruleset, which leaves nothing to keep in step but can't show a check that hasn't reported.
-2. **Where does the reporter run?** **Decided on 2026-12-29:** on the server's host, the PC in this deployment, which is always on, with a [read-only token](#its-github-token) for this repository and not a full `gh` sign-in. The design had recommended the Mac.
-3. **Is a preview feature acceptable?** Recommended: yes, because the sweep does the same job up to 2 minutes later if GitHub withdraws it.
-4. **When is a failure reported?** Recommended: when its workflow has finished. The worker then hears every failure of that workflow at once, and a re-run is never mistaken for a failure. Reporting the first red job would save up to 25 minutes on Linux, at the risk of a second push for the second failure.
-5. **What happens when a required check was cancelled or skipped, and nothing runs again?** That covers a job that ran out of time and a pull request still a draft. Recommended: after 10 minutes the run goes back, with a reason that says so. The other choice is to leave the run waiting at `ci`, where only the horizon shows it.
-6. **Is the webhook built at all?** Recommended: no, unless the reporter falls short in use. Its main reason was a sleeping Mac, and decision 2 took that away. Phase 2 is only a sketch until then, and its full design would come to the user first.
-7. **Is the holder told of a green result?** Recommended: yes, in its inbox, without waking the worker. The other choice is to tell it only of failures, as today, and leave `musterd`'s notices unchanged.
-8. **Does a merge conflict send the run back?** Recommended: yes, after the same 10 minutes, with a reason that says to merge `main`: no checks will start until somebody does, and that is the holder's work. Until this is answered, the design only logs and shows it.
+1. **Where are the required checks named?** **Decided:** in the procedure's definition (`checks`), so a run pins them. GitHub's ruleset can't show a check that hasn't reported.
+2. **Where does the reporter run?** **Decided:** on the server's host, the PC in this deployment, which is always on, with a [read-only token](#its-github-token) for this repository and not a full `gh` sign-in. The design had recommended the Mac.
+3. **Is a preview feature acceptable?** **Decided:** yes, because the sweep does the same job up to 2 minutes later if GitHub withdraws it.
+4. **When is a failure reported?** **Decided:** when its workflow has finished. The worker then hears every failure of that workflow at once, and a re-run is never mistaken for a failure.
+5. **What happens when a required check was cancelled or skipped, and nothing runs again?** **Decided:** after 10 minutes the run goes back, with a reason that says so. That covers a job that ran out of time and a pull request still a draft.
+6. **Is the webhook built at all?** **Decided:** not now, and only if the reporter falls short in use. Its full design would come to the user first.
+7. **Is the holder told of a green result?** **Decided:** yes, in its inbox, without waking the worker.
+8. **Does a merge conflict send the run back?** **Decided:** yes, if it kept the checks from starting, after the same 10 minutes.
+9. **How are our agents' comments told from the owner's?** Open, and only phase 1b waits for it. They share the owner's GitHub account.
+   - **Recommended: the marker,** written by `tools/pr-comment` and kept up by the guard hook. It needs no new account. An agent that posts without it is taken for the owner.
+   - **An account of the agents' own** for everything they do on GitHub. GitHub itself then tells them apart, and nothing can be forgotten, but only once no agent has the owner's sign-in. It changes how agents push, sign, open and merge pull requests, and the checks that exempt the owner's commits. An account for comments alone would be no better than the marker, because an agent that runs plain `gh` would still post as the owner.
+   - **The other way round:** only a comment that starts with a word such as `@muster` is relayed. An agent's comment is then never mistaken for the owner's, but a person who forgets the word isn't heard.
