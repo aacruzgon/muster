@@ -796,6 +796,11 @@ rex-agent spawn --account work [--require-quota] ...
   (Muster has one), the guard refuses a worker's `gh pr merge` or `merge-pr`, a merge through `gh api`, and
   a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
   number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+- **Public text uses placeholders:** a worker's commits, pull requests and comments must not carry
+  real host names, user names, addresses or home paths. The brief and the reports you relay are full
+  of them, so replace them before you put any of it on GitHub, and say so in the brief if the
+  repository has no rule of its own. Muster's is `docs/development/privacy.md`, with the
+  placeholders and a check.
 - **Workers never answer the user:** the guard refuses `muster decision answer` of a decision
   addressed to `person`, or whose addressee it can't read, from a Claude or agy worker.
 - Workers count against the user's usage like any session. Start with 2–3 in parallel unless

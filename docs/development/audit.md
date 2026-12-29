@@ -14,7 +14,8 @@ The brief names the scope (`git diff main...<branch>`), the working copy, the do
     - transactions: does every rule's write touch the record that makes conflicting transactions conflict ([Concurrency](../concurrency.md))?
     - panics: indexing, `unwrap`, `expect` on input, overflow;
     - API soundness: invalid input rejected with a typed error, never silent garbage;
-    - the [house style](rust-style.md), rule by rule.
+    - the [house style](rust-style.md), rule by rule;
+    - [personal and setup details](privacy.md): none in the added lines, the images and golden files, the commit messages, or the pull request's title, body and comments. CI's check knows only patterns and a list of names, so read for what it can't see, and for each line added to `.github/privacy-allow.txt`, check its reason. Your own report and tests follow the rule too.
 4. **Checks the tests.** Do they test what their names say? Are the bounds tight enough to catch a real bug? Does a race test prove that the race happened (rule 17)?
 5. **Writes new tests** for what is uncovered: edge cases, adversarial inputs, and a property test with a fixed seed where a rule holds for all inputs.
 6. **Mutation-tests by hand.** Break a key line (flip a comparison, drop an epoch bump, skip a `rev` write), confirm a test fails, restore.
@@ -77,6 +78,7 @@ For changes to `docs/` alone, or before a phase starts. The auditor checks:
 - **Docs against the ADRs.** A decision record and the docs that follow from it agree; a doc that contradicts an accepted ADR is a finding against the doc, unless the ADR is wrong.
 - **Docs against the code.** Type and variant names, commands and flags in the docs exist in the code with the same meaning.
 - **External claims.** SurrealDB, systemd, Tailscale, launchd, OpenAPI or crate behaviour is checked against primary sources (release notes, source code at the pinned tag, official docs). Each claim is reported as verified, contradicted or unverifiable.
+- **Personal and setup details.** Examples, quoted output and addresses use [the placeholders](privacy.md#placeholders).
 - **Gaps** a builder would have to guess at.
 
 Doc auditors don't edit the docs; they report. The orchestrator applies the findings.
