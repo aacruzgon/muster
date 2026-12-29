@@ -6,6 +6,7 @@
 # Tailscale's state (no up, down, set, logout). Keys, login names and profile
 # pictures are never printed: every WhoIs answer goes through a jq filter first.
 #
+#   export MAC_NAME=host-b TAGGED_NAME=host-c   # two peers of your tailnet
 #   spikes/p0-8/run.sh               # 100 timed calls per measurement
 #   N=20 spikes/p0-8/run.sh          # fewer calls
 #   KEEP=1 spikes/p0-8/run.sh        # keep the scratch dir for inspection
@@ -17,14 +18,14 @@ set -euo pipefail
 export LC_ALL=C   # EPOCHREALTIME prints a decimal point only in the C locale
 
 N="${N:-100}"
-MAC_NAME="${MAC_NAME:-alans-macbook-pro}"     # an untagged peer
-TAGGED_NAME="${TAGGED_NAME:-pdm-cp}"          # a tagged, offline peer
+MAC_NAME="${MAC_NAME:?set it to the tailnet name of an untagged peer}"
+TAGGED_NAME="${TAGGED_NAME:?set it to the tailnet name of a tagged, offline peer}"
 SOCK="${SOCK:-/var/run/tailscale/tailscaled.sock}"
 SCRATCH="${SCRATCH:-/tmp/muster-p0-8}"
 # RFC 5737 documentation address: no host has it.
 NOT_ON_TAILNET="${NOT_ON_TAILNET:-203.0.113.7}"
 # Inside the tailnet's 100.64.0.0/10 range, but no node holds it.
-UNASSIGNED="${UNASSIGNED:-100.99.23.200}"
+UNASSIGNED="${UNASSIGNED:-100.64.0.200}"
 
 case "$SCRATCH" in
   *..*) echo "SCRATCH must not contain .." >&2; exit 1 ;;

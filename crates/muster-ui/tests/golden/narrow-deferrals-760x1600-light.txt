@@ -25,7 +25,7 @@
    lease expired
  ◑ d6-peer-modes    mus-92                 □□□□ -4h03m
    lease expired
- first responder mac:alancruz-ad · quiet 4h18m
+ first responder mac:orch-ad · quiet 4h18m
 
  HORIZON ────────────────────────────────────────────
  now    2 need you

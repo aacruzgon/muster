@@ -2361,7 +2361,7 @@ mod crew {
         let mut newer = view("debian:orch", AgentKind::Codex, min(3), None);
         newer.kind = Growing::Unknown("gemini".to_owned());
         let snapshot = with(vec![
-            view("mac:alancruz-ad", AgentKind::Claude, min(40), None),
+            view("mac:orch-ad", AgentKind::Claude, min(40), None),
             newer,
             // Seen later, but a person, a view or a worker.
             view("mac:human", AgentKind::Other, min(0), None),

@@ -5,6 +5,8 @@ only mentions for a command it runs. Nothing is run; Rex is never called.
 Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_guard.py'
 """
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -261,6 +263,44 @@ NOT_MERGES = (
     "echo x#y; gh pr view 1", "git push origin HEAD:agent/x >main", "gh pr view 1 2>&1",
 )
 
+FORCES = {
+    "muster close --force": ("muster close p-1 --force", "muster --project p close --force p-1",
+                             "~/.local/bin/muster --json --agent orch close p-1 --force --report -",
+                             "muster close p-1 '--force'", "muster close p-1 --force=true",
+                             "env -u MUSTER_TASK -u MUSTER_TOKEN MUSTER_AGENT=orch muster close p-1 --force",
+                             "XDG_CONFIG_HOME=/s target/debug/muster close p-1 --force",
+                             "echo done | muster close p-1 --force --report -",
+                             "muster close p-1 --report \"$(cat <<'EOF'\nit's done\nEOF\n)\" --force",
+                             "echo p-1 | xargs -I{} muster close {} --force",
+                             "muster show p-1 && muster close p-1 \\\n  --force",
+                             "muster run --task p-2 -- muster close p-1 --force",
+                             "muster run --next -- sh -c 'muster close p-1 --force'",
+                             "cargo run -q -p muster -- close p-1 --force", "some-wrapper -x muster close p-1 --force"),
+    "muster block --force": ("muster block p-1 --force --on person --reason 'it hangs'",
+                             "some-wrapper muster block p-1 --force"),
+    "muster edit --force": ("muster edit p-1 --label +x --force", "some-wrapper muster edit p-1 --force"),
+    "muster step --force": ("muster step pass p-1 build --force --evidence pr=1",
+                            "muster step head p-1 --head abc --force", "some-wrapper muster step pass p-1 b --force"),
+    # The CLI refuses these two today; the guard doesn't wait for it to take them.
+    "muster release --force": ("muster release p-1 --force",),
+    "muster --force": ("muster --force",),
+}
+
+NOT_FORCES = (
+    'muster close "$MUSTER_TASK" --report "done"', "muster block p-1 --on person --reason 'why'",
+    "muster edit p-1 --label +x", "muster step pass p-1 build --evidence pr=1", "muster close --help",
+    "muster note p-1 --body 'never muster close p-1 --force'", "muster note p-1 --body='--force'",
+    'muster close p-1 --report "taken back with --force"', "muster search -- --force",
+    "echo 'the orchestrator ran --force' | muster note p-1", "muster note p-1 <<'EOF'\nmuster close p-1 --force\nEOF",
+    "git commit -m 'docs: muster close --force is refused'", 'gh pr create --title "muster close X --force"',
+    "git commit -m \"$(cat <<'EOF'\nfix: x\n\nmuster close p-1 --force\nEOF\n)\"",
+    "cat > f <<'EOF'\nmuster close p-1 --force\nEOF", "rg -n 'muster close .*--force' docs", "rg -e --force docs/muster",
+    "muster close p-1 # --force", "muster close p-1; rex-agent close w --force", "rex-agent close muster --force",
+    "cargo install --path crates/muster --force", "git worktree remove --force /w/muster",
+    "git worktree remove /w/muster --force", "git -C /w/muster push --force", "muster run --task p-1 -- cargo install x --force",
+    "rex-agent tell orch 'please run muster close p-1 --force'", "muster list --label force",
+)
+
 
 def cases():
     """Each command once in each place. A $'...' or a '...' wrapper can't hold a command with a
@@ -298,6 +338,32 @@ class GuardShellTest(launch.Base):
     def test_the_merge_rule_sees_through_the_same_places(self):
         for what, command in cases()(MERGES):
             self.assertEqual(self.ra.merge_rule(command), what, command)
+
+    def test_a_forced_muster_command_is_refused_wherever_it_runs(self):
+        for what, plain in FORCES.items():
+            for command in plain:
+                self.assertEqual(self.ra.muster_force(command), what, command)
+                reason = self.ra.guard_reason(command, self.tmp.name) or ""
+                self.assertIn("(%s)" % what, reason, command)
+                self.assertIn("ask the orchestrator", reason)
+        for what, command in cases()({k: v[:1] for k, v in FORCES.items()}):
+            self.assertEqual(self.ra.muster_force(command), what, command)
+
+    def test_muster_without_force_and_mentions_of_it_pass(self):
+        for command in NOT_FORCES:
+            self.assertIsNone(self.ra.guard_reason(command, self.tmp.name), command)
+
+    def test_what_muster_run_runs_is_read(self):
+        self.assertEqual(self.ra.kill_rule("muster run --task p-1 -- pkill x"), "pkill/killall")
+        self.assertIsNone(self.ra.kill_rule("muster run --task p-1 -- echo pkill x"))
+        self.assertEqual(self.ra.kill_rule("muster --project p run --next -- pkill x"), "pkill/killall")
+        self.assertIsNone(self.ra.kill_rule("muster search -- pkill x"))
+        self.assertEqual(self.ra.kill_rule("muster --agent w run -- pkill x"), "pkill/killall")
+        self.assertIsNone(self.ra.kill_rule("muster search run -- pkill x"))
+
+    def test_only_rex_run_has_its_command_read(self):
+        self.assertEqual(self.ra.kill_rule("rex -S pc run --tab t -- pkill x"), "pkill/killall")
+        self.assertIsNone(self.ra.kill_rule("rex send block:b -- pkill x"))
 
     def test_ordinary_commands_and_mentions_pass(self):
         for command in ORDINARY:
@@ -482,6 +548,90 @@ class GuardShellTest(launch.Base):
                                input=json.dumps(data), env=dict(os.environ, REX_AGENT_RUN=run),
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, code, (command, p.stderr))
+
+    def test_every_rule_holds_through_every_tool_that_runs_a_shell_command(self):
+        """Each command goes to the hooks whose matcher takes the tool, as Claude Code does it: a
+        matcher of names and | is a list of exact names."""
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(repo, ".git"))
+        open(os.path.join(repo, self.ra.PR_ONLY_FILE), "w").close()
+        self.ra.muster_task = lambda *a, **k: {"decisions": [{"n": 1, "to": "person"}]}
+        self.ra.claude_has_hook = lambda event: True
+        hooks = self.ra.worker_settings()["hooks"]
+
+        def refusal(event, tool, tool_input):
+            taken = [h["command"].split()[-1] for g in hooks[event]
+                     if tool in g["matcher"].split("|") for h in g["hooks"]]
+            self.assertEqual(taken, ["guard"], (event, tool))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    self.ra.guard({"hook_event_name": event, "tool_name": tool, "cwd": repo,
+                                   "tool_input": tool_input})
+                except SystemExit as e:
+                    self.assertEqual(e.code, 2)
+                    return err.getvalue()
+            return None
+
+        rules = {
+            "by name or pattern": ("pkill x", "killall x", "kill $(pgrep x)", "pgrep x | xargs kill"),
+            "the orchestrator merges": ("tools/merge-pr muster-9", "gh pr merge 1", "git push origin HEAD:main"),
+            "don't start other workers": ("rex-agent spawn x",),
+            "fanout starts workers": ("rex-agent fanout --project p",),
+            "only the user answers": ("muster decision answer p-1 1 --answer yes",),
+            "ask the orchestrator": ("muster close p-1 --force",),
+            "Don't rename": ("rex session rename x",),
+            "nests too deeply": ("eval " * 3000 + "ls",),
+        }
+        calls = [("PreToolUse", tool, more) for tool, more in (
+            ("Bash", {"description": "d", "timeout": 1000}), ("Bash", {"run_in_background": True}),
+            ("Monitor", {"description": "d", "timeout_ms": 300000}),
+            ("PowerShell", {"run_in_background": True}))]
+        calls += [("PreSkillShellCommand", tool, {}) for tool in ("Bash", "PowerShell")]
+        for event, tool, more in calls:
+            for says, commands in rules.items():
+                for command in commands:
+                    said = refusal(event, tool, dict(more, command=command))
+                    self.assertIn(says.lower(), " ".join((said or "").lower().split()),
+                                  (event, tool, command[:60]))
+            for command in ("git status", "tail -f log | grep --line-buffered pkill", "muster show p-1"):
+                self.assertIsNone(refusal(event, tool, dict(more, command=command)), (tool, command))
+        self.assertIsNone(refusal("PreToolUse", "Monitor", {"ws": {"url": "wss://x/pkill"}, "description": "d"}))
+        self.ra.guard({"tool_name": "Write", "tool_input": {"command": "pkill x"}})  # runs nothing
+
+    def test_a_hook_event_is_set_only_where_claude_code_knows_it(self):
+        claude = os.path.join(self.tmp.name, "claude")
+        with mock.patch.object(self.ra.shutil, "which", lambda name: claude):
+            for text, known in (("x StopFailure x", {"StopFailure"}), ("old", set()),
+                                ("StopFailure, PreSkillShellCommand", {"StopFailure", "PreSkillShellCommand"})):
+                with open(claude, "w") as f:
+                    f.write(text)
+                for _ in range(2):  # read, then from the cache, which holds both answers
+                    hooks = self.ra.worker_settings()["hooks"]
+                    self.assertEqual({"StopFailure", "PreSkillShellCommand"} & set(hooks), known, text)
+                with open(os.path.join(self.ra.HOME, "claude-features.json")) as f:
+                    self.assertEqual(len(json.load(f)), 2)
+
+    def test_the_hooks_refuse_force_in_a_worker_only(self):
+        """A worker is a session with the run directory that rex-agent made for it in REX_AGENT_RUN."""
+        run, command = os.path.join(self.tmp.name, "run"), "muster close p-1 --force"
+        os.makedirs(run)
+        ours = {k: v for k, v in os.environ.items() if k != "REX_AGENT_RUN"}
+
+        def hook(event, data, env):
+            p = subprocess.run([sys.executable, "-I", "-B", launch.SCRIPT, "hook", event],
+                               input=json.dumps(data), env=env, capture_output=True, text=True)
+            return p.returncode, p.stdout, p.stderr
+
+        claude = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.tmp.name}
+        agy = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+        code, _, err = hook("guard", claude, dict(ours, REX_AGENT_RUN=run))
+        self.assertEqual(code, 2)
+        self.assertIn("ask the orchestrator", err)
+        code, out, _ = hook("agy-guard", agy, dict(ours, REX_AGENT_RUN=run))
+        self.assertEqual((code, json.loads(out)["decision"]), (0, "deny"))
+        for event, data in (("guard", claude), ("agy-guard", agy)):  # the orchestrator's session
+            self.assertEqual(hook(event, data, ours), (0, "", ""))
 
 
 if __name__ == "__main__":

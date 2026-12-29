@@ -1,7 +1,7 @@
 //! The kitty graphics writer (kitty's graphics protocol; the spike's writer, after
 //! terminal-browser's): each mark is one image, placed at its cell with the cursor
 //! kept still (`C=1`), only failures answered (`q=1`), and re-sent only when it
-//! changes.
+//! changes. terminal-browser's copyright and MIT licence are in `NOTICE`.
 //!
 //! Two media. On the terminal's own host, a temporary file (`t=t`), which the
 //! terminal reads and deletes; the spike measured it within half a millisecond of

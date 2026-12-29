@@ -26,7 +26,7 @@
  since you touched it 2h41m · none since the claim ·
  tolerance ~2h40m (median run without a person, 6
  runs)
- since the orchestrator 2h19m · mac:alancruz-ad last
+ since the orchestrator 2h19m · mac:orch-ad last
  acted at 15:23
  you = an agent named human · orchestrator = a
  non-holder with no launcher

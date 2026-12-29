@@ -18,7 +18,7 @@ DEFINE FIELD IF NOT EXISTS push       ON agent TYPE option<string>  -- 'rex' or 
 DEFINE FIELD IF NOT EXISTS inbox_read ON agent TYPE int DEFAULT 0
   MIGRATE EXISTING ROWS AS agent_inbox_read USING 0 FALLBACK 0;     -- the last notice it read; only moves forward
 
--- subscription:['mac:alancruz-ad', project:uwb], or [agent, NONE] for every project; address
+-- subscription:['mac:orch-ad', project:uwb], or [agent, NONE] for every project; address
 -- gives way to agent, holding the same agent id
 DEFINE FIELD IF NOT EXISTS agent ON subscription TYPE option<string>;
 UPDATE subscription SET agent = address WHERE agent = NONE RETURN NONE;
@@ -27,7 +27,7 @@ REMOVE FIELD IF EXISTS address ON subscription;
 -- muster: next request
 UPDATE subscription UNSET address RETURN NONE;
 ALTER FIELD agent ON subscription TYPE string
-  MIGRATE EXISTING ROWS AS subscription_agent USING $value FALLBACK '';  -- 'mac:alancruz-ad', the agent that subscribed
+  MIGRATE EXISTING ROWS AS subscription_agent USING $value FALLBACK '';  -- 'mac:orch-ad', the agent that subscribed
 ALTER FIELD notices ON subscription
   TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health'>;
 

@@ -61,12 +61,29 @@ Any agent, or you, can hold a task with nothing but the CLI. Name the agent, cla
 
 ```sh
 export MUSTER_AGENT=build-1
-muster claim uwb-17 --json            # the answer's "token" is the claim token
-export MUSTER_TASK=uwb-17 MUSTER_TOKEN=<the token>
-muster renew uwb-17                   # before the lease runs out: every 5 minutes for a 15-minute lease
-muster note uwb-17 --kind progress < progress.md
-muster close uwb-17 --report - < report.md   # or: muster release uwb-17, muster block uwb-17 --on person --reason "..."
+muster claim uwb-17 --json
 ```
+
+The `token` in the answer is the claim token. Put it in the environment, in place of `TOKEN`:
+
+```sh
+export MUSTER_TASK=uwb-17 MUSTER_TOKEN=TOKEN
+```
+
+While you work, renew the lease before it runs out, every 5 minutes for a 15-minute lease, and leave notes:
+
+```sh
+muster renew uwb-17
+muster note uwb-17 --kind progress < progress.md
+```
+
+When the work is done, close the task with your report:
+
+```sh
+muster close uwb-17 --report - < report.md
+```
+
+Instead of closing it, you can give it back with `muster release uwb-17`, or block it with `muster block uwb-17 --on person --reason "..."`.
 
 A claim that isn't renewed expires at the end of its lease and the task returns to ready. A renewal after that revives the claim if nobody took the task meanwhile; if somebody did, it is exit 4, lease lost, and the agent stops ([Concurrency](concurrency.md#leases)).
 

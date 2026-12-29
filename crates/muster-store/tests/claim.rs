@@ -369,7 +369,7 @@ fn stranger() -> ClaimToken {
 }
 
 /// The orchestrator, which takes tasks back.
-const ORCH: &str = "mac:alancruz-ad";
+const ORCH: &str = "mac:orch-ad";
 
 /// Closes `id` as `wontfix`, which needs no claim, as the orchestrator.
 async fn close_wontfix(store: &SurrealStore, id: &TaskId) {
@@ -1892,7 +1892,7 @@ fn a_released_token_is_dead() {
         let id = create(&store, "relay").await;
         let a = claim(&store, A, t0(), &id, 60).await;
         // `rex-agent` releases on the worker's behalf, as another agent, with its token.
-        let _ = release(&store, "mac:alancruz-ad", t0() + secs(1), &id, &a.token)
+        let _ = release(&store, "mac:orch-ad", t0() + secs(1), &id, &a.token)
             .await
             .unwrap();
         let before = rev(&server, &id).await;
@@ -1986,7 +1986,7 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
                         p.hold();
                         response(t)
                     };
-                    s.release(&at("mac:alancruz-ad", now), &task, &token, None, &respond)
+                    s.release(&at("mac:orch-ad", now), &task, &token, None, &respond)
                         .await
                 });
                 pause.reached().await;
@@ -2015,7 +2015,7 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
                         .await
                 });
                 pause.reached().await;
-                let _ = release(&store, "mac:alancruz-ad", now, &id, &a.token)
+                let _ = release(&store, "mac:orch-ad", now, &id, &a.token)
                     .await
                     .unwrap();
                 pause.release();

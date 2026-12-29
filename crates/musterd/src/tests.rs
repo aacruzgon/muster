@@ -466,19 +466,19 @@ const OWNER: UserId = UserId(1001);
 const STRANGER: UserId = UserId(2002);
 
 /// The PC, which the server runs on.
-const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
-const MAC: Ipv4Addr = Ipv4Addr::new(100, 120, 115, 53);
+const PC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+const MAC: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 /// A node shared into the tailnet that has picked an allowed name.
-const SHARED: Ipv4Addr = Ipv4Addr::new(100, 109, 118, 124);
+const SHARED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 5);
 /// An address the daemon doesn't know.
-const UNKNOWN: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 200);
+const UNKNOWN: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 200);
 
 fn config() -> Config {
     Config::parse(
         r#"
-bind = "100.99.23.103:7070"
-allowed_peers = ["alans-macbook-pro", "acruzdebian"]
-machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+bind = "100.64.0.1:7070"
+allowed_peers = ["host-b", "host-a"]
+machine_tokens = "/home/me/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
 "#,
@@ -490,9 +490,9 @@ database_user = "musterd"
 
 fn tailnet() -> FixedPeers {
     FixedPeers::new()
-        .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
-        .with(IpAddr::V4(MAC), "alans-macbook-pro", Some(OWNER))
-        .with(IpAddr::V4(SHARED), "alans-macbook-pro", Some(STRANGER))
+        .with(IpAddr::V4(PC), "host-a", Some(OWNER))
+        .with(IpAddr::V4(MAC), "host-b", Some(OWNER))
+        .with(IpAddr::V4(SHARED), "host-b", Some(STRANGER))
 }
 
 fn tokens() -> MachineTokens {
@@ -769,7 +769,7 @@ async fn a_daemon_that_cant_be_asked_is_exit_6_not_a_pass() {
     let store = Arc::new(StatusOnly::new(StatusIs::Ready(1)));
     let config = config();
     let broken = FixedPeers::new()
-        .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
+        .with(IpAddr::V4(PC), "host-a", Some(OWNER))
         .failing(IpAddr::V4(MAC));
     let auth = Arc::new(Auth::for_config(broken, &config, Arc::new(tokens())));
     let app = router(AppState::new(store, config), auth);
@@ -1272,10 +1272,10 @@ async fn serve_hands_the_connections_peer_address_to_the_peer_check_and_stops_on
     let config = config();
     // The test's client connects from 127.0.0.1, which the fake daemon knows as an
     // allowed node of the owner's.
-    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
+    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER));
     let auth = Arc::new(Auth::new(
         peers,
-        &["acruzdebian".to_owned()],
+        &["host-a".to_owned()],
         own,
         Arc::new(tokens()),
     ));
@@ -1314,12 +1314,12 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
     // the server's; the client's is asked first, so the answer is the client's refusal.
     let peers = FixedPeers::new().with(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
-        "acruzdebian",
+        "host-a",
         Some(OWNER),
     );
     let auth = Arc::new(Auth::new(
         peers,
-        &["acruzdebian".to_owned()],
+        &["host-a".to_owned()],
         own,
         Arc::new(tokens()),
     ));
@@ -1452,12 +1452,10 @@ async fn peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
         .unwrap()
         .port();
     let addr = SocketAddr::from(loopback(port));
-    let config = peer_check_config(&format!(
-        "bind = \"{addr}\"\nallowed_peers = [\"acruzdebian\"]"
-    ));
+    let config = peer_check_config(&format!("bind = \"{addr}\"\nallowed_peers = [\"host-a\"]"));
     // Only a peer address from the connection lets WhoIs name the caller; without one
     // tailscale mode refuses every request, as it always has.
-    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
+    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER));
     let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1736,10 +1734,10 @@ async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>, Option<(u32, u64)
     let SocketAddr::V4(own) = addr else {
         panic!("not v4")
     };
-    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
+    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "host-a", Some(OWNER));
     let auth = Arc::new(Auth::new(
         peers,
-        &["acruzdebian".to_owned()],
+        &["host-a".to_owned()],
         own,
         Arc::new(tokens()),
     ));

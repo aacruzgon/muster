@@ -18,10 +18,13 @@ case "$action" in open | comment | close) ;; *) usage ;; esac
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
 retry="$(dirname "${BASH_SOURCE[0]}")/retry-network.sh"
 
-# The search narrows by words; the exact title decides. The oldest match wins if there are two.
+# The search narrows by words and author; the exact title and the author decide. On a public
+# repository anyone can open an issue with the title, and only the workflow's own is this script's
+# to comment on and close. The oldest match wins if there are two.
 number="$(TITLE="$title" "$retry" gh issue list --repo "$repo" --state open --limit 100 \
-  --search "in:title $title" --json number,title \
-  --jq '[.[] | select(.title == env.TITLE) | .number] | sort | first // empty')"
+  --search "in:title author:app/github-actions $title" --json number,title,author \
+  --jq '[.[] | select(.title == env.TITLE and .author.is_bot
+    and .author.login == "app/github-actions") | .number] | sort | first // empty')"
 
 if [[ -n "$number" ]]; then
   # Only retry a write if the connection failed before the request could be sent.

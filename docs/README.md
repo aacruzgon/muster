@@ -19,7 +19,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Procedures](procedures.md) | *Accepted, partly built* ([ADR 0010](decisions/0010-procedures.md); the UI is still to come): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
 | [Quick start on macOS](quickstart-macos.md) | One Mac, your own server, no sudo: install, a first task closed by an agent, the UI, upgrade, backups and restore, uninstall |
-| [Alpha notes](alpha.md) | What works, the known limits, what to try and how to report a bug |
+| [Known limits](known-limits.md) | What Muster doesn't do, or does only with some work of yours, and how to report a bug |
 | [Muster without Rex](without-rex.md) | A quick start on one machine, claiming and renewing by hand, `muster run`, Claude Code hooks, Codex, and what is lost without Rex |
 | [Multi-machine topology](topology.md) | The peer-check modes and their binds, this deployment's addresses and ports, what happens when something is down |
 | [Security](security.md) | Trust boundary, each peer-check mode's threat model, tokens, compressed bodies, SurrealDB credentials, data |
@@ -33,6 +33,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Repository layout](repository.md) | Crates, dependencies, choices behind the layout |
 | [Development roadmap](roadmap.md) | Gates, phases and the parallel lanes for `rex-agent` workers |
 | [Risks and open questions](risks.md) | What could go wrong, what is undecided |
+| [Personal and setup details](development/privacy.md) | What must never be committed or posted, the placeholders to use instead, and the check |
 | [Sources](sources.md) | External material the design relies on |
 
 ## Decisions

@@ -2,7 +2,7 @@
 # Installs Muster's server on the Debian PC: every privileged step of docs/operations.md,
 # "Install and update", in order, and the checks roadmap task O1 runs under the units.
 #
-#   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME] [--skip-runners]
+#   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME]
 #   bash deploy/install-pc.sh --watchdog [--dry-run] [--interval SECONDS] [--uninstall]
 #
 # --watchdog does none of the server's steps below and runs without sudo: it installs only
@@ -18,7 +18,10 @@
 #   2. the root password, /etc/muster/root.pass (mode 600, root's), before SurrealDB first
 #      starts, since it creates the root user from it;
 #   3. the user's ~/.config/muster (mode 700): musterd.pass, admin.pass and backup.pass
-#      (mode 600) and musterd.toml, each only if missing;
+#      (mode 600) and musterd.toml, each only if missing. A new musterd.toml needs
+#      MUSTER_ALLOWED_PEERS, the tailnet names of the nodes allowed to connect
+#      (Node.ComputedName, as WhoIs answers it), this one among them:
+#      sudo MUSTER_ALLOWED_PEERS="host-a host-b" bash deploy/install-pc.sh;
 #   4. SurrealDB 4.0.1 at /opt/muster/surreal-4.0.1 (the release's tarball, checked against
 #      its SHA-256), the wrapper /opt/muster/muster-surreal-start, and
 #      muster-surreal.service, enabled with systemd-time-wait-sync.service, and started;
@@ -37,16 +40,13 @@
 #      (mode 600): the PC's token, into ~/.config/muster/token, and the Mac's, into
 #      ~/.config/muster/mac.token for you to move to the Mac, each only if missing.
 #      Write the PC's client config pointing to the listener if it is missing;
-#  10. deploy/ci-runner/setup-runner.sh again for runner instances 1 to 4 (4 only if it is
-#      set up), now that /var/lib/muster and /etc/muster exist, so CI's jobs can't see them
-#      (issue #9).
 #
 # What it leaves to you is printed at the end: the Mac's token, and the Tailscale admin
 # console's key expiry for both nodes.
 set -euo pipefail
 
 SURREAL_VERSION="4.0.1"
-# GitHub's asset digest of surreal-v4.0.1.linux-amd64.tgz, as .github/workflows/ci.yml pins it.
+# GitHub's asset digest of surreal-v4.0.1.linux-amd64.tgz, as .github/scripts/install-tools.sh pins it.
 SURREAL_SHA256="9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d"
 SURREAL_URL="https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
 # The age that encrypts the backups. Their post-quantum key (age1pq1...) needs 1.3.0 or later,
@@ -55,8 +55,6 @@ AGE_VERSION="1.4.0"
 # GitHub's asset digest of age-v1.4.0-linux-amd64.tar.gz.
 AGE_SHA256="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
 AGE_URL="https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
-# The tailnet names of the nodes allowed to connect (Node.ComputedName, as WhoIs answers it).
-ALLOWED_PEERS='["alans-macbook-pro-1", "acruzdebian"]'
 SURREAL_PORT=8000
 MUSTERD_PORT=7070
 
@@ -66,13 +64,12 @@ if [[ "${1:-}" == --watchdog ]]; then
 fi
 
 usage() {
-  echo "usage: sudo bash $0 [--dry-run] [--user NAME] [--skip-runners]" >&2
+  echo "usage: sudo bash $0 [--dry-run] [--user NAME]" >&2
   echo "       bash $0 --watchdog [--dry-run] [--interval SECONDS] [--uninstall]" >&2
   exit 2
 }
 DRY_RUN=0
 TARGET_USER="${SUDO_USER:-}"
-SKIP_RUNNERS=0
 while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -81,7 +78,7 @@ while (($#)); do
       TARGET_USER="$2"
       shift
       ;;
-    --skip-runners) SKIP_RUNNERS=1 ;;
+    --skip-runners) ;; # The CI runners it left alone are retired: accepted, does nothing.
     *) usage ;;
   esac
   shift
@@ -93,6 +90,19 @@ note() { printf '   %s\n' "$*"; }
 die() {
   printf 'install-pc: %s\n' "$*" >&2
   exit 1
+}
+# "host-a host-b" as TOML's ["host-a", "host-b"]. The names of the nodes allowed to connect are
+# the user's own, so they aren't in the repository.
+peers_toml() {
+  local name names=() list=""
+  read -r -a names <<<"${MUSTER_ALLOWED_PEERS:-}"
+  ((${#names[@]})) ||
+    die "set MUSTER_ALLOWED_PEERS to the tailnet names of the nodes allowed to connect, such as MUSTER_ALLOWED_PEERS=\"host-a host-b\""
+  for name in "${names[@]}"; do
+    [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || die "MUSTER_ALLOWED_PEERS: \"$name\" isn't a node's name"
+    list+="${list:+, }\"$name\""
+  done
+  printf '[%s]' "$list"
 }
 # Runs a command that changes something, or prints it in a dry run.
 change() {
@@ -172,6 +182,8 @@ command -v tailscale >/dev/null || die "tailscale isn't installed"
 TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n 1)"
 [[ -n "$TAILNET_IP" ]] || die "tailscale ip -4 gave no address: is Tailscale up?"
 MUSTERD_ADDR="$TAILNET_IP:$MUSTERD_PORT"
+# Checked here, before anything is changed: step 3 writes a new musterd.toml with it.
+[[ -e "$CONF/musterd.toml" ]] || allowed_peers="$(peers_toml)"
 echo "Installing Muster's server for $TARGET_USER (home $UHOME, uid $UID_N) on $TAILNET_IP"
 if ((DRY_RUN)); then
   echo "Dry run: nothing is changed."
@@ -217,7 +229,7 @@ else
   cat >"$tmp" <<EOF
 # musterd's configuration (docs/operations.md, "Configuration"); written by install-pc.sh.
 bind = "$MUSTERD_ADDR"
-allowed_peers = $ALLOWED_PEERS
+allowed_peers = $allowed_peers
 database_url = "ws://127.0.0.1:$SURREAL_PORT"
 database_user = "musterd"
 EOF
@@ -400,27 +412,12 @@ else
   rm -f "$tmp"
 fi
 
-say "10. the CI runners again, so their jobs can't see /var/lib/muster and /etc/muster (issue #9)"
-if ((SKIP_RUNNERS)); then
-  note "skipped (--skip-runners)"
-else
-  for instance in 1 2 3 4; do
-    # The light runner came later (deploy/ci-runner/README.md, "Heavy and light runners"). Until
-    # it is registered, its setup would stop here to ask for a token.
-    if [ "$instance" = 4 ] && [ ! -e /etc/systemd/system/actions.runner.aacruzgon-muster.debian-muster-ci-4.service ]; then
-      note "instance 4 isn't set up: skipped"
-      continue
-    fi
-    change bash "$REPO/deploy/ci-runner/setup-runner.sh" --instance "$instance"
-  done
-fi
-
 say "Done. Left to you:"
 if [[ -e "$CONF/mac.token" ]] || ((DRY_RUN)); then
   note "- move the Mac's token: on the Mac,"
-  note "    mkdir -p -m 700 ~/.config/muster && scp $TARGET_USER@acruzdebian:.config/muster/mac.token ~/.config/muster/token && chmod 600 ~/.config/muster/token"
+  note "    mkdir -p -m 700 ~/.config/muster && scp $TARGET_USER@$(hostname -s):.config/muster/mac.token ~/.config/muster/token && chmod 600 ~/.config/muster/token"
   note "  then delete it here: rm $CONF/mac.token"
 fi
-note "- in the Tailscale admin console, disable key expiry for acruzdebian and alans-macbook-pro-1"
-note "  (they expire on 2027-04-04 and 2027-06-01; docs/operations.md, \"Install and update\")"
+note "- in the Tailscale admin console, disable key expiry for each node in allowed_peers"
+note "  (docs/operations.md, \"Install and update\")"
 note "- later builds: cargo xtask deploy, from the Mac"

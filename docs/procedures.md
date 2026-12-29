@@ -241,11 +241,11 @@ The design left these open. The user decided on `ready` and on quiet hours on 20
 
 ## Security
 
-The server enforces the claim token, `--force` and the machine token, and takes agent names within a machine at their word ([Security](security.md)). Procedures change none of that. The `by` rules guard against mistakes, as claim tokens do, not against a hostile agent on a trusted machine:
+The server enforces the claim token, `--force` and the machine token, and takes agent names within a machine at their word. `--force` needs only the machine token ([Security](security.md#what-your-own-processes-can-do)). Procedures change none of that. The `by` rules guard against mistakes, as claim tokens do, not against a hostile agent on a trusted machine:
 
 | `by` | How `musterd` decides | What stops a mistake |
 | --- | --- | --- |
-| `holder` | the task's claim token | as for `close` |
+| `holder` | the task's claim token, or `--force` on a `work` step's pass | as for `close`; `rex-agent` refuses `--force` to its Claude and Antigravity workers |
 | `task_holder` | the spawned task's claim token, from an agent not in `authors` | the auditor needs the audit's token; an author can't claim the audit |
 | `not_author` | the caller isn't in `authors` | a worker can't report its own merge |
 | `anyone` | any agent | nothing; the reporter is recorded |

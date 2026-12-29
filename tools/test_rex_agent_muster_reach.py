@@ -375,8 +375,8 @@ class UsersBroadRulesTest(Base):
 
     # The shapes in the Mac's ~/.gemini/antigravity-cli/settings.json on 2026-12-13, and more.
     # Subcommand forms are dropped too: the program may write files or run a command.
-    COMMANDS = ['command(ssh -o ConnectTimeout=5 acruzdebian "mkdir -p ~/x && ls ~/x")',
-                "command(scp ~/.local/bin/rex-agent acruzdebian:.local/bin/rex-agent)",
+    COMMANDS = ['command(ssh -o ConnectTimeout=5 host-a "mkdir -p ~/x && ls ~/x")',
+                "command(scp ~/.local/bin/rex-agent host-a:.local/bin/rex-agent)",
                 "command(progress *)", "command(cp)", "command(codesign)", "command(gh)",
                 "command(rm -rf /tmp/muster-surreal-4.0.1)", "command(echo)",
                 "command(sh -c \"echo 'x' | muster note muster-75 --kind progress\")",

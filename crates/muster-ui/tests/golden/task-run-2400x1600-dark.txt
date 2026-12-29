@@ -12,7 +12,7 @@
  claimed = the worker's report says so; verified = an audit, test │ci 1, audit 1                                                │held 3h00m · lapsed 0 s
  or check outside the worker: not recorded per criterion          │                                                             │
                                                                   │■ build 2    □ reported by debian:k12-agents … 3f2a1c9 16:52 │COST later: budgets ─────────────────────
- QUESTIONS 0 open of 1 ────────────────────────────────────────── │■ ci 2       □ reported by mac:alancruz-ad     3f2a1c9 17:04 │not available yet · with the roadmap's b…
+ QUESTIONS 0 open of 1 ────────────────────────────────────────── │■ ci 2       □ reported by mac:orch-ad         3f2a1c9 17:04 │not available yet · with the roadmap's b…
  ✓ 1 to you · debian:k12-agents · 1h35m                           │◑ audit 2    waits on mus-141 · debian:pr72-audit-2          │
    “Keep rex in the launcher's name?” → mac:human: No: any        │□ decisions                                                  │SOURCES ─────────────────────────────────
    launcher's name is taken.                                      │□ merge                                                      │● Muster saw it (an event)
@@ -29,7 +29,7 @@
                                                                   │ ● build passed → ci 1                          head e80f6d1 │
                                                                   │   16:24 · debian:k12-agents                   Muster saw it │
                                                                   │ ● ci passed → audit 1                                       │
-                                                                  │   16:28 · mac:alancruz-ad                     Muster saw it │
+                                                                  │   16:28 · mac:orch-ad                         Muster saw it │
                                                                   │ ● audit failed → build 2: Must-fix: migration 0005 drops…   │
                                                                   │   16:36 · mac:pr72-audit                      Muster saw it │
                                                                   │ ● audit 1: mus-140 closed done               the run's task │
@@ -37,7 +37,7 @@
                                                                   │ ● build passed → ci 2                          head 3f2a1c9 │
                                                                   │   16:52 · debian:k12-agents                   Muster saw it │
                                                                   │ ● ci passed → audit 2                                       │
-                                                                  │   17:04 · mac:alancruz-ad                     Muster saw it │
+                                                                  │   17:04 · mac:orch-ad                         Muster saw it │
                                                                   │ ◌ report: opened PR #72; migration 0003 checked on…  a note │
                                                                   │   17:33 · debian:k12-agents                      agent says │
                                                                   │ ◌ PR #72 named                           its holders' notes │

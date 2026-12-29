@@ -19,17 +19,17 @@
  none read                                        │□ issue                                        │□ recorded evidence (shape-ch…
                                                   │                                               │◌ an agent says so (the worke…
                                                   │ ● created                          rev 1 · p2 │○ looked up live, not stored
-                                                  │   14:52 · mac:alancruz-ad       Muster saw it │musterd never calls GitHub;
+                                                  │   14:52 · mac:orch-ad           Muster saw it │musterd never calls GitHub;
                                                   │ ● pr started at build                         │the UI makes no live lookup…
-                                                  │   14:52 · mac:alancruz-ad       Muster saw it │
+                                                  │   14:52 · mac:orch-ad           Muster saw it │
                                                   │ ● claimed, epoch 1                            │
                                                   │   15:02 · mac:uwb-mount         Muster saw it │
                                                   │ ● build passed → ci 1            head c51d2e0 │
                                                   │   16:12 · mac:uwb-mount         Muster saw it │
                                                   │ ● ci passed → audit 1                         │
-                                                  │   16:24 · mac:alancruz-ad       Muster saw it │
+                                                  │   16:24 · mac:orch-ad           Muster saw it │
                                                   │ ● run breached at audit                       │
-                                                  │   17:01 · mac:alancruz-ad       Muster saw it │
+                                                  │   17:01 · mac:orch-ad           Muster saw it │
                                                   │                                               │
                                                   │                                               │
                                                   │                                               │

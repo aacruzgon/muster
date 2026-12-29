@@ -1,6 +1,6 @@
 [package]
 name = "muster-testkit"
-description = "Test support: starts SurrealDB, the fault proxy and fake workers."
+description = "Test support: a throwaway SurrealDB, a fault proxy, an in-memory store and a sandbox for musterd."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

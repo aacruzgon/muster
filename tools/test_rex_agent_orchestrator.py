@@ -53,13 +53,13 @@ class Base(launch.Base):
 
 class OrchestratorIdTest(Base):
     def test_a_claude_or_agy_session_by_its_name_on_this_machine(self):
-        self.session(claude={"name": "alancruz-5e", "pid": 7})
-        self.assertEqual(self.ra.orchestrator_id(), "pc:alancruz-5e")
+        self.session(claude={"name": "orch-5e", "pid": 7})
+        self.assertEqual(self.ra.orchestrator_id(), "pc:orch-5e")
         self.session(agy={"name": "agy-0011aabb"})
         self.assertEqual(self.ra.orchestrator_id(), "pc:agy-0011aabb")
 
     def test_muster_agent_comes_first_as_the_orchestrators_own_calls_use_it(self):
-        self.session(claude={"name": "alancruz-5e", "pid": 7})
+        self.session(claude={"name": "orch-5e", "pid": 7})
         os.environ["MUSTER_AGENT"] = "orch"
         self.assertEqual(self.ra.orchestrator_id(), "pc:orch")
         self.assertEqual(self.ra.orchestrator_agent({})[0], "orch")
@@ -84,7 +84,7 @@ class OrchestratorIdTest(Base):
 
     def test_a_spawn_over_host_names_the_one_that_was_passed(self):
         self.session(claude={"name": "someone-here", "pid": 7})
-        a = argparse.Namespace(orchestrator="mac:alancruz-5e", orchestrator_muster="mac:orch")
+        a = argparse.Namespace(orchestrator="mac:orch-5e", orchestrator_muster="mac:orch")
         self.assertEqual(self.ra.orchestrator_id(a), "mac:orch")
         # An older rex-agent on the other machine passes none: not this machine's to guess.
         a.orchestrator_muster = None
@@ -119,14 +119,14 @@ class WorkerTest(Base):
         return calls
 
     def test_the_claim_already_names_it_as_it_records_the_agent(self):
-        self.session(claude={"name": "alancruz-5e", "pid": 7})
+        self.session(claude={"name": "orch-5e", "pid": 7})
         claim = self.spawned()["claim"]
-        self.assertEqual(claim, dict(self.ident("pc:alancruz-5e"), MUSTER_AGENT="w1"))
+        self.assertEqual(claim, dict(self.ident("pc:orch-5e"), MUSTER_AGENT="w1"))
 
     def test_so_does_an_agy_workers_once_its_kind_is_chosen(self):
-        self.session(claude={"name": "alancruz-5e", "pid": 7})
+        self.session(claude={"name": "orch-5e", "pid": 7})
         calls = self.spawned("--agent", "agy")
-        want = dict(self.ident("pc:alancruz-5e", kind="agy"), MUSTER_AGENT="w1")
+        want = dict(self.ident("pc:orch-5e", kind="agy"), MUSTER_AGENT="w1")
         self.assertEqual((calls["push"], calls["claim"]), (want, want))
 
     def test_a_spawn_from_a_plain_shell_names_none(self):
@@ -183,22 +183,22 @@ class HostTest(Base):
     def forwarded(self, *args):
         seen = []
         with mock.patch.object(self.ra, "ssh_argv", lambda host, a: ["ssh"] + a), \
-                mock.patch.object(self.ra, "qualified", lambda n: "macbook:" + n), \
+                mock.patch.object(self.ra, "qualified", lambda n: "host-b:" + n), \
                 mock.patch.object(self.ra.os, "execvp", lambda f, a: seen.extend(a[1:])):
             self.ra.forward_to_host("debian", list(args))
         return seen
 
     def test_a_spawn_passes_this_machines_muster_name_not_rex_agents(self):
         self.machine("mac")
-        self.session(claude={"name": "alancruz-5e", "pid": 7})
+        self.session(claude={"name": "orch-5e", "pid": 7})
         got = self.forwarded("spawn", "--task", "p-1")
-        self.assertEqual(got, ["spawn", "--orchestrator-muster", "mac:alancruz-5e",
-                               "--orchestrator", "macbook:alancruz-5e",
+        self.assertEqual(got, ["spawn", "--orchestrator-muster", "mac:orch-5e",
+                               "--orchestrator", "host-b:orch-5e",
                                "--orchestrator-pid", "7", "--orchestrator-agent", "claude",
                                "--task", "p-1"])
         # Who gets the reports doesn't change who orchestrates it.
         got = self.forwarded("spawn", "--task", "p-1", "--no-push")
-        self.assertEqual(got, ["spawn", "--orchestrator-muster", "mac:alancruz-5e",
+        self.assertEqual(got, ["spawn", "--orchestrator-muster", "mac:orch-5e",
                                "--task", "p-1", "--no-push"])
 
     def test_a_brief_after_a_separator_still_parses_on_the_other_machine(self):
@@ -212,11 +212,11 @@ class HostTest(Base):
                 self.ra.main()
             a, = seen
             self.assertEqual((a.task_id, a.task, a.orchestrator_muster, a.orchestrator),
-                             ("p-1", "-brief", "mac:o", "macbook:o"))
+                             ("p-1", "-brief", "mac:o", "host-b:o"))
 
     def test_nothing_is_added_from_a_plain_shell_or_to_another_command(self):
         self.assertEqual(self.forwarded("spawn", "--task", "p-1"), ["spawn", "--task", "p-1"])
-        self.session(claude={"name": "alancruz-5e", "pid": 7})
+        self.session(claude={"name": "orch-5e", "pid": 7})
         self.assertEqual(self.forwarded("status"), ["status"])
 
 

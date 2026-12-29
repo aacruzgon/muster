@@ -1467,21 +1467,15 @@ fn the_first_responder_and_idle_workers_come_from_the_agents_list() {
     // The fixture: the orchestrator seen a minute ago, every worker holding its claim.
     let page = shown(&fixture("needs-you"));
     assert!(
-        page.contains("◑ first responder  mac:alancruz-ad · claude · active 1m ago"),
+        page.contains("◑ first responder  mac:orch-ad · claude · active 1m ago"),
         "{page}"
     );
+    assert!(page.contains("1st responder mac:orch-ad · 1m"), "{page}");
     assert!(
-        page.contains("1st responder mac:alancruz-ad · 1m"),
+        page.contains("1st      mac:orch-ad · claude · active 1m ago"),
         "{page}"
     );
-    assert!(
-        page.contains("1st      mac:alancruz-ad · claude · active 1m ago"),
-        "{page}"
-    );
-    assert!(
-        page.contains("first responder mac:alancruz-ad · 1m"),
-        "{page}"
-    );
+    assert!(page.contains("first responder mac:orch-ad · 1m"), "{page}");
     assert!(page.contains("idle workers 0"), "{page}");
     assert!(!page.contains("agents list"), "{page}");
 
@@ -1491,7 +1485,7 @@ fn the_first_responder_and_idle_workers_come_from_the_agents_list() {
             .as_array_mut()
             .expect("the agents");
         for a in agents.iter_mut() {
-            if a["agent"] == "mac:alancruz-ad" {
+            if a["agent"] == "mac:orch-ad" {
                 a["last_seen"] = serde_json::json!("2026-12-08T16:38:08Z");
             }
         }
@@ -1504,7 +1498,7 @@ fn the_first_responder_and_idle_workers_come_from_the_agents_list() {
     let page = shown(&quiet);
     assert!(page.contains("idle workers 1"), "{page}");
     assert!(
-        page.contains("first responder  mac:alancruz-ad · claude · quiet 1h04m"),
+        page.contains("first responder  mac:orch-ad · claude · quiet 1h04m"),
         "{page}"
     );
 
@@ -2239,7 +2233,7 @@ fn the_agents_text_twin_names_each_projects_agents_and_who_answers() {
         "+ 2 finished · mac:app-search, mac:app-i18n · last seen Dec 12    e",
         "waiting · PR #88",
         "no claim · last held web-7, released 17:35",
-        "paused  uwb · 2 ready · no worker's claim · its 1st mac:alancruz-ad quiet since Dec 9",
+        "paused  uwb · 2 ready · no worker's claim · its 1st mac:orch-ad quiet since Dec 9",
         "idle workers 2 · ready queue 9 · workers on build-box 5, on mac 5",
         "at @agents",
     ] {

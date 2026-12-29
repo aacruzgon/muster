@@ -1,6 +1,8 @@
 # Nightly macOS run (Tart)
 
-Every night at 02:00 the Mac builds and tests `main` on macOS, in a throwaway VM, and reports the result on GitHub. Nothing else in CI runs on macOS: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner ([Pull requests and CI](../../docs/development/pull-requests.md#ci)). The run is not part of any pull request, and its result blocks no merge.
+> **Replaced by [`macos.yml`](../../.github/workflows/macos.yml)**, which runs the macOS checks on every ready pull request and every push to `main` ([Pull requests and CI](../../docs/development/pull-requests.md#macos)). Nothing reads this run's `nightly/macos` status any more.
+
+Every night at 02:00 the Mac builds and tests `main` on macOS, in a throwaway VM, and reports the result on GitHub. The run is not part of any pull request, and its result blocks no merge.
 
 [Tart](https://tart.run) runs macOS VMs on Apple Silicon through Apple's Virtualization framework. Its repository is [openai/tart](https://github.com/openai/tart) (formerly `cirruslabs/tart`), under the Functional Source License 1.1 (FSL-1.1-ALv2), which allows this internal use. This setup was written against Tart 2.42.0.
 

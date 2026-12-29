@@ -132,12 +132,12 @@ class LiveMusterReach(unittest.TestCase):
     # The live server.
 
     def test_a_config_on_the_live_port_is_refused_before_any_call(self):
-        for line in ('server = "http://100.99.23.103:7070"',
-                     "server='http://acruzdebian:7070/' # live",
-                     '"server" = "http://100.99.23.103:7070"',
-                     'server = "http://100.99.23.103:07070"',
-                     'server = "http://100.99.23.103:\\u0037070"',
-                     'server = """\nhttp://100.99.23.103:7070"""',
+        for line in ('server = "http://musterd.example:7070"',
+                     "server='http://musterd.example:7070/' # live",
+                     '"server" = "http://musterd.example:7070"',
+                     'server = "http://100.64.0.1:07070"',
+                     'server = "http://100.64.0.1:\\u0037070"',
+                     'server = """\nhttp://musterd.example:7070"""',
                      ""):
             with self.subTest(line=line):
                 self.config(line)
