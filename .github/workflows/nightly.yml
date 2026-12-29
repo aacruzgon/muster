@@ -4,12 +4,17 @@
 #   - nightly, 02:30 in Toronto: `cargo deny` against a crates.io index fetched that night, the
 #     store, server and testkit suites (including the fault-injection suite) against the newest
 #     SurrealDB 4.x release, and the fault-injection suite on the pinned one;
-#   - weekly, Sundays at 02:30: cargo-mutants on muster-core and muster-store, one shard a week.
+#   - weekly, Sundays at 02:30: cargo-mutants on all of muster-core, and on 8 of muster-store's 80
+#     shards.
+#
+# Everything runs on GitHub-hosted Linux runners, as ci.yml's jobs do, with ci.yml's rules: the
+# runner is written into each job, no self-hosted one is asked for, every action and download is
+# pinned, and no checkout leaves the token behind. macOS needs no job here: every push to main runs
+# macos.yml. GitHub turns a public repository's schedules off after 60 days without activity.
 #
 # A separate workflow rather than jobs in ci.yml: ci.yml stays the pull request gate, a red
 # scheduled run shows as "Nightly" in the Actions list instead of as a failed CI run, and the token
-# that opens issues is asked for here and nowhere in ci.yml. The runners' pre-job hook accepts this
-# file by name (deploy/ci-runner/job-started.sh).
+# that opens issues is asked for here, by the two report jobs, and nowhere in ci.yml.
 #
 # GitHub reads the cron in the zone named beside it, so 02:30 stays 02:30 through daylight saving
 # time; on the night the clocks go forward, 02:30 doesn't exist and the run starts at 03:00. The
@@ -18,8 +23,6 @@
 # the cron lines, and the report jobs open an issue (or comment on the open one) and close it once
 # the check passes again. A failure here never blocks a merge: the orchestrator reads the open
 # issues before merging (docs/development/pull-requests.md, "Nightly and weekly results").
-#
-# Network steps retry through the PC's short DNS outages (deploy/ci-runner/README.md, "DNS").
 name: Nightly
 
 on:
@@ -46,10 +49,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_NET_RETRY: "10" # Keep crate downloads and index fetches going through short DNS outages.
+  CARGO_NET_RETRY: "10"
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "8"
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # For the disk, and the key of ci.yml's cache of the tests' dependencies, which these jobs read.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_STRIP: symbols
 
 jobs:
   # Every job below picks its schedule by comparing github.event.schedule with a cron line. GitHub's
@@ -59,7 +63,7 @@ jobs:
   schedule-guard:
     name: schedule-guard
     if: github.event_name == 'schedule' && github.event.schedule != '30 2 * * *' && github.event.schedule != '30 2 * * 0'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: The schedule matches no job
@@ -73,7 +77,7 @@ jobs:
   deny-fresh:
     name: deny-fresh
     if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,16 +105,23 @@ jobs:
   surrealdb-newest:
     name: surrealdb-newest
     if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
-      - name: Pick the build folder for this toolchain and Cargo.lock
-        run: .github/scripts/target-dir.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: "false" # ci.yml's `test` saves it
+      # As in ci.yml's test job: without this the workspace's test build left 1.6 GB of the disk.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
       # The newest release whose tag is v4.<minor>.<patch>, neither a draft nor a prerelease. The
       # checksum is the one the release publishes: GitHub's SHA-256 digest of the asset, the same
       # source as install-tools.sh's pin. A release without a digest fails the job rather than run
@@ -137,7 +148,6 @@ jobs:
             *) echo "::error::$asset has no published SHA-256 digest"; exit 1 ;;
           esac
           dir="$RUNNER_TEMP/surrealdb"
-          rm -rf "$dir"
           mkdir -p "$dir"
           curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
             "https://github.com/surrealdb/surrealdb/releases/download/$tag/$asset"
@@ -157,6 +167,9 @@ jobs:
           MUSTER_CONCURRENCY_LONG: "1"
           MUSTER_FAULTS: "1"
         run: cargo test --package muster-store --package musterd --package muster-testkit --all-features --locked
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
 
   # X1's fault-injection suite (docs/testing.md, "Fault injection") on the pinned SurrealDB, as
   # ci.yml's check installs it: SurrealDB killed with SIGKILL during commits, a lost commit
@@ -165,16 +178,18 @@ jobs:
   faults:
     name: faults
     if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
-      - name: Pick the build folder for this toolchain and Cargo.lock
-        run: .github/scripts/target-dir.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: "false" # ci.yml's `test` saves it
       - name: Install SurrealDB
         run: .github/scripts/install-tools.sh surreal
       - name: Fault-injection suite
@@ -188,7 +203,7 @@ jobs:
     name: nightly-report
     needs: [deny-fresh, surrealdb-newest, faults]
     if: always() && github.ref == 'refs/heads/main' && (github.event.schedule == '30 2 * * *' || inputs.run == 'nightly')
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -227,36 +242,58 @@ jobs:
           report "$FAULTS" "Nightly: the fault-injection suite fails on main" \
             "The fault-injection suite on SurrealDB 4.0.1 (faults)"
 
-  # cargo-mutants on the two crates whose tests should catch any change to their logic. A
-  # full pass doesn't fit in a night (docs/testing.md, "Mutation testing"), so each crate's
-  # mutants are split into shards and each Sunday runs the shard numbered by the week since 1970:
-  # every mutant is tested once per CORE_SHARDS or STORE_SHARDS weeks. Each crate also has a
-  # wall-clock cap, so the job ends by about 08:00 whatever the shard holds; what was tested by
-  # then is still reported. Surviving mutants and timeouts are reported, not failed on: only a
-  # run that couldn't test (a failing baseline, a usage or internal error) fails the job.
-  mutants:
-    name: mutants
+  # cargo-mutants on the two crates whose tests should catch any change to their logic. All of
+  # muster-core fits in one job. A full pass of muster-store takes days of machine time
+  # (docs/testing.md, "Mutation testing"), so its mutants are split into 80 shards and each Sunday
+  # runs the 8 numbered by the week since 1970: every mutant is tested once in 10 weeks. Each job
+  # has a wall-clock cap; what was tested by then is still reported. Surviving mutants and timeouts
+  # are reported, not failed on: only a run that couldn't test (a failing baseline, a usage or
+  # internal error) fails the job. At most 4 run at once, which leaves runners for pull requests.
+  mutants-week:
+    name: mutants-week
     if: github.event.schedule == '30 2 * * 0' || inputs.run == 'weekly'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
-    timeout-minutes: 330
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
-      report: ${{ steps.mutants.outputs.report }}
+      week: ${{ steps.week.outputs.week }}
+    steps:
+      # Once for the run: its jobs start hours apart, and a run dispatched on a Wednesday would
+      # otherwise see the week change, on Thursdays at 00:00 UTC, and test other shards.
+      - name: Weeks since 1970
+        id: week
+        run: echo "week=$(( $(date -u +%s) / 604800 ))" >> "$GITHUB_OUTPUT"
+
+  mutants:
+    name: mutants (${{ matrix.part }})
+    needs: mutants-week
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        part: [core, store-0, store-1, store-2, store-3, store-4, store-5, store-6, store-7]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
     env:
-      CORE_SHARDS: "6"
-      CORE_MINUTES: "45"
-      STORE_SHARDS: "20"
-      STORE_MINUTES: "240"
+      PART: ${{ matrix.part }}
+      SHARD_WEEK: ${{ needs.mutants-week.outputs.week }}
+      STORE_SHARDS: "80"
+      STORE_SHARDS_A_WEEK: "8" # store-0 to store-7
+      CAP_MINUTES: "240"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: .github/scripts/retry-network.sh rustup toolchain install
-      # As in ci.yml (deploy/ci-runner/README.md, "Build folders"). The mutated crates are built
-      # from cargo-mutants' copy of the tree, at another path, so cargo keeps them apart from
-      # CI's builds of the same crates; the dependencies are reused from week to week.
-      - name: Pick the build folder for this toolchain and Cargo.lock
-        run: .github/scripts/target-dir.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: "false" # ci.yml's `test` saves it
+      # As in ci.yml's test job: without this the workspace's test build left 1.6 GB of the disk.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
       # As in ci.yml: the store's tests that need a server get the testkit's throwaway SurrealDB.
       - name: Install SurrealDB
         run: .github/scripts/install-tools.sh surreal
@@ -268,7 +305,6 @@ jobs:
           MUTANTS_SHA256: dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
         run: |
           dir="$RUNNER_TEMP/cargo-mutants"
-          rm -rf "$dir"
           mkdir -p "$dir"
           curl -fsSL --retry 5 --retry-all-errors -o "$dir/cargo-mutants.tar.gz" \
             "https://github.com/sourcefrog/cargo-mutants/releases/download/v$MUTANTS_VERSION/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
@@ -279,15 +315,25 @@ jobs:
           dirname "$bin" >> "$GITHUB_PATH"
           "$bin" mutants --version
       - name: Mutants
-        id: mutants
         run: .github/scripts/mutants.sh
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
+      # The jobs of a matrix overwrite each other's outputs, so each report is a file.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-${{ matrix.part }}
+          path: ${{ runner.temp }}/mutants-report.md
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Only for main, as nightly-report.
   mutants-report:
     name: mutants-report
-    needs: [mutants]
+    needs: [mutants-week, mutants]
     if: always() && github.ref == 'refs/heads/main' && needs.mutants.result != 'skipped'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -298,19 +344,30 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       # One issue for every week's survivors: opened the first time, then a comment per run.
-      # It is never closed automatically, since each run sees only its own shard.
+      # It is never closed automatically, since each run sees only its own shards.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-*
+          path: ${{ runner.temp }}/reports
       - name: Comment the week's surviving mutants on the issue
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RESULT: ${{ needs.mutants.result }}
-          REPORT: ${{ needs.mutants.outputs.report }}
         run: |
           body="$RUNNER_TEMP/body.md"
-          if [ -n "$REPORT" ]; then
-            printf '%s\n\nRun: %s\n' "$REPORT" "$RUN_URL" > "$body"
-          else
-            printf 'The weekly mutation run ended with **%s** before it reported anything.\n\nRun: %s\n' \
-              "$RESULT" "$RUN_URL" > "$body"
-          fi
+          {
+            printf '## Mutation testing at %s: %s\n\n' "$GITHUB_SHA" "$RESULT"
+            printf 'A mutant listed as missed survived: no test failed when the code was changed this way. '
+            printf 'Each job adds its part here; one that ended before it reported is missing.\n\nRun: %s\n' "$RUN_URL"
+          } > "$body"
+          # An issue comment holds 65,536 characters. Each job's summary has its whole report.
+          for report in "$RUNNER_TEMP"/reports/*/mutants-report.md; do
+            [ -f "$report" ] || continue
+            if (( $(wc -c < "$body") + $(wc -c < "$report") > 60000 )); then
+              printf '\n(more in the run: this comment is full)\n' >> "$body"
+              break
+            fi
+            cat "$report" >> "$body"
+          done
           .github/scripts/report-issue.sh comment "Weekly: surviving mutants in muster-core and muster-store" "$body"

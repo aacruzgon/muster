@@ -22,7 +22,8 @@ kind = "work"
 evidence = { pr = "int", head = "sha", branch = "text" }
 next = "ci"
 
-# The orchestrator's, or a script's: every CI run on the head succeeded or was skipped.
+# The orchestrator's, or a script's: every CI run on the head succeeded or was skipped, and
+# `check-macos` says pass, since on a draft it is skipped.
 [[step]]
 name = "ci"
 kind = "check"

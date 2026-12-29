@@ -1,5 +1,5 @@
-# How cargo-nextest runs the workspace's tests: `cargo nextest run --profile ci` in ci.yml's
-# `check`, or by hand (docs/development/pull-requests.md, "The test step"). nextest runs each test
+# How cargo-nextest runs the workspace's tests: `cargo nextest run --profile ci` in the `test` jobs
+# of ci.yml and macos.yml, or by hand (docs/development/pull-requests.md, "The test step"). nextest runs each test
 # in a process of its own, and `test-threads` of them at once across all the test binaries. A test
 # counts as one of those slots unless an override below says it needs more.
 #
@@ -19,9 +19,9 @@
 retries = 0
 
 [profile.ci]
-# Half of the PC's 16 threads, as CARGO_BUILD_JOBS in ci.yml: two `check` jobs at once share the
-# PC, and yield to everything else on it. With 16, on a third of the PC's processors, tests failed
-# on the 2-second deadline and on the clock (2026-12-24).
+# For a run by hand on a machine of 16 threads. CI sets NEXTEST_TEST_THREADS, which wins, to one per
+# CPU of its runners. With 16, on a third of the PC's processors, tests failed on the 2-second
+# deadline and on the clock (2026-12-24).
 test-threads = 8
 # Every failure of a run is reported, not only the first.
 fail-fast = false
