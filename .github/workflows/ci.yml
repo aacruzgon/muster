@@ -375,6 +375,13 @@ jobs:
         env:
           PRIVACY_NAMES: ${{ secrets.PRIVACY_NAMES }}
         run: python3 -I -B .github/scripts/privacy_check.py
+      # CONTRIBUTING.md's rules for commits. The script asks GitHub which commits are Verified, for
+      # which the token's `contents: read` is enough, and a run from a fork has that token too.
+      - name: Every commit is signed, and signed off unless it is the owner's
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/signoff_check.py
       # lychee itself, not lychee-action: v2.9.0's install step expects the binary at the top of
       # the archive, and lychee 0.24 puts it in a folder. The checksum is GitHub's asset digest.
       - name: Install lychee

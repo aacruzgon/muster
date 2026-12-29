@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Fails when a commit of a pull request isn't signed, or isn't signed off by its author.
+
+The rules are in CONTRIBUTING.md. ci.yml's `links` job runs it on a pull request, after a checkout
+with `fetch-depth: 0` and with the job's read-only GITHUB_TOKEN:
+
+    python3 -I -B .github/scripts/signoff_check.py
+
+It reads the commits from git, and asks GitHub which of them it shows as Verified and whose
+accounts wrote them. The token needs only `contents: read`, which a pull request from a fork has
+too. On any event but pull_request it checks nothing. By hand, before a push:
+
+    python3 -I -B .github/scripts/signoff_check.py --base origin/main
+    python3 -I -B .github/scripts/signoff_check.py --base origin/main --owner   # the owner's agents
+
+There it asks GitHub nothing, so it sees only that a commit has a signature, not whether GitHub
+will verify it.
+
+A sign-off is a `Signed-off-by: NAME <EMAIL>` trailer with the author's name and email address,
+whatever their case and spacing. The author's own noreply address at GitHub counts as theirs.
+
+The repository owner's and Dependabot's commits need no sign-off, only the signature. A commit is
+theirs only if GitHub verified its signature and links it to their account as its author and, unless
+GitHub itself made the commit, as its committer: anyone can write another's address into a commit.
+
+It exits 1 if a commit fails, and 2 if it couldn't check.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from typing import NamedTuple
+
+DEPENDABOT = "dependabot[bot]"
+GITHUB_ITSELF = "web-flow"  # the committer of what is done on github.com, which GitHub signs
+NOREPLY = re.compile(r"(?:\d+\+)?([^@+]+)@users\.noreply\.github\.com")
+SIGN_OFF = re.compile(r"(.*?)\s*<([^<>]*)>")
+PER_PAGE = 100
+RETRY_DELAYS = (1, 2, 4, 8, 16)  # seconds, through the runners' short DNS outages
+
+
+class Commit(NamedTuple):
+    sha: str
+    name: str
+    email: str
+    sign_offs: list
+
+
+class Verdict(NamedTuple):
+    """What GitHub says of a commit. A login is empty where it links no account."""
+
+    verified: bool
+    reason: str
+    author: str
+    committer: str
+
+
+def git(*args):
+    out = subprocess.run(["git", *args], check=True, capture_output=True).stdout
+    return out.decode("utf-8", "replace")
+
+
+def commits(revisions):
+    """The commits of a range, merges included."""
+    form = "%H%n%an%n%ae%n%(trailers:key=Signed-off-by,valueonly,unfold)"
+    log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", f"--format={form}", revisions)
+    found = []
+    for entry in filter(None, log.split("\0")):
+        sha, name, email, trailers = entry.split("\n", 3)
+        found.append(Commit(sha, name, email, [line for line in trailers.split("\n") if line.strip()]))
+    return found
+
+
+def folded(text):
+    return " ".join(unicodedata.normalize("NFC", text).split()).casefold()
+
+
+def signed_off(commit, login=""):
+    """Whether the commit's author signed it off. `login` is their account, if GitHub said."""
+    author = folded(commit.email)
+    noreply = NOREPLY.fullmatch(author)
+    logins = {login.casefold(), noreply[1] if noreply else ""} - {""}
+    for value in commit.sign_offs:
+        match = SIGN_OFF.fullmatch(value.strip())
+        if not match or folded(match[1]) != folded(commit.name):
+            continue
+        email = folded(match[2])
+        noreply = NOREPLY.fullmatch(email)
+        if email == author or (noreply and noreply[1] in logins):
+            return True
+    return False
+
+
+def needs_sign_off(verdict, owner):
+    """Whether the commit is anyone's but the owner's or Dependabot's."""
+    author, committer = verdict.author.casefold(), verdict.committer.casefold()
+    exempt = {owner.casefold(), DEPENDABOT} - {""}
+    return not (verdict.verified and author in exempt and committer in (author, GITHUB_ITSELF))
+
+
+def fetch(url, token):
+    """GitHub's answer to one GET, tried again when the network or GitHub fails for a moment."""
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as answer:
+                return json.load(answer)
+        except urllib.error.HTTPError as error:
+            if delay is None or (error.code < 500 and error.code != 429):
+                raise
+        except OSError:  # URLError, a timeout, a reset
+            if delay is None:
+                raise
+        time.sleep(delay)
+
+
+def verdicts(api, slug, token, base, head, wanted):
+    """GitHub's verdict on each wanted commit of base...head, by hash."""
+    found = {}
+    page = 1
+    while not wanted <= found.keys():
+        answer = fetch(f"{api}/repos/{slug}/compare/{base}...{head}?per_page={PER_PAGE}&page={page}", token)
+        if not answer["commits"]:
+            raise ValueError(f"GitHub doesn't list {len(wanted - found.keys())} of the pull request's commits")
+        for entry in answer["commits"]:
+            verification = entry["commit"]["verification"]
+            found[entry["sha"]] = Verdict(
+                verification["verified"],
+                verification["reason"],
+                (entry["author"] or {}).get("login", ""),
+                (entry["committer"] or {}).get("login", ""),
+            )
+        page += 1
+    return found
+
+
+def has_signature(sha):
+    """Whether the commit object holds a signature, good or bad."""
+    headers = git("cat-file", "commit", sha).split("\n\n", 1)[0]
+    return re.search(r"^gpgsig(?:-sha256)? ", headers, re.MULTILINE) is not None
+
+
+def check_pull_request(environ):
+    """The problems of the commits that the merge commit GitHub checks out brings to the base branch,
+    and how many commits there are."""
+    if git("rev-parse", "--is-shallow-repository").strip() != "false":
+        raise ValueError("a shallow checkout doesn't hold the pull request's commits: use fetch-depth: 0")
+    base, head = git("rev-parse", "HEAD^1", "HEAD^2").split()  # fails unless HEAD is a merge
+    listed = commits(f"{base}..{head}")
+    slug = environ["GITHUB_REPOSITORY"]
+    api = environ.get("GITHUB_API_URL") or "https://api.github.com"
+    said = verdicts(api, slug, environ.get("GITHUB_TOKEN", ""), base, head, {c.sha for c in listed})
+    problems = []
+    for commit in listed:
+        verdict = said[commit.sha]
+        if not verdict.verified:
+            problems.append((commit.sha, f"not signed, or GitHub can't verify it (reason: {verdict.reason})"))
+        if needs_sign_off(verdict, slug.split("/")[0]) and not signed_off(commit, verdict.author):
+            problems.append((commit.sha, "no Signed-off-by line with its author's name and email address"))
+    return problems, len(listed)
+
+
+def check_branch(base, owner):
+    """The problems of the branch's commits that show without GitHub, and how many commits there are."""
+    listed = commits(f"{base}..HEAD")
+    problems = []
+    for commit in listed:
+        if not has_signature(commit.sha):
+            problems.append((commit.sha, "not signed"))
+        if not owner and not signed_off(commit):
+            problems.append((commit.sha, "no Signed-off-by line with its author's name and email address"))
+    return problems, len(listed)
+
+
+def main(argv=None, environ=os.environ):
+    parser = argparse.ArgumentParser(description="Checks that a change's commits are signed and signed off.")
+    parser.add_argument("--base", metavar="REF", help="check the branch's commits that this ref doesn't have")
+    parser.add_argument("--owner", action="store_true", help="with --base: they are the owner's, who needs no sign-off")
+    args = parser.parse_args(argv)
+    event_name = environ.get("GITHUB_EVENT_NAME", "")
+    if args.owner and not args.base:
+        parser.error("--owner goes with --base")
+    if not args.base and not event_name:
+        parser.error("outside CI, pass --base REF")
+    if not args.base and event_name != "pull_request":
+        print(f"Nothing to check: the event is {event_name}, not pull_request.")
+        return 0
+    try:
+        problems, count = check_branch(args.base, args.owner) if args.base else check_pull_request(environ)
+    except subprocess.CalledProcessError as error:
+        print(f"git {error.cmd[1]} failed: {error.stderr.decode('utf-8', 'replace').strip()}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, KeyError) as error:
+        print(f"couldn't check: {error!r}", file=sys.stderr)
+        return 2
+    for sha, problem in problems:
+        print(f"{'' if args.base else '::error title=Commit rules::'}commit {sha[:12]}: {problem}")
+    if problems:
+        print("How to sign and sign off, and how to fix commits already made: CONTRIBUTING.md")
+        return 1
+    print(f"Commits checked: {count}. No problem found.")
+    if args.base:
+        print("Only GitHub can say whether it will show their signatures as Verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
