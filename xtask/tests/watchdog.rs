@@ -40,6 +40,10 @@ impl Doctor {
     }
 }
 
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/watchdog/muster-watchdog")
+}
+
 struct Watchdog {
     home: TempDir,
 }
@@ -82,8 +86,11 @@ impl Watchdog {
     }
 
     fn command(&self) -> Command {
-        let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/watchdog/muster-watchdog");
+        self.command_of(&script())
+    }
+
+    /// [`Self::command`], for a copy of the script.
+    fn command_of(&self, script: &Path) -> Command {
         let mut command = Command::new("/bin/bash");
         command
             .arg(script)
@@ -181,12 +188,16 @@ fn a_notification_that_fails_is_tried_again() {
 #[test]
 fn a_notification_that_never_returns_is_killed_and_tried_again() {
     let watchdog = Watchdog::new();
-    // It ignores SIGTERM, and so do the child and grandchild it waits on and a process whose
-    // own parent has exited. Each holds this test's pipes open, so the run ends in time only
-    // if all of them are killed.
+    // It ignores SIGTERM, and so do the child and grandchild it waits on, a process whose own
+    // parent has exited, which only the kill of the group reaches, and one in a group of its
+    // own (`set -m`), which only the kill of the tree reaches. Each holds this test's pipes
+    // open, so the run ends in time only if all of them are killed.
     write_script(
         &watchdog.path("notify"),
-        "trap '' TERM\n(sleep 300 &)\n/bin/sh -c 'sleep 300; :' &\nwait\n",
+        concat!(
+            "trap '' TERM\n(sleep 300 &)\n/bin/sh -c 'sleep 300; :' &\n",
+            "/bin/bash -c 'set -m; sleep 300 & wait' &\nwait\n",
+        ),
     );
     watchdog.runs(&[Unreachable]);
     let started = Instant::now();
@@ -228,15 +239,19 @@ fn a_stopped_notifier_in_an_orphaned_group_does_not_end_the_watchdog() {
         .args([
             "-c",
             concat!(
-                "\"$@\" &\n",
-                "until ps -o stat= -p \"$(cat \"$HOME/notifier\")\" | grep -q T; do sleep 0.05; done",
+                "\"$@\" &\nn=0\n",
+                "until ps -o stat= -p \"$(cat \"$HOME/notifier\")\" | grep -q T; do\n",
+                "  n=$((n + 1)); [ \"$n\" -lt 1200 ] || exit 1; sleep 0.05\ndone",
             ),
             "sh",
         ])
         .arg(run.get_program())
         .args(run.get_args())
         .env_clear()
-        .envs(run.get_envs().filter_map(|(key, value)| Some((key, value?))))
+        .envs(
+            run.get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
@@ -260,34 +275,68 @@ fn a_stopped_notifier_in_an_orphaned_group_does_not_end_the_watchdog() {
     assert_eq!(state.unwrap(), "told down\nlast down\ncount 2\n", "{log}");
 }
 
+/// A notifier that ignores SIGTERM, and so does its child. Both hold the watchdog's stdout.
+const HANGS: &str = "trap '' TERM\necho ready\nsleep 300 &\nwait\n";
+
+/// Reads the rest of `stdout`, which closes only when the watchdog, its notifier and the
+/// notifier's child have all ended.
+fn assert_all_end(mut stdout: impl Read) {
+    let started = Instant::now();
+    stdout.read_to_end(&mut Vec::new()).unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(120), "the stop took {took:?}");
+}
+
 /// The notifier is in a process group of its own, which launchd doesn't end with the job's.
 #[test]
 fn a_watchdog_that_is_stopped_ends_its_notifier() {
-    let watchdog = Watchdog::new();
-    write_script(
-        &watchdog.path("notify"),
-        "trap '' TERM\necho ready\nsleep 300 &\nwait\n",
-    );
-    watchdog.runs(&[Unreachable]);
-    let mut run = watchdog.command().stdout(Stdio::piped()).spawn().unwrap();
-    let mut stdout = run.stdout.take().unwrap();
-    let mut log = Vec::new();
-    while !log.ends_with(b"ready\n") {
-        let mut byte = [0];
-        stdout.read_exact(&mut byte).unwrap();
-        log.extend(byte);
+    for (signal, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
+        let watchdog = Watchdog::new();
+        write_script(&watchdog.path("notify"), HANGS);
+        watchdog.runs(&[Unreachable]);
+        let mut run = watchdog.command().stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = run.stdout.take().unwrap();
+        let mut log = Vec::new();
+        while !log.ends_with(b"ready\n") {
+            let mut byte = [0];
+            stdout.read_exact(&mut byte).unwrap();
+            log.extend(byte);
+        }
+        let status = Command::new("kill")
+            .args([&format!("-{signal}"), &run.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(run.wait().unwrap().code(), Some(128 + number), "{signal}");
+        assert_all_end(stdout);
     }
-    let started = Instant::now();
-    let status = Command::new("kill")
-        .args(["-TERM", &run.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert_eq!(run.wait().unwrap().code(), Some(128 + 15));
-    // The pipe closes only when the notifier and its child have ended too.
-    stdout.read_to_end(&mut log).unwrap();
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(120), "the stop took {took:?}");
+}
+
+/// No signal from outside can be timed to just before or just after the notifier's launch, so
+/// a copy of the script signals itself there.
+#[test]
+fn a_stop_around_the_launch_leaves_no_notifier() {
+    const LAUNCH: &str = "\n  \"$@\" </dev/null &\n";
+    let text = std::fs::read_to_string(script()).unwrap();
+    assert_eq!(text.matches(LAUNCH).count(), 1);
+    for with in [
+        format!("\n  kill -TERM $${LAUNCH}"),
+        format!("{LAUNCH}  kill -TERM $$\n"),
+    ] {
+        let watchdog = Watchdog::new();
+        write_script(&watchdog.path("notify"), HANGS);
+        watchdog.runs(&[Unreachable]);
+        let copy = watchdog.path("muster-watchdog");
+        std::fs::write(&copy, text.replace(LAUNCH, &with)).unwrap();
+        let mut run = watchdog
+            .command_of(&copy)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = run.stdout.take().unwrap();
+        assert_eq!(run.wait().unwrap().code(), Some(128 + 15), "{with:?}");
+        assert_all_end(stdout);
+    }
 }
 
 #[test]

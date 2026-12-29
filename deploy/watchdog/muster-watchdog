@@ -58,6 +58,16 @@ kill_notifier() {
   kill -KILL -- "-$1" 2>/dev/null
 }
 
+# Ends this script with a status, as a signal's trap, and first its notifier if there is one:
+# `$!`, the only command it starts in the background, known as soon as that runs. Before then
+# `$!` is unset, which `set -u` would take for an error.
+# shellcheck disable=SC2329 # the traps call it
+interrupted() {
+  set +u
+  [[ -z "$!" ]] || kill_notifier "$!"
+  exit "$1"
+}
+
 # Runs a notifier and kills it, with all it started, if it is still running after
 # NOTIFY_SECONDS: no run starts while one lasts, so a notifier that never returns would
 # stop the watchdog for good. macOS has no timeout(1).
@@ -67,18 +77,21 @@ kill_notifier() {
 # launchd's session macOS takes a group for orphaned as soon as a process that launchd
 # inherited exits in it, so in a shared group that SIGHUP could end this script before it
 # wrote its state. launchd ends what a job leaves in the job's own group only, so a signal
-# that ends this script ends the notifier first.
+# that ends this script ends the notifier first; the traps are set before the launch, so that
+# no signal finds a notifier without them.
+#
+# A process that a notifier leaves in the background when it exits by itself isn't killed: on
+# macOS it lives on, and on Linux systemd ends it with the unit.
 bounded() {
+  local pid deadline result
+  trap 'interrupted 129' HUP
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
   set -m
   "$@" </dev/null &
+  pid=$!
   set +m
-  local pid=$! deadline=$((SECONDS + NOTIFY_SECONDS)) result
-  # shellcheck disable=SC2064 # this notifier's pid
-  {
-    trap "kill_notifier $pid; exit 129" HUP
-    trap "kill_notifier $pid; exit 130" INT
-    trap "kill_notifier $pid; exit 143" TERM
-  }
+  deadline=$((SECONDS + NOTIFY_SECONDS))
   while kill -0 "$pid" 2>/dev/null; do
     if ((SECONDS > deadline)); then
       printf '%s the notifier still ran after %s s: killed\n' "$(now)" "$NOTIFY_SECONDS" >&2
