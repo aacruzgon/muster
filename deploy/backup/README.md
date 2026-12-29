@@ -215,5 +215,7 @@ python3 -I -m unittest discover -s deploy/backup -p 'test_*.py' -v
 Set `MUSTER_SURREAL_BIN`, `MUSTER_MUSTERD_BIN`, `MUSTER_AGE_BIN` and `MUSTER_AGE_KEYGEN_BIN`
 (or have them on `PATH`), plus `MUSTER_REQUIRE_SURREAL=1` and `MUSTER_REQUIRE_AGE=1` to fail
 instead of skipping the live integration cases. `age-keygen` must be 1.4.0 or later, since the
-tests use the post-quantum key it makes by default. CI's `check` job sets both and runs them on
-every pull request.
+tests use the post-quantum key it makes by default. CI's `backup` job sets both and runs them on
+Linux when a pull request changes the backup jobs or anything Rust reads, and macOS's `test` job
+when it changes the latter
+([what runs when](../../docs/development/pull-requests.md#what-a-pull-request-without-rust-runs)).
