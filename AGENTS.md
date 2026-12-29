@@ -21,7 +21,7 @@ read a `SKILL.md` directly if your agent has no skill loader:
   merging `origin/main` into it with a signed merge commit; no rebase of a pushed branch. Only
   the orchestrator merges, by [the merge rule](docs/development/pull-requests.md#the-merge-rule).
 - **Never touch the live database or the live server**: not SurrealDB on the PC's
-  `127.0.0.1:8000`, not `musterd` on `100.99.23.103:7070`, not `musterd admin` against them. Tests
+  `127.0.0.1:8000`, not the `musterd` that `~/.config/muster/config.toml` names, not `musterd admin` against them. Tests
   start their own servers; anything by hand uses a scratch server
   ([how](.claude/skills/muster-dev/references/machines.md#scratch-servers)).
 - **Never change either machine's system configuration**: system units, `/etc`, the network,
