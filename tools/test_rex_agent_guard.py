@@ -5,6 +5,8 @@ only mentions for a command it runs. Nothing is run; Rex is never called.
 Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent_guard.py'
 """
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -546,6 +548,69 @@ class GuardShellTest(launch.Base):
                                input=json.dumps(data), env=dict(os.environ, REX_AGENT_RUN=run),
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, code, (command, p.stderr))
+
+    def test_every_rule_holds_through_every_tool_that_runs_a_shell_command(self):
+        """Each command goes to the hooks whose matcher takes the tool, as Claude Code does it: a
+        matcher of names and | is a list of exact names."""
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(repo, ".git"))
+        open(os.path.join(repo, self.ra.PR_ONLY_FILE), "w").close()
+        self.ra.muster_task = lambda *a, **k: {"decisions": [{"n": 1, "to": "person"}]}
+        self.ra.claude_has_hook = lambda event: True
+        hooks = self.ra.worker_settings()["hooks"]
+
+        def refusal(event, tool, tool_input):
+            taken = [h["command"].split()[-1] for g in hooks[event]
+                     if tool in g["matcher"].split("|") for h in g["hooks"]]
+            self.assertEqual(taken, ["guard"], (event, tool))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    self.ra.guard({"hook_event_name": event, "tool_name": tool, "cwd": repo,
+                                   "tool_input": tool_input})
+                except SystemExit as e:
+                    self.assertEqual(e.code, 2)
+                    return err.getvalue()
+            return None
+
+        rules = {
+            "by name or pattern": ("pkill x", "killall x", "kill $(pgrep x)", "pgrep x | xargs kill"),
+            "the orchestrator merges": ("tools/merge-pr muster-9", "gh pr merge 1", "git push origin HEAD:main"),
+            "don't start other workers": ("rex-agent spawn x",),
+            "fanout starts workers": ("rex-agent fanout --project p",),
+            "only the user answers": ("muster decision answer p-1 1 --answer yes",),
+            "ask the orchestrator": ("muster close p-1 --force",),
+            "Don't rename": ("rex session rename x",),
+            "nests too deeply": ("eval " * 3000 + "ls",),
+        }
+        calls = [("PreToolUse", tool, more) for tool, more in (
+            ("Bash", {"description": "d", "timeout": 1000}), ("Bash", {"run_in_background": True}),
+            ("Monitor", {"description": "d", "timeout_ms": 300000}),
+            ("PowerShell", {"run_in_background": True}))]
+        calls += [("PreSkillShellCommand", tool, {}) for tool in ("Bash", "PowerShell")]
+        for event, tool, more in calls:
+            for says, commands in rules.items():
+                for command in commands:
+                    said = refusal(event, tool, dict(more, command=command))
+                    self.assertIn(says.lower(), " ".join((said or "").lower().split()),
+                                  (event, tool, command[:60]))
+            for command in ("git status", "tail -f log | grep --line-buffered pkill", "muster show p-1"):
+                self.assertIsNone(refusal(event, tool, dict(more, command=command)), (tool, command))
+        self.assertIsNone(refusal("PreToolUse", "Monitor", {"ws": {"url": "wss://x/pkill"}, "description": "d"}))
+        self.ra.guard({"tool_name": "Write", "tool_input": {"command": "pkill x"}})  # runs nothing
+
+    def test_a_hook_event_is_set_only_where_claude_code_knows_it(self):
+        claude = os.path.join(self.tmp.name, "claude")
+        with mock.patch.object(self.ra.shutil, "which", lambda name: claude):
+            for text, known in (("x StopFailure x", {"StopFailure"}), ("old", set()),
+                                ("StopFailure, PreSkillShellCommand", {"StopFailure", "PreSkillShellCommand"})):
+                with open(claude, "w") as f:
+                    f.write(text)
+                for _ in range(2):  # read, then from the cache, which holds both answers
+                    hooks = self.ra.worker_settings()["hooks"]
+                    self.assertEqual({"StopFailure", "PreSkillShellCommand"} & set(hooks), known, text)
+                with open(os.path.join(self.ra.HOME, "claude-features.json")) as f:
+                    self.assertEqual(len(json.load(f)), 2)
 
     def test_the_hooks_refuse_force_in_a_worker_only(self):
         """A worker is a session with the run directory that rex-agent made for it in REX_AGENT_RUN."""
