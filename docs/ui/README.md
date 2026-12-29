@@ -258,7 +258,7 @@ The API has no metric history, no record of who handled what, and no notices but
 - vitals are `/metrics` since `musterd` started (latency p95 from its histograms), and their sparklines are what this view sampled while open; the notifier's lag says "no notice measured since start" until the first notice, and the doctor's `notifier_lag` check gives the last hour beside it;
 - notices by kind and pushes by target come from `/metrics`, whose counters start at a server's first notice or push: health says "none written since start" and "none since start" until then, and "not available yet" on a server that exports no notifier at all;
 - the inbox shown is yours alone: `/v1/inbox` answers only for the caller, so other agents' unread counts come from `/metrics` and their push results wait on a supervisor's read ([DESIGN.md, section 8](DESIGN.md#8-what-the-api-would-need), item 6);
-- the graph has no estimate for its critical path, since no task length is served, and reads one graph per task that waits on no other and per epic ([above](#the-dependency-graph));
+- the graph has no estimate for its critical path, since no task length is served ([above](#the-dependency-graph));
 - the debrief reads each changed task's events, not events by time across tasks, so it can't replay a past moment (the scrubber), and it shows projects, not your epics;
 - the attention tiers are the UI's own rules, shown, not applied: shelving and snooze to activity come later;
 - the overview polls `/v1` every 10 seconds instead of following `/v1/stream`; the receipt and the cannot-vouch state say so, and the UI stops vouching when the newest answer is over 30 seconds old, or three polls old where `--every` makes that longer (90 seconds at `--every 30s`).
