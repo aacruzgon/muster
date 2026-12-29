@@ -114,6 +114,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "addNote" => bind(op.method, claims::add_note::<S>),
         "listEvents" => bind(op.method, later::events),
         "listProjects" => bind(op.method, projects::list::<S>),
+        "graphProject" => bind(op.method, projects::graph::<S>),
         "addProject" => bind(op.method, projects::add::<S>),
         "mapRepo" => bind(op.method, projects::map_repo::<S>),
         "subscribe" => bind(op.method, projects::subscribe::<S>),

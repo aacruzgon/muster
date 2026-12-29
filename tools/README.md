@@ -1,6 +1,6 @@
 # Tools
 
-Scripts for the repository's own use. Python 3, standard library only, run as `python3 -I`; their tests run in CI's `check` job.
+Scripts for the repository's own use. Python 3, standard library only, run as `python3 -I`; their tests run in CI's `scripts` job on Linux and its `tools` job on macOS ([CI](../docs/development/pull-requests.md#ci)).
 
 ## `backlog-to-muster`
 

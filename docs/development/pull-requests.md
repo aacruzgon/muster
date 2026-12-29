@@ -77,20 +77,22 @@ Besides these five, the auditor's `audit` commit status is required ([Labels](#l
 
 The runs that failed had several tests for each thread they could use, and the failures were the 2-second deadline. So CI runs one test per CPU, and the settings in the file, 8 at once by hand and no double count for server tests, come from these runs too.
 
-**On the hosted runners**, measured on 2026-12-29 with nothing cached, from a test branch while the repository was private. A private repository's Linux runner has 2 CPUs and 8 GB, half of a public one's, so expect Linux to be faster than this:
+**On the hosted runners**, measured on 2026-12-29 on the first run after the repository went public ([#1169](https://github.com/aacruzgon/muster/pull/1169)), with nothing cached. `check` was done after 25 minutes, and `check-macos` after 40:
 
 | Job | Time | Of which the build | Tests |
 | --- | --- | --- | --- |
-| Linux `lint` | 11 min 23 s | clippy 6 min 23 s, docs 4 min 23 s | |
-| Linux `test`, 3 shards | 24, 32 and 43 min | 9 to 15 min | 2 at once, 1,022 in each shard |
-| Linux `backup` | 13 min 12 s | about 10 min | 2 min 15 s |
-| Linux `scripts` | 1 min 53 s | | |
-| macOS `lint`, with what is now `tools` | 7 min 12 s | clippy 4 min 20 s | `tools/`, 1 min 58 s |
-| macOS `test`, all in one shard | 37 min 41 s | 8 min 12 s | 3 at once, all 3,052 in 26 min 4 s |
+| Linux `lint` | 10 min 35 s | clippy 5 min 59 s, docs 4 min 15 s | |
+| Linux `test`, 3 shards | 21, 25 and 21 min | 8 to 11 min | 4 at once, about 1,023 in each shard in 10 to 13 min |
+| Linux `backup` | 7 min 54 s | 5 min 28 s | 2 min 6 s |
+| Linux `scripts` | 1 min 56 s | | `tools/`, 1 min 39 s |
+| Linux `deny`, `openapi`, `links` | 28, 33 and 10 s | | |
+| macOS `lint` | 8 min 34 s | clippy 8 min 12 s | |
+| macOS `test`, 2 shards | 40 and 38 min | 19 and 18 min | 3 at once, 1,527 in each shard in 17 and 20 min; the first also runs the backup tests, 2 min 40 s |
+| macOS `tools` | 3 min 3 s | | 2 min 34 s |
 
-The stripped `target/` was 9.0 GB on Linux and 9.4 GB on macOS.
+The stripped `target/` was 9.0 GB on Linux and 9.8 GB on macOS. The Linux `test` jobs spent 31 s to 2 min 28 s of their time [making room on the disk](#the-disk-the-cache-and-the-security-settings).
 
-One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 4.5 to 8 minutes, so it starts among the first, and more shards than these would gain little.
+One test sets the floor: `a_lag_too_long_to_page_is_reported_as_a_lower_bound` in `muster-store` keeps one thread busy for 3.5 to 4 minutes, so it starts among the first. Every shard builds the workspace for itself, so more shards than these would shorten only the tests.
 
 The same command works by hand, where cargo-nextest is installed; plain `cargo test` still runs everything too. A test must not count on sharing a process, a `static` or a lock with another test: under nextest it shares none.
 
@@ -110,7 +112,7 @@ A pull request's CI runs the `ci.yml` of the pull request's own branch, so a bra
 
 #### The disk, the cache and the security settings
 
-- **Disk.** GitHub promises 14 GB free, and the workspace's test build with debug info is that size by itself. So CI builds with no debug info and strips the binaries: a panic still names its file and line, but a backtrace has no function names. Clippy and the tests have separate jobs. Even so the Linux test build left only 1.6 GB free, so that job, and the nightly and weekly ones with the largest builds, first delete the Android SDK and .NET that come with the runner. The jobs with large builds end by printing what is free.
+- **Disk.** GitHub promises 14 GB free, and the workspace's test build with debug info is that size by itself. So CI builds with no debug info and strips the binaries: a panic still names its file and line, but a backtrace has no function names. Clippy and the tests have separate jobs. Even so the Linux test build left only 1.6 GB free on a private repository's runner, so that job, and the nightly and weekly ones with the largest builds, first delete the Android SDK and .NET that come with the runner. The public runners had more, 145 GB with 92 GB free at the end, but GitHub promises only the 14 GB, so the step stays. The jobs with large builds end by printing what is free.
 - **Cache.** `rust-cache` keeps the built dependencies, not the workspace's own crates, keyed by the toolchain and `Cargo.lock`. Only `main` saves one, and every pull request reads it. A pull request that changes `Cargo.lock` builds more, and so takes longer.
 - **Security.** The token is read-only except in `nightly.yml`'s two report jobs, which may write issues; checkouts leave no token behind; actions are pinned to commit hashes and downloads to SHA-256s. The only secret is the optional [`PRIVACY_NAMES`](privacy.md#the-private-list), which a fork's run doesn't get. In the repository's settings, every outside contributor's run needs approval, only GitHub's own actions, `Swatinem/rust-cache` and `taiki-e/install-action` may run, and an action must be pinned to a full commit hash.
 

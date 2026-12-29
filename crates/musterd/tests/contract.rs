@@ -2617,6 +2617,17 @@ async fn exercise_unimplemented_error_paths(
     .await;
     srv.check("graphTask", graph, StatusCode::OK, Some(rec))
         .await;
+    let project = main_id.split_once('-').unwrap().0;
+    let graph = Req::get(format!("/v1/projects/{project}/graph"));
+    srv.check(
+        "graphProject",
+        graph.clone().no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check("graphProject", graph, StatusCode::OK, Some(rec))
+        .await;
 
     let import = Req::post("/v1/import")
         .key(srv.fresh_key())
@@ -4109,6 +4120,53 @@ async fn graph_task_returns_200_graph() {
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn graph_project_returns_200_with_every_kind_of_field() {
+    let srv = LiveServer::start().await;
+    let post = async |op: &str, path: &str, body: Value| {
+        let status = if op == "blockTask" {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        let req = Req::post(path).key(srv.fresh_key()).json(&body);
+        srv.check(op, req, status, None).await.json()
+    };
+    post(
+        "addProject",
+        "/v1/projects",
+        json!({"key": "uwb", "name": "UWB"}),
+    )
+    .await;
+    let epic = json!({"project": "uwb", "title": "Epic", "kind": "epic"});
+    post("createTask", "/v1/tasks", epic).await;
+    let first = json!({"project": "uwb", "title": "First", "parent": "uwb-1"});
+    post("createTask", "/v1/tasks", first).await;
+    let second = json!({"project": "uwb", "title": "Second"});
+    post("createTask", "/v1/tasks", second).await;
+    let link = json!({"kind": "blocks", "to": "uwb-3"});
+    post("linkTask", "/v1/tasks/uwb-2/links", link).await;
+    let block = json!({"on": "person", "reason": "which one?"});
+    post("blockTask", "/v1/tasks/uwb-2/block", block).await;
+    let graph = srv
+        .check(
+            "graphProject",
+            Req::get("/v1/projects/uwb/graph?frontier=on_person&frontier=ready&hops=1"),
+            StatusCode::OK,
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(graph["project"], "uwb");
+    assert_eq!(
+        graph["tasks"][0]["subtasks"],
+        json!({"closed": 0, "total": 1})
+    );
+    assert_eq!(graph["tasks"][1]["display"], "on_person");
+    assert_eq!(graph["tasks"][1]["downstream_open"], 1);
+    assert_eq!(graph["tasks"][2]["display"], "waiting");
 }
 
 /// The stream sends a change made while it is open, its SSE `id` the item's cursor; resumed

@@ -2,6 +2,7 @@
 
 mod agent;
 mod brief;
+mod display;
 pub mod doctor;
 mod error;
 mod event;
@@ -26,6 +27,7 @@ mod task_text;
 
 pub use agent::{Agent, AgentKind};
 pub use brief::{Brief, BriefNote};
+pub use display::DisplayStatus;
 pub use error::{ExitCode, UnknownExitCode};
 pub use event::{
     Actor, BadCursor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor,
@@ -42,7 +44,10 @@ pub use lease::{
     decide_expiry, decide_holder_action, decide_renewal, expiry_for_round, granted_lease,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
-pub use link::{GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, Link, LinkError, LinkKind};
+pub use link::{
+    GRAPH_MAX_LINKS, GRAPH_MAX_TASKS, Link, LinkError, LinkKind, PROJECT_GRAPH_MAX_HOPS,
+    PROJECT_GRAPH_MAX_LINKS, PROJECT_GRAPH_MAX_TASKS,
+};
 pub use machine::{
     GpuReading, MachineReading, MachineReadingError, MachineSample, MachineState, MemoryLevel,
     Strain, assess_machine,
