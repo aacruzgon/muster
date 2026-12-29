@@ -49,7 +49,7 @@
 set -euo pipefail
 
 SURREAL_VERSION="4.0.1"
-# GitHub's asset digest of surreal-v4.0.1.linux-amd64.tgz, as .github/workflows/ci.yml pins it.
+# GitHub's asset digest of surreal-v4.0.1.linux-amd64.tgz, as .github/scripts/install-tools.sh pins it.
 SURREAL_SHA256="9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d"
 SURREAL_URL="https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
 # The age that encrypts the backups. Their post-quantum key (age1pq1...) needs 1.3.0 or later,
