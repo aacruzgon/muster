@@ -45,7 +45,7 @@ class Patterns(unittest.TestCase):
             "home-path": (
                 HOME, f"{HOME}/x", f"`{HOME}`", f"file://{HOME}/x", "/Users/" + "zaphod.b/src",
                 "~/.claude/projects/-Users-" + "zaphod-src", "PATH=/bin:" + HOME,
-                "/home/" + "user-zaphod/x", "/Users/" + "j-zaphod",
+                "/home/" + "zb", "/home/" + "user-zaphod/x", "/Users/" + "j-zaphod",
             ),
             "agent-name": (SESSION, f"`{SESSION}`", "host-a:" + "zaphod-b-ad,", "/v1/agents/" + SESSION, "Mac:" + "Zaphod-5e"),
             "email": (EMAIL, f"<{EMAIL}>", "mailto:" + EMAIL, "z.b+x@" + "mail.heartofgold.co.uk"),
@@ -65,7 +65,7 @@ class Patterns(unittest.TestCase):
             "/home/<name>/", "/home/a/x", "/home/me-", "-Users-me-src", "/Users/Shared", "https://site.example/home/page", "docs/home/page",
             "--home-dir", "mac:worker", "mac:orch-5e", "host-b:codex-c4", "mac:build-12", "sha256:ab-cd1",
             "someone@example.com", "x@mail.example.org", "t@example.invalid", "git@github.com:a/b.git",
-            "12+x@users.noreply.github.com", "noreply@github.com", "user@1000.service", "icon@2x.png",
+            "12+x@users.noreply.github.com", "support@github.com", "noreply@github.com", "user@1000.service", "icon@2x.png",
             "actions/checkout@v7.0.1", "cargo-deny@0.22.0", "secret@127.0.0.1", "@types/node",
         ):
             self.assertEqual(kinds(text), [], text)
@@ -224,7 +224,7 @@ class Repository(unittest.TestCase):
         self.git("mv", "old.md", "host-zaphod.md")
         self.commit("move")
         self.assertEqual(self.pull_request().returncode, 0)
-        self.assert_found(self.run_script("--base", "main~1", PRIVACY_NAMES="zaphod"), "the path host-[name].md: name")
+        self.assert_found(self.run_script("--base", "main~1", PRIVACY_NAMES="zaphod"), "the path [name]: name")
 
     def test_a_path_is_printed_without_what_it_matched(self):
         self.write("fx/-Users-" + f"zaphod-src/{EMAIL}", "x\n")
@@ -233,10 +233,26 @@ class Repository(unittest.TestCase):
         self.commit("add")
         done = self.pull_request(PRIVACY_NAMES="trillian")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("the path host-[name].md: name", done.stdout)
-        self.assertIn("databases): [name].png\n", done.stdout)
+        self.assertIn("the path [name]: name", done.stdout)
+        self.assertIn("databases): [name]\n", done.stdout)
         for detail in ("zaphod", "trillian"):
             self.assertNotIn(detail, (done.stdout + done.stderr).lower())
+
+    def test_what_stands_around_a_match_in_a_path_is_not_printed(self):
+        folder = "-Users-"
+        for part in (
+            "zaphod.tail1a2b." + "ts.net.crt", folder + EMAIL, folder + "zaphod-beeblebrox", folder + "heart-of-gold", LAN_IP, "guide/vogon",
+        ):
+            self.write(f"fx/{part}/a.md", HOME)
+            self.write(f"fx/{part}/a.png", b"\0")
+        self.commit("add")
+        done = self.pull_request(PRIVACY_NAMES="heart-of-gold\nguide/vogon")
+        self.assertIn("the path fx/[tailnet-name]/a.md: tailnet-name", done.stdout)
+        self.assertIn("fx/[private-ip]/a.md:1: home-path", done.stdout)
+        for rest in ("zaphod", "heartofgold", "beeblebrox", "of-gold", "vogon", LAN_IP):
+            self.assertNotIn(rest, done.stdout + done.stderr)
+        done = self.run_script("--text", f"fx/{folder}{EMAIL}/a.md")
+        self.assert_found(done, "fx/[home-path]/a.md:1: home-path")
 
     def test_a_path_cannot_write_a_line_of_its_own(self):
         self.write("a\n::warning::b.md", TAILNET_IP)
@@ -263,6 +279,14 @@ class Repository(unittest.TestCase):
             self.pull_request(GIT_CONFIG_GLOBAL=str(config)),
         ):
             self.assert_found(done, "moved.md:6: tailnet-ip")
+
+    def test_a_submodules_own_lines_do_not_count(self):
+        self.git("clone", "-q", ".", "submodule")  # with an old.md of its own
+        self.commit("add")
+        config = self.repo.parent / "gitconfig"
+        config.write_text("[diff]\nsubmodule = diff\n")
+        done = self.run_script("--base", "main", GIT_CONFIG_GLOBAL=str(config))
+        self.assertEqual(done.returncode, 0, done.stdout)
 
     def test_a_removed_detail_and_a_removed_file_pass(self):
         self.git("checkout", "-q", "main")
@@ -298,11 +322,40 @@ class Repository(unittest.TestCase):
         self.commit("allow it")
         self.assertEqual(self.pull_request().returncode, 0)
 
-    def test_dependabots_messages_are_skipped(self):
+    def test_a_commits_author_name_exempts_nothing(self):
         self.write("new.md", "fine\n")
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", f"bump\n\nSigned-off-by: {EMAIL}", "--author", "dependabot[bot] <a@example.com>")
+        author = "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+        self.git("commit", "-q", "-m", "bump\n\nSigned-off-by: dependabot[bot] <support@github.com>", "--author", author)
         self.assertEqual(self.pull_request().returncode, 0)
+        self.git("checkout", "-q", "work")
+        self.git("commit", "-q", "--amend", "-m", f"bump, tested in {HOME}")  # keeps the author
+        self.assert_found(self.run_script("--base", "main~1"), f"the message of commit {self.head()}:1: home-path")
+
+    def test_a_message_is_read_whatever_encoding_git_prints(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "by zaphöd")
+        config = self.repo.parent / "gitconfig"
+        config.write_text("[i18n]\nlogOutputEncoding = ISO-8859-1\n")
+        done = self.run_script("--base", "main", GIT_CONFIG_GLOBAL=str(config), PRIVACY_NAMES="zaphöd")
+        self.assert_found(done, f"the message of commit {self.head()}:1: name")
+
+    def test_the_messages_read_are_those_the_merge_adds(self):
+        self.git("checkout", "-q", "main")
+        self.write("other.md", "fine\n")
+        self.commit(f"on main, {TAILNET_IP}")
+        self.git("checkout", "-q", "work")
+        self.git("merge", "-q", "--no-ff", "-m", f"catch up in {HOME}", "main")
+        merge = self.head()
+        self.git("checkout", "-q", "-b", "side", "HEAD^1")
+        self.write("side.md", "fine\n")
+        self.commit(f"by {SESSION}")
+        side = self.head()
+        self.git("checkout", "-q", "work")
+        self.git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        done = self.pull_request()
+        self.assertEqual(done.stdout.count("the message of commit"), 2, done.stdout)
+        self.assertIn(f"the message of commit {merge}:1: home-path", done.stdout)
+        self.assertIn(f"the message of commit {side}:1: agent-name", done.stdout)
 
     def test_a_shallow_checkout_is_refused(self):
         self.write("new.md", "fine\n")

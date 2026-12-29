@@ -20,8 +20,9 @@ This repository can't list the names it must not contain, so the patterns here a
 names come from outside, one per line: the variable PRIVACY_NAMES (in CI, a repository secret) and
 the file ~/.config/muster/privacy-names, or the one PRIVACY_NAMES_FILE names. Neither is needed.
 
-It never prints what it matched, only where and which kind, with a match in a path replaced by its
-kind: CI's logs are as public as the repository. It exits 1 if it found something, and 2 if it couldn't check.
+It never prints what it matched, only where and which kind, with each part of a path that holds a
+match replaced by its kind: CI's logs are as public as the repository. It exits 1 if it found
+something, and 2 if it couldn't check.
 """
 
 import argparse
@@ -77,6 +78,7 @@ AGENT_ALLOWED = {"agent", "audit", "auditor", "author", "codex", "me", "orch", "
 
 EMAIL = re.compile(r"(?<![\w.%+-])([\w.%+-]+)@((?:[a-z0-9-]+\.)+([a-z]{2,}))(?![\w-])", re.IGNORECASE)
 EMAIL_LOCAL_ALLOWED = {"git", "noreply", "no-reply"}
+EMAIL_ALLOWED = {"support@github.com"}  # Dependabot signs its commits off with it.
 EMAIL_DOMAIN_ALLOWED = re.compile(
     r"(?:.*\.)?(?:example\.(?:com|net|org)|example|invalid|test|localhost)|users\.noreply\.github\.com"
 )
@@ -84,8 +86,6 @@ EMAIL_DOMAIN_ALLOWED = re.compile(
 NOT_A_DOMAIN = {
     "service", "socket", "timer", "slice", "scope", "target", "mount", "path", "png", "jpg", "svg", "webp",
 }
-
-DEPENDABOT = "dependabot[bot]"
 
 MIN_NAME = 3
 
@@ -125,7 +125,9 @@ def matches(text, prose):
             yield "agent-name", m[0]
     for m in EMAIL.finditer(text):
         local, domain, last = (g.lower() for g in m.groups())
-        if not (local in EMAIL_LOCAL_ALLOWED or last in NOT_A_DOMAIN or EMAIL_DOMAIN_ALLOWED.fullmatch(domain)):
+        if local in EMAIL_LOCAL_ALLOWED or m[0].lower() in EMAIL_ALLOWED:
+            continue
+        if last not in NOT_A_DOMAIN and not EMAIL_DOMAIN_ALLOWED.fullmatch(domain):
             yield "email", m[0]
 
 
@@ -152,11 +154,16 @@ class Checker:
             kinds.append("name")
         self.findings += [(where, number, kind) for kind in dict.fromkeys(kinds)]
 
-    def redact(self, where):
-        """A place without what it matches: a path can hold a detail itself."""
-        for kind, match in matches(where, prose=True):
-            where = where.replace(match, f"[{kind}]")
-        return self.names.sub("[name]", where) if self.names else where
+    def redact(self, path):
+        """A path with each part that holds a match replaced whole by its kind: what stands around a
+        match can be a detail too, such as the host before a tailnet's name."""
+        return self.mask("/".join(self.mask(part) for part in path.split("/")))  # one can span parts
+
+    def mask(self, text):
+        kinds = [kind for kind, _ in matches(text, prose=True)]
+        if self.names and self.names.search(text):
+            kinds.append("name")
+        return f"[{kinds[0]}]" if kinds else text
 
     def text(self, where, text, path=None):
         """A text for GitHub, such as a pull request's body."""
@@ -166,22 +173,20 @@ class Checker:
     def messages(self, revisions):
         """The messages of the commits in a range. A pushed message can't be edited, so the allow
         file can name one: its path is `commit` and the hash as it is printed."""
-        log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", "--abbrev=12", "--format=%h%n%an%n%B", revisions)
+        log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", "--abbrev=12", "--format=%h%n%B", revisions)
         for entry in filter(None, log.split("\0")):
-            commit, author, message = entry.split("\n", 2)
-            # Dependabot signs its messages off with an email address of GitHub's.
-            if author != DEPENDABOT:
-                self.text(f"the message of commit {commit}", message, path=f"commit {commit}")
+            commit, message = entry.split("\n", 1)
+            self.text(f"the message of commit {commit}", message, path=f"commit {commit}")
 
     def diff(self, *revisions):
         """The lines a diff adds and the paths it creates. Returns the files git calls binary."""
         new = git("diff", *DIFF_OPTIONS, "--name-only", "--diff-filter=AR", "-z", *revisions)
         for path in filter(None, new.split("\0")):
-            self.line(f"the path {path}", None, path, prose=False, path=path)
+            self.line(f"the path {self.redact(path)}", None, path, prose=False, path=path)
         patch = git("diff", *DIFF_OPTIONS, *revisions)
         binary = []
         for path, number, line in added_lines(patch, binary):
-            self.line(path, number, line, prose=path.endswith(".md"), path=path)
+            self.line(self.redact(path), number, line, prose=path.endswith(".md"), path=path)
         return binary
 
 
@@ -275,7 +280,7 @@ def check_pull_request(checker, event):
     checker.messages("HEAD^1..HEAD^2")  # fails unless HEAD is a merge commit
     pull = event["pull_request"]
     # Dependabot writes its bodies from the dependencies' public changelogs, names and all.
-    if pull["user"]["login"] != DEPENDABOT:
+    if pull["user"]["login"] != "dependabot[bot]":
         checker.text("the pull request's title", pull["title"])
         checker.text("the pull request's body", pull["body"] or "")
     return checker.diff("HEAD^1", "HEAD")
@@ -294,9 +299,9 @@ def printable(text):
 
 def report(checker, binary, in_ci):
     if binary:
-        print(f"Not checked, so look at them (images, databases): {printable(checker.redact(', '.join(binary)))}")
+        print(f"Not checked, so look at them (images, databases): {printable(', '.join(map(checker.redact, binary)))}")
     for where, number, kind in checker.findings:
-        place = printable(checker.redact(where)) + (f":{number}" if number else "")
+        place = printable(where) + (f":{number}" if number else "")
         print(f"{'::error title=Personal detail::' if in_ci else ''}{place}: {kind}: {HINTS[kind]}")
     if checker.findings:
         print(f"{len(checker.findings)} found. The matches aren't printed. What to do: docs/development/privacy.md")
@@ -326,7 +331,7 @@ def main(argv=None, environ=os.environ):
             checker = Checker(names, repository_slug(environ))
             for name in args.text:
                 text = sys.stdin.read() if name == "-" else Path(name).read_text(encoding="utf-8")
-                checker.text("standard input" if name == "-" else name, text)
+                checker.text("standard input" if name == "-" else checker.redact(name), text)
             return report(checker, binary, in_ci=False)
         allow = Path(git("rev-parse", "--show-toplevel").strip(), ALLOW_FILE)
         allowed = allow_entries(allow.read_text(encoding="utf-8")) if allow.is_file() else set()
