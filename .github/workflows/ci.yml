@@ -133,6 +133,12 @@ jobs:
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      # The build left 1.6 GB of the runner's disk free (2026-12-29). Nothing here uses its Android
+      # SDK or .NET.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
       # The tests that need a real server run on the testkit's throwaway SurrealDB
       # (docs/testing.md), and fail without the pinned one: the script sets
       # MUSTER_REQUIRE_SURREAL=1. cargo-nextest runs every test in a process of its own, side by side
@@ -195,6 +201,9 @@ jobs:
           MUSTER_MUSTERD_BIN="$PWD/target/debug/musterd" \
             python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
           python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
+      - name: Disk
+        if: always()
+        run: df -h / && du -sh target
 
   # Runs whatever changed.
   scripts:
