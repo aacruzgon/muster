@@ -2,7 +2,7 @@
 
 **Status: accepted and built** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). All seven steps of [Building it](#building-it) are built: the types, rules, API and schema, then the store's transactions and the routes, the notices, the commands, the backups, this deployment's own procedure, and the UI. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
 
-A **procedure** is a small, declared graph of steps that one task follows, such as a code task's life from claim to merge. `musterd` enforces each step's gate in the task's own transaction, and every step lands in the event log. Muster's links already order work *between* tasks; a procedure orders the work *inside* one. The first procedure is the PR lifecycle ([below](#the-pr-lifecycle)): build, CI green, audit task, user decisions, merge, then the task and its issue closed.
+A **procedure** is a small, declared graph of steps that one task follows, such as a code task's life from claim to merge. `musterd` enforces each step's gate in the task's own transaction, and every step lands in the event log. Muster's links already order work *between* tasks; a procedure orders the work *inside* one. The first procedure is the PR lifecycle ([below](#the-pr-lifecycle)): build, CI green, audit task, user decisions, merge, then the task closed.
 
 The idea comes from [AIP](https://github.com/zach-blumenfeld/aip): a runtime walks a compiled graph, enforces the control flow, pauses only where a step needs an agent, and records every run. Muster takes the idea and none of the format, and runs no scripts or models ([ADR 0010](decisions/0010-procedures.md#alternatives-considered) says why).
 
@@ -18,7 +18,7 @@ The idea comes from [AIP](https://github.com/zach-blumenfeld/aip): a runtime wal
 | `check` | an outside fact about the run's current head, reported as evidence | whoever the step's `by` names | `ci` |
 | `task` | a task the step creates when the run enters it, and its holder's verdict | the holder of that task, with its claim token | `audit` |
 | `decision` | an answer to every decision raised on the task, each from its addressee | passes on its own when none is open | `decisions` |
-| `record` | evidence that something outside happened | whoever the step's `by` names | `merge`, `issue` |
+| `record` | evidence that something outside happened | whoever the step's `by` names | `merge` |
 
 A run ends when it passes its last step. `musterd` then closes the task as `done` in the same transaction, with the report of the `work` step's last pass (the run's `report`, [below](#the-run)).
 
@@ -26,16 +26,13 @@ A run ends when it passes its last step. `musterd` then closes the task as `done
 
 ## Definitions
 
-A definition is written as a TOML file. The CLI parses the file into the API's JSON body, `ProcedureBody`, and sends it: `muster procedure define FILE [--project P]`. It belongs to one project, `procedure:[project, name, version]`, and only that project's tasks follow it. Two projects can then use the same name differently: Muster's own `pr` closes a mirroring GitHub issue, and another project's `pr` may not.
+A definition is written as a TOML file. The CLI parses the file into the API's JSON body, `ProcedureBody`, and sends it: `muster procedure define FILE [--project P]`. It belongs to one project, `procedure:[project, name, version]`, and only that project's tasks follow it. Two projects can then use the same name differently: Muster's own `pr` has an audit step, and another project's `pr` may not.
 
 ```toml
 name = "pr"
 description = "A code task from claim to merge"
 head = "head"                     # the evidence field that names the run's current head
 on_new_head = "ci"                # a new head sends the run back here (if it is past it)
-
-[start]
-evidence = { issue = "int" }      # required when the run starts
 
 [[step]]
 name = "build"
@@ -71,15 +68,9 @@ kind = "record"
 by = "not_author"
 evidence = { merge = "sha", head = "sha" }
 breach = true                     # an out-of-order merge is recorded as a breach, not refused
-next = "issue"
-
-[[step]]
-name = "issue"
-kind = "record"
-by = "not_author"
-evidence = { issue_closed = "int" }
 ```
 
+- **`[start]` names evidence a run needs when it starts**, such as `evidence = { ticket = "int" }`. Muster's own `pr` needs none.
 - **The vocabulary is fixed.** `exclude` is a set of names that grows: `authors` is the one there is, a definition that names another is refused, and a client shows one it doesn't know by its name ([Versioning](versioning.md#cli-and-server-compatibility)). There are five step kinds and five values of `by`: `holder`, `anyone`, `not_author`, `task_holder` and `person`. A `work` step is always `holder` and a `task` step `task_holder`. A `decision` step has no `by`: it passes on its own once no decision on the task is open, and each decision is answered by its addressee ([Decisions](#decisions)). Evidence fields have four types: `int`, `sha` (40 or 64 lowercase hex digits), `text` (at most 200 characters, no control characters) and `task` (a task id). Templates may use `{field}` for evidence already recorded, plus `{title}` and `{id}`. A `record` step may declare `breach = true`, and no other kind may ([External checks](#external-checks)). A `check` step may name the outside checks that its reporter waits for, `checks = ["check", "deny"]`, and no other kind may. There are no expressions: a gate is a kind, a `by`, the fields it needs and that one flag. `checks` isn't part of the gate: `musterd` stores the names and shows them, and only a reporter reads them ([The required checks](ci-events.md#the-required-checks)). Like AIP, this makes every gate readable at a glance, and testable as a pure rule.
 - **Checked when defined, refused with exit 1:** step names unique; every `next` and `on_fail` names a step; every step reachable from the first; the run can always end, since `next` never loops back and only `on_fail` and `on_new_head` move backwards; at most 16 steps; at most 32 evidence fields in each step and in `[start]`, each named as steps are (1 to 64 letters, digits, `_` or `-`); `checks` holds 1 to 32 different names, each of 1 to 200 characters with no control characters; `head` names a `sha` field of some step; a template uses only fields that a step before it records; the body file is read by the CLI and sent inline, at most 64 KiB. A definition stores the body text, not its path, so a run never depends on the repository's current file.
 - **A step without `next` is the last.** Passing it ends the run.
@@ -105,7 +96,7 @@ The task's `procedure` field holds:
 
 The record is bounded: at most 16 steps of evidence and the start's, each of at most 32 declared fields, and a step's also with the definition's `head` field when it doesn't declare that one; a report as large as a close's; and at most 64 authors and 64 heads. A field takes at most 870 bytes as JSON (a name of 64, 200 characters of 4 bytes, and 6 of punctuation), so the declared fields are at most 17 × 32 × 870 bytes, about 473 KB, and a run without its report stays under 500 KB ([its commit](concurrency.md#how-muster-store-talks-to-surrealdb) stays under the reply limit too). A 65th head is refused (exit 1, "the run has seen 64 heads"): detach the run and start a new one. Earlier rounds' evidence and reports live only in the task's events, which keep every report. Decisions aren't part of the run: they belong to the task, so any task can have them ([Decisions](#decisions)).
 
-**Starting a run:** `muster create ... --procedure pr --evidence issue=303`, or `muster procedure start ID pr --evidence issue=303` for a task that has none. The run starts at the first step. A task follows at most one live run at a time. A run can't start on a closed task or an epic. A task whose run ended or was detached, and which was reopened, may start a new run, which replaces the old one in the `procedure` field; the old one stays in the task's events. No project has a default procedure: a task follows one only when its creator or `procedure start` names it.
+**Starting a run:** `muster create ... --procedure pr`, or `muster procedure start ID pr` for a task that has none, each with one `--evidence KEY=VALUE` for every field `[start]` names. The run starts at the first step. A task follows at most one live run at a time. A run can't start on a closed task or an epic. A task whose run ended or was detached, and which was reopened, may start a new run, which replaces the old one in the `procedure` field; the old one stays in the task's events. No project has a default procedure: a task follows one only when its creator or `procedure start` names it.
 
 ## Gates
 
@@ -137,7 +128,7 @@ The design left these open, or two of its rules met. Each is the reading that le
 - **`reportStep`'s `{step}` isn't read for a new head,** which isn't about a step: its reporter can't know where the run is by then. Every other outcome names the current step.
 - **A report takes only what it records.** A `report` with anything but a `work` step's pass, a `reason` with anything but a failure, and a field the step doesn't declare are refused (exit 1), so nobody takes them for kept. A failure may name the fields of a pass, and only its head is used.
 - **A repeat of the run's last report** answers 0 though the run has ended, and needs only the token that gave it, since the run's end released that claim.
-- **A second, different report of a passed `breach` step,** for the head that was merged, is refused (`the run is at issue, not merge`), and the accepted evidence stays. One of another head is a breach.
+- **A second, different report of a passed `breach` step,** for the head that was merged, is refused (`the run has ended` where it was the last step, else `the run is at STEP, not merge`), and the accepted evidence stays. One of another head is a breach while the run is live; once the run has ended it is refused too.
 - **Decisions:** the 8 KiB holds for a question with its options, and again for its answer. A question takes at most 10 options, none of them empty: without that an option would cost nothing, and a request could make a task's decisions as large as its size allows, which every write of the run writes again. With 20 held, a new one takes the place of the oldest answered one, which stays in the events; 20 open ones refuse it. A number is never used twice. A run with several `decision` steps takes questions until it has passed the last. A task with no live run, a closed one included, takes them at any time.
 - **A spawned task** takes the priority of the task it serves, and a title past 200 characters is cut, its `(round N)` kept.
 - **A claim that a report revives** gets the server's default lease.
@@ -169,12 +160,12 @@ A decision is a question raised on a task, with an **addressee**: who must answe
 
 ## External checks
 
-CI, the audit's commit status, merges and issues live on GitHub, and **`musterd` never talks to GitHub**, as the roadmap's close-gates item decided ([Roadmap](roadmap.md#phase-4-scale-and-convenience)). A gate learns an outside fact from a client that reports it as evidence:
+CI, the audit's commit status and merges live on GitHub, and **`musterd` never talks to GitHub**, as the roadmap's close-gates item decided ([Roadmap](roadmap.md#phase-4-scale-and-convenience)). A gate learns an outside fact from a client that reports it as evidence:
 
 - **Who reports.** Anyone the step's `by` allows: the orchestrator, after reading `gh pr checks`; a worker, for its own `work` step; or a script that loops over open runs, reads GitHub and reports. A reporter is a client like any other. The first slice ships no GitHub reporter in the CLI: reporting stays with the orchestrator and scripts. **Designed on 2026-12-29, not built:** `muster report github`, a client that waits for GitHub's events, reports CI's result and new heads, and relays people's comments as notes on the task. A webhook listener beside it is only sketched, and not built now. The field that names its required checks, `checks`, is built ([Definitions](#definitions)) ([CI results as events](ci-events.md), [ADR 0012](decisions/0012-ci-results-as-events.md)).
 - **What is checked.** The fields' presence and shape, and that the reported head is the run's current one. Muster checks the evidence's form, not its truth. Every report records its reporter and machine, so a false report is attributable. The UI marks each fact by source, as [wireframe 05](ui/DESIGN.md#05-task-detail-what-backs-this-close) asks: *enforced* (a gate `musterd` decided) or *reported by* an agent.
 - **Breaches, only where a step declares them.** Some reports describe a fact that has already happened and broke the order: a `merge` recorded while the run is still at `decisions`, or a merged head that isn't the run's head. Refusing that report would leave Muster without the record, so a `record` step that declares `breach = true` takes it anyway: it is the one exception to "the run is at `STEP`" and to "the current head". It records the evidence, ends the run as `breached`, writes a `step_breached` event and sends an urgent `step` notice. The task is not closed. Once a person has looked, the orchestrator closes it with `--force`: an ended run is no longer live, so `done` is allowed again. In the PR procedure only `merge` declares it, since a merge can't be undone and its record matters most.
-- **Every other out-of-order report is refused** (exit 1, "the run is at `decisions`, not `issue`"): a `check` step's, and a `record` step's without `breach = true`. In the PR procedure that is `issue`: GitHub closes the issue when the pull request merges, and a person may close it early, so a reporter can see it closed before the run reaches `issue`. Refusing costs nothing, because the fact stays true: the reporter reports it again once the merge is recorded and the run is at `issue`, and the reporter that loops over open runs does so on its next pass.
+- **Every other out-of-order report is refused** (exit 1, "the run is at `build`, not `ci`"): a `check` step's, and a `record` step's without `breach = true`. Refusing costs nothing where the fact stays true: the reporter reports it again once the run is at that step, and a reporter that loops over open runs does so on its next pass.
 - **May this merge?** `muster procedure gate ID merge` exits 0 when the run is at `merge` with every earlier gate passed for the current head and the step's `by` rule lets the caller report it, so an author of the change is told no. It exits 1 with the reason otherwise, and writes nothing. It asks for no claim token: a step that takes one still refuses a report without it. The orchestrator's merge script asks it before `gh pr merge`, so the question has one answer, kept by `musterd`. GitHub's ruleset and the `audit` commit status stay, as GitHub's own side of the gate. The two are compared at the `merge` step through the head.
 
 ## Readiness
@@ -355,7 +346,7 @@ Runs, decisions and definitions are data like any other, so every copy of the da
   - **decisions raised or answered since the export are lost,** a `--send-back` with them, and Muster can't replay them. The orchestrator tells the user and the agents the export's time. Whoever raised one since raises it again, and each open one (`muster list --json` shows every task's) is answered again by its addressee, from whatever survived outside Muster, such as the asker's session or a pull request comment. The orchestrator doesn't answer a `person` decision from such a copy. This comes first, because a run that passes its `decision` step without a lost question takes no new one. There are two exceptions:
     - a lost `--send-back` on a run the export holds before `decisions` can't be given there ([Decisions](#decisions)), so its decision is left unanswered. The run stops at `decisions` for it, and the send-back is given then, or a plain answer if the head by then has the change;
     - a run the export holds past `decisions` takes no question. One raised since followed one of two things, which is brought back first, and then the question is raised again. Either a new head: report it first (the next point), which sends the run back before `decisions`. Or the run's end, detach, breach or abandoning close since the export, after which the task had no live run and took the question: the restore made that run live again, past `decisions`, and the points below end it again, after which the task takes the question;
-  - a run whose outside facts only moved forward in order is caught up by **reporting them again**, in order: the head, the CI result, then the merge and the issue. Each is accepted, because the run is at that step by then. An audit verdict can't be replayed, because the audit task's claim token didn't survive. The audit task is ready again, as its claim expired, and its auditor, or a new one, gives the verdict again;
+  - a run whose outside facts only moved forward in order is caught up by **reporting them again**, in order: the head, the CI result, then the merge. Each is accepted, because the run is at that step by then. An audit verdict can't be replayed, because the audit task's claim token didn't survive. The audit task is ready again, as its claim expired, and its auditor, or a new one, gives the verdict again;
   - a run that was detached, or whose task was closed as `wontfix`, `duplicate` or `superseded`, since the export is detached or closed again the same way, with the reason naming the restored export. Muster lost the record, so the agent that did it, or the orchestrator, from the `step` notice it was pushed then, says so;
   - a run whose pull request merged while the run sat before `merge` would breach on the merge report. Since the gates passed before the restore and only their record was lost, the orchestrator **detaches** it instead, with the reason naming the restored export, and closes the task with `--force`.
 
@@ -381,13 +372,14 @@ The design left these open. Each is the simplest choice that meets it, and the [
 
 The [definition above](#definitions) is the first procedure, kept in this repository as [`procedures/pr.toml`](../procedures/pr.toml) with the audit's body as [`procedures/pr-audit.md`](../procedures/pr-audit.md) (the checklist in [Audit tasks](development/audit.md#audit-tasks)). It is defined from the repository's root with `muster procedure define procedures/pr.toml --project muster`, again after each change to either file. A run, with the agent that does each part:
 
-1. **Start.** The orchestrator creates the task with `--procedure pr --evidence issue=<n>`, so no task in the project lacks its issue link.
+1. **Start.** The orchestrator creates the task with `--procedure pr`. The task lives in Muster alone, with no GitHub issue, so the run starts with no evidence.
 2. **`build`.** A worker claims the task (`rex-agent spawn --task`, or `muster run`), pushes, opens the draft pull request, and passes the step with `--evidence pr=<n> head=<sha> branch=<b>` and its report. The worker may then stop. It needn't wait on CI. If it died after opening the pull request, the orchestrator passes the step with `--force`, the evidence and a report.
 3. **`ci`.** The orchestrator, or a script, passes or fails the step for the run's head. The step is `not_author`, so the worker can't report its own CI pass. A failure sends the run back to `build`. The holder, if it is still there, gets `sent_back`. If not, the task is ready again.
-4. **`audit`.** Entering the step creates `Audit PR #<n>: <title>`, labelled `audit`, which `serves` the run and is ready, so the orchestrator gets `ready` and spawns an auditor as today. Before it spawns, the orchestrator opens the audit task's GitHub issue and links the two both ways, as the [tracking rule](../.claude/skills/muster/SKILL.md#tracking-rule) requires: Muster doesn't call GitHub, so whoever spawns the audit makes its issue. An author's claim of it is refused. The auditor reports any fix it pushes with `step head`, which sends the run back to `ci`, voids its own task and opens a fresh round for another auditor. It gives its verdict with `step pass` or `step fail` and its audit token, and it sets the GitHub `audit` status on the same head as today.
+4. **`audit`.** Entering the step creates `Audit PR #<n>: <title>`, labelled `audit`, which `serves` the run and is ready, so the orchestrator gets `ready` and spawns an auditor as today. An author's claim of it is refused. The auditor reports any fix it pushes with `step head`, which sends the run back to `ci`, voids its own task and opens a fresh round for another auditor. It gives its verdict with `step pass` or `step fail` and its audit token, and it sets the GitHub `audit` status on the same head as today.
 5. **`decisions`.** Author and auditor raise what the user must decide, addressed to `person`, while the run is earlier on. The run waits here until each one is answered. With none, it passes straight through.
-6. **`merge`.** The orchestrator's merge script, [`tools/merge-pr`](../tools/README.md#merge-pr), asks `muster procedure gate ID merge`, merges, and records `--evidence merge=<sha> head=<sha>`. A merge recorded out of order, or of another head, is a breach.
-7. **`issue`.** The orchestrator closes the issue (or finds the pull request closed it) and records `issue_closed=<n>`, which `tools/merge-pr` does right after the merge when the issue is closed. Reported before the merge is recorded, it is refused, and reported again after. The run ends, and `musterd` closes the task as `done` with the worker's report. Closing the spawned audit task, and its issue, stays the orchestrator's, after the auditor's verdict. If the auditor's claim ends first, `musterd` closes the task as `superseded` ([Gates](#gates)), and the issue is still the orchestrator's to close.
+6. **`merge`.** The orchestrator's merge script, [`tools/merge-pr`](../tools/README.md#merge-pr), asks `muster procedure gate ID merge`, merges, and records `--evidence merge=<sha> head=<sha>`. A merge recorded out of order, or of another head, is a breach. The run ends there, and `musterd` closes the task as `done` with the worker's report. Closing the spawned audit task stays the orchestrator's, after the auditor's verdict. If the auditor's claim ends first, `musterd` closes the task as `superseded` ([Gates](#gates)).
+
+Until 2026-12-29 the procedure had one more step, `issue`, for a GitHub issue that mirrored each task ([ADR 0010](decisions/0010-procedures.md#updates)). A run pins its version, so one started under that version still has the step: the orchestrator closes the issue, and `tools/merge-pr` records `issue_closed=<n>`. `muster procedure detach` leaves such a run without it.
 
 ### What step 6 settled
 
@@ -397,7 +389,7 @@ The design left these open. Each is the simplest choice that meets it:
 - **An auditor that pushed sets no `audit` success on GitHub** where a run follows the pull request: it gives no verdict in Muster either, and the two must agree. The next round's auditor sets it.
 - **A task with no run keeps the routine it had:** the number noted on the task, the audit task made by hand, `gh pr merge` by the merge rule. So nothing changes for tasks already under way, or against a server without procedures.
 - **`muster watch --notice` takes `step` and `decision`,** which step 4 had left out, so the orchestrator can subscribe to the runs it moves on.
-- **The merge script records the closed issue too** (the user's decision, 2026-12-25), once GitHub says that the pull request is merged and the issue closed. It closes no issue itself: one the merge left open is the orchestrator's to close, and the script, run again, records it.
+- **The merge script records the closed issue too** (the user's decision, 2026-12-25), once GitHub says that the pull request is merged and the issue closed. It closes no issue itself: one the merge left open is the orchestrator's to close, and the script, run again, records it. Since 2026-12-29 this is only for a run of the earlier version, which has the `issue` step.
 - **The gate answers its caller.** `checkGate` applies the step's `by` rule to the agent that asks, as a report does, so an author that asks whether it may merge is told no before it merges, and not when the merge is recorded. `tools/merge-pr` also refuses any launched worker itself, since not every kind of worker has a guard hook.
 - **No role is tied to a model or a vendor** (the user's decision, 2026-12-25): any agent that isn't an author may audit, whatever program or model it runs. A preference is an orchestrator's own setup.
 
@@ -406,7 +398,7 @@ The design left these open. Each is the simplest choice that meets it:
 | Slip | With procedures |
 | --- | --- |
 | agy workers ended their turns to wait on CI | Waiting is the run's job. The worker passes `build` and may stop. A CI failure tells it (`sent_back`), or makes the task ready again |
-| issues left open after a merge, and issues with no link to a task | `issue` is a step, so the run, and the task, can't end until it is recorded. The start requires the issue's number. A spawned audit task's issue is still made by hand, by whoever spawns the auditor, and a task created without `--procedure` has no gate |
+| issues left open after a merge, and issues with no link to a task | Since 2026-12-29 no task has a GitHub issue, so none can be left open or unlinked. Until then `issue` was a step of the procedure, and the start required its number |
 | the orchestrator stopped checking `rex-agent quota` | Not Muster's: a Muster gate may not depend on Rex. It belongs to `rex-agent spawn`, which could refuse when the quota is low |
 | a worker asked by message to push a branch its prompt didn't allow | Still `rex-agent`'s grant. A run records each pull request's branch, so `rex-agent` reads an auditor's grant from the run instead of `gh pr view`, with the same checks ([AGENTS.md](../AGENTS.md#auditors)) |
 | a reviewer wrote a must-fix change and needed a fresh review | Enforced when the reviewer reports its head: its fix makes it an author, its head opens a new round, and an author can't claim or pass that round. An unreported push still voids the gates, but its author stays unknown ([Heads and authors](#heads-and-authors)) |
@@ -436,12 +428,12 @@ The user answered the design's seven questions, and three more the PR #307 audit
 
 1. **The model.** A run is a field on the task, and only agent work (build, audit) becomes a task; steps aren't subtasks ([The model](#the-model)).
 2. **No `done` but by the run.** `close --outcome done` is refused while a run is live, even with `--force`. The ways around it are `step pass ... --force` on the `work` step, or `detach` ([Ending, closing and detaching](#ending-closing-and-detaching)). [Lifecycle](lifecycle.md) describes the new dead-worker recovery.
-3. **Breaches.** Out-of-order reports are taken and flagged only on steps that declare `breach = true` (in the PR procedure, `merge`). Every other out-of-order report is refused, such as `issue` reported closed before the merge ([External checks](#external-checks)).
+3. **Breaches.** Out-of-order reports are taken and flagged only on steps that declare `breach = true` (in the PR procedure, `merge`). Every other out-of-order report is refused, such as a CI result reported while the run is at `build` ([External checks](#external-checks)).
 4. **A CI reporter.** Not in the first slice: reporting stays with the orchestrator and scripts. `muster report github` ships only if scripts multiply.
 5. **Decisions and `muster ask`.** One mechanism: decisions with an addressee, usable on any task, not only on a run ([Decisions](#decisions)).
 6. **Scope of definitions.** Definitions belong to a project. No project has a default procedure for now.
 7. **`person` before ADR 0009.** "Named `human` and sent by no launcher" is enough, as a guard against mistakes, provided orchestrator sessions set `MUSTER_AGENT`, so they aren't taken for the user ([Security](#security)). The orchestrator's part of the `muster` skill says so.
-8. **Spawned audit tasks get GitHub issues**, as the tracking rule requires, made by the orchestrator or script that spawns them. Muster doesn't call GitHub.
+8. **Spawned audit tasks get GitHub issues**, as the tracking rule requires, made by the orchestrator or script that spawns them. Muster doesn't call GitHub. **Withdrawn on 2026-12-29:** no task has a GitHub issue now ([ADR 0010](decisions/0010-procedures.md#updates)).
 9. **The `ci` step is `not_author`**, like the audit step.
 10. **`muster run --close-on-success` on a task with a run** reports its `work` step passed instead of closing the task. The run closes the task at its end ([Without Rex](#without-rex)).
 

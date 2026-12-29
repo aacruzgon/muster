@@ -1,6 +1,6 @@
 <!-- Title: "<type>(<scope>): <summary>", house style rule 20. It becomes the commit subject on main. -->
 
-**Task:** <!-- roadmap id, e.g. S4, or "docs" / "deps" -->
+**Task:** <!-- the Muster task id, and the roadmap id if it has one, e.g. muster-12 (S4); else "docs" / "deps". Add "Fixes #N" only for a report from outside -->
 
 ## What and why
 

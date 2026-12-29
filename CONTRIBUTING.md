@@ -1,6 +1,6 @@
 # Contributing
 
-**Issues are welcome.** Report a bug, ask a question or suggest a change by [opening an issue](https://github.com/aacruzgon/muster/issues/new/choose). [Reporting a bug](docs/known-limits.md#reporting-a-bug) says what a bug report needs. Never paste a secret, such as a token or a password.
+**Issues are welcome.** Report a bug, ask a question or suggest a change by [opening an issue](https://github.com/aacruzgon/muster/issues/new/choose). [Reporting a bug](docs/known-limits.md#reporting-a-bug) says what a bug report needs. Never paste a secret, such as a token or a password. Issues are for reports and suggestions: the project's own tasks live in Muster, not in issues, so its pull requests name a task and no issue.
 
 **Report a security problem privately,** never in an issue or a pull request: the [security policy](SECURITY.md) says how.
 

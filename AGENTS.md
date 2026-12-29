@@ -58,6 +58,12 @@ read a `SKILL.md` directly if your agent has no skill loader:
 
 ## Always
 
+- **Muster's own tasks live in Muster only.** No GitHub issue mirrors a task: don't open one for a
+  task, an audit task included. GitHub issues are for reports from outside (bugs, questions,
+  suggestions) and for what the [nightly checks](docs/development/pull-requests.md#nightly-and-weekly-results)
+  file by themselves; a security problem goes to a [private advisory](SECURITY.md), never an issue. A pull request names its Muster task id in the
+  body's **Task:** line, not an issue; only a change that fixes a report from outside also says
+  `Fixes #N`. The issue links older tasks carry are history, and nothing needs them.
 - **Commits are signed**, one concern per commit, in Conventional Commits form:
   `feat(store): ...`, `docs: ...` ([rule 20](docs/development/rust-style.md#commits)). Never skip
   signing, with `--no-gpg-sign`, `-c commit.gpgsign=false`, a change to git's signing config or
