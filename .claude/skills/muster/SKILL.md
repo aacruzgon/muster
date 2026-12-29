@@ -228,8 +228,10 @@ kind you want kept, plus `--notice step`), and see every live run with
 - **A breach** (a merge out of order, or of another head) ends the run and leaves the task open:
   tell the user before you close it with `--force`.
 
-`--force` is for an orchestrator or a person, never a worker acting on its own task. The server
-can't tell them apart; it enforces only the machine token, the claim token and `--force`.
+`--force` is for an orchestrator or a person, never a worker, on its own task or another's: a
+worker asks its orchestrator, and `rex-agent` refuses it to its Claude and Antigravity workers.
+The server can't tell them apart: `--force` needs only the machine token, which `muster` reads for
+any process of the user ([Security](https://github.com/aacruzgon/muster/blob/main/docs/security.md#what-your-own-processes-can-do)).
 
 ### Audit tasks
 

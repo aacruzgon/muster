@@ -49,6 +49,9 @@ read a `SKILL.md` directly if your agent has no skill loader:
 - **A worker never starts Rex workers (`rex-agent spawn`) or workflows, and never renames the
   Rex session**: both belong to the orchestrator, whose session the worker runs in as a tab. One
   subagent at a time is allowed, for example to read documentation or search widely.
+- **A worker never uses `muster ... --force`**, on its own task or another's: ask the orchestrator.
+  `rex-agent`'s guard refuses it to Claude and Antigravity workers; a Codex worker has no such
+  hook, so this rule is what stops it.
 - **Never leave your task's files** without a reason. The task (or its
   [roadmap](docs/roadmap.md) row) says which files it owns, and other workers are on the rest. If
   you must touch another file, say why in the pull request.
