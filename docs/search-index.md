@@ -175,13 +175,17 @@ Eight at once under `MemoryMax=64M` took the same. Today's method answers none o
 # a scratch copy and SurrealDB on 22201 (never 7070 or 8000), N4's text out, then the copy deleted
 cp -a ~/scratch/m195/n4 ~/scratch/m220/n4
 # SurrealDB 4.0.1 in a transient user unit at Nice=10, as docs/spikes/s7/svc.sh starts it, on 127.0.0.1:22201
-python3 docs/spikes/s7/export.py n4 22201 n4-text.jsonl     # 11 s, 1,180,382 lines
+# 11 s, 1,180,382 lines
+python3 docs/spikes/s7/export.py n4 22201 n4-text.jsonl
 cargo build --release -p muster-search --example measure
 measure build idx n4-text.jsonl
 measure query idx --reps 5 "relay outage" ...; measure query idx --reps 5 --project lt01 ...
-measure query idx --reps 3 --threads 8 ...                   # and again under MemoryMax=64M
-measure write idx-w --n 200                                  # on a copy of idx
-measure notes idx-n --mib 1|4|8|16 --kind words|distinct|mixed   # each on a fresh copy of idx
+# and again under MemoryMax=64M
+measure query idx --reps 3 --threads 8 ...
+# on a copy of idx
+measure write idx-w --n 200
+# each on a fresh copy of idx
+measure notes idx-n --mib 1|4|8|16 --kind words|distinct|mixed
 ```
 
 ```text

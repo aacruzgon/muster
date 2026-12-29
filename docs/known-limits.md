@@ -26,7 +26,7 @@ What Muster doesn't do, or does only with some work of yours, and [how to report
 
 ## Reporting a bug
 
-[Open an issue](https://github.com/aacruzgon/muster/issues/new/choose) with the **Bug report** template. It asks for:
+**Report a security problem privately,** never in an issue: [Security policy](../SECURITY.md). For any other bug, [open an issue](https://github.com/aacruzgon/muster/issues/new/choose) with the **Bug report** template. It asks for:
 
 - what you did, what you expected and what happened, with the exact commands;
 - the output of `muster status` and `muster doctor`;

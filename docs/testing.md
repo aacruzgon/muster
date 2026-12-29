@@ -156,9 +156,11 @@ The `musterd` that answers on that socket is the live one. An `XDG_RUNTIME_DIR` 
 
 ```sh
 name=<your-name>
-dir=$(mktemp -d "$HOME/scratch-muster.XXXXXX")   # mode 700; not under /run/user
+# mode 700, and not under /run/user
+dir=$(mktemp -d "$HOME/scratch-muster.XXXXXX")
 mkdir -m 700 "$dir/home" "$dir/run"
-musterd=$PWD/target/debug/musterd                # after `cargo build -p musterd`
+# built by cargo build -p musterd
+musterd=$PWD/target/debug/musterd
 surreal=$HOME/.local/opt/surreal-4.0.1/surreal
 # Then put musterd.toml and its password files in $dir, start SurrealDB and define the users.
 
