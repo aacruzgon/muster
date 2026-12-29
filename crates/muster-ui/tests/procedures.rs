@@ -1318,3 +1318,102 @@ fn the_whole_queue_sets_an_item_again_only_when_it_changes() {
     assert_eq!(drawn(&ask(3, "What now?"), 171, 9).0, 1);
     assert_eq!(drawn(&ask(3, "What now?"), 54, 9).0, all as u64);
 }
+
+/// What is kept between frames never shows: whatever changes, the queue is drawn, and clicked,
+/// as if laid out afresh, at any scroll.
+#[test]
+fn the_whole_queue_kept_between_frames_is_as_laid_out_afresh() {
+    // Three days and a bit reads the same a minute later; five minutes doesn't.
+    const OLD: i64 = 3 * 24 * 60 + 30;
+    let asks = |ages: &'static [i64], blocked: Option<i64>, busy: bool| {
+        world(move |v| {
+            for t in v["tasks"].as_array_mut().unwrap() {
+                t["decisions"] = json!([]);
+                if t["status"] == "blocked" && t["id"] != "uwb-142" {
+                    t["status"] = json!("open");
+                    t["blocked"] = Value::Null;
+                }
+            }
+            let ask = |(n, age): (usize, &i64)| {
+                json!({"n": n + 1, "question": "Run `a`, or:\n\n```\nb\n```", "options": [],
+                       "to": "person", "by": "box:w-1", "at": ago(*age)})
+            };
+            let asked: Vec<Value> = ages.iter().enumerate().map(ask).collect();
+            task(v, "uwb-142")["decisions"] = json!(asked);
+            task(v, "mus-92")["decisions"] = json!(asked);
+            let t = task(v, "uwb-142");
+            if let Some(age) = blocked {
+                t["blocked"]["since"] = ago(age);
+            } else {
+                t["status"] = json!("open");
+                t["blocked"] = Value::Null;
+            }
+            if busy {
+                v["busy_notes"] = json!({"uwb-142": ago(3)});
+            }
+        })
+    };
+    let two = asks(&[OLD, 5], Some(OLD), false);
+    let block = asks(&[OLD], Some(5), false);
+    let busy = asks(&[OLD], Some(5), true);
+    let fewer = asks(&[], Some(OLD), false);
+    let none = asks(&[], None, false);
+    let mut layout = screens::queue::Layout::default();
+    let (vivid, quiet) = (Style::Vivid, Style::Quiet);
+    for (step, (s, later, style)) in [
+        (&two, 0, vivid),
+        (&two, 1, vivid),
+        (&two, 1, quiet),
+        (&block, 1, quiet),
+        (&block, 2, quiet),
+        (&busy, 2, quiet),
+        (&fewer, 2, quiet),
+        (&none, 2, quiet),
+        (&two, 2, vivid),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m = Model::new(s, now() + SignedDuration::from_mins(later), TimeZone::UTC);
+        let canvas = |rows| {
+            Canvas::new(
+                54,
+                rows,
+                Theme::new(Mode::Dark).styled(style),
+                Pixels::Drawn,
+            )
+        };
+        // The items' height, and so a pane one line too short for them.
+        let mut c = canvas(12);
+        let most = screens::queue::draw(&m, &mut c, Screen::Overview, false, 0);
+        for (rows, scroll) in [
+            (12, 0),
+            (12, most),
+            (12, u16::MAX),
+            (12 + most - most.min(1), 0),
+        ] {
+            let mut c = canvas(rows);
+            let kept =
+                screens::queue::draw_with(&m, &mut c, Screen::Overview, false, scroll, &mut layout);
+            let shown = c.finish();
+            let mut c = canvas(rows);
+            let fresh = screens::queue::draw(&m, &mut c, Screen::Overview, false, scroll.min(most));
+            let afresh = c.finish();
+            let at = format!("step {step}, {rows} rows from {scroll}");
+            assert_eq!(kept, fresh, "{at}");
+            assert_eq!(shown.cells, afresh.cells, "{at}: {}", text_of(&shown));
+            assert_eq!(shown.hot, afresh.hot, "{at}");
+            if rows == 12 && scroll > 0 && most > 0 {
+                let text = text_of(&shown);
+                let last = text.lines().nth(usize::from(rows) - 2).unwrap();
+                assert!(
+                    last.contains("holding "),
+                    "the last line ends the pane: {text}"
+                );
+            }
+            // One line too long is too long: the keys that page are there.
+            let pages = shown.hot.iter().any(|(_, t)| *t == Target::Key('f'));
+            assert_eq!(pages, kept > 0, "{at}");
+        }
+    }
+}
