@@ -25,11 +25,12 @@ NAME, EMAIL = "Ford Prefect", "ford@example.com"
 NOREPLY = "42+ford@users.noreply.github.com"
 SIGN_OFF = f"Signed-off-by: {NAME} <{EMAIL}>"
 NO_SIGN_OFF = "no Signed-off-by line"
+NOT_THE_SIGNER = "its author isn't who signed it"
 
 
 class SignOff(unittest.TestCase):
     def check(self, *sign_offs, email=EMAIL, login=""):
-        return signoff_check.signed_off(signoff_check.Commit("", NAME, email, list(sign_offs)), login)
+        return signoff_check.signed_off(signoff_check.Commit("", NAME, email, NAME, email, list(sign_offs)), login)
 
     def test_the_authors_name_and_address_match_whatever_their_case_and_spacing(self):
         for value in (f"{NAME} <{EMAIL}>", f"ford  PREFECT  < Ford@Example.COM > ", f"{NAME}<{EMAIL}>"):
@@ -37,7 +38,7 @@ class SignOff(unittest.TestCase):
         self.assertTrue(self.check("Arthur Dent <arthur@example.com>", f"{NAME} <{EMAIL}>"))
 
     def test_a_name_matches_however_its_accents_are_encoded(self):
-        commit = signoff_check.Commit("", "Zo\u00eb", EMAIL, [f"Zoe\u0308 <{EMAIL}>"])
+        commit = signoff_check.Commit("", "Zo\u00eb", EMAIL, "", "", [f"Zoe\u0308 <{EMAIL}>"])
         self.assertTrue(signoff_check.signed_off(commit))
 
     def test_anything_else_does_not(self):
@@ -59,8 +60,8 @@ class SignOff(unittest.TestCase):
 
 
 class Exemption(unittest.TestCase):
-    def needs(self, author, committer, verified=True, owner=OWNER):
-        return signoff_check.needs_sign_off(signoff_check.Verdict(verified, "", author, committer), owner)
+    def needs(self, author, committer, verified=True, owner=OWNER, opener="dependabot[bot]"):
+        return signoff_check.needs_sign_off(signoff_check.Verdict(verified, "", author, committer), owner, opener)
 
     def test_the_owner_and_dependabot_are_exempt(self):
         for author, committer in (
@@ -77,6 +78,10 @@ class Exemption(unittest.TestCase):
             self.assertTrue(self.needs(author, committer), (author, committer))
         self.assertTrue(self.needs(OWNER, OWNER, verified=False))
         self.assertTrue(self.needs("", "", owner=""))
+
+    def test_dependabot_is_exempt_only_in_its_own_pull_request(self):
+        self.assertTrue(self.needs("dependabot[bot]", "web-flow", opener="ford"))
+        self.assertFalse(self.needs(OWNER, "web-flow", opener="ford"))
 
 
 class GitHub(http.server.BaseHTTPRequestHandler):
@@ -144,17 +149,19 @@ class Repository(unittest.TestCase):
             capture_output=True, text=True,
         )
 
-    def on_event(self, event="pull_request"):
+    def on_event(self, event="pull_request", opener="ford"):
+        path = self.repo.parent / "event.json"
+        path.write_text(json.dumps({"pull_request": {"user": {"login": opener}}}))
         return self.run_script(
-            GITHUB_EVENT_NAME=event, GITHUB_REPOSITORY=f"{OWNER}/muster", GITHUB_TOKEN=TOKEN,
+            GITHUB_EVENT_PATH=str(path), GITHUB_EVENT_NAME=event, GITHUB_REPOSITORY=f"{OWNER}/muster", GITHUB_TOKEN=TOKEN,
             GITHUB_API_URL=f"http://127.0.0.1:{self.server.server_port}",
         )
 
-    def pull_request(self):
+    def pull_request(self, opener="ford"):
         """Runs it as CI does: on the merge commit of `work` into main."""
         self.git("checkout", "-q", "main")
         self.git("merge", "-q", "--no-ff", "-m", "merge", "work")
-        done = self.on_event()
+        done = self.on_event(opener=opener)
         self.assertNotIn(TOKEN, done.stdout + done.stderr)
         return done
 
@@ -204,6 +211,25 @@ class Repository(unittest.TestCase):
         sha = self.commit("add", "--author", "Zaphod <zaphod@example.com>")
         self.says(sha, OWNER, "ford")  # signed with the committer's key
         self.assert_found(self.pull_request(), (sha, NO_SIGN_OFF))
+
+    def test_a_sign_off_in_anothers_name_needs_the_signers_own_too(self):
+        zaphod = "Zaphod <zaphod@example.com>"
+        sha = self.commit(f"add\n\nSigned-off-by: {zaphod}", "--author", zaphod)
+        self.says(sha, OWNER, "ford")
+        self.assert_found(self.pull_request(), (sha, NOT_THE_SIGNER))
+        self.git("checkout", "-q", "work")
+        self.server.entries.clear()
+        self.says(self.commit(f"add\n\nSigned-off-by: {zaphod}\n{SIGN_OFF}", "--amend"), OWNER, "ford")
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", "HEAD^1")
+        self.assertEqual(self.pull_request().returncode, 0)
+
+    def test_a_commit_github_signed_must_be_by_who_opened_the_pull_request(self):
+        bot = "dependabot[bot] <1+dependabot[bot]@users.noreply.github.com>"
+        sha = self.commit(f"bump\n\nSigned-off-by: {bot}", "--author", bot)
+        self.says(sha, "dependabot[bot]", "web-flow")  # as a squash merge in a fork makes it
+        self.assert_found(self.pull_request(), (sha, NOT_THE_SIGNER))
+        self.assertEqual(self.on_event(opener="dependabot[bot]").returncode, 0)
 
     def test_a_merge_in_the_branch_counts_and_what_it_brought_from_main_does_not(self):
         self.says(self.commit("add", "-s"))

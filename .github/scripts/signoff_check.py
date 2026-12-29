@@ -6,8 +6,8 @@ with `fetch-depth: 0` and with the job's read-only GITHUB_TOKEN:
 
     python3 -I -B .github/scripts/signoff_check.py
 
-It reads the commits from git, and asks GitHub which of them it shows as Verified and whose
-accounts wrote them. The token needs only `contents: read`, which a pull request from a fork has
+It reads the commits from git, who opened the pull request from the file GITHUB_EVENT_PATH names,
+and asks GitHub which commits it shows as Verified and whose accounts wrote them. The token needs only `contents: read`, which a pull request from a fork has
 too. On any event but pull_request it checks nothing. By hand, before a push:
 
     python3 -I -B .github/scripts/signoff_check.py --base origin/main
@@ -17,11 +17,14 @@ There it asks GitHub nothing, so it sees only that a commit has a signature, not
 will verify it.
 
 A sign-off is a `Signed-off-by: NAME <EMAIL>` trailer with the author's name and email address,
-whatever their case and spacing. The author's own noreply address at GitHub counts as theirs.
+whatever their case and spacing. The author's own noreply address at GitHub counts as theirs. If
+another account signed the commit, that account signs it off too. If GitHub signed it, the author must
+be who opened the pull request.
 
-The repository owner's and Dependabot's commits need no sign-off, only the signature. A commit is
-theirs only if GitHub verified its signature and links it to their account as its author and, unless
-GitHub itself made the commit, as its committer: anyone can write another's address into a commit.
+The repository owner's commits need no sign-off, only the signature, and neither do Dependabot's in a
+pull request that Dependabot opened. A commit is theirs only if GitHub verified its signature and
+links it to their account as its author and, unless GitHub itself made the commit, as its committer:
+anyone can write another's address into a commit.
 
 It exits 1 if a commit fails, and 2 if it couldn't check.
 """
@@ -50,6 +53,8 @@ class Commit(NamedTuple):
     sha: str
     name: str
     email: str
+    committer_name: str
+    committer_email: str
     sign_offs: list
 
 
@@ -69,12 +74,12 @@ def git(*args):
 
 def commits(revisions):
     """The commits of a range, merges included."""
-    form = "%H%n%an%n%ae%n%(trailers:key=Signed-off-by,valueonly,unfold)"
+    form = "%H%n%an%n%ae%n%cn%n%ce%n%(trailers:key=Signed-off-by,valueonly,unfold)"
     log = git("log", "-z", "--no-show-signature", "--encoding=UTF-8", f"--format={form}", revisions)
     found = []
     for entry in filter(None, log.split("\0")):
-        sha, name, email, trailers = entry.split("\n", 3)
-        found.append(Commit(sha, name, email, [line for line in trailers.split("\n") if line.strip()]))
+        *fields, trailers = entry.split("\n", 5)
+        found.append(Commit(*fields, [line for line in trailers.split("\n") if line.strip()]))
     return found
 
 
@@ -98,11 +103,23 @@ def signed_off(commit, login=""):
     return False
 
 
-def needs_sign_off(verdict, owner):
-    """Whether the commit is anyone's but the owner's or Dependabot's."""
+def needs_sign_off(verdict, owner, opener):
+    """Whether the commit is anyone's but the owner's or, in a pull request Dependabot opened, its own.
+    In a fork, anyone can squash their own changes into a commit that GitHub signs as Dependabot's."""
     author, committer = verdict.author.casefold(), verdict.committer.casefold()
-    exempt = {owner.casefold(), DEPENDABOT} - {""}
+    exempt = {owner.casefold(), DEPENDABOT if opener == DEPENDABOT else ""} - {""}
     return not (verdict.verified and author in exempt and committer in (author, GITHUB_ITSELF))
+
+
+def signer_signed_off(commit, verdict, opener):
+    """Whether the account that signed the commit is its author's, or signed it off too: anyone can write
+    another's name into both the author and the sign-off. GitHub's own signature names no account, so
+    then the author must be who opened the pull request."""
+    signer = opener if verdict.committer == GITHUB_ITSELF else verdict.committer
+    if verdict.author.casefold() == signer.casefold():
+        return True
+    committer = commit._replace(name=commit.committer_name, email=commit.committer_email)
+    return verdict.committer != GITHUB_ITSELF and signed_off(committer, verdict.committer)
 
 
 def fetch(url, token):
@@ -157,6 +174,8 @@ def check_pull_request(environ):
     base, head = git("rev-parse", "HEAD^1", "HEAD^2").split()  # fails unless HEAD is a merge
     listed = commits(f"{base}..{head}")
     slug = environ["GITHUB_REPOSITORY"]
+    with open(environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+        opener = json.load(file)["pull_request"]["user"]["login"]
     api = environ.get("GITHUB_API_URL") or "https://api.github.com"
     said = verdicts(api, slug, environ.get("GITHUB_TOKEN", ""), base, head, {c.sha for c in listed})
     problems = []
@@ -164,8 +183,12 @@ def check_pull_request(environ):
         verdict = said[commit.sha]
         if not verdict.verified:
             problems.append((commit.sha, f"not signed, or GitHub can't verify it (reason: {verdict.reason})"))
-        if needs_sign_off(verdict, slug.split("/")[0]) and not signed_off(commit, verdict.author):
+        if not needs_sign_off(verdict, slug.split("/")[0], opener):
+            continue
+        if not signed_off(commit, verdict.author):
             problems.append((commit.sha, "no Signed-off-by line with its author's name and email address"))
+        elif not signer_signed_off(commit, verdict, opener):
+            problems.append((commit.sha, "its author isn't who signed it, and who signed it didn't sign it off"))
     return problems, len(listed)
 
 
@@ -199,7 +222,7 @@ def main(argv=None, environ=os.environ):
     except subprocess.CalledProcessError as error:
         print(f"git {error.cmd[1]} failed: {error.stderr.decode('utf-8', 'replace').strip()}", file=sys.stderr)
         return 2
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"couldn't check: {error!r}", file=sys.stderr)
         return 2
     for sha, problem in problems:
